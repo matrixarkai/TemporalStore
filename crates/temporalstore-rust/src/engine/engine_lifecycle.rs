@@ -8,6 +8,13 @@ use super::*;
 // scope here. Anonymous, because only the methods are wanted.
 use crate::engine::timestamped_series::TimestampedSeries as _;
 
+pub(super) struct ResidentStringCapture {
+    handle: super::shard_state_registry::ShardStateHandle<ShardState>,
+    pub(super) addresses: Vec<(std::sync::Arc<str>, crate::block_store::ElementEntry, u64)>,
+    pub(super) start: u32,
+    pub(super) end: u32,
+}
+
 impl Default for TemporalEngine {
     fn default() -> Self {
         Self::with_cache_and_block_store(MultiLayerCache::default(), BlockStore::default())
@@ -2838,6 +2845,35 @@ impl TemporalEngine {
         self.materialize_resident_blocks_with_before_publish(shard_id, wanted, |_| {})
     }
 
+    pub(super) fn capture_resident_string_blocks(
+        &self,
+        shard_id: ShardId,
+        wanted: impl Fn(u64) -> bool,
+    ) -> Option<ResidentStringCapture> {
+        let handle = self.shards.handle(shard_id)?;
+        let (resident, start, end) = handle.with_read(|state| {
+            let shard = state?;
+            let (start, end) = shard.routing_range();
+            let mut resident = Vec::new();
+            for (key, slot) in shard.strings() {
+                let address = slot.address();
+                if crate::wal_record::is_wal_resident(address.block_slab_id()) {
+                    resident.push((std::sync::Arc::clone(key), address));
+                }
+            }
+            Some((resident, start, end))
+        })?;
+        // Hash and select outside the guard. The captured address still fences publication.
+        let mut addresses = Vec::new();
+        for (key, address) in resident {
+            let object_id = super::stable_block_object_id(shard_id, "string", &key);
+            if wanted(object_id) {
+                addresses.push((key, address, object_id));
+            }
+        }
+        Some(ResidentStringCapture { handle, addresses, start, end })
+    }
+
     pub(super) fn materialize_resident_blocks_with_before_publish(
         &self,
         shard_id: ShardId,
@@ -2846,22 +2882,14 @@ impl TemporalEngine {
     ) -> usize {
         // The range is read under the same guard as the addresses, so a block is read and
         // rewritten under the bucket the shard is actually loaded on.
-        let Some(handle) = self.shards.handle(shard_id) else { return 0; };
-        let Some((addresses, start_routing_bucket, end_routing_bucket)) = handle.with_read(|state| {
-            let shard = state?;
-            let (start, end) = shard.routing_range();
-            let addresses: Vec<_> = shard.strings().iter()
-                .filter(|(_, address)| crate::wal_record::is_wal_resident(address.block_slab_id()))
-                .map(|(key, slot)| (key.to_string(), slot.address()))
-                .collect();
-            Some((addresses, start, end))
-        }) else { return 0; };
+        let Some(ResidentStringCapture {
+            handle, addresses, start: start_routing_bucket, end: end_routing_bucket,
+        }) = self.capture_resident_string_blocks(shard_id, wanted)
+        else {
+            return 0;
+        };
         let mut moved = 0usize;
-        for (key, address) in addresses {
-            let object_id = super::stable_block_object_id(shard_id, "string", &key);
-            if !wanted(object_id) {
-                continue;
-            }
+        for (key, address, object_id) in addresses {
             let routing_bucket = super::hashing::block_routing_bucket(
                 &key,
                 start_routing_bucket,
@@ -2904,8 +2932,8 @@ impl TemporalEngine {
                     }
                     let stored_key = shard
                         .bucket_index
-                        .any_shared_object_key(key.as_str())
-                        .unwrap_or_else(|| std::sync::Arc::from(key.as_str()));
+                        .any_shared_object_key(key.as_ref())
+                        .unwrap_or_else(|| key.clone());
                     shard.set_string_address(stored_key, &durable);
                     super::upsert_bucket_index_block(
                         shard,
