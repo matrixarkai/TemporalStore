@@ -195,7 +195,7 @@ fn a_shard_opened_over_an_undumped_tail_runs_the_stage_in_its_first_round() {
     // NON-VACUITY: the log the first process left is above the gate, and only the log can say so.
     assert!(
         pressure.wal_bytes >= options.min_undumped_wal_bytes,
-        "the reopened shard counts {} undumped bytes against a {}-byte gate, so a tail the          previous process left is not counted",
+        "the reopened shard counts {} undumped bytes against a {}-byte gate, so a tail the previous process left is not counted",
         pressure.wal_bytes,
         options.min_undumped_wal_bytes
     );
@@ -314,11 +314,17 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
     eprintln!("page_enabled={collect_pages} inline_eviction={evict_inline} released={released_buckets} dumps={dumps} removed={records_removed} remaining={records} written={written}");
     if !collect_pages {
         let dumped = runtime.inner.engine.storage_dump_wal_sequence(1);
+        let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
         let report = runtime.run_storage_manager_once(1, StorageManagerOptions {
             enable_block_gc: true,
             enable_wal_reclaim: false,
             ..options
         });
+        assert_eq!(
+            crate::engine::calling_thread_wal_reclaim_plan_builds() - plans_before,
+            1,
+            "the page-only round must build exactly one WAL reclaim plan",
+        );
         assert!(report.status.ok, "page-only round: {:?}", report.status);
         assert!(!report.wal_reclaim_round.dumped);
         assert!(!report.executed_stages.iter().any(|stage| stage == "reclaim_wal"));
