@@ -471,8 +471,14 @@ fn bounded_materialization_owns_only_the_selected_resident_strings() {
         RECLAIM_DUMP_SHARD, "string", key,
     )).collect::<std::collections::HashSet<_>>();
     let calls = std::cell::Cell::new(0);
+    let owner = engine.shards.handle(RECLAIM_DUMP_SHARD).unwrap();
     let capture = engine.capture_resident_string_blocks(
         RECLAIM_DUMP_SHARD, |object_id| {
+            assert_eq!(
+                owner.try_write_loaded_for_test().ok(),
+                Some(true),
+                "key selection must run outside the shard read guard",
+            );
             calls.set(calls.get() + 1);
             selected.contains(&object_id)
         },

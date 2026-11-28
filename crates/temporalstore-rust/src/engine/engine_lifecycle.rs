@@ -2825,19 +2825,26 @@ impl TemporalEngine {
         wanted: impl Fn(u64) -> bool,
     ) -> Option<ResidentStringCapture> {
         let handle = self.shards.handle(shard_id)?;
-        let (addresses, start, end) = handle.with_read(|state| {
+        let (resident, start, end) = handle.with_read(|state| {
             let shard = state?;
             let (start, end) = shard.routing_range();
-            let addresses = shard.strings().iter().filter_map(|(key, slot)| {
+            let mut resident = Vec::new();
+            for (key, slot) in shard.strings() {
                 let address = slot.address();
-                if !crate::wal_record::is_wal_resident(address.block_slab_id()) {
-                    return None;
+                if crate::wal_record::is_wal_resident(address.block_slab_id()) {
+                    resident.push((std::sync::Arc::clone(key), address));
                 }
-                let object_id = super::stable_block_object_id(shard_id, "string", key);
-                wanted(object_id).then(|| (key.clone(), address, object_id))
-            }).collect();
-            Some((addresses, start, end))
+            }
+            Some((resident, start, end))
         })?;
+        // Hash and select outside the guard. The captured address still fences publication.
+        let mut addresses = Vec::new();
+        for (key, address) in resident {
+            let object_id = super::stable_block_object_id(shard_id, "string", &key);
+            if wanted(object_id) {
+                addresses.push((key, address, object_id));
+            }
+        }
         Some(ResidentStringCapture { handle, addresses, start, end })
     }
 
