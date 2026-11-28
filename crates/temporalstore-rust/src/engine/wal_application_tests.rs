@@ -30,13 +30,26 @@ fn read(engine: &TemporalEngine, key: &str, value: &[u8]) {
     assert_eq!(response.response, CommandResponse::Bytes { value: Some(value.to_vec()) });
 }
 
+fn assert_replayed_operation_has_readable_slab_bytes(
+    engine: &TemporalEngine,
+    key: &str,
+    value: &[u8],
+) {
+    let address = engine.shards.with_state(1, |state| {
+        state.expect("replayed shard is loaded").string_address(key)
+    }).expect("replayed command installed the value");
+    assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
+    engine.cache.invalidate_shard(1).unwrap();
+    read(engine, key, value);
+}
+
 #[test]
 fn wal_application_receipts_track_single_and_batch_writes_in_both_modes() {
     for asynchronous in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let engine = open_engine(dir.path(), asynchronous);
         execute(&engine, set("single", b"one"));
-        assert_eq!(engine.shards.read().unwrap()[&1].checkpoint_wal_sequence(), Some(1));
+        assert_eq!(engine.shards.with_state(1, |state| state.unwrap().checkpoint_wal_sequence()), Some(1));
         assert!(engine.batch_execute(crate::types::BatchExecuteRequest {
             shard_id: 1, commands: vec![
                 set("batch-a", b"two"), set("batch-b", b"three"),
@@ -102,7 +115,7 @@ fn wal_application_discontinuous_images_refuse_publication_until_reload() {
         let durable = std::fs::read(store.index_path(1)).unwrap();
         store.wal_store.append_with_sync(1, set("pending", b"two"), true).unwrap();
         execute(&store, set("last", b"three"));
-        assert!(store.shards.read().unwrap()[&1].checkpoint_wal_sequence().is_none());
+        assert!(store.shards.with_state(1, |state| state.unwrap().checkpoint_wal_sequence()).is_none());
         assert!(store.create_bucket_dump_manifest(1, []).is_err());
         assert!(!store.dump_index_catalog(1));
         assert!(store.export_index_bytes(1).is_err());
@@ -113,7 +126,10 @@ fn wal_application_discontinuous_images_refuse_publication_until_reload() {
         for (key, value) in [("first", b"one".as_slice()), ("pending", b"two"), ("last", b"three")] {
             read(&restored, key, value);
         }
-        assert!(restored.create_bucket_dump_manifest(1, []).is_ok());
+        assert_replayed_operation_has_readable_slab_bytes(&restored, "pending", b"two");
+        if let Err(status) = restored.create_bucket_dump_manifest(1, []) {
+            panic!("checkpoint after WAL replay failed with async_storage={asynchronous}: {status:?}");
+        }
     }
 }
 
@@ -159,7 +175,7 @@ fn wal_application_maintenance_does_not_cover_an_unapplied_prefix() {
                 let report = store.apply_storage_eviction(1, 1, 1, false, true);
                 assert_eq!(report.dropped_object_count, 1);
             }
-            assert_eq!(store.shards.read().unwrap()[&1].checkpoint_wal_sequence(), None);
+            assert_eq!(store.shards.with_state(1, |state| state.unwrap().checkpoint_wal_sequence()), None);
             assert_eq!(store.index_log_store.stats(1).last_sequence, index_sequence);
             assert_eq!(std::fs::read(store.index_path(1)).unwrap(), base);
             assert!(store.create_bucket_dump_manifest(1, []).is_err());
@@ -171,7 +187,10 @@ fn wal_application_maintenance_does_not_cover_an_unapplied_prefix() {
             });
             assert!(response.status.ok);
             assert_eq!(response.response, CommandResponse::Bytes { value: None });
-            assert!(restored.create_bucket_dump_manifest(1, []).is_ok());
+            assert_replayed_operation_has_readable_slab_bytes(&restored, "pending", b"tail");
+            if let Err(status) = restored.create_bucket_dump_manifest(1, []) {
+                panic!("checkpoint after maintenance replay failed with async_storage={asynchronous}, expire={expire}: {status:?}");
+            }
         }
     }
 }
@@ -203,7 +222,7 @@ fn wal_application_physical_import_starts_a_new_local_log_domain() {
     for key in ["old-a", "old-b", "old-c"] { read(&destination, key, key.as_bytes()); }
     assert!(destination.install_index_bytes_in_empty_wal(1, &bytes, range).is_err());
     execute(&destination, set("new", b"local"));
-    assert_eq!(destination.shards.read().unwrap()[&1].checkpoint_wal_sequence(), Some(1));
+    assert_eq!(destination.shards.with_state(1, |state| state.unwrap().checkpoint_wal_sequence()), Some(1));
     destination.flush_shard_index(1);
     drop(destination);
     let restored = TemporalEngine::with_local_dirs(

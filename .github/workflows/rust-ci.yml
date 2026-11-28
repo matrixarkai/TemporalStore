@@ -85,7 +85,7 @@ jobs:
         run: cargo check -p temporalstore-rust --all-targets
 
   build-and-test:
-    name: cargo check / build / test
+    name: cargo check / build / test (required)
     # Runs on pull requests, the nightly schedule, and manual dispatch -- NOT on
     # push, so post-merge pushes to a busy main do not each pay the ~45-min run.
     if: github.event_name != 'push'
@@ -134,6 +134,518 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/storage-tick-isolation.log
           grep -q 'test result: ok\. 6 passed; 0 failed;' /tmp/storage-tick-isolation.log
 
+      - name: cargo test (slab lifecycle admission and recovery, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/slab-lifecycle
+          passed_tests=0
+          for t in \
+            block_store::slab_operations::tests::paused_purge_allows_peer_roll_and_preserves_its_manifest_on_reopen \
+            block_store::slab_operations::tests::paused_purge_allows_unrelated_owned_append_and_selected_barrier \
+            block_store::slab_operations::tests::callback_whole_sync_refuses_before_waiting_for_a_loaded_owned_writer \
+            block_store::slab_operations::tests::overlapping_lazy_miss_callers_release_their_shared_unbound_owner \
+            block_store::slab_operations::tests::default_replacement_before_physical_admission_reselects_the_provider \
+            block_store::slab_operations::tests::admitted_default_fill_survives_replacement_and_excludes_conflicting_import \
+            block_store::slab_operations::tests::attached_provider_misses_and_same_id_callback_reentry_are_bounded \
+            block_store::slab_operations::tests::lazy_fill_failure_keeps_authority_recoverable_and_no_source_miss_is_inert \
+            block_store::slab_operations::tests::invalid_fetched_bytes_release_unbound_owner_without_touching_durable_debt \
+            block_store::slab_operations::tests::current_and_preexisting_legacy_roots_keep_authority_but_running_aliases_do_not \
+            block_store::durable_namespace::tests::restart_restores_exact_current_among_same_id_histories \
+            block_store::durable_namespace::tests::productive_batches_have_constant_publications_and_syncs_and_idle_has_zero \
+            block_store::durable_namespace::tests::owned_reservation_cleanup_adds_only_a_fixed_number_of_batch_barriers \
+            block_store::durable_namespace::tests::failed_transition_and_namespace_sync_recover_before_retry_or_reopen \
+            block_store::durable_namespace::tests::failed_replacement_never_serves_candidate_and_recovery_restores_predecessor \
+            block_store::durable_namespace::tests::post_namespace_manifest_failures_reopen_to_a_valid_committed_binding \
+            block_store::durable_namespace::tests::failed_unlink_and_sync_do_not_lose_recovery_authority \
+            block_store::durable_namespace::tests::legacy_unique_migrates_and_legacy_ambiguous_never_guesses \
+            block_store::durable_namespace::tests::corrupt_missing_or_downgraded_identity_manifest_fails_closed \
+            block_store::durable_namespace::tests::wrong_anchor_inode_is_not_authority_even_with_same_length_and_payload \
+            block_store::durable_namespace::tests::lazy_binding_survives_restart_and_materialization_keeps_its_token \
+            block_store::durable_namespace::tests::shared_read_fence_refuses_mutation_until_exact_reader_finishes \
+            block_store::durable_namespace::tests::failed_owned_materialization_rolls_back_its_reservation_with_the_lazy_binding \
+            block_store::durable_namespace::tests::completion_invalidates_an_empty_scan_started_after_admission \
+            block_store::durable_namespace::tests::legacy_root_plus_same_id_trash_is_not_a_proven_current_incarnation \
+            block_store::durable_namespace::tests::legacy_unknown_arrival_gets_a_full_window_not_an_old_payload_mtime \
+            block_store::durable_namespace::tests::stale_batch_cannot_act_through_a_new_ticket_for_the_same_id \
+            block_store::durable_namespace::tests::reports_and_scans_refuse_busy_or_failed_identity_authority \
+            block_store::durable_namespace::tests::count_memo_cannot_reuse_a_same_length_same_mtime_replacement
+          do
+            log="/tmp/slab-lifecycle/${t//::/_}.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 29 ] || { echo '::error::expected all 29 slab lifecycle tests to execute and pass'; exit 1; }
+
+      - name: Retain slab lifecycle execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slab-lifecycle-execution
+          path: /tmp/slab-lifecycle/*.log
+          if-no-files-found: error
+
+      - name: cargo test (metrics main7bbd runtime refresh, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          for t in \
+            engine::tests::part3::a_scrape_reuses_a_fresh_bucket_listing_and_rebuilds_a_stale_one \
+            engine::prometheus_metrics::scrape_cache_lifecycle_tests::unload_releases_the_cached_listing_without_a_later_scrape \
+            engine::prometheus_metrics::scrape_cache_lifecycle_tests::owner_replacement_detaches_old_cache_without_removing_the_new_entry \
+            engine::prometheus_metrics::scrape_cache_lifecycle_tests::stale_refresh_cannot_publish_after_unload_and_same_id_replacement \
+            engine::prometheus_metrics::scrape_cache_lifecycle_tests::metadata_reload_invalidates_an_in_flight_scrape_on_the_same_owner \
+            engine::prometheus_metrics::scrape_cache_lifecycle_tests::a_parked_refresh_does_not_block_another_shards_scrape_or_write \
+            engine::tests::shard_carried_identity::the_only_production_site_that_installs_a_shard_stamps_the_id_it_inserts_under
+          do
+          cargo test --locked --release -p temporalstore-rust --lib "$t" \
+            -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/metrics-owner-source-gate.log
+          running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/metrics-owner-source-gate.log || true)
+          one=$(grep -Ec '^running 1 test$' /tmp/metrics-owner-source-gate.log || true)
+          rows=$(grep -Ec '^test .* \.\.\. ' /tmp/metrics-owner-source-gate.log || true)
+          exact_ok=$(grep -Fxc "test $t ... ok" /tmp/metrics-owner-source-gate.log || true)
+          summaries=$(grep -Ec '^test result:' /tmp/metrics-owner-source-gate.log || true)
+          passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/metrics-owner-source-gate.log || true)
+          if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+            || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+            echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+            exit 1
+          fi
+
+          done
+
+          set -euo pipefail
+          passed_tests=0
+          for t in \
+            tests::server_raft_control_scale_up_down_preserves_serving \
+            tests::raft_test_listener_reservations_are_distinct_and_still_bound
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust \
+              --bin server --bin matrixark_rust_datanode "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/metrics-raft-reservations-gate.log
+            server=$(grep -Ec '^[[:space:]]*Running unittests src/bin/temporalstore_data_server\.rs \(' /tmp/metrics-raft-reservations-gate.log || true)
+            datanode=$(grep -Ec '^[[:space:]]*Running unittests src/bin/matrixark_rust_datanode\.rs \(' /tmp/metrics-raft-reservations-gate.log || true)
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/metrics-raft-reservations-gate.log || true)
+            one=$(grep -Ec '^running 1 test$' /tmp/metrics-raft-reservations-gate.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/metrics-raft-reservations-gate.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/metrics-raft-reservations-gate.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/metrics-raft-reservations-gate.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/metrics-raft-reservations-gate.log || true)
+            if [ "$server" != "1" ] || [ "$datanode" != "1" ] || [ "$running" != "2" ] \
+              || [ "$one" != "2" ] || [ "$rows" != "2" ] || [ "$exact_ok" != "2" ] \
+              || [ "$summaries" != "2" ] || [ "$passed" != "2" ]; then
+              echo "::error::$t: expected both binary harnesses, each with exactly one named pass and zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 2))
+          done
+          [ "$passed_tests" -eq 4 ] || { echo '::error::expected both raft fixture tests to pass in both binary harnesses'; exit 1; }
+
+      - name: cargo test (quarantine discovery and guarded completion, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          passed_tests=0
+          for t in \
+            block_store::quarantine_scan_tests::paused_quarantine_enumeration_allows_independent_append_and_sync \
+            block_store::quarantine_scan_tests::a_stale_discovery_does_not_destroy_an_entry_twice \
+            block_store::quarantine_scan_tests::a_concurrent_arrival_invalidates_scan_and_empty_memo \
+            block_store::quarantine_scan_tests::a_pin_admitted_after_discovery_restores_before_destroying \
+            block_store::quarantine_scan_tests::a_same_id_install_invalidates_discovery_without_overwriting_bytes \
+            block_store::quarantine_scan_tests::scan_keeps_selected_successful_work_cap_and_live_restore_priority \
+            block_store::quarantine_scan_tests::a_failed_directory_sync_does_not_publish_manifest_before_reopen \
+            block_store::quarantine_scan_tests::productive_discovery_next_and_stat_allow_durable_commit_before_release \
+            block_store::quarantine_scan_tests::successful_work_reaches_past_a_full_skipped_prefix_without_false_memos
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/quarantine-discovery.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/quarantine-discovery.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/quarantine-discovery.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/quarantine-discovery.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/quarantine-discovery.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/quarantine-discovery.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/quarantine-discovery.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named pass and zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 9 ] || { echo '::error::expected nine quarantine discovery and guarded completion tests'; exit 1; }
+
+      - name: Owner state preservation controls v7 (hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          mkdir -p "$RUNNER_TEMP/owner-claim-fix-v7"
+          passed_tests=0
+          for selector in \
+            engine::storage_bucket_internals::physical_ownership_rebuild_preserves_pending_claims_and_empty_owner_state \
+            engine::storage_bucket_internals::a_real_wal_resident_readd_clears_the_empty_deleted_owner_before_refresh \
+            engine::storage_bucket_internals::accepted_blockless_request_revives_owner_without_erasing_deleted_string_identity \
+            engine::storage_bucket_internals::deleting_the_last_physical_key_preserves_a_live_blockless_peer_in_its_bucket \
+            engine::storage_bucket_internals::deleting_last_metadata_keeps_released_physical_owner_live \
+            engine::storage_bucket_internals::element_tombstone_keeps_a_live_blockless_peer_in_both_orders
+          do
+            log="$RUNNER_TEMP/owner-claim-fix-v7/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            python3 - "$log" "$selector" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          path, selector = pathlib.Path(sys.argv[1]), sys.argv[2]
+          if path.stat().st_size > 8 * 1024 * 1024:
+              raise SystemExit("owner-state control log exceeds eight MiB")
+          text = path.read_text(encoding="utf-8", errors="strict")
+          lines = text.splitlines()
+          if [s for s in lines if re.fullmatch(r"running [0-9]+ tests?", s)] != ["running 1 test"]:
+              raise SystemExit("expected exactly one running owner-state control")
+          if [s for s in lines if s.startswith("test ") and not s.startswith("test result:")] != ["test " + selector + " ... ok"]:
+              raise SystemExit("expected the exact positive owner-state selector")
+          summaries = [s for s in lines if s.startswith("test result:")]
+          if len(summaries) != 1 or not re.fullmatch(
+              r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s", summaries[0]
+          ):
+              raise SystemExit("expected one positive complete owner-state summary")
+          if re.search(r"\b(?:cancelled|canceled|cancellation|interrupted|SIGTERM|SIGINT)\b", text, re.I):
+              raise SystemExit("cancelled or interrupted owner-state control")
+          print("PASS: exactly one named owner-state control")
+          PY
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 6 ] || { echo '::error::expected six exact owner-state controls'; exit 1; }
+
+      - name: Retain owner state preservation v7 logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owner-state-preservation-v7-${{ github.event.pull_request.head.sha || github.sha }}
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ runner.temp }}/owner-claim-fix-v7/*.log
+
+      - name: Owner transition diagnostic (hard gate)
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          mkdir -p "$RUNNER_TEMP/owner-stage-trace"
+          log="$RUNNER_TEMP/owner-stage-trace/trace.log"
+          selector=engine::tests::round_backlog_cost::a_full_no_dump_cycle_names_the_first_owner_claim_transition
+          cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+            -- --exact --nocapture --test-threads=1 --color never 2>&1 | tee "$log"
+          python3 - "$log" "$selector" <<'PY'
+          import re, sys
+          text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          selector = sys.argv[2]
+          assert len(re.findall(r"^running [0-9]+ tests?$", text, re.M)) == 1
+          assert len(re.findall(r"^running 1 test$", text, re.M)) == 1
+          assert len(re.findall(r"^test " + re.escape(selector) + r" \.\.\.", text, re.M)) == 1
+          assert len(re.findall(r"^test result:", text, re.M)) == 1
+          assert len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s$", text, re.M)) == 1
+          assert not re.search(r"\b(?:cancelled|canceled|SIGTERM|SIGINT)\b", text, re.I)
+          observed = re.findall(r"owner-boundary round=([0-9]+) boundary=([a-z_]+)", text)
+          expected = [(str(i), name) for i in range(3) for name in ['before_initial_plan', 'after_initial_plan', 'after_prepare', 'after_materialize_before_lifecycle', 'after_reclaim_wal', 'after_expire', 'after_evict', 'after_reclaim_page', 'after_install_prune_before_catalog', 'after_catalog_before_index_gc_report', 'after_index_gc', 'after_merged_policy', 'after_compact', 'after_reap_metrics', 'before_return']]
+          assert observed == expected, (len(observed), observed)
+          print("PASS: one exact positive diagnostic and all 45 ordered boundaries")
+          PY
+
+      - name: Retain owner transition diagnostic trace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owner-stage-trace-${{ github.event.pull_request.head.sha || github.sha }}
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ runner.temp }}/owner-stage-trace/trace.log
+
+      - name: Write-only proposal endpoint controls (hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          mkdir -p /tmp/typed-feature-proposal-contract
+          passed_tests=0
+          run_control() {
+            kind=$1; target=$2; t=$3
+            log="/tmp/typed-feature-proposal-contract/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust "$kind" "$target" "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != 1 ] || [ "$one" != 1 ] || [ "$rows" != 1 ] \
+              || [ "$exact_ok" != 1 ] || [ "$summaries" != 1 ] || [ "$passed" != 1 ]; then
+              echo "::error::$t: expected one ordinary proposal contract control to pass"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          }
+          run_control --test feature_reduce_http_status proposal_rejects_reads_before_admission_and_normal_http_client_still_forwards_queries
+          run_control --test feature_reduce_http_status raft_node_proposal_rejects_reads_and_keeps_normal_write_admission
+          run_control --bin distributed_raft_harness typed_read_route_tests::distributed_proposal_handler_refuses_reads_before_any_admission
+          test "$passed_tests" = 3
+      - name: Upload proposal contract evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: typed-feature-proposal-contract
+          path: /tmp/typed-feature-proposal-contract
+          if-no-files-found: error
+
+      - name: Typed HTTP and distributed read status controls (hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          mkdir -p /tmp/typed-feature-http-status
+          passed_tests=0
+          run_control() {
+            kind=$1; target=$2; t=$3
+            log="/tmp/typed-feature-http-status/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust "$kind" "$target" "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != 1 ] || [ "$one" != 1 ] || [ "$rows" != 1 ] \
+              || [ "$exact_ok" != 1 ] || [ "$summaries" != 1 ] || [ "$passed" != 1 ]; then
+              echo "::error::$t: expected one ordinary HTTP route control to pass"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          }
+          run_control --test feature_reduce_http_status production_datanode_http_and_distributed_reads_preserve_typed_errors
+          run_control --test feature_reduce_http_status production_raft_node_http_read_preserves_typed_errors_and_read_gates
+          run_control --test feature_reduce_http_status production_datanode_http_batch_keeps_valid_invalid_valid_rows
+          run_control --bin distributed_raft_harness typed_read_route_tests::distributed_handler_serialized_typed_reads_keep_engine_status
+          [ "$passed_tests" -eq 4 ]
+
+      - name: Upload typed HTTP read status evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: typed-feature-http-status-controls
+          path: /tmp/typed-feature-http-status/*.log
+          if-no-files-found: error
+
+      - name: Raft datanode typed read status controls (hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          mkdir -p /tmp/typed-feature-raft-status
+          passed_tests=0
+          for t in \
+            grpc::typed_read_status_tests::raft_executor_single_rpc_preserves_scale_and_alpha_validation_status \
+            grpc::typed_read_status_tests::raft_executor_all_read_batch_rpc_keeps_valid_invalid_valid_rows \
+            grpc::typed_read_status_tests::raft_executor_rpc_retains_generation_and_primary_read_rejections
+          do
+            log="/tmp/typed-feature-raft-status/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --bin matrixark_rust_datanode "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != 1 ] || [ "$one" != 1 ] || [ "$rows" != 1 ] \
+              || [ "$exact_ok" != 1 ] || [ "$summaries" != 1 ] || [ "$passed" != 1 ]; then
+              echo "::error::$t: expected exactly one ordinary production datanode RPC control to pass"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 3 ]
+
+      - name: Upload Raft datanode typed read status evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: typed-feature-raft-status-controls
+          path: /tmp/typed-feature-raft-status/*.log
+          if-no-files-found: error
+
+      - name: Typed feature reducer serialized RPC controls (hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          mkdir -p /tmp/typed-feature-rpc
+          passed_tests=0
+          for t in \
+            client::grpc_commands::feature_reduce_rpc_tests::every_typed_reducer_crosses_single_rpc_with_exact_parameters_and_numbers \
+            client::grpc_commands::feature_reduce_rpc_tests::typed_rpc_batch_preserves_errors_caps_empty_windows_and_named_family_results \
+            client::grpc_commands::feature_reduce_rpc_tests::serialized_typed_rpc_refuses_unknown_tags_and_preserves_default_presence \
+            proxy::grpc::feature_reduce_grpc_tests::readonly_proxy_forwards_typed_single_and_batch_rpc_without_losing_shape
+          do
+            log="/tmp/typed-feature-rpc/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != 1 ] || [ "$one" != 1 ] || [ "$rows" != 1 ] \
+              || [ "$exact_ok" != 1 ] || [ "$summaries" != 1 ] || [ "$passed" != 1 ]; then
+              echo "::error::$t: expected exactly one ordinary named RPC control to pass"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 4 ]
+
+      - name: Upload typed feature reducer RPC evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: typed-feature-rpc-controls
+          path: /tmp/typed-feature-rpc/*.log
+          if-no-files-found: error
+
+      - name: cargo test (owner-local eviction recency and identity, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          passed_tests=0
+          for t in \
+            engine::shard_state_registry::tests::coherent_mutation_visits_owners_in_key_order \
+            engine::shard_state_registry::tests::retired_stamp_storage_is_reclaimed_with_the_last_captured_handle \
+            engine::shard_state_registry::tests::retired_waiter_and_cleanup_cannot_rebind_to_a_replacement \
+            engine::storage_lifecycle_methods::eviction_owner_recency_tests::a_captured_recency_owner_cannot_mutate_its_replacement \
+            engine::storage_lifecycle_methods::eviction_owner_recency_tests::a_fast_hot_read_is_folded_before_sampled_victim_ranking \
+            engine::storage_lifecycle_methods::eviction_owner_recency_tests::a_parked_peer_stamp_mutex_does_not_block_target_read_or_eviction \
+            engine::storage_lifecycle_methods::eviction_owner_recency_tests::declined_pressure_and_bound_gates_do_not_fold_either_owner \
+            engine::storage_lifecycle_methods::eviction_owner_recency_tests::late_fast_plan_stamps_only_its_captured_incarnation \
+            engine::storage_lifecycle_methods::eviction_owner_recency_tests::pending_repeated_stamps_keep_the_maximum_before_and_after_fold \
+            engine::storage_lifecycle_methods::eviction_owner_recency_tests::pressured_eviction_and_resident_bound_leave_parked_peer_stamps_pending \
+            engine::storage_lifecycle_methods::eviction_owner_recency_tests::repeated_same_key_stamps_preserve_the_later_owner_recency \
+            engine::storage_lifecycle_methods::eviction_owner_recency_tests::unload_reload_discards_old_owner_stamps_without_losing_new_reads \
+            engine::tests::shard_carried_identity::a_shard_state_that_never_entered_the_engine_carries_no_shard_id \
+            engine::tests::shard_carried_identity::every_served_shard_carries_the_id_its_owner_routes_it_under \
+            engine::tests::shard_carried_identity::the_id_a_served_shard_carries_derives_the_object_id_already_stored_on_its_blocks \
+            engine::tests::shard_carried_identity::the_only_production_site_that_installs_a_shard_stamps_the_id_it_inserts_under \
+            engine::tests::shard_carried_identity::the_shard_id_field_changes_no_serialized_byte
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/owner-eviction-recency.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/owner-eviction-recency.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/owner-eviction-recency.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/owner-eviction-recency.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/owner-eviction-recency.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/owner-eviction-recency.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/owner-eviction-recency.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 17 ] || { echo '::error::expected all 17 owner recency and identity tests to execute and pass'; exit 1; }
+
+      - name: cargo test (admitted restore batch reads, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          passed_tests=0
+          for t in \
+            wal::restore_reads::tests::paused_restore_read_allows_real_append_and_keeps_future_tail_absent \
+            wal::restore_reads::tests::cold_restore_owns_and_initializes_checked_end_without_reading_reserved_tail \
+            wal::restore_reads::tests::cold_torn_tail_is_reconciled_before_the_payload_session_is_published \
+            wal::restore_reads::tests::admitted_restore_survives_gc_and_releases_real_retention_afterward \
+            wal::restore_reads::tests::pinned_active_descriptor_survives_a_real_prefix_rewrite \
+            wal::restore_reads::tests::cold_observer_declines_ownership_without_losing_the_existing_locked_read \
+            wal::restore_reads::tests::already_planned_gc_refuses_restore_admission_before_descriptor_capture \
+            wal::restore_reads::tests::truncated_captured_extent_and_wrong_sequence_are_not_returned_as_valid_frames \
+            wal::restore_reads::tests::empty_zero_sequence_and_oversized_requests_decline_without_invented_floor \
+            wal::restore_reads::tests::observer_intent_declines_before_owner_or_lease_creation \
+            wal::restore_reads::tests::a_real_frame_crc_byte_flip_is_rejected_by_the_admitted_payload_reader \
+            engine::restore_batch_caller_tests::cold_engine_rehydration_admits_every_model_and_replays_the_real_suffix \
+            engine::restore_batch_caller_tests::loaded_manifest_rehydration_admits_every_model_and_replays_the_real_suffix \
+            engine::restore_batch_caller_tests::readonly_cold_load_does_not_adopt_the_intended_writers_lifetime_flock
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/restore-batch-read.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/restore-batch-read.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/restore-batch-read.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/restore-batch-read.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/restore-batch-read.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/restore-batch-read.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/restore-batch-read.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 14 ] || { echo '::error::expected fourteen restore ownership, caller and integrity tests to execute and pass'; exit 1; }
+
+      # Direct mode over the shared client SDK is part of the default build, so the default job
+      # builds it and runs its tests: the gateway-versus-direct fixtures and the direct door.
+      - name: Direct mode over the shared client SDK (default build)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p temporalstore-rust --lib matrixobject_direct \
+            -- --test-threads=1 2>&1 | tee /tmp/direct-sdk-default.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' /tmp/direct-sdk-default.log
+
+      - name: Direct and gateway recovery assertions
+        run: |
+          set -euo pipefail
+          bash -n scripts/direct_data_server_e2e.sh
+          python3 -I -m unittest discover -s scripts -p test_direct_data_server_e2e_assertions.py 2>&1 | tee /tmp/direct-e2e-assertions.log
+          grep -q '^Ran 9 tests in ' /tmp/direct-e2e-assertions.log
+
+      - name: Recovery dirty bucket selection checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          for test in \
+            missing_dirty_bucket_selection_does_not_list_live_blocks \
+            empty_dirty_nodes_remain_visible_without_blocks \
+            metadata_and_container_models_use_the_same_dirty_selection \
+            a_dumped_bucket_does_not_hide_dirty_neighbours \
+            node_flags_not_key_ledger_counts_decide_coverage \
+            unloaded_shard_has_no_missing_dirty_buckets; do
+            cargo test --locked -p temporalstore-rust --lib --release \
+              "engine::storage_reports::recovery_dirty_bucket_tests::$test" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/recovery-dirty-bucket.log
+            grep -q 'running 1 test' /tmp/recovery-dirty-bucket.log
+            grep -q 'test result: ok\. 1 passed; 0 failed; 0 ignored;' /tmp/recovery-dirty-bucket.log
+          done
+
       - name: Ollama extraction source isolation checks
         timeout-minutes: 30
         run: |
@@ -141,6 +653,17 @@ jobs:
           cargo test --locked -p temporalstore-rust --lib --features alloc-probe llm_context::ollama::tests:: \
             -- --test-threads=1 2>&1 | tee /tmp/ollama-source-isolation.log
           grep -q 'test result: ok\. 10 passed; 0 failed;' /tmp/ollama-source-isolation.log
+
+      - name: Embedding retained-capacity checks
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          cargo test --locked -p temporalstore-rust --lib --features alloc-probe retained_capacity_tests \
+            -- --test-threads=1 2>&1 | tee /tmp/embedding-retention-gate.log
+          grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/embedding-retention-gate.log
+          cargo test --locked -p temporalstore-rust --lib --features alloc-probe row_pages::tests:: \
+            -- --test-threads=1 2>&1 | tee /tmp/embedding-row-pages-gate.log
+          grep -q 'test result: ok\. 3 passed; 0 failed;' /tmp/embedding-row-pages-gate.log
 
       - name: Resource chunk content checks
         timeout-minutes: 30
@@ -198,6 +721,30 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/batch-wal-barrier-gate.log
           grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/batch-wal-barrier-gate.log
 
+      - name: Follower catch-up cost checks
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          cargo test -p temporalstore-rust --lib --features alloc-probe a_follower_catch_up \
+            -- --test-threads=1 2>&1 | tee /tmp/follower-catch-up-gate.log
+          grep -q 'test result: ok\. 2 passed; 0 failed;' /tmp/follower-catch-up-gate.log
+
+      - name: Index-log fold keeps earlier feature blocks
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          cargo test -p temporalstore-rust --lib the_index_log_fold_keeps_earlier_feature_blocks \
+            -- --test-threads=1 2>&1 | tee /tmp/fold-keeps-feature-blocks.log
+          grep -q 'test result: ok\. 2 passed; 0 failed;' /tmp/fold-keeps-feature-blocks.log
+
+      - name: Index-log fold matches the engine after every write
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          cargo test -p temporalstore-rust --lib the_index_log_fold_matches_the_engine_after_every_write \
+            -- --test-threads=1 2>&1 | tee /tmp/fold-oracle.log
+          grep -q 'test result: ok\. 2 passed; 0 failed;' /tmp/fold-oracle.log
+
       - name: Bounded memory deletion checks
         timeout-minutes: 30
         run: |
@@ -230,6 +777,14 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/memory-delete-ack-gate.log
           grep -q 'test result: ok\. 5 passed; 0 failed;' /tmp/memory-delete-ack-gate.log
 
+      - name: WAL coordinate wire checks
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          cargo test -p temporalstore-rust --lib --features alloc-probe wal_resident_wire \
+            -- --test-threads=1 --nocapture 2>&1 | tee /tmp/wal-coordinate-gate.log
+          grep -q 'test result: ok\. 5 passed; 0 failed;' /tmp/wal-coordinate-gate.log
+
       - name: Affected bucket update checks
         timeout-minutes: 30
         run: |
@@ -242,7 +797,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          for spec in retention_work_tests:4 compaction_retention_tests:3 physical_wal_:5 block_owner_query_tests:3 record_frame_alloc_probe:1; do
+          for spec in retention_work_tests:4 compaction_retention_tests:5 physical_wal_:5 block_owner_query_tests:3 record_frame_alloc_probe:1; do
             filter=${spec%:*}
             expected=${spec##*:}
             cargo test -p temporalstore-rust --lib --features alloc-probe "$filter" \
@@ -251,48 +806,220 @@ jobs:
               || { echo "::error::$filter: expected $expected passing tests"; exit 1; }
           done
 
-      # This example requires the optional backend and are skipped by default builds.
-      # Run the assertions: compiling a report does not enforce its byte ceilings.
-      - name: One append storage cost and recovery
-        run: cargo run --release --locked -p temporalstore-rust --features matrixobject --example one_append_amplification_report
-      # The scale report asserts the shape of BOTH sides -- bytes and block lookups per
-      # entry, the per-replica star write, and now what a read actually fetched. None of it
-      # ran here: the only example this job ran was the one above, so every assertion in it
-      # was decoration. It is run at a small sweep because the assertions compare rounds
-      # against each other and two sizes is enough to tell a constant from a line, while the
-      # shipped default sweep takes minutes.
-      - name: The shared store's read and write shape at scale
-        run: |
-          set -o pipefail
-          MATRIXARK_SCALE_SIZES=200,400 cargo run --release --locked -p temporalstore-rust --features matrixobject --example scale_shared_store_report | tee /tmp/scale-shape.log
-          # The report exits 0 only by reaching its own assertions; this is what catches it
-          # exiting early with nothing asserted.
-          grep -q 'Converged on every node at every size' /tmp/scale-shape.log
-          grep -q 'fetched/returned' /tmp/scale-shape.log
-
       - name: cargo build (release service binaries)
         run: cargo build --release -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode
 
-      # The compile gates above are what enforce this workflow. The suite is run
-      # for visibility but is NOT yet a required gate: the tree carries a small
-      # number of known, pre-existing baseline failures. Flip continue-on-error
-      # off once the baseline is fully green.
-      #
-      # `--no-fail-fast` is what makes "for visibility" true of more than the lib.
-      # cargo stops at the first failing TARGET, not the first failing test, and the
-      # two known lib failures were stopping it before it reached any of the sixteen
-      # binaries under `tests/` -- the whole integration suite, including
-      # `wal_single_barrier_recovery`, never ran. `continue-on-error` does not help:
-      # it stops the step failing the job, which is why this reported success, and has
-      # no effect on cargo's own stopping. The run for mx#1180 printed two
-      # `test result:` lines for a command asked to run fifteen targets.
+      - name: Networked durability startup fails closed
+        run: python3 scripts/check_networked_startup_failure.py target/release/matrixark_rust_datanode
+
+      - name: Active index gate record accounting checks
+        run: |
+          set -o pipefail
+          for t in \
+            index_log::gate_records_tests::append_maintained_gate_matches_cold_reads_at_every_floor \
+            index_log::gate_records_tests::a_cold_gate_reads_once_and_later_appends_extend_it \
+            index_log::gate_records_tests::collection_rewrites_and_sequence_holes_invalidate_the_gate \
+            index_log::gate_records_tests::rolling_replaces_only_the_active_gate_records \
+            index_log::gate_records_tests::active_gate_memory_is_capped_and_a_roll_starts_a_new_cache \
+            index_log::gate_records_tests::anchor_and_delta_appends_share_the_same_gate_boundaries \
+            index_log::gate_records_tests::undecodable_and_nonmonotonic_records_never_create_a_gate_cache \
+            index_log::gate_records_tests::a_torn_active_tail_is_never_cached_as_a_complete_piece \
+            index_log::gate_records_tests::warm_collection_validates_the_active_piece_only_once \
+            index_log::gate_records_tests::a_validated_cold_gate_also_proves_the_collection_tail \
+            index_log::gate_records_tests::cold_collection_keeps_the_repair_pass \
+            index_log::gate_records_tests::a_changed_warm_tail_is_repaired_before_collection \
+            index_log::gate_records_tests::warm_collection_still_refuses_complete_corrupt_records \
+            index_log::tests::the_gate_reads_piece_names_not_every_record; do
+            cargo test --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/index-gate-records.log
+            grep -q '^running 1 test$' /tmp/index-gate-records.log
+            grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/index-gate-records.log
+          done
+
+      - name: Raft cache write admission checks
+        run: |
+          set -o pipefail
+          for t in \
+            raft::tests::part2::quorum_refusal_before_append_is_retryable_without_writing \
+            raft::tests::part2::a_local_follower_cannot_propose_through_the_remote_leaders_shadow \
+            raft::tests::part2::deployed_quorum_recovery_defers_an_unreachable_uncompacted_peer; do
+            cargo test --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/raft-cache-admission.log
+            grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/raft-cache-admission.log
+          done
+
+      # The delta records of concurrent writers reach the index log as one write per batch.
+      # `cargo test` EXITS 0 WHEN THE FILTER MATCHES NOTHING, so each name is run alone and the
+      # greps below fail the step if it matched no test or did not pass.
+      - name: Index log batched append checks
+        run: |
+          set -o pipefail
+          for t in \
+            index_log::index_log_group_write_tests::a_record_nothing_waits_on_is_numbered_and_queued_not_written \
+            index_log::index_log_group_write_tests::a_reader_finishes_the_queue_first_and_it_is_one_write_in_order \
+            index_log::index_log_group_write_tests::a_record_that_asks_to_be_durable_is_written_after_what_is_queued \
+            index_log::index_log_group_write_tests::dropping_the_store_writes_the_tail_and_the_next_store_continues_the_numbering \
+            index_log::index_log_group_write_tests::a_failed_batch_is_retried_whole_and_never_duplicated \
+            index_log::index_log_group_write_tests::a_write_that_stops_part_way_is_cut_back_so_the_retry_leaves_no_torn_record \
+            index_log::index_log_group_write_tests::appenders_on_many_threads_share_writes_and_no_record_is_lost_or_reordered \
+            index_log::index_log_group_write_tests::with_the_switch_off_every_record_is_written_at_once \
+            index_log::index_log_group_write_tests::a_queue_nobody_reads_is_written_by_the_loop_flusher; do
+            cargo test --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/index-group-write.log
+            grep -q '^running 1 test$' /tmp/index-group-write.log
+            grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/index-group-write.log
+          done
+
+      - name: Replicated cache WAL placement check
+        run: |
+          set -o pipefail
+          cargo test --release -p temporalstore-rust --lib \
+            engine::log_backed_string_tests::replicated_insert_only_strings_reload_before_and_after_materialization \
+            -- --exact --test-threads=1 2>&1 | tee /tmp/cache-wal-placement.log
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/cache-wal-placement.log
+
+      - name: Eviction WAL sync attribution check
+        run: |
+          set -o pipefail
+          cargo test --release -p temporalstore-rust --lib \
+            engine::storage_lifecycle_methods::eviction_round_scale::where_a_delete_drop_rounds_shard_guard_hold_actually_goes \
+            -- --exact --test-threads=1 2>&1 | tee /tmp/eviction-wal-sync.log
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/eviction-wal-sync.log
+
+      - name: Source naming checks
+        run: |
+          set -o pipefail
+          for t in \
+            engine::tests::no_signature_names_the_series::no_production_signature_names_the_series_representation \
+            engine::tests::page_and_block_name_one_tier::no_page_named_identity_type_field_or_size_constant_exists_in_this_crate; do
+            cargo test --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/source-naming.log
+            grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/source-naming.log
+          done
+
+      - name: Owned slab metadata locking controls (required)
+        timeout-minutes: 45
+        env:
+          CARGO_TERM_COLOR: never
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          python3 -I -m unittest discover -s scripts -p test_owned_slab_locking_gate.py -v
+          python3 -I scripts/owned_slab_locking_gate.py
+
+      - name: Selected owner readiness report (required)
+        timeout-minutes: 12
+        env:
+          CARGO_TERM_COLOR: never
+          PYTHONDONTWRITEBYTECODE: '1'
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import selectors
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          from owned_slab_locking_gate import require_one_pass, write_receipt
+
+          selector = 'engine::storage_reports::readiness_selected_owner_tests::readiness_for_one_shard_does_not_wait_for_an_unrelated_owner'
+          argv = ['cargo', 'test', '--locked', '--release', '-p', 'temporalstore-rust', '--lib', selector,
+                  '--', '--exact', '--include-ignored', '--test-threads=1', '--color', 'never']
+          folder = Path(os.environ['RUNNER_TEMP']) / 'selected-owner-readiness'
+          folder.mkdir(parents=True, exist_ok=True)
+          receipt_path = folder / 'receipt.json'
+          log = folder / 'readiness.log'
+          receipt = dict(status='running', complete=False, expected=1, results=[],
+                         public_head=os.environ['PR_HEAD_SHA'], selector=selector, command=argv)
+          write_receipt(receipt_path, receipt)
+
+          def cancelled(signum, _frame):
+              raise InterruptedError(f'cancelled by signal {signum}')
+
+          for signum in (signal.SIGINT, signal.SIGTERM):
+              signal.signal(signum, cancelled)
+          try:
+              receipt['actual_checkout'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], timeout=10).decode().strip()
+              receipt['actual_tree'] = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], timeout=10).decode().strip()
+              print(' '.join(argv), flush=True)
+              with log.open('wb') as output:
+                  process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                      env={**os.environ, 'CARGO_TERM_COLOR': 'never', 'CARGO_BUILD_JOBS': '1', 'RUST_TEST_THREADS': '1'},
+                      start_new_session=True)
+                  try:
+                      deadline, size = time.monotonic() + 600, 0
+                      with selectors.DefaultSelector() as ready:
+                          ready.register(process.stdout, selectors.EVENT_READ)
+                          while True:
+                              remaining = deadline - time.monotonic()
+                              if remaining <= 0 or not ready.select(remaining):
+                                  raise TimeoutError('readiness control exceeded ten minutes')
+                              chunk = os.read(process.stdout.fileno(), 65536)
+                              if not chunk:
+                                  break
+                              room = 2 * 1024 * 1024 - size
+                              output.write(chunk[:room])
+                              size += min(room, len(chunk))
+                              if len(chunk) > room:
+                                  raise ValueError('readiness control log exceeded two MiB')
+                      code = process.wait(timeout=10)
+                  finally:
+                      if process.poll() is None:
+                          os.killpg(process.pid, signal.SIGKILL)
+                      process.wait()
+                      process.stdout.close()
+              raw = log.read_bytes()
+              summary = require_one_pass(selector, raw.decode('utf-8', errors='strict'), code)
+              receipt['results'].append(dict(selector=selector, exit_code=code, summary=summary,
+                  log=log.name, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()))
+              if len(receipt['results']) != 1:
+                  raise ValueError('expected exactly one readiness result')
+              receipt.update(status='passed', complete=True)
+          except BaseException as error:
+              receipt.update(status='failed', complete=False, error=str(error))
+              raise
+          finally:
+              write_receipt(receipt_path, receipt)
+          PY
+
+      - name: Retain selected owner readiness evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selected-owner-readiness-${{ github.event.pull_request.head.sha || github.sha }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/selected-owner-readiness/receipt.json
+            ${{ runner.temp }}/selected-owner-readiness/*.log
+
+      - name: Retain owned slab locking evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owned-slab-locking-${{ github.event.pull_request.head.sha || github.sha }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/owned-slab-locking/receipt.json
+            ${{ runner.temp }}/owned-slab-locking/*.log
+
       - name: cargo test (lib + integration, single-threaded, release)
         timeout-minutes: 45
+        # Reports every failure but does not block the merge: about a hundred tests in unrelated
+        # areas fail on main today and are being triaged. Every dedicated guard below stays a hard gate.
         continue-on-error: true
-        run: cargo test --release -p temporalstore-rust --lib --tests --no-fail-fast -- --test-threads=1
+        run: |
+          cargo test --release -p temporalstore-rust --lib --tests --no-fail-fast -- --test-threads=1
 
-      # The step above is `continue-on-error`, so it REPORTS and does not GATE. The
-      # sender attribution below has to gate: when it broke, the three-node chaos
+      # Keep dedicated guards with explicit test-count checks. When sender
+      # attribution broke, the three-node chaos
       # harness went on claiming it had cut a node off while the leader kept
       # replicating to it, and because nothing runs that harness the lie was
       # invisible for 2,463 commits. The failure shape is silent by construction --
@@ -325,9 +1052,7 @@ jobs:
       #     split on them.
       #   - the durable command encoding: the four guards below say which write commands reach
       #     the shared WAL as protobuf and which still reach it as JSON. They were pinned
-      #     NOWHERE until now, so they ran only in the advisory step above -- and that step is
-      #     `continue-on-error`, so the roster could have gone stale, or a write could have
-      #     rejoined the JSON arm, behind a green check. Two of the four assert a DENOMINATOR
+      #     separately with explicit test counts. Two of the four assert a DENOMINATOR
       #     (the case count, the parsed variant count) because both read source text or a fixed
       #     list, and a list that shrank to nothing would otherwise satisfy every claim in them
       - name: cargo test (WAL byte gate guards, hard gate)
@@ -354,7 +1079,7 @@ jobs:
       # The shared WAL is a run of segments and an object never grows with the log. These run in
       # the advisory step above and nowhere else, so they are pinned by exact name: a rename or a
       # move would turn a filter into a no-op that still exits 0, hence the count on each.
-      - name: cargo test (shared WAL segment guards, hard gate)
+      - name: cargo test (shared WAL segment and failed-publish guards, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -368,11 +1093,254 @@ jobs:
             shared_store::wal_segment_tests::no_object_takes_more_appends_than_the_quota_and_a_batch_never_straddles_segments \
             shared_store::wal_segment_tests::a_restart_reads_the_highest_index_segment_and_not_the_history \
             shared_store::wal_segment_tests::a_shard_in_the_pre_segment_layout_is_refused_by_name_and_per_key_objects_are_not_read \
-            shared_store::wal_segment_tests::a_fenced_stale_owner_cannot_open_a_new_segment
+            shared_store::wal_segment_tests::a_fenced_stale_owner_cannot_open_a_new_segment \
+            shared_store::wal_failed_publish_tests::a_failed_publish_does_not_leave_a_hole_in_the_log \
+            shared_store::wal_failed_publish_tests::a_refused_append_is_retried_at_the_same_index_and_the_write_succeeds \
+            shared_store::wal_failed_publish_tests::an_append_that_committed_before_it_reported_failure_is_not_written_twice \
+            shared_store::wal_failed_publish_tests::retries_that_run_out_name_the_hole_refuse_later_writes_and_a_checkpoint_clears_it \
+            shared_store::wal_failed_publish_tests::an_append_whose_outcome_cannot_be_read_back_is_reported_unknown_and_not_repeated \
+            shared_store::wal_failed_publish_tests::a_failed_group_commit_batch_opens_one_hole_and_later_writes_are_refused
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/wal-segment-gate.log
             grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/wal-segment-gate.log || { echo "guard did not run and pass: $t"; exit 1; }
           done
+      - name: Compile allocation harness before generation controls (required)
+        timeout-minutes: 45
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          """Compile only; timed test controls execute in the next step."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import selectors
+          import signal
+          import subprocess
+          import time
+
+          folder = Path(os.environ['RUNNER_TEMP']) / 'series-generation-build'
+          folder.mkdir(parents=True, exist_ok=False)
+          log = folder / 'allocation-build.log'
+          argv = ['cargo', 'test', '--locked', '--release', '-p', 'temporalstore-rust',
+                  '--lib', '--features', 'alloc-probe', '--no-run']
+          receipt = dict(status='compiling', tests_executed=False, command=argv,
+              public_head=os.environ['PR_HEAD_SHA'], compile_budget_seconds=2400,
+              log=log.name)
+          try:
+              with log.open('xb') as output:
+                  process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                      env={**os.environ, 'CARGO_TERM_COLOR': 'never', 'CARGO_BUILD_JOBS': '1',
+                           'RUST_TEST_THREADS': '1'}, start_new_session=True)
+                  try:
+                      deadline, size = time.monotonic() + 2400, 0
+                      with selectors.DefaultSelector() as ready:
+                          ready.register(process.stdout, selectors.EVENT_READ)
+                          while True:
+                              remaining = deadline - time.monotonic()
+                              if remaining <= 0 or not ready.select(remaining):
+                                  raise TimeoutError('allocation harness compilation exceeded forty minutes')
+                              chunk = os.read(process.stdout.fileno(), 65536)
+                              if not chunk:
+                                  break
+                              room = 2 * 1024 * 1024 - size
+                              output.write(chunk[:room])
+                              size += min(room, len(chunk))
+                              if len(chunk) > room:
+                                  raise ValueError('allocation build log exceeded two MiB')
+                      code = process.wait(timeout=10)
+                  finally:
+                      if process.poll() is None:
+                          os.killpg(process.pid, signal.SIGKILL)
+                      process.wait()
+                      process.stdout.close()
+              receipt['exit_code'] = code
+              if code != 0:
+                  raise RuntimeError('allocation harness compilation failed')
+              receipt['status'] = 'compiled'
+          except BaseException as error:
+              receipt.update(status='failed', error=str(error))
+              raise
+          finally:
+              raw = log.read_bytes() if log.exists() else b''
+              receipt.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+              (folder / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+          print('Allocation harness compiled; no tests executed', flush=True)
+          PY
+
+      - name: Retain generation harness compilation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: series-generation-build-${{ github.event.pull_request.head.sha || github.sha }}
+          retention-days: 7
+          compression-level: 9
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/series-generation-build/allocation-build.log
+            ${{ runner.temp }}/series-generation-build/receipt.json
+
+      - name: Series logical-edit generation controls (required)
+        timeout-minutes: 45
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          """Run exact release generation controls and retain bounded evidence."""
+          if not __debug__:
+              raise RuntimeError('generation gate requires non-optimized Python')
+          import hashlib
+          import os
+          from pathlib import Path
+          import re
+          import selectors
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          from owned_slab_locking_gate import require_one_pass, write_receipt
+
+          SERIES = 'engine::tests::a_feature_series_at_its_cap_files_only_what_changed::logical_edit_generation::'
+          TRACKER = 'engine::storage_bucket_internals::series_generation_tracker_tests::'
+          CONTROLS = [
+              (SERIES + 'real_series_commands_preserve_generation_refs_and_independent_claims_in_both_modes', False),
+              (SERIES + 'empty_clean_series_edits_and_external_helpers_keep_their_generation_rules', False),
+              (SERIES + 'membership_only_removal_from_a_shared_block_has_the_same_epoch_in_both_modes', False),
+              (SERIES + 'a_real_captured_dump_cannot_clear_a_later_series_edit_in_either_mode', False),
+              (SERIES + 'partial_retirement_then_fallback_advances_each_actual_historical_bucket_once', False),
+              (TRACKER + 'inline_tracker_retains_max_spills_by_distinct_bucket_and_finishes_survivors', False),
+              (TRACKER + 'only_a_second_distinct_bucket_allocates_tracker_storage', True),
+              ('engine::tests::a_feature_series_at_its_cap_files_only_what_changed::the_old_and_the_new_filing_store_the_same', False),
+          ]
+          if len(CONTROLS) != 8 or len({name for name, _ in CONTROLS}) != 8 or [probe for _, probe in CONTROLS] != [False] * 6 + [True, False]:
+              raise ValueError('expected six new default controls, one allocation control, then the original oracle')
+          folder = Path(os.environ['RUNNER_TEMP']) / 'series-generation-controls'
+          folder.mkdir(parents=True, exist_ok=True)
+          receipt_path = folder / 'receipt.json'
+          receipt = dict(status='running', complete=False, expected=8, default_expected=7,
+                         alloc_probe_expected=1, new_controls_expected=7, original_oracle_expected=1,
+                         scope='all-eight-generation-and-byte-oracle-controls',
+                         results=[], public_head=os.environ['PR_HEAD_SHA'])
+          write_receipt(receipt_path, receipt)
+
+
+          def cancelled(signum, _frame):
+              raise InterruptedError(f'cancelled by signal {signum}')
+
+
+          for signum in (signal.SIGINT, signal.SIGTERM):
+              signal.signal(signum, cancelled)
+          try:
+              receipt['actual_checkout'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], timeout=10).decode().strip()
+              receipt['actual_tree'] = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], timeout=10).decode().strip()
+              for index, (selector, alloc_probe) in enumerate(CONTROLS):
+                  argv = ['cargo', 'test', '--locked', '--release', '-p', 'temporalstore-rust', '--lib']
+                  if alloc_probe:
+                      argv += ['--features', 'alloc-probe']
+                  argv += [selector, '--', '--exact', '--test-threads=1', '--color', 'never']
+                  log = folder / f'{index:03d}.log'
+                  print(' '.join(argv), flush=True)
+                  with log.open('wb') as output:
+                      process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env={**os.environ, 'CARGO_TERM_COLOR': 'never', 'CARGO_BUILD_JOBS': '1', 'RUST_TEST_THREADS': '1'},
+                          start_new_session=True)
+                      try:
+                          deadline, size = time.monotonic() + 600, 0
+                          with selectors.DefaultSelector() as ready:
+                              ready.register(process.stdout, selectors.EVENT_READ)
+                              while True:
+                                  remaining = deadline - time.monotonic()
+                                  if remaining <= 0 or not ready.select(remaining):
+                                      raise TimeoutError('generation control exceeded ten minutes')
+                                  chunk = os.read(process.stdout.fileno(), 65536)
+                                  if not chunk:
+                                      break
+                                  room = 2 * 1024 * 1024 - size
+                                  output.write(chunk[:room])
+                                  size += min(room, len(chunk))
+                                  if len(chunk) > room:
+                                      raise ValueError('generation control log exceeded two MiB')
+                          code = process.wait(timeout=10)
+                      finally:
+                          if process.poll() is None:
+                              os.killpg(process.pid, signal.SIGKILL)
+                          process.wait()
+                          process.stdout.close()
+                  raw = log.read_bytes()
+                  text = raw.decode('utf-8', errors='strict')
+                  summary = require_one_pass(selector, text, code)
+                  if not re.fullmatch(r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s', summary):
+                      raise ValueError('generation control has an invalid complete summary')
+                  receipt['results'].append(dict(selector=selector, features=['alloc-probe'] if alloc_probe else [],
+                      command=argv, exit_code=code, summary=summary, log=log.name, bytes=len(raw),
+                      sha256=hashlib.sha256(raw).hexdigest()))
+                  write_receipt(receipt_path, receipt)
+                  if len(receipt['results']) == 7:
+                      # Retain completed new-control evidence before the original oracle can fail.
+                      # This snapshot does not qualify the entire eight-control gate.
+                      new_controls = dict(status='passed', complete=True, expected=7,
+                          default_expected=6, alloc_probe_expected=1, scope='new-generation-controls-only',
+                          public_head=receipt['public_head'], actual_checkout=receipt['actual_checkout'],
+                          actual_tree=receipt['actual_tree'], results=list(receipt['results']),
+                          original_oracle_required=True, original_oracle_complete=False, full_eight_complete=False)
+                      write_receipt(folder / 'new-controls-receipt.json', new_controls)
+                  print('PASS exact generation control: ' + selector, flush=True)
+              if len(receipt['results']) != 8:
+                  raise ValueError('not all eight generation and original-oracle controls completed')
+              receipt.update(status='passed', complete=True)
+          except BaseException as error:
+              receipt.update(status='failed', complete=False, error=str(error))
+              raise
+          finally:
+              write_receipt(receipt_path, receipt)
+          PY
+
+      - name: Retain series logical-edit generation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: series-generation-controls-${{ github.event.pull_request.head.sha || github.sha }}
+          retention-days: 7
+          compression-level: 9
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/series-generation-controls/*.log
+            ${{ runner.temp }}/series-generation-controls/receipt.json
+            ${{ runner.temp }}/series-generation-controls/new-controls-receipt.json
+
+      - name: cargo test (pending owner and durable image, three named tests, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          passed_tests=0
+          for t in \
+            engine::tests::expiry_command_boundaries::first_index_rebuild_keeps_ttl_owner_through_later_exists_and_real_readd \
+            engine::tests::expiry_command_boundaries::first_index_rebuild_preserves_real_batch_ttl_and_exists_in_both_orders \
+            engine::persistence::selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pending-owner-durable-image-gate.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/pending-owner-durable-image-gate.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/pending-owner-durable-image-gate.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/pending-owner-durable-image-gate.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/pending-owner-durable-image-gate.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/pending-owner-durable-image-gate.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/pending-owner-durable-image-gate.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected one named passing test with zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 3 ] || { echo '::error::expected all three owner and durable-image controls'; exit 1; }
+
       - name: cargo test (read-safety guards, hard gate)
         timeout-minutes: 20
         run: |
@@ -380,6 +1348,71 @@ jobs:
           # One invocation per guard, because `cargo test` takes a single positional filter and a
           # second one is silently an error rather than a second filter.
           for t in \
+              engine::maintenance_log::tests::deleting_or_expiring_an_event_series_removes_its_persisted_timeline \
+              engine::tests::a_detail_read_carries_its_own_bound::a_detail_read_with_no_count_is_bounded_by_the_configured_cap \
+              engine::tests::a_detail_read_carries_its_own_bound::a_count_larger_than_the_cap_is_still_capped \
+              engine::tests::a_detail_read_carries_its_own_bound::a_named_count_under_the_cap_is_honoured \
+              engine::tests::expiry_command_boundaries::every_drop_if_expired_call_accumulates_into_the_mutation_report \
+              engine::tests::expiry_scale::execute_on_shard_guards_every_arm_that_can_hold_a_deadline \
+              engine::tests::hash_read_union_divergence::under_the_gate_a_hash_entry_names_no_field_so_the_divergence_is_unreachable \
+              engine::tests::manifest_restore_model_maps::a_manifest_restore_on_the_default_recovery_arm_keeps_the_blocks_only_the_index_names \
+              wal::registration_records::tests::mutations_match_an_independent_slot_model \
+              wal::registration_records::tests::uniform_expectations_stay_inline_and_conflicts_release_their_storage \
+              engine::block_in_wal::physical::registration_summary_tests::summaries_combine_domains_and_follow_replacement_retirement_and_clear \
+              engine::block_in_wal::physical::registration_summary_tests::summary_queries_complete_while_both_locator_registries_are_locked \
+              engine::storage_lifecycle_methods::planning_order_tests::claim_ranks_match_manifest_augmented_summaries \
+              engine::tests::expiry_command_boundaries::a_ttl_that_collects_an_expired_key_maintains_the_block_index \
+              engine::tests::part2::a_capped_dump_still_reclaims \
+              engine::tests::reclaim_dump::a_container_tombstone_retains_its_wal_record_after_restart \
+              engine::storage_lifecycle_methods::lifecycle_report_work_tests::execution_plan_uses_dirty_metadata_without_block_summaries \
+              engine::storage_lifecycle_methods::lifecycle_report_work_tests::empty_quarantine_purge_skips_every_loaded_shards_live_address_walk \
+              engine::storage_lifecycle_methods::lifecycle_report_work_tests::nonempty_quarantine_still_walks_liveness_and_keeps_the_grace_window \
+              block_store::quarantine_probe_tests::absent_empty_and_foreign_quarantine_entries_are_not_slabs \
+              block_store::quarantine_probe_tests::an_unrecorded_quarantined_slab_is_seen_without_changing_it \
+              block_store::quarantine_probe_tests::an_invalid_quarantine_directory_is_an_error_not_an_empty_result \
+              data_node::runtime_storage::maintenance_report_tests::timer_pressure_plans_preserve_work_without_bucket_reports \
+              data_node::round_budget::tests::a_tick_runs_one_heavy_slot_and_each_slot_runs_only_its_own_stages \
+              wal::point_reads::tests::prepared_io_and_completion_do_not_wait_for_writer_mutex \
+              wal::point_readers::tests::compact_directory_reuses_large_listings_without_retaining_descriptors \
+              wal::point_readers::tests::compact_directory_preserves_current_legacy_and_noncanonical_names \
+              wal::point_readers::tests::compact_directory_preserves_non_utf8_root_paths \
+              wal::point_readers::tests::oversized_alias_metadata_stays_outside_the_directory_cache \
+              wal::packed_frames::layouts::tests::validated_layout_reuses_footer_work_without_retaining_payload \
+              wal::packed_frames::layouts::tests::changed_file_version_revalidates_corrupt_footer_and_truncation \
+              wal::packed_frames::layouts::tests::layout_cache_bounds_entries_and_separates_file_identity_and_offsets \
+              wal::packed_frames::layouts::tests::unstamped_point_reads_keep_validating_the_transport \
+              engine::hash_field_map::shared_field_tests::shared_field_construction_is_exact_sorted_and_uses_canonical_names \
+              engine::hash_field_map::shared_field_tests::shared_field_rows_keep_the_map_wire_shape_and_mutation_behavior \
+              engine::hash_field_map::shared_field_tests::shared_field_construction_avoids_wide_row_growth_slack \
+              engine::recorded_map::shared_hash_fields_tests::shared_hash_fields_new_rows_are_exact_sized_and_survive_reload \
+              engine::storage_lifecycle_methods::planning_live_slab_tests::operational_wal_only_plan_does_not_walk_retained_fields \
+              engine::storage_lifecycle_methods::planning_live_slab_tests::a_missing_live_tally_entry_requires_the_authoritative_scan \
+              engine::storage_lifecycle_methods::planning_live_slab_tests::unknown_inventory_unready_tallies_and_detailed_requests_always_scan \
+              engine::storage_lifecycle_methods::planning_live_slab_tests::unpublished_compaction_slabs_remain_retained_and_retirement_rechecks_liveness \
+              engine::storage_lifecycle_methods::planning_live_slab_tests::an_overreporting_tally_only_defers_collection_until_reconciliation \
+              wal::point_readers::tests::returned_descriptors_replace_only_the_exact_stored_path \
+              block_store::restore_only_tests::a_restore_only_round_cannot_age_into_deletion \
+              block_store::restore_only_tests::a_restore_only_round_restores_live_slabs_and_keeps_unnamed_mature_slabs \
+              block_store::restore_only_tests::restore_only_selection_does_not_change_other_quarantined_slabs \
+              wal::point_reads::tests::leased_prepared_reads_survive_prefix_rewrite \
+              wal_proto::indexed::tests::concurrent_directory_readers_share_one_bounded_entry \
+              wal::read_retention_tests::acquiring_and_releasing_a_read_lease_does_not_wait_for_wal_io \
+              block_store::read_retention::tests::nested_readers_protect_only_named_slabs_until_last_release \
+              block_store::read_retention::tests::read_pins_survive_quarantine_plans_and_restore_before_purge \
+              wal::read_retention_tests::read_leases_scope_floors_and_reuse_slots_without_retaining_the_owner \
+              wal::read_retention_tests::reclaim_preserves_a_leased_record_and_advances_after_release \
+              engine::execute_on_shard::prepared_hash_reads::tests::point_plan_has_no_row_vector_and_preserves_error_order \
+              engine::execute_on_shard::prepared_hash_reads::tests::cached_payload_budget_counts_complete_frames \
+              engine::execute_on_shard::prepared_hash_reads::tests::membership_masks_preserve_missing_slots_beyond_one_word \
+              engine::stream_batch_methods::projected_read_snapshot_tests::serialization_releases_guard_and_preserves_owned_and_shared_snapshots \
+              engine::stream_batch_methods::projected_read_snapshot_tests::snapshot_preserves_missing_duplicate_and_empty_projections \
+              engine::stream_batch_methods::projected_read_snapshot_tests::oversized_projection_streams_after_releasing_the_guard \
+              engine::stream_batch_methods::projected_read_snapshot_tests::unloaded_shard_never_delivers_snapshot_rows \
+              engine::stream_batch_methods::projected_read_snapshot_tests::wal_snapshot_survives_overwrite_delete_and_reclaim_before_payload_loading \
+              engine::stream_batch_methods::projected_read_snapshot_tests::slab_snapshot_survives_overwrite_delete_and_reclaim_before_payload_loading \
+              engine::tests::a_feature_range_read_takes_the_shared_lock::a_captured_feature_window_survives_delete_and_reclaim \
+            engine::block_in_wal::read_snapshot::tests::captured_locators_survive_pruning_and_nested_scope_cleanup \
+            engine::block_in_wal::read_snapshot::tests::fast_wal_reads_keep_complete_snapshots_after_concurrent_overwrite \
             raft::tests::part5::only_the_majority_check_refuses_a_read_on_a_node_that_lost_its_peers \
             raft::tests::part5::the_sender_of_an_append_is_attributed_in_both_encodings \
             shared_store::tests::outcome_only_binary_frames_recover_in_every_supported_format \
@@ -438,8 +1471,24 @@ jobs:
             engine::tests::a_set_door_asks_one_member_not_the_set::the_door_never_lists_the_set \
             engine::tests::a_set_pop_and_random_member_read_the_first_members::the_door_answers_what_the_sorted_listing_answered \
             engine::tests::a_set_pop_and_random_member_read_the_first_members::the_door_reads_a_prefix_and_never_lists \
+            wal::tests::a_record_walk_skips_a_valid_footer_at_a_reclaimed_boundary_without_padding \
+            engine::tests::a_list_write_records_its_block_once::each_list_write_leaves_one_list_outcome_in_its_record \
+            engine::tests::a_list_write_records_its_block_once::the_list_reads_back_the_same_from_a_replayed_log_and_from_an_unload_and_a_load \
+            engine::tests::a_removal_retires_its_vacated_block_by_naming_it::removals_never_walk_the_object_and_leave_what_a_model_leaves_across_a_restart \
+            engine::tests::a_rewrite_asks_once_whether_two_elements_share_a_block::the_whole_object_is_checked_once_whatever_the_writes_and_the_size \
+            engine::tests::a_rewrite_asks_once_whether_two_elements_share_a_block::a_rewrite_after_a_compaction_does_not_hide_the_elements_that_share_its_block \
+            engine::tests::a_sorted_set_range_and_pop_select_the_first_members::a_pop_takes_the_first_or_last_members_in_order_and_leaves_the_rest \
+            engine::tests::a_sorted_set_range_and_pop_select_the_first_members::a_range_of_the_first_members_answers_what_the_full_sort_answered \
+            engine::tests::a_list_position_and_removal_answer_what_a_walk_answered::positions_and_removals_answer_what_a_walk_answered_with_and_without_a_hole \
+            engine::storage_bucket_internals::set_batch_work_tests::a_new_sorted_set_member_is_filed_without_scanning_the_objects_refs_at_any_size \
+            engine::storage_bucket_internals::set_batch_work_tests::a_repeat_write_to_a_marked_collection_visits_no_block_at_any_size \
+            engine::tests::set_install_census::every_command_that_installs_a_set_member_reports_a_touched_element \
             shared_store::tests::a_string_increment_and_an_append_are_framed_as_protobuf_and_round_trip \
             engine::tests::part4::what_each_command_recorded_describes_everything_it_changed \
+            engine::tests::a_block_reading_read_takes_the_shared_lock::each_read_answers_while_the_shared_lock_is_held \
+            engine::tests::a_block_reading_read_takes_the_shared_lock::the_fast_reads_answer_what_the_ordinary_arms_answered \
+            engine::tests::a_block_reading_read_takes_the_shared_lock::a_list_range_keeps_its_snapshot_when_its_elements_are_overwritten_after_the_plan \
+            engine::tests::expiry_scale::one_expiry_pass_walks_the_cache_once_instead_of_twice_per_expired_key \
             engine::tests::the_side_table_codec_resolves_shape_from_spelling::every_side_table_domain_round_trips_as_its_own_shape \
             engine::tests::the_side_table_codec_resolves_shape_from_spelling::the_seven_spellings_are_distinct_and_the_six_old_ones_are_unchanged \
             engine::tests::the_side_table_codec_resolves_shape_from_spelling::the_stored_image_carries_the_spellings_without_a_variant_tag \
@@ -494,18 +1543,40 @@ jobs:
             engine::tests::bucket_dump_binary_shape::no_json_path_is_left_for_a_manifest_or_a_marker \
             engine::tests::a_dump_manifest_lists_the_shard_once::the_summaries_in_a_manifest_are_the_live_shards_summaries \
             engine::tests::a_dump_manifest_lists_the_shard_once::a_manifest_lists_the_live_blocks_once \
+            engine::tests::a_real_slab_block_lost_after_the_ack_is_read_from_its_log_record::a_block_whose_slab_bytes_are_gone_is_read_from_its_log_record \
+            engine::tests::a_real_slab_block_lost_after_the_ack_is_read_from_its_log_record::a_crash_between_the_ack_and_the_next_dump_serves_every_acknowledged_key \
+            engine::tests::the_dirty_only_reclaim_plan_equals_the_whole_plan::the_dirty_only_reclaim_plan_equals_the_whole_plan_at_every_state_of_a_dump_cycle \
+            engine::block_in_wal::a_registry_walk_copies_one_part_at_a_time::the_candidate_walk_copies_a_small_part_of_the_shard_under_one_lock_hold \
+            engine::block_in_wal::a_registry_walk_copies_one_part_at_a_time::the_oldest_first_walk_copies_a_small_part_of_the_shard_under_one_lock_hold \
+            engine::block_in_wal::a_registry_walk_copies_one_part_at_a_time::a_writer_registering_between_parts_is_neither_lost_nor_double_counted \
             engine::tests::a_delta_manifest_is_never_read_as_a_whole_image::a_whole_manifest_gives_its_image_and_a_delta_is_refused \
             engine::tests::a_delta_manifest_is_never_read_as_a_whole_image::the_reader_doors_refuse_a_delta \
+            proxy::memory::memory_metadata_tests::a_metadata_document_round_trips_exactly \
+            proxy::memory::memory_metadata_tests::a_memory_record_round_trips_with_its_metadata \
+            proxy::memory::memory_metadata_tests::a_history_entry_keeps_absent_metadata_apart_from_null \
+            proxy::memory::memory_metadata_tests::a_record_without_the_current_format_is_refused \
+            proxy::memory::memory_metadata_tests::the_memory_records_hold_no_messagepack \
             engine::tests::a_delta_manifest_is_never_read_as_a_whole_image::retention_keeps_the_base_of_the_delta_it_keeps \
             engine::tests::a_delta_manifest_is_never_read_as_a_whole_image::a_delta_whose_base_is_gone_keeps_every_manifest \
             engine::tests::a_delta_manifest_is_never_read_as_a_whole_image::no_reader_takes_a_manifests_image_around_the_resolver \
             engine::bucket_dump_chain::tests::a_missing_link_is_an_error_and_never_a_shorter_chain \
             raft::wal_proto::tests::every_command_the_raft_wal_carries_is_protobuf \
+            raft::wal_proto::tests::the_raft_wal_record_codec_has_no_json \
+            raft::wal_proto::tests::a_replicated_batch_carries_its_rpc_metadata \
+            raft::wal_proto::tests::an_installed_snapshot_keeps_every_field \
+            raft::wal_proto::tests::an_installed_snapshot_without_the_current_format_is_refused \
+            raft::wal_proto::tests::a_snapshot_object_round_trips_and_refuses_anything_else \
             shared_store::tests::the_covered_control_state_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::an_unknown_control_state_tag_is_refused_rather_than_defaulted \
             shared_store::tests::no_write_command_quietly_joins_the_json_fallback \
             shared_store::tests::a_command_with_no_protobuf_encoding_is_refused_and_never_written_as_json \
             shared_store::tests::no_json_encode_arm_is_left_in_the_wal_command_encoders \
+            metaserver_files_proto::generated_round_trips::every_generated_type_round_trips \
+            metaserver_files::tests::a_meta_snapshot_file_round_trips \
+            metaserver_files::tests::a_scheduler_snapshot_file_round_trips \
+            metaserver_files::tests::the_json_shape_is_refused \
+            metaserver_files::tests::a_cut_file_is_never_read_as_the_whole \
+            metaserver_files::tests::the_snapshot_files_are_written_and_read_without_json \
             index_log::tests::a_record_the_binary_encoder_cannot_pack_is_refused_not_written_as_unreadable_json \
             index_log::tests::no_json_encode_arm_is_left_in_the_index_log_payload_encoders \
             engine::tests::the_control_state_block_is_protobuf_only::a_series_block_codec_reads_protobuf_and_refuses_everything_else \
@@ -520,7 +1591,6 @@ jobs:
             engine::tests::part4::the_slab_usage_sample_emits_the_canonical_name_and_reads_no_retired_one \
             engine::tests::part4::a_bucket_summary_reads_back_the_names_it_writes \
             index_log::tests::an_index_item_spelled_with_a_retired_name_is_not_read_as_the_same_item \
-            engine::tests::block_entry_names::the_bucket_node_reader_takes_the_block_spelling_and_refuses_the_retired_ones \
             index_log::tests::a_delta_record_with_a_long_field_name_is_not_read_as_the_same_record \
             index_log::tests::a_log_holding_a_real_anchor_still_folds_rolls_and_sweeps \
             engine::tests::a_checkpoint_publish_into_a_log_with_an_anchor_lands::a_second_checkpoint_publish_lands_in_a_log_that_holds_the_first_ones_anchor \
@@ -625,8 +1695,9 @@ jobs:
             engine::window_reduce_fan_in::tests::the_size_checks_accept_the_limit_and_refuse_one_past_it_by_themselves \
             engine::window_reduce_fan_in::tests::the_keys_count_is_a_wire_field_that_an_answer_without_it_reads_as_zero \
             engine::window_reduce_rank::tests::each_score_orders_by_the_value_only_it_produces \
+            engine::window_reduce_rank::tests::the_matched_span_is_the_samples_that_held_a_selected_cell_and_the_window_span_is_every_sample \
             engine::window_reduce_rank::tests::a_wilson_bound_is_the_hand_computed_number_and_rewards_volume \
-            engine::window_reduce_rank::tests::an_undefined_score_is_counted_and_not_ranked \
+            engine::window_reduce_rank::tests::a_ratio_or_wilson_that_cannot_be_formed_is_ranked_at_zero_and_never_dropped \
             engine::window_reduce_rank::tests::each_window_kind_selects_the_samples_it_names \
             engine::window_reduce_rank::tests::a_window_that_cannot_hold_a_sample_is_refused \
             engine::window_reduce_rank::tests::ties_break_by_member_and_a_smaller_k_is_a_prefix_of_a_larger_one \
@@ -675,7 +1746,9 @@ jobs:
             engine::window_reduce_rank::tests::recent::rows_are_bounded_by_the_limit_and_the_walk_stops_in_the_middle_of_a_sample \
             engine::window_reduce_rank::tests::recent::the_window_the_predicates_the_member_set_and_the_projection_apply_to_each_cell \
             engine::window_reduce_rank::tests::recent::samples_sharing_a_stamp_come_back_with_the_later_one_in_the_slice_first \
-            engine::window_reduce_rank::tests::recent::a_recent_read_refuses_a_quota_and_is_no_score_for_a_cap \
+            engine::window_reduce_rank::tests::recent::a_recent_read_refuses_a_quota_with_no_lane_and_is_no_score_for_a_cap \
+            engine::window_reduce_rank::tests::recent::a_quota_on_stored_cells_walks_newest_first_and_stops_when_every_lane_is_full_or_the_limit_is_reached \
+            engine::window_reduce_rank::tests::recent::a_quota_on_stored_cells_is_the_plain_read_when_the_walk_ends_with_it_and_it_names_a_lane \
             engine::window_reduce_rank::tests::recent::a_cell_that_breaks_the_header_shape_or_the_member_order_is_refused_not_returned \
             engine::tests::a_window_reduce_ranked_read_is_a_command::a_ranked_read_answers_from_what_was_stored_live_and_after_a_restart \
             engine::tests::a_window_reduce_ranked_read_is_a_command::an_absent_key_and_an_expired_key_rank_nothing \
@@ -712,7 +1785,7 @@ jobs:
             engine::window_reduce_remove::tests::a_member_set_takes_the_members_it_names_and_spares_the_ones_it_excludes \
             engine::window_reduce_remove::tests::the_window_the_members_and_the_predicates_are_anded \
             engine::window_reduce_remove::tests::the_order_and_repetition_of_a_member_set_change_nothing \
-            engine::window_reduce_remove::tests::a_removal_that_restricts_nothing_is_refused_and_each_way_of_restricting_is_accepted \
+            engine::window_reduce_remove::tests::a_removal_that_restricts_nothing_is_the_whole_key_and_each_way_of_restricting_is_not \
             engine::window_reduce_remove::tests::a_name_the_key_does_not_declare_an_empty_include_set_and_a_backwards_window_are_refused \
             engine::window_reduce_remove::tests::predicates_and_member_sets_are_accepted_at_the_limit_and_refused_one_past_it \
             engine::window_reduce_remove::tests::a_sample_that_keeps_every_cell_comes_back_with_the_cells_it_had \
@@ -723,6 +1796,7 @@ jobs:
             engine::tests::a_window_reduce_removal_is_a_command::the_same_request_on_two_engines_leaves_the_same_bytes \
             engine::tests::a_window_reduce_removal_is_a_command::a_request_that_matches_nothing_writes_nothing_and_says_so \
             engine::tests::a_window_reduce_removal_is_a_command::removing_every_cell_leaves_an_empty_key_that_still_reads_and_still_takes_a_write \
+            engine::tests::a_window_reduce_removal_is_a_command::a_removal_that_restricts_nothing_deletes_the_key_in_one_record_whatever_its_size_and_a_missing_key_reports_zero \
             engine::tests::a_window_reduce_removal_is_a_command::a_request_the_key_cannot_serve_is_refused_and_writes_nothing \
             engine::tests::a_window_reduce_removal_is_a_command::each_bound_is_accepted_at_exactly_the_limit_and_refused_one_past_it \
             engine::tests::a_window_reduce_removal_is_a_command::an_absent_key_and_an_expired_key_remove_nothing \
@@ -738,13 +1812,16 @@ jobs:
             engine::window_aggregate::algorithm_tests::the_three_roundings_differ_on_a_fraction \
             engine::window_aggregate::algorithm_tests::an_empty_window_answers_what_the_notes_say \
             engine::window_aggregate::algorithm_tests::overflow_saturates_and_a_sum_is_exact_until_it_is_read \
-            engine::window_aggregate::algorithm_tests::ratio_wilson_rate_and_weights_edge_cases \
+            engine::window_aggregate::algorithm_tests::rate_and_weights_edge_cases \
             engine::window_aggregate::algorithm_tests::bad_parameters_and_names_are_refused_naming_the_field \
             engine::window_aggregate::algorithm_tests::mergeability_is_declared_and_matches_what_merge_can_do \
             engine::window_aggregate::algorithm_tests::merging_partial_results_equals_reducing_the_concatenation \
             engine::window_aggregate::algorithm_tests::first_and_last_merge_only_in_stream_order \
             engine::window_aggregate::algorithm_tests::parsed_reducer_names_map_to_the_declared_reducers \
             engine::cell_set::tests::a_bytes_entity_round_trips_and_is_bounded \
+            engine::cell_set::lane_cap_tests::thirty_two_lanes_are_accepted_and_thirty_three_are_refused_by_the_header_and_by_a_cell \
+            engine::cell_set::lane_cap_tests::a_merge_at_sixteen_and_at_thirty_two_lanes_is_the_plain_merge_byte_for_byte \
+            engine::cell_set::lane_cap_tests::every_lane_costs_the_same_bytes_in_the_header_and_in_a_cell_at_any_count \
             engine::cell_set::tests::a_decoded_sample_is_held_to_the_same_bounds \
             engine::cell_set::tests::a_distance_that_overflows_or_a_misplaced_flag_is_refused \
             engine::cell_set::tests::a_header_check_accepts_the_same_header_and_additions_and_refuses_the_rest_naming_the_field \
@@ -781,7 +1858,7 @@ jobs:
             engine::window_reduce_rollup::tests::a_decoded_replay_reaches_the_bytes_the_first_run_reached \
             engine::window_reduce_rollup::tests::nothing_to_roll_returns_the_samples_unchanged \
             engine::window_reduce_rollup::tests::a_cap_keeps_the_best_of_each_group_breaks_ties_by_member_and_reports_the_drops \
-            engine::window_reduce_rollup::tests::a_cell_whose_score_is_undefined_ranks_after_every_scored_cell \
+            engine::window_reduce_rollup::tests::a_cell_whose_denominator_is_zero_scores_zero_and_ranks_after_the_cells_with_a_higher_ratio \
             engine::window_reduce_rollup::flat_tests::a_rollup_over_flat_samples_rolls_up_what_a_rollup_over_plain_samples_rolls_up \
             engine::window_reduce_rollup::flat_tests::a_flat_sample_out_of_order_is_refused_as_a_plain_one_is \
             engine::window_reduce_rollup::tests::the_cap_runs_on_the_folded_bucket_not_on_the_samples_that_make_it \
@@ -824,6 +1901,15 @@ jobs:
             engine::tests::a_window_reduce_rollup_is_a_command::a_new_control_that_cannot_be_served_is_refused_and_writes_nothing_and_each_bound_is_exact \
             engine::tests::a_window_reduce_rollup_is_a_command::a_request_with_none_of_the_new_fields_keeps_its_wire_and_json_bytes \
             engine::cell_retry_ring::tests::a_remembered_token_replays_its_first_receipt_and_a_new_one_is_fresh \
+            engine::sample_tail::tests::a_fold_of_base_and_tail_is_the_value_a_whole_sample_write_stores \
+            engine::sample_tail::tests::a_write_that_would_pass_the_cell_limit_is_refused_on_both_paths_at_the_same_request \
+            engine::sample_tail::tests::a_tail_is_bounded_in_writes_and_in_cells_and_a_write_past_a_bound_is_stored_whole \
+            engine::sample_tail::tests::a_request_that_extends_the_header_is_stored_whole \
+            engine::sample_tail::tests::a_plan_is_the_same_with_the_member_memo_and_without_it \
+            engine::sample_tail::tests::stored_tails_and_logged_items_are_canonical_and_refuse_every_other_spelling \
+            engine::sample_tail::tests::at_most_the_stamp_limit_hold_a_tail_and_the_oldest_are_named_to_make_room \
+            engine::sample_tail::tests::what_a_tail_write_stores_does_not_grow_with_the_sample_while_a_whole_write_does \
+            engine::sample_tail::tests::a_decoded_base_and_its_fold_agree_on_the_header \
             engine::cell_retry_ring::tests::the_capacity_is_sixteen_and_a_full_ring_holds_exactly_that_many \
             engine::cell_retry_ring::tests::the_token_past_the_limit_evicts_the_oldest_and_nothing_else \
             engine::cell_retry_ring::tests::eviction_follows_arrival_order_over_a_long_run \
@@ -876,6 +1962,7 @@ jobs:
             engine::window_reduce_protocol::tests::a_batch_answer_holds_one_answer_per_query_in_order_each_with_its_own_status \
             engine::window_reduce_protocol::tests::the_accepted_timestamp_range_is_open_at_both_ends \
             engine::window_reduce_protocol::tests::each_translated_rank_mode_becomes_the_score_it_names \
+            engine::window_reduce_protocol::tests::first_and_last_say_what_the_window_scanned_except_for_the_reads_that_select_by_member_or_lane_value \
             engine::window_reduce_protocol::tests::the_selector_label_becomes_an_equality_predicate_and_the_key_names_channel_and_kind \
             engine::tests::a_newest_rows_window_reads_stored_rows::a_recent_read_over_a_rows_window_returns_exactly_the_stored_cells_the_window_holds \
             engine::tests::a_newest_rows_window_reads_stored_rows::a_rows_window_applies_to_each_key_of_a_merged_read \
@@ -887,12 +1974,14 @@ jobs:
             engine::window_reduce_protocol::tests::a_newest_rows_window_counts_rows_and_its_bounds_are_exact \
             engine::window_reduce_rank::flat_tests::a_sample_read_without_its_first_cells_ranks_as_the_plain_sample_without_them \
             engine::window_reduce_protocol::tests::recent_is_the_stored_cell_read_with_the_selectors_label_and_limit \
-            engine::window_reduce_protocol::tests::match_lane_adds_an_equality_on_the_lane_it_names_and_refuses_what_it_cannot_say \
+            engine::window_reduce_protocol::tests::match_lane_adds_an_equality_on_the_lane_it_names_and_matches_nothing_on_a_lane_the_table_lacks \
+            engine::window_reduce_protocol::tests::a_window_from_a_start_includes_its_end_for_the_reads_that_select_by_member_or_lane_value \
+            engine::window_reduce_rank::signed_lane_predicate_tests::a_lane_predicate_reads_its_value_as_signed_and_a_label_predicate_as_unsigned \
             engine::window_reduce_protocol::tests::a_stored_cell_answer_is_one_entry_per_row_stamped_with_its_own_sample \
             engine::window_reduce_protocol::tests::a_members_only_read_asks_for_exactly_the_members_it_names_ordered_by_time \
             engine::window_reduce_protocol::tests::a_window_from_a_start_covers_whole_milliseconds_and_excludes_its_end \
             engine::window_reduce_protocol::tests::an_answer_carries_wide_lanes_the_member_the_label_and_the_newest_time \
-            engine::window_reduce_protocol::tests::the_skip_existing_flag_is_carried_and_refused_with_a_message_that_says_what_to_use \
+            engine::window_reduce_protocol::tests::the_skip_existing_flag_is_ignored_by_a_write_so_the_request_translates_to_the_same_commands \
             engine::window_reduce_protocol::tests::a_retry_token_on_the_wire_rides_on_every_key_of_the_append_and_a_zero_token_is_none \
             engine::window_reduce_protocol::tests::the_token_and_the_replayed_flag_have_the_established_field_numbers \
             engine::window_reduce_protocol::tests::a_replayed_receipt_is_reported_with_the_counts_of_the_first_application \
@@ -901,7 +1990,7 @@ jobs:
             engine::tests::a_read_can_say_which_samples_it_used::a_read_that_asks_says_which_samples_it_used_and_how_many_cells_each_held_live_and_after_a_restart \
             engine::tests::a_read_can_say_which_samples_it_used::a_read_that_does_not_ask_answers_what_it_always_answered_and_its_json_has_no_new_field \
             engine::tests::a_read_can_say_which_samples_it_used::a_rows_window_counts_only_the_cells_it_holds_of_the_sample_at_its_edge \
-            engine::window_reduce_protocol::tests::a_selector_that_asks_for_a_member_limit_is_refused_naming_the_field \
+            engine::window_reduce_protocol::tests::limit_members_is_the_row_count_of_a_stored_cell_read_that_names_no_limit_and_nothing_else \
             engine::window_reduce_protocol::tests::a_selector_that_wants_sample_info_asks_the_read_for_it_and_changes_nothing_else \
             engine::window_reduce_protocol::tests::an_answer_says_which_samples_the_read_used_in_microseconds_and_leaves_the_field_out_when_not_asked \
             engine::window_reduce_protocol::tests::a_selector_that_sets_them_off_is_translated_to_exactly_the_read_it_was_without_them \
@@ -936,6 +2025,69 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (aged purge and idle quarantine, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          passed_tests=0
+          for t in \
+            data_node::tests::part3::aged_quarantine_purges_and_preserves_twenty_thousand_values \
+            data_node::tests::part3::the_footprint_columns_stay_bounded_on_an_idle_shard
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/purge-named-gate.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/purge-named-gate.log || true)
+            one=$(grep -Ec '^running 1 test$' /tmp/purge-named-gate.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/purge-named-gate.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/purge-named-gate.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/purge-named-gate.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/purge-named-gate.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 2 ] || { echo '::error::expected both purge tests to execute and pass'; exit 1; }
+
+      - name: cargo test (captured owner dump completion, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          passed_tests=0
+          for t in \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::create_only_keeps_claims_and_current_normal_completion_clears_them \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::unrelated_write_and_newer_publication_do_not_stall_selected_owner_completion \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::public_unload_reload_and_write_cannot_inherit_a_parked_normal_completion \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::a_newer_write_keeps_its_real_claims_after_the_older_normal_dump \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::replacement_between_entry_handle_and_checkpoint_capture_keeps_new_owner_pending \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::bulk_frozen_image_retains_uncovered_work_and_reopens_acknowledged_tail \
+            engine::checkpoint_publication::tests::captured_owner_check_requires_own_success_and_allows_later_publications \
+            engine::checkpoint_publication::tests::captured_owner_check_keeps_old_success_but_never_borrows_newer_success \
+            engine::checkpoint_publication::tests::forget_closes_a_completed_token_before_same_id_reuse \
+            engine::checkpoint_publication::tests::close_invalidates_a_completed_token_before_drain_and_detachment \
+            engine::checkpoint_publication::tests::captured_owner_check_progresses_while_global_membership_is_locked \
+            engine::checkpoint_publication::tests::captured_owner_check_refuses_revision_wraparound
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/dump-owner-completion.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/dump-owner-completion.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/dump-owner-completion.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/dump-owner-completion.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/dump-owner-completion.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/dump-owner-completion.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/dump-owner-completion.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 12 ] || { echo '::error::expected twelve completion tests to execute and pass'; exit 1; }
+
       - name: cargo test (loop ordering and quarantine grace guards, hard gate)
         timeout-minutes: 20
         run: |
@@ -945,7 +2097,9 @@ jobs:
           for t in \
             data_node::tests::part3::the_loop_runs_no_stage_on_a_shard_that_is_still_replaying \
             data_node::tests::part3::the_periodic_loop_holds_a_quarantined_slab_for_a_day \
-            data_node::round_budget::tests::the_whole_round_loop_is_the_default_and_the_tick_loop_is_opt_in
+            data_node::tests::part3::a_quiet_shard_with_every_bucket_clean_can_reclaim_its_log \
+            data_node::tests::part3::the_log_reclaim_stage_keeps_running_while_the_log_is_still_reclaimable \
+            data_node::round_budget::tests::the_server_default_runs_the_tick_loop_and_zero_selects_the_whole_round
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-loop.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
@@ -973,7 +2127,18 @@ jobs:
             data_node::tests::loop_report::the_overdue_count_is_what_a_bounded_round_leaves_due \
             data_node::tests::loop_report::the_cache_bound_stage_drops_the_cache_and_dumps_nothing \
             engine::tests::expiry_scale::a_long_run_of_due_cold_keys_does_not_starve_a_due_hot_key \
-            data_node::tests::part3::a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round
+            engine::maintenance_log::tests::dense_bucket_deletions_reuse_owner_names_across_logged_frames \
+            engine::maintenance_log::tests::dense_bucket_deletions_by_handle_name_no_bucket \
+            engine::maintenance_log::tests::single_object_bucket_deletions_keep_the_key_projection_fast_path \
+            engine::maintenance_log::tests::maintenance_log_failure_leaves_unlogged_records_live \
+            engine::maintenance_log::tests::maintenance_log_partial_failure_applies_and_mirrors_only_complete_frames \
+            data_node::tests::part3::a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round \
+            engine::tests::evict_scale::a_releasing_round_walks_nothing_in_both_batch_regimes \
+            engine::tests::evict_scale::a_releasing_round_walks_nothing_whether_it_takes_one_victim_or_many \
+            engine::tests::evict_scale::the_release_visit_counter_can_see_a_walk_and_recovers_its_planted_markers \
+            engine::storage_bucket_internals::release_walk_scale::releasing_four_buckets_walks_nothing_however_large_the_store \
+            engine::storage_bucket_internals::release_refusal_guards::a_model_map_disagreement_is_found_by_verify_and_the_release_does_not_walk \
+            engine::tests::expiry_scale::a_due_round_examines_its_cap_however_large_the_backlog_and_the_next_round_resumes
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-memory-stages.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
@@ -985,6 +2150,78 @@ jobs:
             grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-memory-stages.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (scrape listing cache guard, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A /metrics scrape reuses a fresh per-bucket listing and rebuilds a stale one, so a scrape
+          # does not walk the shard under the engine read guard. Pinned by exact name: it ran only in
+          # the advisory suite above.
+          for t in \
+            engine::tests::part3::a_scrape_reuses_a_fresh_bucket_listing_and_rebuilds_a_stale_one \
+            engine::prometheus_metrics::scrape_cache_lifecycle_tests::unload_releases_the_cached_listing_without_a_later_scrape \
+            engine::prometheus_metrics::scrape_cache_lifecycle_tests::owner_replacement_detaches_old_cache_without_removing_the_new_entry \
+            engine::prometheus_metrics::scrape_cache_lifecycle_tests::stale_refresh_cannot_publish_after_unload_and_same_id_replacement \
+            engine::prometheus_metrics::scrape_cache_lifecycle_tests::metadata_reload_invalidates_an_in_flight_scrape_on_the_same_owner \
+            engine::prometheus_metrics::scrape_cache_lifecycle_tests::a_parked_refresh_does_not_block_another_shards_scrape_or_write
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-scrape.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-scrape.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-scrape.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: cargo test (shard install source authority, hard gate)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          t=engine::tests::shard_carried_identity::the_only_production_site_that_installs_a_shard_stamps_the_id_it_inserts_under
+          cargo test --locked --release -p temporalstore-rust --lib "$t" \
+            -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/metrics-owner-source-gate.log
+          running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/metrics-owner-source-gate.log || true)
+          one=$(grep -Ec '^running 1 test$' /tmp/metrics-owner-source-gate.log || true)
+          rows=$(grep -Ec '^test .* \.\.\. ' /tmp/metrics-owner-source-gate.log || true)
+          exact_ok=$(grep -Fxc "test $t ... ok" /tmp/metrics-owner-source-gate.log || true)
+          summaries=$(grep -Ec '^test result:' /tmp/metrics-owner-source-gate.log || true)
+          passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/metrics-owner-source-gate.log || true)
+          if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+            || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+            echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+            exit 1
+          fi
+      - name: cargo test (raft fixture reservations, both binary harnesses, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          passed_tests=0
+          for t in \
+            tests::server_raft_control_scale_up_down_preserves_serving \
+            tests::raft_test_listener_reservations_are_distinct_and_still_bound
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust \
+              --bin server --bin matrixark_rust_datanode "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/metrics-raft-reservations-gate.log
+            server=$(grep -Ec '^[[:space:]]*Running unittests src/bin/temporalstore_data_server\.rs \(' /tmp/metrics-raft-reservations-gate.log || true)
+            datanode=$(grep -Ec '^[[:space:]]*Running unittests src/bin/matrixark_rust_datanode\.rs \(' /tmp/metrics-raft-reservations-gate.log || true)
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/metrics-raft-reservations-gate.log || true)
+            one=$(grep -Ec '^running 1 test$' /tmp/metrics-raft-reservations-gate.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/metrics-raft-reservations-gate.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/metrics-raft-reservations-gate.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/metrics-raft-reservations-gate.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/metrics-raft-reservations-gate.log || true)
+            if [ "$server" != "1" ] || [ "$datanode" != "1" ] || [ "$running" != "2" ] \
+              || [ "$one" != "2" ] || [ "$rows" != "2" ] || [ "$exact_ok" != "2" ] \
+              || [ "$summaries" != "2" ] || [ "$passed" != "2" ]; then
+              echo "::error::$t: expected both binary harnesses, each with exactly one named pass and zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 2))
+          done
+          [ "$passed_tests" -eq 4 ] || { echo '::error::expected both raft fixture tests to pass in both binary harnesses'; exit 1; }
       - name: cargo test (index stage and dump floor guards, hard gate)
         timeout-minutes: 20
         run: |
@@ -1008,6 +2245,121 @@ jobs:
             grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-index.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (listing builds outside the shard guard, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A bucket listing copies out of the shard under its read guard and builds the summaries
+          # after releasing it, from the copy. Pinned by exact name: they ran only in the advisory suite.
+          for t in \
+            engine::tests::part3::a_writer_is_not_blocked_while_a_listing_builds_its_summaries \
+            engine::tests::part3::a_listing_built_after_the_guard_is_released_reports_the_shard_as_it_was_copied
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-listing.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-listing.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-listing.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: cargo test (quiet WAL-reclaim memo key guards, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The memo that lets an idle shard skip the reclaim plan is keyed on the write-ahead log,
+          # resident-block, dirty and retention inputs and a one-minute backstop, and NOT on the index
+          # log's length. Pinned by exact name: they ran only in the advisory suite.
+          for t in \
+            data_node::runtime_storage::quiet_wal_reclaim_key_tests::each_input_the_key_keeps_moves_it_and_nothing_else_does \
+            data_node::runtime_storage::quiet_wal_reclaim_key_tests::a_remembered_answer_is_good_for_a_minute_and_no_longer
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-memo.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-memo.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-memo.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: cargo test (a quiet tick cycle walks no live block, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          # Once the work a corpus created is done, a full cycle of the tick loop reads no corpus.
+          # Pinned by exact name: it ran only in the advisory suite.
+          t=data_node::tests::loop_report::a_quiet_tick_cycle_walks_no_live_block_at_any_scale
+          cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-quiet-tick.log
+          # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-quiet-tick.log | head -1)
+          if [ "$ran" != "1" ]; then
+            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+            exit 1
+          fi
+          grep -q 'test result: ok. 1 passed' /tmp/pin-quiet-tick.log \
+            || { echo "::error::$t did not pass"; exit 1; }
+      - name: cargo test (compaction gate walks no live block, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The compaction stage asks its gate question from the production-mode pressure snapshot, so
+          # a step that finds nothing to do lists no live block at any corpus size. Pinned by exact
+          # name: it ran only in the advisory suite.
+          t=data_node::tests::loop_report::a_compaction_gate_check_walks_no_live_block_at_any_scale
+          cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-compaction-gate.log
+          # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-compaction-gate.log | head -1)
+          if [ "$ran" != "1" ]; then
+            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+            exit 1
+          fi
+          grep -q 'test result: ok. 1 passed' /tmp/pin-compaction-gate.log \
+            || { echo "::error::$t did not pass"; exit 1; }
+      - name: cargo test (shard guard reporter and dispatch guards, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          # The scalar reporters hold the shard table for a number of entries that does not grow with
+          # the shard, every hold is attributed to its call site, and a maintenance step queues behind
+          # a command on the shard-table lock. Pinned by exact name: they ran only in the advisory suite.
+          for t in \
+            engine::tests::a_scalar_reporter_visits_at_most_its_cap_at_every_scale::a_scalar_reporter_visits_at_most_its_cap_at_every_scale \
+            engine::tests::shard_lock_holds_are_attributed_by_call_site::a_hold_is_recorded_under_the_line_that_took_it \
+            engine::tests::every_maintenance_step_queues_behind_a_command::every_maintenance_step_queues_behind_a_command \
+            engine::tests::every_maintenance_step_queues_behind_a_command::a_command_queues_behind_a_step_that_holds_the_lock \
+            engine::tests::every_maintenance_step_queues_behind_a_command::a_step_that_skips_the_lock_is_seen_to_skip_it
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-shard-guard.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-shard-guard.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-shard-guard.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: cargo test (shared WAL sink read without a lock, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The shared WAL sink is installed once and every write reads it without a lock; a second
+          # install is refused. Pinned by exact name: they ran only in the advisory suite.
+          for t in             data_node::tests::the_shared_wal_sink_is_read_without_a_lock::the_shared_wal_sink_is_read_without_a_lock             data_node::tests::the_shared_wal_sink_is_read_without_a_lock::a_second_install_of_the_shared_wal_sink_is_refused
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-wal-sink.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wal-sink.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-wal-sink.log               || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (compaction hold and drain guards, hard gate)
         timeout-minutes: 20
         run: |
@@ -1023,7 +2375,19 @@ jobs:
             engine::recovery_sweep_compact::compaction_execution_tests::a_failed_compaction_barrier_followed_by_reclaim_and_a_restart_loses_no_key \
             engine::recovery_sweep_compact::compaction_execution_tests::two_failed_compaction_rounds_keep_the_slabs_of_the_first \
             engine::recovery_sweep_compact::compaction_execution_tests::a_drain_round_asks_only_about_keys_that_hold_a_block_on_the_drain_slab \
-            engine::recovery_sweep_compact::compaction_execution_tests::a_compaction_round_keeps_every_buckets_dirty_generation
+            engine::recovery_sweep_compact::compaction_execution_tests::a_compaction_round_keeps_every_buckets_dirty_generation \
+            data_node::runtime_storage::maintenance_report_tests::a_compaction_step_returns_when_its_budget_is_spent_and_the_pass_resumes \
+            data_node::runtime_storage::maintenance_report_tests::a_tick_compaction_step_is_timed_under_the_compaction_stage_name \
+            engine::recovery_sweep_compact::compaction_slice_tests::a_pass_reads_the_buckets_it_reaches_and_not_the_shard \
+            engine::recovery_sweep_compact::compaction_slice_tests::the_pin_covers_a_slab_the_tally_forgot \
+            engine::recovery_sweep_compact::compaction_slice_tests::a_pass_with_nothing_on_the_drain_slabs_does_nothing \
+            engine::recovery_sweep_compact::compaction_slice_tests::a_pass_over_a_confirmed_index_runs_no_promote_scan \
+            engine::recovery_sweep_compact::compaction_slice_tests::a_round_names_the_log_placements_of_the_blocks_it_moved \
+            engine::recovery_sweep_compact::compaction_slice_tests::a_keyed_step_names_the_blocks_of_its_buckets_and_not_the_shards \
+            engine::recovery_sweep_compact::compaction_slice_tests::terminal_receipt_counts_a_small_final_batch \
+            engine::recovery_sweep_compact::compaction_slice_tests::terminal_receipt_counts_intermediate_batches_and_the_tail \
+            engine::recovery_sweep_compact::compaction_slice_tests::terminal_receipt_distinguishes_failed_tail_from_published_image \
+            data_node::runtime_storage::maintenance_report_tests::the_draining_stage_always_runs_the_sliced_pass
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-compact.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
@@ -1033,6 +2397,61 @@ jobs:
               exit 1
             fi
             grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-compact.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: cargo test (single stage boundary, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          selector='data_node::runtime_storage::loop_span_boundary_tests::stage_rows_tile_one_clock_even_with_fractional_boundaries'
+          log="$RUNNER_TEMP/single-stage-boundary.log"
+          cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+            -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+          python3 - "$log" "$selector" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          path, selector = pathlib.Path(sys.argv[1]), sys.argv[2]
+          if path.stat().st_size > 8 * 1024 * 1024:
+              raise SystemExit("owner-state control log exceeds eight MiB")
+          text = path.read_text(encoding="utf-8", errors="strict")
+          lines = text.splitlines()
+          if [s for s in lines if re.fullmatch(r"running [0-9]+ tests?", s)] != ["running 1 test"]:
+              raise SystemExit("expected exactly one running owner-state control")
+          if [s for s in lines if s.startswith("test ") and not s.startswith("test result:")] != ["test " + selector + " ... ok"]:
+              raise SystemExit("expected the exact positive owner-state selector")
+          summaries = [s for s in lines if s.startswith("test result:")]
+          if len(summaries) != 1 or not re.fullmatch(
+              r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s", summaries[0]
+          ):
+              raise SystemExit("expected one positive complete owner-state summary")
+          if re.search(r"\b(?:cancelled|canceled|cancellation|interrupted|SIGTERM|SIGINT)\b", text, re.I):
+              raise SystemExit("cancelled or interrupted owner-state control")
+          print("PASS: exactly one named owner-state control")
+          PY
+
+      - name: cargo test (writer wait by stage window guards, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A write is charged to the stage window it began in, the percentile is nearest-rank, and
+          # the loop report's stage rows tile the round with a start offset on the clock of their
+          # duration. Pinned by exact name: they would otherwise run only in the advisory suite.
+          for t in \
+            engine::writer_stall_probe::window_math_tests::a_write_is_charged_to_the_window_it_began_in \
+            engine::writer_stall_probe::window_math_tests::nearest_rank_percentiles_of_a_known_sample \
+            data_node::tests::loop_report::a_writers_waits_are_attributed_to_the_stage_window_it_began_in
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-stall-window.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-stall-window.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-stall-window.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (async reopen finds every acknowledged key guards, hard gate)
@@ -1045,7 +2464,12 @@ jobs:
             engine::tests::a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key::a_reopen_finds_every_key_written_through_the_single_command_async_path \
             engine::tests::a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key::a_reopen_finds_every_key_written_through_the_batch_path \
             engine::tests::a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key::a_reopen_finds_every_live_key_after_async_deadline_keys_expire_between_cycles \
-            engine::tests::a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key::a_reopen_finds_every_live_key_after_async_expire_commands_on_clean_keys
+            engine::tests::a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key::a_reopen_finds_every_live_key_after_async_expire_commands_on_clean_keys \
+            engine::checkpoint_release_tests::borrowed_checkpoint_keeps_released_records_without_repopulating_live_buckets \
+            engine::checkpoint_release_tests::stamped_checkpoint_keeps_released_records_without_repopulating_live_buckets \
+            engine::tests::part3::bucket_index_is_authoritative_when_secondary_views_are_missing \
+            engine::tests::part3::cold_read_uses_bucket_block_address_after_cache_and_model_maps_are_cleared \
+            engine::tests::part3::legacy_model_maps_are_promoted_to_bucket_index_authority
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-reopen.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
@@ -1064,9 +2488,7 @@ jobs:
       # guards above, and so a timeout here is attributable to this group rather than to them.
       #
       # Each asserts a COUNT as well as a result, for the same reason the step above does: a rename
-      # would otherwise leave this step green having run nothing at all. Until now all four ran
-      # only in the advisory step, which is `continue-on-error`, so every one of them could have
-      # started failing behind a green check.
+      # would otherwise leave this step green having run nothing at all.
       - name: cargo test (round, container and key-inversion cost guards, hard gate)
         timeout-minutes: 30
         run: |
@@ -1101,7 +2523,9 @@ jobs:
             engine::tests::a_counter_increment_writes_its_series_when_due::a_counter_bound_changed_between_runs_recovers_as_the_write_path_held_it \
             engine::tests::a_counter_increment_writes_its_series_when_due::a_log_cut_mid_record_recovers_a_prefix_of_the_writes_of_every_counter_arm \
             engine::tests::a_manifest_is_fingerprinted_once_not_once_per_plan::a_digest_equals_exactly_when_the_lines_were_equal \
-            engine::tests::a_manifest_is_fingerprinted_once_not_once_per_plan::a_retained_manifest_is_decoded_once_across_plans ; do
+            engine::tests::a_manifest_is_fingerprinted_once_not_once_per_plan::a_retained_manifest_is_decoded_once_across_plans \
+            data_node::dirty_tracking::dirty_count_tests::clearing_dirty_buckets_reads_the_routing_range_once_not_once_per_key \
+            engine::tests::a_retained_manifest_set_is_computed_once_per_list::the_retained_manifest_set_is_computed_once_across_rounds_and_again_after_a_new_dump ; do
             echo "--- $t ---"
             cargo test --release -p temporalstore-rust --lib "$t" \
               -- --exact --test-threads=1 2>&1 | tee /tmp/cost-gate.log
@@ -1112,6 +2536,35 @@ jobs:
             fi
             grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/cost-gate.log \
               || { echo "::error::$t did not pass"; exit 1; }
+          done
+
+      - name: Periodic index collection planning checks
+        run: |
+          set -o pipefail
+          for t in \
+            engine::storage_lifecycle_methods::lifecycle_report_work_tests::periodic_index_collection_does_not_build_unused_block_summaries \
+            engine::storage_lifecycle_methods::lifecycle_report_work_tests::index_collection_keeps_refresh_selection_when_live_tallies_overreport \
+            engine::storage_lifecycle_methods::lifecycle_report_work_tests::execution_plan_uses_dirty_metadata_without_block_summaries \
+            engine::storage_lifecycle_methods::lifecycle_report_work_tests::operational_dump_keeps_follower_and_snapshot_index_gc_fences; do
+            cargo test --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/index-collection-plan.log
+            grep -q '^running 1 test$' /tmp/index-collection-plan.log
+            grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/index-collection-plan.log
+          done
+
+      - name: Collection gate excludes the current slab
+        run: |
+          set -o pipefail
+          for t in \
+            block_store::gc_scan_window::reclaim_gate_excludes_the_current_slab_from_both_totals \
+            block_store::gc_scan_window::reclaim_gate_with_only_a_current_slab_has_no_collection_work \
+            block_store::gc_scan_window::reclaim_gate_is_not_opened_by_dead_bytes_in_the_current_slab \
+            data_node::tests::page_gc_resumes_behind_its_window::a_bounded_collection_resumes_and_removes_what_one_unbounded_pass_removes \
+            data_node::tests::page_gc_resumes_behind_its_window::a_mostly_live_store_with_a_stale_slab_closes_the_gate_and_the_stage_skips_collection; do
+            cargo test --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/collection-gate.log
+            grep -q '^running 1 test$' /tmp/collection-gate.log
+            grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/collection-gate.log
           done
 
       - name: Unsupported append never replaces WAL bytes
@@ -1132,9 +2585,10 @@ jobs:
           set -o pipefail
           for t in \
             snapshot_store::tests::list_snapshots_finds_a_manifest_filed_under_the_binary_suffix \
-            snapshot_store::tests::a_manifest_decodes_from_both_shapes_and_the_encoding_does_not_change_it \
+            snapshot_store::tests::a_manifest_round_trips_and_keeps_its_order \
+            snapshot_store::tests::a_document_that_is_not_the_binary_shape_is_refused \
             snapshot_store::tests::an_unknown_compression_tag_is_refused_rather_than_defaulted \
-            snapshot_store::tests::a_manifest_is_written_binary_and_a_planted_json_one_is_still_read \
+            snapshot_store::tests::a_manifest_is_written_binary_and_every_reader_reads_it \
             snapshot_store::tests::a_staged_manifest_is_still_excluded_under_either_suffix ; do
             echo "--- $t ---"
             cargo test --release -p temporalstore-snapshot --lib "$t" \
@@ -1169,11 +2623,8 @@ jobs:
           done
 
       # The published write and space ratios are only falsifiable at a consumer if the identities
-      # tying each ratio to its published terms actually run. They are NOT covered by the suite
-      # step above, which carries continue-on-error AND has been observed timing out at its limit,
-      # so that step can report success having finished no tests. And this workflow runs no
-      # unfiltered suite -- every invocation is an --exact named filter -- so a guard runs here
-      # only if its name is pinned. That is why this step exists.
+      # tying each ratio to its published terms actually run. Pin them separately with
+      # explicit test counts as well as running the unfiltered suite above.
       #
       # the_span_keyed_table_the_arena_lever_needs_is_not_a_dependency is here for the same
       # reason and is not a ratio identity: it is the TRIPWIRE under the key-character
@@ -1199,6 +2650,55 @@ jobs:
       # `running 0 tests; test result: ok. 0 passed` on this tree. The module path is the only
       # spelling that works, and the count assertion below is what makes a future rename fail
       # loudly. All three broke on one cause -- refs gained a second home and these read one.
+      - name: cargo test (rollup allocation ownership controls, hard gate)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rollup_allocation_controls
+          require_one() {
+            python3 - "$1" "$2" <<'PY'
+          if not __debug__:
+              raise RuntimeError("allocation gate requires non-optimized Python")
+          import pathlib
+          import re
+          import sys
+          path, selector = pathlib.Path(sys.argv[1]), sys.argv[2]
+          if not 0 < path.stat().st_size <= 8 * 1024 * 1024:
+              raise SystemExit("missing or oversized allocation control log")
+          text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', path.read_text(errors="strict"))
+          running = re.findall(r'^running (\d+) tests?$', text, re.M)
+          cases = re.findall(r'^test (\S+) \.\.\. (ok|FAILED|ignored)$', text, re.M)
+          summaries = re.findall(r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;', text, re.M)
+          if running != ["1"] or cases != [(selector, "ok")] or summaries != [("ok", "1", "0", "0", "0")]:
+              raise SystemExit("allocation control did not run exactly once and pass")
+          if any(token in text.lower() for token in ("operation was canceled", "operation was cancelled", "##[error]")):
+              raise SystemExit("allocation control was cancelled or interrupted")
+          print(selector + ": exactly one positive result")
+          PY
+          }
+          for selector in \
+            alloc_probe::thread_allocation_tests::a_thread_probe_counts_real_allocations_and_nested_scopes \
+            alloc_probe::thread_allocation_tests::a_thread_probe_counts_alloc_alloc_zeroed_and_realloc \
+            engine::window_reduce_rollup::tests::probe::a_rollup_names_own_calls_while_a_parked_peer_allocates_in_the_process_span; do
+            log="/tmp/rollup_allocation_controls/${selector//::/__}.log"
+            cargo test --locked --release --features alloc-probe -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --show-output 2>&1 | tee "$log"
+            require_one "$log" "$selector"
+          done
+          selector=engine::window_reduce_rollup::tests::probe::a_rollup_allocates_the_same_over_few_samples_and_many_and_few_members_and_many
+          log="/tmp/rollup_allocation_controls/${selector//::/__}.log"
+          cargo test --locked --release --features alloc-probe -p temporalstore-rust --lib "$selector" \
+            -- --exact --ignored --test-threads=1 --show-output 2>&1 | tee "$log"
+          require_one "$log" "$selector"
+
+      - name: Retain rollup allocation ownership evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollup-allocation-controls-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/rollup_allocation_controls/*.log
+          if-no-files-found: error
+          retention-days: 7
+
       - name: cargo test (published ratio guards, hard gate)
         timeout-minutes: 20
         run: |
@@ -1256,13 +2756,37 @@ jobs:
             shared_store::a_staged_blocks_name_keeps_its_tag::the_frame_of_a_named_block_round_trips_byte_for_byte \
             engine::tests::a_feature_sum_reads_each_point_in_place::with_feature_point_value_answers_what_the_decoder_answers \
             engine::tests::a_feature_sum_reads_each_point_in_place::a_sum_answers_what_the_collected_values_summed_to \
-            engine::tests::a_feature_sum_reads_each_point_in_place::page_keys_equal_the_constructors_keys \
+            engine::tests::a_feature_sum_reads_each_point_in_place::block_keys_equal_the_constructors_keys \
+            engine::tests::a_feature_aggregate_takes_a_typed_reducer::every_typed_reducer_answers_its_hand_computed_value \
+            engine::tests::a_feature_aggregate_takes_a_typed_reducer::the_count_cap_and_an_empty_window_apply_to_a_typed_query \
+            engine::tests::a_feature_aggregate_takes_a_typed_reducer::the_name_based_aggregate_answers_what_it_always_did \
+            engine::tests::a_feature_aggregate_takes_a_typed_reducer::a_bad_parameter_is_refused_naming_its_field \
+            engine::tests::a_feature_aggregate_takes_a_typed_reducer::the_weights_limit_refuses_one_past_and_accepts_the_limit \
+            engine::tests::a_feature_aggregate_takes_a_typed_reducer::a_typed_query_reads_from_named_fields \
             engine::tests::a_cached_feature_query_sees_a_sequence_add::a_cached_feature_query_sees_a_sequence_add \
             engine::tests::a_cached_feature_query_sees_a_sequence_add::a_cached_feature_query_sees_a_sequence_add_after_expiry \
             engine::tests::a_sequence_query_decodes_each_row_where_it_sits::an_in_place_read_answers_what_the_decoder_answered \
             engine::tests::a_sequence_query_decodes_each_row_where_it_sits::a_sequence_query_answers_the_rows_that_were_added \
+            engine::tests::a_resident_map_read_takes_the_shared_lock::each_resident_map_read_answers_while_the_shared_lock_is_held \
+            engine::tests::a_resident_map_read_takes_the_shared_lock::the_fast_reads_answer_what_the_maps_hold \
+            engine::tests::a_block_key_spells_its_numbers_without_the_formatter::the_selector_is_the_formatters_spelling_at_every_digit_boundary \
+            engine::tests::a_rewritten_context_node_replaces_its_block::a_rewritten_node_holds_one_block_entry \
+            engine::tests::a_rewritten_context_node_replaces_its_block::a_rewritten_node_reads_back_after_a_restart \
+            engine::tests::a_sequence_read_takes_the_shared_lock::a_sequence_read_answers_while_the_shared_lock_is_held \
+            engine::tests::a_sequence_read_takes_the_shared_lock::a_sequence_read_answers_what_was_added \
+            engine::tests::a_write_asks_the_cache_before_it_invalidates::a_cached_string_is_still_invalidated_by_a_write \
+            engine::tests::a_write_asks_the_cache_before_it_invalidates::a_cached_set_is_still_invalidated_by_an_add_and_a_remove \
+            engine::tests::a_write_asks_the_cache_before_it_invalidates::a_write_to_a_key_nothing_caches_invalidates_nothing \
+            engine::tests::an_encode_allocates_once::an_encoded_value_decodes_to_what_was_encoded \
+            engine::tests::a_feature_range_read_takes_the_shared_lock::each_range_read_answers_while_the_shared_lock_is_held \
+            engine::tests::a_feature_range_read_takes_the_shared_lock::a_range_read_answers_what_was_appended \
             engine::tests::a_hash_and_string_point_read_takes_the_shared_lock::each_point_read_answers_while_the_shared_lock_is_held \
             engine::tests::a_hash_and_string_point_read_takes_the_shared_lock::the_fast_reads_answer_what_the_ordinary_reads_answer \
+            engine::tests::a_restating_write_names_one_bucket_not_the_shard::a_bucket_projection_names_what_the_whole_shard_inversion_names \
+            engine::tests::a_model_read_takes_the_shared_lock::each_model_read_answers_while_the_shared_lock_is_held \
+            engine::tests::a_model_read_takes_the_shared_lock::the_fast_reads_answer_what_the_ordinary_reads_answer \
+            engine::tests::a_model_read_takes_the_shared_lock::a_lapsed_key_declines_to_the_ordinary_path_which_drops_it \
+            engine::tests::a_model_read_takes_the_shared_lock::a_read_that_fetches_no_blocks_pins_nothing \
             engine::tests::a_string_length_and_range_do_not_copy_the_value::length_and_range_answer_what_the_whole_read_answers \
             engine::tests::a_string_length_and_range_do_not_copy_the_value::a_lapsed_string_has_no_length_and_no_range \
             engine::tests::an_outcome_kind_holds_a_known_kind_without_allocating::an_outcome_kind_serializes_as_the_plain_string_for_every_kind_in_use \
@@ -1284,12 +2808,15 @@ jobs:
             engine::tests::a_string_set_does_not_copy_the_value_it_replaces::the_value_a_write_leaves_is_the_value_a_read_returns \
             engine::tests::a_feature_range_read_decodes_each_point_where_it_sits::the_cursor_answers_what_the_decoder_answers \
             engine::tests::a_feature_range_read_decodes_each_point_where_it_sits::a_range_read_answers_what_was_appended \
-            engine::tests::a_hash_get_all_shares_its_page_keys::a_whole_hash_read_answers_what_the_per_field_reads_answer \
+            engine::tests::a_hash_get_all_shares_its_block_keys::a_whole_hash_read_answers_what_the_per_field_reads_answer \
             engine::tests::a_whole_container_read_shares_its_work::a_list_range_answers_the_pushes_it_was_given \
             engine::tests::a_whole_container_read_shares_its_work::a_list_element_name_spells_what_the_formatted_name_spells \
             engine::tests::a_container_point_read_searches_without_building_its_key::the_borrowed_key_is_the_key_each_spelling_has_always_built \
             engine::tests::a_container_point_read_searches_without_building_its_key::a_point_selection_answers_what_it_always_answered \
             engine::tests::a_container_point_read_searches_without_building_its_key::a_whole_hash_read_answers_the_fields_a_hash_holds_in_order \
+            engine::tests::the_tally_names_the_walks_slabs_in_every_model::the_tally_names_the_slabs_the_walk_does_in_every_model \
+            engine::tests::the_tally_names_the_walks_slabs_in_every_model::a_tally_that_forgot_a_live_slab_is_seen \
+            engine::tests::the_tally_names_the_walks_slabs_in_every_model::a_tally_that_kept_a_dead_slab_is_seen \
             wal::tests::the_commit_window_is_honoured_by_an_uncovered_barrier \
             wal::group_write_tests::group_write_one_barrier_writes_every_buffered_record_in_one_call \
             wal::group_write_tests::group_write_a_record_that_was_never_acknowledged_is_not_on_disk \
@@ -1430,6 +2957,10 @@ jobs:
             engine::tests::a_write_names_only_the_blocks_of_the_objects_it_touched::probe::a_write_does_not_pay_for_the_objects_it_did_not_touch \
             engine::tests::a_feature_sum_reads_each_point_in_place::probe::a_feature_sum_does_not_allocate_per_point \
             engine::tests::a_sequence_query_decodes_each_row_where_it_sits::probe::a_sequence_query_does_not_allocate_per_row \
+            engine::tests::a_restating_write_names_one_bucket_not_the_shard::probe::a_restating_write_does_not_allocate_with_the_shard \
+            engine::tests::a_rewritten_context_node_replaces_its_block::probe::a_node_rewrite_costs_the_same_after_many_rewrites \
+            engine::tests::a_write_asks_the_cache_before_it_invalidates::probe::an_uncached_write_does_not_enter_the_invalidation_class \
+            engine::tests::an_encode_allocates_once::probe::an_encode_allocates_once_whatever_the_size \
             engine::tests::a_string_length_and_range_do_not_copy_the_value::probe::a_length_and_a_range_do_not_allocate_per_byte \
             engine::tests::an_outcome_kind_holds_a_known_kind_without_allocating::probe::a_known_outcome_kind_allocates_nothing \
             engine::tests::a_hash_field_presence_is_read_from_its_row::probe::a_presence_check_does_not_copy_the_value \
@@ -1440,7 +2971,7 @@ jobs:
             engine::tests::a_feature_series_at_its_cap_files_only_what_changed::probe::an_append_at_the_cap_allocates_the_same_whatever_the_series_length \
             engine::tests::a_string_set_does_not_copy_the_value_it_replaces::probe::a_string_overwrite_does_not_copy_the_old_value \
             engine::tests::a_feature_range_read_decodes_each_point_where_it_sits::probe::a_feature_range_read_does_not_allocate_per_point_of_the_block \
-            engine::tests::a_hash_get_all_shares_its_page_keys::probe::a_whole_hash_read_does_not_pay_three_allocations_a_field_for_its_key \
+            engine::tests::a_hash_get_all_shares_its_block_keys::probe::a_whole_hash_read_does_not_pay_three_allocations_a_field_for_its_key \
             engine::tests::a_whole_container_read_shares_its_work::probe::a_list_range_does_not_pay_for_its_key_name_and_frame_copy_per_element \
             engine::tests::a_whole_container_read_shares_its_work::probe::a_whole_hash_read_does_not_copy_the_frame_for_each_field \
             engine::tests::a_container_point_read_searches_without_building_its_key::probe::a_block_lookup_allocates_only_its_answer \

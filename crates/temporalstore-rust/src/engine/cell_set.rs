@@ -50,7 +50,7 @@ pub(crate) const MAX_KEY_DIMENSIONS: usize = 8;
 /// Labels a cell may carry.
 pub(crate) const MAX_LABELS_PER_CELL: usize = 4;
 /// Lanes a cell may carry.
-pub(crate) const MAX_LANES_PER_CELL: usize = 16;
+pub(crate) const MAX_LANES_PER_CELL: usize = 32;
 /// Bytes in a bytes member or a bytes entity.
 pub(crate) const MAX_MEMBER_BYTES: usize = 256;
 /// Bytes in a text dimension, a text entity, or the namespace.
@@ -2068,7 +2068,7 @@ mod tests {
         }
         assert_eq!(rows.len(), 11);
         // The limits are the ones the design states.
-        assert_eq!((MAX_KEY_DIMENSIONS, MAX_LABELS_PER_CELL, MAX_LANES_PER_CELL), (8, 4, 16));
+        assert_eq!((MAX_KEY_DIMENSIONS, MAX_LABELS_PER_CELL, MAX_LANES_PER_CELL), (8, 4, 32));
         assert_eq!((MAX_MEMBER_BYTES, MAX_TEXT_DIMENSION_BYTES, MAX_NAME_BYTES), (256, 256, 64));
         assert_eq!((MAX_CELLS_PER_REQUEST, MAX_CELLS_PER_SAMPLE, MAX_TOP_K), (1024, 4096, 1000));
         // Zero is refused where at least one is required.
@@ -2636,8 +2636,13 @@ mod tests {
                 dimensions: vec![DimSpec { name: "t".into(), ty: DimType::Text, required: true }],
             };
             let (small_key, large_key) = (text_key(&spec, 8), text_key(&spec, MAX_TEXT_DIMENSION_BYTES));
-            let (small_allocs, small_bytes) = counted(|| encode_key(&spec, &small_key).unwrap());
-            let (large_allocs, large_bytes) = counted(|| encode_key(&spec, &large_key).unwrap());
+            let count_encoding = |key| {
+                let probe = crate::alloc_probe::ThreadAllocationProbe::start();
+                std::hint::black_box(encode_key(&spec, key).unwrap());
+                probe.stop_with_bytes()
+            };
+            let (small_allocs, small_bytes) = count_encoding(&small_key);
+            let (large_allocs, large_bytes) = count_encoding(&large_key);
             println!("key: {small_allocs} allocs {small_bytes} B at 8; {large_allocs} allocs {large_bytes} B at 256");
             // The control: the probe sees SIZE, so equal counts are not a blind instrument.
             assert!(large_bytes > small_bytes + 400, "the probe cannot see bytes: {small_bytes} vs {large_bytes}");
@@ -2718,6 +2723,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "cell_set_lane_cap_tests.rs"]
+mod lane_cap_tests;
 
 #[cfg(test)]
 #[path = "cell_set_decode_fast_tests.rs"]
