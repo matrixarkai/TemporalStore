@@ -72,6 +72,7 @@ mod zset_index_serde;
 mod seen_index_serde;
 mod bucket_dump_chain;
 use bucket_dump_chain::{chain_to_retain, installable_image, ChainLink};
+mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
 #[path = "engine/wal_application.rs"]
 mod wal_application;
@@ -83,6 +84,8 @@ pub(crate) use portable_checkpoint::{translate_portable_checkpoint_index, Portab
 pub(crate) use packed_blocks::decode_feature_block as decode_shared_wal_packed_block;
 mod storage_lifecycle_methods;
 pub(crate) use storage_lifecycle_methods::dump_gate_delays;
+#[cfg(test)]
+pub(crate) use storage_lifecycle_methods::calling_thread_wal_reclaim_plan_builds;
 pub use storage_lifecycle_methods::{
     eviction_sampler_buckets_scanned, reset_eviction_sampler_buckets_scanned,
     reset_storage_plan_build_counts, storage_plan_build_counts,

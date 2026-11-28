@@ -660,6 +660,15 @@ impl DataNodeRuntime {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn run_wal_reclaim_slot_for_test(
+        &self, shard_id: ShardId, options: &StorageManagerOptions,
+    ) -> StorageManagerLoopReport {
+        self.run_storage_manager_once_with_report_details(
+            shard_id, options_for_slot(options, HeavySlot::WalReclaim), false,
+        )
+    }
+
     pub fn run_storage_manager_once(
         &self,
         shard_id: ShardId,
@@ -838,19 +847,9 @@ impl DataNodeRuntime {
         if options.enable_wal_reclaim && dump_pressure {
             let dump_started = std::time::Instant::now();
             // Publish relocated addresses before the dump captures their generations.
-            let resident = self.inner.engine.wal_resident_block_count(shard_id);
-            let moved_blocks = if resident > 0 {
-                self.inner.engine.materialize_oldest_resident_blocks(
-                    shard_id,
-                    resident.saturating_sub(if options.max_dump_buckets_per_round == 0 {
-                        usize::MAX
-                    } else {
-                        options.max_dump_buckets_per_round
-                    }),
-                )
-            } else {
-                0
-            };
+            let moved_blocks = self.inner.engine.materialize_periodic_resident_blocks(
+                shard_id, options.max_dump_buckets_per_round,
+            );
             wal_reclaim_round.moved_blocks = moved_blocks;
             let response = self.apply_storage_lifecycle_with_report_details(StorageLifecycleRequest {
                 item_amplification_full_dump_ppm: 0,
@@ -3532,7 +3531,13 @@ mod page_gate_is_timed {
         assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()));
 
         options.follower_replay_cursors.clear();
+        let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
         let (progress, released) = step(&options);
+        assert_eq!(
+            crate::engine::calling_thread_wal_reclaim_plan_builds() - plans_before,
+            1,
+            "the bounded page step must build exactly one WAL reclaim plan",
+        );
         let reclaimed = released.page_log_reclaim.unwrap();
         assert!(reclaimed.applied && reclaimed.wal_segments_dropped > 0, "{reclaimed:?}");
         assert!(matches!(progress.progress, StageProgress::Done));
