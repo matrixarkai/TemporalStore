@@ -799,6 +799,7 @@ impl ShardState {
             wal_apply_discontinuous: self.wal_apply_discontinuous,
             bucket_recency: self.bucket_recency.clone(),
             dirty_objects: self.dirty_objects.clone(),
+            blockless_owners: self.blockless_owners.clone(),
             index_flush_countdown: self.index_flush_countdown,
             publish_index_flush_countdown: self.publish_index_flush_countdown,
             promote_scan_done: self.promote_scan_done,
@@ -1488,6 +1489,17 @@ pub(super) struct BlockKeysByPosition<'a> {
 #[cfg(test)]
 mod bucket_projection_tests {
     use super::*;
+
+    #[test]
+    fn bucket_dump_clone_retains_blockless_owner_inventory() {
+        let mut state = ShardState::default();
+        state.blockless_owners.entry(3).or_default().insert(Arc::from("deleted"));
+        let captured = state.clone_for_bucket_dump();
+        assert_eq!(captured.blockless_owners, state.blockless_owners);
+        state.blockless_owners.get_mut(&3).unwrap().clear();
+        assert_eq!(captured.blockless_owners[&3].len(), 1);
+        assert!(captured.blockless_owners[&3].contains("deleted"));
+    }
 
     #[test]
     fn bucket_projection_matches_full_identity_without_unrelated_allocations() {

@@ -27,7 +27,7 @@ fn prepare_rebuild_pages(shard: &ShardState, start: u32, end: u32)
     let mut dirty = DirtyPositions::default();
     for (bucket_id, bucket) in &shard.bucket_index.bucket_map {
         for (handle, block) in bucket.block_index.iter() {
-            dirty.observe(*bucket_id, handle, block);
+            dirty.observe(*bucket_id, *handle, block);
         }
     }
     let qualified = dirty.qualify(&shard.bucket_index, &shard.dirty_objects)?;

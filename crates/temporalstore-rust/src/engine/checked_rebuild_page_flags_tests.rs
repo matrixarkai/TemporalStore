@@ -178,7 +178,7 @@ fn both_checked_rebuilds_refuse_a_foreign_claim_without_clearing_the_old_state()
 fn qualified(state: &ShardState) -> rebuild_dirty_capture::QualifiedDirty {
     let mut positions = DirtyPositions::default();
     for (id, node) in &state.bucket_index.bucket_map {
-        for (handle, block) in node.block_index.iter() { positions.observe(*id, handle, block); }
+        for (handle, block) in node.block_index.iter() { positions.observe(*id, *handle, block); }
     }
     positions.qualify(&state.bucket_index, &state.dirty_objects).unwrap()
 }

@@ -2043,7 +2043,8 @@ fn selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix() {
     let restarted = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024, dir.path().join("cache-b"), &blocks, &indexes,
     );
-    let (loaded, watermark, _) = restarted.load_durable_index_with_catalog(1, false);
+    let (loaded, watermark, _, _) = restarted.load_durable_index_with_catalog(1, false)
+        .expect("load selected durable catalog image");
     assert_eq!(watermark, manifest.wal_sequence, "must select the real durable manifest, not replay the whole WAL");
     let loaded = loaded.expect("selected manifest image");
     assert_eq!(loaded.applied_wal_sequence, Some(3));
