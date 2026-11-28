@@ -169,7 +169,10 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
                 shard_id=config.shard_id, timeout_seconds=lookup_timeout,
             )
         self._lookup_blob = (
-            BlobClient(config.blob_url, lookup_timeout, reuse_read_connection=True, legacy_names=False)
+            BlobClient(
+                config.blob_url, lookup_timeout, reuse_read_connection=True, legacy_names=False,
+                coalesce_small_requests=True,
+            )
             if config.payload_metadata else None
         )
         retry_inventory = None
@@ -732,7 +735,8 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
                         positions.append(index)
                 except Exception:
                     logger.exception("TemporalStore L2 load destination failed")
-            for index, found in zip(positions, self._blob.get_many_into(items)):
+            # LMCache only publishes the reserved buffers reported in this task's bitmap.
+            for index, found in zip(positions, self._blob.get_many_into(items, staging=True)):
                 if found:
                     bitmap.set(index)
                     loaded += 1
