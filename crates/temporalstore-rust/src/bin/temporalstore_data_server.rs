@@ -2341,15 +2341,31 @@ impl temporalstore_rust::SharedWalSink for MatrixObjectNetworkedWalSink {
         self.record_entry(shard_id, Some(command), Vec::new());
     }
 
-    fn record_owned_writes(&self, shard_id: u64, mut commands: Vec<Command>) {
+    fn record_owned_writes(&self, shard_id: u64, commands: Vec<Command>) {
+        let _ = self.publish_owned_writes(shard_id, commands);
+    }
+
+    fn publish_owned_write(&self, shard_id: u64, command: Command) -> bool {
+        self.record_entry(shard_id, Some(command), Vec::new())
+    }
+
+    fn publish_owned_writes(&self, shard_id: u64, mut commands: Vec<Command>) -> Result<(), usize> {
         if commands.len() < 2 {
-            if let Some(command) = commands.pop() {
-                self.record_owned_write(shard_id, command);
-            }
-            return;
+            return match commands.pop() {
+                Some(command) => self.publish_owned_write(shard_id, command).then_some(()).ok_or(0),
+                None => Ok(()),
+            };
         }
-        let result = self.handle.block_on(self.writer.write_sync_batch(shard_id, commands));
-        self.observe_write_result(shard_id, result);
+        match self.handle.block_on(self.writer.write_sync_batch_counted(shard_id, commands)) {
+            Ok(()) => {
+                self.observe_write_result(shard_id, Ok(()));
+                Ok(())
+            }
+            Err((confirmed, error)) => {
+                self.observe_write_result(shard_id, Err(error));
+                Err(confirmed)
+            }
+        }
     }
 
     fn record_outcomes(&self, shard_id: u64, outcomes: &[temporalstore_rust::wal::WalOutcomeItem]) {
@@ -2363,7 +2379,7 @@ impl MatrixObjectNetworkedWalSink {
         shard_id: u64,
         command: Option<Command>,
         outcomes: Vec<temporalstore_rust::wal::WalOutcomeItem>,
-    ) {
+    ) -> bool {
         let writer = Arc::clone(&self.writer);
         let result = self
             .handle
@@ -2373,7 +2389,9 @@ impl MatrixObjectNetworkedWalSink {
                     None => writer.write_outcomes(shard_id, outcomes).await,
                 }
             });
+        let published = result.is_ok();
         self.observe_write_result(shard_id, result.map(|_| ()));
+        published
     }
 
     fn observe_write_result(
@@ -5154,6 +5172,27 @@ mod tests {
         listener.local_addr().unwrap().to_string()
     }
 
+    fn reserve_local_listeners(count: usize) -> Vec<TcpListener> {
+        (0..count)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn raft_test_listener_reservations_are_distinct_and_still_bound() {
+        let listeners = reserve_local_listeners(4);
+        let addresses: BTreeSet<_> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap())
+            .collect();
+        assert_eq!(addresses.len(), 4);
+        for address in addresses {
+            let error = TcpListener::bind(address)
+                .expect_err("a held test reservation must prevent a second bind");
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        }
+    }
+
     fn wait_for_http(addr: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -5202,13 +5241,24 @@ mod tests {
         voters: Vec<RaftNodeId>,
         local_admin_enabled: bool,
     ) -> ServerRaftState {
+        let listeners = reserve_local_listeners(voters.len());
         let nodes = voters
             .into_iter()
-            .map(|node_id| ProductionRaftNode {
+            .zip(listeners.iter())
+            .map(|(node_id, listener)| ProductionRaftNode {
                 node_id,
-                addr: free_local_addr(),
+                addr: listener.local_addr().unwrap().to_string(),
             })
             .collect::<Vec<_>>();
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| &node.addr)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            nodes.len(),
+            "test raft voter addresses must be distinct"
+        );
         let runtime = ProductionRaftRuntime::start(ProductionRaftRuntimeOptions {
             // The cadence the metaserver already uses; 0 disables the check.
             snapshot_check_interval_ms: env_u64("TS_RAFT_SNAPSHOT_CHECK_INTERVAL_MS", 30_000),
@@ -5241,6 +5291,9 @@ mod tests {
             allow_plaintext_for_local_chaos: true,
         })
         .unwrap();
+        // Startup validates addresses but does not bind sockets.
+        // Keep every reservation until it returns.
+        drop(listeners);
         ServerRaftState {
             runtime,
             local_node_id,

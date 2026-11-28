@@ -831,7 +831,15 @@ pub struct ObjectManagerRuntimeReport {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DumpWalFrameCommitment {
+    pub log_id: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketDumpManifest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wal_frames: Vec<DumpWalFrameCommitment>,
     pub version: u32,
     pub shard_id: ShardId,
     pub manifest_id: String,
@@ -1016,6 +1024,8 @@ pub struct BucketDumpManifestPruneReport {
     pub plan: BucketDumpManifestPrunePlan,
     pub removed_manifest_ids: Vec<String>,
     pub removed_marker_files: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Status>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

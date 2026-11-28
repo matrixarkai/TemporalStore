@@ -87,11 +87,25 @@ pub(super) struct ContextDirtyEntry {
 
 /// Where a WAL-resident block's bytes are: the log id of the record carrying it, and that
 /// record's sequence (which is what log reclaim reasons about).
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq)]
 pub(super) struct WalResidentBlock {
     pub(super) log_id: u64,
     pub(super) sequence: u64,
 }
+
+impl Serialize for WalResidentBlock {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        // The existing derived reader accepts both named fields and this ordered pair.
+        (self.log_id, self.sequence).serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+#[path = "wal_resident_wire_tests.rs"]
+mod wal_resident_wire_tests;
 
 /// Two log coordinates. One per block whose only durable copy is a log record.
 const _: () = assert!(std::mem::size_of::<WalResidentBlock>() == 16);
@@ -617,6 +631,8 @@ pub(super) struct ShardState {
     pub(super) bucket_recency: HashMap<u32, u64>,
     #[serde(skip)]
     pub(super) dirty_objects: DirtyObjectIndex,
+    #[serde(skip)]
+    pub(super) blockless_owners: BTreeMap<u32, BTreeSet<ModelKey>>,
     /// Deleted keys still owed before this shard's next whole-index served checkpoint, counted
     /// DOWN: zero means the next logged-deletion round is DUE.
     ///
@@ -763,11 +779,59 @@ pub(super) struct ShardState {
 }
 
 impl ShardState {
+    /// Copy the state needed to publish a bucket dump under the shard guard.
+    /// The expiry scheduler's deadline tree is rebuilt from the persisted TTL ledger.
+    /// Bucket reconstruction, dump reports and encoding use that ledger.
+    pub(super) fn clone_for_bucket_dump(&self) -> Self {
+        Self {
+            index_format_version: self.index_format_version,
+            wal_resident_blocks: self.wal_resident_blocks.clone(),
+            buckets_pending_flag_refresh: self.buckets_pending_flag_refresh.clone(),
+            live_user_bytes: self.live_user_bytes,
+            live_objects_with_logical_size: self.live_objects_with_logical_size,
+            durable_items: self.durable_items,
+            expiry_by_deadline: BTreeMap::new(),
+            expiry_scan_positions: [None, None],
+            side_tables: self.side_tables.clone(),
+            seen: self.seen.clone(),
+            buckets: self.buckets.clone(),
+            object_block_layouts: self.object_block_layouts.clone(),
+            control_state_changes: self.control_state_changes.clone(),
+            control_state_selection: self.control_state_selection.clone(),
+            rollups: self.rollups.clone(),
+            control_coalesce_persist: self.control_coalesce_persist,
+            control_state_max_size: self.control_state_max_size,
+            control_distinct_sketch: self.control_distinct_sketch,
+            set_listing_from_map: self.set_listing_from_map,
+            feature_max_age_ms: self.feature_max_age_ms,
+            context_event_timeline: self.context_event_timeline.clone(),
+            context_dirty_index: self.context_dirty_index.clone(),
+            bucket_index: self.bucket_index.clone(),
+            applied_wal_sequence: self.applied_wal_sequence,
+            file_restore_frontier: self.file_restore_frontier.clone(),
+            captured_relocation_sequence: self.captured_relocation_sequence,
+            wal_apply_discontinuous: self.wal_apply_discontinuous,
+            bucket_recency: self.bucket_recency.clone(),
+            dirty_objects: self.dirty_objects.clone(),
+            blockless_owners: self.blockless_owners.clone(),
+            index_flush_countdown: self.index_flush_countdown,
+            publish_index_flush_countdown: self.publish_index_flush_countdown,
+            promote_scan_done: self.promote_scan_done,
+            evict_sampler: self.evict_sampler.clone(),
+            routing_range_start: self.routing_range_start,
+            routing_range_end: self.routing_range_end,
+            routing_range_known: self.routing_range_known,
+            shard_id: self.shard_id,
+            shard_id_known: self.shard_id_known,
+        }
+    }
+
     /// Record the range this shard is loaded on. Called once, by `install_shard_state`.
     pub(super) fn set_routing_range(&mut self, start_routing_bucket: u32, end_routing_bucket: u32) {
         self.routing_range_start = start_routing_bucket;
         self.routing_range_end = end_routing_bucket;
         self.routing_range_known = true;
+        super::storage_bucket_internals::rebuild_live_blockless_owners(self);
     }
 
     /// The range to file an unrouted block under.
@@ -1441,6 +1505,17 @@ mod bucket_projection_tests {
     use super::*;
 
     #[test]
+    fn bucket_dump_clone_retains_blockless_owner_inventory() {
+        let mut state = ShardState::default();
+        state.blockless_owners.entry(3).or_default().insert(Arc::from("deleted"));
+        let captured = state.clone_for_bucket_dump();
+        assert_eq!(captured.blockless_owners, state.blockless_owners);
+        state.blockless_owners.get_mut(&3).unwrap().clear();
+        assert_eq!(captured.blockless_owners[&3].len(), 1);
+        assert!(captured.blockless_owners[&3].contains("deleted"));
+    }
+
+    #[test]
     fn bucket_projection_matches_full_identity_without_unrelated_allocations() {
         let objects = BTreeMap::new();
         let mut lookup = ObjectBlockLookup::default();
@@ -1552,10 +1627,37 @@ mod checkpoint_identity_tests {
         let index = index_with_live_and_deleted_blocks();
         let full = index.block_identities();
         let encoding = BlockKeysByPosition::for_encoding(&index);
+        assert_eq!(full.by_position, encoding.by_position);
+        assert!(!full.by_handle.is_empty());
+        assert_eq!(encoding.by_handle.capacity(), 0);
         let old = BucketMapAt { buckets: &index.bucket_map, keys: &full };
         let new = BucketMapAt { buckets: &index.bucket_map, keys: &encoding };
         assert_eq!(serde_json::to_vec(&new).unwrap(), serde_json::to_vec(&old).unwrap());
         assert_eq!(rmp_serde::to_vec_named(&new).unwrap(), rmp_serde::to_vec_named(&old).unwrap());
+    }
+
+    #[test]
+    fn ttl_identity_selection_keeps_positions_and_deleted_bucket_rows() {
+        let index = index_with_live_and_deleted_blocks();
+        let full = index.block_identities();
+        let names = ["key-0", "key-1"];
+        let selected = BlockKeysByPosition::from_parts_for_keys_by_position(
+            &index.objects,
+            &index.object_block_lookup,
+            names,
+        );
+        assert_eq!(selected.by_position.len(), names.len());
+        assert_eq!(selected.by_handle.capacity(), 0);
+        for bucket in index.bucket_map.values() {
+            for (handle, block) in bucket.block_index.iter() {
+                let expected = full.identity_of(bucket, *handle, block)
+                    .map(|row| &**row.object_key)
+                    .filter(|key| block.deleted() || names.contains(key));
+                let actual = selected.identity_of(bucket, *handle, block)
+                    .map(|row| &**row.object_key);
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]
@@ -1652,7 +1754,18 @@ impl<'a> BlockKeysByPosition<'a> {
     // Encoding names blocks at their filed positions. Only ownership validation needs
     // the second index that can name a block independently of its routing bucket.
     fn for_encoding(index: &'a CoreIndex) -> Self {
-        Self::from_parts_filtered::<false>(&index.objects, &index.object_block_lookup, None)
+        Self::from_parts_by_position(&index.objects, &index.object_block_lookup)
+    }
+
+    /// Encoding and runtime flag refresh only resolve identities by filed position.
+    pub(super) fn from_parts_by_position(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+    ) -> Self {
+        Self::from_parts_filtered::<false>(objects, lookup, None)
     }
 
     pub(super) fn from_parts_for_bucket(
@@ -1821,15 +1934,46 @@ impl<'a> BlockKeysByPosition<'a> {
         keys: impl IntoIterator<Item = &'k str>,
     ) -> Self {
         KEYED_INVERSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
+        Self::from_parts_for_keys_impl::<true>(objects, lookup, keys)
+    }
+
+    /// TTL recomputation only needs identities for expiring keys and uses filed positions.
+    pub(super) fn from_parts_for_keys_by_position<'k>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self {
+        #[cfg(test)]
+        BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
+        Self::from_parts_for_keys_impl::<false>(objects, lookup, keys)
+    }
+
+    fn from_parts_for_keys_impl<'k, const WITH_HANDLES: bool>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self {
         let mut by_position = std::collections::HashMap::new();
         let mut by_handle = std::collections::HashMap::new();
         let mut file = |model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
+            #[cfg(test)]
+            if !WITH_HANDLES {
+                BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
+            }
             for block_ref in refs.iter() {
                 by_position.insert(
                     (block_ref.routing_bucket, block_ref.block_ref_key),
                     (model_id, object_key),
                 );
-                by_handle.insert(block_ref.block_ref_key, (model_id, object_key));
+                if WITH_HANDLES {
+                    by_handle.insert(block_ref.block_ref_key, (model_id, object_key));
+                }
             }
         };
         for key in keys {
@@ -1852,6 +1996,11 @@ impl<'a> BlockKeysByPosition<'a> {
             by_handle,
             restricted: true,
         }
+    }
+
+    /// Filed live identities in this projection. Check that the block still occupies the position.
+    pub(super) fn filed_positions(&self) -> impl Iterator<Item = (u32, u64, &'a str)> + '_ {
+        self.by_position.iter().map(|(&(bucket, handle), &(_, key))| (bucket, handle, key.as_ref()))
     }
 
     /// THE IDENTITY OF A LIVE BLOCK AT A POSITION, AND ONLY OF A LIVE ONE.
@@ -3539,7 +3688,7 @@ fn note_stored_slots_repeated_an_id(count: u64) {
     STORED_SLOTS_REPEATED_AN_ID.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
     tracing::warn!(
         repeated = count,
-        "a stored object list named the same object in more than one slot; the first slot wins and          the rest are left as placeholders so nothing above them renumbers"
+        "a stored object list named the same object in more than one slot; the first slot wins and the rest are left as placeholders so nothing above them renumbers"
     );
 }
 
@@ -5339,7 +5488,7 @@ impl BlockIndexNamedBy<'_> {
                     .position(|object| block_index_handle(object, block) == *handle)
                     .unwrap_or_else(|| {
                         panic!(
-                            "no object named by this fixture is filed at handle {handle}; the                              named objects are {:?}",
+                            "no object named by this fixture is filed at handle {handle}; the named objects are {:?}",
                             self.1
                         )
                     });
@@ -5349,7 +5498,7 @@ impl BlockIndexNamedBy<'_> {
             .collect();
         if let Some(at) = used.iter().position(|hit| !hit) {
             panic!(
-                "this fixture names the object {:?}, which accounts for none of the {} block(s)                  in the map; a name left behind by a fixture that stopped writing it would go on                  passing",
+                "this fixture names the object {:?}, which accounts for none of the {} block(s) in the map; a name left behind by a fixture that stopped writing it would go on passing",
                 self.1[at],
                 paired.len()
             );
@@ -8840,7 +8989,7 @@ impl CoreIndex {
         } = rebuilt;
         debug_assert!(
             rebuilt_objects.is_empty(),
-            "a reconstruct built {} object kind(s) of its own. It cannot: the object map is the              durable record of which objects exist and is carried from the index being replaced,              so anything built here is a second, younger copy that would win silently",
+            "a reconstruct built {} object kind(s) of its own. It cannot: the object map is the durable record of which objects exist and is carried from the index being replaced, so anything built here is a second, younger copy that would win silently",
             rebuilt_objects.len()
         );
         // THE CARRIED REFS ARE MERGED AND THEN PRUNED, WHICH IS THE ONLY RULE THAT HOLDS FOR
@@ -9957,7 +10106,7 @@ mod element_name_lookup_tests {
         let held = refs.as_slice();
         assert!(
             held.windows(2).all(|pair| pair[0] < pair[1]),
-            "the refs in the slot are not strictly ascending, so `BlockRefs::remove`'s binary              search can miss a ref that is present: {held:?}"
+            "the refs in the slot are not strictly ascending, so `BlockRefs::remove`'s binary search can miss a ref that is present: {held:?}"
         );
 
         // THE REF INSERTED LAST IS AT THE FRONT, which an append cannot achieve.
@@ -9968,7 +10117,7 @@ mod element_name_lookup_tests {
         assert_eq!(
             Some(&lowest),
             held.first(),
-            "the lowest ref went in last and is not at the front, so the insert is not placing by              order: {held:?}"
+            "the lowest ref went in last and is not at the front, so the insert is not placing by order: {held:?}"
         );
 
         // AND `remove` FINDS IT. This is the failure an append-style insert actually produces: the
@@ -10459,6 +10608,7 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         set_listing_from_map: _,
         feature_max_age_ms: _,
         dirty_objects: _,
+        blockless_owners: _,
         // A plain `u64` the decode leaves at 0 because it is `#[serde(skip)]`, and 0 is the value
         // this pass would want anyway: it means the first logged-deletion round after a load is
         // DUE, so a decoded image carries no claim to have checkpointed anything.
@@ -12295,7 +12445,7 @@ mod a_records_blocks_can_live_on_the_shard_beside_the_record {
         let b = serde_json::to_vec(&with).expect("encoding a shard failed");
         assert_ne!(
             a, b,
-            "a filed layout did NOT change the stored bytes, so the field is skipped again and a              reload would drop where a multi-block record's blocks are"
+            "a filed layout did NOT change the stored bytes, so the field is skipped again and a reload would drop where a multi-block record's blocks are"
         );
 
         let back: ShardState =
@@ -12303,7 +12453,7 @@ mod a_records_blocks_can_live_on_the_shard_beside_the_record {
         assert_eq!(
             1,
             back.object_block_layouts.len(),
-            "the layout did not survive the round trip, so the field is written but not readable              back -- which is the same loss as not writing it"
+            "the layout did not survive the round trip, so the field is written but not readable back -- which is the same loss as not writing it"
         );
     }
 }
