@@ -1546,7 +1546,7 @@ impl Batch {
                             arrived_ms: *arrived_ms,
                         },
                     );
-                    if let Some(descriptor) = inner.slabs.get_mut(&plan.id) {
+                    if let Some(mut descriptor) = inner.slabs.get_mut(&plan.id) {
                         descriptor.updated_unix_ms = Some(*arrived_ms);
                     }
                 }
