@@ -12,6 +12,55 @@ pub(crate) struct PortableCheckpointImage {
     pub(crate) file_restore_origin: Option<(String, u64)>,
     pub(crate) block_slab_ids: BTreeSet<u64>,
     pub(crate) routing_range: routing_range_stamp::RoutingRangeStamp,
+    pub(crate) retained_slabs: crate::block_store::BlockStoreReadSnapshot,
+}
+
+struct CapturedPortableSource {
+    snapshot: ShardState,
+    retained_slabs: crate::block_store::BlockStoreReadSnapshot,
+    block_slab_ids: BTreeSet<u64>,
+    pending: BTreeSet<(u64, u64, u64)>,
+    largest: u64,
+}
+
+fn portable_dependencies(snapshot: &ShardState) -> Result<(BTreeSet<u64>, BTreeSet<(u64, u64, u64)>, u64), std::io::Error> {
+    let mut ids = BTreeSet::new();
+    let mut pending = BTreeSet::new();
+    let mut largest = 0;
+    let mut observe = |slab, offset, length| {
+        ids.insert(slab);
+        if crate::wal_record::is_wal_resident(slab) {
+            pending.insert((slab, offset, length));
+            largest = largest.max(length);
+        }
+    };
+    {
+        let mut entry = |address: &ElementEntry| observe(address.block_slab_id(), address.offset(), address.length());
+        storage_bucket_internals::visit_model_live_blocks(snapshot,
+            storage_bucket_internals::ModelWalkTally::WholeShardEntries,
+            |_, _| true, |_, _, _, address| entry(address));
+        for slots in snapshot.bucket_index.objects.values() {
+            for slot in slots.values() {
+                if let Some(elements) = slot.owned_elements() {
+                    for (_, address) in elements { entry(address); }
+                }
+                let record = slot.record();
+                if let ObjectBlockAddress::One(word) = record.block_address() {
+                    if word != 0 || record.block_size() != 0 {
+                        entry(&record.try_address().map_err(std::io::Error::other)?);
+                    }
+                }
+            }
+        }
+        for bucket in snapshot.bucket_index.bucket_map.values() {
+            for block in bucket.block_index.values() { entry(&block.address); }
+        }
+    }
+    for bucket in snapshot.bucket_index.bucket_map.values() {
+        for marker in bucket.tombstone_elements.iter() { observe(marker.block.0, marker.block.1, marker.block.2); }
+    }
+    snapshot.object_block_layouts.visit_stored_block_locations(observe);
+    Ok((ids, pending, largest))
 }
 
 /// Rewrite the physical locations of a decoded, detached checkpoint image.
@@ -104,6 +153,35 @@ pub(crate) fn translate_portable_checkpoint_index(
 }
 
 impl TemporalEngine {
+    fn capture_portable_source(
+        &self, shard_id: ShardId, stamp_local_frontier: bool,
+    ) -> Result<CapturedPortableSource, std::io::Error> {
+        self.shards.with_state(shard_id, |shard| {
+            let shard = shard.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                "portable capture requires a loaded serving owner"))?;
+            let mut snapshot = if bulk_ingest_mode() {
+                let bytes = std::fs::read(self.index_path(shard_id))?;
+                decode_index_bytes(&bytes).map_err(std::io::Error::other)?
+            } else {
+                let anchor = shard.checkpoint_wal_sequence().ok_or_else(|| std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock, "checkpoint state has an unapplied WAL prefix"))?;
+                let mut snapshot = shard.clone();
+                if stamp_local_frontier { snapshot.applied_wal_sequence = Some(anchor); }
+                snapshot
+            };
+            storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
+            let (block_slab_ids, pending, largest) = portable_dependencies(&snapshot)?;
+            let mut retained = crate::block_store::BlockStoreReadSnapshot::new(&self.block_store);
+            for id in block_slab_ids.iter().copied().filter(|id| !crate::wal_record::is_wal_resident(*id)) {
+                let authority = self.block_store.capture_slab_read(id)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
+                retained.pin(authority)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
+            }
+            Ok(CapturedPortableSource { snapshot, retained_slabs: retained, block_slab_ids, pending, largest })
+        })
+    }
+
     pub(crate) fn export_portable_checkpoint_index(
         &self,
         shard_id: ShardId,
@@ -126,70 +204,12 @@ impl TemporalEngine {
         self.materialize_synthetic_blocks(shard_id);
         let mut previous_pending = None;
         loop {
-            let index_bytes = if stamp_local_frontier && !bulk_ingest_mode() {
-                let (snapshot, _) = self.capture_shard_checkpoint(shard_id).ok_or_else(|| {
-                    std::io::Error::other("file checkpoint has no proven applied WAL frontier")
-                })?;
-                serialize_index(&snapshot)
-            } else {
-                self.export_index_bytes(shard_id)?
-            };
-            let mut snapshot = decode_index_bytes(&index_bytes)
-                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            let CapturedPortableSource { mut snapshot, retained_slabs, block_slab_ids, pending, largest } =
+                self.capture_portable_source(shard_id, stamp_local_frontier)?;
             // This cursor belongs to the receiver's previous local image and is
             // never a statement about the producer's new checkpoint stream.
             let file_restore_origin = snapshot.file_restore_frontier.take();
-            let index_bytes = if file_restore_origin.is_some() {
-                serialize_index(&snapshot)
-            } else {
-                index_bytes
-            };
-            let mut block_slab_ids = BTreeSet::new();
-            let mut pending = BTreeSet::new();
-            let mut largest = 0;
-            let mut observe = |slab, offset, length| {
-                block_slab_ids.insert(slab);
-                if crate::wal_record::is_wal_resident(slab) {
-                    pending.insert((slab, offset, length));
-                    largest = largest.max(length);
-                }
-            };
-            {
-                let mut observe_entry = |entry: &ElementEntry| {
-                    observe(entry.block_slab_id(), entry.offset(), entry.length());
-                };
-                // The image also stores model entries for released buckets.
-                storage_bucket_internals::visit_model_live_blocks(
-                    &snapshot, storage_bucket_internals::ModelWalkTally::WholeShardEntries,
-                    |_, _| true, |_, _, _, entry| observe_entry(entry),
-                );
-                for slots in snapshot.bucket_index.objects.values() {
-                    for slot in slots.values() {
-                        if let Some(elements) = slot.owned_elements() {
-                            for (_, address) in elements {
-                                observe_entry(address);
-                            }
-                        }
-                        let record = slot.record();
-                        if let ObjectBlockAddress::One(word) = record.block_address() {
-                            if word != 0 || record.block_size() != 0 {
-                                observe_entry(&record.try_address().map_err(std::io::Error::other)?);
-                            }
-                        }
-                    }
-                }
-                for bucket in snapshot.bucket_index.bucket_map.values() {
-                    for block in bucket.block_index.values() {
-                        observe_entry(&block.address);
-                    }
-                }
-            }
-            for bucket in snapshot.bucket_index.bucket_map.values() {
-                for marker in bucket.tombstone_elements.iter() {
-                    observe(marker.block.0, marker.block.1, marker.block.2);
-                }
-            }
-            snapshot.object_block_layouts.visit_stored_block_locations(observe);
+            let index_bytes = serialize_index(&snapshot);
             let (start_routing_bucket, end_routing_bucket) = snapshot.routing_range();
             if pending.is_empty() {
                 return Ok(PortableCheckpointImage {
@@ -201,6 +221,7 @@ impl TemporalEngine {
                         start_routing_bucket,
                         end_routing_bucket,
                     },
+                    retained_slabs,
                 });
             }
             if previous_pending.is_some_and(|count| pending.len() >= count) {
@@ -215,6 +236,7 @@ impl TemporalEngine {
                 .filter(|id| crate::wal_record::is_wal_resident(*id))
                 .collect();
             drop(snapshot);
+            drop(retained_slabs);
             // Reuse the model-aware rewrite, including packed-member ownership and its
             // durability barrier. One oversized block must not stall every later round.
             self.compact_shard_blocks_relocating(

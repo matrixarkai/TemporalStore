@@ -126,6 +126,71 @@ jobs:
       - name: cargo check (all targets)
         run: cargo check -p temporalstore-rust --all-targets
 
+      - name: cargo test (slab lifecycle admission and recovery, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/slab-lifecycle
+          passed_tests=0
+          for t in \
+            block_store::slab_operations::tests::paused_purge_allows_peer_roll_and_preserves_its_manifest_on_reopen \
+            block_store::slab_operations::tests::paused_purge_allows_unrelated_owned_append_and_selected_barrier \
+            block_store::slab_operations::tests::callback_whole_sync_refuses_before_waiting_for_a_loaded_owned_writer \
+            block_store::slab_operations::tests::overlapping_lazy_miss_callers_release_their_shared_unbound_owner \
+            block_store::slab_operations::tests::default_replacement_before_physical_admission_reselects_the_provider \
+            block_store::slab_operations::tests::admitted_default_fill_survives_replacement_and_excludes_conflicting_import \
+            block_store::slab_operations::tests::attached_provider_misses_and_same_id_callback_reentry_are_bounded \
+            block_store::slab_operations::tests::lazy_fill_failure_keeps_authority_recoverable_and_no_source_miss_is_inert \
+            block_store::slab_operations::tests::invalid_fetched_bytes_release_unbound_owner_without_touching_durable_debt \
+            block_store::slab_operations::tests::current_and_preexisting_legacy_roots_keep_authority_but_running_aliases_do_not \
+            block_store::durable_namespace::tests::restart_restores_exact_current_among_same_id_histories \
+            block_store::durable_namespace::tests::productive_batches_have_constant_publications_and_syncs_and_idle_has_zero \
+            block_store::durable_namespace::tests::owned_reservation_cleanup_adds_only_a_fixed_number_of_batch_barriers \
+            block_store::durable_namespace::tests::failed_transition_and_namespace_sync_recover_before_retry_or_reopen \
+            block_store::durable_namespace::tests::failed_replacement_never_serves_candidate_and_recovery_restores_predecessor \
+            block_store::durable_namespace::tests::post_namespace_manifest_failures_reopen_to_a_valid_committed_binding \
+            block_store::durable_namespace::tests::failed_unlink_and_sync_do_not_lose_recovery_authority \
+            block_store::durable_namespace::tests::legacy_unique_migrates_and_legacy_ambiguous_never_guesses \
+            block_store::durable_namespace::tests::corrupt_missing_or_downgraded_identity_manifest_fails_closed \
+            block_store::durable_namespace::tests::wrong_anchor_inode_is_not_authority_even_with_same_length_and_payload \
+            block_store::durable_namespace::tests::lazy_binding_survives_restart_and_materialization_keeps_its_token \
+            block_store::durable_namespace::tests::shared_read_fence_refuses_mutation_until_exact_reader_finishes \
+            block_store::durable_namespace::tests::failed_owned_materialization_rolls_back_its_reservation_with_the_lazy_binding \
+            block_store::durable_namespace::tests::completion_invalidates_an_empty_scan_started_after_admission \
+            block_store::durable_namespace::tests::legacy_root_plus_same_id_trash_is_not_a_proven_current_incarnation \
+            block_store::durable_namespace::tests::legacy_unknown_arrival_gets_a_full_window_not_an_old_payload_mtime \
+            block_store::durable_namespace::tests::stale_batch_cannot_act_through_a_new_ticket_for_the_same_id \
+            block_store::durable_namespace::tests::reports_and_scans_refuse_busy_or_failed_identity_authority \
+            block_store::durable_namespace::tests::count_memo_cannot_reuse_a_same_length_same_mtime_replacement
+          do
+            log="/tmp/slab-lifecycle/${t//::/_}.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 29 ] || { echo '::error::expected all 29 slab lifecycle tests to execute and pass'; exit 1; }
+
+      - name: Retain slab lifecycle execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slab-lifecycle-execution
+          path: /tmp/slab-lifecycle/*.log
+          if-no-files-found: error
+
       - name: cargo test (metrics main7bbd runtime refresh, hard gate)
         timeout-minutes: 30
         run: |

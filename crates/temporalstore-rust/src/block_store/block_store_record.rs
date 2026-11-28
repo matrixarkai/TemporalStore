@@ -1224,7 +1224,7 @@ mod owned_slab_tests {
                 let root = tempfile::tempdir().unwrap();
                 let store = BlockStore::new(root.path());
                 store.install_slab(17, &bytes).unwrap();
-                store.inner.lock().unwrap().persist_slab_manifest_counted().unwrap();
+                store.catalog().persist_slab_manifest_counted().unwrap();
                 drop(store);
                 if !keep_manifest {
                     std::fs::remove_file(super::super::slab_manifest_path(root.path())).unwrap();

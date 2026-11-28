@@ -217,6 +217,7 @@ pub(super) struct OwnedWriter {
     current: Option<OwnedSlab>,
     needs_directory_sync: bool,
     pending_retirement: Option<SlabWriterLease>,
+    namespace_confirmation_pending: bool,
     #[cfg(test)]
     after_complete_write: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     #[cfg(test)]
@@ -234,7 +235,7 @@ struct OwnedSlab {
     lease: SlabWriterLease,
 }
 
-fn reservation_path(root: &Path, id: u64) -> PathBuf {
+pub(super) fn reservation_path(root: &Path, id: u64) -> PathBuf {
     root.join(format!("slab_reservation_{id:020}"))
 }
 
@@ -319,6 +320,9 @@ fn invalid_cursor() -> Error {
 }
 
 fn sync_writer_directory(root: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    durable_namespace::note_owned_directory_barrier();
+    paths::note_directory_sync();
     File::open(root)?.sync_all()
 }
 
@@ -390,7 +394,11 @@ impl OwnedWriter {
         let mut slabs = SlabCatalog::new();
         set_slab_state(&mut slabs, id, BlockStoreSlabState::Active);
         slabs.get_mut(&id).unwrap().owner_shard_id = Some(owner);
-        self.roll_registered(root, owner, id, slabs.writer_lease(id).unwrap())
+        self.roll_registered(root, owner, id, slabs.writer_lease(id).unwrap(), |header| {
+            let file = publish_new_header(&slab_path(root, id), header, true)?;
+            File::open(root)?.sync_all()?;
+            Ok(file)
+        })
     }
 
     fn roll_registered(
@@ -399,6 +407,7 @@ impl OwnedWriter {
         owner: u64,
         id: u64,
         lease: SlabWriterLease,
+        install: impl FnOnce(&[u8]) -> Result<File, BlockStoreError>,
     ) -> Result<BlockStoreRollReport, BlockStoreError> {
         self.sync(root)?;
         fs::create_dir_all(root)?;
@@ -415,9 +424,7 @@ impl OwnedWriter {
             let directory = File::open(root)?;
             directory.sync_all()?;
 
-            let file = publish_new_header(&path, &header, true)?;
-            directory.sync_all()?;
-            file
+            install(&header)?
         };
 
         let initial_offset = OWNED_SLAB_HEADER_LEN as u64;
@@ -514,6 +521,7 @@ impl OwnedWriter {
             }),
             needs_directory_sync: false,
             pending_retirement: None,
+            namespace_confirmation_pending: false,
             #[cfg(test)]
             after_complete_write: None,
             #[cfg(test)]
@@ -599,10 +607,10 @@ impl OwnedWriter {
 pub(super) fn recover_owned_writers(
     root: &Path,
     slabs: &mut SlabCatalog,
+    namespace: &durable_namespace::Catalog,
 ) -> Result<(BTreeMap<u64, Arc<OwnedWriterEntry>>, u64), BlockStoreError> {
     let mut writers = BTreeMap::new();
     let mut highest = 0;
-    let mut quarantined = None;
     if !root.is_dir() {
         return Ok((writers, highest));
     }
@@ -626,21 +634,9 @@ pub(super) fn recover_owned_writers(
             let owner = slab_owner(&reservation, id)?.ok_or_else(invalid_cursor)?;
             if let Some(slab) = slabs.get(&id).map(|slab| slab.clone()) {
                 if slab.state == BlockStoreSlabState::DelayedDestroy {
-                    if quarantined.is_none() {
-                        let mut paths = BTreeMap::new();
-                        for entry in fs::read_dir(delayed_destroy_dir(root))? {
-                            let entry = entry?;
-                            if let Some(id) = delayed_destroy_slab_id_from_name(&entry.file_name())
-                            {
-                                if paths.insert(id, entry.path()).is_some() {
-                                    return Err(invalid_cursor().into());
-                                }
-                            }
-                        }
-                        quarantined = Some(paths);
-                    }
-                    let paths = quarantined.as_ref().expect("quarantine directory indexed");
-                    let path = paths.get(&id).ok_or_else(invalid_cursor)?;
+                    let Some(durable_namespace::Binding::Quarantine { name, .. }) = namespace.current.get(&id)
+                        else { return Err(invalid_cursor().into()); };
+                    let path = delayed_destroy_dir(root).join(name);
                     let mut header = [0; OWNED_SLAB_HEADER_LEN];
                     File::open(path)?.read_exact(&mut header)?;
                     if slab_owner(&header, id)? != Some(owner) {
@@ -668,6 +664,9 @@ pub(super) fn recover_owned_writers(
                     .try_into()
                     .unwrap(),
             );
+            if !matches!(namespace.current.get(&id), Some(durable_namespace::Binding::Root { .. })) {
+                return Err(invalid_cursor().into());
+            }
             if slabs.protected(id) { return Err(invalid_cursor().into()); }
             let lease = slabs.writer_lease(id).ok_or_else(invalid_cursor)?;
             let writer = OwnedWriter::recover_registered(root, owner, lease)?;
@@ -697,27 +696,37 @@ impl BlockStoreInner {
         self.block_slab_id == id || self.slabs.protected(id)
     }
 
+}
+
+impl BlockStore {
     pub(super) fn cleanup_purged_reservations(
         &self,
         ids: &[u64],
         purged_from: &Path,
+        tickets: &[super::slab_operations::Ticket],
     ) -> Result<(), BlockStoreError> {
+        let authorized = tickets.iter().filter(|ticket| ticket.authorizes(self, ticket.completion().slab()))
+            .map(|ticket| ticket.completion().slab()).collect::<BTreeSet<_>>();
+        let inner = self.catalog();
         let purged = ids
             .iter()
             .copied()
             .filter(|id| {
-                *id < self.owned_highest_id
-                    && self.slabs.get(id).is_some_and(|slab| {
+                authorized.contains(id)
+                    && *id < inner.owned_highest_id
+                    && inner.slabs.get(id).is_some_and(|slab| {
                         slab.owner_shard_id.is_some() && slab.state == BlockStoreSlabState::Purged
                     })
             })
             .collect::<Vec<_>>();
+        let highest = inner.owned_highest_id;
+        let root = inner.root.clone();
+        drop(inner);
         if purged.is_empty() {
             return Ok(());
         }
         // Keep one durable reservation as the allocator's high-water mark.
-        let highest = self.owned_highest_id;
-        let mark = match fs::read(reservation_path(&self.root, highest)) {
+        let mark = match fs::read(reservation_path(&root, highest)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -726,20 +735,20 @@ impl BlockStoreInner {
             return Err(invalid_cursor().into());
         }
         sync_writer_directory(purged_from)?;
-        if purged_from != self.root.as_path() {
-            sync_writer_directory(&self.root)?;
+        if purged_from != root.as_path() {
+            sync_writer_directory(&root)?;
         }
         for id in purged {
-            if slab_path(&self.root, id).try_exists()? {
+            if slab_path(&root, id).try_exists()? {
                 continue;
             }
-            match fs::remove_file(reservation_path(&self.root, id)) {
+            match fs::remove_file(reservation_path(&root, id)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        sync_writer_directory(&self.root)?;
+        sync_writer_directory(&root)?;
         Ok(())
     }
 }
@@ -772,11 +781,13 @@ impl BlockStore {
         writer: &mut OwnedWriter,
     ) -> Result<BlockStoreRollReport, BlockStoreError> {
         writer.sync(&self.read_view.root)?;
+        self.confirm_owned_cursor_if_pending(writer)?;
         let (id, lease) = {
-            let mut inner = self.inner.lock().expect("block store lock poisoned");
+            let mut inner = self.catalog();
             let highest = inner
                 .owned_highest_id
                 .max(inner.block_slab_id)
+                .max(inner.namespace.highwater.unwrap_or(0))
                 .max(inner.slabs.last_key_value().map_or(0, |(id, _)| *id));
             let id = highest
                 .checked_add(1)
@@ -791,16 +802,38 @@ impl BlockStore {
             inner.slabs.get_mut(&id).expect("reserved owned record").owner_shard_id = Some(shard_id);
             (id, inner.slabs.writer_lease(id).expect("reserved owned lease"))
         };
-        // Retain the provisional claim through catalog finalization even when
-        // roll_registered fails before installing its own current-writer lease.
-        let result = writer.roll_registered(&self.read_view.root, shard_id, id, lease.fork());
+        let mut ticket = self.slab_operation(id)?;
+        self.recover_namespace(std::slice::from_ref(&ticket))?;
+        let mut plan = self.namespace_plan(id, durable_namespace::Action::Install)?;
+        plan.capture_new_reservation(&self.read_view.root, Some(shard_id))?;
+        let batch = self.prepare_namespace(vec![plan], std::slice::from_mut(&mut ticket))?;
+        let result = writer.roll_registered(&self.read_view.root, shard_id, id, lease.fork(), |header| {
+            drop(batch.write_candidate(self, &ticket, header)?);
+            batch.execute(self, &ticket)?;
+            durable_namespace::sync_names(&self.read_view.root, true, false)?;
+            let file = OpenOptions::new().read(true).append(true).open(slab_path(&self.read_view.root, id))?;
+            let mut inner = self.catalog();
+            set_slab_state(&mut inner.slabs, id, BlockStoreSlabState::Active);
+            let mut row = inner.slabs.get_mut(&id).expect("new owned slab descriptor");
+            row.owner_shard_id = Some(shard_id);
+            row.physical_bytes = OWNED_SLAB_HEADER_LEN as u64;
+            row.readable_prefix_physical_bytes = OWNED_SLAB_HEADER_LEN as u64;
+            drop(row);
+            batch.commit(&mut inner, std::slice::from_ref(&ticket))?;
+            Ok(file)
+        });
         #[cfg(test)]
         if let Some((entered, release)) = writer.after_roll_io.take() {
             entered.send(()).unwrap();
             release.recv_timeout(std::time::Duration::from_secs(10))
                 .expect("roll completion requires explicit release");
         }
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
+        // A failed cursor barrier must not acknowledge the published incarnation.
+        if result.is_err() {
+            ticket.advance(self);
+            writer.namespace_confirmation_pending = writer.id() == Some(id);
+        }
+        let mut inner = self.catalog();
         if writer.id() == Some(id) {
             // The outgoing exact record was sealed before its lease could be
             // released. Do not restamp an ID that GC may already have retired.
@@ -815,9 +848,34 @@ impl BlockStore {
         } else {
             set_slab_state(&mut inner.slabs, id, BlockStoreSlabState::Sealed);
         }
+        if result.is_ok() { ticket.confirm_namespace(self)?; }
         drop(inner);
+        if result.is_ok() { batch.cleanup(self, std::slice::from_ref(&ticket))?; }
         drop(lease);
         result
+    }
+
+    pub(super) fn confirm_owned_cursor_if_pending(
+        &self, writer: &mut OwnedWriter,
+    ) -> Result<(), BlockStoreError> {
+        if !writer.namespace_confirmation_pending { return Ok(()); }
+        writer.sync(&self.read_view.root)?;
+        let id = writer.id().expect("unconfirmed cursor must have an owned slab");
+        let ticket = self.slab_operation(id)?;
+        let current = {
+            let inner = self.catalog();
+            inner.slabs.protected(id)
+                && inner.slabs.get(&id).is_some_and(|slab| slab.state == BlockStoreSlabState::Active)
+                && !inner.namespace.pending.contains_key(&id)
+                && matches!(inner.namespace.current.get(&id), Some(durable_namespace::Binding::Root { .. }))
+        };
+        if !current {
+            return Err(BlockStoreError::SlabReadUnavailable { block_slab_id: id,
+                reason: "writer barrier no longer owns the active incarnation" });
+        }
+        ticket.confirm_namespace(self)?;
+        writer.namespace_confirmation_pending = false;
+        Ok(())
     }
 
     pub(crate) fn roll_slab_for_shard(
@@ -918,6 +976,7 @@ impl BlockStore {
         block_id: u64,
         object_id: Option<u64>,
     ) -> Result<ElementEntry, BlockStoreError> {
+        self.confirm_owned_cursor_if_pending(writer)?;
         if writer.id().is_none()
             || (writer.offset() > OWNED_SLAB_HEADER_LEN as u64
                 && should_roll_before_append(
@@ -2057,9 +2116,9 @@ mod tests {
         let root = root.path();
         let mut first = OwnedWriter::default();
         let mut second = OwnedWriter::default();
-        first.roll(root, 0, 1).unwrap();
-        second.roll(root, 42, 2).unwrap();
-        first.roll(root, 0, 3).unwrap();
+        first.roll(root, 0, 1, |header| Ok(publish_new_header(&slab_path(root, 1), header, true)?)).unwrap();
+        second.roll(root, 42, 2, |header| Ok(publish_new_header(&slab_path(root, 2), header, true)?)).unwrap();
+        first.roll(root, 0, 3, |header| Ok(publish_new_header(&slab_path(root, 3), header, true)?)).unwrap();
         let store = BlockStore::new(root);
         let slabs = store.slab_descriptors();
         let find = |id| slabs.iter().find(|slab| slab.block_slab_id == id).unwrap();
@@ -2136,9 +2195,7 @@ mod tests {
                 let store = BlockStore::new(root);
                 let id = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
                 store
-                    .inner
-                    .lock()
-                    .unwrap()
+                    .catalog()
                     .persist_slab_manifest_counted()
                     .unwrap();
                 drop(store);
@@ -2279,7 +2336,7 @@ mod tests {
         receiver.install_transferred_slab(id, &first_bytes, owner).unwrap();
 
         let mut snapshot = BlockStoreReadSnapshot::new(&receiver);
-        snapshot.pin(id);
+        snapshot.pin(receiver.capture_slab_read(id).unwrap()).unwrap();
         assert!(receiver.install_transferred_slab(id, &second_bytes, owner).is_err());
         assert_eq!(receiver.read(&first).unwrap(), b"first");
         drop(snapshot);
@@ -2497,11 +2554,17 @@ mod tests {
         let unresolved = store.active_block_slab_ids();
         assert_eq!(unresolved.len(), before.len() + 1);
         assert!(unresolved.contains(&first.block_slab_id()));
+        let pending = *unresolved.difference(&before).next().expect("failed roll must expose a new pending incarnation");
+        assert!(matches!(store.capture_slab_read(pending), Err(BlockStoreError::SlabReadUnavailable { .. })));
         store.sync_durable().unwrap();
         let resolved = store.active_block_slab_ids();
         assert_eq!(resolved.len(), before.len());
         assert!(!resolved.contains(&first.block_slab_id()));
         assert_eq!(store.read(&first).unwrap(), b"first");
+        let mut retained = BlockStoreReadSnapshot::new(&store);
+        retained.pin(store.capture_slab_read(pending).unwrap()).unwrap();
+        assert_eq!(store.read_slab_for_transfer_retained(&retained, pending).unwrap().0,
+            store.read_slab(pending).unwrap());
     }
 
     #[test]

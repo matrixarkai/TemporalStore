@@ -2061,12 +2061,11 @@ where
                 )?),
             )
             .await?;
-        self.object_store
-            .put(
-                &self.index_key(shard_id),
-                Bytes::from(engine.export_index_bytes(shard_id)?),
-            )
-            .await?;
+        let image = engine.export_portable_checkpoint_index(shard_id)
+            .map_err(|error| Self::checkpoint_capture_error(shard_id, error))?;
+        let retained_slabs = image.retained_slabs;
+        self.object_store.put(&self.index_key(shard_id), Bytes::from(image.index_bytes)).await?;
+        drop(retained_slabs);
         Ok(())
     }
 
@@ -2075,9 +2074,16 @@ where
         shard_id: ShardId,
         block_store: &BlockStore,
     ) -> Result<Vec<u64>, SharedStoreReplicationError> {
+        let ids = block_store.slab_ids()?;
+        let mut retained = BlockStoreReadSnapshot::new(block_store);
+        // This endpoint enumerates current physical files, not a historical index.
+        // Bind every selected file before the first upload can suspend the task.
+        for &id in &ids {
+            retained.pin(block_store.capture_slab_read(id)?)?;
+        }
         let mut published = Vec::new();
-        for block_slab_id in block_store.slab_ids()? {
-            let (bytes, owner) = block_store.read_slab_for_transfer(block_slab_id)?;
+        for block_slab_id in ids {
+            let (bytes, owner) = block_store.read_slab_for_transfer_retained(&retained, block_slab_id)?;
             let key = match owner {
                 Some(owner) => format!(
                     "{}{}", self.block_slab_prefix(shard_id),
@@ -2116,8 +2122,9 @@ where
         // registry -- so an index carrying one names a place the restoring node cannot reach, and
         // that read returns nothing with no error. Materialising them first means the index names
         // only slabs this checkpoint actually uploads.
-        let image = engine.export_portable_checkpoint_index(shard_id)?;
-        let _retained_slabs = Self::prepare_checkpoint_slabs(shard_id, &image, block_store)?;
+        let image = engine.export_portable_checkpoint_index(shard_id)
+            .map_err(|error| Self::checkpoint_capture_error(shard_id, error))?;
+        Self::prepare_checkpoint_slabs(shard_id, &image, block_store)?;
         self.publish_captured_checkpoint(shard_id, checkpoint_wal_index, image, block_store).await
     }
 
@@ -2132,8 +2139,9 @@ where
         prepare_tail: impl FnOnce(u64) -> Result<Vec<SharedStoreWalEntry>, std::io::Error>,
     ) -> Result<SharedStoreCheckpointManifest, SharedStoreReplicationError> {
         self.enforce_fence(shard_id).await?;
-        let image = engine.export_file_checkpoint_index(shard_id)?;
-        let _retained_slabs = Self::prepare_checkpoint_slabs(shard_id, &image, block_store)?;
+        let image = engine.export_file_checkpoint_index(shard_id)
+            .map_err(|error| Self::checkpoint_capture_error(shard_id, error))?;
+        Self::prepare_checkpoint_slabs(shard_id, &image, block_store)?;
         let frontier = image.local_wal_frontier.ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "file checkpoint image has no WAL frontier")
         })?;
@@ -2169,26 +2177,33 @@ where
         self.publish_captured_checkpoint(shard_id, shared_frontier, image, block_store).await
     }
 
+    fn checkpoint_capture_error(shard_id: ShardId, error: std::io::Error) -> SharedStoreReplicationError {
+        if let Some(BlockStoreError::SlabReadUnavailable { block_slab_id, .. }) =
+            error.get_ref().and_then(|source| source.downcast_ref::<BlockStoreError>()) {
+            return SharedStoreReplicationError::CheckpointSlabNotDurable { shard_id, block_slab_id: *block_slab_id };
+        }
+        error.into()
+    }
+
     fn prepare_checkpoint_slabs(
         shard_id: ShardId,
         image: &crate::engine::PortableCheckpointImage,
         block_store: &BlockStore,
-    ) -> Result<BlockStoreReadSnapshot, SharedStoreReplicationError> {
-        let mut retained = BlockStoreReadSnapshot::new(block_store);
-        for &id in &image.block_slab_ids {
-            retained.pin(id);
+    ) -> Result<(), SharedStoreReplicationError> {
+        if !image.retained_slabs.belongs_to(block_store) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "checkpoint capture belongs to another block store").into());
         }
         for &block_slab_id in &image.block_slab_ids {
+            if !image.retained_slabs.covers(block_slab_id) {
+                return Err(SharedStoreReplicationError::CheckpointSlabNotDurable { shard_id, block_slab_id });
+            }
             if !block_store.has_local_slab(block_slab_id)? {
-                // Fetch only a named dependency, and validate its bound source.
-                block_store.ensure_slab_present(block_slab_id)?;
-                if !block_store.has_local_slab(block_slab_id)? {
-                    return Err(SharedStoreReplicationError::CheckpointSlabNotDurable { shard_id, block_slab_id });
-                }
+                return Err(SharedStoreReplicationError::CheckpointSlabNotDurable { shard_id, block_slab_id });
             }
         }
         block_store.sync_durable()?;
-        Ok(retained)
+        Ok(())
     }
 
     async fn publish_captured_checkpoint(
@@ -2198,6 +2213,7 @@ where
         image: crate::engine::PortableCheckpointImage,
         block_store: &BlockStore,
     ) -> Result<SharedStoreCheckpointManifest, SharedStoreReplicationError> {
+        let retained_slabs = image.retained_slabs;
         let checkpoint_id = uuid::Uuid::new_v4().to_string();
         let prefix = self.checkpoint_prefix(shard_id, &checkpoint_id);
         let index_key = format!("{prefix}index/shard.index.json");
@@ -2211,7 +2227,7 @@ where
         let slab_by_slab = block_store.checkpoint_slab_descriptors(&image.block_slab_ids);
         let mut block_slabs = Vec::with_capacity(image.block_slab_ids.len());
         for block_slab_id in image.block_slab_ids {
-            let (bytes, owner) = block_store.read_slab_for_transfer(block_slab_id)?;
+            let (bytes, owner) = block_store.read_slab_for_transfer_retained(&retained_slabs, block_slab_id)?;
             let name = match owner {
                 Some(owner) => owned_block_slab_object_name(block_slab_id, owner),
                 None => block_slab_object_name(block_slab_id),
@@ -9952,6 +9968,37 @@ mod tests {
                 value: Some(b"wal-value".to_vec())
             }
         );
+    }
+
+    #[tokio::test]
+    async fn detached_file_image_retains_exact_slabs_until_upload_finishes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = test_engine(root.path(), "source");
+        source.load_shard(1);
+        assert!(source.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: "captured".into(), value: b"captured exact value".to_vec() },
+        }).status.ok);
+        let image = source.export_file_checkpoint_index(1).unwrap();
+        let ids = image.block_slab_ids.clone();
+        assert_eq!(ids.len(), 1);
+        let id = *ids.first().unwrap();
+        let frontier = image.local_wal_frontier.unwrap();
+        let blocks = source.block_store();
+        let exact = blocks.read_slab_for_transfer_retained(&image.retained_slabs, id).unwrap().0;
+        blocks.roll_slab_for_shard(1).unwrap();
+        assert!(source.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: "captured".into(), value: b"newer value".to_vec() },
+        }).status.ok);
+        let attempted = blocks.gc_slabs_before(u64::MAX).unwrap();
+        assert!(!attempted.removed_block_slab_ids.contains(&id));
+        assert_eq!(blocks.read_slab_for_transfer_retained(&image.retained_slabs, id).unwrap().0, exact);
+        let (store, replicator) = test_shared_store(root.path());
+        let manifest = replicator.publish_captured_checkpoint(1, frontier, image, &blocks).await.unwrap();
+        let uploaded = manifest.block_slabs.iter().find(|slab| slab.block_slab_id == id).unwrap();
+        assert_eq!(store.get(&uploaded.key).await.unwrap().as_ref(), exact.as_slice());
+        assert!(blocks.gc_slabs_before(u64::MAX).unwrap().removed_block_slab_ids.contains(&id));
     }
 
     #[tokio::test]

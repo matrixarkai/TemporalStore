@@ -243,13 +243,27 @@ pub(super) fn reconcile_slab_manifest_with_disk(
     root: &Path,
     slabs: &mut SlabCatalog,
 ) -> Result<SlabManifestReconcileOutcome, BlockStoreError> {
+    reconcile_with_reports(root, slabs, delayed_destroy_slab_reports_at(root)?)
+}
+
+pub(super) fn reconcile_with_identity(
+    root: &Path, slabs: &mut SlabCatalog, catalog: &durable_namespace::Catalog,
+) -> Result<SlabManifestReconcileOutcome, BlockStoreError> {
+    let mut outcome = reconcile_with_reports(root, slabs, catalog.delayed_reports(root)?)?;
+    outcome.changed |= catalog.apply_lifecycle(slabs);
+    Ok(outcome)
+}
+
+fn reconcile_with_reports(
+    root: &Path, slabs: &mut SlabCatalog, reports: Vec<BlockStoreDelayedDestroySlabReport>,
+) -> Result<SlabManifestReconcileOutcome, BlockStoreError> {
     let mut retired = Vec::new();
     let mut changed = false;
     let mut file_bytes_read = 0_u64;
     let mut file_reads = 0_u64;
     let live_slab_ids = slab_ids_at(root)?.into_iter().collect::<BTreeSet<_>>();
     let owned_formats = owned_writer::owned_format_ids(root)?;
-    let delayed_slabs = delayed_destroy_slab_reports_at(root)?
+    let delayed_slabs = reports
         .into_iter()
         .map(|report| (report.block_slab_id, report))
         .collect::<BTreeMap<_, _>>();
@@ -538,6 +552,22 @@ pub(super) fn persist_slab_manifest(
     slabs: &SlabCatalog,
     stats: &mut BlockStoreStats,
 ) -> Result<(), BlockStoreError> {
+    if durable_namespace::marker(root).try_exists()? {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "identity manifest cannot be replaced by a descriptor-only cache").into());
+    }
+    let bytes = super::slab_manifest_wire::encode_slab_record_manifest(1, slabs.values());
+    persist_slab_manifest_bytes(root, bytes, stats, false)
+}
+
+pub(super) fn persist_slab_manifest_with_identity(
+    root: &Path, slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
+    namespace: &durable_namespace::Catalog, stats: &mut BlockStoreStats,
+) -> Result<(), BlockStoreError> {
+    let bytes = super::slab_manifest_wire::encode_slab_manifest_with_identity(slabs.values(), namespace)?;
+    persist_slab_manifest_bytes(root, bytes, stats, true)
+}
+
+fn persist_slab_manifest_bytes(root: &Path, bytes: Vec<u8>, stats: &mut BlockStoreStats, identity: bool) -> Result<(), BlockStoreError> {
     std::fs::create_dir_all(root)?;
     let path = slab_manifest_path(root);
     let temp_path = path.with_extension(format!(
@@ -551,17 +581,24 @@ pub(super) fn persist_slab_manifest(
     // single checksummed frame, so its length and crc have to be known before the first byte goes
     // out; holding the encoded bytes is what that costs, and cloning every descriptor into a
     // `BlockStoreSlabManifest` first would hold them all a second time.
-    let bytes = super::slab_manifest_wire::encode_slab_record_manifest(1, slabs.values());
+    #[cfg(test)]
+    if identity { durable_namespace::note_publication(); }
     {
         let mut temp = CountedFileWrites(std::fs::File::create(&temp_path)?);
         temp.write_all(&bytes)?;
         temp.flush()?;
         // `sync_all` on the `File` itself. Nothing is buffered above it, so what is made durable
         // is exactly the frame that was encoded.
+        #[cfg(test)]
+        catalog_publication::publication_error("temp_sync")?;
+        #[cfg(test)]
+        if identity { durable_namespace::note_metadata_sync(); }
         temp.0.sync_all()?;
     }
     std::fs::rename(&temp_path, &path)?;
-    sync_parent_dir(&path)?;
+    #[cfg(test)]
+    catalog_publication::publication_error("directory_sync")?;
+    if identity { durable_namespace::sync_dir(root)?; } else { sync_parent_dir(&path)?; }
     // Counted where the manifest LANDS. Any `?` above means the document never replaced the live
     // one, and a count taken on entry would report a write that did not happen.
     stats.slab_manifest_writes = stats.slab_manifest_writes.saturating_add(1);

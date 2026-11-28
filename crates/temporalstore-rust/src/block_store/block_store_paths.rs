@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// counts block-store directory fsyncs and nothing else.
 static DIRECTORY_FSYNCS: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn note_directory_sync() { DIRECTORY_FSYNCS.fetch_add(1, Ordering::Relaxed); }
+
 /// Directory fsyncs issued by the block store so far.
 ///
 /// A caller measuring a stage must take a delta across it, never an absolute: this is
