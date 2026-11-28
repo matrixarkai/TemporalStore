@@ -27,7 +27,7 @@
 //! # BYTES
 //!
 //! One field-1 length-delimited record per entry, oldest first, each holding fields 1 to 4 in order
-//! (token, snapshots written, cells created, cells merged) as varints. The encoding is canonical:
+//! (token, samples written, cells created, cells merged) as varints. The encoding is canonical:
 //! [`RetryRing::decode`] refuses a value that is not exactly what [`RetryRing::encode`] writes
 //! (unknown, missing, repeated or out-of-order fields, trailing bytes, more entries than the
 //! capacity, a token twice), and never panics on a malformed or truncated value.
@@ -42,7 +42,7 @@ pub(crate) const RETRY_RING_CAPACITY: usize = 16;
 /// What the first application of a token landed: the three counts of the merge receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RetryReceipt {
-    pub(crate) snapshots_written: u64,
+    pub(crate) samples_written: u64,
     pub(crate) cells_created: u64,
     pub(crate) cells_merged: u64,
 }
@@ -115,10 +115,7 @@ impl RetryRing {
         let mut record = Vec::new();
         for (token, receipt) in &self.entries {
             record.clear();
-            encode_varint_field(&mut record, 1, *token);
-            encode_varint_field(&mut record, 2, receipt.snapshots_written);
-            encode_varint_field(&mut record, 3, receipt.cells_created);
-            encode_varint_field(&mut record, 4, receipt.cells_merged);
+            write_entry(&mut record, *token, receipt);
             encode_bytes_field(&mut out, 1, &record);
         }
         out
@@ -190,6 +187,33 @@ impl<'de> serde::Deserialize<'de> for RetryRing {
     }
 }
 
+/// One entry's four fields, as a ring stores each of its entries.
+fn write_entry(out: &mut Vec<u8>, token: u64, receipt: &RetryReceipt) {
+    encode_varint_field(out, 1, token);
+    encode_varint_field(out, 2, receipt.samples_written);
+    encode_varint_field(out, 3, receipt.cells_created);
+    encode_varint_field(out, 4, receipt.cells_merged);
+}
+
+/// One entry in the spelling a ring gives each of its entries, which is also how a log record
+/// carries the entry a write filed: the same four fields and no other spelling, so the log and
+/// the index image cannot disagree about what a token's receipt is.
+pub(crate) fn encode_entry(token: u64, receipt: &RetryReceipt) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    write_entry(&mut out, token, receipt);
+    out
+}
+
+/// The entry [`encode_entry`] wrote, refused if it is truncated, has bytes after its last field,
+/// or spells a number in any way but the shortest.
+pub(crate) fn decode_logged_entry(bytes: &[u8]) -> Result<(u64, RetryReceipt), String> {
+    let (token, receipt) = decode_entry(bytes)?;
+    if encode_entry(token, &receipt) != bytes {
+        return Err("retry entry is not in its canonical spelling".to_string());
+    }
+    Ok((token, receipt))
+}
+
 fn read_varint(bytes: &[u8], cursor: &mut usize) -> Result<u64, String> {
     decode_varint(bytes, cursor).ok_or_else(|| "truncated or overlong varint".to_string())
 }
@@ -208,8 +232,8 @@ fn decode_entry(record: &[u8]) -> Result<(u64, RetryReceipt), String> {
     if cursor != record.len() {
         return Err("retry entry has bytes after its last field".to_string());
     }
-    let [token, snapshots_written, cells_created, cells_merged] = values;
-    Ok((token, RetryReceipt { snapshots_written, cells_created, cells_merged }))
+    let [token, samples_written, cells_created, cells_merged] = values;
+    Ok((token, RetryReceipt { samples_written, cells_created, cells_merged }))
 }
 
 #[cfg(test)]

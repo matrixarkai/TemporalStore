@@ -8,7 +8,7 @@
 //! landed, and the same token again answers that receipt, marked as a replay, and writes nothing.
 //!
 //! WHAT EACH GUARD CAN ONLY PASS ON THE NEW PATH.
-//!   * the retry answers `(1 snapshot, 1 cell created, 0 merged)` with `replayed` set. A merge that
+//!   * the retry answers `(1 sample, 1 cell created, 0 merged)` with `replayed` set. A merge that
 //!     ran again would say `(1, 0, 1)`: the cell exists by then. Only the stored first receipt says
 //!     "created", and only the replay path sets the flag.
 //!   * the stored series is byte-identical before and after the retry, and the `Sum` lane holds the
@@ -94,12 +94,12 @@ fn send(engine: &TemporalEngine, key: &str, points: Vec<FeaturePoint>, token: Op
     })
 }
 
-/// (snapshots written, cells created, cells merged, replayed)
+/// (samples written, cells created, cells merged, replayed)
 fn receipt(response: &ExecuteResponse) -> (u64, u64, u64, bool) {
     assert!(response.status.ok, "the request was refused: {:?}", response.status);
     match &response.response {
-        CommandResponse::CellMergeReceipt { snapshots_written, cells_created, cells_merged, replayed } => {
-            (*snapshots_written, *cells_created, *cells_merged, *replayed)
+        CommandResponse::CellMergeReceipt { samples_written, cells_created, cells_merged, replayed } => {
+            (*samples_written, *cells_created, *cells_merged, *replayed)
         }
         other => panic!("a merge-reduce append answers a receipt, got {other:?}"),
     }
@@ -128,7 +128,7 @@ fn lanes(engine: &TemporalEngine, key: &str) -> Vec<i64> {
     raw_series(engine, key)
         .into_iter()
         .find(|p| p.timestamp_ms == 100)
-        .map(|p| cell_set::decode_value(&p.value).expect("a stored value is a cell snapshot").1)
+        .map(|p| cell_set::decode_value(&p.value).expect("a stored value is a cell sample").1)
         .and_then(|cells| cells.into_iter().find(|c| c.member == Member::U64(7)))
         .map(|c| c.lanes)
         .unwrap_or_else(|| panic!("member 7 is not stored at 100"))
@@ -136,13 +136,15 @@ fn lanes(engine: &TemporalEngine, key: &str) -> Vec<i64> {
 
 /// The tokens the SHARD holds for a key, oldest first. Read directly, not through a command.
 fn ring_tokens(engine: &TemporalEngine, key: &str) -> Option<Vec<u64>> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    shards.get(&1).expect("shard 1 is loaded").retry_ring(key).map(|ring| ring.tokens())
+    engine.shards.with_state(1, |owner| {
+        owner.expect("shard 1 is loaded").retry_ring(key).map(|ring| ring.tokens())
+    })
 }
 
 fn ring_bytes(engine: &TemporalEngine, key: &str) -> Option<Vec<u8>> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    shards.get(&1).expect("shard 1 is loaded").retry_ring(key).map(|ring| ring.encode())
+    engine.shards.with_state(1, |owner| {
+        owner.expect("shard 1 is loaded").retry_ring(key).map(|ring| ring.encode())
+    })
 }
 
 #[test]
@@ -157,7 +159,7 @@ fn a_repeated_token_answers_the_first_receipt_and_writes_nothing() {
     // The retry: the first receipt, as a replay. A merge that ran again would say created 0,
     // merged 1, and the lane would read 10.
     assert_eq!((1, 1, 0, true), receipt(&send(&engine, &key, vec![adds(5)], Some(9))));
-    assert_eq!(stored, raw_series(&engine, &key), "a replay changed the stored snapshot");
+    assert_eq!(stored, raw_series(&engine, &key), "a replay changed the stored sample");
     assert_eq!(vec![5, 1], lanes(&engine, &key));
     assert_eq!(Some(vec![9]), ring_tokens(&engine, &key), "a replay filed the token again");
 
@@ -292,9 +294,10 @@ fn a_delete_an_expiry_and_a_trim_to_nothing_each_forget_the_ring() {
     let expiring = key_for(8);
     assert!(!receipt(&send(&engine, &expiring, vec![adds(1)], Some(5))).3);
     {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard 1 is loaded");
-        crate::engine::set_expiry(shard, expiring.clone(), 1);
+        engine.shards.with_state_mut(1, |owner| {
+            let shard = owner.expect("shard 1 is loaded");
+            crate::engine::set_expiry(shard, expiring.clone(), 1);
+        });
     }
     assert_eq!((1, 1, 0, false), receipt(&send(&engine, &expiring, vec![adds(1)], Some(5))));
     assert_eq!(vec![1, 1], lanes(&engine, &expiring), "the expired key's value came back");
@@ -393,17 +396,18 @@ fn an_append_without_a_token_stores_what_it_always_stored() {
     for (token, hits) in [(1u64, 3i64), (2, 4), (3, 5)] {
         send(&tokened, &key, vec![adds(hits)], Some(token));
     }
-    // A token changes no byte of any stored snapshot.
+    // A token changes no byte of any stored sample.
     assert_eq!(raw_series(&plain, &key), raw_series(&tokened, &key));
 
     // The tokenless shard's image names no ring table and the tokened one does: the table costs a
     // key that never uses a token nothing.
     let image = |engine: &TemporalEngine| {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1 is loaded");
-        let plain_json = String::from_utf8(crate::engine::encode_index_bytes_as_plain_json(shard)).expect("utf-8");
-        let decoded = crate::engine::decode_index_bytes(&crate::engine::encode_index_bytes(shard)).expect("decodes");
-        (plain_json, decoded.retry_ring(&key).map(|ring| ring.encode()))
+        engine.shards.with_state(1, |owner| {
+            let shard = owner.expect("shard 1 is loaded");
+            let plain_json = String::from_utf8(crate::engine::encode_index_bytes_as_plain_json(shard)).expect("utf-8");
+            let decoded = crate::engine::decode_index_bytes(&crate::engine::encode_index_bytes(shard)).expect("decodes");
+            (plain_json, decoded.retry_ring(&key).map(|ring| ring.encode()))
+        })
     };
     let (plain_image, plain_ring) = image(&plain);
     let (tokened_image, tokened_ring) = image(&tokened);
@@ -459,7 +463,7 @@ fn the_token_rides_the_command_bytes_and_a_tokenless_command_is_unchanged_on_eve
     assert!(!serde_json::to_string(&tokenless).unwrap().contains("retry_token"));
     assert!(serde_json::to_string(&tokened(300)).unwrap().contains("\"retry_token\":300"));
     let receipt_of = |replayed: bool| CommandResponse::CellMergeReceipt {
-        snapshots_written: 1,
+        samples_written: 1,
         cells_created: 2,
         cells_merged: 3,
         replayed,
@@ -468,8 +472,12 @@ fn the_token_rides_the_command_bytes_and_a_tokenless_command_is_unchanged_on_eve
     assert!(serde_json::to_string(&receipt_of(true)).unwrap().contains("\"replayed\":true"));
     // The response proto: a plain receipt writes no `replayed` field, a replay writes field 15.
     let wire = |replayed: bool| crate::sdk::types_command_response_to_sdk(receipt_of(replayed)).encode_to_vec();
-    assert_eq!(wire(false).len() + 2, wire(true).len());
-    assert!(wire(true).ends_with(&[0x78, 0x01]), "{:?}", wire(true));
+    let plain = wire(false);
+    let replayed = wire(true);
+    assert_eq!(plain.len() + 2, replayed.len());
+    // Field 23 encodes the result kind after the optional replay flag.
+    assert!(plain.ends_with(&[0xb8, 0x01, 0x09]), "{plain:?}");
+    assert!(replayed.ends_with(&[0x78, 0x01, 0xb8, 0x01, 0x09]), "{replayed:?}");
 }
 
 #[test]
@@ -491,6 +499,62 @@ fn a_replay_is_admitted_before_the_request_is_checked_against_the_key() {
     assert!(!stale.status.ok, "the original request still fits the upgraded key, so this proves nothing");
     // With its token it is a replay, and a replay is answered, not refused for what the key became.
     assert_eq!((1, 1, 0, true), receipt(&send(&engine, &key, vec![adds(5)], Some(40))));
+}
+
+#[test]
+fn a_replayed_log_tail_reaches_the_live_series_bytes_and_leaves_the_flushed_ring_alone() {
+    // Async storage defers the blocks: after a restart the LOG holds what the last flush of the
+    // index did not. Two tokened appends are flushed (their ring is in the image) and a third,
+    // untokened, lives only in the log, so the lane can only read 9 if the replay applied it.
+    let dir = tempfile::tempdir().unwrap();
+    let restart_on = |cache: &str| {
+        let engine = TemporalEngine::with_local_dirs(
+            1 << 20,
+            dir.path().join(cache),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        engine
+    };
+    let live = restart_on("cache");
+    assert!(
+        live.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config {
+                version: 2,
+                async_storage: true,
+                feature_max_size: 5_000,
+                ..Default::default()
+            },
+        })
+        .ok,
+        "the log has to be what holds the last write"
+    );
+    let key = key_for(12);
+    assert_eq!((1, 1, 0, false), receipt(&send(&live, &key, vec![adds(3)], Some(1))));
+    assert_eq!((1, 0, 1, false), receipt(&send(&live, &key, vec![adds(4)], Some(2))));
+    live.flush_shard_index(1);
+    assert_eq!(vec![7, 2], lanes(&live, &key), "DENOMINATOR: what the flushed image holds");
+    assert!(send(&live, &key, vec![adds(2)], None).status.ok);
+    let (series, ring, summed) = (raw_series(&live, &key), ring_bytes(&live, &key), lanes(&live, &key));
+    assert_eq!(vec![9, 3], summed);
+    assert!(live.write_ahead_log_store().stats(1).writes >= 3, "the log did not hold the writes");
+    drop(live);
+
+    let replayed = restart_on("cache-b");
+    assert_eq!(summed, lanes(&replayed, &key), "the log tail was not replayed");
+    assert_eq!(series, raw_series(&replayed, &key), "the log replay reached other bytes");
+    // The ring is the flushed one, byte for byte: replaying an untokened record neither files nor
+    // drops a token. A re-merge would answer (1, 0, 1): the cell exists. Only the first
+    // application's stored receipt says "created", and only the replay path sets the flag.
+    assert_eq!(ring, ring_bytes(&replayed, &key), "the replay disturbed the ring");
+    assert_eq!((1, 1, 0, true), receipt(&send(&replayed, &key, vec![adds(3)], Some(1))));
+    assert_eq!((1, 0, 1, true), receipt(&send(&replayed, &key, vec![adds(4)], Some(2))));
+    assert_eq!(summed, lanes(&replayed, &key), "a retry after the replay was summed again");
+    assert_eq!(series, raw_series(&replayed, &key));
+    // A TOKENED append written after the last flush is covered by
+    // `a_tokened_append_is_recovered_with_its_token`: the record logs the entry the write filed.
 }
 
 #[test]
