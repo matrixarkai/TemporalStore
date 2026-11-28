@@ -100,6 +100,12 @@ class FakeBlob:
         self.fail_put = False
         self.fail_get = False
 
+    def mutations_available(self):
+        return True
+
+    def defer_mutations(self):
+        pass
+
     def put(self, name, payload):
         if self.fail_put:
             raise OSError("injected write failure")
@@ -148,7 +154,10 @@ class FakeBlob:
                 result.append(True)
         return result
 
-    def inventory(self, namespace):
+    def probe_many(self, items):
+        return [name in self.values and len(self.values[name]) == size for name, size in items]
+
+    def inventory(self, namespace, _stop=None):
         prefix = f"lmcache/v2/{namespace}/"
         return (
             (bytes.fromhex(name.rsplit("/", 1)[1]), len(payload))
@@ -343,6 +352,171 @@ class AdapterTest(unittest.TestCase):
             reopened.submit_unlock([locked])
         finally:
             reopened.close()
+
+    def test_empty_inventory_lookup_completes_without_worker(self):
+        blob = FakeBlob()
+        adapter_module.BlobClient = lambda *_args, **_kwargs: blob
+        adapter = adapter_module.TemporalStoreL2Adapter(
+            dict(namespace="empty", recover_capacity=True, payload_metadata=True)
+        )
+        try:
+            def unexpected_submit(*_args):
+                self.fail("empty lookup scheduled a worker")
+
+            adapter._lookup_pool.submit = unexpected_submit
+            task = adapter.submit_lookup_and_lock_task([Key("absent")], {})
+            self.assertTrue(adapter._lookup_event.event.is_set())
+            self.assertFalse(adapter.query_lookup_and_lock_result(task).test(0))
+            self.assertIsNone(adapter.query_lookup_and_lock_result(task))
+            self.assertEqual(adapter._locked, {})
+        finally:
+            adapter.close()
+
+    def test_payload_metadata_recovers_without_metadata_commands(self):
+        blob, data = FakeBlob(), FakeData()
+        adapter_module.BlobClient = lambda *_args, **_kwargs: blob
+        adapter_module.TemporalStoreClient = lambda *_args, **_kwargs: data
+        calls = []
+        data.batch_execute = lambda commands: calls.extend(commands)
+        options = dict(max_capacity_gb=8 / 1024**3, namespace="persistent", recover_capacity=True)
+        key = Key("payload")
+        original = adapter_module.TemporalStoreL2Adapter(dict(options, payload_metadata=True))
+        try:
+            task = original.submit_store_task([key], [Memory(b"value")])
+            self.assertTrue(original._store_event.event.wait(2))
+            self.assertTrue(original.pop_completed_store_tasks()[task].success)
+        finally:
+            original.close()
+
+        legacy = adapter_module.TemporalStoreL2Adapter(options)
+        try:
+            self.assertEqual(legacy.report_status()["bytes_used"], 0)
+        finally:
+            legacy.close()
+
+        reopened = adapter_module.TemporalStoreL2Adapter(dict(options, payload_metadata=True))
+        try:
+            self.assertEqual(reopened.report_status()["bytes_used"], 5)
+            task = reopened.submit_lookup_and_lock_task([key], {})
+            self.assertTrue(reopened._lookup_event.event.wait(2))
+            self.assertTrue(reopened.query_lookup_and_lock_result(task).test(0))
+            reopened.submit_unlock([key])
+            name, _ = reopened._key_names(key)
+            blob.values[name] = b"x"
+            reopened._lookup_event.event.clear()
+            task = reopened.submit_lookup_and_lock_task([key], {})
+            self.assertTrue(reopened._lookup_event.event.wait(2))
+            self.assertFalse(reopened.query_lookup_and_lock_result(task).test(0))
+            reopened.delete([key])
+            reopened._store_pool.submit(lambda: None).result(timeout=2)
+            self.assertEqual(reopened.report_status()["bytes_used"], 0)
+            self.assertNotIn(name, blob.values)
+            self.assertEqual(calls, [])
+        finally:
+            reopened.close()
+
+    def test_payload_metadata_rejects_ttl_and_older_datanodes(self):
+        options = dict(payload_metadata=True, namespace="isolated", recover_capacity=True)
+        with self.assertRaisesRegex(ValueError, "ttl_seconds=0"):
+            adapter_module.TemporalStoreL2Adapter(dict(options, ttl_seconds=1))
+        blob = FakeBlob()
+
+        def unsupported(_items):
+            raise ValueError("payload_metadata requires a datanode with blob probes")
+
+        blob.probe_many = unsupported
+        adapter_module.BlobClient = lambda *_args, **_kwargs: blob
+        with self.assertRaisesRegex(ValueError, "blob probes"):
+            adapter_module.TemporalStoreL2Adapter(options)
+
+    def test_close_stops_retry_for_an_unavailable_local_inventory(self):
+        blobs, inventory = FakeBlob(), FakeBlob()
+        clients = iter((blobs, inventory))
+        adapter_module.BlobClient = lambda *_args, **_kwargs: next(clients)
+        inventory_closed = threading.Event()
+
+        def unavailable(_namespace, _stop):
+            raise ConnectionRefusedError("local datanode is unavailable")
+
+        inventory.inventory = unavailable
+        inventory.close = inventory_closed.set
+        config = adapter_module.TemporalStoreL2AdapterConfig(
+            max_capacity_gb=4 / 1024**3, namespace="local",
+            recover_capacity=True, remote_storage=False,
+        )
+        adapter = adapter_module.TemporalStoreL2Adapter(config)
+        try:
+            self.assertFalse(adapter.report_status()["inventory_ready"])
+            self.assertTrue(adapter._inventory_thread.is_alive())
+        finally:
+            adapter.close()
+        self.assertFalse(adapter._inventory_thread.is_alive())
+        self.assertTrue(inventory_closed.is_set())
+
+    def test_remote_inventory_retry_gates_operations_and_restores_capacity(self):
+        blobs, inventory = FakeBlob(), FakeBlob()
+        clients = iter((blobs, inventory))
+        adapter_module.BlobClient = lambda *_args, **_kwargs: next(clients)
+        available = threading.Event()
+        key, replacement = Key("retained"), Key("replacement")
+        digest = bytes.fromhex(adapter_module._names(key, "persistent")[0].rsplit("/", 1)[1])
+
+        def restore(_namespace, _stop):
+            yield digest, 4
+            if not available.is_set():
+                raise TimeoutError("replica has not returned")
+
+        inventory.inventory = restore
+        config = adapter_module.TemporalStoreL2AdapterConfig(
+            max_capacity_gb=4 / 1024**3, namespace="persistent",
+            recover_capacity=True, remote_storage=True,
+        )
+        adapter = adapter_module.TemporalStoreL2Adapter(config)
+        name, metadata = adapter._key_names(key)
+        blobs.values[name] = b"abcd"
+        adapter._data.values[metadata] = b"4"
+        adapter._lookup_data.values[metadata] = b"4"
+        try:
+            status = adapter.report_status()
+            self.assertFalse(status["is_healthy"])
+            self.assertFalse(status["inventory_ready"])
+            self.assertEqual(status["inventory_error"], "TimeoutError")
+            self.assertEqual(status["bytes_used"], 0)
+
+            write = adapter.submit_store_task([replacement], [Memory(b"data")])
+            self.assertTrue(adapter._store_event.event.wait(1))
+            self.assertFalse(adapter.pop_completed_store_tasks()[write].success)
+            lookup = adapter.submit_lookup_and_lock_task([key], {})
+            self.assertTrue(adapter._lookup_event.event.wait(1))
+            self.assertEqual(adapter.query_lookup_and_lock_result(lookup).bits, [False])
+            load = adapter.submit_load_task([key], [Memory(b"....")])
+            self.assertTrue(adapter._load_event.event.wait(1))
+            self.assertEqual(adapter.query_load_result(load).bits, [False])
+            adapter.delete([key])
+            self.assertEqual(blobs.values, {name: b"abcd"})
+
+            available.set()
+            adapter._inventory_thread.join(timeout=3)
+            self.assertFalse(adapter._inventory_thread.is_alive())
+            status = adapter.report_status()
+            self.assertTrue(status["is_healthy"])
+            self.assertTrue(status["inventory_ready"])
+            self.assertIsNone(status["inventory_error"])
+            self.assertEqual(status["bytes_used"], 4)
+
+            adapter._lookup_event.event.clear()
+            lookup = adapter.submit_lookup_and_lock_task([key], {})
+            self.assertTrue(adapter._lookup_event.event.wait(2))
+            self.assertEqual(adapter.query_lookup_and_lock_result(lookup).bits, [True])
+            adapter.submit_unlock([key])
+            adapter._store_event.event.clear()
+            write = adapter.submit_store_task([replacement], [Memory(b"data")])
+            self.assertTrue(adapter._store_event.event.wait(2))
+            self.assertTrue(adapter.pop_completed_store_tasks()[write].success)
+            self.assertEqual(blobs.values, {adapter._key_names(replacement)[0]: b"data"})
+            self.assertEqual(adapter.report_status()["bytes_used"], 4)
+        finally:
+            adapter.close()
 
     def test_unconfirmed_batch_is_charged_and_retried_as_one_cleanup(self):
         config = adapter_module.TemporalStoreL2AdapterConfig(

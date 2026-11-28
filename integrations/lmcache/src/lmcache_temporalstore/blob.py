@@ -10,7 +10,7 @@ from itertools import chain
 import json
 import logging
 from select import select
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from urllib.parse import quote, urlsplit
 
@@ -18,16 +18,21 @@ from urllib.parse import quote, urlsplit
 logger = logging.getLogger(__name__)
 _BLOB_BATCH_KEYS = 32
 _BLOB_BATCH_BYTES = 512 * 1024 * 1024
+_BLOB_SMALL_READ_BYTES = 512 * 1024
 _BATCH_RECHECK_SECONDS = 30
 _BATCH_UNAVAILABLE = (404, 405, 501)
 _MAX_BATCH_CONTROL_BYTES = 64 * 1024
+
+
+class BlobMutationDeferred(RuntimeError):
+    """No mutation was transmitted to the datanode."""
 
 
 class BlobClient:
     def __init__(
         self, base_url: str, timeout_seconds: float = 10.0, *,
         reuse_read_connection: bool = False, reuse_mutation_connection: bool = False,
-        legacy_names: bool = True,
+        legacy_names: bool = True, mutation_cooldown_seconds: float = 0.0,
     ) -> None:
         parsed = urlsplit(base_url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -48,6 +53,8 @@ class BlobClient:
         self._reuse_mutation_connection = reuse_mutation_connection
         self._mutation_lock = Lock() if reuse_mutation_connection else nullcontext()
         self._mutation_connection: http.client.HTTPConnection | None = None
+        self._mutation_cooldown_seconds = mutation_cooldown_seconds
+        self._mutation_retry_at = 0.0
         self._batch_write_supported = False
         self._batch_write_retry_at = 0.0
 
@@ -77,6 +84,13 @@ class BlobClient:
             connection.close()
             raise
 
+    def mutations_available(self) -> bool:
+        return not self._mutation_retry_at or monotonic() >= self._mutation_retry_at
+
+    def defer_mutations(self) -> None:
+        if self._mutation_cooldown_seconds:
+            self._mutation_retry_at = monotonic() + self._mutation_cooldown_seconds
+
     def _mutate(
         self, method: str, path: str,
         body: bytes | memoryview | Iterable[bytes | memoryview] | None = None, *,
@@ -84,38 +98,59 @@ class BlobClient:
         allowed_status: tuple[int, ...] = (200,),
     ) -> tuple[int, bytes]:
         with self._mutation_lock:
+            if not self.mutations_available():
+                raise BlobMutationDeferred("blob mutations are waiting for the datanode")
             connection, self._mutation_connection = self._mutation_connection, None
             if connection is not None and select([connection.sock], [], [], 0)[0]:
                 # No response is outstanding. Retire a socket with pending EOF
                 # before sending a mutation that cannot be safely replayed.
                 connection.close()
                 connection = None
-            connection, response = self._request(
-                method, path, body, connection=connection, content_type=content_type,
-                body_length=body_length,
-            )
             consumed = False
             try:
+                if connection is None and self._mutation_cooldown_seconds:
+                    connection = self._connection_type(
+                        self._host, self._port, timeout=self._timeout,
+                    )
+                    try:
+                        connection.connect()
+                    except (OSError, http.client.HTTPException) as error:
+                        self.defer_mutations()
+                        raise BlobMutationDeferred("could not connect to datanode") from error
+                connection, response = self._request(
+                    method, path, body, connection=connection, content_type=content_type,
+                    body_length=body_length,
+                )
                 with response:
                     payload = response.read()
-                    if response.status not in allowed_status:
-                        raise OSError(f"blob {method} returned HTTP {response.status}")
-                    consumed = True
-                    return response.status, payload
+                    consumed = response.status in allowed_status
+            except (OSError, http.client.HTTPException):
+                self.defer_mutations()
+                raise
             finally:
-                if consumed and self._reuse_mutation_connection and connection.sock is not None:
-                    self._mutation_connection = connection
-                else:
-                    connection.close()
+                if connection is not None:
+                    if consumed and self._reuse_mutation_connection and connection.sock is not None:
+                        self._mutation_connection = connection
+                    else:
+                        connection.close()
+            self._mutation_retry_at = 0.0
+            if not consumed:
+                raise OSError(f"blob {method} returned HTTP {response.status}")
+            return response.status, payload
 
     def put(self, key: str, payload: memoryview) -> None:
         self._mutate("PUT", self._blob_path(key), payload)
 
-    def _put_batch(self, items: list[tuple[str, memoryview]], size: int) -> list[bool] | None:
+    def _put_batch(self, items: list[tuple[str, memoryview]], size: int) -> list[bool | None] | None:
         if not self._batch_write_supported:
             if monotonic() < self._batch_write_retry_at:
                 return None
-            status, _ = self._mutate("GET", "/batch_write_blobs", allowed_status=(200, *_BATCH_UNAVAILABLE))
+            try:
+                status, _ = self._mutate("GET", "/batch_write_blobs", allowed_status=(200, *_BATCH_UNAVAILABLE))
+            except (OSError, http.client.HTTPException):
+                if not self.mutations_available():
+                    return [None] * len(items)
+                raise
             self._batch_write_supported = status == 200
             if not self._batch_write_supported:
                 self._batch_write_retry_at = monotonic() + _BATCH_RECHECK_SECONDS
@@ -137,8 +172,9 @@ class BlobClient:
             raise OSError("invalid blob write receipt")
         return [value == 1 for value in reply]
 
-    def put_many(self, items: list[tuple[str, memoryview]]) -> list[bool]:
-        written = []
+    def put_many(self, items: list[tuple[str, memoryview]]) -> list[bool | None]:
+        # None means no upload was attempted. False may require reconciliation.
+        written: list[bool | None] = []
         offset = 0
         while offset < len(items):
             end = offset
@@ -154,6 +190,9 @@ class BlobClient:
             if len(group) > 1:
                 try:
                     result = self._put_batch(group, size)
+                except BlobMutationDeferred:
+                    written.extend([None] * len(group))
+                    continue
                 except (OSError, http.client.HTTPException):
                     logger.exception("TemporalStore L2 blob write batch failed")
                     written.extend([False] * len(group))
@@ -164,6 +203,8 @@ class BlobClient:
             for key, payload in group:
                 try:
                     self.put(key, payload)
+                except BlobMutationDeferred:
+                    written.append(None)
                 except (OSError, http.client.HTTPException):
                     logger.exception("TemporalStore L2 blob write failed")
                     written.append(False)
@@ -260,9 +301,22 @@ class BlobClient:
                     )
                     if int(response.getheader("Content-Length", "-1")) != length:
                         raise OSError("invalid blob batch read length")
-                    for status, (_, destination) in zip(statuses, items):
-                        if status == 1 and not self._read_into(response, destination):
+                    payload_length = length - len(statuses)
+                    if payload_length <= _BLOB_SMALL_READ_BYTES:
+                        # Small reads share one bounded buffer to reduce calls into the HTTP reader.
+                        payload = memoryview(response.read(payload_length))
+                        if len(payload) != payload_length:
                             raise OSError("incomplete blob batch read")
+                        offset = 0
+                        for status, (_, destination) in zip(statuses, items):
+                            if status == 1:
+                                end = offset + len(destination)
+                                destination[:] = payload[offset:end]
+                                offset = end
+                    else:
+                        for status, (_, destination) in zip(statuses, items):
+                            if status == 1 and not self._read_into(response, destination):
+                                raise OSError("incomplete blob batch read")
                     consumed = True
                     return statuses
             finally:
@@ -291,19 +345,59 @@ class BlobClient:
                     found.append(status == 1)
         return found
 
-    def inventory(self, namespace: str) -> Iterator[tuple[bytes, int]]:
+    def probe_many(self, items: list[tuple[str, int]]) -> list[bool]:
+        """Check named local files and their lengths. An empty batch checks support."""
+        found = []
+        for offset in range(0, max(1, len(items)), 256):
+            batch = items[offset:offset + 256]
+            body = json.dumps([{"key": key, "length": length} for key, length in batch]).encode()
+            with self._read_lock:
+                connection, response = self._read_request(
+                    "POST", "/batch_probe_blobs", body, "application/json",
+                )
+                consumed = False
+                try:
+                    with response:
+                        if response.status in _BATCH_UNAVAILABLE:
+                            raise ValueError("payload_metadata requires a datanode with blob probes")
+                        if response.status != 200:
+                            raise OSError(f"blob probe returned HTTP {response.status}")
+                        raw = response.read(4097)
+                        if len(raw) > 4096 or not response.isclosed():
+                            raise OSError("oversized blob probe response")
+                        consumed = True
+                    try:
+                        replies = json.loads(raw)
+                    except ValueError as error:
+                        raise OSError("invalid blob probe response") from error
+                    if not isinstance(replies, list) or len(replies) != len(batch) or any(
+                        not isinstance(reply, bool) for reply in replies
+                    ):
+                        raise OSError("invalid blob probe results")
+                    found.extend(replies)
+                finally:
+                    self._finish_read(connection, consumed)
+        return found
+
+    def inventory(self, namespace: str, stop: Event | None = None) -> Iterator[tuple[bytes, int]]:
         def page(**fields):
-            _, body = self._mutate(
+            status, body = self._mutate(
                 "POST", "/lmcache_blob_inventory",
                 json.dumps({"namespace": namespace, **fields}).encode(),
-                content_type="application/json",
+                content_type="application/json", allowed_status=(200, *_BATCH_UNAVAILABLE),
             )
+            if status != 200:
+                raise RuntimeError(f"datanode does not support LMCache inventory (HTTP {status})")
             return json.loads(body)
 
+        if stop is not None and stop.is_set():
+            return
         partitions = page()["partitions"]
         for partition in partitions:
             after = None
             while True:
+                if stop is not None and stop.is_set():
+                    return
                 reply = page(partition=partition, after=after)
                 for entry in sorted(reply["entries"], key=lambda item: (item["modified_ms"], item["id"])):
                     yield bytes.fromhex(entry["id"]), entry["size"]
@@ -311,7 +405,7 @@ class BlobClient:
                 if cursor is None:
                     break
                 if after is not None and cursor <= after:
-                    raise OSError("LMCache inventory cursor did not advance")
+                    raise ValueError("LMCache inventory cursor did not advance")
                 after = cursor
 
     def close(self) -> None:
