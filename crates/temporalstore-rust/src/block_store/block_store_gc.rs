@@ -15,19 +15,46 @@ impl BlockStore {
     /// Idempotent, and the last publish wins. Cheap: one map, once per maintenance round, sized
     /// by SLABS rather than by blocks.
     pub fn publish_live_block_bytes(&self, live: BTreeMap<u64, BlockStoreSlabLive>) {
-        self.inner
-            .lock()
-            .expect("block store lock poisoned")
-            .live_block_bytes = Some(live);
+        let live = Arc::new(live);
+        let retired = {
+            let mut inner = self.catalog();
+            inner.live_block_bytes.replace(live)
+        };
+        drop(retired);
     }
 
     /// What was last published, or `None` if nothing ever was.
     pub fn published_live_block_bytes(&self) -> Option<BTreeMap<u64, BlockStoreSlabLive>> {
-        self.inner
-            .lock()
-            .expect("block store lock poisoned")
-            .live_block_bytes
-            .clone()
+        let snapshot = {
+            let inner = self.inner.lock().expect("block store lock poisoned");
+            inner.live_block_bytes.clone()
+        };
+        snapshot.map(|live| (*live).clone())
+    }
+
+    /// Whether the collector is worth running now: the live fraction over noncurrent slabs
+    /// against `threshold_basis_points`. O(slabs), one lock, no file is opened and no block read.
+    ///
+    /// The denominator is each slab descriptor's `logical_bytes` and the numerator the published
+    /// per-slab live tally. Nothing published is `ready == false`, which the evaluator reads as due:
+    /// an unknown is never a reason to skip a round.
+    pub fn reclaim_gate(&self, threshold_basis_points: u64) -> ReclaimGate {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        let logical: u64 = inner
+            .slabs
+            .iter()
+            .filter(|(id, _)| !inner.protects_writer_slab(**id))
+            .fold(0_u64, |sum, (_, slab)| sum.saturating_add(slab.logical_bytes));
+        match inner.live_block_bytes.as_ref() {
+            Some(published) => {
+                let live: u64 = published
+                    .iter()
+                    .filter(|(id, _)| !inner.protects_writer_slab(**id))
+                    .fold(0_u64, |sum, (_, slab)| sum.saturating_add(slab.live_bytes));
+                evaluate_reclaim_gate(live, logical, true, threshold_basis_points)
+            }
+            None => evaluate_reclaim_gate(0, logical, false, threshold_basis_points),
+        }
     }
 
     /// How much of each slab is still live, for EVERY slab -- not just the collectable ones.
@@ -42,7 +69,7 @@ impl BlockStore {
     /// stand, so a caller can tell "no live pages" from "no tally".
     pub fn slab_live_fractions(&self) -> Result<Vec<BlockStoreSlabLiveFraction>, BlockStoreError> {
         let inner = self.inner.lock().expect("block store lock poisoned");
-        let published = inner.live_block_bytes.clone().unwrap_or_default();
+        let published = inner.live_block_bytes.as_deref();
         let mut out = Vec::new();
         for block_slab_id in slab_ids_at(&inner.root)? {
             let physical_bytes = slab_path(&inner.root, block_slab_id)
@@ -55,7 +82,7 @@ impl BlockStore {
                 .map(|slab| slab.logical_bytes)
                 .filter(|bytes| *bytes > 0)
                 .unwrap_or(physical_bytes);
-            let live = published.get(&block_slab_id).copied().unwrap_or_default();
+            let live = published.and_then(|tally| tally.get(&block_slab_id)).copied().unwrap_or_default();
             // Capped at the denominator. A live block can be counted at its logical length while
             // the slab total was written before that block was rewritten in place, and a fraction
             // above 1 is never a useful reading.
@@ -177,12 +204,15 @@ impl BlockStore {
         allowed_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<BlockStoreGcReport, BlockStoreError> {
         let live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
-        let selected = self
-            .gc_policy_plan(
-                retain_from_block_slab_id,
-                live_block_slab_ids.iter().copied(),
-                &policy,
-            )?
+        let plan = self.gc_policy_plan(
+            retain_from_block_slab_id,
+            live_block_slab_ids.iter().copied(),
+            &policy,
+        )?;
+        let scan_examined_slabs = plan.candidate_count;
+        let scan_last_block_slab_id = plan.scan_last_block_slab_id;
+        let scan_complete = plan.scan_complete;
+        let selected = plan
             .selected_block_slab_ids
             .into_iter()
             .filter(|block_slab_id| {
@@ -192,12 +222,16 @@ impl BlockStore {
                     .unwrap_or(true)
             })
             .collect::<BTreeSet<_>>();
-        self.gc_slabs_before_with_live_refs_selected(
+        let mut report = self.gc_slabs_before_with_live_refs_selected(
             retain_from_block_slab_id,
             live_block_slab_ids,
             delayed_destroy,
             Some(selected),
-        )
+        )?;
+        report.scan_examined_slabs = scan_examined_slabs;
+        report.scan_last_block_slab_id = scan_last_block_slab_id;
+        report.scan_complete = scan_complete;
+        Ok(report)
     }
 
     pub fn gc_policy_plan(
@@ -206,8 +240,15 @@ impl BlockStore {
         live_block_slab_ids: impl IntoIterator<Item = u64>,
         policy: &BlockStoreGcPolicy,
     ) -> Result<BlockStoreGcPolicyPlan, BlockStoreError> {
-        let candidates =
-            self.gc_utility_candidates(retain_from_block_slab_id, live_block_slab_ids)?;
+        let window = self.gc_utility_candidates_window(
+            retain_from_block_slab_id,
+            live_block_slab_ids,
+            policy.scan_after_slab_id,
+            policy.max_scan_slabs,
+        )?;
+        let scan_last_block_slab_id = window.last_examined_block_slab_id;
+        let scan_complete = window.scan_complete;
+        let candidates = window.candidates;
         let mut selected_block_slab_ids = Vec::new();
         let mut selected_physical_bytes = 0_u64;
         let candidate_physical_bytes = candidates.iter().map(|candidate| candidate.bytes).sum();
@@ -300,6 +341,8 @@ impl BlockStore {
             skipped_by_policy_physical_bytes,
             skipped_by_budget_count,
             skipped_by_budget_physical_bytes,
+            scan_last_block_slab_id,
+            scan_complete,
             candidates,
         })
     }
@@ -309,14 +352,30 @@ impl BlockStore {
         retain_from_block_slab_id: u64,
         live_block_slab_ids: impl IntoIterator<Item = u64>,
     ) -> Result<Vec<BlockStoreGcUtilityCandidate>, BlockStoreError> {
+        self.gc_utility_candidates_window(retain_from_block_slab_id, live_block_slab_ids, None, 0)
+            .map(|window| window.candidates)
+    }
+
+    /// The candidates of one bounded scan. Candidates are examined in slab-id order starting
+    /// above `scan_after_slab_id`, at most `max_scan_slabs` of them (0 examines all). The
+    /// highest-garbage-first ordering applies within what was examined.
+    pub fn gc_utility_candidates_window(
+        &self,
+        retain_from_block_slab_id: u64,
+        live_block_slab_ids: impl IntoIterator<Item = u64>,
+        scan_after_slab_id: Option<u64>,
+        max_scan_slabs: usize,
+    ) -> Result<BlockStoreCandidateWindow, BlockStoreError> {
         let inner = self.inner.lock().expect("block store lock poisoned");
-        let current_block_slab_id = inner.block_slab_id;
+        inner.check_owned_recovery()?;
         let published_live = inner.live_block_bytes.clone();
         let live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
         let slab_ids = slab_ids_at(&inner.root)?;
         let mut slab_total_bytes = BTreeMap::<u64, u64>::new();
         let mut slab_used_bytes = BTreeMap::<u64, u64>::new();
-        for block_slab_id in &slab_ids {
+        // The sizes gathered here feed only the no-tally branch below. With a published tally
+        // they are never read, so the stat of every slab file is skipped.
+        for block_slab_id in slab_ids.iter().filter(|_| published_live.is_none()) {
             let bytes = slab_path(&inner.root, *block_slab_id)
                 .metadata()
                 .map(|metadata| metadata.len())
@@ -332,7 +391,7 @@ impl BlockStore {
                 .unwrap_or_default()
                 .saturating_add(bytes);
             let below_retention_floor = *block_slab_id < retain_from_block_slab_id;
-            let is_current = *block_slab_id == current_block_slab_id;
+            let is_current = inner.protects_writer_slab(*block_slab_id);
             let is_live = live_block_slab_ids.contains(block_slab_id)
                 || inner.read_pins.contains_key(block_slab_id);
             if !below_retention_floor || is_current || is_live {
@@ -345,17 +404,30 @@ impl BlockStore {
         }
         let mut candidates = Vec::new();
         let now = now_unix_ms();
+        let mut examined = 0usize;
+        let mut last_examined = None;
+        let mut scan_complete = true;
         for block_slab_id in slab_ids {
+            if scan_after_slab_id.is_some_and(|after| block_slab_id <= after) {
+                continue;
+            }
             let below_retention_floor = block_slab_id < retain_from_block_slab_id;
-            let is_current = block_slab_id == current_block_slab_id;
+            let is_current = inner.protects_writer_slab(block_slab_id);
             let is_live = live_block_slab_ids.contains(&block_slab_id)
                 || inner.read_pins.contains_key(&block_slab_id);
             if below_retention_floor && !is_current && !is_live {
+                if max_scan_slabs > 0 && examined >= max_scan_slabs {
+                    scan_complete = false;
+                    break;
+                }
+                examined += 1;
+                last_examined = Some(block_slab_id);
                 let bytes = slab_path(&inner.root, block_slab_id)
                     .metadata()
                     .map(|metadata| metadata.len())
                     .unwrap_or_default();
-                let slab = inner.slabs.get(&block_slab_id);
+                let descriptor = inner.slabs.get(&block_slab_id);
+                let slab = descriptor.as_deref();
                 let created_unix_ms = slab.and_then(|slab| slab.created_unix_ms);
                 let updated_unix_ms = slab.and_then(|slab| slab.updated_unix_ms);
                 let age_ms = updated_unix_ms
@@ -442,7 +514,11 @@ impl BlockStore {
                 })
                 .then_with(|| left.block_slab_id.cmp(&right.block_slab_id))
         });
-        Ok(candidates)
+        Ok(BlockStoreCandidateWindow {
+            candidates,
+            last_examined_block_slab_id: last_examined,
+            scan_complete,
+        })
     }
 
     pub(super) fn gc_slabs_before_with_live_refs_mode(
@@ -466,12 +542,15 @@ impl BlockStore {
         delayed_destroy: bool,
         selected_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<BlockStoreGcReport, BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        std::fs::create_dir_all(&inner.root)?;
+        let root = self.read_view.root.clone();
+        std::fs::create_dir_all(&root)?;
         if delayed_destroy {
-            std::fs::create_dir_all(delayed_destroy_dir(&inner.root))?;
+            std::fs::create_dir_all(delayed_destroy_dir(&root))?;
         }
-        let current_block_slab_id = inner.block_slab_id;
+        self.catalog().check_owned_recovery()?;
+        self.retry_namespace_debt()?;
+        let mut tickets = Vec::new();
+        let mut plans = Vec::new();
         let live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
         let mut removed = Vec::new();
         let mut retained = Vec::new();
@@ -485,13 +564,20 @@ impl BlockStore {
         let mut retained_live_physical_bytes = 0;
         let mut retained_current_physical_bytes = 0;
         let mut retained_live_bytes_physical_bytes = 0;
-        for block_slab_id in slab_ids_at(&inner.root)? {
-            let slab_physical_bytes = slab_path(&inner.root, block_slab_id)
+        for block_slab_id in slab_ids_at(&root)? {
+            let slab_physical_bytes = slab_path(&root, block_slab_id)
                 .metadata()
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
+            let Some(mut ticket) = self.try_slab_operation(block_slab_id) else {
+                retained.push(block_slab_id);
+                retained_physical_bytes += slab_physical_bytes;
+                continue;
+            };
+            self.recover_namespace(std::slice::from_ref(&ticket))?;
             let below_retention_floor = block_slab_id < retain_from_block_slab_id;
-            let is_current = block_slab_id == current_block_slab_id;
+            let mut inner = self.catalog();
+            let is_current = inner.protects_writer_slab(block_slab_id);
             let is_live = live_block_slab_ids.contains(&block_slab_id)
                 || inner.read_pins.contains_key(&block_slab_id);
             let is_selected = selected_block_slab_ids
@@ -535,15 +621,15 @@ impl BlockStore {
                 && !is_live
                 && is_selected
                 && !holds_tallied_live_bytes
+                && ticket.begin_irreversible()
             {
+                drop(inner);
+                plans.push(self.namespace_plan(block_slab_id, if delayed_destroy {
+                    durable_namespace::Action::Quarantine
+                } else { durable_namespace::Action::DestroyRoot })?);
                 removed_physical_bytes += slab_physical_bytes;
+                self.catalog().note_quarantine_scan_change();
                 if delayed_destroy {
-                    move_slab_to_delayed_destroy_unsynced(&inner.root, block_slab_id)?;
-                    set_slab_state(
-                        &mut inner.slabs,
-                        block_slab_id,
-                        BlockStoreSlabState::DelayedDestroy,
-                    );
                     // THE ONLY PLACE A SLAB ENTERS QUARANTINE, so the only place the purge's
                     // earliest-arrival can be made to under-state the truth.
                     //
@@ -560,26 +646,13 @@ impl BlockStore {
                     // clock that only moves forwards there is no input on which the `min` changes
                     // the value, and the crate has no seam for stepping the clock backwards
                     // between two quarantines. It is kept for the case that seam would expose.
-                    if let Some(arrived_at) =
-                        inner.slabs.get(&block_slab_id).and_then(|s| s.updated_unix_ms)
-                    {
-                        inner.delayed_destroy_earliest_unix_ms = inner
-                            .delayed_destroy_earliest_unix_ms
-                            .map(|earliest| earliest.min(arrived_at));
-                    } else {
-                        inner.delayed_destroy_earliest_unix_ms = None;
-                    }
+                    // A slab nobody has checked against a live set yet. See
+                    // `BlockStore::quarantine_waits_for_age`.
                     delayed_destroy_ids.push(block_slab_id);
                     delayed_destroy_physical_bytes += slab_physical_bytes;
-                } else {
-                    std::fs::remove_file(slab_path(&inner.root, block_slab_id))?;
-                    set_slab_state(
-                        &mut inner.slabs,
-                        block_slab_id,
-                        BlockStoreSlabState::Purged,
-                    );
                 }
                 removed.push(block_slab_id);
+                tickets.push(ticket);
             } else {
                 if below_retention_floor && is_current {
                     retained_current.push(block_slab_id);
@@ -627,11 +700,28 @@ impl BlockStore {
         // loop makes the same renames durable. See `sync_delayed_destroy_dirs` for why widening
         // the crash window reaches no state the manifest-written-once shape did not already
         // reach.
-        if !delayed_destroy_ids.is_empty() {
-            sync_delayed_destroy_dirs(&inner.root)?;
-        }
         if !removed.is_empty() {
-            inner.persist_slab_manifest_counted()?;
+            let batch = self.prepare_namespace(plans, &mut tickets)?;
+            for ticket in &tickets { batch.execute(self, ticket)?; }
+            durable_namespace::sync_names(&root, true, delayed_destroy)?;
+            let mut inner = self.catalog();
+            for ticket in &tickets {
+                let completion = ticket.completion();
+                if completion.current(self) {
+                    set_slab_state(&mut inner.slabs, completion.slab(), if delayed_destroy {
+                        BlockStoreSlabState::DelayedDestroy
+                    } else { BlockStoreSlabState::Purged });
+                    if delayed_destroy {
+                        inner.quarantine_arrivals += 1;
+                    }
+                }
+            }
+            batch.commit(&mut inner, &tickets)?;
+            drop(inner);
+            if !delayed_destroy {
+                self.cleanup_purged_reservations(&removed, &root, &tickets)?;
+            }
+            batch.cleanup(self, &tickets)?;
         }
         Ok(BlockStoreGcReport {
             retain_from_block_slab_id,
@@ -647,6 +737,9 @@ impl BlockStore {
             retained_current_physical_bytes,
             retained_live_bytes_block_slab_ids: retained_live_bytes,
             retained_live_bytes_physical_bytes,
+            scan_examined_slabs: 0,
+            scan_last_block_slab_id: None,
+            scan_complete: true,
         })
     }
 }

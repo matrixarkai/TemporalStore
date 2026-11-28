@@ -53,54 +53,59 @@ fn resp(engine: &TemporalEngine, args: &[&str]) -> RespValue {
 /// instead; sleeping past a short deadline would make the test a race. This writes the
 /// deadline straight into the shard, which is what the clock would have produced anyway.
 fn backdate(engine: &TemporalEngine, key: &str) {
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&1).expect("shard 1 is loaded");
-    let past = crate::engine::resolve_now_ms().saturating_sub(60_000);
-    crate::engine::set_expiry(shard, key.to_string(), past);
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.expect("shard 1 is loaded");
+        let past = crate::engine::resolve_now_ms().saturating_sub(60_000);
+        crate::engine::set_expiry(shard, key.to_string(), past);
+    })
 }
 
 /// How many live blocks the shard's index accounts for, and whether a given key's routing
 /// bucket is still one of them.
 fn index_state(engine: &TemporalEngine, key: &str) -> (usize, bool) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    let bucket = crate::engine::block_routing_bucket(key, 0, u32::MAX);
-    (
-        // BOTH HOMES. An object's refs live in its slot row where it has one, so counting the
-        // lookup alone reads ZERO for a shard of strings -- which is what this helper did, and the
-        // denominator below went to 0 while the writes were registering perfectly well.
-        shard.bucket_index.objects_naming_blocks(),
-        shard.bucket_index.bucket_map.contains_key(&bucket),
-    )
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 is loaded");
+        let bucket = crate::engine::block_routing_bucket(key, 0, u32::MAX);
+        (
+            // BOTH HOMES. An object's refs live in its slot row where it has one, so counting the
+            // lookup alone reads ZERO for a shard of strings -- which is what this helper did, and the
+            // denominator below went to 0 while the writes were registering perfectly well.
+            shard.bucket_index.objects_naming_blocks(),
+            shard.bucket_index.bucket_map.contains_key(&bucket),
+        )
+    })
 }
 
 /// What the SHARD holds for a key: (the record is still there, a deadline is still recorded).
 fn shard_state(engine: &TemporalEngine, key: &str) -> (bool, bool) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    (
-        shard.strings().contains_key(key),
-        shard.expires_at_ms().contains_key(key),
-    )
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 is loaded");
+        (
+            shard.strings().contains_key(key),
+            shard.expires_at_ms().contains_key(key),
+        )
+    })
 }
 
 /// Forget which objects are waiting to be written out, so the next command's marking is the
 /// only thing the count below can be measuring. A dump does exactly this when it completes.
 fn forget_pending_writes(engine: &TemporalEngine) -> usize {
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&1).expect("shard 1 is loaded");
-    shard.dirty_objects.clear();
-    shard.dirty_objects.len()
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.expect("shard 1 is loaded");
+        shard.dirty_objects.clear();
+        shard.dirty_objects.len()
+    })
 }
 
 /// How many objects are marked as needing a write, and whether this key is one of them.
 fn pending_writes(engine: &TemporalEngine, key: &str) -> (usize, bool) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    (
-        shard.dirty_objects.len(),
-        shard.dirty_objects.contains(key),
-    )
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 is loaded");
+        (
+            shard.dirty_objects.len(),
+            shard.dirty_objects.contains(key),
+        )
+    })
 }
 
 // =====================================================================================
@@ -156,6 +161,20 @@ fn a_ttl_that_collects_an_expired_key_maintains_the_block_index() {
          be observed leaving it",
     );
 
+    let collected_bucket = engine.routing_bucket_for_key(1, "ttl:collected");
+    assert_ne!(collected_bucket, engine.routing_bucket_for_key(1, "ttl:live"));
+    let (object_id, generation, wal, index) = engine.shards.with_state(1, |state| {
+        let node = state.unwrap().bucket_index.bucket_map.get(&collected_bucket).unwrap();
+        assert_eq!(node.object_index.object_count(), 1);
+        assert!(node.deleted_object_index.is_empty() && !node.deleted());
+        (
+            *node.object_index.iter().next().unwrap(),
+            node.dirty_generation,
+            node.first_dirty_wal_sequence,
+            node.first_dirty_index_log_sequence,
+        )
+    });
+
     // Only one of them expires, and it expires without any command seeing it.
     backdate(&engine, "ttl:collected");
 
@@ -185,10 +204,19 @@ fn a_ttl_that_collects_an_expired_key_maintains_the_block_index() {
          belonging to a record that is no longer there, and reclaim will go on treating it as \
          live.",
     );
-    assert!(
-        !collected_bucket_after,
-        "and the collected key's routing bucket must no longer be in the bucket map",
-    );
+    assert!(collected_bucket_after, "the empty owner still holds the uncompleted deletion");
+    engine.shards.with_state(1, |state| {
+        let node = state.unwrap().bucket_index.bucket_map.get(&collected_bucket).unwrap();
+        assert!(node.dirty() && node.deleted());
+        assert!(node.block_index.is_empty() && node.tombstone_elements.is_empty());
+        assert_eq!(node.object_index.object_count(), 1);
+        assert!(node.object_index.contains(&object_id));
+        assert_eq!(node.deleted_object_index.object_count(), 1);
+        assert!(node.deleted_object_index.contains(&object_id));
+        assert!(node.dirty_generation >= generation && node.dirty_generation > 0);
+        assert_eq!(node.first_dirty_wal_sequence, wal);
+        assert_eq!(node.first_dirty_index_log_sequence, index);
+    });
 
     // ---- CONTROL: the live key's block is untouched -------------------------------------
     // Without this, an index that had simply been emptied would satisfy the claim above.
@@ -491,15 +519,14 @@ fn expire_on_a_key_whose_deadline_is_exactly_now_is_refused() {
     }
 
     // One instant, used for the deadlines AND for the comparison, so it is exact.
-    let instant = {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard 1 is loaded");
+    let instant = engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.expect("shard 1 is loaded");
         let instant = crate::engine::resolve_now_ms();
         crate::engine::set_expiry(shard, "validate:past".to_string(), instant - 1);
         crate::engine::set_expiry(shard, "validate:equal".to_string(), instant);
         crate::engine::set_expiry(shard, "validate:future".to_string(), instant + 60_000);
         instant
-    };
+    });
 
     // Frozen across all three commands below.
     let _clock = crate::engine::ReplayClockGuard::enter(Some(instant));
@@ -556,4 +583,118 @@ fn expire_on_a_key_whose_deadline_is_exactly_now_is_refused() {
 #[test]
 fn every_drop_if_expired_call_accumulates_into_the_mutation_report() {
     super::deadline_source_guards::assert_mutation_reports(include_str!("../execute_on_shard.rs"));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TtlOwnerAuthority {
+    generation: u64, wal: u64, index: u64, dirty: bool, deleted: bool,
+    objects: std::collections::BTreeSet<u64>, deleted_ids: std::collections::BTreeSet<u64>,
+    blocks: usize, tombstones: usize, dirty_keys: u64,
+}
+
+fn ttl_owner_authority(engine: &TemporalEngine, bucket: u32) -> TtlOwnerAuthority {
+    engine.shards.with_state(1, |state| {
+        let state = state.unwrap();
+        let node = state.bucket_index.bucket_map.get(&bucket).expect("actual pending/live owner");
+        TtlOwnerAuthority {
+            generation: node.dirty_generation, wal: node.first_dirty_wal_sequence,
+            index: node.first_dirty_index_log_sequence, dirty: node.dirty(), deleted: node.deleted(),
+            objects: node.object_index.iter().copied().collect(),
+            deleted_ids: node.deleted_object_index.iter().copied().collect(),
+            blocks: node.block_index.len(), tombstones: node.tombstone_elements.len(),
+            dirty_keys: state.dirty_objects.bucket_count(bucket),
+        }
+    })
+}
+
+fn expiry_rebuild_fixture() -> (TemporalEngine, [u32; 3], Vec<TtlOwnerAuthority>) {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let keys = ["ttl:collected", "ttl:later", "ttl:live"];
+    for key in keys {
+        assert_eq!(resp(&engine, &["SET", key, "v"]), RespValue::SimpleString("OK".into()));
+    }
+    let buckets = keys.map(|key| engine.routing_bucket_for_key(1, key));
+    assert_eq!(buckets.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 3);
+    let initial = buckets.map(|bucket| ttl_owner_authority(&engine, bucket)).into_iter().collect::<Vec<_>>();
+    let (records, truncated) = engine.wal_store.scan_decoded(1, 0, u64::MAX, 1 << 20).unwrap();
+    assert!(!truncated);
+    for (key, owner) in keys.into_iter().zip(&initial) {
+        assert!(owner.wal > 0 && owner.generation > 0 && !owner.deleted);
+        assert!(records.iter().any(|(_, record)| record.sequence == owner.wal
+            && record.outcomes.iter().any(|item| item.object_key == key && !item.deleted)));
+    }
+    (engine, buckets, initial)
+}
+
+fn assert_expired_owner_preserved(owner: &TtlOwnerAuthority, initial: &TtlOwnerAuthority) {
+    assert!(owner.dirty && owner.deleted, "{owner:?}");
+    assert!(owner.generation >= initial.generation, "{owner:?}");
+    assert_eq!((owner.wal, owner.index), (initial.wal, initial.index));
+    assert_eq!(owner.deleted_ids, initial.objects);
+    assert_eq!(owner.objects, owner.deleted_ids);
+    assert_eq!((owner.blocks, owner.tombstones), (0, 0));
+}
+
+#[test]
+fn first_index_rebuild_keeps_ttl_owner_through_later_exists_and_real_readd() {
+    let _clock = crate::engine::ReplayClockGuard::enter(Some(100_000));
+    let (engine, buckets, initial) = expiry_rebuild_fixture();
+    backdate(&engine, "ttl:collected");
+    let before = crate::engine::storage_bucket_internals::first_index_rebuilds_for_test();
+    assert_eq!(resp(&engine, &["TTL", "ttl:collected"]), RespValue::Integer(-2));
+    assert!(crate::engine::storage_bucket_internals::first_index_rebuilds_for_test() > before);
+    let first = ttl_owner_authority(&engine, buckets[0]);
+    assert_expired_owner_preserved(&first, &initial[0]);
+    backdate(&engine, "ttl:later");
+    let before = crate::engine::storage_bucket_internals::first_index_rebuilds_for_test();
+    assert_eq!(resp(&engine, &["EXISTS", "ttl:later"]), RespValue::Integer(0));
+    assert!(crate::engine::storage_bucket_internals::first_index_rebuilds_for_test() > before);
+    assert_eq!(ttl_owner_authority(&engine, buckets[0]), first);
+    let second = ttl_owner_authority(&engine, buckets[1]);
+    assert_expired_owner_preserved(&second, &initial[1]);
+    assert_eq!(shard_state(&engine, "ttl:collected"), (false, false));
+    assert_eq!(shard_state(&engine, "ttl:later"), (false, false));
+    assert_eq!(ttl_owner_authority(&engine, buckets[2]), initial[2]);
+
+    assert_eq!(resp(&engine, &["SET", "ttl:collected", "again"]), RespValue::SimpleString("OK".into()));
+    engine.shards.with_state_mut(1, |state| {
+        let state = state.unwrap(); let (start, end) = state.routing_range();
+        crate::engine::storage_bucket_internals::rebuild_bucket_first_index(1, state, start, end);
+    });
+    let readded = ttl_owner_authority(&engine, buckets[0]);
+    assert!(!readded.deleted);
+    assert!(readded.deleted_ids.is_disjoint(&initial[0].objects));
+    assert_eq!(resp(&engine, &["GET", "ttl:collected"]), RespValue::Bulk(Some(b"again".to_vec())));
+    assert_eq!(ttl_owner_authority(&engine, buckets[1]), second);
+
+    assert_eq!(resp(&engine, &["GET", "ttl:live"]), RespValue::Bulk(Some(b"v".to_vec())));
+}
+
+#[test]
+fn first_index_rebuild_preserves_real_batch_ttl_and_exists_in_both_orders() {
+    let _clock = crate::engine::ReplayClockGuard::enter(Some(100_000));
+    for ttl_first in [true, false] {
+        let (engine, buckets, initial) = expiry_rebuild_fixture();
+        backdate(&engine, "ttl:collected"); backdate(&engine, "ttl:later");
+        let ttl = Command::CommonTtl { key: "ttl:collected".into() };
+        let exists = Command::CommonExists { key: "ttl:later".into() };
+        let commands = if ttl_first { vec![ttl, exists] } else { vec![exists, ttl] };
+        let before = crate::engine::storage_bucket_internals::first_index_rebuilds_for_test();
+        let result = engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands });
+        assert!(result.status.ok, "{:?}", result.status);
+        assert_eq!(result.responses.len(), 2);
+        let expected = if ttl_first { [-2, 0] } else { [0, -2] };
+        for (response, value) in result.responses.iter().zip(expected) {
+            assert!(response.status.ok, "{:?}", response.status);
+            assert_eq!(response.response, CommandResponse::Integer { value });
+        }
+        assert!(crate::engine::storage_bucket_internals::first_index_rebuilds_for_test() >= before + 2);
+        assert_expired_owner_preserved(&ttl_owner_authority(&engine, buckets[0]), &initial[0]);
+        assert_expired_owner_preserved(&ttl_owner_authority(&engine, buckets[1]), &initial[1]);
+        assert_eq!(shard_state(&engine, "ttl:collected"), (false, false));
+        assert_eq!(shard_state(&engine, "ttl:later"), (false, false));
+        assert_eq!(resp(&engine, &["GET", "ttl:live"]), RespValue::Bulk(Some(b"v".to_vec())));
+        assert_eq!(ttl_owner_authority(&engine, buckets[2]), initial[2]);
+    }
 }

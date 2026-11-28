@@ -32,7 +32,9 @@ fn tail_reads() -> u64 {
 }
 
 fn full_scans(store: &LocalWriteAheadLogStore) -> u64 {
-    store.lock_inner_raw().stats.append_full_scans
+    let writer = store.shard_writer(1);
+    let count = writer.lock_inner_raw().stats.append_full_scans;
+    count
 }
 
 fn sequences(store: &LocalWriteAheadLogStore) -> Vec<u64> {
@@ -49,6 +51,7 @@ fn warm_atomic_batches_do_not_rescan_existing_records() {
     let _limit = SegmentLimit::set(0);
     let dir = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(dir.path());
+    store.disable_background_flush_for_test();
     store.append_batch_atomic(1, commands(0), true).unwrap();
     let before = (tail_reads(), full_scans(&store));
     for round in 1..17 {
@@ -69,6 +72,7 @@ fn forced_scan_control_still_reads_each_atomic_batch() {
     let _limit = SegmentLimit::set(0);
     let dir = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(dir.path());
+    store.disable_background_flush_for_test();
     store.rescan_on_every_append_for_test();
     store.append_batch_atomic(1, commands(0), true).unwrap();
     let before = (tail_reads(), full_scans(&store));
@@ -89,9 +93,11 @@ fn reopened_atomic_writer_validates_once_then_uses_the_warm_tail() {
     let dir = tempfile::tempdir().unwrap();
     {
         let store = LocalWriteAheadLogStore::new(dir.path());
+        store.disable_background_flush_for_test();
         store.append_batch_atomic(1, commands(0), true).unwrap();
     }
     let store = LocalWriteAheadLogStore::new(dir.path());
+    store.disable_background_flush_for_test();
     let before = tail_reads();
     let records = store.append_batch_atomic(1, commands(1), true).unwrap();
     assert_eq!(records[0].sequence, 3);
@@ -104,22 +110,27 @@ fn reopened_atomic_writer_validates_once_then_uses_the_warm_tail() {
 }
 
 #[test]
-fn another_atomic_writer_invalidates_the_verified_tail() {
+fn another_atomic_writer_cannot_bypass_the_lifetime_owner() {
     let _limit = SegmentLimit::set(0);
     let dir = tempfile::tempdir().unwrap();
     let first = LocalWriteAheadLogStore::new(dir.path());
+    first.disable_background_flush_for_test();
     first.append_batch_atomic(1, commands(0), true).unwrap();
     let second = LocalWriteAheadLogStore::new(dir.path());
-    second.append_batch_atomic(1, commands(1), true).unwrap();
+    second.disable_background_flush_for_test();
+    let error = second.append_batch_atomic(1, commands(1), true).unwrap_err();
+    assert!(matches!(error, WriteAheadLogError::Io(ref error)
+        if error.kind() == std::io::ErrorKind::WouldBlock));
     let before = (tail_reads(), full_scans(&first));
     let records = first.append_batch_atomic(1, commands(2), true).unwrap();
+    assert_eq!(records[0].sequence, 3);
+    assert_eq!(tail_reads(), before.0);
+    assert_eq!(full_scans(&first), before.1);
+    assert_eq!(sequences(&first), (1..=4).collect::<Vec<_>>());
+    drop(first);
+    let records = second.append_batch_atomic(1, commands(3), true).unwrap();
     assert_eq!(records[0].sequence, 5);
-    assert!(
-        tail_reads() > before.0,
-        "external append was not revalidated"
-    );
-    assert_eq!(full_scans(&first), before.1 + 1);
-    assert_eq!(sequences(&first), (1..=6).collect::<Vec<_>>());
+    assert_eq!(sequences(&second), (1..=6).collect::<Vec<_>>());
 }
 
 #[test]
@@ -127,6 +138,7 @@ fn interrupted_atomic_batch_cannot_publish_a_stale_sequence_cache() {
     let _limit = SegmentLimit::set(0);
     let dir = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(dir.path());
+    store.disable_background_flush_for_test();
     store.append_batch_atomic(1, commands(0), true).unwrap();
     let armed = crate::fault::arm(
         "wal/atomic_batch/after_first_record",
@@ -138,8 +150,9 @@ fn interrupted_atomic_batch_cannot_publish_a_stale_sequence_cache() {
     drop(armed);
     assert!(outcome.is_err(), "the partial-batch fault was not reached");
     // Deliberately resume this same cache after the interrupted write, not a fresh store.
-    store.inner.clear_poison();
-    assert!(!store
+    let writer = store.shard_writer(1);
+    writer.inner.clear_poison();
+    assert!(!writer
         .lock_inner_raw()
         .last_sequence_by_shard
         .contains_key(&1));
@@ -151,7 +164,10 @@ fn interrupted_atomic_batch_cannot_publish_a_stale_sequence_cache() {
     );
     assert_eq!(full_scans(&store), before + 1);
     assert_eq!(store.cached_last_sequence(1), 5);
+    drop(writer);
+    drop(store);
     let reopened = LocalWriteAheadLogStore::new(dir.path());
+    reopened.disable_background_flush_for_test();
     let records = reopened.append_batch_atomic(1, commands(3), true).unwrap();
     assert_eq!(records[0].sequence, 6);
 }
@@ -162,6 +178,7 @@ fn atomic_batch_cache_survives_segment_roll_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     {
         let store = LocalWriteAheadLogStore::new(dir.path());
+        store.disable_background_flush_for_test();
         for round in 0..32 {
             let records = store.append_batch_atomic(1, commands(round), true).unwrap();
             assert_eq!(records[0].sequence, round as u64 * 2 + 1);
@@ -170,6 +187,7 @@ fn atomic_batch_cache_survives_segment_roll_and_restart() {
         assert_eq!(sequences(&store), (1..=64).collect::<Vec<_>>());
     }
     let reopened = LocalWriteAheadLogStore::new(dir.path());
+    reopened.disable_background_flush_for_test();
     let records = reopened.append_batch_atomic(1, commands(32), true).unwrap();
     assert_eq!(records[0].sequence, 65);
     assert_eq!(sequences(&reopened), (1..=66).collect::<Vec<_>>());
