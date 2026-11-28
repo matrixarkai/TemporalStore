@@ -28,7 +28,7 @@ mod completion_identity_tests;
 
 #[cfg(test)]
 thread_local! {
-    static BEFORE_DUMP_DIRTY_COMPLETION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    pub(super) static BEFORE_DUMP_DIRTY_COMPLETION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_DUMP_CHECKPOINT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -457,13 +457,29 @@ impl TemporalEngine {
         manifest.checksum = manifest_checksum;
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: persist manifest + mark_dumped");
-        let published = self.checkpoint_publications.publish(&publication, || {
+        // A successful physical manifest can carry forward validated scan progress.
+        // Its own periodic planner must still authorize a cut before adoption.
+        let can_cover_prefix = completion.is_some() && !bulk_capture && wal_single_barrier()
+            && captured_wal_floor.is_none()
+            && manifest.block_slab_ids.iter().all(|slab| !crate::wal_record::is_wal_resident(*slab));
+        let published = self.checkpoint_publications.publish_with_catalog_prefix(&publication, || {
             if let Some(proof) = &mut wal_proof {
                 proof.arm_adoption();
             }
             let metadata = self.persist_bucket_dump_manifest_metadata(&manifest, true)?;
             self.wal_store.mark_dumped(shard_id);
-            Ok(metadata)
+            let prefix = if can_cover_prefix {
+                metadata.as_ref().and_then(|metadata| {
+                    crate::index_log::CatalogIndexGc::published_manifest(
+                        &self.index_log_store, shard_id,
+                        bucket_dump_manifest_path(&self.index_dir, shard_id, &manifest.manifest_id),
+                        metadata, manifest.wal_sequence, manifest.index_log_sequence,
+                    )
+                })
+            } else {
+                None
+            };
+            Ok((metadata, prefix))
         }).map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
         let Some(metadata) = published else {
             return Err(Status::error("checkpoint_superseded", "a newer checkpoint was published during capture"));
@@ -873,6 +889,9 @@ impl TemporalEngine {
         follower_cursors: impl IntoIterator<Item = BucketDumpFollowerReplayCursor>,
         raft_snapshot_refs: impl IntoIterator<Item = BucketDumpRaftSnapshotRef>,
     ) -> BucketDumpManifestPruneReport {
+        // Serialize manifest namespace changes with Index prefix adoption and install.
+        let slot = self.pass_slot(shard_id);
+        let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
         let mut plan = match bucket_dump_manifest_prune_plan_at(
             &self.index_dir,
             shard_id,

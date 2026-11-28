@@ -831,9 +831,10 @@ impl TemporalEngine {
                 reasons.push("block_gc_dependency_blocked".to_string());
             }
         }
-        let manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_follower_cursors(
+        let manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_retention_refs(
             request.shard_id,
             request.follower_replay_cursors.clone(),
+            request.block_gc_raft_snapshot_refs.clone(),
         );
         if !manifest_prune_plan.prunable_manifest_ids.is_empty()
             || !manifest_prune_plan.prunable_marker_manifest_ids.is_empty()
@@ -1299,9 +1300,10 @@ impl TemporalEngine {
             self.bucket_dump_install_roll_forward_reports(request.shard_id)
         };
         let manifest_prune_report = request.prune_bucket_dump_manifests.then(|| {
-            self.apply_bucket_dump_manifest_prune_with_follower_cursors(
+            self.apply_bucket_dump_manifest_prune_with_retention_refs(
                 request.shard_id,
                 request.follower_replay_cursors.clone(),
+                request.block_gc_raft_snapshot_refs.clone(),
             )
         });
         // ONE listing of the live blocks for the object lifecycle and the four report samples below,
@@ -2323,7 +2325,7 @@ impl TemporalEngine {
         let plan = self.storage_lifecycle_plan_with_inventory(request, false, true);
         let wal_plan =
             self.storage_wal_reclaim_plan(shard_id, follower_replay_cursors, raft_snapshot_refs);
-        self.storage_index_gc_report(
+        self.storage_index_gc_report_inner(
             &plan,
             &wal_plan,
             lifecycle_report,
@@ -2332,6 +2334,7 @@ impl TemporalEngine {
                 index_gc_max_entries_per_round: max_entries_per_round,
                 ..StorageManagerCycleRequest::default()
             },
+            true,
         )
     }
 
@@ -2341,6 +2344,17 @@ impl TemporalEngine {
         wal_plan: &StorageWalReclaimPlan,
         lifecycle_report: Option<&StorageLifecycleReport>,
         request: &StorageManagerCycleRequest,
+    ) -> StorageIndexGcReport {
+        self.storage_index_gc_report_inner(plan, wal_plan, lifecycle_report, request, false)
+    }
+
+    fn storage_index_gc_report_inner(
+        &self,
+        plan: &StorageLifecyclePlan,
+        wal_plan: &StorageWalReclaimPlan,
+        lifecycle_report: Option<&StorageLifecycleReport>,
+        request: &StorageManagerCycleRequest,
+        periodic: bool,
     ) -> StorageIndexGcReport {
         // THE CHEAP QUESTIONS FIRST.
         //
@@ -2445,24 +2459,52 @@ impl TemporalEngine {
             && safe_to_truncate
             && threshold_triggered
             && usage_ratio_triggered;
-        let gc = should_apply
-            .then(|| {
-                self.index_log_store
-                    .gc_before_sequence_limited(
-                        request.shard_id,
-                        wal_plan.retain_from_index_log_sequence,
-                        request.index_gc_max_entries_per_round,
-                    )
-                    .ok()
-            })
-            .flatten();
+        use crate::index_log::CatalogPrefixStep;
+        let bounded = (should_apply && periodic)
+            .then(|| self.start_periodic_index_prefix(wal_plan, request.index_gc_max_entries_per_round));
+        let mut bounded_applied = false;
+        let mut bounded_reason = None;
+        let gc = match bounded {
+            Some(Ok(Some(CatalogPrefixStep::Removed(report)))) => {
+                bounded_applied = true;
+                Some(report)
+            }
+            Some(Ok(Some(CatalogPrefixStep::Pending))) => {
+                bounded_reason = Some("covered sealed prefix continuation pending");
+                None
+            }
+            Some(Ok(Some(CatalogPrefixStep::Pinned))) => {
+                bounded_reason = Some("covered sealed prefix retained for a follower or snapshot");
+                None
+            }
+            Some(Ok(Some(CatalogPrefixStep::Blocked | CatalogPrefixStep::Stale))) => {
+                bounded_reason = Some("covered sealed prefix has no current retirement proof");
+                None
+            }
+            Some(Err(error)) => {
+                tracing::warn!(shard_id = request.shard_id, %error, "periodic Index prefix failed");
+                None
+            }
+            None | Some(Ok(None | Some(CatalogPrefixStep::Ineligible))) if should_apply => {
+                self.index_log_store.gc_before_sequence_limited(
+                    request.shard_id,
+                    wal_plan.retain_from_index_log_sequence,
+                    request.index_gc_max_entries_per_round,
+                ).ok()
+            }
+            _ => None,
+        };
         let bytes_after = gc
             .as_ref()
             .map(|report| report.bytes_after)
             .unwrap_or(bytes_before);
         let records_after = gc
             .as_ref()
-            .map(|report| report.records_after)
+            .map(|report| if bounded_applied {
+                records_before.saturating_sub(report.records_removed)
+            } else {
+                report.records_after
+            })
             .unwrap_or(records_before);
         let skipped_reason = if !request.enable_index_gc {
             "index GC disabled"
@@ -2480,6 +2522,8 @@ impl TemporalEngine {
             "index-log byte threshold not reached"
         } else if !usage_ratio_triggered {
             "index-log usage ratio trigger not reached"
+        } else if let Some(reason) = bounded_reason {
+            reason
         } else if gc.is_none() {
             "index-log truncation failed"
         } else {
@@ -3028,13 +3072,17 @@ impl TemporalEngine {
         let mut release = crate::engine::storage_bucket_internals::BucketReleaseOutcome::default();
         if !delete_drop && !victims.is_empty() {
             let candidates = victims.iter().map(|victim| victim.routing_bucket).collect::<Vec<_>>();
+            let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(candidates.len());
             self.shards.with_state_mut(shard_id, |shard| {
                 if let Some(shard) = shard {
-                    let retained = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &candidates);
+                    let retained = storage_bucket_internals::detach_bucket_blocks(
+                        shard, &candidates, true, &mut retired,
+                    );
                     release.released_buckets = retained.released_buckets;
                     release.released_blocks = retained.released_blocks;
                 }
             });
+            drop(retired);
         }
         let retained_inline = release.released_buckets.iter().copied().collect::<BTreeSet<_>>();
         let mut dump_manifest_ids = Vec::new();
@@ -3070,11 +3118,11 @@ impl TemporalEngine {
                 .collect::<Vec<_>>();
             #[cfg(test)]
             EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(count.get() + 1));
+            let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(candidates.len());
             self.shards.with_state_mut(shard_id, |shard| {
                 if let Some(shard) = shard {
-                    let remaining = crate::engine::storage_bucket_internals::release_bucket_blocks(
-                        shard,
-                        &candidates,
+                    let remaining = storage_bucket_internals::detach_bucket_blocks(
+                        shard, &candidates, false, &mut retired,
                     );
                     release.released_buckets.extend(remaining.released_buckets);
                     release.released_buckets.sort_unstable();
@@ -3083,6 +3131,7 @@ impl TemporalEngine {
                     release.refusals = remaining.refusals;
                 }
             });
+            drop(retired);
         }
         let mut dropped_object_count = 0usize;
         let mut deletion_log_failed = false;
