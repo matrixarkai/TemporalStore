@@ -140,8 +140,6 @@ use crate::types::{Command, ShardId};
 pub enum WriteAheadLogError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
     /// A committed, newline-terminated record failed its per-record integrity envelope (the
     /// length or CRC/SHA-256 digest did not match the payload). This is silent value-loss --
     /// a bit-flip that still parses as JSON -- so recovery surfaces it as data loss and
@@ -200,6 +198,17 @@ mod packed_frames;
 mod point_readers;
 #[path = "wal/point_reads.rs"]
 mod point_reads;
+
+#[cfg(unix)]
+mod restore_reads;
+
+#[cfg(all(test, unix))]
+pub(crate) fn with_restore_batch_hook_for_test<R>(
+    hook: impl FnMut(ShardId, bool, &[(u64, u64)]) + 'static,
+    run: impl FnOnce() -> R,
+) -> R {
+    restore_reads::with_hook_for_test(Box::new(hook), run)
+}
 
 /// Read one complete physical record, including any continuation envelope and footer slots.
 fn read_raw_record<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<Option<packed_frames::ReadRecord>> {
@@ -1480,6 +1489,7 @@ impl ShardWriter {
                 verified_len_by_shard: HashMap::new(),
                 gc_epoch_by_shard: HashMap::new(),
                 block_retention_floor_by_shard: HashMap::new(),
+                manifest_floor_revision: 0,
                 base_by_shard: HashMap::new(),
                 prealloc_physical_by_shard: HashMap::new(),
                 dir_sync_owed_by_shard: HashSet::new(),
@@ -1622,6 +1632,8 @@ struct WriteAheadLogInner {
     // GC clamps its retain floor to this. Absent = no shard has WAL-resident blocks, and GC is
     // unconstrained, which is the behaviour when nothing registers a floor.
     block_retention_floor_by_shard: HashMap<ShardId, u64>,
+    /// Invalidates floor refreshes captured before a candidate manifest was adopted.
+    manifest_floor_revision: u64,
     // Cached (reclaim base, header length) per shard so turning a record's physical offset into
     // the log id that survives reclaim costs no file read on the write path. Filled on first use
     // and refreshed by reclaim -- the only thing that moves the base.
@@ -2406,13 +2418,8 @@ impl LocalWriteAheadLogStore {
             // address the sealed pieces already own. The single-record path has always done this;
             // the batch path did not, and nothing about a batch makes it safe to skip.
             ensure_active_wal_segment(&mut inner, shard_id)?;
-            let (disk_last_sequence, _) = reconcile_owned_wal_tail(&mut inner, shard_id)?;
-            let cached_last_sequence = inner
-                .last_sequence_by_shard
-                .get(&shard_id)
-                .copied()
-                .unwrap_or_default();
-            let mut seq = cached_last_sequence.max(disk_last_sequence);
+            let (mut seq, _) =
+                resolve_last_sequence_for_append(&mut inner, shard_id, self.flat_append())?;
             // ONE open for the whole batch. Each record used to open, write, stat and close the
             // piece for itself -- 4N syscalls against the single barrier below, which is the one
             // thing a batch exists to amortise. Safe to hold across the loop because the append
@@ -2434,6 +2441,8 @@ impl LocalWriteAheadLogStore {
                     .append(true)
                     .open(batch_path.as_path())?
             };
+            // A partial batch must not pair its new record end with an old sequence.
+            inner.last_sequence_by_shard.remove(&shard_id);
             for (index, command) in commands.into_iter().enumerate() {
                 seq = seq.saturating_add(1);
                 let mut metadata = WriteAheadLogRecordMetadata::single_command(&command);
@@ -2473,6 +2482,10 @@ impl LocalWriteAheadLogStore {
                 }
                 batch_end = Some(report.persistent_bytes);
                 records.push(rec);
+                #[cfg(test)]
+                if index == 0 {
+                    crate::fault::point("wal/atomic_batch/after_first_record");
+                }
             }
             // Closed before the roll below, which may seal and rename this very piece.
             drop(batch_file);
@@ -3243,6 +3256,35 @@ impl LocalWriteAheadLogStore {
         .map(|(records, truncated, _resume_at)| (records, truncated))
     }
 
+    // Discover a verified frame boundary without the recovery tail repair.
+    pub(crate) fn dump_segment_start_at(
+        &self,
+        shard_id: ShardId,
+        carrier_id: u64,
+    ) -> Result<Option<ReplayPosition>, WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner();
+        let Some((path, _)) = locate_log_id(&inner.root, shard_id, carrier_id)? else {
+            return Ok(None);
+        };
+        let (base, _) = read_wal_base(&path)?;
+        Ok(Some(ReplayPosition::at_record_start(base)))
+    }
+
+    // Use the replay scanner's framing and checksum verification, without
+    // editing a possibly torn log during manifest preflight.
+    pub(crate) fn scan_dump_frame_window(
+        &self,
+        shard_id: ShardId,
+        from: ReplayPosition,
+        end: u64,
+        budget: u64,
+    ) -> Result<(Vec<(u64, Vec<u8>, WriteAheadLogRecord)>, bool, ReplayPosition), WriteAheadLogError> {
+        self.scan_collect(shard_id, from.log_id(), end, budget, false, true,
+            |id, bytes, decoded| decoded.map(|record| (id, bytes, record)))
+            .map(|(records, more, next)| (records, more, ReplayPosition::at_record_start(next)))
+    }
+
     /// One bounded window of decoded records, and where to resume reading.
     ///
     /// `scan_decoded` says whether it stopped early; this also says WHERE, so a caller replaying a
@@ -3452,6 +3494,9 @@ impl LocalWriteAheadLogStore {
                 // record -- its first byte is not a frame marker, so the reader falls to
                 // newline-delimited mode and hands back a fragment. `last_wal_sequence_forward`
                 // takes this same first step; the two walkers read one format and must agree.
+                if log_id >= end_offset {
+                    break 'segments;
+                }
                 let at = header_len.saturating_add(log_id.saturating_sub(base));
                 let stepped = skip_block_footer_if_due(&mut reader, at, header_len)?;
                 if stepped != at {
@@ -3459,6 +3504,9 @@ impl LocalWriteAheadLogStore {
                     // stepped over are counted here exactly as the closed-block branch counts
                     // the ones it skips.
                     log_id = log_id.saturating_add(stepped.saturating_sub(at));
+                }
+                if log_id >= end_offset {
+                    break 'segments;
                 }
                 // Reads a record by the length it declares when it is framed that way, and to
                 // the newline when it is not, so one loop walks a log holding both. The
@@ -3780,6 +3828,65 @@ impl LocalWriteAheadLogStore {
         }
     }
 
+    /// Pin a candidate before inspecting dependencies outside the published floor.
+    pub(crate) fn try_retain_unprotected_read_sequence(
+        &self,
+        shard_id: ShardId,
+        sequence: u64,
+    ) -> Option<WriteAheadLogReadLease> {
+        let coordinator = self.group_commit_coordinator(shard_id);
+        let mut readers = coordinator.read_retention.lock().expect("read retention lock poisoned");
+        // The collector marks this under the same lock, before it reads the lease floor.
+        // Once it starts, an otherwise unprotected piece may already be queued for removal.
+        if readers.collecting {
+            return None;
+        }
+        Some(self.register_read_lease(&coordinator, &mut readers, sequence))
+    }
+
+    pub(crate) fn manifest_floor_revision(&self, shard_id: ShardId) -> u64 {
+        self.existing_shard_writer(shard_id)
+            .map(|writer| writer.lock_inner_raw().manifest_floor_revision)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn replace_manifest_floor_if_current(
+        &self,
+        shard_id: ShardId,
+        revision: u64,
+        floor: Option<u64>,
+    ) -> Result<(), ()> {
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner_raw();
+        if inner.manifest_floor_revision != revision {
+            return Err(());
+        }
+        match floor {
+            Some(sequence) => {
+                inner.block_retention_floor_by_shard.insert(shard_id, sequence);
+            }
+            None => {
+                inner.block_retention_floor_by_shard.remove(&shard_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Retention covers the possible new manifest before the candidate lease drops.
+    pub(crate) fn adopt_manifest_floor(&self, shard_id: ShardId, floor: u64) {
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner_raw();
+        inner.manifest_floor_revision = inner
+            .manifest_floor_revision
+            .checked_add(1)
+            .expect("manifest floor revision exhausted");
+        inner
+            .block_retention_floor_by_shard
+            .entry(shard_id)
+            .and_modify(|current| *current = (*current).min(floor))
+            .or_insert(floor);
+    }
+
     /// Drop the shard's floor, letting GC reclaim freely again. Call this only once no block
     /// resolves inside this shard's WAL.
     pub fn clear_block_retention_floor(&self, shard_id: ShardId) {
@@ -3893,6 +4000,35 @@ impl LocalWriteAheadLogStore {
         shard_id: ShardId,
         log_ids: &[u64],
     ) -> Result<Vec<Option<Vec<u8>>>, WriteAheadLogError> {
+        self.read_frames_mapped(shard_id, log_ids, |_, record| Ok(record.bytes))
+    }
+
+    // Packed headers, footers, and padding count in the end position even when the
+    // returned frame bytes omit them.
+    pub(crate) fn read_frames_with_ends(
+        &self,
+        shard_id: ShardId,
+        log_ids: &[u64],
+    ) -> Result<Vec<Option<(Vec<u8>, ReplayPosition)>>, WriteAheadLogError> {
+        self.read_frames_mapped(shard_id, log_ids, |log_id, record| {
+            log_id
+                .checked_add(record.physical_bytes)
+                .map(|end| (record.bytes, ReplayPosition::at_record_start(end)))
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "WAL frame end overflows log coordinates",
+                    )
+                })
+        })
+    }
+
+    fn read_frames_mapped<T>(
+        &self,
+        shard_id: ShardId,
+        log_ids: &[u64],
+        mut map: impl FnMut(u64, packed_frames::ReadRecord) -> std::io::Result<T>,
+    ) -> Result<Vec<Option<T>>, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
         let mut inner = writer.lock_inner();
         // (path, base offset, header length, bytes of records) of every non-empty piece, in order.
@@ -3931,9 +4067,22 @@ impl LocalWriteAheadLogStore {
                 inner.stats.reads += 1;
                 inner.stats.bytes_read += record.physical_bytes;
             }
-            out.push(raw.map(|record| record.bytes));
+            out.push(raw.map(|record| map(log_id, record)).transpose()?);
         }
         Ok(out)
+    }
+
+    /// Writable-restore batch admission. Observers decline without adopting ownership.
+    pub(crate) fn read_restore_frames_at_log_ids(
+        &self,
+        shard_id: ShardId,
+        requests: &[(u64, u64)],
+        writable_intent: bool,
+    ) -> Result<Option<Vec<Option<Vec<u8>>>>, WriteAheadLogError> {
+        #[cfg(unix)]
+        { restore_reads::read(self, shard_id, requests, writable_intent) }
+        #[cfg(not(unix))]
+        { let _ = (shard_id, requests, writable_intent); Ok(None) }
     }
 
     /// Select one carried block when the compressed record has a directory. Older encodings
@@ -5531,6 +5680,10 @@ fn wal_bulk_relaxed_durability() -> bool {
 }
 
 
+#[cfg(test)]
+#[path = "wal/atomic_batch_cache_tests.rs"]
+mod atomic_batch_cache_tests;
+
 /// Resolve the last WAL sequence for `shard_id` immediately before an append, under the `inner`
 /// lock. Fast path (gate on): if a cached sequence AND a verified file length are both present and
 /// the file on disk is still exactly that length, the warm cache is authoritative -- return it
@@ -6938,8 +7091,8 @@ fn scan_wal_tail(
 /// meets it sees bytes that are not a frame and concludes the log ended. It does not -- it
 /// continues in the next block. Returns the offset the reader should now be at.
 ///
-/// This is the cost of a footer, and it is the reason the reference's readers know about blocks
-/// rather than treating a stream as a flat run of records.
+/// A footer lets walking readers locate the next block instead of treating the stream as a flat
+/// run of records.
 
 /// Whether the block holding `at` has been closed, i.e. its footer slot is written.
 ///
@@ -7046,7 +7199,32 @@ fn skip_block_footer_if_due<R: std::io::BufRead + std::io::Seek>(
     }
     let relative = at - header_len;
     let index = block_of(relative);
-    if relative < block_data_end(index) {
+    let data_end = block_data_end(index);
+    // Prefix reclaim can move a complete footer away from its original block boundary.
+    // With no padding before it there is no zero run to start the footer search.
+    if header_len != 0 && relative != data_end {
+        let prefix = reader.fill_buf()?;
+        let possible_footer = prefix.first().is_some_and(|&length| {
+            (11..=WAL_BLOCK_FOOTER_BYTES as u8 - 2).contains(&length)
+        }) && prefix.get(1).is_none_or(|&high_byte| high_byte == 0)
+            && prefix.get(2).is_none_or(|&tag| tag == 9);
+        if possible_footer {
+            let resume = reader.stream_position()?;
+            let mut slot = [0u8; WAL_BLOCK_FOOTER_BYTES as usize];
+            let complete = match reader.read_exact(&mut slot) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => false,
+                Err(error) => return Err(error.into()),
+            };
+            if complete && decode_block_footer(&slot).is_some_and(|footer| {
+                footer.version == 2 && footer.last_record_left_size == 0
+            }) {
+                return Ok(at + WAL_BLOCK_FOOTER_BYTES);
+            }
+            reader.seek(SeekFrom::Start(resume))?;
+        }
+    }
+    if relative < data_end {
         return Ok(at);
     }
     // At or past this block's data end -- but that is a statement about POSITION, and a log
@@ -9575,6 +9753,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_record_walk_skips_a_valid_footer_at_a_reclaimed_boundary_without_padding() {
+        use std::io::{BufReader, Cursor, Seek, SeekFrom};
+
+        for (block_number, removed_prefix) in [(0, 4_096), (1, WAL_BLOCK_BYTES - 32)] {
+            let header = crate::log_framing::encode_base_header(removed_prefix);
+            let header_len = header.len() as u64;
+            let footer_start = header_len + block_footer_at(block_number) - removed_prefix;
+            let mut footer = crate::storage_descriptor::BlockFooter {
+                magic: WAL_BLOCK_FOOTER_MAGIC,
+                version: 2,
+                timestamp_ms: 1_795_768_730_000,
+                block_number,
+                block_end: block_footer_at(0) as u32,
+                last_record_offset: 130_800,
+                last_record_sequence: 300,
+                ..Default::default()
+            };
+            let valid = encode_block_footer_message(&footer);
+            if block_number == 0 {
+                assert_eq!(u16::from_le_bytes([valid[0], valid[1]]), 29);
+            }
+            let mut damaged = valid.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            footer.last_record_left_size = 450;
+            let continuation = encode_block_footer_message(&footer);
+            for (slot, complete) in [
+                (valid.as_slice(), true),
+                (damaged.as_slice(), false),
+                (continuation.as_slice(), false),
+                (&valid[..3], false),
+            ] {
+                let mut bytes = header.clone();
+                bytes.resize(footer_start as usize, 0);
+                bytes.extend_from_slice(slot);
+                bytes.push(crate::log_framing::FRAME_MAGIC_V3);
+                for capacity in [1, 3, 8_192] {
+                    let mut reader = BufReader::with_capacity(capacity, Cursor::new(bytes.as_slice()));
+                    reader.seek(SeekFrom::Start(footer_start)).unwrap();
+                    let expected = footer_start + if complete { WAL_BLOCK_FOOTER_BYTES } else { 0 };
+                    assert_eq!(
+                        skip_block_footer_if_due(&mut reader, footer_start, header_len).unwrap(),
+                        expected
+                    );
+                    assert_eq!(reader.stream_position().unwrap(), expected);
+                }
+            }
+        }
+    }
+
     /// The displaced-footer search may only ever say YES on the MAGIC.
     ///
     /// `displaced_block_footer_end` exists because a reclaim copies a block footer to an offset
@@ -10098,14 +10326,13 @@ mod tests {
         assert!(whole > 0);
     }
 
-    /// What their item SHAPE costs us, since we already have the type.
+    /// What the flat operation-log item occupies compared with the command sum type.
     ///
-    /// `WalItem` mirrors their operation-log item field for field -- the field numbers match
-    /// one-for-one and a test pins that. It is one flat message with optional fields, where
-    /// `Command` is a 99-variant sum type as wide as its widest arm. That difference, not any
-    /// individual field, is why our record is bigger than theirs.
+    /// `WalItem` is one flat message with optional fields, and a test pins its field numbers.
+    /// `Command` is a 99-variant sum type as wide as its widest arm. This probe reports the
+    /// storage occupied by both representations and the current record.
     ///
-    /// If the record carried the flat item the way theirs does, this is what it would occupy.
+    /// It also reports the computed record size with the command field replaced by the flat item.
     #[test]
     #[ignore]
     fn what_their_item_shape_would_cost() {
@@ -10113,14 +10340,14 @@ mod tests {
         let wal_item = size_of::<crate::wal_record::WalItem>();
         let command = size_of::<Option<Command>>();
         let record = size_of::<WriteAheadLogRecord>();
-        println!("  SHAPE WalItem (their item, our type)  {wal_item:>4} B");
+        println!("  SHAPE WalItem (flat message)          {wal_item:>4} B");
         println!("  SHAPE Option<Command> (a sum type)    {command:>4} B");
         println!("  SHAPE record as it stands             {record:>4} B");
         println!(
             "  SHAPE record with the flat item instead {:>4} B  (record - command + item)",
             record - command + wal_item
         );
-        println!("  their item is ~20 B of scalars plus the message, held by value");
+        println!("  the flat item is ~20 B of scalars plus the message, held by value");
         assert!(wal_item > 0);
     }
 
@@ -10267,7 +10494,7 @@ mod tests {
         // above what the record itself needs and far below anything with a hidden buffer in it.
         assert!(
             per_write < 2_000.0,
-            "a 256-byte write allocated {per_write:.0} B: something is allocating a buffer per              append again"
+            "a 256-byte write allocated {per_write:.0} B: something is allocating a buffer per append again"
         );
     }
 
@@ -10322,7 +10549,7 @@ mod tests {
         assert_eq!(
             read.len(),
             512,
-            "the batch wrote 512 records and the log reads back {}; a carried physical length              that missed a growth puts records at the wrong offset",
+            "the batch wrote 512 records and the log reads back {}; a carried physical length that missed a growth puts records at the wrong offset",
             read.len()
         );
 
@@ -10384,11 +10611,11 @@ mod tests {
 
         assert!(
             one_at_a_time >= 64,
-            "the control opened {one_at_a_time} times for 64 single appends, so the counter is              not counting opens and the batch figure below means nothing"
+            "the control opened {one_at_a_time} times for 64 single appends, so the counter is not counting opens and the batch figure below means nothing"
         );
         assert_eq!(
             batched, 1,
-            "a batch of 64 records opened the piece {batched} times; it holds the append lock and              the inner lock across the whole loop and rolls only afterwards, so one open covers it"
+            "a batch of 64 records opened the piece {batched} times; it holds the append lock and the inner lock across the whole loop and rolls only afterwards, so one open covers it"
         );
 
         // The same argument covers the physical length. Under preallocation each record asked the
@@ -10397,7 +10624,7 @@ mod tests {
         // copy when it grows the file.
         assert!(
             one_at_a_time_stats >= 1,
-            "the control never asked for the physical length ({one_at_a_time_stats}), so the              batch figure below is not measuring anything"
+            "the control never asked for the physical length ({one_at_a_time_stats}), so the batch figure below is not measuring anything"
         );
         assert_eq!(
             batched_stats, 1,
@@ -10694,11 +10921,11 @@ mod tests {
         let (never_keep_most, _, _, _) = run(Some(0), 0.10);
         let (default_keep_most, _, _, _) = run(None, 0.10);
         println!(
-            "  keeping most: never rolling copied {never_keep_most} B, at the default              {default_keep_most} B"
+            "  keeping most: never rolling copied {never_keep_most} B, at the default {default_keep_most} B"
         );
         assert!(
             default_keep_most * 4 < never_keep_most,
-            "rolling should confine the rewrite to the boundary piece: {default_keep_most} vs              {never_keep_most}"
+            "rolling should confine the rewrite to the boundary piece: {default_keep_most} vs {never_keep_most}"
         );
     }
 
@@ -10898,7 +11125,7 @@ mod tests {
             let envelope = per_record - value_len as f64;
             assert!(
                 envelope < 80.0,
-                "envelope is {envelope:.0} B at {value_len}B: that is the text fallback's shape,                  not the binary one -- has a default flipped?"
+                "envelope is {envelope:.0} B at {value_len}B: that is the text fallback's shape, not the binary one -- has a default flipped?"
             );
         }
     }
@@ -12276,6 +12503,42 @@ mod tests {
     }
 
     #[test]
+    fn stale_dump_retention_refresh_cannot_erase_adopted_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let reopened = LocalWriteAheadLogStore::new(dir.path());
+        append_n(&reopened, 1, 6);
+        let stale = reopened.manifest_floor_revision(1);
+        let lease = reopened.try_retain_unprotected_read_sequence(1, 3).unwrap();
+        reopened.adopt_manifest_floor(1, 3);
+        drop(lease);
+        assert!(reopened.replace_manifest_floor_if_current(1, stale, None).is_err());
+        reopened.gc_before_sequence_unchecked(1, 6).unwrap();
+        assert_eq!(sequences_on_disk(dir.path(), 1), vec![3, 4, 5, 6]);
+        let refreshed = reopened.manifest_floor_revision(1);
+        reopened.replace_manifest_floor_if_current(1, refreshed, None).unwrap();
+        reopened.gc_before_sequence_unchecked(1, 6).unwrap();
+        assert_eq!(sequences_on_disk(dir.path(), 1), vec![6]);
+    }
+
+    #[test]
+    fn candidate_dump_read_lease_protects_floor_and_allows_eligible_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        append_n(&store, 1, 6);
+        let collecting = GcRunning::begin(store.group_commit_coordinator(1)).unwrap();
+        assert!(store.try_retain_unprotected_read_sequence(1, 3).is_none());
+        assert!(store.try_retain_unprotected_read_sequence(2, 3).is_some());
+        drop(collecting);
+        let lease = store.try_retain_unprotected_read_sequence(1, 3).unwrap();
+        let report = store.gc_before_sequence_unchecked(1, 6).unwrap();
+        assert_eq!(report.effective_retain_from_sequence, 3);
+        assert_eq!(sequences_on_disk(dir.path(), 1), vec![3, 4, 5, 6]);
+        drop(lease);
+        store.gc_before_sequence_unchecked(1, 6).unwrap();
+        assert_eq!(sequences_on_disk(dir.path(), 1), vec![6]);
+    }
+
+    #[test]
     fn gc_will_not_reclaim_past_the_block_retention_floor() {
         // Records at or above the floor may hold the only copy of a block's bytes. Reclaiming
         // them destroys data the served index still points at.
@@ -12660,7 +12923,7 @@ mod tests {
         let overhead = encoded.len() as f64 / block.len() as f64;
         assert!(
             overhead < 1.6,
-            "a staged block should cost about a third over its contents, got {overhead:.2}x              ({} bytes of record for {} bytes of block)",
+            "a staged block should cost about a third over its contents, got {overhead:.2}x ({} bytes of record for {} bytes of block)",
             encoded.len(),
             block.len()
         );

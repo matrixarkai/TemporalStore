@@ -350,6 +350,35 @@ mod tests {
         assert_eq!(options.index_resident_limit_bytes, off.index_resident_limit_bytes);
     }
 
+    #[test]
+    fn resident_bound_belongs_only_to_the_memory_slot() {
+        for bound in [0, 1, 64 * 1024 * 1024] {
+            for enable_evict in [false, true] {
+                let base = StorageManagerOptions {
+                    index_resident_limit_bytes: bound,
+                    enable_evict,
+                    ..Default::default()
+                };
+                for slot in HeavySlot::ALL {
+                    let options = options_for_slot(&base, slot);
+                    let memory = slot == HeavySlot::Memory;
+                    assert_eq!(
+                        options.index_resident_limit_bytes,
+                        if memory { bound } else { 0 },
+                        "resident bound leaked into {slot:?}"
+                    );
+                    assert_eq!(options.enable_evict, memory && enable_evict);
+                    let bound_opens = options.index_resident_limit_bytes > 0
+                        && options.index_resident_limit_bytes
+                            > options.eviction_memory_pressure_threshold;
+                    assert!(memory || !(bound_opens || options.enable_evict));
+                }
+                assert_eq!(base.index_resident_limit_bytes, bound);
+                assert_eq!(base.enable_evict, enable_evict);
+            }
+        }
+    }
+
     /// A tick runs the cheap work and at most ONE heavy stage, and over the five ticks the five
     /// slots fall due in, each stage runs exactly once and only the stages of its own slot.
     #[test]

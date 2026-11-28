@@ -37,11 +37,8 @@ impl BlockStore {
     /// active slab's data and persist the extent manifest once. No-op when
     /// nothing was deferred (e.g. the live per-append-fsync path).
     pub fn sync_durable(&self) -> Result<(), BlockStoreError> {
-        let owned_writers = {
-            let inner = self.inner.lock().expect("block store lock poisoned");
-            inner.check_owned_recovery()?;
-            inner.owned_writers.values().cloned().collect::<Vec<_>>()
-        };
+        self.check_legacy_writer_callback()?;
+        let owned_writers = self.owned_directory.snapshot()?;
         self.sync_durable_writers(owned_writers, true)
     }
 
@@ -52,7 +49,7 @@ impl BlockStore {
         shard_id: u64,
         destinations: impl IntoIterator<Item = &'a ElementEntry>,
     ) -> Result<(), BlockStoreError> {
-        let writer = {
+        let nonempty = {
             let inner = self.inner.lock().expect("block store lock poisoned");
             inner.check_owned_recovery()?;
             let mut nonempty = false;
@@ -67,39 +64,41 @@ impl BlockStore {
                     ).into());
                 }
             }
-            if nonempty {
-                Some(inner.owned_writers.get(&shard_id).cloned().ok_or_else(|| {
+            nonempty
+        };
+        let writer = if nonempty {
+                Some(self.owned_directory.existing(shard_id)?.ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData,
                         "relocation destination writer is not loaded")
                 })?)
-            } else {
-                None
-            }
+        } else {
+            None
         };
         self.sync_durable_writers(writer, false)
     }
 
     fn sync_durable_writers(
         &self,
-        writers: impl IntoIterator<Item = Arc<Mutex<owned_writer::OwnedWriter>>>,
+        writers: impl IntoIterator<Item = Arc<owned_writer::OwnedWriterEntry>>,
         include_legacy: bool,
     ) -> Result<(), BlockStoreError> {
         for writer in writers {
-            let mut writer = writer.lock().expect("owned slab writer lock poisoned");
+            let mut writer = self.owned_directory.lock_writer(&writer);
             writer.sync(&self.read_view.root)?;
-            if let Some(retired) = writer.take_retired() {
-                self.inner
-                    .lock()
-                    .expect("block store lock poisoned")
-                    .owned_active
-                    .remove(&retired);
-            }
+            self.confirm_owned_cursor_if_pending(&mut writer)?;
         }
         if include_legacy {
-            let mut inner = self.inner.lock().expect("block store lock poisoned");
-            if inner.relaxed_dirty {
+            let _legacy = self.lock_legacy_writer()?;
+            let mut inner = self.catalog();
+            let dirty = inner.relaxed_dirty;
+            if dirty {
                 let path = slab_path(&inner.root, inner.block_slab_id);
-                OpenOptions::new().append(true).open(&path)?.sync_data()?;
+                inner.unlocked(|| {
+                    OpenOptions::new().append(true).open(&path)?.sync_data()?;
+                    Ok(())
+                })?;
+            }
+            if dirty || inner.manifest_requested > inner.manifest_committed {
                 inner.persist_slab_manifest_counted()?;
                 inner.relaxed_dirty = false;
             }
@@ -155,10 +154,13 @@ impl BlockStore {
         routing_bucket: Option<u32>,
         block_ordinal: u32,
     ) -> Result<ElementEntry, BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
+        let mut retired = Vec::new();
+        let _legacy = self.lock_legacy_writer()?;
+        let mut inner = self.catalog();
         inner.check_owned_recovery()?;
         if !inner.root_created {
-            std::fs::create_dir_all(&inner.root)?;
+            let root = inner.root.clone();
+            inner.unlocked(|| Ok(std::fs::create_dir_all(&root)?))?;
             inner.root_created = true;
         }
         let slab_target_bytes = effective_block_slab_target_bytes();
@@ -171,18 +173,21 @@ impl BlockStore {
         // 16,237 ns per append, and one roll per 2,568,760 appends at the shipped 1 GiB slab
         // target -- 1.3e-7 of append time, which is noise by any measure. It is removed because
         // it re-encoded for a field nothing keeps, not because it cost anything.
-        let record =
-            encode_block_record(bytes, block_id, object_id, routing_bucket, inner.options)?;
+        let options = inner.owned_directory.options();
+        let record = inner.unlocked(|| encode_block_record(bytes, block_id, object_id, routing_bucket, options))?;
         if should_roll_before_append(
             inner.write_offset,
             record.bytes.len() as u64,
             slab_target_bytes,
         ) {
-            roll_slab_inner(&mut inner)?;
+            roll_slab_inner(&mut inner, &mut retired)?;
         }
         if inner.active_append_file.is_none() {
+            let id = inner.block_slab_id;
+            inner.unlocked(|| self.create_legacy_root(id))?;
             let path = slab_path(&inner.root, inner.block_slab_id);
-            inner.active_append_file = Some(OpenOptions::new().create(true).append(true).open(path)?);
+            let file = inner.unlocked(|| Ok(OpenOptions::new().append(true).open(path)?))?;
+            inner.active_append_file = Some(file);
         }
         // CHECKED, NOT SATURATED. The slab target is capped so `write_offset` fits in the
         // address word's low half, but the cap binds what a store may be CONFIGURED with, not
@@ -192,7 +197,7 @@ impl BlockStore {
         // the write turns that into a failed append; truncating it would turn it into a block
         // that reads back as a different block.
         let address = ElementEntry::try_from_parts(inner.block_slab_id, inner.write_offset, record.bytes.len() as u64, Some(block_id), object_id)?;
-        inner.active_append_file.as_mut().expect("active slab file").write_all(&record.bytes)?;
+        let mut file = inner.active_append_file.take().expect("active slab file");
         // Two INDEPENDENT relaxations:
         //  * `defer_data_sync` skips this record's data-block fdatasync. UNSAFE on the live
         //    path: the served index references blocks by (slab,offset,page_id) and recovery
@@ -205,9 +210,13 @@ impl BlockStore {
         //    by reconcile-on-open from the durable block records, never a read dependency.
         let defer_data_sync = bulk_relaxed_durability() || block_wal_single_barrier();
         let defer_manifest = defer_data_sync;
-        if !defer_data_sync {
-            inner.active_append_file.as_ref().expect("active slab file").sync_data()?;
-        }
+        let result = inner.unlocked(|| {
+            file.write_all(&record.bytes)?;
+            if !defer_data_sync { file.sync_data()?; }
+            Ok(())
+        });
+        inner.active_append_file = Some(file);
+        result?;
         inner.write_offset += address.length();
         let block_slab_id = inner.block_slab_id;
         let write_offset = inner.write_offset;
@@ -223,14 +232,9 @@ impl BlockStore {
         } else {
             inner.persist_slab_manifest_counted()?;
         }
-        inner.stats.writes += 1;
-        inner.stats.bytes_written += address.length();
-        inner.stats.logical_bytes_written += record.logical_len as u64;
-        if record.compression == BlockRecordCompression::Zstd {
-            inner.stats.compressed_records_written += 1;
-            inner.stats.compression_bytes_saved +=
-                record.logical_len.saturating_sub(record.stored_len) as u64;
-        }
+        let compressed = record.compression == BlockRecordCompression::Zstd;
+        self.write_accounting.add(1, address.length(), record.logical_len as u64,
+            u64::from(compressed), if compressed { record.logical_len.saturating_sub(record.stored_len) as u64 } else { 0 });
         Ok(address)
     }
 
@@ -243,17 +247,20 @@ impl BlockStore {
             return self.append_block_of_object(bytes, object_id, routing_bucket, ordinal)
                 .map(|address| vec![address]);
         }
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
+        let mut retired = Vec::new();
+        let _legacy = self.lock_legacy_writer()?;
+        let mut file = None::<std::fs::File>;
+        let mut inner = self.catalog();
         inner.check_owned_recovery()?;
         if records.is_empty() {
             return Ok(Vec::new());
         }
         if !inner.root_created {
-            std::fs::create_dir_all(&inner.root)?;
+            let root = inner.root.clone();
+            inner.unlocked(|| Ok(std::fs::create_dir_all(&root)?))?;
             inner.root_created = true;
         }
         let slab_target_bytes = effective_block_slab_target_bytes();
-        let mut file = None::<std::fs::File>;
         let mut addresses = Vec::with_capacity(records.len());
         let mut writes = 0u64;
         let mut bytes_written = 0u64;
@@ -264,27 +271,33 @@ impl BlockStore {
         for (bytes, object_id, routing_bucket, block_ordinal) in records {
             let block_id = u64::from(block_ordinal);
             // Encoded once, including across a roll -- see the note on the single-record path.
-            let record =
-                encode_block_record(bytes, block_id, object_id, routing_bucket, inner.options)?;
+            let options = inner.owned_directory.options();
+            let record = inner.unlocked(|| encode_block_record(bytes, block_id, object_id, routing_bucket, options))?;
             if should_roll_before_append(
                 inner.write_offset,
                 record.bytes.len() as u64,
                 slab_target_bytes,
             ) {
                 if let Some(mut current) = file.take() {
-                    current.flush()?;
-                    current.sync_data()?;
+                    inner.unlocked(|| {
+                        current.flush()?;
+                        current.sync_data()?;
+                        drop(current);
+                        Ok(())
+                    })?;
                 }
-                roll_slab_inner(&mut inner)?;
+                roll_slab_inner(&mut inner, &mut retired)?;
             }
             if file.is_none() {
+                let id = inner.block_slab_id;
+                inner.unlocked(|| self.create_legacy_root(id))?;
                 let path = slab_path(&inner.root, inner.block_slab_id);
-                file = Some(OpenOptions::new().create(true).append(true).open(path)?);
+                file = Some(inner.unlocked(|| Ok(OpenOptions::new().append(true).open(path)?))?);
             }
             // Checked, not saturated -- see the single-record path.
             let address = ElementEntry::try_from_parts(inner.block_slab_id, inner.write_offset, record.bytes.len() as u64, Some(block_id), object_id)?;
             if let Some(current) = file.as_mut() {
-                current.write_all(&record.bytes)?;
+                inner.unlocked(|| Ok(current.write_all(&record.bytes)?))?;
             }
             inner.write_offset += address.length();
             let block_slab_id = inner.block_slab_id;
@@ -315,30 +328,20 @@ impl BlockStore {
         let defer_data_sync = bulk_relaxed_durability() || block_wal_single_barrier();
         let defer_manifest = defer_data_sync;
         if let Some(mut current) = file {
-            current.flush()?;
-            if !defer_data_sync {
-                current.sync_data()?;
-            }
+            inner.unlocked(|| {
+                current.flush()?;
+                if !defer_data_sync { current.sync_data()?; }
+                drop(current);
+                Ok(())
+            })?;
         }
         if defer_manifest {
             inner.relaxed_dirty = true;
         } else {
             inner.persist_slab_manifest_counted()?;
         }
-        inner.stats.writes = inner.stats.writes.saturating_add(writes);
-        inner.stats.bytes_written = inner.stats.bytes_written.saturating_add(bytes_written);
-        inner.stats.logical_bytes_written = inner
-            .stats
-            .logical_bytes_written
-            .saturating_add(logical_bytes_written);
-        inner.stats.compressed_records_written = inner
-            .stats
-            .compressed_records_written
-            .saturating_add(compressed_records_written);
-        inner.stats.compression_bytes_saved = inner
-            .stats
-            .compression_bytes_saved
-            .saturating_add(compression_bytes_saved);
+        self.write_accounting.add_batch(writes, bytes_written, logical_bytes_written,
+            compressed_records_written, compression_bytes_saved);
         Ok(addresses)
     }
 }

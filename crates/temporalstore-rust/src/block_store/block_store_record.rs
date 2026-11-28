@@ -353,6 +353,18 @@ fn encode_block_record_payload_inner<'a>(
     }
 }
 
+/// Read the logical size of a framed record without loading its body.
+pub(super) fn block_record_payload_length(prefix: &[u8], address: &ElementEntry) -> Option<u64> {
+    let header = parse_block_record_header(prefix, address).ok()?;
+    if address.length() != (header.header_len + header.stored_len) as u64
+        || address.block_id().is_some_and(|id| header.block_id != Some(id))
+        || (header.compression == BlockRecordCompression::Zstd && header.stored_len < 4)
+    {
+        return None;
+    }
+    Some(header.payload_len as u64)
+}
+
 pub(super) fn decode_block_record(
     record: &[u8],
     address: &ElementEntry,
@@ -1212,7 +1224,7 @@ mod owned_slab_tests {
                 let root = tempfile::tempdir().unwrap();
                 let store = BlockStore::new(root.path());
                 store.install_slab(17, &bytes).unwrap();
-                store.inner.lock().unwrap().persist_slab_manifest_counted().unwrap();
+                store.catalog().persist_slab_manifest_counted().unwrap();
                 drop(store);
                 if !keep_manifest {
                     std::fs::remove_file(super::super::slab_manifest_path(root.path())).unwrap();

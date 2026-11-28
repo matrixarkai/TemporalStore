@@ -10,6 +10,7 @@ impl BlockStore {
         // On-demand lazy recovery: if this slab lives only in shared storage after a
         // metadata-only restore, fetch + cache it before serving the read.
         self.ensure_slab_present(address.block_slab_id())?;
+        let _incarnation = self.slab_read_guard(address.block_slab_id())?;
         // NO STORE LOCK ANYWHERE IN A READ. The root is fixed when the store opens and the
         // counters are atomics, so the file open, the positioned read and the decode all run
         // without the mutex that writers, rolls and collection hold -- a read no longer waits
@@ -42,6 +43,32 @@ impl BlockStore {
         Ok(bytes)
     }
 
+    /// Exact logical size of a locally available framed block. The payload checksum
+    /// remains the responsibility of value reads.
+    pub(crate) fn local_block_payload_length(&self, address: &ElementEntry) -> Option<u64> {
+        let header_bytes = (BLOCK_RECORD_HEADER_LEN + 4) as u64;
+        if address.length() < BLOCK_RECORD_HEADER_LEN as u64 {
+            return None;
+        }
+        let backend = LocalSlabBackend::new(&self.read_view.root);
+        let slab_id = address.block_slab_id();
+        let end = address.offset().checked_add(address.length())?;
+        if backend.len(slab_id).ok()? < end {
+            return None;
+        }
+        let mut tally = BlockStoreReadTally::start();
+        let read = backend
+            .read_range(
+                slab_id,
+                address.offset(),
+                header_bytes.min(address.length()),
+                &mut tally,
+            )
+            .ok()?;
+        let prefix = read.charge(&self.read_view.counters);
+        record::block_record_payload_length(&prefix, address)
+    }
+
     pub fn read_range(
         &self,
         block_slab_id: u64,
@@ -51,6 +78,7 @@ impl BlockStore {
         // On-demand lazy recovery: drive the shared-store read-through for slab-report /
         // streaming reads too, so a not-yet-fetched checkpoint slab is pulled + cached on demand.
         self.ensure_slab_present(block_slab_id)?;
+        let _incarnation = self.slab_read_guard(block_slab_id)?;
         let mut tally = BlockStoreReadTally::start();
         let read = LocalSlabBackend::new(&self.read_view.root).read_range_at_most(
             block_slab_id,
@@ -70,6 +98,7 @@ impl BlockStore {
         // On-demand lazy recovery: drive the shared-store read-through for slab-report /
         // streaming reads too, so a not-yet-fetched checkpoint slab is pulled + cached on demand.
         self.ensure_slab_present(block_slab_id)?;
+        let _incarnation = self.slab_read_guard(block_slab_id)?;
         let mut tally = BlockStoreReadTally::start();
         // `bytes_read` is charged the WHOLE slab, which is what this read pulls off disk to
         // answer a logical range. It used to be charged the length of the slice handed back --
@@ -98,6 +127,7 @@ impl BlockStore {
     /// every writer for the length of a slab.
     pub fn read_slab(&self, block_slab_id: u64) -> Result<Vec<u8>, BlockStoreError> {
         self.ensure_slab_present(block_slab_id)?;
+        let _incarnation = self.slab_read_guard(block_slab_id)?;
         let mut tally = BlockStoreReadTally::start();
         let read =
             LocalSlabBackend::new(&self.read_view.root).read_all(block_slab_id, &mut tally)?;
@@ -107,19 +137,10 @@ impl BlockStore {
         Ok(bytes)
     }
 
-    /// Install one slab, and rewrite the whole slab manifest.
-    ///
-    /// The manifest rewrite is the expensive part and it grows with the store: every install
-    /// serializes every slab descriptor, writes them to a fresh file, fsyncs it, renames it and
-    /// fsyncs the directory. Installing n slabs therefore writes the manifest n times. Timed by
-    /// phase on one machine: 111.7 ms per install at 200 slabs, 270.7 ms at 800 -- while purging
-    /// all of them afterwards costs about 0.65 ms each, so the collection is not what is dear here.
-    ///
-    /// Fixable, and not fixed: the manifest is a CACHE, rebuildable from the slabs themselves by
-    /// `rebuild_slab_manifest_at`, so it does not have to be written on every install. Writing it
-    /// periodically needs the load path to notice a stale one -- comparing its set against the
-    /// slabs actually present -- because a stale manifest is trusted today, which is worse than a
-    /// missing one.
+    /// Install one physical incarnation through a durable intent and completion.
+    /// Descriptor statistics remain rebuildable; incarnation authority is not.
+    /// A single-file install currently publishes the full metadata frame twice.
+    /// GC and purge prepare and complete a whole batch instead of paying per slab.
     pub fn install_slab(
         &self,
         block_slab_id: u64,
@@ -165,7 +186,20 @@ impl BlockStore {
         block_slab_id: u64,
     ) -> Result<(Vec<u8>, Option<u64>), BlockStoreError> {
         let mut retained = BlockStoreReadSnapshot::new(self);
-        retained.pin(block_slab_id);
+        retained.pin(self.capture_slab_read(block_slab_id)?)?;
+        self.read_slab_for_transfer_retained(&retained, block_slab_id)
+    }
+
+    pub(crate) fn read_slab_for_transfer_retained(
+        &self,
+        retained: &BlockStoreReadSnapshot,
+        block_slab_id: u64,
+    ) -> Result<(Vec<u8>, Option<u64>), BlockStoreError> {
+        if !retained.belongs_to(self) || !retained.covers(block_slab_id) {
+            return Err(BlockStoreError::SlabReadUnavailable {
+                block_slab_id, reason: "detached transfer has no captured physical lease",
+            });
+        }
         let bytes = self.read_slab(block_slab_id)?;
         let owner = self.exported_slab_owner(block_slab_id)?;
         if owner.is_some() && record::slab_owner(&bytes, block_slab_id)? != owner {
@@ -185,13 +219,43 @@ impl BlockStore {
         mut retained: Option<&mut BlockStoreReadSnapshot>,
         reserved_destination: bool,
     ) -> Result<(), BlockStoreError> {
+        self.check_lazy_callback_reentry(block_slab_id)?;
+        let root = self.read_view.root.clone();
+        let hinted = transferred_owner.unwrap_or(owned_writer::stored_slab_owner(&root, block_slab_id)?);
+        // The legacy cursor gate precedes the physical namespace owner everywhere.
+        let _legacy = if hinted.is_none() {
+            Some(self.lock_legacy_writer()?)
+        } else { None };
+        let mut ticket = self.slab_operation(block_slab_id)?;
+        self.install_admitted_slab(
+            block_slab_id, bytes, transferred_owner, retained, reserved_destination,
+            _legacy.is_some(), false, &mut ticket,
+        )
+    }
+
+    pub(super) fn install_admitted_slab(
+        &self,
+        block_slab_id: u64,
+        bytes: &[u8],
+        transferred_owner: Option<Option<u64>>,
+        mut retained: Option<&mut BlockStoreReadSnapshot>,
+        reserved_destination: bool,
+        holds_legacy: bool,
+        source_fill: bool,
+        ticket: &mut slab_operations::Ticket,
+    ) -> Result<(), BlockStoreError> {
         #[cfg(test)]
         crate::snapshot_probe::note_slab_install(bytes.len() as u64);
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        inner.check_owned_recovery()?;
-        let registered = owned_writer::stored_slab_owner(&inner.root, block_slab_id)?;
+        let mut retired = Vec::new();
+        let root = self.read_view.root.clone();
+        self.recover_namespace(std::slice::from_ref(ticket))?;
+        let registered = owned_writer::stored_slab_owner(&root, block_slab_id)?;
         let expected_owner = transferred_owner.unwrap_or(registered);
-        let path = slab_path(&inner.root, block_slab_id);
+        if expected_owner.is_none() && !holds_legacy && !source_fill {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                "slab ownership changed while acquiring install authority").into());
+        }
+        let path = slab_path(&root, block_slab_id);
         let slab_summary = summarize_slab(bytes, block_slab_id, expected_owner.is_some())?;
         if slab_summary.owner_shard_id != expected_owner
             || (registered.is_some() && registered != expected_owner)
@@ -211,11 +275,20 @@ impl BlockStore {
                         "checkpoint slab overlaps a different installed slab",
                     ).into());
                 }
+                if !ticket.read_authorizes(self, block_slab_id) {
+                    return Err(BlockStoreError::SlabReadUnavailable { block_slab_id,
+                        reason: "staged reuse cannot acknowledge an uncertain incarnation" });
+                }
                 if let Some(retained) = retained.as_deref_mut() {
-                    retained.pin_locked(&mut inner, block_slab_id);
+                    let mut inner = self.catalog();
+                    retained.pin_locked(&mut inner, block_slab_id, ticket)?;
                 }
                 return Ok(());
             }
+        }
+        let mut inner = self.catalog();
+        inner.check_owned_recovery()?;
+        if reserved_destination || retained.is_some() {
             if inner.slabs.get(&block_slab_id).is_some_and(|slab| {
                 matches!(slab.state, BlockStoreSlabState::DelayedDestroy | BlockStoreSlabState::Purged)
             }) {
@@ -225,13 +298,13 @@ impl BlockStore {
                 ).into());
             }
         }
-        if inner.read_pins.contains_key(&block_slab_id) && path.try_exists()? {
+        if inner.read_pins.contains_key(&block_slab_id) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "a reader holds the installed slab",
             ).into());
         }
-        if inner.owned_active.contains(&block_slab_id)
+        if inner.slabs.protected(block_slab_id)
             || (slab_summary.owner_shard_id.is_some() && block_slab_id == inner.block_slab_id)
         {
             return Err(std::io::Error::new(
@@ -240,48 +313,60 @@ impl BlockStore {
             )
             .into());
         }
+        if source_fill && !holds_legacy && block_slab_id == inner.block_slab_id {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock, "legacy cursor now overlaps the lazy fill",
+            ).into());
+        }
+        if retained.is_some() && !reserved_destination
+            && matches!(inner.namespace.current.get(&block_slab_id), Some(durable_namespace::Binding::Lazy { .. }))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists, "unbound import overlaps a lazy slab",
+            ).into());
+        }
         let advances_legacy_cursor = !reserved_destination
+            && (!source_fill || holds_legacy)
             && slab_summary.owner_shard_id.is_none() && block_slab_id >= inner.block_slab_id;
+        inner.owned_highest_id = inner.owned_highest_id.max(block_slab_id);
+        drop(inner);
         if transferred_owner.is_some() && registered.is_some() {
             if let Some(existing_len) = verify_owned_import_prefix(&path, bytes)? {
                 if existing_len >= bytes.len() as u64 {
-                    return Ok(());
+                    if ticket.read_authorizes(self, block_slab_id) { return Ok(()); }
+                    if existing_len > bytes.len() as u64 {
+                        return Err(BlockStoreError::SlabReadUnavailable { block_slab_id,
+                            reason: "uncertain extended import requires recovery" });
+                    }
                 }
             }
         }
-        std::fs::create_dir_all(&inner.root)?;
+        std::fs::create_dir_all(&root)?;
+        if !ticket.begin_irreversible() {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                "slab replacement authority changed").into());
+        }
+        let mut plan = self.namespace_plan(block_slab_id, durable_namespace::Action::Install)?;
+        plan.capture_new_reservation(&root, slab_summary.owner_shard_id)?;
+        let batch = self.prepare_namespace(vec![plan], std::slice::from_mut(ticket))?;
         owned_writer::check_imported_slab_owner(
-            &inner.root, block_slab_id, slab_summary.owner_shard_id,
+            &root, block_slab_id, slab_summary.owner_shard_id,
         )?;
-        if slab_summary.owner_shard_id.is_some() {
-            inner.owned_highest_id = inner.owned_highest_id.max(block_slab_id);
-        }
-        let temp_path = path.with_extension(format!(
-            "seg.tmp.{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default()
-        ));
-        {
-            let mut temp = std::fs::File::create(&temp_path)?;
-            temp.write_all(bytes)?;
-            temp.flush()?;
-            temp.sync_all()?;
-        }
-        if advances_legacy_cursor {
-            inner.active_append_file = None;
-        }
-        std::fs::rename(&temp_path, &path)?;
-        sync_parent_dir(&path)?;
-        if advances_legacy_cursor {
-            inner.block_slab_id = block_slab_id;
-            inner.write_offset = bytes.len() as u64;
-        }
+        drop(batch.write_candidate(self, ticket, bytes)?);
+        let previous_file = if advances_legacy_cursor {
+            self.catalog().active_append_file.take()
+        } else { None };
+        drop(previous_file);
+        batch.execute(self, ticket)?;
+        #[cfg(test)]
+        slab_operations::error("install_directory_sync")?;
+        durable_namespace::sync_names(&root, true, false)?;
+        let created = file_modified_unix_ms(&path).or_else(|| file_created_unix_ms(&path));
+        let mut inner = self.catalog();
         if let Some(max_block_id) = slab_summary.last_block_id {
             inner.next_block_id = inner.next_block_id.max(max_block_id.saturating_add(1));
         }
-        let is_current_slab = block_slab_id == inner.block_slab_id;
+        let is_current_slab = advances_legacy_cursor || block_slab_id == inner.block_slab_id;
         let now = now_unix_ms();
         inner.slabs.insert(
             block_slab_id,
@@ -297,9 +382,7 @@ impl BlockStore {
                 physical_bytes: bytes.len() as u64,
                 logical_bytes: slab_summary.logical_bytes,
                 created_unix_ms: Some(
-                    file_modified_unix_ms(&path)
-                        .or_else(|| file_created_unix_ms(&path))
-                        .unwrap_or(now),
+                    created.unwrap_or(now),
                 ),
                 updated_unix_ms: Some(now),
                 first_block_id: slab_summary.first_block_id,
@@ -309,10 +392,10 @@ impl BlockStore {
                 has_corruption: false,
                 first_error_offset: None,
                 first_error: None,
-            },
+            }, &mut retired,
         );
         if is_current_slab {
-            for slab in inner.slabs.values_mut() {
+            for mut slab in inner.slabs.values_mut() {
                 if slab.block_slab_id != block_slab_id
                     && slab.state == BlockStoreSlabState::Active
                     && slab.owner_shard_id.is_none()
@@ -321,18 +404,17 @@ impl BlockStore {
                 }
             }
         }
-        // Not written on every install: the cost of writing it is the cost of the whole
-        // manifest, so doing it per install makes installing n slabs cost n manifests. The load
-        // rebuilds from the slabs when what it reads does not match them, so the worst a deferred
-        // write costs is a rebuild after a crash.
-        inner.slabs_unwritten = inner.slabs_unwritten.saturating_add(1);
-        if inner.slabs_unwritten >= SLABS_UNWRITTEN_BEFORE_PERSIST {
-            inner.slabs_unwritten = 0;
-            inner.persist_slab_manifest_counted()?;
+        // Physical identity is authority, not a rebuildable statistics cache.
+        batch.commit(&mut inner, std::slice::from_ref(ticket))?;
+        if advances_legacy_cursor {
+            inner.block_slab_id = block_slab_id;
+            inner.write_offset = bytes.len() as u64;
         }
         if let Some(retained) = retained {
-            retained.pin_locked(&mut inner, block_slab_id);
+            retained.pin_locked(&mut inner, block_slab_id, ticket)?;
         }
+        drop(inner);
+        batch.cleanup(self, std::slice::from_ref(ticket))?;
         Ok(())
     }
 }
