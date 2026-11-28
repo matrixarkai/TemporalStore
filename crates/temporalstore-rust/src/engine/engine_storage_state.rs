@@ -617,6 +617,8 @@ pub(super) struct ShardState {
     pub(super) bucket_recency: HashMap<u32, u64>,
     #[serde(skip)]
     pub(super) dirty_objects: DirtyObjectIndex,
+    #[serde(skip)]
+    pub(super) blockless_owners: BTreeMap<u32, BTreeSet<ModelKey>>,
     /// Deleted keys still owed before this shard's next whole-index served checkpoint, counted
     /// DOWN: zero means the next logged-deletion round is DUE.
     ///
@@ -797,6 +799,7 @@ impl ShardState {
             wal_apply_discontinuous: self.wal_apply_discontinuous,
             bucket_recency: self.bucket_recency.clone(),
             dirty_objects: self.dirty_objects.clone(),
+            blockless_owners: self.blockless_owners.clone(),
             index_flush_countdown: self.index_flush_countdown,
             publish_index_flush_countdown: self.publish_index_flush_countdown,
             promote_scan_done: self.promote_scan_done,
@@ -814,6 +817,7 @@ impl ShardState {
         self.routing_range_start = start_routing_bucket;
         self.routing_range_end = end_routing_bucket;
         self.routing_range_known = true;
+        super::storage_bucket_internals::rebuild_live_blockless_owners(self);
     }
 
     /// The range to file an unrouted block under.
@@ -1485,6 +1489,17 @@ pub(super) struct BlockKeysByPosition<'a> {
 #[cfg(test)]
 mod bucket_projection_tests {
     use super::*;
+
+    #[test]
+    fn bucket_dump_clone_retains_blockless_owner_inventory() {
+        let mut state = ShardState::default();
+        state.blockless_owners.entry(3).or_default().insert(Arc::from("deleted"));
+        let captured = state.clone_for_bucket_dump();
+        assert_eq!(captured.blockless_owners, state.blockless_owners);
+        state.blockless_owners.get_mut(&3).unwrap().clear();
+        assert_eq!(captured.blockless_owners[&3].len(), 1);
+        assert!(captured.blockless_owners[&3].contains("deleted"));
+    }
 
     #[test]
     fn bucket_projection_matches_full_identity_without_unrelated_allocations() {
@@ -10579,6 +10594,7 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         set_listing_from_map: _,
         feature_max_age_ms: _,
         dirty_objects: _,
+        blockless_owners: _,
         // A plain `u64` the decode leaves at 0 because it is `#[serde(skip)]`, and 0 is the value
         // this pass would want anyway: it means the first logged-deletion round after a load is
         // DUE, so a decoded image carries no claim to have checkpointed anything.

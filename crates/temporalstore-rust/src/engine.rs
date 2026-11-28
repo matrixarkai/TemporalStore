@@ -3265,10 +3265,17 @@ impl TemporalEngine {
             .is_some())
     }
 
+    /// Reuses one complete store-wide stats sample across this returned batch.
+    /// Append tuples are owner-coherent; per-row shard, slab and WAL observations
+    /// remain separate. Neither the sample nor the batch is one global instant.
     pub fn loaded_shard_stats(&self) -> Vec<ShardStats> {
-        self.loaded_shard_ids()
+        let shard_ids = self.loaded_shard_ids();
+        if shard_ids.is_empty() { return Vec::new(); }
+        // Share the whole BlockStoreStats Copy, including read/manifest counters.
+        let block_store = self.block_store.stats();
+        shard_ids
             .into_iter()
-            .filter_map(|shard_id| self.shard_stats(shard_id))
+            .filter_map(|shard_id| self.shard_stats_with_block_store(shard_id, Some(block_store)))
             .collect()
     }
 
@@ -6209,6 +6216,8 @@ fn apply_key_states(shard: &mut ShardState, key_states: &[serde_json::Value]) {
             key,
             blob.get("context_entities"),
         );
+        let (start, end) = shard.routing_range();
+        storage_bucket_internals::refresh_live_blockless_owner(shard, key, start, end);
         // THE FOUR CONTAINER MAPS ARE NOT APPLIED HERE, and the reason is the whole shape of
         // `fold_carried_container_elements`: an element may only be restored once the fold has
         // FINISHED, because a later record in the same fold can take its block away again. See
@@ -7359,6 +7368,11 @@ fn atomic_write_bytes_synced(path: &Path, bytes: &[u8], sync: bool) -> Result<()
     atomic_write_bytes_synced_metadata(path, bytes, sync, false).map(|_| ())
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_METADATA_RENAME_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn atomic_write_bytes_synced_metadata(
     path: &Path,
     bytes: &[u8],
@@ -7396,7 +7410,17 @@ fn atomic_write_bytes_synced_metadata(
             // manifest directory entry while the reclaimed WAL is already gone = permanent
             // acked-write loss. Every other durable writer (wal.rs, index_log.rs,
             // block_store) already syncs the parent dir here.
-            sync_parent_dir(path)?;
+            if capture_metadata && cfg!(unix) {
+                // A returned identity can authorize recovery-prefix retirement.
+                // Use the existing barrier and propagate directory-open errors.
+                #[cfg(all(test, unix))]
+                if FAIL_METADATA_RENAME_PARENT_SYNC.with(|fail| fail.replace(false)) {
+                    return Err(std::io::Error::other("injected metadata rename parent sync failure"));
+                }
+                File::open(parent)?.sync_all()?;
+            } else {
+                sync_parent_dir(path)?;
+            }
         }
         Ok(metadata)
     })();
@@ -8277,6 +8301,8 @@ fn delete_record_exact_with_identity_batch(
     removed |= shard.context_children_mut().remove(key).is_some();
     removed |= shard.context_summaries_mut().remove(key).is_some();
     removed |= shard.context_compressions_mut().remove(key).is_some();
+    let (start, end) = shard.routing_range();
+    storage_bucket_internals::refresh_live_blockless_owner(shard, key, start, end);
     removed
 }
 
@@ -8286,7 +8312,9 @@ const MAX_DELETE_IDENTITY_PROJECTION_REFS: usize = 256;
 ///
 /// An empty bucket retains the deleted id as a tombstone. A mixed bucket must drop it before any
 /// reconciliation, or a normal delete is reported as divergence.
-fn note_object_left_bucket(bucket: &mut BucketNode, deleted_object_ids: &BTreeSet<u64>) {
+fn note_object_left_bucket(
+    bucket: &mut BucketNode, deleted_object_ids: &BTreeSet<u64>, has_live_blockless_owner: bool,
+) {
     if bucket.block_index.is_empty() {
         bucket.object_index.extend(deleted_object_ids.iter().copied());
     } else {
@@ -8295,7 +8323,7 @@ fn note_object_left_bucket(bucket: &mut BucketNode, deleted_object_ids: &BTreeSe
         }
     }
     bucket.set_dirty(true);
-    let next_flag = bucket.block_index.is_empty();
+    let next_flag = bucket.block_index.is_empty() && !has_live_blockless_owner;
     bucket.set_deleted(next_flag);
     bucket.dirty_generation = bucket.dirty_generation.saturating_add(1);
     bucket.set_meta_loaded(true);
@@ -8407,7 +8435,9 @@ fn mark_bucket_index_object_deleted_with_identity_batch(
                 );
             }
             if !deleted_object_ids.is_empty() {
-                note_object_left_bucket(&mut bucket, &deleted_object_ids);
+                note_object_left_bucket(
+                    &mut bucket, &deleted_object_ids, shard.blockless_owners.contains_key(&routing_bucket),
+                );
                 bucket.deleted_object_index.extend(deleted_object_ids);
                 if let Some(owners) = shard.bucket_index.bucket_owners.get_mut() {
                     owners.forget_key(routing_bucket, key);
@@ -8471,7 +8501,9 @@ fn mark_bucket_index_object_deleted_with_identity_batch(
             }
         });
         if !deleted_object_ids.is_empty() {
-            note_object_left_bucket(&mut bucket, &deleted_object_ids);
+            note_object_left_bucket(
+                    &mut bucket, &deleted_object_ids, shard.blockless_owners.contains_key(&routing_bucket),
+                );
             // THE REPAIR AT THE REMOVAL SITE, over this bucket's own blocks. A delta over the
             // ids this delete dropped stood here and was wrong -- it left drift that the reconcile
             // it replaced had been repairing silently. All three arms of that reconcile are kept,
@@ -8827,7 +8859,7 @@ fn mark_bucket_index_block_deleted_recording(
             });
             bucket.deleted_object_index.extend(deleted_object_ids);
             bucket.set_dirty(true);
-            let next_flag = bucket.block_index.is_empty();
+            let next_flag = bucket.block_index.is_empty() && !shard.blockless_owners.contains_key(&routing_bucket);
             bucket.set_deleted(next_flag);
             bucket.dirty_generation = bucket.dirty_generation.saturating_add(1);
             bucket.set_meta_loaded(true);
@@ -11332,4 +11364,34 @@ fn a_durable_direct_write_does_not_wait_for_another_shards_state_owner() {
     assert!(matches!(engine.execute(ExecuteRequest {
         shard_id: 2, command: Command::StringGet { key: "independent-owner".into() },
     }).response, CommandResponse::Bytes { value: Some(bytes) } if bytes == [2, 4, 8]));
+}
+
+#[cfg(test)]
+#[test]
+fn loaded_shard_stats_samples_append_accounting_once_for_the_actual_batch() {
+    let engine = TemporalEngine::default();
+    for owner in 1..=8 {
+        engine.load_shard(owner);
+        engine.block_store.append_block_of_object_for_shard(owner, b"counted", None, None, 0).unwrap();
+    }
+    let before = engine.block_store.accounting_entry_visits_for_test();
+    let rows = engine.loaded_shard_stats();
+    let after = engine.block_store.accounting_entry_visits_for_test();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(after - before, 8, "one visit per known owner, not eight visits per shard");
+    assert!(rows.iter().all(|row| row.block_store_compat.writes == 8));
+    let before_one = engine.block_store.accounting_entry_visits_for_test();
+    assert!(engine.get_stats(1).status.ok);
+    assert_eq!(engine.block_store.accounting_entry_visits_for_test() - before_one, 8);
+}
+
+#[cfg(test)]
+#[test]
+fn loaded_shard_stats_skips_append_sampling_when_no_shards_are_loaded() {
+    let engine = TemporalEngine::default();
+    engine.block_store.append_block_of_object_for_shard(99, b"known history", None, None, 0).unwrap();
+    let before = engine.block_store.accounting_entry_visits_for_test();
+    assert!(engine.loaded_shard_stats().is_empty());
+    assert_eq!(engine.block_store.accounting_entry_visits_for_test(), before);
+    assert_eq!(engine.block_store.stats().writes, 1);
 }

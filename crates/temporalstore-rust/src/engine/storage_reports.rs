@@ -320,10 +320,7 @@ impl TemporalEngine {
             invalidate_cache: false,
             warm_cache: false,
         });
-        let stats = self
-            .loaded_shard_stats()
-            .into_iter()
-            .find(|stats| stats.shard_id == shard_id);
+        let stats = self.shard_stats(shard_id);
         let cache = stats
             .as_ref()
             .map(|stats| stats.cache.clone())
@@ -875,3 +872,7 @@ mod recovery_dirty_bucket_tests;
 #[cfg(test)]
 #[path = "selected_cache_inspection_tests.rs"]
 mod selected_cache_inspection_tests;
+
+#[cfg(test)]
+#[path = "readiness_selected_owner_tests.rs"]
+mod readiness_selected_owner_tests;

@@ -47,9 +47,9 @@ fn singleton_batches_reuse_the_active_append_handle() {
     assert_eq!(store.read(&second[0]).unwrap(), b"second");
     assert_eq!(middle[0].offset(), first[0].offset() + first[0].length());
     assert_eq!(second[0].offset(), middle[1].offset() + middle[1].length());
-    let inner = store.inner.lock().unwrap();
-    assert_eq!(inner.stats.writes, 4);
-    assert_eq!(inner.stats.logical_bytes_written, 27);
+    let stats = store.stats();
+    assert_eq!(stats.writes, 4);
+    assert_eq!(stats.logical_bytes_written, 27);
 }
 
 #[test]
@@ -127,14 +127,14 @@ fn failed_directory_creation_can_be_retried_without_phantom_writes() {
         {
             let inner = store.inner.lock().unwrap();
             assert!(!inner.root_created);
-            assert_eq!(inner.stats.writes, 0);
         }
+        assert_eq!(store.stats().writes, 0);
         std::fs::remove_file(&root).unwrap();
         let addresses = store.append_batch_with_block_metadata(records()).unwrap();
         assert_eq!(addresses.len(), count);
         for address in addresses {
             assert_eq!(store.read(&address).unwrap(), b"record");
         }
-        assert_eq!(store.inner.lock().unwrap().stats.writes, count as u64);
+        assert_eq!(store.stats().writes, count as u64);
     }
 }
