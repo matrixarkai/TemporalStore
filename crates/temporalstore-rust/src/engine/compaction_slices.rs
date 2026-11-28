@@ -61,26 +61,84 @@ fn phase_timing(phase: &str, shard_id: ShardId, started: std::time::Instant) {
     }
 }
 
-/// One line per pass, to stderr, under the same switch: how many slices it ran and how many block
-/// references it moved. A pass that moved none ran only to find nothing to do, and the line is what
-/// tells the two apart from the outside.
-fn pass_summary(shard_id: ShardId, pass: &SlicedPass) {
+/// Report the durable outcome after the terminal attempt.
+fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
         matches!(std::env::var("TS_COMPACTION_PHASE_TIMING").as_deref(), Ok("1") | Ok("true"))
     });
-    if on {
-        eprintln!(
-            "COMPACTION_PASS shard={shard_id} slices={} moved_refs={} drain_slabs={}",
+    if on || cfg!(test) {
+        let pending = pass.pending_relocations.len();
+        let complete = pass.records_failed == 0 && pending == 0
+            && pass.records_written == pass.rewritten_block_refs;
+        let summary = format!(
+            "COMPACTION_PASS shard={shard_id} slices={} moved_refs={} drain_slabs={} records={} records_complete={complete} records_failed={} records_pending={pending} image_published={} status={}",
             pass.slices,
             pass.rewritten_block_refs,
-            pass.drain_block_slab_ids.len()
+            pass.drain_block_slab_ids.len(),
+            pass.records_written,
+            pass.records_failed,
+            pass.image_published,
+            if succeeded { "ok" } else { "error" },
         );
+        if on {
+            eprintln!("{summary}");
+        }
+        #[cfg(test)]
+        PASS_SUMMARY.with(|receipt| receipt.replace(Some(summary)));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PASS_SUMMARY: std::cell::RefCell<Option<String>> = const {
+        std::cell::RefCell::new(None)
+    };
+    pub(super) static FAIL_FINAL_RELOCATION_APPEND: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
 }
 
 /// Keys a slice moves when the caller does not say.
 pub(crate) const COMPACTION_SLICE_KEYS: usize = 128;
+
+/// Moved blocks a pass lets pile up before it makes their records durable: one block fsync and one
+/// fsynced index-log record per this many blocks instead of per slice. A crash in between loses only
+/// records, never data: the base still names the old addresses and the old slabs stay pinned.
+const RELOCATION_FLUSH_BLOCKS: usize = 1024;
+
+/// The two index items a relocation record carries for one moved block, and its element name: the
+/// block named at its old address and at its new one. Built from the block's own parts, the same
+/// way the write path builds an item, so the record names it exactly as the index does.
+fn relocation_pair(
+    shard_id: ShardId,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    moved: &super::compaction::MovedBlock,
+) -> (crate::index_log::IndexItem, crate::index_log::IndexItem, String) {
+    let routing_bucket = block_routing_bucket(&moved.object_key, start_routing_bucket, end_routing_bucket);
+    let object_id = stable_block_object_id(shard_id, &moved.model_id, &moved.object_key);
+    let item = |address: &crate::block_store::ElementEntry| crate::index_log::IndexItem {
+        kind: crate::index_log::IndexItemKind::Block,
+        routing_bucket,
+        block_ref_key: crate::index_log::block_ref_key_from_parts(
+            &moved.model_id,
+            &moved.object_key,
+            None,
+            address.block_slab_id(),
+            address.offset(),
+            address.length(),
+            address.block_id().unwrap_or_default(),
+            address.generation().unwrap_or_default(),
+        ),
+        object_key: std::sync::Arc::from(moved.object_key.as_str()),
+        model_id: moved.model_id.clone(),
+        object_id,
+        deleted: false,
+        entry: Some(address.clone()),
+    };
+    (item(&moved.old), item(&moved.new), moved.element_name.clone().unwrap_or_default())
+}
 
 /// One shard's pass in flight. Memory only: a restart starts a new pass, which is safe because a
 /// pass only moves blocks that are still on a drain slab.
@@ -111,6 +169,13 @@ pub(crate) struct SlicedPass {
     rewritten_block_refs: usize,
     /// Slices run so far; read only by the per-pass summary line.
     slices: usize,
+    /// Relocation records (old item, new item, element name) for the blocks moved since the last
+    /// flush. Made durable, blocks first, by [`TemporalEngine::flush_relocation_records`].
+    pending_relocations: Vec<(crate::index_log::IndexItem, crate::index_log::IndexItem, String)>,
+    /// Counts of relocation pairs whose batch committed or failed.
+    records_written: usize,
+    records_failed: usize,
+    image_published: bool,
     bytes_written_before_relocation: u64,
 }
 
@@ -130,7 +195,7 @@ pub(crate) fn set_slice_boundary_for_test(hook: Option<Box<dyn FnMut(&TemporalEn
 }
 
 impl TemporalEngine {
-    fn pass_slot(&self, shard_id: ShardId) -> PassSlot {
+    pub(in crate::engine) fn pass_slot(&self, shard_id: ShardId) -> PassSlot {
         Arc::clone(
             self.compaction_passes
                 .lock()
@@ -207,73 +272,82 @@ impl TemporalEngine {
             .get(&shard_id)
             .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
             .unwrap_or((0, u32::MAX));
-        let mut shards = self.shards_write_marked();
-        let Some(shard) = shards.get_mut(&shard_id) else {
-            *slot = None;
-            return Err(Status::error("shard_not_loaded", "shard is not loaded"));
-        };
-        if slot.is_none() {
-            let started = std::time::Instant::now();
-            let begun = self.begin_pass(
+        // THE RECORDS OF THE SLICES BEFORE THIS ONE, made durable here: no shard guard is held yet, so
+        // the block fsync they need (blocks first, then the record that names them) stalls no writer.
+        if let Some(pass) = slot.as_mut() {
+            if pass.pending_relocations.len() >= RELOCATION_FLUSH_BLOCKS {
+                self.flush_relocation_records(shard_id, pass, true);
+            }
+        }
+        self.shards.with_state_mut(shard_id, |shard| {
+            let Some(shard) = shard else {
+                *slot = None;
+                return Err(Status::error("shard_not_loaded", "shard is not loaded"));
+            };
+            if slot.is_none() {
+                let started = std::time::Instant::now();
+                let begun = self.begin_pass(
+                    shard_id,
+                    shard,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    drain_block_slab_ids,
+                )?;
+                phase_timing("setup", shard_id, started);
+                match begun {
+                    Some(pass) => *slot = Some(pass),
+                    None => return Ok(SliceProgress::Done),
+                }
+            }
+            let slice_started = std::time::Instant::now();
+            let pass = slot.as_mut().expect("a pass was just begun");
+            let mut stats = CompactionRewriteStats::for_drain_round(
+                pass.target_block_slab_id,
+                u64::MAX,
+                usize::MAX,
+                pass.drain_block_slab_ids.clone(),
+            );
+            let moved = self.run_slice(
                 shard_id,
                 shard,
                 start_routing_bucket,
                 end_routing_bucket,
-                drain_block_slab_ids,
-            )?;
-            phase_timing("setup", shard_id, started);
-            match begun {
-                Some(pass) => *slot = Some(pass),
-                None => return Ok(SliceProgress::Done),
+                pass,
+                keys_per_slice,
+                &mut stats,
+            );
+            // The index is brought up to date for what the slice moved even when it failed part way:
+            // the blocks it did move are where the maps say, and the index must say the same.
+            update_compacted_bucket_views(
+                shard_id, shard, start_routing_bucket, end_routing_bucket, &stats.moved,
+                CompactionIndexRefresh::ChangedBuckets,
+            );
+            pass.note_slice(shard_id, shard, stats, start_routing_bucket, end_routing_bucket);
+            phase_timing("slice", shard_id, slice_started);
+            let pass_ended = moved.is_err()
+                || if pass.by_bucket {
+                    pass.buckets_exhausted
+                } else {
+                    pass.remaining_keys.is_empty()
+                };
+            if !pass_ended {
+                return Ok(SliceProgress::More);
             }
-        }
-        let slice_started = std::time::Instant::now();
-        let pass = slot.as_mut().expect("a pass was just begun");
-        let mut stats = CompactionRewriteStats::for_drain_round(
-            pass.target_block_slab_id,
-            u64::MAX,
-            usize::MAX,
-            pass.drain_block_slab_ids.clone(),
-        );
-        let moved = self.run_slice(
-            shard_id,
-            shard,
-            start_routing_bucket,
-            end_routing_bucket,
-            pass,
-            keys_per_slice,
-            &mut stats,
-        );
-        // The index is brought up to date for what the slice moved even when it failed part way:
-        // the blocks it did move are where the maps say, and the index must say the same.
-        update_compacted_bucket_views(
-            shard_id, shard, start_routing_bucket, end_routing_bucket, &stats.moved,
-            CompactionIndexRefresh::ChangedBuckets,
-        );
-        pass.note_slice(shard_id, shard, stats);
-        phase_timing("slice", shard_id, slice_started);
-        let pass_ended = moved.is_err()
-            || if pass.by_bucket {
-                pass.buckets_exhausted
-            } else {
-                pass.remaining_keys.is_empty()
+            let mut pass = slot.take().expect("the pass is in flight");
+            let result = match moved {
+                Err(err) => Err(self.fail_pass(shard_id, shard, &mut pass, err)),
+                Ok(()) => {
+                    let started = std::time::Instant::now();
+                    let finished = self
+                        .finish_pass(shard_id, shard, &mut pass, start_routing_bucket, end_routing_bucket)
+                        .map(|()| SliceProgress::Done);
+                    phase_timing("finish", shard_id, started);
+                    finished
+                }
             };
-        if !pass_ended {
-            return Ok(SliceProgress::More);
-        }
-        let pass = slot.take().expect("the pass is in flight");
-        pass_summary(shard_id, &pass);
-        match moved {
-            Err(err) => Err(self.fail_pass(shard_id, shard, pass, err)),
-            Ok(()) => {
-                let started = std::time::Instant::now();
-                let finished = self
-                    .finish_pass(shard_id, shard, pass, start_routing_bucket, end_routing_bucket)
-                    .map(|()| SliceProgress::Done);
-                phase_timing("finish", shard_id, started);
-                finished
-            }
-        }
+            pass_summary(shard_id, &pass, result.is_ok());
+            result
+        })
     }
 
     /// Validate, name the keys, roll or resume the slab, pin. `None` when no block sits on a drain
@@ -353,7 +427,7 @@ impl TemporalEngine {
             None => {
                 let roll = self
                     .block_store
-                    .roll_slab()
+                    .roll_slab_for_shard(shard_id)
                     .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
                 (roll.previous_block_slab_id, roll.new_block_slab_id)
             }
@@ -385,6 +459,10 @@ impl TemporalEngine {
             relocated_wal_blocks: Vec::new(),
             rewritten_block_refs: 0,
             slices: 0,
+            pending_relocations: Vec::new(),
+            records_written: 0,
+            records_failed: 0,
+            image_published: false,
             bytes_written_before_relocation,
         }))
     }
@@ -496,7 +574,7 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         shard: &mut ShardState,
-        pass: SlicedPass,
+        pass: &mut SlicedPass,
         err: Status,
     ) -> Status {
         if let Err(barrier) = self.compaction_barrier() {
@@ -508,7 +586,7 @@ impl TemporalEngine {
                 ),
             );
         }
-        match self.publish_pass(shard_id, shard, &pass) {
+        match self.publish_pass(shard_id, shard, pass) {
             Ok(()) => err,
             Err(publish) => {
                 self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
@@ -517,12 +595,54 @@ impl TemporalEngine {
         }
     }
 
+    /// Make the relocation records of the blocks a pass has moved durable: the blocks they name first
+    /// (`sync_block_store`), then ONE fsynced record. A record must never name bytes that are not on
+    /// disk, so a failed block sync writes no record and marks the pass incomplete; a failed append
+    /// marks it incomplete too. Nothing is lost either way: the base still names the old addresses and
+    /// the pass's pin keeps the old slabs.
+    fn flush_relocation_records(&self, shard_id: ShardId, pass: &mut SlicedPass, sync_block_store: bool) {
+        if pass.pending_relocations.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut pass.pending_relocations);
+        // The block store's own sync, not `compaction_barrier`: that one carries the injected-failure
+        // seam the barrier tests arm for the finish.
+        let blocks = batch.len();
+        // Only the new addresses are published by this delta. Old addresses stay pinned;
+        // full-base publication below still needs the complete durability barrier.
+        if sync_block_store && (batch.iter().any(|(_, new, _)| new.entry.is_none())
+            || self.block_store.sync_relocation_destinations(
+                shard_id,
+                batch.iter().filter_map(|(_, new, _)| new.entry.as_ref()),
+            ).is_err()) {
+            pass.records_failed += blocks;
+            return;
+        }
+        let mut from = Vec::with_capacity(blocks);
+        let mut to = Vec::with_capacity(blocks);
+        let mut elements = Vec::with_capacity(blocks);
+        for (old, new, element) in batch {
+            from.push(old);
+            to.push(new);
+            elements.push(element);
+        }
+        #[cfg(test)]
+        if !sync_block_store && FAIL_FINAL_RELOCATION_APPEND.with(|fail| fail.replace(false)) {
+            pass.records_failed += blocks;
+            return;
+        }
+        match self.index_log_store.append_relocation(shard_id, from, to, elements) {
+            Ok(sequence) if sequence > 0 => pass.records_written += blocks,
+            _ => pass.records_failed += blocks,
+        }
+    }
+
     /// Every slice is done: complete the index, fsync, publish, release the pin and the anchor.
     fn finish_pass(
         &self,
         shard_id: ShardId,
         shard: &mut ShardState,
-        pass: SlicedPass,
+        pass: &mut SlicedPass,
         start_routing_bucket: u32,
         end_routing_bucket: u32,
     ) -> Result<(), Status> {
@@ -545,7 +665,9 @@ impl TemporalEngine {
             ));
         }
         phase_timing("finish_barrier", shard_id, barrier_started);
-        if let Err(publish) = self.publish_pass(shard_id, shard, &pass) {
+        // The barrier just synced every block, so the last records follow it with no second sync.
+        self.flush_relocation_records(shard_id, pass, false);
+        if let Err(publish) = self.publish_pass(shard_id, shard, pass) {
             self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
             return Err(publish);
         }
@@ -566,11 +688,12 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         shard: &mut ShardState,
-        pass: &SlicedPass,
+        pass: &mut SlicedPass,
     ) -> Result<(), Status> {
-        // Publication owes complete flags and TTL rollups; intermediate slices do not.
+        // Slices maintain object membership, including the ownership-rebuild fallback.
+        // Publication still owes current flags and TTLs, but not another object-list rebuild.
         let flags_started = std::time::Instant::now();
-        refresh_bucket_runtime_flags(shard);
+        storage_bucket_internals::refresh_bucket_runtime_flags_after_reconstruct(shard);
         phase_timing("finish_flags", shard_id, flags_started);
         let publish_started = std::time::Instant::now();
         let mut stats = CompactionRewriteStats::for_drain_round(
@@ -613,6 +736,7 @@ impl TemporalEngine {
         let index_bytes = self.publish_compacted_container_index(
             shard_id, shard, &stats, pass.target_block_slab_id,
         )?;
+        pass.image_published = true;
         phase_timing("finish_publish", shard_id, publish_started);
         self.clear_unpublished_compaction(shard_id);
         let anchor_started = std::time::Instant::now();
@@ -626,7 +750,26 @@ impl SlicedPass {
     /// Fold one slice's outcome into the pass, and record the placement each container block the
     /// slice retired had in the log when it did, so the finish can tell a registration a writer has
     /// since replaced from one nobody has touched.
-    fn note_slice(&mut self, shard_id: ShardId, shard: &ShardState, mut stats: CompactionRewriteStats) {
+    fn note_slice(
+        &mut self,
+        shard_id: ShardId,
+        shard: &ShardState,
+        mut stats: CompactionRewriteStats,
+        start_routing_bucket: u32,
+        end_routing_bucket: u32,
+    ) {
+        // THE RECORDS FOR WHAT THIS SLICE MOVED are built here, under the guard that moved it, and made
+        // durable later, outside it (see `flush_relocation_records`).
+        for moved in &stats.moved {
+            if moved.old != moved.new {
+                self.pending_relocations.push(relocation_pair(
+                    shard_id,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    moved,
+                ));
+            }
+        }
         stats.note_relocated_wal_blocks(shard_id, shard);
         self.relocated_wal_blocks.append(&mut stats.relocated_wal_blocks);
         for (object_id, element_name) in &stats.retired_container_wal_blocks {
@@ -640,5 +783,55 @@ impl SlicedPass {
         self.retired_container_wal_blocks.extend(stats.retired_container_wal_blocks);
         self.rewritten_block_refs += stats.rewritten_block_refs;
         self.slices += 1;
+    }
+}
+
+#[cfg(test)]
+mod relocation_barrier_tests {
+    use super::*;
+
+    fn pending(old: crate::block_store::ElementEntry, new: crate::block_store::ElementEntry) -> SlicedPass {
+        let moved = super::super::compaction::MovedBlock {
+            model_id: "string".into(), object_key: "key".into(), element_name: None,
+            old: old.clone(), new: new.clone(),
+        };
+        SlicedPass {
+            target_block_slab_id: new.block_slab_id(),
+            drain_block_slab_ids: BTreeSet::from([old.block_slab_id()]),
+            pre_round_slabs: BTreeSet::from([old.block_slab_id()]),
+            remaining_keys: Vec::new(), by_bucket: false, bucket_cursor: None,
+            pending_bucket_owners: Vec::new(), buckets_exhausted: true,
+            retired_container_wal_blocks: Vec::new(), wal_placements_seen: HashMap::new(),
+            relocated_wal_blocks: Vec::new(), rewritten_block_refs: 1, slices: 1,
+            pending_relocations: vec![relocation_pair(0, 0, u32::MAX, &moved)],
+            records_written: 0, records_failed: 0, image_published: false, bytes_written_before_relocation: 0,
+        }
+    }
+
+    #[test]
+    fn delta_flush_validates_destination_owner_before_publishing() {
+        for (owner, missing) in [(0, false), (42, false), (0, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let engine = TemporalEngine::with_local_dirs(
+                1 << 20, root.path().join("cache"), root.path().join("blocks"),
+                root.path().join("indexes"),
+            );
+            let old = engine.block_store.append_block_of_object_for_shard(
+                0, b"old", None, None, 0,
+            ).unwrap();
+            let new = engine.block_store.append_block_of_object_for_shard(
+                owner, b"new", None, None, 0,
+            ).unwrap();
+            let mut pass = pending(old, new.clone());
+            if missing { pass.pending_relocations[0].1.entry = None; }
+            let before = engine.index_log_store.record_count(0).unwrap();
+            engine.flush_relocation_records(0, &mut pass, true);
+            let valid = owner == 0 && !missing;
+            assert_eq!(pass.records_failed, usize::from(!valid));
+            assert_eq!(pass.records_written, usize::from(valid));
+            assert_eq!(engine.index_log_store.record_count(0).unwrap(), before + usize::from(valid));
+            assert_eq!(pass.pre_round_slabs.len(), 1);
+            if valid { assert_eq!(engine.block_store.read(&new).unwrap(), b"new"); }
+        }
     }
 }
