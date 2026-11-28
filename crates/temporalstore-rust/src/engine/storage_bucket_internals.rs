@@ -1938,8 +1938,113 @@ pub(super) fn rebuild_bucket_block_ownership(
     start_routing_bucket: u32,
     end_routing_bucket: u32,
 ) {
+    rebuild_bucket_block_ownership_with_relocations(
+        shard_id, shard, start_routing_bucket, end_routing_bucket, &[],
+    );
+}
+
+pub(super) struct StringRelocations<'a> {
+    by_key: BTreeMap<&'a str, Option<&'a super::compaction::MovedBlock>>,
+}
+
+impl<'a> StringRelocations<'a> {
+    pub(super) fn new(moved: &'a [super::compaction::MovedBlock]) -> Self {
+        let mut by_key: BTreeMap<&str, Option<&super::compaction::MovedBlock>> = BTreeMap::new();
+        for movement in moved {
+            if movement.model_id != "string" || movement.element_name.is_some() {
+                continue;
+            }
+            by_key.entry(movement.object_key.as_str())
+                .and_modify(|prior| {
+                    if prior.is_some_and(|held| held.old != movement.old || held.new != movement.new) {
+                        *prior = None;
+                    }
+                })
+                .or_insert(Some(movement));
+        }
+        Self { by_key }
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<&'a super::compaction::MovedBlock> {
+        self.by_key.get(key).copied().flatten()
+    }
+}
+
+pub(super) fn indexed_string_page_flags(
+    shard: &ShardState,
+    entry: &LiveBlockEntry,
+    movement: Option<&super::compaction::MovedBlock>,
+) -> Option<(bool, bool)> {
+    if entry.kind.as_str() != "string"
+        || shard.strings().get(entry.object_key.as_ref())?.address() != entry.address
+    {
+        return None;
+    }
+    let movement = movement.filter(|movement| {
+        movement.model_id == "string"
+            && movement.object_key.as_str() == entry.object_key.as_ref()
+            && movement.element_name.is_none()
+            && movement.new == entry.address
+    });
+    let mut current = None;
+    let mut prior = None;
+    let mut current_conflict = false;
+    let mut prior_conflict = false;
+    for block_ref in shard.bucket_index.object_block_refs("string", &entry.object_key)?.iter() {
+        let block = shard.bucket_index.bucket_map.get(&block_ref.routing_bucket)?
+            .block_index.get(&block_ref.block_ref_key)?;
+        if block.model_id().as_str() != "string" {
+            continue;
+        }
+        let flags = (block.dirty(), block.deleted());
+        if block.address == entry.address {
+            current_conflict |= current.is_some_and(|held| held != flags);
+            current = Some(flags);
+        } else if movement.is_some_and(|movement| block.address == movement.old) {
+            prior_conflict |= prior.is_some_and(|held| held != flags);
+            prior = Some(flags);
+        }
+    }
+    if current.is_some() {
+        (!current_conflict).then_some(current).flatten()
+    } else {
+        (!prior_conflict).then_some(prior).flatten()
+    }
+}
+
+pub(super) fn rebuild_bucket_block_ownership_with_relocations(
+    shard_id: ShardId,
+    shard: &mut ShardState,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    moved: &[super::compaction::MovedBlock],
+) {
+    let string_moves = StringRelocations::new(moved);
+    let mut entries = Vec::new();
+    // Capture page bits before the existing rebuild detaches their indexed authority.
+    visit_model_live_blocks(
+        shard,
+        ModelWalkTally::WholeShardEntries,
+        |_, _| true,
+        |kind, object_key, element_name, address| {
+            let mut entry = live_block_entry(
+                object_key.to_handle(), kind.as_str(), element_name.map(str::to_string), address.clone(),
+            );
+            if kind == ModelKind::String {
+                let bucket = block_routing_bucket(&entry.object_key, start_routing_bucket, end_routing_bucket);
+                if shard.bucket_index.released_buckets.contains(&bucket) {
+                    restore_retained_inline_page_state(shard, &mut entry);
+                } else if let Some(flags) = indexed_string_page_flags(
+                    shard, &entry, string_moves.get(entry.object_key.as_ref()),
+                ) {
+                    (entry.dirty, entry.deleted) = flags;
+                }
+            }
+            entries.push(entry);
+        },
+    );
     rebuild_bucket_block_ownership_from_entries(
-        shard_id, shard, start_routing_bucket, end_routing_bucket, None,
+        shard_id, shard, start_routing_bucket, end_routing_bucket, Some(entries),
     );
 }
 
@@ -2009,10 +2114,8 @@ fn rebuild_bucket_block_ownership_from_entries(
     // charges the inserts below make -- not by a walk afterwards, which is the walk this whole
     // change exists to remove and which a compaction round would pay twice.
     shard.bucket_index.block_slab_live.clear();
-    // The rebuild re-derives every bucket from the model maps, which is what a reload does one
-    // bucket at a time. Nothing is released afterwards, and a registry that outlived the map it
-    // names would make the block walk supplement buckets that are already whole.
-    shard.bucket_index.released_buckets.clear();
+    // Released page bits were captured above from their separate authority. Membership remains
+    // until refile finishes; no later whole-index walk may supplement these entries twice.
     // WHAT THE REFILE PLACES, SO THE LOOKUP CAN BE FILED FROM IT.
     //
     // Collected rather than filed inside the loop: the filing takes the whole index mutably and
@@ -2067,6 +2170,8 @@ fn rebuild_bucket_block_ownership_from_entries(
             filed_blocks.push((routing_bucket, handle, object_key, placed.clone()));
         }
     }
+    // The blocks are resident again. Clear before any later walk could supplement them twice.
+    shard.bucket_index.released_buckets.clear();
     file_rebuilt_block_refs(&mut shard.bucket_index, &mut filed_blocks);
     // FILE THE TOMBSTONE ENTRIES BACK, after the live rebuild and before the flag pass below, so the
     // `every_block_deleted` computation sees the finished bucket rather than a half-built one.
@@ -3624,7 +3729,7 @@ fn release_bucket_blocks_inner(
         let block_count = dropped.len();
         for (kind, key, dirty, deleted) in &dropped {
             if kind.as_str() == "string" {
-                if let Some(slot) = shard.strings_mut().get_mut(key.as_ref()) {
+                if let Some(slot) = shard.string_row_mut(key.as_ref()) {
                     slot.record.retain_page_state(*dirty, *deleted);
                 }
             }
@@ -5259,7 +5364,7 @@ pub(super) fn clear_retained_inline_page_dirty_state(shard: &mut ShardState, buc
             .cloned().collect::<Vec<_>>()
     };
     for key in keys {
-        if let Some(slot) = shard.strings_mut().get_mut(key.as_ref()) {
+        if let Some(slot) = shard.string_row_mut(key.as_ref()) {
             let (_, deleted) = slot.record.retained_page_state();
             slot.record.retain_page_state(false, deleted);
         }
@@ -8268,8 +8373,7 @@ pub(super) fn refresh_pending_bucket_runtime_flags(shard: &mut ShardState) {
 
 pub(super) fn object_still_has_hot_block(shard: &ShardState, object_key: &str) -> bool {
     shard
-        .strings()
-        .get(object_key)
+        .string_address(object_key)
         .map(|address| crate::wal_record::is_wal_resident(address.block_slab_id()))
         .unwrap_or(false)
         || shard
@@ -8287,7 +8391,7 @@ pub(super) fn clear_published_object_dirty_state(shard: &mut ShardState, object_
     if object_still_has_hot_block(shard, object_key) {
         return;
     }
-    if shard.strings().contains_key(object_key) {
+    if shard.string_address(object_key).is_some() {
         let (start, end) = shard.routing_range();
         let bucket = block_routing_bucket(object_key, start, end);
         if let Some(shard_id) = shard.shard_id() {
@@ -8955,7 +9059,13 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
         match entry.kind.as_str() {
             "string" => {
                 saw_strings = true;
-                strings.insert(entry.object_key.as_ref().into(), entry.address);
+                strings.insert(
+                    Arc::clone(&entry.object_key),
+                    super::state::ReconstructedStringRow {
+                        filed_bucket: entry.filed_bucket(),
+                        address: entry.address,
+                    },
+                );
             }
             // THE FOUR CONTAINER KINDS DERIVE NOTHING NOW, AND THE REASON IS STRUCTURAL.
             //
@@ -9194,18 +9304,7 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
         // THE DERIVED VIEW IS STILL THE AUTHORITY ON WHICH KEYS EXIST, which the assignment made it
         // by construction and this has to make explicit: a key the view does not carry is dropped,
         // exactly as before. What is kept is the ROW's own state for a key it does carry.
-        let table = shard.strings_mut();
-        table.retain(|key, _| strings.contains_key(key));
-        for (key, address) in strings {
-            match table.get_mut(&key) {
-                Some(slot) => slot.set_address(&address),
-                None => {
-                    let mut slot = super::object_record::ObjectSlot::default();
-                    slot.set_address(&address);
-                    table.insert(key, slot);
-                }
-            }
-        }
+        shard.install_reconstructed_string_addresses(strings);
     }
     // MERGED, NOT ASSIGNED, for the three kinds whose element identity is spelled into an element name
     // name. These three used to read `shard.zsets = zsets;` and so on, which throws a DURABLE map
