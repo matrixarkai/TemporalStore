@@ -113,7 +113,9 @@ fn wal_application_discontinuous_images_refuse_publication_until_reload() {
         for (key, value) in [("first", b"one".as_slice()), ("pending", b"two"), ("last", b"three")] {
             read(&restored, key, value);
         }
-        assert!(restored.create_bucket_dump_manifest(1, []).is_ok());
+        if let Err(status) = restored.create_bucket_dump_manifest(1, []) {
+            panic!("checkpoint after WAL replay failed with async_storage={asynchronous}: {status:?}");
+        }
     }
 }
 
@@ -171,7 +173,9 @@ fn wal_application_maintenance_does_not_cover_an_unapplied_prefix() {
             });
             assert!(response.status.ok);
             assert_eq!(response.response, CommandResponse::Bytes { value: None });
-            assert!(restored.create_bucket_dump_manifest(1, []).is_ok());
+            if let Err(status) = restored.create_bucket_dump_manifest(1, []) {
+                panic!("checkpoint after maintenance replay failed with async_storage={asynchronous}, expire={expire}: {status:?}");
+            }
         }
     }
 }

@@ -312,6 +312,11 @@ pub(crate) fn bucket_dump_protobuf_digest_payload(manifest: &BucketDumpManifest)
     payload
 }
 
+pub(super) fn replace_bucket_dump_index(manifest: &mut BucketDumpManifest, index_bytes: Vec<u8>) {
+    manifest.index_sha256 = sha256_hex_bytes(&index_bytes);
+    manifest.index_bytes = index_bytes;
+}
+
 /// A manifest as the file: the head, the index image, the checksum.
 ///
 /// THE ONLY ENCODER. Every writer of a manifest -- the local index dir and the shared object store --

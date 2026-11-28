@@ -545,7 +545,9 @@ impl TemporalEngine {
             return Ok(manifest);
         }
 
-        let mut snapshot = decode_index_bytes(&manifest.index_bytes)
+        let image = installable_image(&manifest)
+            .map_err(|err| Status::error("slot_dump_delta_unreadable", err.to_string()))?;
+        let mut snapshot = decode_index_bytes(image)
             .map_err(|err| Status::error("slot_dump_invalid_index", err.to_string()))?;
         rebuild_unserialized_model_maps_from_bucket_index(&mut snapshot);
         let entries = collect_live_block_entries(&snapshot);
@@ -561,8 +563,7 @@ impl TemporalEngine {
         ))?;
         if proof.prune_capture_placements(&mut snapshot) {
             manifest.manifest_id.push_str("-portable");
-            manifest.index_bytes = serialize_index(&snapshot);
-            manifest.index_sha256 = sha256_hex_bytes(&manifest.index_bytes);
+            bucket_dump_codec::replace_bucket_dump_index(&mut manifest, serialize_index(&snapshot));
             manifest.wal_frames = proof.commitments.clone();
             manifest.dump_generation_id = bucket_dump_generation_id(&manifest);
             manifest.checksum = bucket_dump_manifest_checksum_in_place(&mut manifest)?;

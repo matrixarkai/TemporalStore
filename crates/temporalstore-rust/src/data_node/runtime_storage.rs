@@ -846,8 +846,21 @@ impl DataNodeRuntime {
         let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
         if options.enable_wal_reclaim && dump_pressure {
             let dump_started = std::time::Instant::now();
-            // Keep String payloads in the WAL during dump publication.
-            wal_reclaim_round.moved_blocks = 0;
+            // Publish relocated addresses before the dump captures their generations.
+            let resident = self.inner.engine.wal_resident_block_count(shard_id);
+            let moved_blocks = if resident > 0 {
+                self.inner.engine.materialize_oldest_resident_blocks(
+                    shard_id,
+                    resident.saturating_sub(if options.max_dump_buckets_per_round == 0 {
+                        usize::MAX
+                    } else {
+                        options.max_dump_buckets_per_round
+                    }),
+                )
+            } else {
+                0
+            };
+            wal_reclaim_round.moved_blocks = moved_blocks;
             let response = self.apply_storage_lifecycle_with_report_details(StorageLifecycleRequest {
                 item_amplification_full_dump_ppm: 0,
                 shard_id,
