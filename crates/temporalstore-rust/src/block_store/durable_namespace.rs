@@ -413,7 +413,7 @@ pub(super) fn adopt_legacy_fixture(store: &BlockStore) {
         let inner = store.catalog();
         assert!(inner.namespace.pending.is_empty());
         assert!(inner.read_pins.is_empty());
-        (inner.slabs.clone(), inner.namespace.clone())
+        (inner.slabs.snapshot(), inner.namespace.clone())
     };
     let mut catalog = migrate(&store.read_view.root, &slabs, Some(&previous), false).unwrap();
     catalog.current.extend(previous.current);
@@ -994,7 +994,7 @@ pub(super) fn open(
             (slabs, catalog, true)
         }
         Ok(None) | Err(_) if !enabled => {
-            let slabs = slab_manifest::rebuild_slab_manifest_at(root, tally)?;
+            let slabs = slab_manifest::rebuild_slab_manifest_at(root, tally)?.snapshot();
             let catalog = migrate(root, &slabs, None, false)?;
             (slabs, catalog, true)
         }
@@ -1163,17 +1163,14 @@ impl BlockStore {
             trash_changed |= b;
         }
         sync_names(root, root_changed, trash_changed)?;
+        let mut retired = Vec::new();
         let mut inner = self.catalog();
         invalidate_memos(&mut inner, plans.len());
         for plan in &plans {
             if inner.namespace.pending.get(&plan.id) != Some(plan) {
                 return Err(invalid("pending recovery completion is stale"));
             }
-            if let Some(row) = &plan.before_descriptor {
-                inner.slabs.insert(plan.id, row.clone());
-            } else {
-                inner.slabs.remove(&plan.id);
-            }
+            inner.slabs.restore_descriptor(plan.id, plan.before_descriptor.as_ref(), &mut retired);
             inner.namespace.pending.remove(&plan.id);
         }
         if let Err(error) = inner.persist_slab_manifest_counted() {
@@ -1258,7 +1255,7 @@ impl BlockStore {
             nonce,
             before,
             after,
-            before_descriptor: inner.slabs.get(&id).cloned(),
+            before_descriptor: inner.slabs.get(&id).map(|descriptor| descriptor.clone()),
             action,
             created_reservation_owner: None,
         })
@@ -1572,6 +1569,7 @@ impl Batch {
         }
         inner.namespace.validate().map_err(invalid)?;
         if let Err(error) = inner.persist_slab_manifest_counted() {
+            let mut retired = Vec::new();
             for plan in self.plans.values() {
                 if plan.before == Binding::Absent {
                     inner.namespace.current.remove(&plan.id);
@@ -1610,12 +1608,12 @@ impl Batch {
                     }
                     _ => {}
                 }
-                if let Some(descriptor) = &plan.before_descriptor {
-                    inner.slabs.insert(plan.id, descriptor.clone());
-                } else {
-                    inner.slabs.remove(&plan.id);
-                }
+                inner.slabs.restore_descriptor(plan.id, plan.before_descriptor.as_ref(), &mut retired);
             }
+            inner.unlocked(|| {
+                drop(retired);
+                Ok(())
+            })?;
             return Err(error);
         }
         for plan in self.plans.values() {

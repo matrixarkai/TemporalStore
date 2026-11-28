@@ -628,7 +628,7 @@ impl BlockStore {
                     durable_namespace::Action::Quarantine
                 } else { durable_namespace::Action::DestroyRoot })?);
                 removed_physical_bytes += slab_physical_bytes;
-                inner.note_quarantine_scan_change();
+                self.catalog().note_quarantine_scan_change();
                 if delayed_destroy {
                     // THE ONLY PLACE A SLAB ENTERS QUARANTINE, so the only place the purge's
                     // earliest-arrival can be made to under-state the truth.

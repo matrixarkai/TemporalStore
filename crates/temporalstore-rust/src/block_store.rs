@@ -7552,7 +7552,9 @@ const RETIRED_NAMES: &[&str] = &[
         let store = BlockStore::new(dir.path());
         store.install_slab(1, b"current").unwrap();
         // Remove only rebuildable statistics, retaining the migrated identity.
-        store.catalog().slabs.remove(&ORPHAN);
+        let mut retired = Vec::new();
+        store.catalog().slabs.remove_descriptor(ORPHAN, &mut retired);
+        drop(retired);
 
         assert_eq!(
             store.delayed_destroy_slab_ids().unwrap(),

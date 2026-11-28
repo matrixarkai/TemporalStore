@@ -170,7 +170,7 @@ mod tests {
         older.join().unwrap();
         let mut tally = BlockStoreReadTally::start();
         let durable = load_slab_manifest_at(root.path(), &mut tally).unwrap();
-        assert_eq!(durable[&store.current_block_slab_id()].logical_bytes, 991);
+        assert_eq!(durable.get(&store.current_block_slab_id()).unwrap().logical_bytes, 991);
         let inner = store.catalog();
         assert_eq!(inner.manifest_committed, inner.manifest_requested);
     }

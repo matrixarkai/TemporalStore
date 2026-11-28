@@ -1661,7 +1661,7 @@ mod tests {
         let current = append_deferred(&store, 7, b"current survivor");
         store.sync_durable().unwrap();
         let mut retained = BlockStoreReadSnapshot::new(&store);
-        retained.pin(old.block_slab_id());
+        retained.pin(store.capture_slab_read(old.block_slab_id()).unwrap()).unwrap();
         let bytes = fs::read(slab_path(root.path(), old.block_slab_id())).unwrap();
         assert!(matches!(store.install_slab_with_format(old.block_slab_id(), &bytes,
             Some(Some(7)), None, false), Err(BlockStoreError::Io(error)) if error.kind() == ErrorKind::WouldBlock));
@@ -2116,9 +2116,9 @@ mod tests {
         let root = root.path();
         let mut first = OwnedWriter::default();
         let mut second = OwnedWriter::default();
-        first.roll(root, 0, 1, |header| Ok(publish_new_header(&slab_path(root, 1), header, true)?)).unwrap();
-        second.roll(root, 42, 2, |header| Ok(publish_new_header(&slab_path(root, 2), header, true)?)).unwrap();
-        first.roll(root, 0, 3, |header| Ok(publish_new_header(&slab_path(root, 3), header, true)?)).unwrap();
+        first.roll(root, 0, 1).unwrap();
+        second.roll(root, 42, 2).unwrap();
+        first.roll(root, 0, 3).unwrap();
         let store = BlockStore::new(root);
         let slabs = store.slab_descriptors();
         let find = |id| slabs.iter().find(|slab| slab.block_slab_id == id).unwrap();

@@ -219,7 +219,6 @@ fn descriptor_to_wire(descriptor: &BlockStoreSlabDescriptor) -> WireSlabDescript
 /// just to read it back out, and the frame already has to hold the encoded bytes (its length and
 /// checksum come before the payload), so the alternative to taking the descriptors by reference is
 /// holding all of them twice.
-#[cfg(test)]
 fn wire_from_slabs<'a>(
     version: u32,
     slabs: impl IntoIterator<Item = &'a BlockStoreSlabDescriptor>,

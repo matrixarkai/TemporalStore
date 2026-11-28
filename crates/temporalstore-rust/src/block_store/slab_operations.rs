@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
+use std::path::Path;
 use std::sync::{Condvar, Weak};
 
 #[derive(Debug, Default)]
