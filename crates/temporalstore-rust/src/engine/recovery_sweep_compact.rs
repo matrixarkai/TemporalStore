@@ -1,9 +1,52 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! Index install/recovery + expiry sweep + page compaction methods for TemporalEngine, split from engine.rs.
+//! Index install/recovery + expiry sweep + block compaction methods for TemporalEngine, split from engine.rs.
 use crate::engine::timestamped_series::TimestampedSeries as _;
 use super::*;
+
+fn visit_compaction_objects<V, H: std::hash::BuildHasher>(
+    objects: &mut std::collections::HashMap<crate::engine::state::ModelKey, V, H>,
+    selected: Option<&std::collections::HashSet<crate::engine::state::ModelKey>>,
+    mut visit: impl FnMut(&str, &mut V) -> Result<(), Status>,
+) -> Result<(), Status> {
+    if let Some(keys) = selected {
+        for key in keys {
+            if let Some(value) = objects.get_mut(&**key) {
+                visit(key, value)?;
+            }
+        }
+    } else {
+        for (key, value) in objects {
+            visit(key, value)?;
+        }
+    }
+    Ok(())
+}
+
+#[path = "compaction_slices.rs"]
+mod compaction_slices;
+pub(crate) use compaction_slices::PassSlot;
+#[allow(unused_imports)]
+pub(crate) use compaction_slices::{SliceProgress, COMPACTION_SLICE_KEYS};
+#[cfg(test)]
+pub(crate) use compaction_slices::set_slice_boundary_for_test;
+
+#[cfg(test)]
+#[path = "compaction_execution_tests.rs"]
+mod compaction_execution_tests;
+
+#[cfg(test)]
+#[path = "compaction_retention_tests.rs"]
+mod compaction_retention_tests;
+
+#[cfg(test)]
+#[path = "compaction_slice_tests.rs"]
+mod compaction_slice_tests;
+
+#[cfg(test)]
+#[path = "relocation_fold_tests.rs"]
+mod relocation_fold_tests;
 
 /// OBSERVATION SEAM: was the shard-table write guard still held when a round PUBLISHED its
 /// durable index?
@@ -32,6 +75,39 @@ thread_local! {
 fn note_compaction_flush_publish() {
     let held = super::shard_write_guard::held();
     FLUSH_PUBLISHED_UNDER_GUARD.with(|cell| cell.set(Some(held)));
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_BARRIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make the next compaction durability barrier on this thread fail once.
+#[cfg(test)]
+pub(crate) fn fail_next_compaction_barrier_for_test(fail: bool) {
+    FAIL_NEXT_BARRIER.with(|cell| cell.set(fail));
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_ROUND_DECISIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_ROUND_INDEX_UPDATE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// 0 before any round, 1 when the last round updated the bucket index in place, 2 when it rebuilt.
+#[cfg(test)]
+pub(crate) fn last_round_index_update_for_test() -> u8 {
+    LAST_ROUND_INDEX_UPDATE.with(|cell| cell.get())
+}
+
+/// How many blocks the last round on this thread asked `should_relocate` about.
+#[cfg(test)]
+pub(crate) fn last_compaction_round_decisions_for_test() -> usize {
+    LAST_ROUND_DECISIONS.with(|cell| cell.get())
 }
 
 /// `None` until a round has published since the last reset; then whether the guard was held.
@@ -64,13 +140,12 @@ pub(crate) struct ExpiryGuardNanos {
     pub total: std::sync::atomic::AtomicU64,
     /// `ensure_expiry_order` + both `due_window` reads: choosing what the round will expire.
     pub select: std::sync::atomic::AtomicU64,
-    /// `delete_record`, once per due key: the in-memory removal from the shard index. This is the
-    /// only part of the removal that actually needs the shard guard.
+    /// Preparing deletion groups and applying their logged exact-record removals.
     pub delete: std::sync::atomic::AtomicU64,
     /// The record-cache pass. ONE `invalidate_records_all_batched` per round; it is handed
     /// `&MultiLayerCache` and a key slice and touches NOTHING on the shard.
     pub invalidate: std::sync::atomic::AtomicU64,
-    /// The per-key WAL tombstone loop, including the one mirror lookup it takes first.
+    /// Bounded deletion WAL batches and the mirror hand-off, excluding in-memory apply time.
     pub wal_append: std::sync::atomic::AtomicU64,
     /// Building the checkpoint the unlocked flush is handed: once per round.
     pub checkpoint: std::sync::atomic::AtomicU64,
@@ -153,20 +228,48 @@ enum ExpiryIndexCheckpoint {
     Whole(Box<ShardState>),
 }
 
-/// The delta record an expiry round writes, built under the shard write guard and appended after
-/// it drops.
+#[cfg(test)]
+thread_local! {
+    static AFTER_EXPIRY_CAPTURE: std::cell::RefCell<Option<(
+        std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>,
+    )>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn pause_after_expiry_capture_for_test(
+    arrived: std::sync::mpsc::Sender<()>, resume: std::sync::mpsc::Receiver<()>,
+) {
+    AFTER_EXPIRY_CAPTURE.with(|pause| assert!(pause.borrow_mut().replace((arrived, resume)).is_none()));
+}
+
+/// One expiry delta, admitted in WAL order before releasing the shard owner.
 struct ExpiryIndexDelta {
-    /// The page items the record carries. Always empty: the round's deletes leave no page for a
+    /// The block items the record carries. Always empty: the round's deletes leave no block for a
     /// covered key, and an empty list against a covered key is how the fold spells a removal.
     /// Kept as a field because it is what the record's wire shape has, and because a future
-    /// checkpoint that DOES have pages to name would fill it rather than grow a second path.
+    /// checkpoint that DOES have blocks to name would fill it rather than grow a second path.
     items: Vec<crate::index_log::IndexItem>,
     /// One blob per covered key, carrying no map fields: the fold reads an absent field as a
     /// removal, so these are tombstones across every per-key map, `expires_at_ms` included.
-    key_states: Vec<serde_json::Value>,
+    key_states: Vec<crate::index_log::KeyState>,
     /// The WAL sequence this checkpoint reflects -- anchored AFTER the round's tombstones, so
     /// folding the anchor and folding the deletions are the same act.
     applied_wal_sequence: Option<u64>,
+}
+
+pub(super) fn expiry_record_is_hot(shard: &ShardState, key: &str) -> bool {
+    if shard.bucket_index.released_buckets.is_empty() {
+        return record_exists_exact(shard, key);
+    }
+    let (start, end) = shard.routing_range();
+    // Released buckets retain model locators, but related records have independent residency.
+    let bucket = block_routing_bucket(key, start, end);
+    !shard.bucket_index.released_buckets.contains(&bucket) && record_exists_exact(shard, key)
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECLAIM_REPORT_LIVE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl TemporalEngine {
@@ -192,13 +295,15 @@ impl TemporalEngine {
         bytes: &[u8],
         routing_range: crate::engine::routing_range_stamp::RoutingRangeStamp,
     ) -> Result<(), std::io::Error> {
-        fs::create_dir_all(&self.index_dir)?;
-        crate::engine::routing_range_stamp::write_routing_range_stamp(
-            &self.index_dir,
-            shard_id,
-            routing_range,
-        )?;
-        fs::write(self.index_path(shard_id), bytes)
+        self.checkpoint_publications.publish_current(shard_id, || {
+            fs::create_dir_all(&self.index_dir)?;
+            crate::engine::routing_range_stamp::write_routing_range_stamp(
+                &self.index_dir,
+                shard_id,
+                routing_range,
+            )?;
+            atomic_write_bytes(&self.index_path(shard_id), bytes)
+        })
     }
 
     pub fn storage_recovery_report(&self, shard_id: ShardId) -> StorageRecoveryReport {
@@ -244,27 +349,28 @@ impl TemporalEngine {
     /// Each dirty bucket's first undumped write sequence, for the test that pins it.
     #[cfg(test)]
     pub(crate) fn first_dirty_sequences_for_test(&self, shard_id: ShardId) -> Vec<(u32, u64)> {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let Some(shard) = shards.get(&shard_id) else {
-            return Vec::new();
-        };
-        let mut out = shard
-            .bucket_index
-            .bucket_map
-            .iter()
-            .map(|(routing_bucket, bucket)| (*routing_bucket, bucket.first_dirty_wal_sequence))
-            .collect::<Vec<_>>();
-        out.sort();
-        out
+        self.shards.with_state(shard_id, |shard| {
+            let Some(shard) = shard else {
+                return Vec::new();
+            };
+            let mut out = shard
+                .bucket_index
+                .bucket_map
+                .iter()
+                .map(|(routing_bucket, bucket)| (*routing_bucket, bucket.first_dirty_wal_sequence))
+                .collect::<Vec<_>>();
+            out.sort();
+            out
+        })
     }
 
     /// The per-slab live/stale tally the reclaim planner reads, without the whole-store scan.
     ///
     /// `storage_reclaim_candidates_from_slab_reports` consumes seven fields off each of these:
-    /// the slab id, its physical bytes and page count, its live page refs and live physical
-    /// bytes, and the two figures derived from those. Not one of them needs the page itself --
-    /// a page's physical size is in the address that names it. The recovery report supplied
-    /// them anyway, and supplied them by reading every live page off the block store to fill
+    /// the slab id, its physical bytes and block count, its live block refs and live physical
+    /// bytes, and the two figures derived from those. Not one of them needs the block itself --
+    /// a block's physical size is in the address that names it. The recovery report supplied
+    /// them anyway, and supplied them by reading every live block off the block store to fill
     /// in `live_logical_bytes`, which the planner never reads.
     ///
     /// The fields that DO require the read -- `live_logical_bytes`, `readable_live_page_refs`,
@@ -285,127 +391,154 @@ impl TemporalEngine {
         // fields: `storage_reclaim_candidates_from_slab_reports` does not read it, and
         // `the_reclaim_planner_sees_the_same_candidates` is what holds that true.
         let block_slab_counts = self.block_store.slab_block_counts().unwrap_or_default();
-        let shards = self.shards.read().expect("engine lock poisoned");
-        // THE MAINTAINED TALLY FIRST, AND THE WALK ONLY IF THERE ISN'T ONE.
-        //
-        // Everything below builds a per-slab live/stale view out of `live_page_refs` and
-        // `live_physical_bytes`, and those two are exactly what the shard now keeps a running
-        // total of. Taking them from the tally makes this round cost the number of SLABS; walking
-        // for them costs the number of live BLOCKS, on a loop that ticks every thirty seconds per
-        // shard for the life of the process.
-        //
-        // The fallback is not decoration. A shard whose tally has never been derived reports
-        // `is_ready() == false`, and an empty tally is indistinguishable from a shard holding no
-        // live pages at all -- which would make every slab look like pure garbage. So an
-        // underived tally costs the old cost rather than producing a confident wrong answer.
-        //
-        // `live_object_count` and `live_routing_bucket_count` are left at zero on the maintained
-        // path, joining the read-dependent fields already documented above:
-        // `storage_reclaim_candidates_from_slab_reports` reads neither, and
-        // `the_reclaim_planner_sees_the_same_candidates` is what holds that true.
-        let maintained = shards
-            .get(&shard_id)
-            .filter(|shard| shard.bucket_index.block_slab_live.is_ready())
-            .map(|shard| shard.bucket_index.block_slab_live.iter().collect::<Vec<_>>());
-        // ENTRIES, NOT ADDRESSES, AND THAT IS NOT A NEW COST. `collect_live_block_addresses` is
-        // `collect_live_block_entries(..).map(|entry| entry.address)`, so the entries were already
-        // being materialized and thrown away; keeping them drops a second `Vec` rather than adding
-        // work. What the key buys is `live_routing_bucket_count`, which the address alone can no
-        // longer answer.
-        let live_entries = match maintained {
-            Some(_) => Vec::new(),
-            None => shards
-                .get(&shard_id)
-                .map(collect_live_block_entries)
-                .unwrap_or_default(),
-        };
-        let mut reports = block_slab_counts
-            .iter()
-            .map(|(block_slab_id, physical_bytes, block_count)| {
-                (
-                    *block_slab_id,
+        self.storage_reclaim_slab_reports_from_counts(shard_id, &block_slab_counts)
+    }
+
+    pub(super) fn storage_reclaim_candidates_for_execution(
+        &self,
+        shard_id: ShardId,
+        fully_stale_slab_ids: &BTreeSet<u64>,
+    ) -> Vec<StorageReclaimCandidate> {
+        let counts = self.block_store.slab_block_counts();
+        // A successful empty header census has no physical work to rank.
+        // Logical-only rows have zero physical bytes and zero block count, so
+        // none can produce a candidate. On error retain the existing fallback.
+        if counts.as_ref().is_ok_and(Vec::is_empty) {
+            return Vec::new();
+        }
+        let reports = self.storage_reclaim_slab_reports_from_counts(
+            shard_id, &counts.unwrap_or_default(),
+        );
+        storage_reclaim_candidates_from_slab_reports(&reports, fully_stale_slab_ids)
+    }
+
+    fn storage_reclaim_slab_reports_from_counts(
+        &self,
+        shard_id: ShardId,
+        block_slab_counts: &[(u64, u64, u64)],
+    ) -> Vec<StorageRecoverySlabLiveReport> {
+        self.shards.with_state(shard_id, |shard| {
+            // THE MAINTAINED TALLY FIRST, AND THE WALK ONLY IF THERE ISN'T ONE.
+            //
+            // Everything below builds a per-slab live/stale view out of `live_page_refs` and
+            // `live_physical_bytes`, and those two are exactly what the shard now keeps a running
+            // total of. Taking them from the tally makes this round cost the number of SLABS; walking
+            // for them costs the number of live BLOCKS, on a loop that ticks every thirty seconds per
+            // shard for the life of the process.
+            //
+            // The fallback is not decoration. A shard whose tally has never been derived reports
+            // `is_ready() == false`, and an empty tally is indistinguishable from a shard holding no
+            // live blocks at all -- which would make every slab look like pure garbage. So an
+            // underived tally costs the old cost rather than producing a confident wrong answer.
+            //
+            // `live_object_count` and `live_routing_bucket_count` are left at zero on the maintained
+            // path, joining the read-dependent fields already documented above:
+            // `storage_reclaim_candidates_from_slab_reports` reads neither, and
+            // `the_reclaim_planner_sees_the_same_candidates` is what holds that true.
+            let maintained = shard
+                .filter(|shard| shard.bucket_index.block_slab_live.is_ready())
+                .map(|shard| shard.bucket_index.block_slab_live.iter().collect::<Vec<_>>());
+            // ENTRIES, NOT ADDRESSES, AND THAT IS NOT A NEW COST. `collect_live_block_addresses` is
+            // `collect_live_block_entries(..).map(|entry| entry.address)`, so the entries were already
+            // being materialized and thrown away; keeping them drops a second `Vec` rather than adding
+            // work. What the key buys is `live_routing_bucket_count`, which the address alone can no
+            // longer answer.
+            let live_entries = match maintained {
+                Some(_) => Vec::new(),
+                None => shard
+                    .map(collect_live_block_entries)
+                    .unwrap_or_default(),
+            };
+            #[cfg(test)]
+            RECLAIM_REPORT_LIVE_VISITS.with(|visits| visits.set(visits.get() + live_entries.len()));
+            let mut reports = block_slab_counts
+                .iter()
+                .map(|(block_slab_id, physical_bytes, block_count)| {
+                    (
+                        *block_slab_id,
+                        StorageRecoverySlabLiveReport {
+                            block_slab_id: *block_slab_id,
+                            physical_bytes: *physical_bytes,
+                            block_count: *block_count,
+                            ..StorageRecoverySlabLiveReport::default()
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if let Some(maintained) = maintained {
+                for (block_slab_id, tally) in maintained {
+                    let slab_report =
+                        reports
+                            .entry(block_slab_id)
+                            .or_insert(StorageRecoverySlabLiveReport {
+                                block_slab_id,
+                                ..StorageRecoverySlabLiveReport::default()
+                            });
+                    slab_report.live_block_refs = tally.block_refs;
+                    slab_report.live_physical_bytes = tally.bytes;
+                }
+            }
+            let mut live_object_ids = BTreeMap::<u64, BTreeSet<u64>>::new();
+            let mut live_routing_buckets = BTreeMap::<u64, BTreeSet<u32>>::new();
+            for live_entry in &live_entries {
+                let address = &live_entry.address;
+                let slab_report = reports.entry(address.block_slab_id()).or_insert(
                     StorageRecoverySlabLiveReport {
-                        block_slab_id: *block_slab_id,
-                        physical_bytes: *physical_bytes,
-                        block_count: *block_count,
+                        block_slab_id: address.block_slab_id(),
                         ..StorageRecoverySlabLiveReport::default()
                     },
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        if let Some(maintained) = maintained {
-            for (block_slab_id, tally) in maintained {
-                let slab_report =
-                    reports
-                        .entry(block_slab_id)
-                        .or_insert(StorageRecoverySlabLiveReport {
-                            block_slab_id,
-                            ..StorageRecoverySlabLiveReport::default()
-                        });
-                slab_report.live_block_refs = tally.block_refs;
-                slab_report.live_physical_bytes = tally.bytes;
+                );
+                slab_report.live_block_refs = slab_report.live_block_refs.saturating_add(1);
+                slab_report.live_physical_bytes = slab_report
+                    .live_physical_bytes
+                    .saturating_add(address.length());
+                {
+                    let objects = live_object_ids.entry(address.block_slab_id()).or_default();
+                    objects.insert(expected_live_block_object_id(shard_id, live_entry));
+                    slab_report.live_object_count = objects.len() as u64;
+                }
+                if let Some(routing_bucket) = live_entry.filed_bucket() {
+                    let buckets = live_routing_buckets
+                        .entry(address.block_slab_id())
+                        .or_default();
+                    buckets.insert(routing_bucket);
+                    slab_report.live_routing_bucket_count = buckets.len() as u64;
+                }
             }
-        }
-        let mut live_object_ids = BTreeMap::<u64, BTreeSet<u64>>::new();
-        let mut live_routing_buckets = BTreeMap::<u64, BTreeSet<u32>>::new();
-        for live_entry in &live_entries {
-            let address = &live_entry.address;
-            let slab_report = reports.entry(address.block_slab_id()).or_insert(
-                StorageRecoverySlabLiveReport {
-                    block_slab_id: address.block_slab_id(),
-                    ..StorageRecoverySlabLiveReport::default()
-                },
-            );
-            slab_report.live_block_refs = slab_report.live_block_refs.saturating_add(1);
-            slab_report.live_physical_bytes = slab_report
-                .live_physical_bytes
-                .saturating_add(address.length());
-            {
-                let objects = live_object_ids.entry(address.block_slab_id()).or_default();
-                objects.insert(expected_live_block_object_id(shard_id, live_entry));
-                slab_report.live_object_count = objects.len() as u64;
-            }
-            if let Some(routing_bucket) = live_entry.filed_bucket() {
-                let buckets = live_routing_buckets
-                    .entry(address.block_slab_id())
-                    .or_default();
-                buckets.insert(routing_bucket);
-                slab_report.live_routing_bucket_count = buckets.len() as u64;
-            }
-        }
-        reports
-            .into_values()
-            .map(|mut report| {
-                report.stale_block_estimate =
-                    report.block_count.saturating_sub(report.live_block_refs);
-                report.live_ref_density_basis_points = if report.block_count == 0 {
-                    0
-                } else {
-                    report.live_block_refs.saturating_mul(10_000) / report.block_count
-                };
-                report
-            })
-            .collect()
+            reports
+                .into_values()
+                .map(|mut report| {
+                    report.stale_block_estimate =
+                        report.block_count.saturating_sub(report.live_block_refs);
+                    report.live_ref_density_basis_points = if report.block_count == 0 {
+                        0
+                    } else {
+                        report.live_block_refs.saturating_mul(10_000) / report.block_count
+                    };
+                    report
+                })
+                .collect()
+        })
     }
 
     /// The object-lifecycle view on its own, without the whole-store scan around it.
     ///
-    /// The recovery report produces this field as a by-product of reading EVERY live page off
+    /// The recovery report produces this field as a by-product of reading EVERY live block off
     /// disk, which is how it counts the readable ones. Two callers on the maintenance path want
     /// nothing else from that report, so they were paying a full-store read to get it -- on a
     /// loop that runs every thirty seconds, for the life of the process.
     ///
-    /// Nothing here reads a page. Every count comes from the shard's own maps, the ownership
+    /// Nothing here reads a block. Every count comes from the shard's own maps, the ownership
     /// validation and the slab reports, which is all the field was ever made of:
     ///
-    /// | at 32,000 live pages | the report | this |
+    /// | at 32,000 live blocks | the report | this |
     /// |---|---|---|
     /// | wall time | ~840 ms | ~45 ms |
-    /// | pages read from the block store | 32,000 | 0 |
+    /// | blocks read from the block store | 32,000 | 0 |
     ///
     /// `object_lifecycle_snapshot_matches_the_recovery_report` holds the two to the same answer,
     /// so a change to either that separates them fails there rather than in a shipped round.
-    /// The snapshot, and the live page count, for the tests that hold it to the report.
+    /// The snapshot, and the live block count, for the tests that hold it to the report.
     #[cfg(test)]
     pub(crate) fn storage_object_lifecycle_snapshot_for_test(
         &self,
@@ -416,41 +549,51 @@ impl TemporalEngine {
 
     #[cfg(test)]
     pub(crate) fn live_block_count_for_test(&self, shard_id: ShardId) -> usize {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        shards
-            .get(&shard_id)
-            .map(|shard| collect_live_block_addresses(shard).len())
-            .unwrap_or_default()
+        self.shards.with_state(shard_id, |shard| {
+            shard
+                .map(|shard| collect_live_block_addresses(shard).len())
+                .unwrap_or_default()
+        })
     }
 
     pub(super) fn storage_object_lifecycle_snapshot(
         &self,
         shard_id: ShardId,
     ) -> StorageObjectLifecycleReport {
+        self.shards.with_state(shard_id, |shard| {
+            let Some(shard) = shard else {
+                return StorageObjectLifecycleReport::default();
+            };
+            // ONE walk, three consumers.
+            //
+            // This used to walk the shard THREE times over identical, immutable state: once inside
+            // `validate_shard_block_ownership`, once inside `storage_object_lifecycle_report`, and once
+            // in `collect_live_block_addresses`. Each call to `collect_live_block_entries` materializes
+            // every live block in the shard into a fresh Vec, and measured at 4,000 objects this single
+            // function accounted for 3.0x the shard -- the largest piece of `apply_storage_lifecycle`,
+            // itself 12.0x (`what_each_plan_call_walks`).
+            //
+            // Hoisting is safe HERE in a way it is not across a maintenance round: the read lock is
+            // held for all three, `&ShardState` is immutable throughout, and nothing between them can
+            // change what a walk would find. Elsewhere in the round the stages genuinely mutate
+            // between calls, which is why this is a hoist and not a cache.
+            //
+            let entries = collect_live_block_entries(shard);
+            self.storage_object_lifecycle_snapshot_from_entries(shard_id, shard, &entries)
+        })
+    }
+
+    /// The snapshot over a listing the caller already took under its own read of the shard, so the
+    /// lifecycle apply can feed this and its report samples from one listing.
+    pub(super) fn storage_object_lifecycle_snapshot_from_entries(
+        &self,
+        shard_id: ShardId,
+        shard: &ShardState,
+        entries: &[LiveBlockEntry],
+    ) -> StorageObjectLifecycleReport {
         // Header walk, not a full decode of every record -- see `storage_reclaim_slab_reports`.
         // Only the per-slab block count is read below.
         let block_slab_counts = self.block_store.slab_block_counts().unwrap_or_default();
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let Some(shard) = shards.get(&shard_id) else {
-            return StorageObjectLifecycleReport::default();
-        };
-        // ONE walk, three consumers.
-        //
-        // This used to walk the shard THREE times over identical, immutable state: once inside
-        // `validate_shard_block_ownership`, once inside `storage_object_lifecycle_report`, and once
-        // in `collect_live_block_addresses`. Each call to `collect_live_block_entries` materializes
-        // every live page in the shard into a fresh Vec, and measured at 4,000 objects this single
-        // function accounted for 3.0x the shard -- the largest piece of `apply_storage_lifecycle`,
-        // itself 12.0x (`what_each_plan_call_walks`).
-        //
-        // Hoisting is safe HERE in a way it is not across a maintenance round: the read lock is
-        // held for all three, `&ShardState` is immutable throughout, and nothing between them can
-        // change what a walk would find. Elsewhere in the round the stages genuinely mutate
-        // between calls, which is why this is a hoist and not a cache.
-        //
-        // Order matters only because the report CONSUMES the entries: borrow for the two cheap
-        // derivations first, then hand the Vec over last.
-        let entries = collect_live_block_entries(shard);
 
         let (start_routing_bucket, end_routing_bucket) = self
             .infos
@@ -462,22 +605,22 @@ impl TemporalEngine {
         let ownership = validate_bucket_ownership_index_from_entries(
             shard_id,
             shard,
-            &entries,
+            entries,
             start_routing_bucket,
             end_routing_bucket,
         );
 
-        // stale_object_ids is the per-slab shortfall of live refs against the slab's own page
+        // stale_object_ids is the per-slab shortfall of live refs against the slab's own block
         // count, summed. An address naming a slab the store has no report for contributes
         // nothing (the report path gives it block_count 0, so its shortfall saturates to 0).
         let mut live_block_refs_by_slab = BTreeMap::<u64, u64>::new();
-        for entry in &entries {
+        for entry in entries {
             *live_block_refs_by_slab
                 .entry(entry.address.block_slab_id())
                 .or_default() += 1;
         }
 
-        let mut report = object_lifecycle_report_from_entries(
+        let mut report = object_lifecycle_report_from_entry_slice(
             shard_id,
             shard,
             entries,
@@ -504,24 +647,24 @@ impl TemporalEngine {
         self.storage_recovery_report_without_boundary_sampled(shard_id, 0)
     }
 
-    /// The same report, reading at most `readable_probe_limit` live pages this call.
+    /// The same report, reading at most `readable_probe_limit` live blocks this call.
     ///
-    /// The readability check is the only part of this report that reads a page, and it reads
+    /// The readability check is the only part of this report that reads a block, and it reads
     /// EVERY live one: measured at 32,000 records it is 575 ms and 32,000 reads, about a fifth
     /// of a maintenance round, growing with the store.
     ///
     /// The maintenance cycle wants this report for `manifest_chain_issues`, the two dump
-    /// sequences and the two replay sequences -- none of which reads a page. It never consults
+    /// sequences and the two replay sequences -- none of which reads a block. It never consults
     /// `unreadable_page_refs` or `unreadable_page_bytes`, but it does CARRY them in the report it
     /// returns, so simply not filling them in would be a silent lie to whoever reads that report.
     /// Sampling is the honest version: corruption is still found, over rounds rather than all in
     /// one, and `readable_probe_limit` says how much of the store this particular call looked at.
     ///
     /// "Over rounds" needs the sample to MOVE, which is the part that was missing. A bounded
-    /// call read `addresses[0 .. limit]` and began at the front again next round, so the pages
+    /// call read `addresses[0 .. limit]` and began at the front again next round, so the blocks
     /// past the first window were never read by the periodic loop -- on a shard with more live
-    /// pages than the budget, corruption outside that prefix was undiscoverable, in any number
-    /// of rounds, while the report kept saying the pages it had read were fine. A bounded call
+    /// blocks than the budget, corruption outside that prefix was undiscoverable, in any number
+    /// of rounds, while the report kept saying the blocks it had read were fine. A bounded call
     /// now resumes at `recovery_probe_cursors` and wraps, so the rounds together cover the whole
     /// shard; `readable_probe_cursor` on the report says where this one started.
     ///
@@ -556,275 +699,276 @@ impl TemporalEngine {
         let slab_descriptors = self.block_store.slab_descriptors();
         let slab_summary = self.block_store.slab_summary();
         let block_slab_reports = self.block_store.slab_reports().unwrap_or_default();
-        let shards = self.shards_read_marked();
-        // ONE walk, three consumers, under the guard that is already held.
-        //
-        // This function walked the whole live-page set THREE times: here for the addresses it
-        // probes, again inside `validate_shard_block_ownership`, again inside
-        // `storage_object_lifecycle_report`. `a_round_walks_the_live_block_set_a_constant_number_of_times`
-        // counts all three, and they were three of the whole-store passes one periodic
-        // round makes.
-        //
-        // Safe for the same reason the hoist in `storage_object_lifecycle_snapshot` above is, and
-        // NOT for the reason a round-scoped memo would need: the `shards` read guard taken on the
-        // line above is held across all three, so `&ShardState` cannot change between them and a
-        // second walk could only rebuild what the first one already holds. Nothing here is cached
-        // past the guard, so there is no invalidation question to get wrong.
-        //
-        // The addresses vector is GONE rather than moved: the probe loop below reads
-        // `entry.address` straight out of the entries it now has, so the second `Vec` this
-        // function used to keep alive beside them is not allocated at all.
-        // Called directly rather than through `.map`, so `#[track_caller]` attributes the walk
-        // to this file and `live_block_scan_sites_snapshot` keeps naming a real site.
-        let live_entries = match shards.get(&shard_id) {
-            Some(shard) => collect_live_block_entries(shard),
-            None => Vec::new(),
-        };
-        let total_block_refs = live_entries.len();
-        // WHERE this call reads, not just how much.
-        //
-        // A bounded call used to read `addresses[0 .. limit]` and nothing else, every round. The
-        // budget made the cost constant; starting from the front every time made the COVERAGE
-        // constant too, so a live page at an index past the budget was never read by the
-        // periodic loop at all. The doc above promises corruption is "still found, over rounds
-        // rather than all in one", and that promise needs the window to MOVE.
-        //
-        // So a bounded call resumes where the last one stopped and wraps at the end. Unbounded
-        // calls (`readable_probe_limit == 0`) read everything, so they start at 0 and leave the
-        // stored position untouched -- a diagnostic call must not shift the loop's window.
-        //
-        // The position is clamped rather than trusted: the live-page vector is rebuilt each
-        // round and can shrink (compaction, eviction, expiry), and a stale index past its end
-        // would otherwise skip the whole round.
-        let probe_window_start = if readable_probe_limit > 0 && total_block_refs > 0 {
-            self.recovery_probe_cursors
-                .read()
-                .expect("recovery probe cursor lock poisoned")
-                .get(&shard_id)
-                .copied()
-                .filter(|start| *start < total_block_refs)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let probe_window_len = if readable_probe_limit == 0 {
-            total_block_refs
-        } else {
-            readable_probe_limit.min(total_block_refs)
-        };
-        // Whether index `position` falls in the window `[start, start + len)` taken modulo the
-        // live-page count. Written as a distance from the start so the wrap needs no second
-        // range and no branch on whether the window crosses the end.
-        let in_probe_window = |position: usize| -> bool {
-            if probe_window_len == 0 {
-                return false;
-            }
-            if probe_window_len >= total_block_refs {
-                return true;
-            }
-            let distance = if position >= probe_window_start {
-                position - probe_window_start
-            } else {
-                position + total_block_refs - probe_window_start
-            };
-            distance < probe_window_len
-        };
-        let mut readable_block_refs = 0usize;
-        let mut probed_block_refs = 0usize;
-        let mut unreadable_block_refs = Vec::new();
-        let mut owner_mismatch_block_refs = Vec::new();
-        let mut missing_owner_block_refs = 0usize;
-        let mut object_lifecycle = StorageObjectLifecycleReport::default();
-        let mut feature_block_layout = StorageFeatureBlockLayoutReport::default();
-        let mut block_slab_live_reports = block_slab_reports
-            .iter()
-            .map(|report| {
-                (
-                    report.block_slab_id,
-                    StorageRecoverySlabLiveReport {
-                        block_slab_id: report.block_slab_id,
-                        physical_bytes: report.physical_bytes,
-                        logical_bytes: report.logical_bytes,
-                        block_count: report.block_count,
-                        ..StorageRecoverySlabLiveReport::default()
-                    },
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let mut live_object_ids = BTreeMap::<u64, BTreeSet<u64>>::new();
-        let mut live_routing_buckets = BTreeMap::<u64, BTreeSet<u32>>::new();
-        for (position, live_entry) in live_entries.iter().enumerate() {
-            let address = &live_entry.address;
-            let slab_report = block_slab_live_reports
-                .entry(address.block_slab_id())
-                .or_insert(StorageRecoverySlabLiveReport {
-                    block_slab_id: address.block_slab_id(),
-                    ..StorageRecoverySlabLiveReport::default()
-                });
-            slab_report.live_block_refs = slab_report.live_block_refs.saturating_add(1);
-            slab_report.live_physical_bytes = slab_report
-                .live_physical_bytes
-                .saturating_add(address.length());
-            {
-                let objects = live_object_ids.entry(address.block_slab_id()).or_default();
-                objects.insert(expected_live_block_object_id(shard_id, live_entry));
-                slab_report.live_object_count = objects.len() as u64;
-            }
-            if let Some(routing_bucket) = live_entry.filed_bucket() {
-                let buckets = live_routing_buckets
-                    .entry(address.block_slab_id())
-                    .or_default();
-                buckets.insert(routing_bucket);
-                slab_report.live_routing_bucket_count = buckets.len() as u64;
-            }
-            // Outside this call's window it stops READING, and keeps everything above that does
-            // not need a read -- the per-slab live tallies are what the reclaim planner and the
-            // object-lifecycle report are built from, and they must stay complete whatever the
-            // window is. Only the reads below are sampled.
+        self.shards.with_state(shard_id, |shard| {
+            // ONE walk, three consumers, under the guard that is already held.
             //
-            // This used to test `probed_page_refs >= readable_probe_limit`, which is the same
-            // budget but anchored at the front: it always admitted the first `limit` entries and
-            // never any other. The window test admits `limit` entries too -- so the per-round
-            // cost is unchanged -- but a different `limit` of them each round.
-            if !in_probe_window(position) {
-                continue;
-            }
-            probed_block_refs += 1;
-            // Counted against the shard-table guard. This probe DOES read under the read guard,
-            // and unlike the warm-up it is bounded -- `readable_probe_limit` stops the reads
-            // while the per-slab tallies above keep going. Routed through the counter so the
-            // measurement covers both of the engine's maintenance page readers and a claim about
-            // one of them is made against a total that includes the other.
-            match self.read_block_counted(address) {
-                Ok(bytes) => {
-                    readable_block_refs += 1;
-                    slab_report.readable_live_block_refs =
-                        slab_report.readable_live_block_refs.saturating_add(1);
-                    slab_report.live_logical_bytes = slab_report
-                        .live_logical_bytes
-                        .saturating_add(bytes.len() as u64);
+            // This function walked the whole live-block set THREE times: here for the addresses it
+            // probes, again inside `validate_shard_block_ownership`, again inside
+            // `storage_object_lifecycle_report`. `a_round_walks_the_live_block_set_a_constant_number_of_times`
+            // counts all three, and they were three of the whole-store passes one periodic
+            // round makes.
+            //
+            // Safe for the same reason the hoist in `storage_object_lifecycle_snapshot` above is, and
+            // NOT for the reason a round-scoped memo would need: the `shards` read guard taken on the
+            // line above is held across all three, so `&ShardState` cannot change between them and a
+            // second walk could only rebuild what the first one already holds. Nothing here is cached
+            // past the guard, so there is no invalidation question to get wrong.
+            //
+            // The addresses vector is GONE rather than moved: the probe loop below reads
+            // `entry.address` straight out of the entries it now has, so the second `Vec` this
+            // function used to keep alive beside them is not allocated at all.
+            // Called directly rather than through `.map`, so `#[track_caller]` attributes the walk
+            // to this file and `live_block_scan_sites_snapshot` keeps naming a real site.
+            let live_entries = match shard {
+                Some(shard) => collect_live_block_entries(shard),
+                None => Vec::new(),
+            };
+            let total_block_refs = live_entries.len();
+            // WHERE this call reads, not just how much.
+            //
+            // A bounded call used to read `addresses[0 .. limit]` and nothing else, every round. The
+            // budget made the cost constant; starting from the front every time made the COVERAGE
+            // constant too, so a live block at an index past the budget was never read by the
+            // periodic loop at all. The doc above promises corruption is "still found, over rounds
+            // rather than all in one", and that promise needs the window to MOVE.
+            //
+            // So a bounded call resumes where the last one stopped and wraps at the end. Unbounded
+            // calls (`readable_probe_limit == 0`) read everything, so they start at 0 and leave the
+            // stored position untouched -- a diagnostic call must not shift the loop's window.
+            //
+            // The position is clamped rather than trusted: the live-block vector is rebuilt each
+            // round and can shrink (compaction, eviction, expiry), and a stale index past its end
+            // would otherwise skip the whole round.
+            let probe_window_start = if readable_probe_limit > 0 && total_block_refs > 0 {
+                self.recovery_probe_cursors
+                    .read()
+                    .expect("recovery probe cursor lock poisoned")
+                    .get(&shard_id)
+                    .copied()
+                    .filter(|start| *start < total_block_refs)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let probe_window_len = if readable_probe_limit == 0 {
+                total_block_refs
+            } else {
+                readable_probe_limit.min(total_block_refs)
+            };
+            // Whether index `position` falls in the window `[start, start + len)` taken modulo the
+            // live-block count. Written as a distance from the start so the wrap needs no second
+            // range and no branch on whether the window crosses the end.
+            let in_probe_window = |position: usize| -> bool {
+                if probe_window_len == 0 {
+                    return false;
                 }
-                Err(err) => {
-                    slab_report.unreadable_live_block_refs =
-                        slab_report.unreadable_live_block_refs.saturating_add(1);
-                    unreadable_block_refs.push(StorageRecoveryBlockError {
-                        block_slab_id: address.block_slab_id(),
-                        offset: address.offset(),
-                        length: address.length(),
-                        error: err.to_string(),
-                    });
+                if probe_window_len >= total_block_refs {
+                    return true;
                 }
-            }
-        }
-        // Derived BEFORE the report below consumes the entries. Same set, same order, same
-        // answer as the address vector this used to be built from.
-        let mut live_block_slab_ids = live_entries
-            .iter()
-            .map(|entry| entry.address.block_slab_id())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        live_block_slab_ids.sort_unstable();
-        if let Some(shard) = shards.get(&shard_id) {
-            // `validate_shard_block_ownership` reads the routing range and then walks; the range
-            // is read here and the walk it would have made is the one already in hand.
-            let (start_routing_bucket, end_routing_bucket) = self
-                .infos
-                .read()
-                .expect("info lock poisoned")
-                .get(&shard_id)
-                .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
-                .unwrap_or((0, u32::MAX));
-            let ownership = validate_bucket_ownership_index_from_entries(
-                shard_id,
-                shard,
-                &live_entries,
-                start_routing_bucket,
-                end_routing_bucket,
-            );
-            owner_mismatch_block_refs = ownership.mismatches;
-            missing_owner_block_refs = ownership.missing_owner_block_refs;
-            // `storage_object_lifecycle_report` is this call with an empty bucket selection and a
-            // routing function it never reaches -- see `storage_object_lifecycle_report_for_buckets`.
-            object_lifecycle = object_lifecycle_report_from_entries(
-                shard_id,
-                shard,
-                live_entries,
-                &BTreeSet::new(),
-                |_| 0,
-            );
-            object_lifecycle.owner_mismatch_block_refs = owner_mismatch_block_refs.len() as u64;
-            object_lifecycle.missing_owner_block_refs = missing_owner_block_refs as u64;
-            feature_block_layout = storage_feature_block_layout_report(&self.block_store, shard);
-        }
-        let block_slab_live_reports = block_slab_live_reports
-            .into_values()
-            .map(|mut report| {
-                report.stale_block_estimate =
-                    report.block_count.saturating_sub(report.live_block_refs);
-                report.live_ref_density_basis_points = if report.block_count == 0 {
-                    0
+                let distance = if position >= probe_window_start {
+                    position - probe_window_start
                 } else {
-                    report.live_block_refs.saturating_mul(10_000) / report.block_count
+                    position + total_block_refs - probe_window_start
                 };
-                report
-            })
-            .collect::<Vec<_>>();
-        object_lifecycle.stale_object_ids = block_slab_live_reports
-            .iter()
-            .map(|report| report.stale_block_estimate)
-            .sum();
+                distance < probe_window_len
+            };
+            let mut readable_block_refs = 0usize;
+            let mut probed_block_refs = 0usize;
+            let mut unreadable_block_refs = Vec::new();
+            let mut owner_mismatch_block_refs = Vec::new();
+            let mut missing_owner_block_refs = 0usize;
+            let mut object_lifecycle = StorageObjectLifecycleReport::default();
+            let mut feature_block_layout = StorageFeatureBlockLayoutReport::default();
+            let mut block_slab_live_reports = block_slab_reports
+                .iter()
+                .map(|report| {
+                    (
+                        report.block_slab_id,
+                        StorageRecoverySlabLiveReport {
+                            block_slab_id: report.block_slab_id,
+                            physical_bytes: report.physical_bytes,
+                            logical_bytes: report.logical_bytes,
+                            block_count: report.block_count,
+                            ..StorageRecoverySlabLiveReport::default()
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let mut live_object_ids = BTreeMap::<u64, BTreeSet<u64>>::new();
+            let mut live_routing_buckets = BTreeMap::<u64, BTreeSet<u32>>::new();
+            for (position, live_entry) in live_entries.iter().enumerate() {
+                let address = &live_entry.address;
+                let slab_report = block_slab_live_reports
+                    .entry(address.block_slab_id())
+                    .or_insert(StorageRecoverySlabLiveReport {
+                        block_slab_id: address.block_slab_id(),
+                        ..StorageRecoverySlabLiveReport::default()
+                    });
+                slab_report.live_block_refs = slab_report.live_block_refs.saturating_add(1);
+                slab_report.live_physical_bytes = slab_report
+                    .live_physical_bytes
+                    .saturating_add(address.length());
+                {
+                    let objects = live_object_ids.entry(address.block_slab_id()).or_default();
+                    objects.insert(expected_live_block_object_id(shard_id, live_entry));
+                    slab_report.live_object_count = objects.len() as u64;
+                }
+                if let Some(routing_bucket) = live_entry.filed_bucket() {
+                    let buckets = live_routing_buckets
+                        .entry(address.block_slab_id())
+                        .or_default();
+                    buckets.insert(routing_bucket);
+                    slab_report.live_routing_bucket_count = buckets.len() as u64;
+                }
+                // Outside this call's window it stops READING, and keeps everything above that does
+                // not need a read -- the per-slab live tallies are what the reclaim planner and the
+                // object-lifecycle report are built from, and they must stay complete whatever the
+                // window is. Only the reads below are sampled.
+                //
+                // This used to test `probed_page_refs >= readable_probe_limit`, which is the same
+                // budget but anchored at the front: it always admitted the first `limit` entries and
+                // never any other. The window test admits `limit` entries too -- so the per-round
+                // cost is unchanged -- but a different `limit` of them each round.
+                if !in_probe_window(position) {
+                    continue;
+                }
+                probed_block_refs += 1;
+                // Counted against the shard-table guard. This probe DOES read under the read guard,
+                // and unlike the warm-up it is bounded -- `readable_probe_limit` stops the reads
+                // while the per-slab tallies above keep going. Routed through the counter so the
+                // measurement covers both of the engine's maintenance block readers and a claim about
+                // one of them is made against a total that includes the other.
+                match self.read_block_counted(address) {
+                    Ok(bytes) => {
+                        readable_block_refs += 1;
+                        slab_report.readable_live_block_refs =
+                            slab_report.readable_live_block_refs.saturating_add(1);
+                        slab_report.live_logical_bytes = slab_report
+                            .live_logical_bytes
+                            .saturating_add(bytes.len() as u64);
+                    }
+                    Err(err) => {
+                        slab_report.unreadable_live_block_refs =
+                            slab_report.unreadable_live_block_refs.saturating_add(1);
+                        unreadable_block_refs.push(StorageRecoveryBlockError {
+                            block_slab_id: address.block_slab_id(),
+                            offset: address.offset(),
+                            length: address.length(),
+                            error: err.to_string(),
+                        });
+                    }
+                }
+            }
+            // Derived BEFORE the report below consumes the entries. Same set, same order, same
+            // answer as the address vector this used to be built from.
+            let mut live_block_slab_ids = live_entries
+                .iter()
+                .map(|entry| entry.address.block_slab_id())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            live_block_slab_ids.sort_unstable();
+            if let Some(shard) = shard {
+                // `validate_shard_block_ownership` reads the routing range and then walks; the range
+                // is read here and the walk it would have made is the one already in hand.
+                let (start_routing_bucket, end_routing_bucket) = self
+                    .infos
+                    .read()
+                    .expect("info lock poisoned")
+                    .get(&shard_id)
+                    .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
+                    .unwrap_or((0, u32::MAX));
+                let ownership = validate_bucket_ownership_index_from_entries(
+                    shard_id,
+                    shard,
+                    &live_entries,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                );
+                owner_mismatch_block_refs = ownership.mismatches;
+                missing_owner_block_refs = ownership.missing_owner_block_refs;
+                // `storage_object_lifecycle_report` is this call with an empty bucket selection and a
+                // routing function it never reaches -- see `storage_object_lifecycle_report_for_buckets`.
+                object_lifecycle = object_lifecycle_report_from_entries(
+                    shard_id,
+                    shard,
+                    live_entries,
+                    &BTreeSet::new(),
+                    |_| 0,
+                );
+                object_lifecycle.owner_mismatch_block_refs = owner_mismatch_block_refs.len() as u64;
+                object_lifecycle.missing_owner_block_refs = missing_owner_block_refs as u64;
+                feature_block_layout = storage_feature_block_layout_report(&self.block_store, shard);
+            }
+            let block_slab_live_reports = block_slab_live_reports
+                .into_values()
+                .map(|mut report| {
+                    report.stale_block_estimate =
+                        report.block_count.saturating_sub(report.live_block_refs);
+                    report.live_ref_density_basis_points = if report.block_count == 0 {
+                        0
+                    } else {
+                        report.live_block_refs.saturating_mul(10_000) / report.block_count
+                    };
+                    report
+                })
+                .collect::<Vec<_>>();
+            object_lifecycle.stale_object_ids = block_slab_live_reports
+                .iter()
+                .map(|report| report.stale_block_estimate)
+                .sum();
 
-        // Hand the next round the position after this window, wrapping at the end.
-        //
-        // Advanced by the window LENGTH rather than by `probed_page_refs` so a round that found
-        // fewer readable pages than it looked at still moves on. Those are the same number today
-        // -- every entry in the window is probed -- but tying the advance to a success count is
-        // how a sampler gets stuck re-reading the region it is failing on.
-        //
-        // Only bounded callers write it, for the reason on the field itself: an unbounded call
-        // has already read the whole shard, and moving the position would make the periodic
-        // loop skip a window it had not covered.
-        if readable_probe_limit > 0 && total_block_refs > 0 {
-            let next = (probe_window_start + probe_window_len) % total_block_refs;
-            self.recovery_probe_cursors
-                .write()
-                .expect("recovery probe cursor lock poisoned")
-                .insert(shard_id, next);
-        }
-        StorageRecoveryReport {
-            shard_id,
-            index_bytes,
-            index_write_atomic: true,
-            wal_records,
-            index_log_records,
-            active_block_slab_ids,
-            live_block_slab_ids,
-            slab_descriptors,
-            slab_summary,
-            block_slab_reports,
-            block_slab_live_reports,
-            total_block_refs,
-            readable_block_refs,
-            probed_block_refs,
-            readable_probe_cursor: probe_window_start,
-            unreadable_block_refs,
-            owner_mismatch_block_refs,
-            missing_owner_block_refs,
-            object_lifecycle,
-            // Against what was PROBED, not against every live page. With a sample budget the
-            // two differ, and reading it as "every page is readable" when only some were tried
-            // is exactly the false assurance this field exists to avoid.
-            all_live_blocks_readable: probed_block_refs == readable_block_refs,
-            boundary: StorageRecoveryBoundaryReport::default(),
-            slab_integrity: StorageSlabIntegrityReport::default(),
-            feature_block_layout,
-        }
+            // Hand the next round the position after this window, wrapping at the end.
+            //
+            // Advanced by the window LENGTH rather than by `probed_page_refs` so a round that found
+            // fewer readable blocks than it looked at still moves on. Those are the same number today
+            // -- every entry in the window is probed -- but tying the advance to a success count is
+            // how a sampler gets stuck re-reading the region it is failing on.
+            //
+            // Only bounded callers write it, for the reason on the field itself: an unbounded call
+            // has already read the whole shard, and moving the position would make the periodic
+            // loop skip a window it had not covered.
+            if readable_probe_limit > 0 && total_block_refs > 0 {
+                let next = (probe_window_start + probe_window_len) % total_block_refs;
+                self.recovery_probe_cursors
+                    .write()
+                    .expect("recovery probe cursor lock poisoned")
+                    .insert(shard_id, next);
+            }
+            StorageRecoveryReport {
+                shard_id,
+                index_bytes,
+                index_write_atomic: true,
+                wal_records,
+                index_log_records,
+                active_block_slab_ids,
+                live_block_slab_ids,
+                slab_descriptors,
+                slab_summary,
+                block_slab_reports,
+                block_slab_live_reports,
+                total_block_refs,
+                readable_block_refs,
+                probed_block_refs,
+                readable_probe_cursor: probe_window_start,
+                unreadable_block_refs,
+                owner_mismatch_block_refs,
+                missing_owner_block_refs,
+                object_lifecycle,
+                // Against what was PROBED, not against every live block. With a sample budget the
+                // two differ, and reading it as "every block is readable" when only some were tried
+                // is exactly the false assurance this field exists to avoid.
+                all_live_blocks_readable: probed_block_refs == readable_block_refs,
+                boundary: StorageRecoveryBoundaryReport::default(),
+                slab_integrity: StorageSlabIntegrityReport::default(),
+                feature_block_layout,
+            }
+        })
     }
 
     /// Hand the block store the per-slab live tally this engine's shards maintain.
     ///
-    /// ONE ENGINE, ONE PAGE STORE, MANY SHARDS -- and two shards' pages can land in the same
+    /// ONE ENGINE, ONE BLOCK STORE, MANY SHARDS -- and two shards' blocks can land in the same
     /// slab, so the figure the store needs is the UNION. Returns how many shards contributed.
     ///
     /// Publishes only when EVERY loaded shard has a derived tally. A partial union would
@@ -832,31 +976,57 @@ impl TemporalEngine {
     /// direction cannot delete anything (the live slab id set gates deletion and is computed
     /// fresh), a figure that is wrong for a reason nobody can see is not worth publishing.
     ///
-    /// Costs SLABS, not pages -- which is the whole point of maintaining the tally.
+    /// Costs SLABS, not blocks -- which is the whole point of maintaining the tally.
     pub fn publish_block_slab_live_bytes(&self) -> usize {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        if shards.is_empty() {
-            return 0;
-        }
-        let mut live: BTreeMap<u64, BlockStoreSlabLive> = BTreeMap::new();
-        let mut ready_shards = 0_usize;
-        for shard in shards.values() {
-            if !shard.bucket_index.block_slab_live.is_ready() {
-                continue;
+        let published = self.shards.with_all_states(|shards| {
+            if shards.is_empty() {
+                return Err(0);
             }
-            ready_shards = ready_shards.saturating_add(1);
-            for (block_slab_id, tally) in shard.bucket_index.block_slab_live.iter() {
-                let entry = live.entry(block_slab_id).or_default();
-                entry.live_block_refs = entry.live_block_refs.saturating_add(tally.block_refs);
-                entry.live_bytes = entry.live_bytes.saturating_add(tally.bytes);
+            let mut live: BTreeMap<u64, BlockStoreSlabLive> = BTreeMap::new();
+            let mut ready_shards = 0_usize;
+            for shard in shards.values() {
+                if !shard.bucket_index.block_slab_live.is_ready() {
+                    continue;
+                }
+                ready_shards = ready_shards.saturating_add(1);
+                for (block_slab_id, tally) in shard.bucket_index.block_slab_live.iter() {
+                    let entry = live.entry(block_slab_id).or_default();
+                    entry.live_block_refs = entry.live_block_refs.saturating_add(tally.block_refs);
+                    entry.live_bytes = entry.live_bytes.saturating_add(tally.bytes);
+                }
             }
-        }
-        if ready_shards != shards.len() {
-            return ready_shards;
-        }
-        drop(shards);
+            if ready_shards != shards.len() {
+                return Err(ready_shards);
+            }
+            Ok((live, ready_shards))
+        });
+        let (live, ready_shards) = match published {
+            Ok(tallies) => tallies,
+            Err(ready_shards) => return ready_shards,
+        };
         self.block_store.publish_live_block_bytes(live);
         ready_shards
+    }
+
+    /// Live block bytes summed over every loaded shard, and whether every shard's tally is
+    /// derived. O(shards): one read of each shard's running total, no walk of any slab map.
+    ///
+    /// The sum is additive across shards even where two shards' blocks share a slab, because each
+    /// shard's total is the sum of its own charges. `ready` is false when any shard has not
+    /// derived its tally; a caller must then treat the figure as unknown, never as zero.
+    pub fn block_slab_live_total(&self) -> (u64, bool) {
+        self.shards.with_all_states(|shards| {
+            let mut total = 0_u64;
+            let mut ready = true;
+            for shard in shards.values() {
+                if !shard.bucket_index.block_slab_live.is_ready() {
+                    ready = false;
+                    continue;
+                }
+                total = total.saturating_add(shard.bucket_index.block_slab_live.total_live_bytes());
+            }
+            (total, ready)
+        })
     }
 
     /// FORGET THE RECORDED STALE RANGES FOR SLABS THE COLLECTOR HAS TAKEN. The prune.
@@ -884,20 +1054,21 @@ impl TemporalEngine {
         if block_slab_ids.is_empty() {
             return 0;
         }
-        let mut shards = self.shards_write_marked();
-        let mut dropped = 0_usize;
-        for shard in shards.values_mut() {
-            let before = shard.bucket_index.block_slab_live.stale_slab_count();
-            shard
-                .bucket_index
-                .block_slab_live
-                .discard_stale_slabs(block_slab_ids.iter().copied());
-            dropped = dropped
-                .saturating_add(before.saturating_sub(
-                    shard.bucket_index.block_slab_live.stale_slab_count(),
-                ));
-        }
-        dropped
+        self.shards.with_all_states_mut(|shards| {
+            let mut dropped = 0_usize;
+            for shard in shards.values_mut() {
+                let before = shard.bucket_index.block_slab_live.stale_slab_count();
+                shard
+                    .bucket_index
+                    .block_slab_live
+                    .discard_stale_slabs(block_slab_ids.iter().copied());
+                dropped = dropped
+                    .saturating_add(before.saturating_sub(
+                        shard.bucket_index.block_slab_live.stale_slab_count(),
+                    ));
+            }
+            dropped
+        })
     }
 
     /// The recorded stale summary as one shard holds it, for the reports and the measurements.
@@ -909,10 +1080,10 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
     ) -> Option<crate::engine::state::SlabStaleSummary> {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        shards
-            .get(&shard_id)
-            .map(|shard| shard.bucket_index.block_slab_live.stale_summary())
+        self.shards.with_state(shard_id, |shard| {
+            shard
+                .map(|shard| shard.bucket_index.block_slab_live.stale_summary())
+        })
     }
 
     /// Withhold this shard's maintained tally, so the next consumer takes its walk fallback.
@@ -920,10 +1091,11 @@ impl TemporalEngine {
     /// For the A arm of the measurement only. Nothing repairs it except a reconcile or a seed.
     #[cfg(test)]
     pub(crate) fn forget_block_slab_live_for_test(&self, shard_id: ShardId) {
-        let mut shards = self.shards_write_marked();
-        if let Some(shard) = shards.get_mut(&shard_id) {
-            shard.bucket_index.block_slab_live.forget_for_test();
-        }
+        self.shards.with_state_mut(shard_id, |shard| {
+            if let Some(shard) = shard {
+                shard.bucket_index.block_slab_live.forget_for_test();
+            }
+        })
     }
 
     /// The per-slab live/stale tally the reclaim planner reads, exposed for the measurement.
@@ -940,67 +1112,144 @@ impl TemporalEngine {
     /// The guard's entry point, and an operator's. Running it costs the walk it exists to
     /// replace, so nothing on the serving path calls it; the wholesale-rebuild paths seed instead.
     pub fn block_slab_live_drift_check(&self, shard_id: ShardId) -> BlockSlabLiveDriftReport {
-        let mut shards = self.shards_write_marked();
-        match shards.get_mut(&shard_id) {
-            Some(shard) => crate::engine::storage_bucket_internals::reconcile_block_slab_live(shard),
-            None => BlockSlabLiveDriftReport::default(),
-        }
+        self.shards.with_state_mut(shard_id, |shard| {
+            match shard {
+                Some(shard) => crate::engine::storage_bucket_internals::reconcile_block_slab_live(shard),
+                None => BlockSlabLiveDriftReport::default(),
+            }
+        })
     }
 
-    /// The maintained tally as this shard holds it: `(block_slab_id, live page refs, live bytes)`.
+    /// The maintained tally as this shard holds it: `(block_slab_id, live block refs, live bytes)`.
     ///
     /// For the guards and the measurements. `None` when the shard is absent or its tally has
     /// never been derived -- the second is not the same as "no live pages" and must not read as
     /// it.
     pub fn block_slab_live_tallies(&self, shard_id: ShardId) -> Option<Vec<(u64, u64, u64)>> {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&shard_id)?;
-        if !shard.bucket_index.block_slab_live.is_ready() {
-            return None;
-        }
-        Some(
-            shard
-                .bucket_index
-                .block_slab_live
-                .iter()
-                .map(|(block_slab_id, tally)| (block_slab_id, tally.block_refs, tally.bytes))
-                .collect(),
-        )
+        self.shards.with_state(shard_id, |shard| {
+            let shard = shard?;
+            if !shard.bucket_index.block_slab_live.is_ready() {
+                return None;
+            }
+            Some(
+                shard
+                    .bucket_index
+                    .block_slab_live
+                    .iter()
+                    .map(|(block_slab_id, tally)| (block_slab_id, tally.block_refs, tally.bytes))
+                    .collect(),
+            )
+        })
+    }
+
+    /// The slabs holding a live block according to the MAINTAINED tally, across every loaded shard
+    /// plus the slabs a compaction has written but not yet published -- with no walk of any index.
+    ///
+    /// `None` unless every loaded shard's tally has been derived: an empty tally that was never
+    /// derived looks the same as a shard holding nothing, and only the walk can tell them apart.
+    ///
+    /// NOT AN AUTHORITY FOR DESTROYING ANYTHING. The tally is held to the walk by a drift check
+    /// that corrects it after the fact, so it can be wrong for a while. A caller may use it to
+    /// decide that nothing is collectable, where a wrong answer costs a skipped round; it must
+    /// not use it to decide that something is, which the walk has to confirm.
+    pub(crate) fn live_block_slab_ids_from_tally(&self) -> Option<Vec<u64>> {
+        self.shards.with_all_states(|shards| {
+            let mut ids = std::collections::BTreeSet::new();
+            for shard in shards.values() {
+                if !shard.bucket_index.block_slab_live.is_ready() {
+                    return None;
+                }
+                ids.extend(shard.bucket_index.block_slab_live.live_slab_ids());
+            }
+            for pinned in self
+                .unpublished_compaction_slabs
+                .read()
+                .expect("unpublished compaction lock poisoned")
+                .values()
+            {
+                ids.extend(pinned.iter().copied());
+            }
+            Some(ids.into_iter().collect())
+        })
+    }
+
+    /// Make one shard's tally forget a slab, for the guard that needs it wrong.
+    #[cfg(test)]
+    pub(crate) fn forget_tally_slab_for_test(&self, shard_id: ShardId, block_slab_id: u64) {
+        self.shards.with_state_mut(shard_id, |shard| {
+            if let Some(shard) = shard {
+                shard
+                    .bucket_index
+                    .block_slab_live
+                    .drop_slab_for_test(block_slab_id);
+            }
+        })
     }
 
     pub fn live_block_slab_ids(&self, shard_id: ShardId) -> Vec<u64> {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let mut ids = shards
-            .get(&shard_id)
-            .map(collect_live_block_slab_ids)
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<Vec<_>>();
-        ids.sort_unstable();
-        ids
+        self.shards.with_state(shard_id, |shard| {
+            let mut ids = shard
+                .map(collect_live_block_slab_ids)
+                .unwrap_or_default();
+            if let Some(pinned) = self.unpublished_compaction_slabs
+                .read().expect("unpublished compaction lock poisoned").get(&shard_id)
+            {
+                ids.extend(pinned.iter().copied());
+            }
+            ids.into_iter().collect()
+        })
     }
 
-    /// Union of live page-slab ids across EVERY shard currently loaded into this engine.
+    /// Union of live block-slab ids across EVERY shard currently loaded into this engine.
     ///
     /// One engine owns a single `page_store` shared by all shards it hosts, and the current
-    /// append cursor + slab counter are global, so two shards' pages can land in the same slab.
+    /// append cursor + slab counter are global, so two shards' blocks can land in the same slab.
     /// Any slab referenced by *any* loaded shard is live and must not be reclaimed. A single
     /// shard's live set is therefore an unsafe basis for GC: a slab live only in shard B looks
-    /// stale to shard A's cycle and would be deleted, silently destroying B's committed pages.
+    /// stale to shard A's cycle and would be deleted, silently destroying B's committed blocks.
     /// Reclaim must be driven by this union so a slab referenced by any shard is retained.
     ///
     /// For a single loaded shard this equals `live_block_slab_ids(that_shard)`, so single-shard
     /// callers are unaffected.
     pub fn live_block_slab_ids_all_shards(&self) -> Vec<u64> {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let mut ids = shards
-            .values()
-            .flat_map(collect_live_block_slab_ids)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        ids.sort_unstable();
-        ids
+        self.shards.with_all_states(|shards| {
+            let mut ids = shards
+                .values()
+                .flat_map(|shard| collect_live_block_slab_ids(shard))
+                .collect::<std::collections::BTreeSet<_>>();
+            for pinned in self.unpublished_compaction_slabs
+                .read().expect("unpublished compaction lock poisoned").values()
+            {
+                ids.extend(pinned.iter().copied());
+            }
+            ids.into_iter().collect()
+        })
+    }
+
+    /// [`Self::live_block_slab_ids_all_shards`] read off the maintained per-slab tally instead of
+    /// walking every live block, or `None` when any loaded shard's tally has not been derived yet.
+    ///
+    /// The tally counts what the bucket index holds; the walk reads the serving maps plus retained
+    /// removal rows. These representations have not been shown equal on every model, so it is only for a caller that
+    /// cannot destroy on the strength of it: a purge whose quarantine is too young to age out can only
+    /// restore, and a name this set misses delays a restore rather than losing a slab.
+    pub(crate) fn live_block_slab_ids_all_shards_from_tally(&self) -> Option<Vec<u64>> {
+        self.shards.with_all_states(|shards| {
+            let mut ids = std::collections::BTreeSet::new();
+            for shard in shards.values() {
+                let tally = &shard.bucket_index.block_slab_live;
+                if !tally.is_ready() {
+                    return None;
+                }
+                ids.extend(tally.iter().map(|(block_slab_id, _)| block_slab_id));
+            }
+            for pinned in self.unpublished_compaction_slabs
+                .read().expect("unpublished compaction lock poisoned").values()
+            {
+                ids.extend(pinned.iter().copied());
+            }
+            Some(ids.into_iter().collect())
+        })
     }
 
 /// How far a round may walk to fill its window.
@@ -1030,290 +1279,321 @@ fn expiry_scan_budget(limit: usize) -> usize {
         &self,
         request: ShardExpirySweepRequest,
     ) -> Result<ShardExpirySweepReport, Status> {
-        let mut shards = self.shards_write_marked();
-        // Started AFTER the guard is acquired, so this is the HOLD and not the wait for it.
-        let guard_held = std::time::Instant::now();
-        let Some(shard) = shards.get_mut(&request.shard_id) else {
-            return Err(Status::error("shard_not_loaded", "shard is not loaded"));
-        };
-        let now = now_ms();
-        // Read each window from where its cursor left off. Asking about every deadline to find
-        // a window of sixteen made a round cost the size of the whole set, on every cycle.
-        let hot_limit = request.max_hot_buckets_per_round;
-        let cold_limit = request.max_cold_buckets_per_round;
-        let scan_budget = Self::expiry_scan_budget(hot_limit.max(cold_limit));
-        // Read the DUE keys, not a window of the keyspace that might contain some.
-        //
-        // These windows used to walk `expires_at_ms` in KEY order from a cursor, testing each
-        // deadline as they went, so a key that was not due was still walked and charged against
-        // the budget. That made time-to-expire a function of the keyspace: measured at
-        // keyspace/scan_budget rounds, with ten expired keys behind 10,000 live ones surviving
-        // more than sixty rounds.
-        //
-        // `expiry_by_deadline` orders the same deadlines by deadline, so the due keys are a
-        // PREFIX and the walk stops at the first one in the future. The cursors are no longer
-        // needed for correctness -- a due key is at the front, not somewhere ahead of a cursor --
-        // and the request/report fields are kept so the wire format does not change.
-        let phase = std::time::Instant::now();
-        crate::engine::ensure_expiry_order(shard);
-        let hot_selected =
-            crate::engine::due_window(shard, now, hot_limit, scan_budget, |key| {
-                record_exists(shard, key)
-            });
-        let cold_selected =
-            crate::engine::due_window(shard, now, cold_limit, scan_budget, |key| {
-                !record_exists(shard, key)
-            });
-        EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.select, phase);
-        let next_hot_cursor: Option<String> = None;
-        let next_cold_cursor: Option<String> = None;
-        let mut expired_records_removed = 0;
-        let mut skipped_records = 0usize;
-        let mut loaded_for_expire = 0usize;
-        let mut expired_keys: Vec<String> = Vec::new();
-        let mut pending_index_flush: Option<ExpiryIndexCheckpoint> = None;
-        for (key, expires_at) in hot_selected.iter() {
-            if *expires_at <= now {
-                let phase = std::time::Instant::now();
-                let removed = delete_record(shard, key);
-                EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.delete, phase);
-                if removed {
-                    expired_records_removed += 1;
-                    expired_keys.push(key.clone());
-                }
-            } else {
-                skipped_records = skipped_records.saturating_add(1);
-            }
+        self.sweep_expired_records_with_budget_mode(request, false)
+    }
+
+    /// Maintenance budgets disable a residency class at zero; explicit sweeps remain unbounded.
+    pub(crate) fn sweep_expired_records_for_maintenance(
+        &self,
+        request: ShardExpirySweepRequest,
+    ) -> Result<ShardExpirySweepReport, Status> {
+        self.sweep_expired_records_with_budget_mode(request, true)
+    }
+
+    fn sweep_expired_records_with_budget_mode(
+        &self,
+        request: ShardExpirySweepRequest,
+        zero_disables: bool,
+    ) -> Result<ShardExpirySweepReport, Status> {
+        let shard_id = request.shard_id;
+        let outcome = self.sweep_expired_records_with_request_uncounted(request, zero_disables);
+        if let Err(status) = &outcome {
+            // The runtime drops this error and moves to the next shard, so without a count a
+            // sweep that fails every tick is indistinguishable from one with nothing due.
+            self.expiry_sweep_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                shard_id,
+                error = %status.message,
+                "expiry sweep failed",
+            );
         }
-        for (key, expires_at) in cold_selected.iter() {
-            if *expires_at <= now {
-                if request.load_cold_buckets {
-                    loaded_for_expire = loaded_for_expire.saturating_add(1);
+        outcome
+    }
+
+    fn sweep_expired_records_with_request_uncounted(
+        &self,
+        request: ShardExpirySweepRequest,
+        zero_disables: bool,
+    ) -> Result<ShardExpirySweepReport, Status> {
+        if zero_disables && request.max_hot_buckets_per_round == 0
+            && request.max_cold_buckets_per_round == 0
+        {
+            if self.shards.handle(request.shard_id).is_none() {
+                return Err(Status::error("shard_not_loaded", "shard is not loaded"));
+            }
+            return Ok(ShardExpirySweepReport {
+                shard_id: request.shard_id,
+                load_on_expire_only_when_needed: true,
+                ..ShardExpirySweepReport::default()
+            });
+        }
+        let (report, pending_index_flush) = self.shards.with_state_mut(request.shard_id, |shard| {
+            // Started AFTER the guard is acquired, so this is the HOLD and not the wait for it.
+            let guard_held = std::time::Instant::now();
+            let Some(shard) = shard else {
+                return Err(Status::error("shard_not_loaded", "shard is not loaded"));
+            };
+            let now = now_ms();
+            let hot_limit = request.max_hot_buckets_per_round;
+            let cold_limit = request.max_cold_buckets_per_round;
+            let scan_budget = Self::expiry_scan_budget(hot_limit.max(cold_limit));
+            let phase = std::time::Instant::now();
+            crate::engine::ensure_expiry_order(shard);
+            let select = |class: usize, limit, hot| {
+                let keep = |key: &str| expiry_record_is_hot(shard, key) == hot;
+                if !zero_disables {
+                    return (crate::engine::due_window(shard, now, limit, scan_budget, keep), None);
+                }
+                if limit == 0 {
+                    return (Vec::new(), None);
+                }
+                crate::engine::due_window_after(
+                    shard, now, limit, Self::expiry_scan_budget(limit),
+                    shard.expiry_scan_positions[class].as_ref(), keep,
+                )
+            };
+            let (hot_selected, next_hot) = select(0, hot_limit, true);
+            let (cold_selected, next_cold) = select(1, cold_limit, false);
+            EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.select, phase);
+            let mut expired_records_removed = 0;
+            let mut skipped_records = 0usize;
+            // Both paths delete from retained metadata; neither reloads payloads or bucket indexes.
+            let loaded_for_expire = 0usize;
+            let mut expired_keys: Vec<String> = Vec::new();
+            let mut deletions = Vec::new();
+            let mut pending_index_flush: Option<ExpiryIndexCheckpoint> = None;
+            for (key, expires_at) in hot_selected.iter() {
+                if *expires_at <= now {
                     let phase = std::time::Instant::now();
-                    let removed = delete_record(shard, key);
+                    let removed = super::maintenance_log::MaintenanceDeletion::capture_exact(shard, key);
                     EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.delete, phase);
-                    if removed {
+                    if let Some(deletion) = removed {
+                        deletions.push(deletion);
                         expired_records_removed += 1;
                         expired_keys.push(key.clone());
-                    } else {
-                        crate::engine::clear_expiry(shard, key);
                     }
                 } else {
                     skipped_records = skipped_records.saturating_add(1);
                 }
-            } else {
-                skipped_records = skipped_records.saturating_add(1);
             }
-        }
-        // ONE PASS OVER THE RECORD CACHE FOR THE WHOLE ROUND, and STILL INSIDE THIS GUARD.
-        //
-        // This was `invalidate_record_all` per expired key, in both loops above. Each of those
-        // makes two `MultiLayerCache::invalidate_record` calls, and each of THOSE chains the key
-        // sets of all three cache tiers and filters them -- so a round expiring N keys stepped
-        // over the whole cache 2N times, inside the one guard that excludes every reader and
-        // every writer on the shard.
-        //
-        // MEASURED ON THIS PATH, not inherited from the sibling one.
-        // `what_an_expiry_rounds_cache_sweep_walks_cold_and_warm` on the per-key shape:
-        // 704,548 cache-entry visits for a 250-key round on a warm 500-object store and
-        // 44,134,298 for a 2,000-key round on a warm 4,000-object store -- 2,818 and 22,067 PER
-        // EXPIRED KEY. The per-key figure moves 7.83x over an eightfold corpus, because each key
-        // walks two whole cache lengths: the cost of expiring one key is a property of the STORE,
-        // not of the round.
-        //
-        // The swept namespaces do not vary by key, so the walk does not have to be repeated:
-        // `invalidate_records_all_batched` lists the shard's cache ONCE and tests each entry
-        // against this round's expired-key set. It removes exactly the same entries --
-        // `one_expiry_pass_walks_the_cache_once_instead_of_twice_per_expired_key` proves that as a
-        // whole-listing set equality against the per-key arm on matched fixtures, and asserts that
-        // a key the round did NOT expire keeps exactly the entry count it had.
-        //
-        // NOT DEFERRED PAST THE GUARD, and that door stays closed. `cached_response` is
-        // cache-first and a record `CacheKey` carries no generation, sequence or version stamp, so
-        // a reader in the window is answered with a value the shard has already deleted. The pass
-        // moved; the guard did not.
-        // `a_key_the_expiry_round_has_removed_is_never_still_answered_out_of_the_cache` is what
-        // holds that, and it is the only test in the suite that does.
-        {
-            let phase = std::time::Instant::now();
-            invalidate_records_all_batched(
-                &self.cache,
-                request.shard_id,
-                &expired_keys,
-                &CACHE_SWEEP_COUNTS,
-            );
-            EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.invalidate, phase);
-        }
-        if expired_records_removed > 0 {
-            // Expiry IS a logged,
-            // replicated delete. Emit a WAL tombstone per expired key -- buffered and
-            // unfsynced, mirroring the fire-and-forget commit -- so followers and WAL
-            // replay observe the deletion instead of relying on each node running its own
-            // sweep with its own clock/enable_expire. Then anchor the served snapshot past
-            // the tombstones so a restart does not resurrect the key by replaying the
-            // earlier SET/EXPIRE records.
-            if !replaying_wal() {
-                // ONE mirror lookup for the whole run, taken before the loop.
-                //
-                // The per-key form takes the mirror lock and bumps an Arc refcount for every
-                // tombstone, and this loop runs inside the shard-table WRITE guard -- the one
-                // lock that excludes every reader and writer on the shard -- so a round removing
-                // N keys took N of them in the worst place to take a lock. One lookup also gives
-                // the whole run ONE destination, where a sink swapped mid-loop would split a
-                // single round's tombstones across two mirrors and leave neither complete.
-                let phase = std::time::Instant::now();
-                let mirror = self.maintenance_mirror_sink();
-                for key in &expired_keys {
-                    let command = Command::CommonDelete { key: key.clone() };
-                    let appended = self
-                        .wal_store
-                        .append_with_sync(request.shard_id, command.clone(), false);
-                    // An expiry is a real deletion, so it has to reach every log that a
-                    // successor might replay -- not only this node's.
-                    if appended.is_ok() {
-                        if let Some(sink) = mirror.as_ref() {
-                            sink.record_write(request.shard_id, &command);
+            for (key, expires_at) in cold_selected.iter() {
+                if *expires_at <= now {
+                    if request.load_cold_buckets {
+                        let phase = std::time::Instant::now();
+                        let removed = super::maintenance_log::MaintenanceDeletion::capture_exact(shard, key);
+                        EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.delete, phase);
+                        if let Some(deletion) = removed {
+                            deletions.push(deletion);
+                            expired_records_removed += 1;
+                            expired_keys.push(key.clone());
+                        } else {
+                            crate::engine::clear_expiry(shard, key);
                         }
+                    } else {
+                        skipped_records = skipped_records.saturating_add(1);
+                    }
+                } else {
+                    skipped_records = skipped_records.saturating_add(1);
+                }
+            }
+            // ONE PASS OVER THE RECORD CACHE FOR THE WHOLE ROUND, and STILL INSIDE THIS GUARD.
+            //
+            // This was `invalidate_record_all` per expired key, in both loops above. Each of those
+            // makes two `MultiLayerCache::invalidate_record` calls, and each of THOSE chains the key
+            // sets of all three cache tiers and filters them -- so a round expiring N keys stepped
+            // over the whole cache 2N times, inside the one guard that excludes every reader and
+            // every writer on the shard.
+            //
+            // MEASURED ON THIS PATH, not inherited from the sibling one.
+            // `what_an_expiry_rounds_cache_sweep_walks_cold_and_warm` on the per-key shape:
+            // 704,548 cache-entry visits for a 250-key round on a warm 500-object store and
+            // 44,134,298 for a 2,000-key round on a warm 4,000-object store -- 2,818 and 22,067 PER
+            // EXPIRED KEY. The per-key figure moves 7.83x over an eightfold corpus, because each key
+            // walks two whole cache lengths: the cost of expiring one key is a property of the STORE,
+            // not of the round.
+            //
+            // The swept namespaces do not vary by key, so the walk does not have to be repeated:
+            // `invalidate_records_all_batched` lists the shard's cache ONCE and tests each entry
+            // against this round's expired-key set. It removes exactly the same entries --
+            // `one_expiry_pass_walks_the_cache_once_instead_of_twice_per_expired_key` proves that as a
+            // whole-listing set equality against the per-key arm on matched fixtures, and asserts that
+            // a key the round did NOT expire keeps exactly the entry count it had.
+            //
+            // NOT DEFERRED PAST THE GUARD, and that door stays closed. `cached_response` is
+            // cache-first and a record `CacheKey` carries no generation, sequence or version stamp, so
+            // a reader in the window is answered with a value the shard has already deleted. The pass
+            // moved; the guard did not.
+            // `a_key_the_expiry_round_has_removed_is_never_still_answered_out_of_the_cache` is what
+            // holds that, and it is the only test in the suite that does.
+            {
+                let phase = std::time::Instant::now();
+                invalidate_records_all_batched(
+                    &self.cache,
+                    request.shard_id,
+                    &expired_keys,
+                    &CACHE_SWEEP_COUNTS,
+                );
+                EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.invalidate, phase);
+            }
+            if expired_records_removed > 0 {
+                // Capture the logged deletion set before applying it. Absent family names have no
+                // tombstone to describe and must not inflate checkpoint sorting or state capture.
+                let phase = std::time::Instant::now();
+                let delta_keys: Vec<String> = deletions
+                    .iter()
+                    .flat_map(|deletion| deletion.records().iter().cloned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.checkpoint, phase);
+                // Expiry IS a logged,
+                // replicated delete. Batch exact-record tombstones into buffered, unfsynced
+                // WAL frames, preserving the fire-and-forget commit, so followers and WAL
+                // replay observe the deletion instead of relying on each node running its own
+                // sweep with its own clock/enable_expire. Then anchor the served snapshot past
+                // the tombstones so a restart does not resurrect the key by replaying the
+                // earlier SET/EXPIRE records.
+                if !replaying_wal() {
+                    // ONE mirror lookup for the whole run, taken before the loop.
+                    //
+                    // The per-key form takes the mirror lock and bumps an Arc refcount for every
+                    // tombstone, and this loop runs inside the shard-table WRITE guard -- the one
+                    // lock that excludes every reader and writer on the shard -- so a round removing
+                    // N keys took N of them in the worst place to take a lock. One lookup also gives
+                    // the whole run ONE destination, where a sink swapped mid-loop would split a
+                    // single round's tombstones across two mirrors and leave neither complete.
+                    let phase = std::time::Instant::now();
+                    let result = self.append_maintenance_deletions(request.shard_id, shard, deletions, || {});
+                    EXPIRY_GUARD_NANOS.delete.fetch_add(result.apply_ns, std::sync::atomic::Ordering::Relaxed);
+                    EXPIRY_GUARD_NANOS.wal_append.fetch_add(
+                        (phase.elapsed().as_nanos() as u64).saturating_sub(result.apply_ns),
+                        std::sync::atomic::Ordering::Relaxed);
+                    if let Some(error) = result.error { return Err(error); }
+                    expired_records_removed = result.removed_keys;
+                } else {
+                    let phase = std::time::Instant::now();
+                    expired_records_removed = 0;
+                    for deletion in deletions {
+                        let mut removed = false;
+                        for record in deletion.records() { removed |= delete_record_exact(shard, record); }
+                        expired_records_removed += usize::from(removed);
+                    }
+                    EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.delete, phase);
+                }
+                let phase = std::time::Instant::now();
+                // The selected delta is admitted under the same owner as its WAL
+                // tombstones. A later write must not publish its Index anchor before
+                // these deletions. The grouped path queues the bounded delta.
+                shard.index_format_version = super::SHARD_INDEX_FORMAT_VERSION;
+                // WHAT THE ROUND WRITES IS WHAT THE ROUND CHANGED.
+                //
+                // This used to clone the whole shard and hand it to an encode of the ENTIRE served
+                // index. The round's own work is bounded -- `due_window` looks at the due set, ten
+                // records whether the shard holds two thousand live keys or a hundred thousand --
+                // but the checkpoint that followed it was not: measured, ten due keys cost 109 ms at
+                // 2,000 live and 922 ms at 20,000, the same ten records looked at both times. The
+                // cost tracked LIVE KEYS. Moving that encode off the write guard (#1620) changed who
+                // waited for it, not how much of it there was.
+                //
+                // The index log already carries the record shape this wants: a DELTA naming the keys
+                // a write touched, which `fold_index_log_deltas` folds onto the base on load. The
+                // ordinary delete path has written exactly this shape for every `CommonDelete` it
+                // applies; expiry IS a logged delete, so it writes the same one. Each expired key
+                // contributes one key-state blob carrying NO map fields, which the fold reads as "this
+                // key is in none of these maps" -- a tombstone in all thirteen, `expires_at_ms`
+                // included -- and `delta_record_covered_keys` reads the covered set from those blobs,
+                // so the block wipe reaches the keys even though they contribute no block items.
+                //
+                // The record carries the exact applied sequence after the tombstones.
+                // The WAL-cut recheck at admission refuses a stale capture.
+                pending_index_flush = shard.checkpoint_wal_sequence().map(|_| {
+                    if self
+                        .expiry_index_flush_whole
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        ExpiryIndexCheckpoint::Whole(Box::new(shard.clone()))
+                    } else {
+                        // Existing related records are already included in the captured deletion
+                        // groups. Use that exact set rather than generating absent family names.
+                        ExpiryIndexCheckpoint::Delta(Box::new(ExpiryIndexDelta {
+                            // NO BLOCK ITEMS, and that is the whole content of the record's block half.
+                            //
+                            // `mark_bucket_index_object_deleted` has already run for each of these
+                            // keys, and it retains every block carrying the key OUT of every bucket
+                            // that holds one -- the buckets come from `object_block_refs` across every
+                            // model kind, or from the whole bucket map when the lookup is not
+                            // established. So by the time this record is built there is no block left
+                            // to describe, and an empty item list against a covered key is exactly
+                            // how the fold spells a removal: `fold_delta_block_items` wipes every page
+                            // of every covered key and then restores the items carried, which is
+                            // none.
+                            //
+                            // This was `collect_command_index_items_for`, collecting rather than
+                            // asserting -- and it cost: that helper walks the ENTIRE block index of
+                            // every bucket the keys hash into, so a round clearing 8,000 due keys
+                            // walked a large part of the shard to build a list that is empty by
+                            // construction. Measured, it took the per-key cost of a round from
+                            // linear in the due set to 3.11x between 1,000 and 8,000 due keys.
+                            //
+                            // The invariant is not assumed silently: `the_expiry_delta_names_what_
+                            // the_round_removed_and_anchors_no_further` asserts the record carries no
+                            // items, so a delete that starts leaving blocks behind fails there rather
+                            // than quietly wiping them on the next fold.
+                            items: Vec::new(),
+                            key_states: super::capture_key_states(shard, &delta_keys),
+                            applied_wal_sequence: shard.applied_wal_sequence,
+                        }))
+                    }
+                });
+                EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.checkpoint, phase);
+            }
+            // An append error leaves the previous positions intact so unlogged work can retry.
+            // Policy-disabled cold scans still report skipped work, without advancing cold expiry.
+            if zero_disables {
+                shard.expiry_scan_positions[0] = next_hot;
+                shard.expiry_scan_positions[1] = if request.load_cold_buckets { next_cold } else { None };
+            }
+            // Admit deltas before releasing the owner. The whole-image measurement
+            // still has a guarded control and a separate detached arm.
+            if matches!(&pending_index_flush, Some(ExpiryIndexCheckpoint::Delta(_)))
+                || self.expiry_index_flush_under_lock.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                if let Some(checkpoint) = pending_index_flush.take() {
+                    if let Err(error) = self.flush_expiry_index(request.shard_id, checkpoint) {
+                        if error.code == "expire_index_admission_failed" {
+                            // The WAL tombstones are already applied. Keep the
+                            // last recoverable Index anchor until replay fills the
+                            // missing delta. Returning the error alone cannot do this.
+                            shard.wal_apply_discontinuous = true;
+                        }
+                        return Err(error);
                     }
                 }
-                EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.wal_append, phase);
-                // Anchor off the O(1) CACHED last sequence, not `stats()` -- the same change, for
-                // the same reason, as the `delete_drop` round's anchor in
-                // `storage_lifecycle_methods.rs`. `stats()` takes a full-file rescan plus a walk
-                // of every sealed piece, and it was taking them under this write guard, right
-                // after this sweep's own appends. The write path reads the cached value under
-                // flat append; both logged-deletion paths now do too, so neither is the copy
-                // that kept the cost.
-                shard.applied_wal_sequence = Some(if self.wal_store.flat_append() {
-                    self.wal_store.cached_last_sequence(request.shard_id)
-                } else {
-                    self.wal_store.stats(request.shard_id).last_sequence
-                });
             }
-            let phase = std::time::Instant::now();
-            // The checkpoint is BUILT under this lock and WRITTEN after it drops. The lock is
-            // needed for the deletes and for anchoring `applied_wal_sequence`; it is not needed
-            // for the write, and the write used to be the expensive part of the round -- the
-            // shard's whole index through serde and then zstd, then two file writes, all of it
-            // scaling with the STORE while the round's own work is bounded by
-            // `expiry_scan_budget`. Moving it out came first; making it proportional to the
-            // round came second, and both are still claims worth holding, so both have arms in
-            // `the_expiry_sweep_flush_waits_for_the_write_guard_to_drop`.
-            //
-            // WHY THIS ONE IS SAFE TO MOVE AND THE COMPACTOR'S IS NOT. Between the guard
-            // dropping and the write landing there is a window in which this checkpoint is
-            // stale: a concurrent writer can publish a newer one that this then follows, and a
-            // concurrent storage cycle can see pages these deletes freed, call their slabs
-            // stale and reclaim them while the durable index still names them. Both are
-            // recoverable HERE and only here, because an expiry IS a logged delete: every key
-            // above emitted a `CommonDelete` to the WAL before this point, so a checkpoint that
-            // lands stale (or never lands at all) leaves an anchor BEHIND the tombstones, and
-            // replay re-derives exactly the deletions it describes. Landing behind a newer
-            // checkpoint rewinds the anchor, which holds more log than needed and never less.
-            // Compaction's relocations are in no log -- see the note at its own flush.
-            shard.index_format_version = super::SHARD_INDEX_FORMAT_VERSION;
-            // WHAT THE ROUND WRITES IS WHAT THE ROUND CHANGED.
-            //
-            // This used to clone the whole shard and hand it to an encode of the ENTIRE served
-            // index. The round's own work is bounded -- `due_window` looks at the due set, ten
-            // records whether the shard holds two thousand live keys or a hundred thousand --
-            // but the checkpoint that followed it was not: measured, ten due keys cost 109 ms at
-            // 2,000 live and 922 ms at 20,000, the same ten records looked at both times. The
-            // cost tracked LIVE KEYS. Moving that encode off the write guard (#1620) changed who
-            // waited for it, not how much of it there was.
-            //
-            // The index log already carries the record shape this wants: a DELTA naming the keys
-            // a write touched, which `fold_index_log_deltas` folds onto the base on load. The
-            // ordinary delete path has written exactly this shape for every `CommonDelete` it
-            // applies; expiry IS a logged delete, so it writes the same one. Each expired key
-            // contributes one key-state blob carrying NO map fields, which the fold reads as "this
-            // key is in none of these maps" -- a tombstone in all thirteen, `expires_at_ms`
-            // included -- and `delta_record_covered_keys` reads the covered set from those blobs,
-            // so the page wipe reaches the keys even though they contribute no page items.
-            //
-            // SAFETY, AND IT IS THE SAME ARGUMENT #1620 MADE. The anchor must never move AHEAD of
-            // the tombstones. The delta carries `applied_wal_sequence` -- the sequence anchored
-            // just above, after every `CommonDelete` this round appended -- so the anchor and the
-            // description of the deletions move TOGETHER in one record: a reader that folds the
-            // anchor has folded the deletions. A delta that lands late or never leaves the anchor
-            // BEHIND the tombstones, and WAL replay re-derives exactly these deletions. Neither
-            // direction can leave a key resurrected.
-            pending_index_flush = Some(
-                if self
-                    .expiry_index_flush_whole
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    ExpiryIndexCheckpoint::Whole(Box::new(shard.clone()))
-                } else {
-                    // `delete_record` removed each expired key AND every record key associated
-                    // with it (the control-state families), so the delta has to cover the same
-                    // set or the fold would restore what the round deleted.
-                    let delta_keys: Vec<String> = expired_keys
-                        .iter()
-                        .flat_map(|key| super::associated_record_keys(key))
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    ExpiryIndexCheckpoint::Delta(Box::new(ExpiryIndexDelta {
-                        // NO PAGE ITEMS, and that is the whole content of the record's page half.
-                        //
-                        // `mark_bucket_index_object_deleted` has already run for each of these
-                        // keys, and it retains every page carrying the key OUT of every bucket
-                        // that holds one -- the buckets come from `object_block_refs` across every
-                        // model kind, or from the whole bucket map when the lookup is not
-                        // established. So by the time this record is built there is no page left
-                        // to describe, and an empty item list against a covered key is exactly
-                        // how the fold spells a removal: `fold_delta_block_items` wipes every page
-                        // of every covered key and then restores the items carried, which is
-                        // none.
-                        //
-                        // This was `collect_command_index_items_for`, collecting rather than
-                        // asserting -- and it cost: that helper walks the ENTIRE page index of
-                        // every bucket the keys hash into, so a round clearing 8,000 due keys
-                        // walked a large part of the shard to build a list that is empty by
-                        // construction. Measured, it took the per-key cost of a round from
-                        // linear in the due set to 3.11x between 1,000 and 8,000 due keys.
-                        //
-                        // The invariant is not assumed silently: `the_expiry_delta_names_what_
-                        // the_round_removed_and_anchors_no_further` asserts the record carries no
-                        // items, so a delete that starts leaving pages behind fails there rather
-                        // than quietly wiping them on the next fold.
-                        items: Vec::new(),
-                        key_states: super::capture_key_states(shard, &delta_keys),
-                        applied_wal_sequence: shard.applied_wal_sequence,
-                    }))
-                },
-            );
-            EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.checkpoint, phase);
+            EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.total, guard_held);
+            let report = ShardExpirySweepReport {
+                shard_id: request.shard_id,
+                expired_records_removed,
+                hot_buckets_scanned: hot_selected.len(),
+                cold_buckets_scanned: cold_selected.len(),
+                scanned_records: hot_selected.len().saturating_add(cold_selected.len()),
+                skipped_records,
+                loaded_for_expire,
+                round_limit: hot_limit.saturating_add(cold_limit),
+                load_on_expire_only_when_needed: true,
+            };
+            Ok((report, pending_index_flush))
+        })?;
+        #[cfg(test)]
+        if let Some((arrived, resume)) = AFTER_EXPIRY_CAPTURE.with(|pause| pause.borrow_mut().take()) {
+            arrived.send(()).unwrap();
+            resume.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         }
-        // The control arm of `the_expiry_sweep_flush_waits_for_the_write_guard_to_drop` keeps the
-        // flush inside the region, so the guard has a positive control to compare against.
-        if self
-            .expiry_index_flush_under_lock
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            if let Some(checkpoint) = pending_index_flush.take() {
-                self.flush_expiry_index(request.shard_id, checkpoint)?;
-            }
-        }
-        EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.total, guard_held);
-        drop(shards);
         if let Some(checkpoint) = pending_index_flush {
             self.flush_expiry_index(request.shard_id, checkpoint)?;
         }
-        Ok(ShardExpirySweepReport {
-            shard_id: request.shard_id,
-            expired_records_removed,
-            hot_buckets_scanned: hot_selected.len(),
-            cold_buckets_scanned: cold_selected.len(),
-            scanned_records: hot_selected.len().saturating_add(cold_selected.len()),
-            skipped_records,
-            loaded_for_expire,
-            next_hot_cursor,
-            next_cold_cursor,
-            round_limit: hot_limit.saturating_add(cold_limit),
-            load_on_expire_only_when_needed: true,
-        })
+        Ok(report)
     }
 
     /// Write the expiry sweep's served-index checkpoint.
@@ -1333,20 +1613,18 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 // stated at the call site: the WAL tombstones are already appended, so a lost
                 // delta tail leaves the anchor behind them and replay re-derives the deletions.
                 let durable = !super::raft_applying() && !super::wal_single_barrier();
-                let _ = self.index_log_store.append_delta(
-                    shard_id,
-                    delta.items,
-                    delta.key_states,
-                    delta.applied_wal_sequence,
-                    None,
-                    // NOT an upsert. An upsert record replaces each item's own predecessor and
-                    // leaves everything else for the key in place, which for a round whose items
-                    // are empty would remove nothing at all. The snapshot shape wipes every page
-                    // of every covered key and restores only the items carried, which is what
-                    // makes an empty item list a deletion.
-                    false,
-                    durable,
-                );
+                // A deletion delta replaces each covered key with the captured state.
+                // Expiry while replaying may have no logged deletion to bind.
+                if let Some(cut) = delta.applied_wal_sequence.filter(|_| !replaying_wal()) {
+                    self.index_log_store.append_expiry_delta(
+                        shard_id, delta.items, delta.key_states, cut, durable, Some(&self.wal_store),
+                    ).map_err(|error| Status::error("expire_index_admission_failed", error.to_string()))?;
+                } else {
+                    let _ = self.index_log_store.append_delta(
+                        shard_id, delta.items, delta.key_states, delta.applied_wal_sequence,
+                        None, false, durable,
+                    );
+                }
                 Ok(())
             }
             ExpiryIndexCheckpoint::Whole(snapshot) => {
@@ -1361,6 +1639,31 @@ fn expiry_scan_budget(limit: usize) -> usize {
         }
     }
 
+    /// How many keys across the loaded shards carry a deadline that has already passed and have
+    /// not been removed yet.
+    ///
+    /// The expire stage is bounded per round, so this is the backlog: zero when expiry keeps up,
+    /// growing when deadlines pass faster than rounds remove them. It walks the due prefix of each
+    /// shard's deadline view under the read guard, so it costs the number of overdue keys, which is
+    /// the very number it reports; it is meant for a metrics scrape, not a hot path.
+    pub fn expiry_overdue_keys(&self) -> u64 {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let now = now_ms();
+        let first_future = (now.saturating_add(1), std::sync::Arc::<str>::from(""));
+        self.shards.with_all_states(|shards| {
+            shards
+                .values()
+                .map(|shard| {
+                    shard
+                        .expiry_by_deadline
+                        .range((Unbounded, Excluded(first_future.clone())))
+                        .count() as u64
+                })
+                .sum()
+        })
+    }
+
+    /// Test-only: sweeps every loaded shard, unbounded.
     pub fn sweep_all_expired_records(&self) -> Vec<ShardExpirySweepReport> {
         self.loaded_shard_ids()
             .into_iter()
@@ -1396,14 +1699,15 @@ fn expiry_scan_budget(limit: usize) -> usize {
         shard_id: ShardId,
         reclaim_candidates: &[StorageReclaimCandidate],
     ) -> ShardCompactionRelocationHint {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let Some(shard) = shards.get(&shard_id) else {
-            return ShardCompactionRelocationHint {
-                shard_id,
-                ..ShardCompactionRelocationHint::default()
+        self.shards.with_state(shard_id, |shard| {
+            let Some(shard) = shard else {
+                return ShardCompactionRelocationHint {
+                    shard_id,
+                    ..ShardCompactionRelocationHint::default()
+                };
             };
-        };
-        compaction_relocation_hint_per_object(shard_id, shard, reclaim_candidates)
+            compaction_relocation_hint_per_object(shard_id, shard, reclaim_candidates)
+        })
     }
 
     pub fn compact_shard_blocks(&self, shard_id: ShardId) -> Result<ShardCompactionReport, Status> {
@@ -1414,20 +1718,20 @@ fn expiry_scan_budget(limit: usize) -> usize {
         )
     }
 
-    /// Compact, relocating ONLY the pages that sit on `drain_block_slab_ids`.
+    /// Compact, relocating ONLY the blocks that sit on `drain_block_slab_ids`.
     ///
     /// This is what the PERIODIC loop issues, and it is the round the relocation hint describes.
-    /// `compact_shard_blocks` above relocates every live page, which is what a direct
+    /// `compact_shard_blocks` above relocates every live block, which is what a direct
     /// instruction has always meant -- but for the loop that is far more work than the result
     /// needs. A relocation recovers space only for the slab it VACATES:
-    /// `compact_block_addresses` copies a page's bytes verbatim and appends them elsewhere, so
-    /// a page moved off a slab with no dead space comes out byte for byte what it went in as, on
+    /// `compact_block_addresses` copies a block's bytes verbatim and appends them elsewhere, so
+    /// a block moved off a slab with no dead space comes out byte for byte what it went in as, on
     /// a slab that is now the one carrying the dead space. The live bytes are unchanged and there
     /// is one more emptied slab for the collector to destroy.
     ///
     /// So a single overwritten record anywhere in the shard used to cost a rewrite of the WHOLE
     /// live set, spread over `live_page_refs / COMPACTION_ROUND_BLOCK_REFS` rounds of shard
-    /// write lock, to recover one page. Naming the drain set bounds the work by the size of the
+    /// write lock, to recover one block. Naming the drain set bounds the work by the size of the
     /// holed slabs instead of by the size of the store.
     ///
     /// The set costs no walk: `compaction_drain_block_slab_ids` reads it off the reclaim plan
@@ -1447,13 +1751,13 @@ fn expiry_scan_budget(limit: usize) -> usize {
         )
     }
 
-    /// Compact, relocating at most `budget_bytes` of pages this round.
+    /// Compact, relocating at most `budget_bytes` of blocks this round.
     ///
     /// The budget is a parameter and not only a constant so a test can force MANY rounds over a
-    /// handful of pages. A boundary that only appears once a store passes 256 MiB is a boundary
+    /// handful of blocks. A boundary that only appears once a store passes 256 MiB is a boundary
     /// no test would reach, and the rules that make a bounded round correct -- a round resumes
     /// onto the slab it was filling rather than rolling again, and rounds together still move
-    /// every page -- all live at that boundary.
+    /// every block -- all live at that boundary.
     /// Compact with a byte budget only, leaving the ref count unbounded.
     ///
     /// This is what the byte-budget probe measures and what every existing caller wants: adding
@@ -1466,6 +1770,83 @@ fn expiry_scan_budget(limit: usize) -> usize {
         self.compact_shard_blocks_with_budgets(shard_id, budget_bytes, usize::MAX)
     }
 
+    /// Hold the slabs the on-disk index may still name until a round publishes.
+    fn pin_unpublished_compaction(&self, shard_id: ShardId, pre_round_slabs: &BTreeSet<u64>) {
+        self.unpublished_compaction_slabs
+            .write().expect("unpublished compaction lock poisoned")
+            .entry(shard_id).or_default().extend(pre_round_slabs.iter().copied());
+    }
+
+    /// The block durability barrier, with a test seam in front of it.
+    fn compaction_barrier(&self) -> Result<(), crate::block_store::BlockStoreError> {
+        #[cfg(test)]
+        if FAIL_NEXT_BARRIER.with(|cell| cell.replace(false)) {
+            return Err(std::io::Error::other("injected barrier failure").into());
+        }
+        self.block_store.sync_durable()
+    }
+
+    fn clear_unpublished_compaction(&self, shard_id: ShardId) {
+        self.unpublished_compaction_slabs
+            .write().expect("unpublished compaction lock poisoned").remove(&shard_id);
+    }
+
+    // Called under the shard write guard, after the block durability barrier succeeds.
+    fn publish_compacted_container_index(
+        &self,
+        shard_id: ShardId,
+        shard: &mut ShardState,
+        stats: &CompactionRewriteStats,
+        target_block_slab_id: u64,
+    ) -> Result<Vec<u8>, Status> {
+        if shard.checkpoint_wal_sequence().is_none() {
+            return Err(Status::error("checkpoint_wal_apply_incomplete",
+                "cannot publish compacted state with an unapplied WAL prefix"));
+        }
+        let mut removed = Vec::new();
+        for (object_id, element_name) in &stats.retired_container_wal_blocks {
+            let key = super::block_in_wal::wal_resident_key(*object_id, Some(element_name));
+            if let Some(placement) = shard.wal_resident_blocks.remove(&key) {
+                removed.push((key, placement));
+            }
+        }
+        // Only the new slab passed this round's durability barrier. Unmoved
+        // objects may still need their WAL fallback, including after a failed read.
+        // WITH NO REGISTRATION THERE IS NOTHING TO RETIRE, and the walk of every live block that
+        // decides which are unreferenced is skipped: both functions below return nothing then.
+        let mut retirements = Vec::new();
+        if super::block_in_wal::has_registrations(&self.block_store, shard_id) {
+            let retained_objects =
+                retained_objects_outside_slab(shard, shard_id, target_block_slab_id);
+            retirements = super::block_in_wal::unreferenced_registrations(
+                &self.block_store, shard_id, &self.wal_store, &retained_objects,
+            );
+            retirements.extend(super::block_in_wal::unreferenced_physical_registrations(
+                &self.block_store, shard_id, &self.wal_store, shard, true,
+            ));
+        }
+        retirements.retain(|retirement| shard.wal_resident_blocks.get(&retirement.folded_key)
+            .is_some_and(|placement| placement.log_id == retirement.log_id
+                && placement.sequence == retirement.sequence));
+        for retirement in &retirements {
+            if let Some(placement) = shard.wal_resident_blocks.remove(&retirement.folded_key) {
+                removed.push((retirement.folded_key, placement));
+            }
+        }
+        let bytes = super::serialize_index_stamped(shard);
+        if let Err(err) = self.persist_index_bytes_durable(shard_id, &bytes) {
+            shard.wal_resident_blocks.extend(removed);
+            return Err(Status::error("block_compaction_failed", err.to_string()));
+        }
+        for (object_id, element_name) in &stats.retired_container_wal_blocks {
+            super::block_in_wal::deregister(
+                &self.block_store, shard_id, *object_id, Some(element_name),
+            );
+        }
+        super::block_in_wal::retire_unchanged_registrations(&self.block_store, shard_id, &retirements);
+        Ok(bytes)
+    }
+
     pub(crate) fn compact_shard_blocks_with_budgets(
         &self,
         shard_id: ShardId,
@@ -1475,129 +1856,51 @@ fn expiry_scan_budget(limit: usize) -> usize {
         self.compact_shard_blocks_relocating(shard_id, budget_bytes, budget_block_refs, None)
     }
 
-    /// The round itself. `drain_block_slab_ids` is `None` for "every live page" -- a
+    /// The round itself. `drain_block_slab_ids` is `None` for "every live block" -- a
     /// direct instruction -- and `Some` for "only the slabs named", which is what the
     /// periodic loop asks for. Everything else about a round is identical either way, so the two
     /// share one body and one set of rules about resuming, budgets and the write guard.
-    fn compact_shard_blocks_relocating(
+    pub(super) fn compact_shard_blocks_relocating(
         &self,
         shard_id: ShardId,
         budget_bytes: u64,
         budget_block_refs: usize,
         drain_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<ShardCompactionReport, Status> {
-        // CAPTURED BEFORE ANYTHING IS REWRITTEN, so a successful round can open the write-
-        // amplification window at this point and count its own relocation as the window's first
-        // writes. Reading it after the rewrite would open the window at 0 bytes and report 0.000x.
-        let bytes_written_before_relocation = self.block_store.stats().bytes_written;
-        let (start_routing_bucket, end_routing_bucket) = self
-            .infos
-            .read()
-            .expect("shard info lock poisoned")
-            .get(&shard_id)
-            .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
-            .unwrap_or((0, u32::MAX));
-        let mut shards = self.shards_write_marked();
-        let Some(shard) = shards.get_mut(&shard_id) else {
-            return Err(Status::error("shard_not_loaded", "shard is not loaded"));
-        };
-        // ONE walk for the preamble's live-page consumers.
-        //
-        // Before any budget is consulted, this stage builds several whole-shard reports, and each
-        // one called `collect_live_block_entries` for its own copy -- measured by
-        // `what_the_compaction_preamble_walks` as 5.0x the shard. All of them run under the same
-        // WRITE lock on an unchanged `&ShardState`, so every read and write on the shard queues
-        // behind the lot. Three of them take the same live-page set and now share one walk.
-        //
-        // `object_manager_runtime_report` (2.0x) and `collect_live_block_slab_ids` still walk on
-        // their own: the first needs `_from_entries` forms of two nested reports, and the second
-        // walks the model maps directly rather than the live-page set, so it is not the same walk
-        // and cannot share this one.
-        //
-        // Order is forced by the last consumer taking the Vec BY VALUE: the two that borrow go
-        // first, so nothing is cloned.
-        let entries = collect_live_block_entries(shard);
-        let ownership = validate_bucket_ownership_index_from_entries(
-            shard_id,
-            shard,
-            &entries,
-            start_routing_bucket,
-            end_routing_bucket,
-        );
-        if !ownership.mismatches.is_empty() {
-            return Err(Status::error(
-                "block_compaction_owner_mismatch",
-                format!(
-                    "refusing compaction because {} live page refs disagree with object/page/slot ownership",
-                    ownership.mismatches.len()
-                ),
-            ));
-        }
-        let before_slabs = collect_live_block_slab_ids(shard);
-        let before = compaction_utility_report_from_entries(&self.block_store, shard, &entries);
-        let model_layouts_before = compaction_model_layout_reports(&self.block_store, shard);
-        // Ordered so the ONE consumer that takes the Vec by value goes last. These are read-only
-        // reports over unchanged state, so the order among them carries no meaning beyond that.
-        let object_manager_before = object_manager_runtime_report_from_entries(
-            shard_id,
-            shard,
-            &entries,
-            start_routing_bucket,
-            end_routing_bucket,
-        );
-        let delete_marked_object_ids_before =
-            object_lifecycle_report_from_entries(shard_id, shard, entries, &BTreeSet::new(), |_| 0)
-                .delete_marked_object_ids;
-        let bucket_layout_transition_count_before = object_manager_before.layout_transition_count;
-        // Start a round, or continue the one a budget cut short.
-        //
-        // A round rolls a fresh slab and relocates live pages onto it. Rolling AGAIN while a
-        // round is unfinished would re-move everything the last round moved -- the pages it just
-        // relocated would no longer be on the newest slab -- so a bounded round would shuffle
-        // rather than progress. Continuing to fill the same slab is what makes each round move
-        // pages that have not moved yet.
-        let resumed = self
-            .compaction_rounds
-            .read()
-            .expect("compaction round lock poisoned")
-            .get(&shard_id)
-            .copied();
-        let (previous_block_slab_id, target_block_slab_id) = match resumed {
-            Some(round) => round,
-            None => {
-                let roll = self
-                    .block_store
-                    .roll_slab()
-                    .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
-                (roll.previous_block_slab_id, roll.new_block_slab_id)
-            }
-        };
-        let mut rewrite_stats = match drain_block_slab_ids {
-            Some(drain_block_slab_ids) => CompactionRewriteStats::for_drain_round(
-                target_block_slab_id,
-                budget_bytes,
-                budget_block_refs,
-                drain_block_slab_ids,
-            ),
-            None => CompactionRewriteStats::for_round(
-                target_block_slab_id,
-                budget_bytes,
-                budget_block_refs,
-            ),
-        };
+        self.compact_shard_blocks_relocating_inner(
+            shard_id, budget_bytes, budget_block_refs, drain_block_slab_ids, true,
+        )?.ok_or_else(|| Status::error("block_compaction_failed", "requested compaction report was not collected"))
+    }
 
-        // Relocate every model's live pages onto the freshly rolled slab. A mid-way failure
-        // (append ENOSPC / an unreadable torn page) is caught below so we can durably commit the
-        // consistent partial state instead of leaving the volatile index half-advanced but
-        // unpersisted -- see the `if let Err(err)` handler after this block for why.
-        let relocation_result: Result<(), Status> = (|| {
+    pub(crate) fn compact_shard_blocks_draining_background(
+        &self,
+        shard_id: ShardId,
+        drain_block_slab_ids: BTreeSet<u64>,
+    ) -> Result<(), Status> {
+        self.compact_shard_blocks_relocating_inner(
+            shard_id, COMPACTION_ROUND_BYTES, COMPACTION_ROUND_BLOCK_REFS,
+            Some(drain_block_slab_ids), false,
+        ).map(|_| ())
+    }
+
+    /// The arms that visit only the selected keys: strings and the four containers. Each
+    /// moves the blocks of one key at a time, so a caller can bound the work by naming fewer keys.
+    fn relocate_keyed_blocks(
+        &self,
+        shard_id: ShardId,
+        shard: &mut ShardState,
+        start_routing_bucket: u32,
+        end_routing_bucket: u32,
+        selected_keys: Option<&std::collections::HashSet<crate::engine::state::ModelKey>>,
+        rewrite_stats: &mut CompactionRewriteStats,
+    ) -> Result<(), Status> {
         // EVERY ARM PAIRS AN ADDRESS WITH ITS KEY'S BUCKET *AND* WITH THE KEY, and the arms that
         // iterated `values_mut()` iterate `iter_mut()` to get both. Nothing new is computed per
-        // PAGE: a bucket is one FNV-1a over the key, and the keyed arms compute it once per key for
-        // however many pages that key owns. The key is LENT rather than copied -- `Cow::Borrowed`
+        // BLOCK: a bucket is one FNV-1a over the key, and the keyed arms compute it once per key for
+        // however many blocks that key owns. The key is LENT rather than copied -- `Cow::Borrowed`
         // everywhere but the entity arm, which composes its key and so owns it -- and it is the same
         // string the bucket beside it was derived from, which is the property that matters: a read
-        // that named a different string would look for a page in a bucket nothing filed it under.
+        // that named a different string would look for a block in a bucket nothing filed it under.
         let bucket_of = |key: &str| {
             block_routing_bucket(key, start_routing_bucket, end_routing_bucket)
         };
@@ -1607,16 +1910,23 @@ fn expiry_scan_budget(limit: usize) -> usize {
         // the same helper over the same iterator shape, and written back through `set_address`.
         //
         // THE WRITE-BACK MUST GO THROUGH THE SETTER AND NOT BUILD A FRESH ROW. `set_address`
-        // rewrites the page word, the page size and the two page flags and touches nothing else,
+        // rewrites the block word, the block size and the two block flags and touches nothing else,
         // so the deadline, the model id and the dirty bit survive a relocation. A fresh row would
         // drop them, and would not fail today because those fields are still unfilled --
         // `compacting_a_record_keeps_everything_that_is_not_the_address` is the arm that says so.
         let mut staged: Vec<(crate::engine::state::ModelKey, crate::block_store::ElementEntry)> =
-            shard
+            match selected_keys {
+                Some(keys) => keys
+                    .iter()
+                    .filter_map(|key| shard.strings().get(&**key)
+                        .map(|slot| (std::sync::Arc::clone(key), slot.address())))
+                    .collect(),
+                None => shard
                 .strings()
                 .iter()
                 .map(|(key, slot)| (std::sync::Arc::clone(key), slot.address()))
-                .collect();
+                .collect(),
+            };
         compact_block_addresses(
             &self.block_store,
             &self.cache,
@@ -1625,7 +1935,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             staged
                 .iter_mut()
                 .map(|(key, address)| (bucket_of(key), std::borrow::Cow::Borrowed(&**key), address)),
-            &mut rewrite_stats,
+            rewrite_stats,
         )?;
         for (key, address) in &staged {
             if let Some(slot) = shard.strings_mut().get_mut(&**key) {
@@ -1633,19 +1943,19 @@ fn expiry_scan_budget(limit: usize) -> usize {
             }
         }
         // THE FOUR CONTAINER ARMS BATCH, and each hands over the element's KEY BYTES rather than
-        // its component: `container_blocks::component_from_element_key` renders the component from
+        // its element name: `container_blocks::element_name_from_element_key` renders the element name from
         // them, so the four inline renderings the write sites spell out are not copied here. That is
         // the second copy `read_block_bytes_for_compaction` documented as the reason these arms
         // could not name their elements at all, and it no longer has to exist.
         //
         // `iter_mut()` and not `values_mut()`, because the map's KEY is the element and it is what
-        // the frame has to carry -- and it is also what the read's component is rendered from, so
-        // these arms now name the page they read instead of asking for the whole of it.
+        // the frame has to carry -- and it is also what the read's element name is rendered from, so
+        // these arms now name the block they read instead of asking for the whole of it.
         //
         // THE OBJECT KEY GOES IN ONCE PER ARM rather than once per item. `compact_block_addresses`
         // pairs a key with every address because its string arm walks a map of many objects; each of
         // these four arms is already standing on exactly one, so it says so once.
-        for (key, mut addresses) in shard.hashes.element_values_mut() {
+        shard.bucket_index.hashes.try_visit_element_values_mut(selected_keys, |key, mut addresses| {
             let routing_bucket = bucket_of(key);
             compact_container_blocks_batched(
                 &self.block_store,
@@ -1654,15 +1964,15 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "hash",
                 key,
                 routing_bucket,
-                addresses.iter_mut().map(|(field, address)| ContainerElementRef {
-                    // A hash field's component IS the field name, so its key bytes are the name's.
-                    key: field.as_bytes().to_vec(),
+                addresses.iter_mut().map(|(field, address)| ContainerElementRef::bytes(
+                    // A hash field's element name IS the field name, so its key bytes are the name's.
+                    field.as_bytes(),
                     address,
-                }),
-                &mut rewrite_stats,
-            )?;
-        }
-        for (key, mut members) in shard.zsets.element_values_mut() {
+                )),
+                rewrite_stats,
+            )
+        })?;
+        shard.bucket_index.zsets.try_visit_element_values_mut(selected_keys, |key, mut members| {
             let routing_bucket = bucket_of(key);
             compact_container_blocks_batched(
                 &self.block_store,
@@ -1672,20 +1982,14 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 key,
                 routing_bucket,
                 members.iter_mut().map(|(member, entry)| {
-                    // The biased score big-endian, then the member: the two halves the component
+                    // The biased score big-endian, then the member: the two halves the element name
                     // spells as sixteen hex characters and then the member's hex.
-                    let mut element_key = Vec::with_capacity(8 + member.len());
-                    element_key.extend_from_slice(&entry.0.to_be_bytes());
-                    element_key.extend_from_slice(member);
-                    ContainerElementRef {
-                        key: element_key,
-                        address: &mut entry.1,
-                    }
+                    ContainerElementRef::prefixed(entry.0.to_be_bytes(), member, &mut entry.1)
                 }),
-                &mut rewrite_stats,
-            )?;
-        }
-        for (key, mut elements) in shard.lists.element_values_mut() {
+                rewrite_stats,
+            )
+        })?;
+        shard.bucket_index.lists.try_visit_element_values_mut(selected_keys, |key, mut elements| {
             let routing_bucket = bucket_of(key);
             compact_container_blocks_batched(
                 &self.block_store,
@@ -1694,19 +1998,18 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "list",
                 key,
                 routing_bucket,
-                elements.iter_mut().map(|(sequence, address)| ContainerElementRef {
+                elements.iter_mut().map(|(sequence, address)| ContainerElementRef::inline(
                     // The same two's-complement bias `ListPush` renders as sixteen hex characters,
                     // as the eight bytes underneath that rendering.
-                    key: (*sequence as u64)
+                    (*sequence as u64)
                         .wrapping_sub(i64::MIN as u64)
-                        .to_be_bytes()
-                        .to_vec(),
+                        .to_be_bytes(),
                     address,
-                }),
-                &mut rewrite_stats,
-            )?;
-        }
-        for (key, mut addresses) in shard.sets.element_values_mut() {
+                )),
+                rewrite_stats,
+            )
+        })?;
+        shard.bucket_index.sets.try_visit_element_values_mut(selected_keys, |key, mut addresses| {
             let routing_bucket = bucket_of(key);
             compact_container_blocks_batched(
                 &self.block_store,
@@ -1715,15 +2018,32 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "set",
                 key,
                 routing_bucket,
-                addresses.iter_mut().map(|(member, address)| ContainerElementRef {
-                    // A set member's component is `hex::encode(member)`, so the member IS the key.
-                    key: member.clone(),
+                addresses.iter_mut().map(|(member, address)| ContainerElementRef::bytes(
+                    // A set member's element name renders the member and nothing else, in whichever
+                    // spelling it was filed under, so the member IS the key.
+                    member,
                     address,
-                }),
-                &mut rewrite_stats,
-            )?;
-        }
-        for (key, series) in shard.features_mut().iter_mut() {
+                )),
+                rewrite_stats,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Features, control state and context objects, restricted to selected owners in a slice.
+    fn relocate_unkeyed_blocks(
+        &self,
+        shard_id: ShardId,
+        shard: &mut ShardState,
+        start_routing_bucket: u32,
+        end_routing_bucket: u32,
+        selected_keys: Option<&std::collections::HashSet<crate::engine::state::ModelKey>>,
+        rewrite_stats: &mut CompactionRewriteStats,
+    ) -> Result<(), Status> {
+        let bucket_of = |key: &str| {
+            block_routing_bucket(key, start_routing_bucket, end_routing_bucket)
+        };
+        visit_compaction_objects(shard.features_mut(), selected_keys, |key, series| {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
@@ -1732,10 +2052,10 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "feature",
                 &key[..],
                 series,
-                &mut rewrite_stats,
+                rewrite_stats,
                 routing_bucket,
-            )?;
-        }
+            )
+        })?;
         // A TWO-PASS, BECAUSE THE SHARED SIGNATURE IS DELIBERATELY LEFT ALONE.
         //
         // `compact_block_addresses` rewrites addresses through `&mut ElementEntry`, and this map's
@@ -1745,16 +2065,20 @@ fn expiry_scan_budget(limit: usize) -> usize {
         // turns its rebase from mechanical into painful, and buys nothing this call site needs.
         //
         // So addresses are staged out, rewritten by the unchanged function, and written back
-        // through `set_address`, which touches the address word, the page size and the two bits
+        // through `set_address`, which touches the address word, the block size and the two bits
         // that are part of what an address MEANS -- and cannot reach the deadline, the state bits
         // or the model id. Building a fresh record from the rewritten address would drop those,
         // and would not fail today because they are unused; the guard against that is
         // `compacting_a_record_keeps_everything_that_is_not_the_address`.
-        let mut staged: Vec<(u32, String, ElementEntry)> = shard
-            .control_state_blocks()
-            .iter()
-            .map(|(key, record)| (bucket_of(key), key.to_string(), record.address()))
-            .collect();
+        let mut staged: Vec<(u32, String, ElementEntry)> = match selected_keys {
+            Some(keys) => keys.iter().filter_map(|key| {
+                shard.control_state_blocks().get(&**key)
+                    .map(|record| (bucket_of(key), key.to_string(), record.address()))
+            }).collect(),
+            None => shard.control_state_blocks().iter()
+                .map(|(key, record)| (bucket_of(key), key.to_string(), record.address()))
+                .collect(),
+        };
         compact_block_addresses(
             &self.block_store,
             &self.cache,
@@ -1763,42 +2087,41 @@ fn expiry_scan_budget(limit: usize) -> usize {
             staged.iter_mut().map(|(routing_bucket, key, address)| {
                 (*routing_bucket, std::borrow::Cow::Borrowed(key.as_str()), address)
             }),
-            &mut rewrite_stats,
+            rewrite_stats,
         )?;
         for (_, key, address) in &staged {
             shard.with_control_state_block_mut(key.as_str(), |record| {
                 record.set_address(address);
             });
         }
-        compact_block_addresses(
-            &self.block_store,
-            &self.cache,
-            shard_id,
-            "context_node",
-            shard
-                .context_nodes_mut()
-                .iter_mut()
-                .map(|(key, address)| (bucket_of(key), std::borrow::Cow::Borrowed(&**key), address)),
-            &mut rewrite_stats,
-        )?;
+        visit_compaction_objects(shard.context_nodes_mut(), selected_keys, |key, address| {
+            compact_block_addresses(
+                &self.block_store,
+                &self.cache,
+                shard_id,
+                "context_node",
+                std::iter::once((bucket_of(key), std::borrow::Cow::Borrowed(key), address)),
+                rewrite_stats,
+            )
+        })?;
         // A PLAIN `iter_mut`, where a live mirror needed a whole-map closure that re-mirrored on
         // exit. This rewrites an address in every series of every key, so under a mirror it is the
         // widest divergence window there is: every address stale in the copy a reader might be
         // served, for the whole duration of a compaction round.
-        for (key, series) in shard.context_events_mut().iter_mut() {
+        visit_compaction_objects(shard.context_events_mut(), selected_keys, |key, series| {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
                 &self.cache,
                 shard_id,
                 "context_event",
-                &**key,
+                key,
                 series,
-                &mut rewrite_stats,
+                rewrite_stats,
                 routing_bucket,
-            )?;
-        }
-        for (key, series) in shard.context_indexes_mut().iter_mut() {
+            )
+        })?;
+        visit_compaction_objects(shard.context_indexes_mut(), selected_keys, |key, series| {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
@@ -1807,11 +2130,11 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "context_index",
                 &key[..],
                 series,
-                &mut rewrite_stats,
+                rewrite_stats,
                 routing_bucket,
-            )?;
-        }
-        for (key, series) in shard.context_audits_mut().iter_mut() {
+            )
+        })?;
+        visit_compaction_objects(shard.context_audits_mut(), selected_keys, |key, series| {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
@@ -1820,11 +2143,11 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "context_audit",
                 &key[..],
                 series,
-                &mut rewrite_stats,
+                rewrite_stats,
                 routing_bucket,
-            )?;
-        }
-        for (key, series) in shard.context_children_mut().iter_mut() {
+            )
+        })?;
+        visit_compaction_objects(shard.context_children_mut(), selected_keys, |key, series| {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
@@ -1833,11 +2156,11 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "context_child",
                 &key[..],
                 series,
-                &mut rewrite_stats,
+                rewrite_stats,
                 routing_bucket,
-            )?;
-        }
-        for (key, series) in shard.context_summaries_mut().iter_mut() {
+            )
+        })?;
+        visit_compaction_objects(shard.context_summaries_mut(), selected_keys, |key, series| {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
@@ -1846,11 +2169,11 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "context_summary",
                 &key[..],
                 series,
-                &mut rewrite_stats,
+                rewrite_stats,
                 routing_bucket,
-            )?;
-        }
-        for (key, series) in shard.context_compressions_mut().iter_mut() {
+            )
+        })?;
+        visit_compaction_objects(shard.context_compressions_mut(), selected_keys, |key, series| {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
@@ -1859,15 +2182,35 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "context_compression",
                 &key[..],
                 series,
-                &mut rewrite_stats,
+                rewrite_stats,
                 routing_bucket,
-            )?;
-        }
+            )
+        })?;
         // THE ENTITY ARM DERIVES ITS BUCKET FROM THE PER-ENTITY KEY, not from the collection key
-        // this map is keyed by: `ContextUpsertEntity` files the page under
+        // this map is keyed by: `ContextUpsertEntity` files the block under
         // `context_entity_key(..)`, which is the collection key with the entity hash appended, and
         // that is the string the bucket comes from. Composing it per entity is what the model-map
         // walk does for the same reason.
+        if let Some(keys) = selected_keys {
+            use crate::engine::timestamped_series::{TimestampedSeries, TimestampedSeriesWrite};
+            for key in keys {
+                let Some((collection, encoded_entity)) = key.rsplit_once(':') else { continue };
+                let Ok(entity) = encoded_entity.parse::<u64>() else { continue };
+                if entity.to_string() != encoded_entity { continue; }
+                let Some(series) = shard.context_entities_mut().get_mut(collection) else { continue };
+                let Some(mut address) = TimestampedSeries::get(series, entity).cloned() else { continue };
+                compact_block_addresses(
+                    &self.block_store,
+                    &self.cache,
+                    shard_id,
+                    "context_entity",
+                    std::iter::once((bucket_of(key), std::borrow::Cow::Borrowed(&**key), &mut address)),
+                    rewrite_stats,
+                )?;
+                TimestampedSeriesWrite::set(series, entity, address);
+            }
+            return Ok(());
+        }
         compact_block_addresses(
             &self.block_store,
             &self.cache,
@@ -1893,254 +2236,580 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     )
                 })
             }),
-            &mut rewrite_stats,
+            rewrite_stats,
         )?;
-            Ok(())
-        })();
-        if let Err(err) = relocation_result {
-            // A relocation failed partway. The in-memory index is now a CONSISTENT partial
-            // snapshot -- pages already moved point at the fresh durable slab, the rest still point
-            // at their old slabs -- but it has DIVERGED from the on-disk index, which still
-            // references the now-vacated old slabs. Returning here without persisting (the old
-            // behavior) let the independent next-cycle reclaim trust this volatile index, see a
-            // fully-vacated old slab as stale, quarantine+purge it, and a later reload of the STALE
-            // on-disk index would then dangle at the deleted slab -> silent durable data loss.
-            // A compactor that leaves the index untouched on failure and commits the rewrite
-            // atomically avoids the desync structurally. We instead
-            // durably commit the consistent partial: rebuild the secondary views so the serialized
-            // index is internally consistent, fsync the relocated bytes so the index never names a
-            // non-durable page, then persist -- leaving volatile == durable so reclaim is safe --
-            // and propagate the original error so the caller knows compaction did not fully
-            // complete (a later run retries the not-yet-moved pages).
-            rebuild_bucket_first_index(
+        Ok(())
+    }
+
+    /// A round whose walk finished is still a failure if any block would not read.
+    fn unreadable_blocks_failure(rewrite_stats: &CompactionRewriteStats) -> Result<(), Status> {
+        // THE WALK FINISHED, AND THE ROUND IS STILL A FAILURE if any block would not read.
+        //
+        // An unreadable block used to end the walk where it stood, so every key after it in
+        // walk order was never reached -- and since blocks already moved are skipped, the next
+        // round arrived at the same block first and stopped there again. Now the block is left
+        // where it is and the walk continues, so the blocks behind it still move. The error is
+        // raised HERE, after the walk, so the failure stays loud and the handler below still
+        // commits the consistent partial index and keeps the round open.
+        if rewrite_stats.skipped_unreadable > 0 {
+            return Err(Status::error(
+                    "block_compaction_failed",
+                    format!(
+                        "{} block(s) could not be read during compaction and were left in place",
+                        rewrite_stats.skipped_unreadable
+                    ),
+                ));
+            }
+
+        Ok(())
+    }
+
+    fn compact_shard_blocks_relocating_inner(
+        &self,
+        shard_id: ShardId,
+        budget_bytes: u64,
+        budget_block_refs: usize,
+        drain_block_slab_ids: Option<BTreeSet<u64>>,
+        detailed_report: bool,
+    ) -> Result<Option<ShardCompactionReport>, Status> {
+        // CAPTURED BEFORE ANYTHING IS REWRITTEN, so a successful round can open the write-
+        // amplification window at this point and count its own relocation as the window's first
+        // writes. Reading it after the rewrite would open the window at 0 bytes and report 0.000x.
+        if self.sliced_pass_active(shard_id) {
+            return Err(Status::error(
+                "compaction_pass_in_progress",
+                "a sliced compaction pass owns this shard; a whole round would roll a second slab",
+            ));
+        }
+        let bytes_written_before_relocation = self.block_store.stats().bytes_written;
+        let (start_routing_bucket, end_routing_bucket) = self
+            .infos
+            .read()
+            .expect("shard info lock poisoned")
+            .get(&shard_id)
+            .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
+            .unwrap_or((0, u32::MAX));
+        self.shards.with_state_mut(shard_id, |shard| {
+            let Some(shard) = shard else {
+                return Err(Status::error("shard_not_loaded", "shard is not loaded"));
+            };
+            // Ownership validation is mandatory, including for timers that need no diagnostics.
+            // Detailed callers share its entries with the utility report before relocation.
+            let entries = collect_live_block_entries(shard);
+            let ownership = validate_bucket_ownership_index_from_entries(
                 shard_id,
                 shard,
+                &entries,
                 start_routing_bucket,
                 end_routing_bucket,
             );
-            refresh_bucket_runtime_flags(shard);
-            rebuild_bucket_block_ownership(shard_id, shard, start_routing_bucket, end_routing_bucket);
-            self.block_store.sync_durable().map_err(|barrier| {
-                Status::error(
+            if !ownership.mismatches.is_empty() {
+                return Err(Status::error(
+                    "block_compaction_owner_mismatch",
+                    format!(
+                        "refusing compaction because {} live block refs disagree with object/block/slot ownership",
+                        ownership.mismatches.len()
+                    ),
+                ));
+            }
+            let diagnostics_before = detailed_report.then(|| (
+                collect_live_block_slab_ids(shard),
+                compaction_utility_report_from_entries(&self.block_store, shard, &entries),
+                compaction_model_layout_reports(&self.block_store, shard),
+                storage_reporting::storage_delete_marked_object_count(shard),
+            ));
+            // Every slab the DURABLE index may name: what this round vacates in memory is only safe to
+            // reclaim once the new index is on disk. See `unpublished_compaction_slabs`.
+            let pre_round_slabs = entries
+                .iter()
+                .map(|entry| entry.address.block_slab_id())
+                .collect::<BTreeSet<u64>>();
+            // WHICH OBJECTS HAVE A BLOCK ON A SLAB THIS ROUND WANTS EMPTIED. The arms below used to
+            // visit every key of five models and let `should_relocate` decline each block, which is
+            // O(shard) work for a round whose drain set names a handful of slabs. The entries above are
+            // the same refs the arms would see (ownership validation refused the round otherwise), so
+            // the keys that own a block on a drain slab are read off them here, and the other keys are
+            // skipped. A key with ANY block on a drain slab is still visited whole, so the order and
+            // the budget charged to the blocks that do move are unchanged. The blocks of skipped keys
+            // are counted per slab so `blocks_left_off_drain_set` still reports them.
+            let mut drain_object_keys: Option<std::collections::HashSet<crate::engine::state::ModelKey>> = None;
+            let mut skipped_key_blocks_by_slab: BTreeMap<u64, usize> = BTreeMap::new();
+            if let Some(drain) = drain_block_slab_ids.as_ref() {
+                let skippable = |kind: StoredModelKind| matches!(
+                    kind,
+                    StoredModelKind::String | StoredModelKind::Hash | StoredModelKind::Set
+                        | StoredModelKind::Zset | StoredModelKind::List
+                );
+                let keys = entries
+                    .iter()
+                    .filter(|entry| skippable(entry.kind) && drain.contains(&entry.address.block_slab_id()))
+                    .map(|entry| entry.object_key.clone())
+                    .collect::<std::collections::HashSet<_>>();
+                for entry in entries.iter().filter(|entry| skippable(entry.kind)) {
+                    if !keys.contains(&entry.object_key) {
+                        *skipped_key_blocks_by_slab.entry(entry.address.block_slab_id()).or_default() += 1;
+                    }
+                }
+                drain_object_keys = Some(keys);
+            }
+            drop(entries);
+            // Start a round, or continue the one a budget cut short.
+            //
+            // A round rolls a fresh slab and relocates live blocks onto it. Rolling AGAIN while a
+            // round is unfinished would re-move everything the last round moved -- the blocks it just
+            // relocated would no longer be on the newest slab -- so a bounded round would shuffle
+            // rather than progress. Continuing to fill the same slab is what makes each round move
+            // blocks that have not moved yet.
+            let resumed = self
+                .compaction_rounds
+                .read()
+                .expect("compaction round lock poisoned")
+                .get(&shard_id)
+                .copied();
+            let (previous_block_slab_id, target_block_slab_id) = match resumed {
+                Some(round) => round,
+                None => {
+                    let roll = self
+                        .block_store
+                        .roll_slab_for_shard(shard_id)
+                        .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+                    (roll.previous_block_slab_id, roll.new_block_slab_id)
+                }
+            };
+            let mut rewrite_stats = match drain_block_slab_ids {
+                Some(drain_block_slab_ids) => CompactionRewriteStats::for_drain_round(
+                    target_block_slab_id,
+                    budget_bytes,
+                    budget_block_refs,
+                    drain_block_slab_ids,
+                ),
+                None => CompactionRewriteStats::for_round(
+                    target_block_slab_id,
+                    budget_bytes,
+                    budget_block_refs,
+                ),
+            };
+
+            // The blocks of skipped keys, counted as `should_relocate` would have counted them: off the
+            // drain set, and not already on the slab this round fills.
+            rewrite_stats.skipped_off_drain_set = rewrite_stats.skipped_off_drain_set.saturating_add(
+                skipped_key_blocks_by_slab
+                    .iter()
+                    .filter(|(slab, _)| **slab != target_block_slab_id)
+                    .map(|(_, count)| *count)
+                    .sum::<usize>(),
+            );
+            // THE BUCKET INDEX MUST NAME EVERY LIVE BLOCK BEFORE ANY BLOCK MOVES. The update after the
+            // arms replaces the entry of each block a round moved, so an entry the index never held has
+            // nothing to replace and would stay missing from the image the round publishes. The whole
+            // rebuild this update replaced filed every block from the model maps and so completed an
+            // index that was behind them; the engine's own repair for that state is this call, which is
+            // a walk that asks and rebuilds only when something is missing, and it has to run before
+            // the arms because afterwards every moved block reads as missing.
+            storage_bucket_internals::promote_model_maps_to_bucket_index_authority(
+                shard_id, shard, start_routing_bucket, end_routing_bucket,
+            );
+            // Relocate every model's live blocks onto the freshly rolled slab. A mid-way failure
+            // (append ENOSPC / an unreadable torn block) is caught below so we can durably commit the
+            // consistent partial state instead of leaving the volatile index half-advanced but
+            // unpersisted -- see the `if let Err(err)` handler after this block for why.
+            let relocation_result: Result<(), Status> = (|| {
+                self.relocate_keyed_blocks(
+                    shard_id, shard, start_routing_bucket, end_routing_bucket, drain_object_keys.as_ref(),
+                    &mut rewrite_stats,
+                )?;
+                self.relocate_unkeyed_blocks(
+                    shard_id, shard, start_routing_bucket, end_routing_bucket, None, &mut rewrite_stats,
+                )?;
+                Self::unreadable_blocks_failure(&rewrite_stats)
+            })();
+            if let Err(err) = relocation_result {
+                // A relocation failed partway. The in-memory index is now a CONSISTENT partial
+                // snapshot -- blocks already moved point at the fresh durable slab, the rest still point
+                // at their old slabs -- but it has DIVERGED from the on-disk index, which still
+                // references the now-vacated old slabs. Returning here without persisting (the old
+                // behavior) let the independent next-cycle reclaim trust this volatile index, see a
+                // fully-vacated old slab as stale, quarantine+purge it, and a later reload of the STALE
+                // on-disk index would then dangle at the deleted slab -> silent durable data loss.
+                // A compactor that leaves the index untouched on failure and commits the rewrite
+                // atomically avoids the desync structurally. We instead
+                // durably commit the consistent partial: rebuild the secondary views so the serialized
+                // index is internally consistent, fsync the relocated bytes so the index never names a
+                // non-durable block, then persist -- leaving volatile == durable so reclaim is safe --
+                // and propagate the original error so the caller knows compaction did not fully
+                // complete (a later run retries the not-yet-moved blocks).
+                update_compacted_bucket_views(
+                    shard_id, shard, start_routing_bucket, end_routing_bucket, &rewrite_stats.moved,
+                    CompactionIndexRefresh::Complete,
+                );
+                if let Err(barrier) = self.compaction_barrier() {
+                    self.pin_unpublished_compaction(shard_id, &pre_round_slabs);
+                    return Err(Status::error(
+                        "block_compaction_failed",
+                        format!(
+                            "durability barrier failed while committing a partial compaction: {barrier}"
+                        ),
+                    ));
+                }
+                rewrite_stats.note_relocated_wal_blocks(shard_id, shard);
+                let partial_index_bytes = match self.publish_compacted_container_index(shard_id, shard, &rewrite_stats, target_block_slab_id) {
+                    Ok(bytes) => bytes,
+                    Err(publish) => {
+                        self.pin_unpublished_compaction(shard_id, &pre_round_slabs);
+                        return Err(publish);
+                    }
+                };
+                self.clear_unpublished_compaction(shard_id);
+                let _ = self.index_log_store.append_index_bytes(shard_id, &partial_index_bytes);
+                // Keep the round OPEN. A relocation that failed partway left work behind by
+                // definition -- the blocks it had not reached yet are still on their old slabs -- and
+                // this used to return without recording the anchor, so the next round read
+                // `resumed = None`, rolled a SECOND fresh slab, and re-moved every block this one had
+                // already moved. That is exactly the shuffle the note above the resume read exists to
+                // rule out, and the failure path was the one way into it. It costs repeated work and
+                // one extra slab per failure rather than data loss, which is why it survived.
+                //
+                // Recorded UNCONDITIONALLY here, not under `left_work_behind()`: that flag is
+                // `skipped_by_budget > 0`, which a failed READ never sets, so gating on it would
+                // leave the anchor unwritten in precisely the case this handler exists for.
+                self.compaction_rounds
+                    .write()
+                    .expect("compaction round lock poisoned")
+                    .insert(shard_id, (previous_block_slab_id, target_block_slab_id));
+                return Err(err);
+            }
+
+            // A round that spent its budget stays open, so the next one fills the same slab instead
+            // of rolling a new one and re-moving what this one moved. A round that relocated
+            // everything closes, and the next starts fresh.
+            {
+                let mut rounds = self
+                    .compaction_rounds
+                    .write()
+                    .expect("compaction round lock poisoned");
+                if rewrite_stats.left_work_behind() {
+                    rounds.insert(shard_id, (previous_block_slab_id, target_block_slab_id));
+                } else {
+                    rounds.remove(&shard_id);
+                }
+            }
+            update_compacted_bucket_views(
+                shard_id, shard, start_routing_bucket, end_routing_bucket, &rewrite_stats.moved,
+                CompactionIndexRefresh::Complete,
+            );
+            // Durability barrier BEFORE publishing the base index that names the relocated blocks.
+            // Under deferred-fsync modes (bulk / block_wal_single_barrier -> append.rs
+            // defer_data_sync) compaction relocates blocks fsync-deferred, so the moved
+            // bytes may still be in the page cache. Persisting a base index that references them
+            // and crashing before the next barrier would leave dangling references at an un-synced
+            // slab (compaction does not advance applied_wal_sequence, so WAL replay does not
+            // re-derive them) = permanent silent loss. The partial-failure path above already
+            // syncs here; the success path must too. Unconditional, matching that path.
+            if let Err(barrier) = self.compaction_barrier() {
+                self.pin_unpublished_compaction(shard_id, &pre_round_slabs);
+                return Err(Status::error(
                     "block_compaction_failed",
                     format!(
-                        "durability barrier failed while committing a partial compaction: {barrier}"
+                        "durability barrier failed before publishing the compacted base index: {barrier}"
                     ),
-                )
-            })?;
-            let partial_index_bytes = Ok::<_, serde_json::Error>(super::serialize_index_stamped(shard))
-                .map_err(|serialize| Status::error("block_compaction_failed", serialize.to_string()))?;
-            self.persist_index_bytes(shard_id, &partial_index_bytes)
-                .map_err(|persist| Status::error("block_compaction_failed", persist.to_string()))?;
-            let _ = self.index_log_store.append_index_bytes(shard_id, &partial_index_bytes);
-            // Keep the round OPEN. A relocation that failed partway left work behind by
-            // definition -- the pages it had not reached yet are still on their old slabs -- and
-            // this used to return without recording the anchor, so the next round read
-            // `resumed = None`, rolled a SECOND fresh slab, and re-moved every page this one had
-            // already moved. That is exactly the shuffle the note above the resume read exists to
-            // rule out, and the failure path was the one way into it. It costs repeated work and
-            // one extra slab per failure rather than data loss, which is why it survived.
-            //
-            // Recorded UNCONDITIONALLY here, not under `left_work_behind()`: that flag is
-            // `skipped_by_budget > 0`, which a failed READ never sets, so gating on it would
-            // leave the anchor unwritten in precisely the case this handler exists for.
-            self.compaction_rounds
-                .write()
-                .expect("compaction round lock poisoned")
-                .insert(shard_id, (previous_block_slab_id, target_block_slab_id));
-            return Err(err);
-        }
-
-        // A round that spent its budget stays open, so the next one fills the same slab instead
-        // of rolling a new one and re-moving what this one moved. A round that relocated
-        // everything closes, and the next starts fresh.
-        {
-            let mut rounds = self
-                .compaction_rounds
-                .write()
-                .expect("compaction round lock poisoned");
-            if rewrite_stats.left_work_behind() {
-                rounds.insert(shard_id, (previous_block_slab_id, target_block_slab_id));
-            } else {
-                rounds.remove(&shard_id);
+                ));
             }
-        }
-        rebuild_bucket_first_index(
-            shard_id,
-            shard,
-            start_routing_bucket,
-            end_routing_bucket,
-        );
-        refresh_bucket_runtime_flags(shard);
-        let after_slabs = collect_live_block_slab_ids(shard);
-        let after = compaction_utility_report(&self.block_store, shard);
-        rebuild_bucket_block_ownership(shard_id, shard, start_routing_bucket, end_routing_bucket);
-        let delete_marked_object_ids_after =
-            storage_object_lifecycle_report(shard_id, shard).delete_marked_object_ids;
-        let object_manager_after =
-            object_manager_runtime_report(shard_id, shard, start_routing_bucket, end_routing_bucket);
-        let bucket_layout_transition_count_after = object_manager_after.layout_transition_count;
-        let bucket_layout_states_after = object_manager_after.layout_states;
-        let stale_block_slab_ids = before_slabs
-            .difference(&after_slabs)
-            .copied()
-            .collect::<Vec<_>>();
-        let reclaimable_stale_block_slab_count = stale_block_slab_ids.len();
-        let model_policy_family_count = before.model_policies.len();
-        let delete_marker_policy_model_count = before
-            .model_policies
-            .iter()
-            .filter(|policy| policy.delete_marker_compaction_triggered)
-            .count();
-        let stale_density_policy_model_count = before
-            .model_policies
-            .iter()
-            .filter(|policy| policy.stale_density_triggered)
-            .count();
-        let layout_aware_policy_model_count = before
-            .model_policies
-            .iter()
-            .filter(|policy| policy.layout_aware_rewrite_required)
-            .count();
-        // Durability barrier BEFORE publishing the base index that names the relocated pages.
-        // Under deferred-fsync modes (bulk / block_wal_single_barrier -> append.rs
-        // defer_data_sync) compaction relocates pages fsync-deferred, so the moved
-        // bytes may still be in the page cache. Persisting a base index that references them
-        // and crashing before the next barrier would leave dangling references at an un-synced
-        // slab (compaction does not advance applied_wal_sequence, so WAL replay does not
-        // re-derive them) = permanent silent loss. The partial-failure path above already
-        // syncs here; the success path must too. Unconditional, matching that path.
-        self.block_store.sync_durable().map_err(|barrier| {
-            Status::error(
-                "block_compaction_failed",
-                format!(
-                    "durability barrier failed before publishing the compacted base index: {barrier}"
-                ),
-            )
-        })?;
-        // THIS FLUSH STAYS UNDER THE WRITE GUARD. DO NOT GIVE IT THE EVICTION/EXPIRY
-        // TREATMENT.
-        //
-        // It is the same shape as the two flushes that were moved out -- encode the whole index,
-        // write two files -- and `the_expiry_sweep_flush_waits_for_the_write_guard_to_drop`
-        // measures it still running inside the region, so it looks like the next one to move.
-        // It is not, and the difference is not about this function: it is that the work it is
-        // publishing exists NOWHERE ELSE.
-        //
-        // An expiry sweep and a delete_drop eviction both write a WAL tombstone per key before
-        // they flush, so a flush that lands late, lands stale, or never lands is re-derived by
-        // replay. Compaction deliberately does not advance `applied_wal_sequence` and emits no
-        // record: relocating a page changes only the volatile index and this file. From the
-        // moment the guard drops, `storage_lifecycle_plan` can take its own read lock, derive
-        // stale slabs as `page_store.slab_ids()` minus the volatile live set -- which now
-        // excludes the slabs this round just vacated -- and reclaim them. Crash in that window
-        // and the durable index is the PRE-compaction one, still naming slabs that have been
-        // destroyed, with no log to replay them back. That is the silent durable loss the
-        // partial-failure handler above exists to avoid, reached by a different route.
-        //
-        // Holding the guard across the encode is what makes that window not exist: no other
-        // thread can observe the vacated volatile index until the durable one names the new
-        // slab. The cost is real and measured; it buys the invariant.
-        let index_bytes = Ok::<_, serde_json::Error>(super::serialize_index_stamped(shard))
-            .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
-        // The PUBLISH, not just the encode, is what has to happen inside the region. See
-        // `FLUSH_PUBLISHED_UNDER_GUARD`.
-        #[cfg(test)]
-        note_compaction_flush_publish();
-        self.persist_index_bytes(shard_id, &index_bytes)
-            .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
-        let _ = self.index_log_store.append_index_bytes(shard_id, &index_bytes);
-        let rewritten_object_blocks = rewrite_stats.rewritten_block_refs;
-        let bucket_layout_transition_count =
-            bucket_layout_transition_count_after.saturating_sub(bucket_layout_transition_count_before);
-        let has_model_layouts = !model_layouts_before.is_empty();
-        let preserves_delete_markers = delete_marked_object_ids_after >= delete_marked_object_ids_before;
-        let improves_density =
-            before.live_ref_density_basis_points <= after.live_ref_density_basis_points;
-        let has_layout_transitions = bucket_layout_transition_count > 0
-            || bucket_layout_states_after
-                .iter()
-                .any(|state| state.object_count > 0);
-        let mut model_layout_compaction_blockers = Vec::new();
-        if rewritten_object_blocks == 0 {
-            model_layout_compaction_blockers.push("no live page refs were rewritten".to_string());
-        }
-        if !has_model_layouts {
-            model_layout_compaction_blockers.push("model layout report is empty".to_string());
-        }
-        if !preserves_delete_markers {
-            model_layout_compaction_blockers
-                .push("tombstone object count decreased during compaction".to_string());
-        }
-        if !improves_density {
-            model_layout_compaction_blockers
-                .push("live-ref density did not improve or remain stable".to_string());
-        }
-        if !has_layout_transitions {
-            model_layout_compaction_blockers
-                .push("slot layout transition evidence is missing".to_string());
-        }
-        // OPEN A NEW WRITE-AMPLIFICATION WINDOW, because the live set has just been consolidated
-        // and the writes before this point no longer describe the store's current shape.
-        //
-        // HERE, AND ONLY IF SOMETHING MOVED. This is the single inner funnel that
-        // `compact_shard_blocks`, `compact_shard_blocks_draining`, `compact_shard_blocks_with_budget`
-        // and `compact_shard_blocks_with_budgets` all route through, and it has exactly one success
-        // return -- so a compaction cannot complete without passing this line. A round that
-        // rewrote NO live refs consolidated nothing, and resetting on it would hand the store a
-        // fresh window for doing no work, which is the one way this could flatter the figure.
-        //
-        // A BUDGETED OR DRAINED ROUND STILL OPENS A WINDOW THOUGH IT CONSOLIDATED ONLY PART OF THE
-        // STORE, so the windowed ratio is OPTIMISTIC after a partial compaction. That is stated
-        // rather than corrected: `blocks_left_by_budget` and `blocks_left_off_drain_set` are on
-        // this very report, so a reader who needs to know whether the window covers the whole
-        // store has both numbers beside it.
-        if rewritten_object_blocks > 0 {
-            self.block_store
-                .mark_write_window_at_compaction(bytes_written_before_relocation);
-        }
-        Ok(ShardCompactionReport {
-            shard_id,
-            model_layout_compaction_ready: model_layout_compaction_blockers.is_empty(),
-            model_layout_compaction_evidence: vec![
-                "compaction rewrites live refs by model layout".to_string(),
-                "packed timestamped model layouts preserve shared page refs".to_string(),
-                "tombstone object ids are preserved across compaction".to_string(),
-                "stale page density is removed from the compacted live set".to_string(),
-                "slot layout transition counts and states are reported after compaction"
-                    .to_string(),
-                "per-model policies expose tombstone density, stale-page density, object-page packing, and cold-page rewrite eligibility".to_string(),
-                "stale segments left behind by moved indexes are reported as reclaimable".to_string(),
-            ],
-            model_layout_compaction_blockers,
-            previous_block_slab_id,
-            compacted_block_slab_id: target_block_slab_id,
-            blocks_left_by_budget: rewrite_stats.skipped_by_budget,
-            bytes_left_by_budget: rewrite_stats.skipped_by_budget_bytes,
-            blocks_left_off_drain_set: rewrite_stats.skipped_off_drain_set,
-            rewritten_block_refs: rewrite_stats.rewritten_block_refs,
-            relocated_bytes: rewrite_stats.relocated_bytes,
-            cold_block_rewrite_refs: rewrite_stats.cold_block_rewrite_refs,
-            object_block_pack_group_count: before
-                .model_policies
-                .iter()
-                .map(|policy| policy.object_block_pack_group_count as usize)
-                .sum(),
-            stale_block_slab_ids,
-            reclaimable_stale_block_slab_count,
-            model_policy_family_count,
-            delete_marker_policy_model_count,
-            stale_density_policy_model_count,
-            layout_aware_policy_model_count,
-            model_rewrite_policies: rewrite_stats.into_reports(&before),
-            rewritten_object_blocks,
-            bucket_layout_transition_count,
-            bucket_layout_states_after,
-            delete_marked_object_ids_before,
-            delete_marked_object_ids_after,
-            model_layouts: model_layouts_before,
-            before,
-            after,
+            // THIS FLUSH STAYS UNDER THE WRITE GUARD. DO NOT GIVE IT THE EVICTION/EXPIRY
+            // TREATMENT.
+            //
+            // It is the same shape as the two flushes that were moved out -- encode the whole index,
+            // write two files -- and `the_expiry_sweep_flush_waits_for_the_write_guard_to_drop`
+            // measures it still running inside the region, so it looks like the next one to move.
+            // It is not, and the difference is not about this function: it is that the work it is
+            // publishing exists NOWHERE ELSE.
+            //
+            // An expiry sweep and a delete_drop eviction both write a WAL tombstone per key before
+            // they flush, so a flush that lands late, lands stale, or never lands is re-derived by
+            // replay. Compaction deliberately does not advance `applied_wal_sequence` and emits no
+            // record: relocating a block changes only the volatile index and this file. From the
+            // moment the guard drops, `storage_lifecycle_plan` can take its own read lock, derive
+            // stale slabs as `page_store.slab_ids()` minus the volatile live set -- which now
+            // excludes the slabs this round just vacated -- and reclaim them. Crash in that window
+            // and the durable index is the PRE-compaction one, still naming slabs that have been
+            // destroyed, with no log to replay them back. That is the silent durable loss the
+            // partial-failure handler above exists to avoid, reached by a different route.
+            //
+            // Holding the guard across the encode is what makes that window not exist: no other
+            // thread can observe the vacated volatile index until the durable one names the new
+            // slab. The cost is real and measured; it buys the invariant.
+            // The PUBLISH, not just the encode, is what has to happen inside the region. See
+            // `FLUSH_PUBLISHED_UNDER_GUARD`.
+            #[cfg(test)]
+            {
+                note_compaction_flush_publish();
+                LAST_ROUND_DECISIONS.with(|cell| cell.set(rewrite_stats.decisions));
+            }
+            rewrite_stats.note_relocated_wal_blocks(shard_id, shard);
+            let index_bytes = match self.publish_compacted_container_index(shard_id, shard, &rewrite_stats, target_block_slab_id) {
+                Ok(bytes) => bytes,
+                Err(publish) => {
+                    self.pin_unpublished_compaction(shard_id, &pre_round_slabs);
+                    return Err(publish);
+                }
+            };
+            self.clear_unpublished_compaction(shard_id);
+            let _ = self.index_log_store.append_index_bytes(shard_id, &index_bytes);
+            let rewritten_object_blocks = rewrite_stats.rewritten_block_refs;
+            // Only actual relocation opens a write-amplification window. A budgeted/drained
+            // round covers a partial consolidation; the diagnostic report retains that limitation.
+            if rewritten_object_blocks > 0 {
+                self.block_store
+                    .mark_write_window_at_compaction(bytes_written_before_relocation);
+            }
+            // No report escapes the timer path: it still completed the same durable publication.
+            let Some((before_slabs, before, model_layouts_before, delete_marked_object_ids_before)) = diagnostics_before else {
+                return Ok(None);
+            };
+            let after_slabs = collect_live_block_slab_ids(shard);
+            let after = compaction_utility_report(&self.block_store, shard);
+            let delete_marked_object_ids_after =
+                storage_reporting::storage_delete_marked_object_count(shard);
+            let bucket_layout_transition_count_before = 0u64;
+            let bucket_layout_transition_count_after = 0u64;
+            let bucket_layout_states_after = compaction_bucket_layout_states(shard);
+            let stale_block_slab_ids = before_slabs.difference(&after_slabs).copied().collect::<Vec<_>>();
+            let reclaimable_stale_block_slab_count = stale_block_slab_ids.len();
+            let model_policy_family_count = before.model_policies.len();
+            let delete_marker_policy_model_count = before.model_policies.iter()
+                .filter(|policy| policy.delete_marker_compaction_triggered).count();
+            let stale_density_policy_model_count = before.model_policies.iter()
+                .filter(|policy| policy.stale_density_triggered).count();
+            let layout_aware_policy_model_count = before.model_policies.iter()
+                .filter(|policy| policy.layout_aware_rewrite_required).count();
+            let bucket_layout_transition_count =
+                bucket_layout_transition_count_after.saturating_sub(bucket_layout_transition_count_before);
+            let has_model_layouts = !model_layouts_before.is_empty();
+            let preserves_delete_markers = delete_marked_object_ids_after >= delete_marked_object_ids_before;
+            let improves_density =
+                before.live_ref_density_basis_points <= after.live_ref_density_basis_points;
+            let has_layout_transitions = bucket_layout_transition_count > 0
+                || bucket_layout_states_after
+                    .iter()
+                    .any(|state| state.object_count > 0);
+            let mut model_layout_compaction_blockers = Vec::new();
+            if rewritten_object_blocks == 0 {
+                model_layout_compaction_blockers.push("no live block refs were rewritten".to_string());
+            }
+            if !has_model_layouts {
+                model_layout_compaction_blockers.push("model layout report is empty".to_string());
+            }
+            if !preserves_delete_markers {
+                model_layout_compaction_blockers
+                    .push("tombstone object count decreased during compaction".to_string());
+            }
+            if !improves_density {
+                model_layout_compaction_blockers
+                    .push("live-ref density did not improve or remain stable".to_string());
+            }
+            if !has_layout_transitions {
+                model_layout_compaction_blockers
+                    .push("slot layout transition evidence is missing".to_string());
+            }
+            Ok(Some(ShardCompactionReport {
+                shard_id,
+                model_layout_compaction_ready: model_layout_compaction_blockers.is_empty(),
+                model_layout_compaction_evidence: vec![
+                    "compaction rewrites live refs by model layout".to_string(),
+                    "packed timestamped model layouts preserve shared block refs".to_string(),
+                    "tombstone object ids are preserved across compaction".to_string(),
+                    "stale block density is removed from the compacted live set".to_string(),
+                    "slot layout transition counts and states are reported after compaction"
+                        .to_string(),
+                    "per-model policies expose tombstone density, stale-block density, object-block packing, and cold-block rewrite eligibility".to_string(),
+                    "stale segments left behind by moved indexes are reported as reclaimable".to_string(),
+                ],
+                model_layout_compaction_blockers,
+                previous_block_slab_id,
+                compacted_block_slab_id: target_block_slab_id,
+                blocks_left_by_budget: rewrite_stats.skipped_by_budget,
+                bytes_left_by_budget: rewrite_stats.skipped_by_budget_bytes,
+                blocks_left_off_drain_set: rewrite_stats.skipped_off_drain_set,            rewritten_block_refs: rewrite_stats.rewritten_block_refs,
+                relocated_bytes: rewrite_stats.relocated_bytes,
+                cold_block_rewrite_refs: rewrite_stats.cold_block_rewrite_refs,
+                object_block_pack_group_count: before
+                    .model_policies
+                    .iter()
+                    .map(|policy| policy.object_block_pack_group_count as usize)
+                    .sum(),
+                stale_block_slab_ids,
+                reclaimable_stale_block_slab_count,
+                model_policy_family_count,
+                delete_marker_policy_model_count,
+                stale_density_policy_model_count,
+                layout_aware_policy_model_count,
+                model_rewrite_policies: rewrite_stats.into_reports(&before),
+                rewritten_object_blocks,
+                bucket_layout_transition_count,
+                bucket_layout_states_after,
+                delete_marked_object_ids_before,
+                delete_marked_object_ids_after,
+                model_layouts: model_layouts_before,
+                before,
+                after,
+            }))
         })
+    }
+}
+
+/// Bring the bucket views up to date with the blocks a round moved.
+///
+/// A round moves addresses in the model maps and nothing else, so the bucket index, the block
+/// lookup and the per-slab live tally describe the old addresses until they are updated. The moved
+/// blocks are known, so each one's entry is replaced in place and the work follows the blocks moved.
+/// When an entry cannot be found where the index should hold it the views are rebuilt from the
+/// model maps instead, which is always correct: the ownership rebuild clears and refiles every
+/// bucket and carries over what the maps cannot re-derive (tombstone rows) and what a rebuild must
+/// not reset (each bucket's dirty generation).
+enum CompactionIndexRefresh {
+    Complete,
+    ChangedBuckets,
+}
+
+fn update_compacted_bucket_views(
+    shard_id: ShardId,
+    shard: &mut ShardState,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    moved: &[super::compaction::MovedBlock],
+    refresh: CompactionIndexRefresh,
+) {
+    let in_place = apply_relocations_in_place(shard, moved);
+    #[cfg(test)]
+    LAST_ROUND_INDEX_UPDATE.with(|cell| cell.set(if in_place { 1 } else { 2 }));
+    if in_place && matches!(refresh, CompactionIndexRefresh::ChangedBuckets) {
+        storage_bucket_internals::refresh_pending_bucket_runtime_flags(shard);
+    } else {
+        refresh_bucket_runtime_flags(shard);
+    }
+    if !in_place {
+        rebuild_bucket_block_ownership(shard_id, shard, start_routing_bucket, end_routing_bucket);
+    }
+}
+
+#[track_caller]
+fn retained_objects_outside_slab(
+    shard: &ShardState,
+    shard_id: ShardId,
+    target_block_slab_id: u64,
+) -> std::collections::HashSet<u64> {
+    use storage_bucket_internals::visit_model_retention_blocks;
+
+    let mut retained = std::collections::HashSet::new();
+    visit_model_retention_blocks(
+        shard,
+        target_block_slab_id,
+        |kind, key, _| {
+            retained.insert(stable_block_object_id(shard_id, kind.as_str(), key.as_str()));
+        },
+    );
+    retained
+}
+
+fn compaction_bucket_layout_states(shard: &ShardState) -> Vec<BucketLayoutStateCount> {
+    let mut counts = BTreeMap::<&'static str, u64>::new();
+    for bucket in shard.bucket_index.bucket_map.values() {
+        let count = bucket.object_index.object_count() as u64;
+        counts
+            .entry(bucket_layout_name(bucket.layout))
+            .and_modify(|total| *total = total.saturating_add(count))
+            .or_insert(count);
+    }
+    counts
+        .into_iter()
+        .map(|(state, object_count)| BucketLayoutStateCount {
+            state: state.to_string(),
+            object_count,
+        })
+        .collect()
+}
+
+
+#[cfg(test)]
+mod physical_empty_reclaim_ranking_tests {
+    use super::*;
+
+    #[test]
+    fn empty_physical_ranking_matches_diagnostics_with_unready_wal_only_rows() {
+        for clean in [128, 4096] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = TemporalEngine::with_local_dirs(
+                64 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+            );
+            engine.load_shard(1);
+            assert!(engine.set_config(SetConfigRequest {
+                shard_id: 1,
+                config: Config { version: 2, async_storage: true, ..Default::default() },
+            }).ok);
+            let insert = |index| {
+                assert!(engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: format!("rank-{index:06}"), value: vec![7; 64] },
+                }).status.ok);
+            };
+            for index in 0..clean { insert(index); }
+            let baseline = engine.apply_storage_lifecycle(StorageLifecycleRequest {
+                shard_id: 1,
+                ..Default::default()
+            });
+            let checkpoint = baseline.dump_manifest.expect("the clean corpus needs a durable checkpoint");
+            assert_eq!(engine.wal_resident_block_count(1), clean);
+            assert!(engine.storage_lifecycle_plan(StorageLifecycleRequest {
+                shard_id: 1,
+                ..Default::default()
+            }).dirty_buckets.is_empty());
+            for index in clean..clean+64 { insert(index); }
+            engine.wal_store.flush(1).unwrap();
+            assert_eq!(engine.wal_resident_block_count(1), clean + 64);
+            engine.forget_block_slab_live_for_test(1);
+            assert!(engine.block_store.slab_block_counts().unwrap().is_empty(), "WAL-only fixture");
+            let stale = BTreeSet::new();
+
+            RECLAIM_REPORT_LIVE_VISITS.with(|visits| visits.set(0));
+            let reports = engine.storage_reclaim_slab_reports(1);
+            assert_eq!(RECLAIM_REPORT_LIVE_VISITS.with(|visits| visits.replace(0)), clean + 64);
+            assert!(reports.iter().any(|row| row.block_count == 0 && row.live_block_refs > 0));
+            let expected = storage_reclaim_candidates_from_slab_reports(&reports, &stale);
+            assert!(expected.is_empty());
+            assert_eq!(engine.storage_reclaim_candidates_for_execution(1, &stale), expected);
+            assert_eq!(RECLAIM_REPORT_LIVE_VISITS.with(|visits| visits.replace(0)), 0);
+
+            // A non-directory at the owned temporary slab root produces a real
+            // inventory error, so it must still execute the legacy fallback.
+            let blocks = dir.path().join("blocks");
+            let saved = dir.path().join("blocks-saved");
+            std::fs::rename(&blocks, &saved).unwrap();
+            std::fs::write(&blocks, b"not a directory").unwrap();
+            let inventory_failed = engine.block_store.slab_block_counts().is_err();
+            let failed_rank = engine.storage_reclaim_candidates_for_execution(1, &stale);
+            let failure_visits = RECLAIM_REPORT_LIVE_VISITS.with(|visits| visits.replace(0));
+            std::fs::remove_file(&blocks).unwrap();
+            std::fs::rename(&saved, &blocks).unwrap();
+            assert!(inventory_failed);
+            assert_eq!(failed_rank, expected);
+            assert_eq!(failure_visits, clean + 64);
+
+            let resident = engine.wal_resident_block_count(1);
+            assert!(resident > 1, "the materialization control leaves some WAL rows");
+            assert_eq!(engine.materialize_oldest_resident_blocks(1, resident - 1), 1);
+            engine.block_store.sync_durable().unwrap();
+            assert!(!engine.block_store.slab_block_counts().unwrap().is_empty(), "mixed fixture");
+            engine.forget_block_slab_live_for_test(1);
+            let reports = engine.storage_reclaim_slab_reports(1);
+            assert!(reports.iter().any(|row| row.block_count > 0 && row.live_block_refs > 0));
+            assert!(reports.iter().any(|row| row.block_count == 0 && row.live_block_refs > 0));
+            let expected = storage_reclaim_candidates_from_slab_reports(&reports, &stale);
+            assert_eq!(RECLAIM_REPORT_LIVE_VISITS.with(|visits| visits.replace(0)), clean + 64);
+            assert_eq!(engine.storage_reclaim_candidates_for_execution(1, &stale), expected);
+            assert_eq!(RECLAIM_REPORT_LIVE_VISITS.with(|visits| visits.replace(0)), clean + 64);
+            let retained = engine.list_bucket_dump_manifests(1);
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].manifest_id, checkpoint.manifest_id);
+            assert_eq!(retained[0].wal_sequence, checkpoint.wal_sequence);
+        }
     }
 }

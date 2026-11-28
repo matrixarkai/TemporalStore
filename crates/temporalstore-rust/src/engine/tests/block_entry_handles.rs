@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! PRICING A HANDLE FOR EACH OF THE THREE NAMES A PAGE ENTRY CARRIES, one name at a time.
+//! PRICING A HANDLE FOR EACH OF THE THREE NAMES A BLOCK ENTRY CARRIES, one name at a time.
 //!
 //! #1959 opened `BlockIndex` at 104 bytes and called the three names "48 bytes, the largest
 //! group". `block_entry_names` then measured the premise under that and found HALF of it false: an
-//! object's pages already hold ONE allocation of its key, so the 16 bytes an entry spends on a
+//! object's blocks already hold ONE allocation of its key, so the 16 bytes an entry spends on a
 //! name is the FAT POINTER and the payload is already shared. A handle therefore saves at most 12
-//! bytes of field per page, not 16 -- and an interning table COSTS an entry per distinct name,
+//! bytes of field per block, not 16 -- and an interning table COSTS an entry per distinct name,
 //! which is an allocation, so that cost lands on the chunk column where the saving does not.
 //!
 //! THE THREE NAMES ARE THREE DIFFERENT ANSWERS and a blended number would hide it:
@@ -17,25 +17,25 @@
 //!     authority. A closed set of seventeen needs no table at all: the handle IS the discriminant
 //!     and the name is a `&'static str`. TAKEN, and this module states what it cost.
 //!   * `object_key` is per-OBJECT, so a handle's table costs one entry per object and pays once
-//!     per PAGE. Whether it pays is therefore a property of the pages-per-OBJECT distribution and
+//!     per BLOCK. Whether it pays is therefore a property of the blocks-per-OBJECT distribution and
 //!     of nothing else, and that distribution is measured here -- as a histogram with percentiles
-//!     and a MAX, never a mean, because a mean of 1.98 pages a bucket in this engine once
+//!     and a MAX, never a mean, because a mean of 1.98 blocks a bucket in this engine once
 //!     contained ZERO buckets holding two.
-//!   * `component` is TWO POPULATIONS, and this module was written expecting one. The reasoning
-//!     was that a container key's fields are each their own page and the component is the only
-//!     thing telling them apart, so distinct component names must grow with the pages -- true
+//!   * `element_name` is TWO POPULATIONS, and this module was written expecting one. The reasoning
+//!     was that a container key's fields are each their own block and the element name is the only
+//!     thing telling them apart, so distinct element names must grow with the blocks -- true
 //!     WITHIN one object and false ACROSS a store, because a schema repeats: forty hashes sharing
-//!     a hundred field names hold 400 distinct components over 4,000 pages. The anti-vacuity
+//!     a hundred field names hold 400 distinct element names over 4,000 blocks. The anti-vacuity
 //!     assertion caught that and refused to score, so the verdict is stated per population. A
-//!     repeated SCHEMA name pays; a CONTENT-DERIVED one -- which is what `zset_component` and
-//!     `timestamped_component` build -- does not, and cannot be replaced by an ordinal at all
+//!     repeated SCHEMA name pays; a CONTENT-DERIVED one -- which is what `zset_element_name` and
+//!     `timestamped_element_name` build -- does not, and cannot be replaced by an ordinal at all
 //!     without a second map to get back.
 //!
-//! AND ONE THING THE NAMES TURN OUT TO BE THAT IS WORTH MORE THAN THE POINTER. A component name is
-//! not a label -- `zset_component` is `format!("{biased:016x}{}", hex::encode(member))` and
-//! `timestamped_component` is `format!("{stored_key:016x}{identity:016x}")`. They are HEX TEXT FOR
+//! AND ONE THING THE NAMES TURN OUT TO BE THAT IS WORTH MORE THAN THE POINTER. A element name is
+//! not a label -- `zset_element_name` is `format!("{biased:016x}{}", hex::encode(member))` and
+//! `timestamped_element_name` is `format!("{stored_key:016x}{identity:016x}")`. They are HEX TEXT FOR
 //! NUMBERS: sixteen characters carrying eight bytes, and `hex::encode` is exactly twice its input.
-//! Measured here at 81.3% of component text in a container corpus and 97.1% with twenty-byte
+//! Measured here at 81.3% of element name text in a container corpus and 97.1% with twenty-byte
 //! members -- separately from the pointer, because it is a bigger term and it needs no table, no
 //! ordinal and no map.
 //!
@@ -52,7 +52,7 @@
 //!
 //! BOTH ROUTING RANGES, and the default moved. #1973 took `TS_SHARD_END_ROUTING_BUCKET` from the
 //! whole keyspace to 1023 because the old default gave every key a bucket of its own BY
-//! CONSTRUCTION. Pages per BUCKET is not pages per OBJECT and this module's subject is the second,
+//! CONSTRUCTION. Blocks per BUCKET is not blocks per OBJECT and this module's subject is the second,
 //! which is range-INDEPENDENT -- so both ranges are measured anyway, and their agreement is the
 //! evidence for that independence rather than an assumption about it.
 #![allow(clippy::all)]
@@ -119,7 +119,7 @@ fn run_batch(engine: &TemporalEngine, commands: Vec<Command>) {
     }
 }
 
-/// Keys that route one to a bucket and hold ONE page each: the population a handle loses on.
+/// Keys that route one to a bucket and hold ONE block each: the population a handle loses on.
 fn seed_routed_keys(engine: &TemporalEngine, records: usize) {
     run_batch(
         engine,
@@ -132,8 +132,8 @@ fn seed_routed_keys(engine: &TemporalEngine, records: usize) {
     );
 }
 
-/// Container keys: every element is its own page under ONE object key. The population a handle
-/// wins on, and the one whose component names are hex.
+/// Container keys: every element is its own block under ONE object key. The population a handle
+/// wins on, and the one whose element names are hex.
 fn seed_container_keys(engine: &TemporalEngine, keys: usize, members: usize) {
     let mut commands = Vec::with_capacity(keys * members);
     for k in 0..keys {
@@ -181,7 +181,7 @@ fn seed_container_keys(engine: &TemporalEngine, keys: usize, members: usize) {
 /// Containers whose members are WIDE, so the doubling in `hex::encode` is visible.
 ///
 /// A set member is stored as `hex::encode(member)` and a zset member as `{biased:016x}` followed
-/// by the same, so a twenty-byte member becomes a forty- or fifty-six-character component name.
+/// by the same, so a twenty-byte member becomes a forty- or fifty-six-character element name.
 /// Hash fields are seeded alongside deliberately: a field is the caller's own short text, and it is
 /// the population the classifier below has to NOT match.
 fn seed_wide_members(engine: &TemporalEngine, keys: usize, members: usize) {
@@ -218,22 +218,22 @@ fn seed_mixed(engine: &TemporalEngine, records: usize) {
 }
 
 // =================================================================================================
-// THE DISTRIBUTION. Pages per OBJECT, which is the term that decides `object_key`.
+// THE DISTRIBUTION. Blocks per OBJECT, which is the term that decides `object_key`.
 // =================================================================================================
 
-/// Pages per object, as object counts keyed by pages held.
+/// Blocks per object, as object counts keyed by blocks held.
 #[derive(Debug, Default, Clone)]
 struct BlocksPerObject {
     histogram: BTreeMap<usize, usize>,
-    /// Distinct component names per object, same shape. The term that decides `component`.
-    components_per_object: BTreeMap<usize, usize>,
-    /// Distinct component names per BUCKET: a candidate table scoped to a bucket pays per entry.
-    components_per_bucket: BTreeMap<usize, usize>,
+    /// Distinct element names per object, same shape. The term that decides `element_name`.
+    element_names_per_object: BTreeMap<usize, usize>,
+    /// Distinct element names per BUCKET: a candidate table scoped to a bucket pays per entry.
+    element_names_per_bucket: BTreeMap<usize, usize>,
     object_key_bytes: usize,
-    component_name_bytes: usize,
-    /// Component-name bytes that are HEX SPELLINGS OF NUMBERS, so half of them carry nothing.
-    hex_component_name_bytes: usize,
-    hex_components: usize,
+    element_name_name_bytes: usize,
+    /// Element name-name bytes that are HEX SPELLINGS OF NUMBERS, so half of them carry nothing.
+    hex_element_name_name_bytes: usize,
+    hex_element_names: usize,
     blocks: usize,
 }
 
@@ -267,14 +267,14 @@ impl BlocksPerObject {
     fn report(&self, label: &str) {
         println!("\n=== {label} ===");
         println!(
-            "  objects={}  pages={}  (denominator for every row below)",
+            "  objects={}  blocks={}  (denominator for every row below)",
             self.objects(),
             self.blocks
         );
         for (name, map) in [
-            ("pages per OBJECT", &self.histogram),
-            ("components per OBJECT", &self.components_per_object),
-            ("components per BUCKET", &self.components_per_bucket),
+            ("blocks per OBJECT", &self.histogram),
+            ("element names per OBJECT", &self.element_names_per_object),
+            ("element names per BUCKET", &self.element_names_per_bucket),
         ] {
             let n: usize = map.values().copied().sum();
             println!(
@@ -293,26 +293,26 @@ impl BlocksPerObject {
             }
         }
         println!(
-            "  object-key text {} B over {} objects; component text {} B, of which {} B in {} hex \
-             spellings of numbers ({:.1}% of component text)",
+            "  object-key text {} B over {} objects; element name text {} B, of which {} B in {} hex \
+             spellings of numbers ({:.1}% of element name text)",
             self.object_key_bytes,
             self.objects(),
-            self.component_name_bytes,
-            self.hex_component_name_bytes,
-            self.hex_components,
-            if self.component_name_bytes == 0 {
+            self.element_name_name_bytes,
+            self.hex_element_name_name_bytes,
+            self.hex_element_names,
+            if self.element_name_name_bytes == 0 {
                 0.0
             } else {
-                100.0 * self.hex_component_name_bytes as f64 / self.component_name_bytes as f64
+                100.0 * self.hex_element_name_name_bytes as f64 / self.element_name_name_bytes as f64
             }
         );
     }
 }
 
-/// Is this component name a hex spelling of numbers rather than a caller's own text?
+/// Is this element name a hex spelling of numbers rather than a caller's own text?
 ///
-/// `zset_component` is `{biased:016x}` followed by `hex::encode(member)`, and
-/// `timestamped_component` is `{stored_key:016x}{identity:016x}`. Both are even-length, all-hex,
+/// `zset_element_name` is `{biased:016x}` followed by `hex::encode(member)`, and
+/// `timestamped_element_name` is `{stored_key:016x}{identity:016x}`. Both are even-length, all-hex,
 /// and at least sixteen characters. A hash FIELD is the caller's own bytes and is not, which is
 /// what stops this counting everything and reporting a saving that is not there.
 fn is_hex_spelling_of_numbers(name: &str) -> bool {
@@ -322,57 +322,58 @@ fn is_hex_spelling_of_numbers(name: &str) -> bool {
 }
 
 fn blocks_per_object(engine: &TemporalEngine) -> BlocksPerObject {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut per_object: BTreeMap<(StoredModelKind, String), (usize, BTreeSet<String>)> =
-        BTreeMap::new();
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut measured = BlocksPerObject::default();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        let mut bucket_components: BTreeSet<Option<&str>> = BTreeSet::new();
-        for (handle, block) in bucket.block_index.iter() {
-            measured.blocks += 1;
-            // One member for any non-empty bucket: every entry carries the same absence.
-            bucket_components.insert(None::<&str>);
-            let slot = per_object
-                .entry((
-                    block.model_id,
-                    named.at(bucket.routing_bucket, *handle).to_string(),
-                ))
-                .or_default();
-            slot.0 += 1;
-            // NO ELEMENT NAME ON THE ENTRY, so the component columns of this census -- distinct
-            // names per object, name bytes, and the hex-spelled share of them -- are zero by
-            // construction. They are kept as columns because the arms below print them as the
-            // denominator for what a name WOULD have cost; each of those is restated where it is
-            // read.
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut per_object: BTreeMap<(StoredModelKind, String), (usize, BTreeSet<String>)> =
+            BTreeMap::new();
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut measured = BlocksPerObject::default();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            let mut bucket_element_names: BTreeSet<Option<&str>> = BTreeSet::new();
+            for (handle, block) in bucket.block_index.iter() {
+                measured.blocks += 1;
+                // One member for any non-empty bucket: every entry carries the same absence.
+                bucket_element_names.insert(None::<&str>);
+                let slot = per_object
+                    .entry((
+                        block.model_id(),
+                        named.at(bucket.routing_bucket, *handle).to_string(),
+                    ))
+                    .or_default();
+                slot.0 += 1;
+                // NO ELEMENT NAME ON THE ENTRY, so the element name columns of this census -- distinct
+                // names per object, name bytes, and the hex-spelled share of them -- are zero by
+                // construction. They are kept as columns because the arms below print them as the
+                // denominator for what a name WOULD have cost; each of those is restated where it is
+                // read.
+            }
+            *measured
+                .element_names_per_bucket
+                .entry(bucket_element_names.len())
+                .or_default() += 1;
         }
-        *measured
-            .components_per_bucket
-            .entry(bucket_components.len())
-            .or_default() += 1;
-    }
-    for ((_, object_key), (blocks, components)) in per_object.iter() {
-        *measured.histogram.entry(*blocks).or_default() += 1;
-        *measured
-            .components_per_object
-            .entry(components.len())
-            .or_default() += 1;
-        measured.object_key_bytes += object_key.len();
-    }
-    measured
+        for ((_, object_key), (blocks, element_names)) in per_object.iter() {
+            *measured.histogram.entry(*blocks).or_default() += 1;
+            *measured
+                .element_names_per_object
+                .entry(element_names.len())
+                .or_default() += 1;
+            measured.object_key_bytes += object_key.len();
+        }
+        measured
+    })
 }
 
-/// PAGES PER OBJECT IS TWO POPULATIONS, AT BOTH RANGES AND BOTH CORPUS SIZES.
+/// BLOCKS PER OBJECT IS TWO POPULATIONS, AT BOTH RANGES AND BOTH CORPUS SIZES.
 ///
 /// This is the measurement `object_key`'s verdict rests on, and the reason it is a histogram is
-/// #1959's: a mean over this distribution names neither population. A routed key holds ONE page;
+/// #1959's: a mean over this distribution names neither population. A routed key holds ONE block;
 /// a container object holds a hundred. A single interning table serves both, so the verdict is a
 /// property of the MIX and is stated per population rather than blended.
 ///
-/// THE RANGE IS THE CONTROL HERE, not a variable. An object's pages all route to its own key's
-/// bucket, so pages-per-object cannot depend on how many buckets exist -- and both ranges are
-/// measured so that independence is evidence rather than an assumption. Pages per BUCKET does
+/// THE RANGE IS THE CONTROL HERE, not a variable. An object's blocks all route to its own key's
+/// bucket, so blocks-per-object cannot depend on how many buckets exist -- and both ranges are
+/// measured so that independence is evidence rather than an assumption. Blocks per BUCKET does
 /// depend on it, which is what #1973 measured and is a different question.
 ///
 /// THE STORE PATH LENGTH is held constant and asserted. Counts are immune to it; allocation bytes
@@ -432,7 +433,7 @@ fn the_blocks_of_one_object_are_two_populations_at_both_routing_ranges() {
         assert_eq!(
             1,
             BlocksPerObject::max(&measured.histogram),
-            "{label}: a routed-key object is supposed to hold exactly one page and the widest \
+            "{label}: a routed-key object is supposed to hold exactly one block and the widest \
              holds {}",
             BlocksPerObject::max(&measured.histogram)
         );
@@ -440,7 +441,7 @@ fn the_blocks_of_one_object_are_two_populations_at_both_routing_ranges() {
     for (label, _, measured) in arms.iter().filter(|(l, _, _)| l.starts_with("containers")) {
         assert!(
             BlocksPerObject::percentile(&measured.histogram, 0.50) >= 100,
-            "{label}: the container arm exists to hold objects of a hundred pages and its p50 is \
+            "{label}: the container arm exists to hold objects of a hundred blocks and its p50 is \
              {}",
             BlocksPerObject::percentile(&measured.histogram, 0.50)
         );
@@ -473,8 +474,8 @@ fn the_blocks_of_one_object_are_two_populations_at_both_routing_ranges() {
         compared += 1;
         assert_eq!(
             measured.histogram, other.histogram,
-            "{label}: the pages-per-OBJECT histogram differs between the whole keyspace and \
-             0..=1023. An object's pages route to its own key's bucket, so this distribution \
+            "{label}: the blocks-per-OBJECT histogram differs between the whole keyspace and \
+             0..=1023. An object's blocks route to its own key's bucket, so this distribution \
              cannot depend on how many buckets exist -- if it does, one of the two arms is not \
              measuring what it says"
         );
@@ -513,7 +514,7 @@ impl CandidateTable {
     }
 }
 
-/// What a table over `object_key` and a table over `component` would charge, measured.
+/// What a table over `object_key` and a table over `element_name` would charge, measured.
 ///
 /// TWO BYTE COLUMNS AND THEY ANSWER DIFFERENT QUESTIONS, which is a correction this measurement
 /// forced rather than a distinction planned for it. `ALLOC_CHUNK_BYTES` is CUMULATIVE: a `Vec` and a
@@ -534,7 +535,7 @@ struct TableCost {
 }
 
 impl TableCost {
-    /// Cumulative chunk bytes a page's share of BUILDING the table cost.
+    /// Cumulative chunk bytes a block's share of BUILDING the table cost.
     fn chunk_per_block(&self) -> f64 {
         if self.blocks == 0 {
             0.0
@@ -543,7 +544,7 @@ impl TableCost {
         }
     }
 
-    /// What the built table HOLDS, per page. The figure a verdict is taken on.
+    /// What the built table HOLDS, per block. The figure a verdict is taken on.
     fn resident_per_block(&self) -> f64 {
         if self.blocks == 0 {
             0.0
@@ -571,96 +572,98 @@ fn resident_bytes(table: &CandidateTable) -> usize {
     handle_side + map_side
 }
 
-/// The bytes a handle SAVES in the entry, per page.
+/// The bytes a handle SAVES in the entry, per block.
 ///
 /// Not 12, and the difference is the whole reason this is a constant with a comment rather than a
 /// subtraction at the call site. Swapping a 16-byte fat pointer for a 4-byte handle removes 12
 /// bytes of FIELD, but `BlockIndex` is 8-aligned and carries three flag bytes in its slack, so
 /// what the structure actually loses is a whole eight-byte step and then some of the slack. The
 /// measured steps, from the layout probe below: 88 with three names, 72 with the model spelling as
-/// one byte, 56 with the component as a two-byte ordinal as well, 48 with all three. Every one of
+/// one byte, 56 with the element name as a two-byte ordinal as well, 48 with all three. Every one of
 /// those is SIXTEEN, not twelve.
 #[allow(dead_code)]
 const ENTRY_BYTES_A_HANDLE_SAVES: usize = 16;
 
 #[cfg(feature = "alloc-probe")]
 fn measure_object_key_table(engine: &TemporalEngine) -> TableCost {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut blocks = 0usize;
-    // Collected first, so the probe charges the TABLE and not the walk that feeds it.
-    //
-    // THE NAMES COME FROM THE LOOKUP, WHICH IS WHERE THE ALLOCATION THEY MEASURE NOW LIVES. The
-    // table this prices interns shared names; the pages have none of their own, so the shared
-    // names the bucket's own lookup holds are the input, and that is the same set of `Arc`s the
-    // table would be fed in production.
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut names: Vec<Arc<str>> = Vec::new();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, _block) in bucket.block_index.iter() {
-            blocks += 1;
-            names.push(Arc::clone(named.at(bucket.routing_bucket, *handle)));
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut blocks = 0usize;
+        // Collected first, so the probe charges the TABLE and not the walk that feeds it.
+        //
+        // THE NAMES COME FROM THE LOOKUP, WHICH IS WHERE THE ALLOCATION THEY MEASURE NOW LIVES. The
+        // table this prices interns shared names; the blocks have none of their own, so the shared
+        // names the bucket's own lookup holds are the input, and that is the same set of `Arc`s the
+        // table would be fed in production.
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut names: Vec<Arc<str>> = Vec::new();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, _block) in bucket.block_index.iter() {
+                blocks += 1;
+                names.push(Arc::clone(named.at(bucket.routing_bucket, *handle)));
+            }
         }
-    }
-    let probe = Probe::start();
-    let mut table = CandidateTable::default();
-    for name in &names {
-        table.intern(name);
-    }
-    let counts = probe.stop();
-    let entries = table.len();
-    let resident = resident_bytes(&table);
-    // Held past the probe so nothing is freed inside the window.
-    std::hint::black_box(&table);
-    TableCost {
-        entries,
-        blocks,
-        chunk_bytes: counts.chunk_bytes,
-        request_bytes: counts.alloc_bytes,
-        allocations: counts.allocs,
-        resident_bytes: resident,
-    }
+        let probe = Probe::start();
+        let mut table = CandidateTable::default();
+        for name in &names {
+            table.intern(name);
+        }
+        let counts = probe.stop();
+        let entries = table.len();
+        let resident = resident_bytes(&table);
+        // Held past the probe so nothing is freed inside the window.
+        std::hint::black_box(&table);
+        TableCost {
+            entries,
+            blocks,
+            chunk_bytes: counts.chunk_bytes,
+            request_bytes: counts.alloc_bytes,
+            allocations: counts.allocs,
+            resident_bytes: resident,
+        }
+    })
 }
 
 #[cfg(feature = "alloc-probe")]
-fn measure_component_table(engine: &TemporalEngine) -> TableCost {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut blocks = 0usize;
-    let mut names: Vec<Arc<str>> = Vec::new();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (_, block) in bucket.block_index.iter() {
-            blocks += 1;
-            // NOTHING TO INTERN. This measured what a candidate intern table for element names
-            // would cost, over the names the entries held. The entries hold none, so the table
-            // has no input -- and the question it was pricing is settled more cheaply than it
-            // proposed: the name did not need interning, it needed removing, and `engine_storage_state.rs`'s pin
-            // records the sixteen bytes a page that recovered.
+fn measure_element_name_table(engine: &TemporalEngine) -> TableCost {
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut blocks = 0usize;
+        let mut names: Vec<Arc<str>> = Vec::new();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (_, block) in bucket.block_index.iter() {
+                blocks += 1;
+                // NOTHING TO INTERN. This measured what a candidate intern table for element names
+                // would cost, over the names the entries held. The entries hold none, so the table
+                // has no input -- and the question it was pricing is settled more cheaply than it
+                // proposed: the name did not need interning, it needed removing, and `engine_storage_state.rs`'s pin
+                // records the sixteen bytes a block that recovered.
+            }
         }
-    }
-    let probe = Probe::start();
-    let mut table = CandidateTable::default();
-    for name in &names {
-        table.intern(name);
-    }
-    let counts = probe.stop();
-    let entries = table.len();
-    let resident = resident_bytes(&table);
-    std::hint::black_box(&table);
-    TableCost {
-        entries,
-        blocks,
-        chunk_bytes: counts.chunk_bytes,
-        request_bytes: counts.alloc_bytes,
-        allocations: counts.allocs,
-        resident_bytes: resident,
-    }
+        let probe = Probe::start();
+        let mut table = CandidateTable::default();
+        for name in &names {
+            table.intern(name);
+        }
+        let counts = probe.stop();
+        let entries = table.len();
+        let resident = resident_bytes(&table);
+        std::hint::black_box(&table);
+        TableCost {
+            entries,
+            blocks,
+            chunk_bytes: counts.chunk_bytes,
+            request_bytes: counts.alloc_bytes,
+            allocations: counts.allocs,
+            resident_bytes: resident,
+        }
+    })
 }
 
 /// A HANDLE FOR `object_key` PAYS ON ONE POPULATION AND LOSES ON THE OTHER, and the break-even is
 /// measured rather than argued.
 ///
-/// The saving is 16 bytes a PAGE. The cost is one table entry per distinct OBJECT KEY, and that
+/// The saving is 16 bytes a BLOCK. The cost is one table entry per distinct OBJECT KEY, and that
 /// cost is an allocation, so it appears on the chunk column and nowhere else -- which is why this
 /// arm is `alloc-probe` gated and the counting arm above is not.
 ///
@@ -704,7 +707,7 @@ fn a_handle_for_the_object_key_pays_only_above_the_measured_break_even() {
     }
 
     println!(
-        "\n=== A HANDLE FOR object_key: 16 B a page saved against one table entry per object ===\n\
+        "\n=== A HANDLE FOR object_key: 16 B a block saved against one table entry per object ===\n\
            store path length {} characters; table = Vec<Arc<str>> + HashMap<Arc<str>, u32>",
         path_lengths[0]
     );
@@ -738,7 +741,7 @@ fn a_handle_for_the_object_key_pays_only_above_the_measured_break_even() {
             "{label}: the table was built without allocating, which reads as a probe that is not \
              installed rather than as a free table"
         );
-        assert!(cost.blocks > 0, "{label}: no pages, so every figure on this row is free");
+        assert!(cost.blocks > 0, "{label}: no blocks, so every figure on this row is free");
     }
 
     // --- THE VERDICT, PER POPULATION. ---
@@ -756,13 +759,13 @@ fn a_handle_for_the_object_key_pays_only_above_the_measured_break_even() {
     for (label, cost, _) in &routed {
         assert_eq!(
             cost.entries, cost.blocks,
-            "{label}: a routed key is one page per object, so the table is supposed to hold one \
-             entry per page -- {} entries over {} pages",
+            "{label}: a routed key is one block per object, so the table is supposed to hold one \
+             entry per block -- {} entries over {} blocks",
             cost.entries, cost.blocks
         );
         assert!(
             cost.resident_per_block() > ENTRY_BYTES_A_HANDLE_SAVES as f64,
-            "{label}: the table holds {:.2} B a page against {} B saved, so a handle is supposed \
+            "{label}: the table holds {:.2} B a block against {} B saved, so a handle is supposed \
              to LOSE on this population and it does not",
             cost.resident_per_block(),
             ENTRY_BYTES_A_HANDLE_SAVES
@@ -771,14 +774,14 @@ fn a_handle_for_the_object_key_pays_only_above_the_measured_break_even() {
     for (label, cost, _) in &containers {
         assert!(
             cost.entries * 50 < cost.blocks,
-            "{label}: a container object holds a hundred pages, so the table is supposed to hold \
-             far fewer entries than pages -- {} entries over {} pages",
+            "{label}: a container object holds a hundred blocks, so the table is supposed to hold \
+             far fewer entries than blocks -- {} entries over {} blocks",
             cost.entries,
             cost.blocks
         );
         assert!(
             cost.resident_per_block() < ENTRY_BYTES_A_HANDLE_SAVES as f64,
-            "{label}: the table holds {:.2} B a page against {} B saved, so a handle is supposed \
+            "{label}: the table holds {:.2} B a block against {} B saved, so a handle is supposed \
              to PAY on this population and it does not",
             cost.resident_per_block(),
             ENTRY_BYTES_A_HANDLE_SAVES
@@ -786,14 +789,14 @@ fn a_handle_for_the_object_key_pays_only_above_the_measured_break_even() {
     }
 
     let break_even: f64 = {
-        // Bytes a table entry HOLDS, from the routed arm where entries == pages exactly.
+        // Bytes a table entry HOLDS, from the routed arm where entries == blocks exactly.
         let per_entry = routed[0].1.resident_per_block();
         per_entry / ENTRY_BYTES_A_HANDLE_SAVES as f64
     };
     println!(
         "\n  BREAK-EVEN: a table entry holds {:.2} B resident (and about {:.2} B to build, \n\
-           cumulatively), so a handle pays above {:.2} pages per object and loses below it. \n\
-           Measured p50 pages/object: routed 1, containers {}, mixed {}.",
+           cumulatively), so a handle pays above {:.2} blocks per object and loses below it. \n\
+           Measured p50 blocks/object: routed 1, containers {}, mixed {}.",
         routed[0].1.resident_per_block(),
         routed[0].1.chunk_per_block(),
         break_even,
@@ -810,30 +813,30 @@ fn a_handle_for_the_object_key_pays_only_above_the_measured_break_even() {
     );
     assert!(
         break_even > 1.0,
-        "the break-even came out at {break_even:.2} pages per object, at or below one. That would \
-         mean a table entry is cheaper than the pointer it replaces even for a single-page object, \
+        "the break-even came out at {break_even:.2} blocks per object, at or below one. That would \
+         mean a table entry is cheaper than the pointer it replaces even for a single-block object, \
          and this whole verdict would be the other way round"
     );
 }
 
-/// A HANDLE FOR `component` IS DECIDED BY HOW MANY DISTINCT NAMES THE STORE HOLDS, AND THAT IS TWO
+/// A HANDLE FOR `element_name` IS DECIDED BY HOW MANY DISTINCT NAMES THE STORE HOLDS, AND THAT IS TWO
 /// POPULATIONS TOO.
 ///
 /// THIS TEST WAS WRITTEN TO REFUTE THE HANDLE OUTRIGHT and its own anti-vacuity assertion refused to
-/// let it. The reasoning was that a container key's fields are each their own page and the component
-/// is the only thing telling them apart, so distinct component names must grow with the pages. That
+/// let it. The reasoning was that a container key's fields are each their own block and the element name
+/// is the only thing telling them apart, so distinct element names must grow with the blocks. That
 /// is true WITHIN one object and false ACROSS a store: forty hashes with the same hundred field
-/// names hold 400 distinct components over 4,000 pages, because a schema repeats. The assertion
+/// names hold 400 distinct element names over 4,000 blocks, because a schema repeats. The assertion
 /// fired, and the verdict is stated by population instead.
 ///
 /// THE TWO POPULATIONS, and which one a real store is in depends on where the name comes from:
 ///
 ///   * A SCHEMA name -- a hash field -- repeats across every object of that shape, so distinct
 ///     names are bounded by the schema and a handle PAYS.
-///   * A CONTENT-DERIVED name does not repeat at all. `zset_component` is
-///     `format!("{biased:016x}{}", hex::encode(member))` and `timestamped_component` is
+///   * A CONTENT-DERIVED name does not repeat at all. `zset_element_name` is
+///     `format!("{biased:016x}{}", hex::encode(member))` and `timestamped_element_name` is
 ///     `format!("{stored_key:016x}{identity:016x}")`: the name IS the lookup key, computed from the
-///     element. One entry per page, and a handle LOSES.
+///     element. One entry per block, and a handle LOSES.
 ///
 /// AND THE SECOND POPULATION CANNOT BE ORDINALISED AWAY, which is the part that matters for
 /// sequencing. A content-derived name needs a per-object member-to-ordinal map to be replaced by an
@@ -843,7 +846,7 @@ fn a_handle_for_the_object_key_pays_only_above_the_measured_break_even() {
 #[test]
 #[ignore = "alloc-probe only, seeds four stores; run by name with --features alloc-probe"]
 #[cfg(feature = "alloc-probe")]
-fn a_handle_for_the_component_costs_a_table_entry_per_block() {
+fn a_handle_for_the_element_name_costs_a_table_entry_per_block() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut rows: Vec<(String, TableCost, BlocksPerObject)> = Vec::new();
 
@@ -859,7 +862,7 @@ fn a_handle_for_the_component_costs_a_table_entry_per_block() {
             seed_container_keys(&engine, keys, members);
             let distribution = blocks_per_object(&engine);
             distribution.report(&format!("{shape}, {range_label}"));
-            let cost = measure_component_table(&engine);
+            let cost = measure_element_name_table(&engine);
             rows.push((format!("{shape}, {range_label}"), cost, distribution));
         }
     }
@@ -870,8 +873,8 @@ fn a_handle_for_the_component_costs_a_table_entry_per_block() {
 
     const SAVED: f64 = ENTRY_BYTES_A_HANDLE_SAVES as f64;
     println!(
-        "\n=== A HANDLE FOR component: {SAVED} B a page saved against one table entry per \
-           DISTINCT COMPONENT ===\n  store path length {} characters",
+        "\n=== A HANDLE FOR element name: {SAVED} B a block saved against one table entry per \
+           DISTINCT ELEMENT NAME ===\n  store path length {} characters",
         path_lengths[0]
     );
     println!(
@@ -892,7 +895,7 @@ fn a_handle_for_the_component_costs_a_table_entry_per_block() {
             cost.chunk_bytes >= cost.request_bytes,
             "{label}: chunk column below request column"
         );
-        assert!(cost.blocks > 0, "{label}: no pages measured");
+        assert!(cost.blocks > 0, "{label}: no blocks measured");
     }
 
     // --- BOTH POPULATIONS MUST BE REACHED, or the verdict is decided by the fixture. ---
@@ -911,42 +914,42 @@ fn a_handle_for_the_component_costs_a_table_entry_per_block() {
     for (label, cost, _) in &schema {
         assert!(
             cost.entries_per_block() < 0.5,
-            "{label}: {} distinct components over {} pages. This arm exists to hold a REPEATED \
+            "{label}: {} distinct element names over {} blocks. This arm exists to hold a REPEATED \
              schema -- the same hundred field names across forty objects -- so distinct names are \
-             supposed to be far fewer than pages",
+             supposed to be far fewer than blocks",
             cost.entries,
             cost.blocks
         );
         assert!(
             cost.resident_per_block() < SAVED,
-            "{label}: the table holds {:.2} B a page against {SAVED} B saved, so a handle is \
+            "{label}: the table holds {:.2} B a block against {SAVED} B saved, so a handle is \
              supposed to PAY where the names repeat",
             cost.resident_per_block()
         );
     }
 
-    // --- THE CONTENT-DERIVED POPULATION: one name per page, and the handle LOSES. ---
+    // --- THE CONTENT-DERIVED POPULATION: one name per block, and the handle LOSES. ---
     for (label, cost, _) in &content {
         assert!(
             cost.entries_per_block() > 0.9,
-            "{label}: {} distinct components over {} pages. This arm exists to hold names that do \
+            "{label}: {} distinct element names over {} blocks. This arm exists to hold names that do \
              NOT repeat -- one container whose two thousand members are all distinct -- so the \
-             table is supposed to hold about one entry per page",
+             table is supposed to hold about one entry per block",
             cost.entries,
             cost.blocks
         );
         assert!(
             cost.resident_per_block() > SAVED,
-            "{label}: the table holds {:.2} B a page against {SAVED} B saved, so a handle is \
+            "{label}: the table holds {:.2} B a block against {SAVED} B saved, so a handle is \
              supposed to LOSE where every name is distinct",
             cost.resident_per_block()
         );
     }
 
     println!(
-        "\n  VERDICT, BY POPULATION. Where a component name is a repeated SCHEMA name the table \n\
-           holds {:.2} B a page and a handle nets {:+.2}. Where it is CONTENT-DERIVED -- a zset \n\
-           member, a timestamped entry -- it holds {:.2} B a page and a handle nets {:+.2}. A \n\
+        "\n  VERDICT, BY POPULATION. Where a element name is a repeated SCHEMA name the table \n\
+           holds {:.2} B a block and a handle nets {:+.2}. Where it is CONTENT-DERIVED -- a zset \n\
+           member, a timestamped entry -- it holds {:.2} B a block and a handle nets {:+.2}. A \n\
            single blended figure would hide that, and the second population is the one a \n\
            container store is mostly made of.",
         schema[0].1.resident_per_block(),
@@ -956,7 +959,7 @@ fn a_handle_for_the_component_costs_a_table_entry_per_block() {
     );
 }
 
-/// THE COMPONENT NAME IS HEX TEXT FOR NUMBERS, AND HALF OF IT CARRIES NOTHING.
+/// THE ELEMENT NAME IS HEX TEXT FOR NUMBERS, AND HALF OF IT CARRIES NOTHING.
 ///
 /// A separate and larger term than the pointer, measured separately because it is a separate
 /// change: it needs no table, no ordinal and no map. `{biased:016x}` is sixteen characters for
@@ -968,7 +971,7 @@ fn a_handle_for_the_component_costs_a_table_entry_per_block() {
 /// saving on names that have none.
 #[test]
 #[ignore = "seeds two stores; run by name"]
-fn the_component_name_is_hex_text_for_numbers_and_that_half_is_measured() {
+fn the_element_name_name_is_hex_text_for_numbers_and_that_half_is_measured() {
     let mut rows: Vec<(String, BlocksPerObject)> = Vec::new();
     let mut path_lengths: Vec<usize> = Vec::new();
     for (range_label, end) in [
@@ -979,12 +982,12 @@ fn the_component_name_is_hex_text_for_numbers_and_that_half_is_measured() {
         path_lengths.push(dir.path().as_os_str().len());
         let engine = probe_engine(dir.path());
         load_shard_over(&engine, end);
-        // Sets and zsets produce hex component names; hash fields are the caller's own short
+        // Sets and zsets produce hex element names; hash fields are the caller's own short
         // text. Both, so the classifier is exercised in both directions in the same store and a
         // predicate that matched everything would fail below.
         seed_wide_members(&engine, 4, 100);
         let measured = blocks_per_object(&engine);
-        measured.report(&format!("hex component census, {range_label}"));
+        measured.report(&format!("hex element name census, {range_label}"));
         rows.push((range_label.to_string(), measured));
     }
     for length in &path_lengths {
@@ -993,46 +996,46 @@ fn the_component_name_is_hex_text_for_numbers_and_that_half_is_measured() {
 
     for (label, measured) in &rows {
         assert!(
-            measured.component_name_bytes > 0,
-            "{label}: no component text at all, so the ratio below is free"
+            measured.element_name_name_bytes > 0,
+            "{label}: no element name text at all, so the ratio below is free"
         );
         // BOTH directions of the predicate must be reached, or it is not discriminating.
         assert!(
-            measured.hex_components > 0,
-            "{label}: the predicate classified NO component as a hex spelling, and this fixture \
+            measured.hex_element_names > 0,
+            "{label}: the predicate classified NO element name as a hex spelling, and this fixture \
              seeds zsets and lists which produce them"
         );
         assert!(
-            measured.hex_component_name_bytes < measured.component_name_bytes,
-            "{label}: the predicate classified EVERY component byte as hex, and this fixture also \
+            measured.hex_element_name_name_bytes < measured.element_name_name_bytes,
+            "{label}: the predicate classified EVERY element name byte as hex, and this fixture also \
              seeds hash fields, which are the caller's own text. A predicate that matches \
              everything is not measuring anything"
         );
         let hex_share =
-            measured.hex_component_name_bytes as f64 / measured.component_name_bytes as f64;
+            measured.hex_element_name_name_bytes as f64 / measured.element_name_name_bytes as f64;
         println!(
-            "  {label}: {:.1}% of component text is a hex spelling of numbers; storing those as \
+            "  {label}: {:.1}% of element name text is a hex spelling of numbers; storing those as \
              bytes would halve {} B to {} B",
             100.0 * hex_share,
-            measured.hex_component_name_bytes,
-            measured.hex_component_name_bytes / 2
+            measured.hex_element_name_name_bytes,
+            measured.hex_element_name_name_bytes / 2
         );
     }
 }
 
 // =================================================================================================
-// LAYOUT. What each name's handle does to the entry, and to the component level around it.
+// LAYOUT. What each name's handle does to the entry, and to the element name level around it.
 // =================================================================================================
 
-// `mod ordinal_layout` AND `an_ordinal_does_not_cost_the_component_list_its_tag` WERE HERE.
+// `mod ordinal_layout` AND `an_ordinal_does_not_cost_the_element_name_list_its_tag` WERE HERE.
 //
-// They measured whether replacing `ComponentBlocks`'s component NAME with a two-byte ordinal would
-// cost `ComponentList` the tag that rode the name's niche. Mirror types with `NonZeroU16`,
+// They measured whether replacing `ElementNameBlocks`'s element name NAME with a two-byte ordinal would
+// cost `ElementNameList` the tag that rode the name's niche. Mirror types with `NonZeroU16`,
 // `NonZeroU32` and a plain-integer control priced the three candidates, and the answer was that an
 // ordinal makes the level smaller rather than larger.
 //
 // THE NARROWING THEY WERE CLEARING THE WAY FOR IS SUPERSEDED, AND BY A STRONGER RESULT. The field
-// is not two bytes now, it is zero: `ComponentBlocks` and `ComponentList` are deleted and an
+// is not two bytes now, it is zero: `ElementNameBlocks` and `ElementNameList` are deleted and an
 // object's refs hang directly off the object. Deleting the name beats narrowing it, so there is no
 // decision left for this measurement to inform.
 //
@@ -1058,14 +1061,14 @@ fn every_byte_of_the_entry_is_accounted_for_by_the_fields_it_holds() {
 
     let address = size_of::<crate::block_store::ElementEntry>();
     let model = size_of::<StoredModelKind>();
-    // THE WIDTH THE KEY USED TO COST, kept as a counterfactual beside `component`'s for the
+    // THE WIDTH THE KEY USED TO COST, kept as a counterfactual beside `element_name`'s for the
     // same reason: the verdicts below are stated against what each of the three names WOULD be
     // worth, and that arithmetic needs the term even though no field carries it.
     let object_key_when_it_was_a_field = size_of::<Arc<str>>();
-    // `component` IS NO LONGER A FIELD OF THE ENTRY. The local is kept as the WIDTH THE NAME USED
+    // `element_name` IS NO LONGER A FIELD OF THE ENTRY. The local is kept as the WIDTH THE NAME USED
     // TO COST, because the verdicts below are stated against that arithmetic -- what each of the
     // three names would be worth -- and it is now a counterfactual rather than a measurement.
-    let component_when_it_was_a_field = size_of::<Option<Arc<str>>>();
+    let element_name_when_it_was_a_field = size_of::<Option<Arc<str>>>();
     // TWO FLAG BYTES, NOT THREE, AND THE ROUNDING HID THE THIRD.
     //
     // This read `3usize`. The entry holds `dirty` and `deleted` and nothing else -- `log_backed`
@@ -1080,32 +1083,56 @@ fn every_byte_of_the_entry_is_accounted_for_by_the_fields_it_holds() {
     let flags = size_of::<bool>() + size_of::<bool>();
 
     println!("\n=== BlockIndex, field by field ===");
-    println!("  offsets: address@{} model_id@{} dirty@{} deleted@{}",
+    println!("  offsets: address@{} (model_id, dirty and deleted are packed bits, not fields)",
         offset_of!(BlockIndex, address),
-        offset_of!(BlockIndex, model_id),
-        offset_of!(BlockIndex, dirty),
-        offset_of!(BlockIndex, deleted),
+        // THE THREE PACKED FIELDS HAVE NO OFFSETS, WHICH IS WHY THEY ARE NOT LISTED.
+        //
+        // `model_id`, `dirty` and `deleted` are five bits and two bits inside the flag word
+        // `ElementEntry` lends its holder. An offset can only speak about a FIELD, so their rows
+        // are gone rather than moved -- and `offset_of!` of a field that does not exist does not
+        // compile, which is how this table refused the leg that packed them.
+        //
+        // What replaces the check for them is the same kind of claim one level down: that their
+        // bits do not collide and fit the eight borrowed, asserted beside the packed accessors in
+        // `engine_storage_state.rs`. A bit budget is to a packed field what an offset is to a
+        // declared one.
     );
     println!(
         "  address {address} + model_id {model} + flags {flags} = {} bytes of field in {} B \
          (the key would have added {object_key_when_it_was_a_field} more and a name \
-          {component_when_it_was_a_field} on top of that)",
+          {element_name_when_it_was_a_field} on top of that)",
         address + model + flags,
         size_of::<BlockIndex>()
     );
 
+    // THE SPELLING IS STILL ONE BYTE WIDE AND IS NO LONGER A FIELD, which are two different
+    // claims and only the first is about `StoredModelKind`. `model` is now what the spelling
+    // WOULD cost if the entry still declared it -- the same idiom this file already uses for
+    // `object_key_when_it_was_a_field`.
     assert_eq!(1, model, "the model spelling is supposed to be one byte");
     assert_eq!(8, align_of::<BlockIndex>());
 
     // THE RECONSTRUCTION. The 8-aligned fields form the group; the model byte and the three
     // flag bytes are the tail, and the tail is rounded once to the alignment.
     //
-    // ONE 8-ALIGNED FIELD NOW. `component` was one of three and went at 56 -> 40; `object_key`
+    // ONE 8-ALIGNED FIELD NOW. `element_name` was one of three and went at 56 -> 40; `object_key`
     // was the second and goes at 40 -> 24; the address is what is left. The reconstruction is what
     // proves the arithmetic rather than the comment -- if the field set and this sum part, it
     // fails here.
     let eight_aligned = address;
-    let tail = model + flags;
+    // THE TAIL IS ZERO NOW, AND THAT IS THE WHOLE OF THE STEP.
+    //
+    // `model_id`, `dirty` and `deleted` are not fields any more: five bits and two bits inside
+    // the flag word `ElementEntry` lends its holder. So the entry IS its eight-aligned group and
+    // there is nothing to round. It is written as a literal 0 rather than as `model + flags`
+    // because those two are now counterfactuals -- what the fields WOULD have cost -- and adding
+    // a counterfactual into a reconstruction of the live type is how a decomposition stops
+    // describing it.
+    //
+    // AND ZERO IS THE ONLY VALUE THAT PAYS. The tail was 3 B inside an 8 B rounding, so a
+    // partial narrowing bought exactly nothing: `round_up(1, 8)` and `round_up(3, 8)` are both
+    // 8. That is why all three moved at once instead of the cheapest one.
+    let tail = 0usize;
     let round_up = |value: usize, to: usize| (value + to - 1) / to * to;
     assert_eq!(
         eight_aligned + round_up(tail, align_of::<BlockIndex>()),
@@ -1126,7 +1153,12 @@ fn every_byte_of_the_entry_is_accounted_for_by_the_fields_it_holds() {
     // RECONSTRUCTION above needed no change, which is the point of reconstructing rather than
     // totalling, and this literal did. `cargo check` cannot see an `assert_eq!` in a test body,
     // so the pin compiled clean and only running it said so.
-    assert_eq!(24, size_of::<BlockIndex>());
+    // SIXTEEN NOW, AND ASSERTED AS THE EMPTINESS RATHER THAN THE NUMBER: the entry is exactly its
+    // address, because the model spelling and the two flags became bits in the flag word the
+    // address lends its holder. A bare `== 16` would pass if a tail came back on a leg where the
+    // address also shrank by eight.
+    assert_eq!(size_of::<ElementEntry>(), size_of::<BlockIndex>());
+    assert_eq!(16, size_of::<BlockIndex>());
     // THE `!= 39` AND `!= 41` PARTNERS THAT STOOD HERE ARE GONE. They could distinguish no
     // case. The `assert_eq!` above panics first, so on the only change that could ever have
     // fired them they were never reached -- and an assertion that never ran reads exactly like
@@ -1147,28 +1179,52 @@ fn every_byte_of_the_entry_is_accounted_for_by_the_fields_it_holds() {
     //
     // This used to assert `BlockIndexMap == 8 + size_of::<BlockIndex>()` -- a handle plus an inline
     // entry -- and that was the relation that made narrowing the entry worth a word off every
-    // `BucketNode` in the `BucketMap`. The single-page arm now holds a POINTER, so the page index is
+    // `BucketNode` in the `BucketMap`. The single-block arm now holds a POINTER, so the block index is
     // a bare container header and its width is INDEPENDENT of the entry's.
     //
     // WHICH MEANS THE NARROWING MEASURED ABOVE IS STILL WORTH SOMETHING, BUT SOMEWHERE ELSE: on the
-    // HEAP rather than in the node. Every boxed single-page arm and every element of every page list
+    // HEAP rather than in the node. Every boxed single-block arm and every element of every block list
     // is sixteen bytes smaller for it. The node banked its share once, and once only, whichever of
     // the two changes landed second.
     //
     // The relation is asserted in the NEGATIVE so this cannot silently become true again: an entry
-    // back inside the page index would put the width of the whole structure back on every bucket.
+    // back inside the block index would put the width of the whole structure back on every bucket.
     let arm = size_of::<crate::engine::state::BlockIndexMap>();
+    // THE PROXY COLLIDED, SO THE CONTROL IS THE ENUM NOW.
+    //
+    // This read `assert_ne!(8 + size_of::<BlockIndex>(), arm)`: an inline arm would be a handle
+    // plus a whole entry, so the map must not be that wide. It held while the entry was 24
+    // (8 + 24 = 32 against the map's 24) and COLLIDES at 16 (8 + 16 = 24 against 24). The
+    // yardstick became the thing it was measuring, and the arm failed without a defect.
+    //
+    // An inline map is an ENUM, not a pair. Its `One(u64, BlockIndex)` arm carries 24 bytes with
+    // no spare value for a tag -- only the `Vec` arm has a pointer niche, and `One` cannot share
+    // it -- so a genuinely inline map costs 32 against the shipped 24. Measured off a declaration
+    // rather than computed, so the next width change moves both sides instead of erasing the gap.
+    #[allow(dead_code)]
+    enum MirrorInlineArm {
+        Empty,
+        One(u64, BlockIndex),
+        Many(Vec<(u64, BlockIndex)>),
+    }
+    let inline_arm = size_of::<MirrorInlineArm>();
+    assert!(
+        inline_arm > 8 + size_of::<BlockIndex>(),
+        "the inline mirror is {inline_arm} B, not more than the {} B pair it must carry plus a \
+         tag; it is not a faithful stand-in and the assertion below would be vacuous",
+        8 + size_of::<BlockIndex>()
+    );
     assert_ne!(
-        8 + size_of::<BlockIndex>(),
+        inline_arm,
         arm,
-        "the page index is {arm} B, which is a handle plus a whole entry again -- the inline arm has \
-         come back and every bucket in the map is paying the entry's width whether it holds one page \
+        "the block index is {arm} B, which is a handle plus a whole entry again -- the inline arm has \
+         come back and every bucket in the map is paying the entry's width whether it holds one block \
          or fifty"
     );
     assert_eq!(
         size_of::<Vec<(u64, BlockIndex)>>(),
         arm,
-        "the page index is {arm} B against its own page list's {} B; it is supposed to be exactly \
+        "the block index is {arm} B against its own block list's {} B; it is supposed to be exactly \
          that header, with both other arms riding pointer niches",
         size_of::<Vec<(u64, BlockIndex)>>()
     );
@@ -1176,19 +1232,41 @@ fn every_byte_of_the_entry_is_accounted_for_by_the_fields_it_holds() {
     // as the arm and `arm < size_of::<BlockIndex>()` is false of two equal numbers.
     //
     // IT WAS NEVER THE RIGHT COMPARISON ANYWAY, which the println below already said: the arm is a
-    // bare page-list header and its width is INDEPENDENT of the entry's. What "too narrow to hold
+    // bare block-list header and its width is INDEPENDENT of the entry's. What "too narrow to hold
     // one inline" means is that it cannot hold a HANDLE AND AN ENTRY, which is what an inline
-    // single-page arm would have to carry -- so that is what is asserted. At 24 against 32 it
+    // single-block arm would have to carry -- so that is what is asserted. At 24 against 32 it
     // holds, and it would hold at any entry width, which is the point: this is a claim about the
     // representation and not an accident of two numbers meeting.
+    // THE COMMENT ABOVE CLAIMS THIS IS NOT AN ACCIDENT OF TWO NUMBERS MEETING. IT WAS.
+    //
+    // It reads: "At 24 against 32 it holds, and it would hold at any entry width, which is the
+    // point: this is a claim about the representation and not an accident of two numbers
+    // meeting." It does NOT hold at any entry width. `u64 + BlockIndex` was 8 + 24 = 32; at
+    // 8 + 16 = 24 the comparison is 24 < 24 and fails, with the representation unchanged. The
+    // disclaimer was the thing that needed checking.
+    //
+    // An inline map is an ENUM. Its `One(u64, BlockIndex)` arm has no niche for the tag -- the
+    // `Vec` arm owns the only pointer niche -- so it costs a whole word more than the pair, 32
+    // against 24, at any entry width. Measured off a declaration, the claim really is about the
+    // representation.
+    #[allow(dead_code)]
+    enum InlineMapShape {
+        Empty,
+        One(u64, BlockIndex),
+        Many(Vec<(u64, BlockIndex)>),
+    }
     assert!(
-        arm < size_of::<u64>() + size_of::<BlockIndex>(),
-        "the page index is {arm} B and a handle plus one entry is {} B; the index must be too \
+        size_of::<InlineMapShape>() > size_of::<u64>() + size_of::<BlockIndex>(),
+        "the inline mirror must cost more than the bare pair or it carries no tag"
+    );
+    assert!(
+        arm < size_of::<InlineMapShape>(),
+        "the block index is {arm} B and a handle plus one entry is {} B; the index must be too \
          narrow to hold one inline, or the entry is back in the node",
         size_of::<u64>() + size_of::<BlockIndex>()
     );
     println!(
-        "  BlockIndexMap {arm} B (a bare page-list header -- INDEPENDENT of the entry's width now), \
+        "  BlockIndexMap {arm} B (a bare block-list header -- INDEPENDENT of the entry's width now), \
          BucketNode {} B. The sixteen bytes measured above are banked on the HEAP: in every boxed \
          arm and every list element, not in the node.",
         size_of::<crate::engine::state::BucketNode>()
@@ -1217,49 +1295,50 @@ fn resolving_a_model_spelling_examines_no_block_index_entries() {
     seed_container_keys(&engine, 8, 100);
     seed_routed_keys(&engine, 200);
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
 
-    crate::engine::state::reset_block_lookup_entries_examined();
-    let before = crate::engine::state::block_lookup_entries_examined();
-    let mut resolved = 0usize;
-    let mut folded = 0u64;
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (_, block) in bucket.block_index.iter() {
-            // The resolution under test, folded so it cannot be optimised away.
-            let spelling = block.model_id.as_str();
-            folded = folded
-                .wrapping_mul(31)
-                .wrapping_add(spelling.len() as u64)
-                .wrapping_add(spelling.as_bytes()[0] as u64);
-            resolved += 1;
+        crate::engine::state::reset_block_lookup_entries_examined();
+        let before = crate::engine::state::block_lookup_entries_examined();
+        let mut resolved = 0usize;
+        let mut folded = 0u64;
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (_, block) in bucket.block_index.iter() {
+                // The resolution under test, folded so it cannot be optimised away.
+                let spelling = block.model_id().as_str();
+                folded = folded
+                    .wrapping_mul(31)
+                    .wrapping_add(spelling.len() as u64)
+                    .wrapping_add(spelling.as_bytes()[0] as u64);
+                resolved += 1;
+            }
         }
-    }
-    let after = crate::engine::state::block_lookup_entries_examined();
+        let after = crate::engine::state::block_lookup_entries_examined();
 
-    println!(
-        "\n=== resolving a model spelling ===\n  {resolved} spellings resolved, \
-         BLOCK_LOOKUP_ENTRIES_EXAMINED {before} -> {after}, checksum {folded}"
-    );
-    assert!(resolved > 0, "no spelling was resolved, so the count below is free");
-    assert_ne!(0, folded, "the fold read nothing, so the loads may have been dropped");
-    assert_eq!(
-        before, after,
-        "resolving {resolved} model spellings moved the page-lookup counter from {before} to \
-         {after}. A spelling is supposed to be a match on one byte already inside the entry; a \
-         move here means it is going through an index"
-    );
+        println!(
+            "\n=== resolving a model spelling ===\n  {resolved} spellings resolved, \
+             BLOCK_LOOKUP_ENTRIES_EXAMINED {before} -> {after}, checksum {folded}"
+        );
+        assert!(resolved > 0, "no spelling was resolved, so the count below is free");
+        assert_ne!(0, folded, "the fold read nothing, so the loads may have been dropped");
+        assert_eq!(
+            before, after,
+            "resolving {resolved} model spellings moved the page-lookup counter from {before} to \
+             {after}. A spelling is supposed to be a match on one byte already inside the entry; a \
+             move here means it is going through an index"
+        );
+    })
 }
 
 // =================================================================================================
-// THE LIFETIME HAZARD. Release empties a bucket's page list; reload re-derives it.
+// THE LIFETIME HAZARD. Release empties a bucket's block list; reload re-derives it.
 // =================================================================================================
 
-/// A RELEASED BUCKET RELOADS EVERY PAGE'S NAMES, ELEMENT BY ELEMENT.
+/// A RELEASED BUCKET RELOADS EVERY BLOCK'S NAMES, ELEMENT BY ELEMENT.
 ///
-/// `release_bucket_blocks` empties a bucket's page list and `reload_released_bucket` re-derives it
+/// `release_bucket_blocks` empties a bucket's block list and `reload_released_bucket` re-derives it
 /// from the model maps. Anything the entry holds has to survive that or be re-derived IDENTICALLY,
-/// and a count of pages cannot show it: a reload that produced the right NUMBER of pages with one
+/// and a count of blocks cannot show it: a reload that produced the right NUMBER of blocks with one
 /// spelling wrong would pass a count and mis-attribute a page.
 ///
 /// So the comparison is element by element, over the sorted triples, and the fixture is asserted
@@ -1277,11 +1356,10 @@ fn a_released_bucket_reloads_every_name_element_by_element() {
     // `eviction_dump_before_evict` is false would strand undumped writes with nothing to rebuild
     // them from. So the fixture dumps through the production lifecycle, which is what clears the
     // flag (`clear_dumped_bucket_dirty_state`).
-    let candidates: Vec<u32> = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let candidates: Vec<u32> = engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
         shard.bucket_index.bucket_map.keys().copied().collect()
-    };
+    });
     assert!(!candidates.is_empty(), "the fixture produced no bucket to release");
     let lifecycle = engine.apply_storage_lifecycle(crate::engine::reports::StorageLifecycleRequest {
         shard_id: 1,
@@ -1294,19 +1372,18 @@ fn a_released_bucket_reloads_every_name_element_by_element() {
     std::hint::black_box(&lifecycle);
 
     let before = block_triples(&engine);
-    assert!(!before.is_empty(), "the fixture produced no pages to release");
+    assert!(!before.is_empty(), "the fixture produced no blocks to release");
 
     // DRIVEN ON THE FUNCTION ITSELF. `refused_buckets` is one number for eleven different answers,
     // so a fixture that fails a precondition has to say WHICH one -- otherwise it reads as a
     // release that simply had nothing to do, which is the shape that makes the comparison below
     // pass over an empty set.
-    let outcome = {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard is loaded");
+    let outcome = engine.shards.with_state_mut(1, |state| {
+        let shard = state.expect("shard is loaded");
         crate::engine::storage_bucket_internals::release_bucket_blocks(shard, &candidates)
-    };
+    });
     println!(
-        "  released {} buckets holding {} pages, refused {}",
+        "  released {} buckets holding {} blocks, refused {}",
         outcome.released_buckets.len(),
         outcome.released_blocks,
         outcome.refused_buckets
@@ -1314,7 +1391,7 @@ fn a_released_bucket_reloads_every_name_element_by_element() {
     println!("  refusals by term: {:?}", outcome.refusals);
     assert!(
         outcome.released_blocks > 0,
-        "the release emptied no page list, so the reload below re-derives nothing and every \
+        "the release emptied no block list, so the reload below re-derives nothing and every \
          assertion after it is free. {} candidates were offered; the terms they failed on are \
          {:?}",
         candidates.len(),
@@ -1322,25 +1399,24 @@ fn a_released_bucket_reloads_every_name_element_by_element() {
     );
     let released = outcome.released_buckets.clone();
 
-    // The released buckets really did lose their pages.
+    // The released buckets really did lose their blocks.
     let during = block_triples(&engine);
     assert!(
         during.len() < before.len(),
-        "the release left {} pages of {} resident, so it did not empty a page list",
+        "the release left {} blocks of {} resident, so it did not empty a block list",
         during.len(),
         before.len()
     );
 
     for routing_bucket in &released {
-        let reloaded = {
-            let mut shards = engine.shards.write().expect("engine lock poisoned");
-            let shard = shards.get_mut(&1).expect("shard is loaded");
+        let reloaded = engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard is loaded");
             crate::engine::storage_bucket_internals::reload_released_bucket(
                 shard,
                 1,
                 *routing_bucket,
             )
-        };
+        });
         assert!(reloaded, "bucket {routing_bucket} was released and refused to reload");
     }
 
@@ -1350,7 +1426,7 @@ fn a_released_bucket_reloads_every_name_element_by_element() {
     assert_eq!(
         before.len(),
         after.len(),
-        "the reload brought back {} pages against {} released",
+        "the reload brought back {} blocks against {} released",
         after.len(),
         before.len()
     );
@@ -1358,38 +1434,39 @@ fn a_released_bucket_reloads_every_name_element_by_element() {
     for (index, (left, right)) in before.iter().zip(after.iter()).enumerate() {
         assert_eq!(
             left, right,
-            "page {index} came back with different names: before {left:?}, after {right:?}. A \
+            "block {index} came back with different names: before {left:?}, after {right:?}. A \
              count would have passed this"
         );
         compared += 1;
     }
     assert_eq!(
         before.len(), compared,
-        "the element-by-element comparison ran over {compared} of {} pages",
+        "the element-by-element comparison ran over {compared} of {} blocks",
         before.len()
     );
-    println!("  {compared} pages compared element by element, all three names identical");
+    println!("  {compared} blocks compared element by element, all three names identical");
 }
 
-/// Every page's three names and its address identity, sorted, so two walks are comparable.
+/// Every block's three names and its address identity, sorted, so two walks are comparable.
 fn block_triples(engine: &TemporalEngine) -> Vec<(String, String, Option<String>, u64, u64)> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut triples: Vec<(String, String, Option<String>, u64, u64)> =
-        super::blocks_with_identity(&shard.bucket_index)
-            .into_iter()
-            .map(|(_, _, object_key, block)| {
-            (
-                block.model_id.as_str().to_string(),
-                object_key.to_string(),
-                None::<String>,
-                block.address.block_slab_id(),
-                block.address.offset(),
-            )
-        })
-        .collect();
-    triples.sort();
-    triples
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut triples: Vec<(String, String, Option<String>, u64, u64)> =
+            super::blocks_with_identity(&shard.bucket_index)
+                .into_iter()
+                .map(|(_, _, object_key, block)| {
+                (
+                    block.model_id().as_str().to_string(),
+                    object_key.to_string(),
+                    None::<String>,
+                    block.address.block_slab_id(),
+                    block.address.offset(),
+                )
+            })
+            .collect();
+        triples.sort();
+        triples
+    })
 }
 
 // =================================================================================================
@@ -1400,7 +1477,7 @@ fn block_triples(engine: &TemporalEngine) -> Vec<(String, String, Option<String>
 ///
 /// THE MUTANT THIS PLANTS is the dangerous one for a narrowed field: a stored index carrying a
 /// spelling the engine does not know. Mapped onto some default variant it would file the page
-/// under a kind it does not have, and a page filed under the wrong kind is still on its slab while
+/// under a kind it does not have, and a block filed under the wrong kind is still on its slab while
 /// nothing looks for it -- silent corruption, not a red test.
 ///
 /// The wire did NOT move for this change: the spelling is still written and read as a string. So
@@ -1426,7 +1503,7 @@ fn a_stored_spelling_with_no_row_is_refused_by_name_at_the_decode() {
     // its kind slot is replaced, so this plants exactly the defect and nothing else.
     let block = sample_entry();
     let real_key = crate::engine::state::block_index_written_key(SAMPLE_ENTRY_OBJECT_KEY, &block);
-    let planted = real_key.replacen(block.model_id.as_str(), "not_a_model_kind", 1);
+    let planted = real_key.replacen(block.model_id().as_str(), "not_a_model_kind", 1);
     assert_ne!(
         real_key, planted,
         "the plant matched nothing in {real_key:?}, so the refusal below would be about the real \
@@ -1454,18 +1531,18 @@ fn a_stored_spelling_with_no_row_is_refused_by_name_at_the_decode() {
 
 /// THE OBJECT [`sample_entry`] BELONGS TO, named once rather than at each encode.
 ///
-/// The stored key is composed from the identity held BESIDE the page, so an arm that encodes one
+/// The stored key is composed from the identity held BESIDE the block, so an arm that encodes one
 /// has to state which object it means. Same characters `sample_entry` puts on the entry.
 const SAMPLE_ENTRY_OBJECT_KEY: &str = "k";
 
-/// One page entry, for the tests that mutate a single field of a real encoding.
+/// One block entry, for the tests that mutate a single field of a real encoding.
 fn sample_entry() -> BlockIndex {
-    BlockIndex {
-        model_id: StoredModelKind::String,
-        address: crate::block_store::ElementEntry::from_parts(1, 2, 4, Some(5), Some(6)),
-        dirty: true,
-        deleted: false,
-    }
+    BlockIndex::new(
+        StoredModelKind::String,
+        crate::block_store::ElementEntry::from_parts(1, 2, 4, Some(5), Some(6)),
+        true,
+        false,
+    )
 }
 
 /// AND THE SAME REFUSAL AT THE WRITE, which is the other direction a spelling arrives from.
@@ -1564,7 +1641,7 @@ fn a_retired_spelling_still_decodes_into_a_block_entry() {
         let sample = sample_entry();
         let real_key =
             crate::engine::state::block_index_written_key(SAMPLE_ENTRY_OBJECT_KEY, &sample);
-        let key = real_key.replacen(sample.model_id.as_str(), spelling, 1);
+        let key = real_key.replacen(sample.model_id().as_str(), spelling, 1);
         assert_ne!(
             real_key, key,
             "the retired spelling was not planted into {real_key:?}, so this arm is about the \
@@ -1585,11 +1662,11 @@ fn a_retired_spelling_still_decodes_into_a_block_entry() {
         );
         assert_eq!(
             spelling,
-            block.model_id.as_str(),
+            block.model_id().as_str(),
             "the spelling came back as something else"
         );
         assert!(
-            block.model_id.is_retired(),
+            block.model_id().is_retired(),
             "{spelling:?} is declared under `retired` and the entry does not say so"
         );
         seen += 1;
@@ -1614,7 +1691,7 @@ fn a_retired_spelling_still_decodes_into_a_block_entry() {
 
 /// THE CONTROL: THE WIRE DID NOT MOVE, SO THE STORED BYTES MUST NOT HAVE.
 ///
-/// Every claim above is about the IN-MEMORY width of a page entry. The mechanism -- a fat pointer
+/// Every claim above is about the IN-MEMORY width of a block entry. The mechanism -- a fat pointer
 /// to a string from a closed set becomes a discriminant, and the string is written as the string
 /// it always was -- predicts that the STORED encoding is byte-for-byte what it was. That is a
 /// place the effect must be ABSENT, and 0.00% is the answer that distinguishes this change from
@@ -1696,7 +1773,7 @@ fn the_model_spelling_did_not_move_on_the_wire_and_the_entry_lost_three_steps_in
         ("positional", &positional_key, &from_positional),
     ] {
         assert_eq!(
-            block.model_id, decoded.model_id,
+            block.model_id(), decoded.model_id(),
             "{label}: the spelling did not survive the round trip"
         );
         // THE IDENTITY IS COMPARED AGAINST WHAT THE FIXTURE NAMED, not against a copy on the
@@ -1707,9 +1784,9 @@ fn the_model_spelling_did_not_move_on_the_wire_and_the_entry_lost_three_steps_in
             &**key,
             "{label}: object_key moved across the round trip"
         );
-        // No component on the entry, so there is no such field to survive a round trip.
-        assert_eq!(block.dirty, decoded.dirty, "{label}: dirty moved");
-        assert_eq!(block.deleted, decoded.deleted, "{label}: deleted moved");
+        // No element name on the entry, so there is no such field to survive a round trip.
+        assert_eq!(block.dirty(), decoded.dirty(), "{label}: dirty moved");
+        assert_eq!(block.deleted(), decoded.deleted(), "{label}: deleted moved");
         // NOT a stored field any more, and this is the ONLY address property this loop checks --
         // there is no `address` comparison beside it -- so the accessor comparison still has
         // content: it asserts the block id's PRESENCE survives both encoders.
@@ -1750,6 +1827,11 @@ fn the_model_spelling_did_not_move_on_the_wire_and_the_entry_lost_three_steps_in
     let after_the_address_narrowing = 64usize;
     let after_shedding_the_object_id = 56usize;
     let after_shedding_the_element_name = 40usize;
+    // A SIXTH MILESTONE. The identity's departure took 40 -> 24; the tail packing takes 24 -> 16.
+    // Written as its own link for the reason the fifth was: this chain's comment records that the
+    // final link was once asked to carry two changes at once and failed "naming the right
+    // mechanism for the wrong arithmetic". Folding 8 into the identity's 16 would repeat that.
+    let after_shedding_the_identity = 24usize;
     let in_memory_after = std::mem::size_of::<BlockIndex>();
     let spelling_wire_delta = 0i64;
     println!(
@@ -1792,10 +1874,27 @@ fn the_model_spelling_did_not_move_on_the_wire_and_the_entry_lost_three_steps_in
     // attributable to one change.
     assert_eq!(
         16,
-        after_shedding_the_element_name - in_memory_after,
+        after_shedding_the_element_name - after_shedding_the_identity,
         "the entry giving up its own copy of the IDENTITY is supposed to be sixteen bytes -- a fat \
          pointer leaving the eight-aligned group whole, the same shape of step as the element name \
          and for the same reason. Two of these in two legs is what took the entry from 56 to 24."
+    );
+
+    // AND THE SIXTH LINK: THE TAIL REACHING ZERO, WORTH EIGHT.
+    //
+    // `model_id`, `dirty` and `deleted` left the field set for five bits and two bits inside the
+    // flag word the address already carries. Eight and not three, because three bytes of tail sat
+    // inside an eight-byte rounding: `round_up(1, 8)` and `round_up(3, 8)` are both 8, so no
+    // partial narrowing of this tail was worth anything and the only width that pays is zero.
+    //
+    // It is the first link in this chain that moves no field OUT of the structure -- the three
+    // terms are still readable, through accessors, from bits the entry already owned. So the
+    // mechanism is different from every link above it, which is why it gets its own.
+    assert_eq!(
+        8,
+        after_shedding_the_identity - in_memory_after,
+        "emptying the entry's tail is supposed to be eight bytes: three bytes of field inside an \
+         eight-byte rounding, so the whole word comes back or nothing does"
     );
     assert_eq!(
         0, spelling_wire_delta,
@@ -1846,7 +1945,7 @@ mod tail_layout {
     /// Today.
     pub(super) struct A0 {
         pub(super) object_key: Arc<str>,
-        pub(super) component: Option<Arc<str>>,
+        pub(super) element_name: Option<Arc<str>>,
         pub(super) address: [u64; 4],
         pub(super) model: u8,
         pub(super) dirty: bool,
@@ -1857,16 +1956,16 @@ mod tail_layout {
     /// Today, flags packed.
     pub(super) struct A1 {
         pub(super) object_key: Arc<str>,
-        pub(super) component: Option<Arc<str>>,
+        pub(super) element_name: Option<Arc<str>>,
         pub(super) address: [u64; 4],
         pub(super) model: u8,
         pub(super) flags: BlockFlags,
     }
 
-    /// Component as an ordinal.
+    /// Element name as an ordinal.
     pub(super) struct B0 {
         pub(super) object_key: Arc<str>,
-        pub(super) component: Option<NonZeroU16>,
+        pub(super) element_name: Option<NonZeroU16>,
         pub(super) address: [u64; 4],
         pub(super) model: u8,
         pub(super) dirty: bool,
@@ -1875,7 +1974,7 @@ mod tail_layout {
     }
     pub(super) struct B1 {
         pub(super) object_key: Arc<str>,
-        pub(super) component: Option<NonZeroU16>,
+        pub(super) element_name: Option<NonZeroU16>,
         pub(super) address: [u64; 4],
         pub(super) model: u8,
         pub(super) flags: BlockFlags,
@@ -1884,7 +1983,7 @@ mod tail_layout {
     /// Both names as ordinals.
     pub(super) struct C0 {
         pub(super) object_key: Option<NonZeroU32>,
-        pub(super) component: Option<NonZeroU16>,
+        pub(super) element_name: Option<NonZeroU16>,
         pub(super) address: [u64; 4],
         pub(super) model: u8,
         pub(super) dirty: bool,
@@ -1893,7 +1992,7 @@ mod tail_layout {
     }
     pub(super) struct C1 {
         pub(super) object_key: Option<NonZeroU32>,
-        pub(super) component: Option<NonZeroU16>,
+        pub(super) element_name: Option<NonZeroU16>,
         pub(super) address: [u64; 4],
         pub(super) model: u8,
         pub(super) flags: BlockFlags,
@@ -1905,7 +2004,7 @@ mod tail_layout {
     /// deleted cannot be priced.
     pub(super) struct E0 {
         pub(super) object_key: Arc<str>,
-        pub(super) component: Option<Arc<str>>,
+        pub(super) element_name: Option<Arc<str>>,
         pub(super) address: [u64; 3],
         pub(super) model: u8,
         pub(super) dirty: bool,
@@ -1914,7 +2013,7 @@ mod tail_layout {
     }
     pub(super) struct E1 {
         pub(super) object_key: Arc<str>,
-        pub(super) component: Option<Arc<str>>,
+        pub(super) element_name: Option<Arc<str>>,
         pub(super) address: [u64; 3],
         pub(super) model: u8,
         pub(super) flags: BlockFlags,
@@ -1929,12 +2028,26 @@ mod tail_layout {
     /// two flags; this mirror carries three, because the measurement it serves is "three bools
     /// against one flag byte" and that is the comparison the whole table is about. It is named so
     /// a reader does not take the third as a claim about the live field set.
+    // ONE FIELD, BECAUSE TODAY'S ENTRY HAS ONE. `model`, `dirty` and `deleted` are bits in the
+    // flag word the address lends its holder, and `log_backed` was already derived from the
+    // address rather than stored. A mirror that keeps declaring them is naming a shape the
+    // engine does not have -- which is exactly what the assertion below this struct exists to
+    // catch, and it caught it twice before (72 against 64, then 64 against 56).
     pub(super) struct F0 {
+        pub(super) address: [u64; 2],
+    }
+    /// THE LOOSE SHAPE THIS ROW IS ACTUALLY ABOUT, split out from `F0`.
+    ///
+    /// `F0` has to equal the LIVE entry, which is now one field, and the row below has to
+    /// compare a THREE-BOOL tail against a packed one. Those became different types the moment
+    /// the tail was packed, and using one mirror for both made `loose - packed` underflow:
+    /// 16 - 24 panics in debug and WRAPS in release, which is how release reported a pass.
+    #[allow(dead_code)]
+    pub(super) struct F0Loose {
         pub(super) address: [u64; 2],
         pub(super) model: u8,
         pub(super) dirty: bool,
         pub(super) deleted: bool,
-        pub(super) log_backed: bool,
     }
     pub(super) struct F1 {
         pub(super) address: [u64; 2],
@@ -1945,7 +2058,7 @@ mod tail_layout {
     /// Both names as ordinals AND the address at 24, which a sibling thread owns.
     pub(super) struct D0 {
         pub(super) object_key: Option<NonZeroU32>,
-        pub(super) component: Option<NonZeroU16>,
+        pub(super) element_name: Option<NonZeroU16>,
         pub(super) address: [u64; 3],
         pub(super) model: u8,
         pub(super) dirty: bool,
@@ -1954,7 +2067,7 @@ mod tail_layout {
     }
     pub(super) struct D1 {
         pub(super) object_key: Option<NonZeroU32>,
-        pub(super) component: Option<NonZeroU16>,
+        pub(super) element_name: Option<NonZeroU16>,
         pub(super) address: [u64; 3],
         pub(super) model: u8,
         pub(super) flags: BlockFlags,
@@ -1984,8 +2097,8 @@ fn packing_the_flag_bytes_is_worth_nothing_alone_and_a_step_in_combination() {
     let rows = [
         ("names, 32 B address (before)", size_of::<A0>(), size_of::<A1>()),
         ("names, 24 B address (before)", size_of::<E0>(), size_of::<E1>()),
-        ("names, 16 B address (TODAY)", size_of::<F0>(), size_of::<F1>()),
-        ("component ordinal, 32 B", size_of::<B0>(), size_of::<B1>()),
+        ("names, 16 B address (HISTORICAL)", size_of::<F0Loose>(), size_of::<F1>()),
+        ("element name ordinal, 32 B", size_of::<B0>(), size_of::<B1>()),
         ("both names ordinals, 32 B", size_of::<C0>(), size_of::<C1>()),
         ("both names + 24 B address", size_of::<D0>(), size_of::<D1>()),
     ];
@@ -1994,6 +2107,14 @@ fn packing_the_flag_bytes_is_worth_nothing_alone_and_a_step_in_combination() {
     let mut crossings = 0usize;
     let mut no_ops = 0usize;
     for (label, loose, packed) in rows {
+        // NAMED, NOT WRAPPED. `loose - packed` underflowed once a mirror stopped describing the
+        // loose shape, and the two profiles disagree about that: debug panics, release wraps to
+        // a huge usize that reads like a measurement. Asserting the order first makes the
+        // failure say WHICH row inverted.
+        assert!(
+            loose >= packed,
+            "row {label}: the loose shape is {loose} B and the packed one {packed} B, so the"
+        );
         let saved = loose - packed;
         println!("  {label:<28} {loose:>10} {packed:>10} {saved:>8}");
         if saved == 0 {
@@ -2101,13 +2222,13 @@ fn packing_the_flag_bytes_is_worth_nothing_alone_and_a_step_in_combination() {
 ///
 /// A design that spells `page_size == 0 indicates page is deleted` can drop the `deleted` bit
 /// entirely. The equivalent here would be `BlockAddress::length() == 0`, and the obvious way for
-/// that to be unavailable is a legitimate zero-length page: `bin/server.rs` says "An empty body
+/// that to be unavailable is a legitimate zero-length block: `bin/server.rs` says "An empty body
 /// still creates a zero-length object so a later GET succeeds", and `address_footprint` carries an
 /// instrument that hunts for a "live zero-length block" -- which is not something one writes for a
 /// state that cannot occur.
 ///
-/// DRIVEN, AND IT REFUTED THAT. An empty string value produces a page whose length is NOT zero:
-/// the block record carries a header, so the shortest live page this route can produce is twelve
+/// DRIVEN, AND IT REFUTED THAT. An empty string value produces a block whose length is NOT zero:
+/// the block record carries a header, so the shortest live block this route can produce is twelve
 /// bytes. The hypothesis that an empty value blocks the tombstone is wrong.
 ///
 /// WHAT THAT DOES AND DOES NOT SETTLE. It bounds ONE route, not the class, and this test says so
@@ -2138,91 +2259,92 @@ fn an_empty_value_still_carries_a_length_so_the_zero_length_tombstone_is_open() 
         ],
     );
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut zero_length_live = 0usize;
-    let mut nonzero_length_live = 0usize;
-    let mut deleted_blocks = 0usize;
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in bucket.block_index.iter() {
-            if block.deleted {
-                deleted_blocks += 1;
-                continue;
-            }
-            if block.address.length() == 0 {
-                zero_length_live += 1;
-                println!(
-                    "  live zero-length page: model={} key={}",
-                    block.model_id.as_str(),
-                    named.at(bucket.routing_bucket, *handle)
-                );
-            } else {
-                nonzero_length_live += 1;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut zero_length_live = 0usize;
+        let mut nonzero_length_live = 0usize;
+        let mut deleted_blocks = 0usize;
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in bucket.block_index.iter() {
+                if block.deleted() {
+                    deleted_blocks += 1;
+                    continue;
+                }
+                if block.address.length() == 0 {
+                    zero_length_live += 1;
+                    println!(
+                        "  live zero-length block: model={} key={}",
+                        block.model_id().as_str(),
+                        named.at(bucket.routing_bucket, *handle)
+                    );
+                } else {
+                    nonzero_length_live += 1;
+                }
             }
         }
-    }
-    let empty_length = shard.string_address("empty").map(|address| address.length());
-    let nonempty_length = shard.string_address("nonempty").map(|address| address.length());
-    println!(
-        "\n=== is `deleted` derivable from a zero length? ===\n  live zero-length \
-         {zero_length_live}, live non-zero {nonzero_length_live}, delete-marked {deleted_blocks}\n  \
-         model-map lengths: empty value {empty_length:?}, 32-byte value {nonempty_length:?}"
-    );
+        let empty_length = shard.string_address("empty").map(|address| address.length());
+        let nonempty_length = shard.string_address("nonempty").map(|address| address.length());
+        println!(
+            "\n=== is `deleted` derivable from a zero length? ===\n  live zero-length \
+             {zero_length_live}, live non-zero {nonzero_length_live}, delete-marked {deleted_blocks}\n  \
+             model-map lengths: empty value {empty_length:?}, 32-byte value {nonempty_length:?}"
+        );
 
-    // --- The fixture must have reached both writes, or the contrast is free. ---
-    assert_eq!(
-        2,
-        zero_length_live + nonzero_length_live,
-        "the fixture is supposed to produce exactly two live pages and produced {}",
-        zero_length_live + nonzero_length_live
-    );
-    let empty_length = empty_length.expect("the empty write must have produced a page");
+        // --- The fixture must have reached both writes, or the contrast is free. ---
+        assert_eq!(
+            2,
+            zero_length_live + nonzero_length_live,
+            "the fixture is supposed to produce exactly two live blocks and produced {}",
+            zero_length_live + nonzero_length_live
+        );
+        let empty_length = empty_length.expect("the empty write must have produced a block");
 
-    // --- THE MEASURED FACT, which refutes the hypothesis this test was written for. ---
-    assert!(
-        empty_length > 0,
-        "an empty value produced a page of length {empty_length}. This test exists because a \
-         zero-length LIVE page would block the `length == 0` tombstone encoding, and the empty \
-         write is the route most likely to produce one -- if it ever does, the tombstone is \
-         unavailable and `deleted` must keep its bit"
-    );
-    assert_eq!(
-        0, zero_length_live,
-        "{zero_length_live} live pages carry length 0. On this route none should: the block record \
-         carries a header. A live zero-length page here means the tombstone encoding is blocked"
-    );
-    println!(
-        "  FINDING: the shortest live page this route produces is {empty_length} B, so an empty \
-         value does NOT block a `length == 0` tombstone. That bounds one route, not the class -- \
-         `address_footprint::the_capacity_ceilings_each_narrowing_would_impose` asks it over a \
-         wide fixture, and `length` lives in `ElementEntry`, which another thread owns."
-    );
+        // --- THE MEASURED FACT, which refutes the hypothesis this test was written for. ---
+        assert!(
+            empty_length > 0,
+            "an empty value produced a block of length {empty_length}. This test exists because a \
+             zero-length LIVE block would block the `length == 0` tombstone encoding, and the empty \
+             write is the route most likely to produce one -- if it ever does, the tombstone is \
+             unavailable and `deleted` must keep its bit"
+        );
+        assert_eq!(
+            0, zero_length_live,
+            "{zero_length_live} live blocks carry length 0. On this route none should: the block record \
+             carries a header. A live zero-length block here means the tombstone encoding is blocked"
+        );
+        println!(
+            "  FINDING: the shortest live block this route produces is {empty_length} B, so an empty \
+             value does NOT block a `length == 0` tombstone. That bounds one route, not the class -- \
+             `address_footprint::the_capacity_ceilings_each_narrowing_would_impose` asks it over a \
+             wide fixture, and `length` lives in `ElementEntry`, which another thread owns."
+        );
+    })
 }
 
 // =================================================================================================
-// WHAT THE COMPONENT LEVEL COST -- ANSWERED BY DELETING IT, NOT BY THE MEASUREMENT THAT WAS HERE
+// WHAT THE ELEMENT NAME LEVEL COST -- ANSWERED BY DELETING IT, NOT BY THE MEASUREMENT THAT WAS HERE
 // =================================================================================================
 //
-// `FlatPageRef`, `nested_level` and `what_the_component_level_costs_at_one_component_and_at_a_
+// `FlatPageRef`, `nested_level` and `what_the_element_name_level_costs_at_one_element_name_and_at_a_
 // hundred` were here. The test priced the second level of `ObjectBlockLookup` at N=1 and at N=100,
 // in bytes and allocations, with the read path counted, and handed over a verdict: the level pays
 // at the p50 population and costs at the MAX one, "Recommend BY POPULATION".
 //
 // ITS CORRECTION OF #1967 WAS RIGHT AND IS WORTH KEEPING ON THE RECORD. #1967 had measured
-// `ComponentList` at the same 40 bytes as the `ComponentBlocks` its `One` arm held and recorded
+// `ElementNameList` at the same 40 bytes as the `ElementNameBlocks` its `One` arm held and recorded
 // that as "the level is free". This test said plainly that it is a narrower claim than it sounds:
 // what was free is the three-arm ENUM WRAPPER around one entry, and the LEVEL is the entry.
 //
 // THE VERDICT IS NOW SETTLED, AND NOT THE WAY EITHER POPULATION SUGGESTED. There was no MAX
 // population. `insert_object_block_lookup` was the only site in the crate that ever built a
-// `ComponentBlocks`, and it wrote `component: None` as a literal -- so N was always 1 and the
+// `ElementNameBlocks`, and it wrote `element_name: None` as a literal -- so N was always 1 and the
 // entry it held was a 24-byte `BlockRefs` behind a 16-byte `Option<Arc<str>>` holding a constant.
 // The level is deleted rather than flattened by population, which is a stronger outcome than the
 // comparison this test was set up to decide.
 //
 // WHY THIS IS PROSE AND NOT A RESTATED ARM. `nested_level` built its fixture BY HAND, with
-// `components` distinct `Some(hex)` names under one object -- a state the producer could not
+// `element_names` distinct `Some(hex)` names under one object -- a state the producer could not
 // reach even before this commit. Every arm that would survive a mechanical rewrite is the N=1 one,
 // and at N=1 the new shape makes all three tautologies: "a bisection over a list of one reads one"
 // becomes the definition of `Option::is_some`; the byte and allocation comparisons become two

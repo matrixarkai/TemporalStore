@@ -19,12 +19,12 @@
 //!     module prices it, on the pre-compression payload AND on the shipped container, at two key
 //!     shapes and two store sizes.
 //!
-//!   * `node/object_index` IS DECLARED `Redundancy` with the pages of its own bucket named as its
+//!   * `node/object_index` IS DECLARED `Redundancy` with the blocks of its own bucket named as its
 //!     reconstructor, and the reconstruction is asserted on all 1,024 buckets of a corpus in which
 //!     every bucket is resident. A RELEASED bucket is not: `release_bucket_blocks` empties
 //!     `block_index` and KEEPS `object_index`, and production says in as many words that the
 //!     keeping "is the only thing that tells a released bucket from one legitimately holding
-//!     nothing". So the set has a state in which no page names its members, and a term that cannot
+//!     nothing". So the set has a state in which no block names its members, and a term that cannot
 //!     be rebuilt in a state the engine reaches is not reconstructible -- it is floor. Built here
 //!     rather than argued.
 //!
@@ -77,12 +77,12 @@
 //! AND THE FORM DOES NOT LOAD, WHICH IS THE DECLINE'S OWN REASON AND IT BITES FURTHER UP THAN THE
 //! COMMENT SAYS. The decoder refuses a positional index with `invalid type: sequence, expected a
 //! core index` -- so it is `CoreIndex`'s own hand-written `Deserialize` that will not take an
-//! array, before `BucketNode`'s or the page entry's is reached. Three hand-written visitors, a
+//! array, before `BucketNode`'s or the block entry's is reached. Three hand-written visitors, a
 //! `BucketNode` whose arity moves with `tombstone_elements`, a stamp step and a reader for the
 //! named shape is the bill for one to three bytes an object.
 //!
 //! AND `node/object_index` IS NOT RECONSTRUCTIBLE. 342 released buckets held 400 object ids with
-//! ZERO pages beside them to name one. At 22.603 B/object -- the largest single term in
+//! ZERO blocks beside them to name one. At 22.603 B/object -- the largest single term in
 //! `slot_index` -- that moves out of `Redundancy` and into the floor.
 //!
 //! rust-internal: measures this crate's own index codec, no product behaviour
@@ -259,29 +259,30 @@ fn with_seeded_shard<R>(
         });
         assert!(response.status.ok, "the seed must ack at {ordinal}: {response:?}");
     }
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("shard is loaded");
-    assert_eq!(
-        keys,
-        shard.strings().len(),
-        "[CLAUSE seed-landed] the fixture acked {keys} string object(s) and the index holds {}, so \
-         the denominator every figure below is taken against is not the corpus",
-        shard.strings().len()
-    );
-    let buckets = shard.bucket_index.bucket_map.len();
-    let blocks: usize = shard
-        .bucket_index
-        .bucket_map
-        .values()
-        .map(|node| node.block_index.len())
-        .sum();
-    assert_eq!(
-        blocks, keys,
-        "[CLAUSE one-page-an-object] the fixture holds {blocks} page(s) for {keys} object(s), so a \
-         per-object figure taken off it is not a per-page figure and the two classes cannot be \
-         separated"
-    );
-    f(shard, Regime { objects: keys, blocks, buckets })
+    engine.shards.with_state(SHARD, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+        assert_eq!(
+            keys,
+            shard.strings().len(),
+            "[CLAUSE seed-landed] the fixture acked {keys} string object(s) and the index holds {}, so \
+             the denominator every figure below is taken against is not the corpus",
+            shard.strings().len()
+        );
+        let buckets = shard.bucket_index.bucket_map.len();
+        let blocks: usize = shard
+            .bucket_index
+            .bucket_map
+            .values()
+            .map(|node| node.block_index.len())
+            .sum();
+        assert_eq!(
+            blocks, keys,
+            "[CLAUSE one-block-an-object] the fixture holds {blocks} block(s) for {keys} object(s), so a \
+             per-object figure taken off it is not a per-block figure and the two classes cannot be \
+             separated"
+        );
+        f(shard, Regime { objects: keys, blocks, buckets })
+    })
 }
 
 /// Bytes per object, to three places, as a DIVISION at this corpus size.
@@ -298,7 +299,7 @@ fn per_object(bytes: usize, objects: usize) -> f64 {
 /// # WHAT IS BEING DECIDED
 ///
 /// `engine::encode_index_msgpack` writes `with_struct_map()`, so every struct inside the served
-/// index -- the bucket node's twelve keys, the page entry's three, the address's five -- spends its
+/// index -- the bucket node's twelve keys, the block entry's three, the address's five -- spends its
 /// field NAMES once per instance. Dropping that one builder call makes each of them an array, and
 /// the names are not written at all.
 ///
@@ -488,20 +489,20 @@ fn the_positional_served_index_is_priced_on_the_shipped_container() {
 // THE TERM THAT IS NOT RECONSTRUCTIBLE AFTER ALL
 // =================================================================================================
 
-/// `node/object_index` CANNOT BE REBUILT FROM THE PAGES BESIDE IT, BECAUSE A RELEASED BUCKET HAS
+/// `node/object_index` CANNOT BE REBUILT FROM THE BLOCKS BESIDE IT, BECAUSE A RELEASED BUCKET HAS
 /// NONE.
 ///
 /// # WHAT THIS CORRECTS
 ///
 /// [`super::what_the_slot_index_is_made_of`] declares that term `Redundancy` and names "the stable
-/// object id of each page entry in the same bucket" as its reconstructor, and asserts the
+/// object id of each block entry in the same bucket" as its reconstructor, and asserts the
 /// reconstruction on all 1,024 buckets. Every bucket in that corpus is RESIDENT. The engine reaches
 /// a state in which a bucket is not: `release_bucket_blocks` empties `block_index` and keeps
 /// `object_index`, and `settle_released_bucket_object_delete` says in as many words that the
 /// keeping "is the only thing that tells a released bucket from one legitimately holding nothing".
 ///
-/// So in that state the written set has members NO PAGE NAMES, and a decoder that rebuilt the set
-/// from the pages would load a released bucket as an EMPTY one -- which is the one distinction the
+/// So in that state the written set has members NO BLOCK NAMES, and a decoder that rebuilt the set
+/// from the blocks would load a released bucket as an EMPTY one -- which is the one distinction the
 /// release depends on. The term is floor, not redundancy, and the 22.6 B/object it was measured at
 /// cannot be subtracted from the figure on the strength of a fixture in which the state does not
 /// occur.
@@ -509,7 +510,7 @@ fn the_positional_served_index_is_priced_on_the_shipped_container() {
 /// # HOW IT IS SHOWN
 ///
 /// By building the state through the production function and asserting BOTH halves on the same
-/// bucket: the written `object_index` non-empty, and the set derivable from that bucket's own pages
+/// bucket: the written `object_index` non-empty, and the set derivable from that bucket's own blocks
 /// EMPTY. One without the other is not the finding -- an empty derivation over an empty written set
 /// is just an empty bucket.
 ///
@@ -518,12 +519,12 @@ fn the_positional_served_index_is_priced_on_the_shipped_container() {
 ///
 /// THE STORE IS WRITTEN, FLUSHED, DROPPED AND REOPENED, which is the only thing that makes a
 /// release possible at all. A freshly written bucket is dirty and a release of a dirty bucket is
-/// refused -- rightly, since the model maps carry no per-page dirty bit. Neither `flush_shard_index`
+/// refused -- rightly, since the model maps carry no per-block dirty bit. Neither `flush_shard_index`
 /// nor `dump_index_catalog` clears the flag (`refresh_one_bucket_runtime_flags` ORs it); the
 /// clear-dirty-on-load contract in `persistence.rs` does.
 #[test]
 fn a_released_bucket_keeps_object_ids_that_no_block_beside_it_names() {
-    println!("\n=== whether `node/object_index` is rebuildable from the pages of its bucket ===\n");
+    println!("\n=== whether `node/object_index` is rebuildable from the blocks of its bucket ===\n");
 
     fn engine_on(root: &std::path::Path) -> TemporalEngine {
         TemporalEngine::with_local_dirs(
@@ -567,9 +568,8 @@ fn a_released_bucket_keeps_object_ids_that_no_block_beside_it_names() {
     let engine = engine_on(dir.path());
     load_on(&engine);
 
-    let candidates: Vec<u32> = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&SHARD).expect("shard is loaded");
+    let candidates: Vec<u32> = engine.shards.with_state(SHARD, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
         shard
             .bucket_index
             .bucket_map
@@ -577,16 +577,15 @@ fn a_released_bucket_keeps_object_ids_that_no_block_beside_it_names() {
             .filter(|(_, node)| !node.block_index.is_empty())
             .map(|(routing_bucket, _)| *routing_bucket)
             .collect()
-    };
-    assert!(!candidates.is_empty(), "the reopened store holds no bucket with a page");
+    });
+    assert!(!candidates.is_empty(), "the reopened store holds no bucket with a block");
 
-    let outcome = {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&SHARD).expect("shard is loaded");
+    let outcome = engine.shards.with_state_mut(SHARD, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
         crate::engine::storage_bucket_internals::release_bucket_blocks(shard, &candidates)
-    };
+    });
     println!(
-        "  release: {} of {} candidate bucket(s) released, {} page(s) dropped, {} refused",
+        "  release: {} of {} candidate bucket(s) released, {} block(s) dropped, {} refused",
         outcome.released_buckets.len(),
         candidates.len(),
         outcome.released_blocks,
@@ -595,7 +594,7 @@ fn a_released_bucket_keeps_object_ids_that_no_block_beside_it_names() {
     println!("  refusals by term: {:?}", outcome.refusals);
     assert!(
         outcome.released_blocks > 0,
-        "[CLAUSE state-reached] the release emptied no page list, so the state this finding is \
+        "[CLAUSE state-reached] the release emptied no block list, so the state this finding is \
          about was never built and every assertion below would be free. {} candidate(s) were \
          offered and the terms they failed on are {:?}",
         candidates.len(),
@@ -603,43 +602,42 @@ fn a_released_bucket_keeps_object_ids_that_no_block_beside_it_names() {
     );
 
     // THE TWO HALVES, ON THE SAME BUCKETS.
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("shard is loaded");
-    let identities = crate::engine::state::BlockKeysByPosition::from_lookup(
-        &shard.bucket_index.object_block_lookup,
-    );
-    let mut unnameable: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
-    for routing_bucket in outcome.released_buckets.iter().copied() {
-        let node = shard
-            .bucket_index
-            .bucket_map
-            .get(&routing_bucket)
-            .expect("a released bucket keeps its node");
-        let written = node.object_index.object_count();
-        let named = crate::engine::state::block_identities_in(node, &identities);
-        unnameable.insert(routing_bucket, (written, named.len()));
-    }
-    let total_written: usize = unnameable.values().map(|(written, _)| *written).sum();
-    let total_named: usize = unnameable.values().map(|(_, named)| *named).sum();
-    println!(
-        "  across {} released bucket(s): {total_written} object id(s) WRITTEN, {total_named} \
-         page(s) beside them to name one",
-        unnameable.len()
-    );
-    assert!(
-        total_written > 0,
-        "[CLAUSE written-non-empty] the released buckets carry no object id at all, so there is \
-         nothing a rebuild could lose and this is a finding about an empty set"
-    );
-    assert_eq!(
-        total_named, 0,
-        "[CLAUSE no-page-names-it] the released buckets still hold {total_named} page(s), so the \
-         release did not empty the page list and the derivation below is not over nothing"
-    );
-    println!(
-        "\n  SO `node/object_index` IS NOT REBUILDABLE FROM THE PAGES OF ITS BUCKET. A decoder that\n  \
-         derived it would load each of these {} bucket(s) as holding no objects, which is exactly\n  \
-         the distinction a release depends on. The term is floor.",
-        unnameable.len()
-    );
+    engine.shards.with_state(SHARD, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+        let identities = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+        let mut unnameable: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+        for routing_bucket in outcome.released_buckets.iter().copied() {
+            let node = shard
+                .bucket_index
+                .bucket_map
+                .get(&routing_bucket)
+                .expect("a released bucket keeps its node");
+            let written = node.object_index.object_count();
+            let named = crate::engine::state::block_identities_in(node, &identities);
+            unnameable.insert(routing_bucket, (written, named.len()));
+        }
+        let total_written: usize = unnameable.values().map(|(written, _)| *written).sum();
+        let total_named: usize = unnameable.values().map(|(_, named)| *named).sum();
+        println!(
+            "  across {} released bucket(s): {total_written} object id(s) WRITTEN, {total_named} \
+             block(s) beside them to name one",
+            unnameable.len()
+        );
+        assert!(
+            total_written > 0,
+            "[CLAUSE written-non-empty] the released buckets carry no object id at all, so there is \
+             nothing a rebuild could lose and this is a finding about an empty set"
+        );
+        assert_eq!(
+            total_named, 0,
+            "[CLAUSE no-block-names-it] the released buckets still hold {total_named} block(s), so the \
+             release did not empty the block list and the derivation below is not over nothing"
+        );
+        println!(
+            "\n  SO `node/object_index` IS NOT REBUILDABLE FROM THE BLOCKS OF ITS BUCKET. A decoder that\n  \
+             derived it would load each of these {} bucket(s) as holding no objects, which is exactly\n  \
+             the distinction a release depends on. The term is floor.",
+            unnameable.len()
+        );
+    })
 }

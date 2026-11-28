@@ -1,12 +1,14 @@
 # Context Management On TemporalStore
 
-TemporalStore is the hot serving layer for MatrixArk context management. It
-stores time-keyed agent memory, resource chunks, extracted state, summaries,
+Context-management code lives in TemporalStore, alongside its APIs, SDKs, and
+serving engine. MatrixArk is optional Python tooling, not a separate required
+context-management runtime. TemporalStore stores time-keyed agent memory,
+resource chunks, extracted state, summaries,
 embeddings, and compact retrieval indexes so agents can recall useful context
 without scanning whole transcripts or stuffing every old message into the next
 prompt.
 
-This page is the GitHub-friendly entry point for the context system. It links to
+This block is the GitHub-friendly entry point for the context system. It links to
 the deeper manuals and keeps the first open-source surface focused on the
 serving path: context, features, and control-state capabilities.
 
@@ -57,7 +59,7 @@ scope, node, entity, resource, and topic.
 | `ContextSummary` | L0/L1 summaries for sessions, nodes, and promoted topics. | Stored separately from events; retrieval uses latest serving value. |
 | `ContextEmbedding` | Vector for event text, summaries, resources, or entities. | Model metadata is grouped; records should avoid repeating long model strings. |
 | `ContextIndex` | Compact secondary-index postings. | Used for prefiltering by type/topic/entity/time bucket before candidate fetch. |
-| `ResourceChunk` | Durable chunk of a file, PDF, web page, repo, or other resource. | Large raw files live in object storage; chunks reference stable `raw_uri`. |
+| `ResourceChunk` | Durable chunk of a file, PDF, web block, repo, or other resource. | Large raw files live in object storage; chunks reference stable `raw_uri`. |
 | `SkillSection` | Reusable instructions or procedures. | Shared by tenant/global scope and filtered by access before scoring. |
 | `ContextPack` | Final compact prompt context. | Contains selected content and lightweight telemetry, not verbose audit/debug state. |
 
@@ -152,7 +154,7 @@ That gives both precise session continuity and broader user memory.
 
 ## Resources And Skills
 
-Resource files can be local files, PDFs, web pages, repositories, or object
+Resource files can be local files, PDFs, web blocks, repositories, or object
 store URIs. Large raw files should live in S3, MatrixObject, or another object
 store. TemporalStore keeps hot serving chunks, summaries, embeddings, and
 indexes.
@@ -194,6 +196,78 @@ Ollama/Qwen setup:
   --ollama-models "qwen2.5:0.5b qwen2.5:1.5b nomic-embed-text"
 ```
 
+Enable TemporalStore's native Ollama extraction and embedding path for live
+hooks, bulk ingestion, query embedding, and the asynchronous embedding drainer:
+
+```bash
+export TEMPORALSTORE_CONTEXT_PROVIDER=ollama
+export TEMPORALSTORE_OLLAMA_BASE_URL=http://127.0.0.1:11434
+export TEMPORALSTORE_OLLAMA_EXTRACTION_MODEL=qwen2.5:1.5b
+export TEMPORALSTORE_OLLAMA_EMBEDDING_MODEL=nomic-embed-text
+```
+
+The native client uses Ollama's `/api/chat` structured-output API and batched
+`/api/embed` API. Batch item, input-byte, request-byte, timeout, retry, keep-alive,
+and embedding truncation settings are available under the
+`TEMPORALSTORE_OLLAMA_*` prefix. Existing `MATRIXARK_OLLAMA_*` settings remain
+accepted after the TemporalStore-prefixed names.
+
+For Ollama and OpenAI-compatible providers, a summary level that only echoes the
+source title can reuse the other model-generated level. When both levels only
+echo the title and the source has a different nonempty body, extraction returns
+`model_provider_label_only_summary` instead of reporting successful extraction.
+An unusable batch item does not discard its usable neighbors.
+
+### Mem0 Corpus Growth Runs
+
+The repository's Rust harness exercises the Mem0 HTTP APIs against isolated
+metadata, data-server, and proxy processes:
+
+```bash
+CARGO_BUILD_JOBS=1 bash scripts/mem0_scale_local.sh \
+  --records 100000 --batch-size 64 --infer false \
+  --checkpoints 8192,32768,100000 --searches 100 \
+  --metadata-updates 10 --crud-rounds 10
+```
+
+The runner builds all four executables from this checkout, records source and
+binary hashes, and removes its isolated data on exit. Use `--work-dir` to place
+the report and service logs in an existing shared build area. `--skip-build`
+records that the binaries were not built by the run; it does not establish that
+they match the current sources.
+
+Each checkpoint runs after the completed ingestion batch reaches the requested
+size. Thresholds reached in the same batch share one checkpoint. Reports contain
+actual attempted and acknowledged source counts, memory counts, search latency
+percentiles, and cumulative per-service CPU ticks and RSS snapshots. Checkpoint
+search time is excluded from ingestion throughput. Compare CPU deltas between
+checkpoints using `clock_ticks_per_second`; peak RSS is cumulative, not a phase
+allocation measurement. The sampler excludes external model-server processes.
+
+Explicit ingestion (`--infer false`) requires searches to return the exact source
+marker, including probes of the oldest source and current tail. Inferred ingestion
+(`--infer true`) distinguishes source acknowledgements from extracted fact counts;
+its search validation checks candidate structure, not extraction quality. Supply
+`--provider-json` or `TS_MEM0_PROVIDER_JSON` to select a configured model provider.
+Use a smaller inferred run first when measuring Ollama extraction, and profile
+the Ollama process separately. A successful run alone does not establish flat
+latency, distributed scaling, or model quality.
+
+Each structured extraction request returns the L0/L1 summaries and up to eight
+normalized durable entities in one model call. Entity names and values are
+byte-bounded, duplicate entities are removed before persistence, and the cap
+limits write, memory, and retrieval amplification while preserving facts,
+decisions, preferences, constraints, tasks, people, organizations, and projects
+for candidate retrieval. Node, event, and entity texts share the same bounded
+`/api/embed` batch: repeated text is encoded once, each entity stores its vector
+inline, and retrieval checks the stored encoder identity before exact scoring.
+Raw messages carry the same encoder identity. Retrieval scores each raw-message
+or entity vector as it is read and retains only a fixed top-K heap for that
+record type, so overfetch improves recall without retaining a second vector or
+full candidate array. The returned ContextPack keeps matched chunks, raw
+messages, and entities as separate record types; deduplication is local to each
+type and cannot make one layer erase another.
+
 vLLM setup:
 
 ```bash
@@ -229,9 +303,9 @@ Important lifecycle distinction:
 
 - Cache eviction frees memory only.
 - Logical GC marks records eligible for deletion.
-- Physical reclaim requires tombstones plus page/block compaction or safe skip.
+- Physical reclaim requires tombstones plus block/block compaction or safe skip.
 - Context GC marks raw-event eligibility; the generic TemporalStore storage
-  lifecycle reclaims physical pages and blocks for all capabilities.
+  lifecycle reclaims physical blocks and blocks for all capabilities.
 
 ## First Open-Source Surface
 

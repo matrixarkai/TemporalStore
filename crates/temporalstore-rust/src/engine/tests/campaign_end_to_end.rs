@@ -31,24 +31,24 @@
 //! bought at a fixed tree. A + D against A alone is the number that has been quoted, and it is the
 //! two effects multiplied together with no way to tell which did the work.
 //!
-//! # THE NODE IS PER BUCKET AND THE ENTRY IS PER PAGE
+//! # THE NODE IS PER BUCKET AND THE ENTRY IS PER BLOCK
 //!
 //! At the whole keyspace every key routes to a bucket of its own, so one node per bucket IS one
-//! node per record and its width divides by one. At 1023 a bucket holds tens of pages and the same
+//! node per record and its width divides by one. At 1023 a bucket holds tens of blocks and the same
 //! node divides by the fill. The two structures therefore scale differently with the range, and a
 //! single "bytes per record" line hides it. Both contributions are reported separately.
 //!
 //! # NEVER A MEAN
 //!
-//! Pages per bucket is a histogram with every row printed, percentiles counted off the histogram,
-//! a MAX, and the denominator on the line. A mean of 1.98 pages a bucket was once published for a
+//! Blocks per bucket is a histogram with every row printed, percentiles counted off the histogram,
+//! a MAX, and the denominator on the line. A mean of 1.98 blocks a bucket was once published for a
 //! store containing no bucket holding two.
 //!
 //! # THE CONTROL
 //!
 //! `the_range_buys_nothing_for_a_store_whose_blocks_share_one_object_key` is the workload where the
 //! column effect's mechanism predicts NOTHING: routing takes the object key and never the
-//! component, so one key's many component pages sit in one bucket at every range. If the column
+//! element name, so one key's many element name blocks sit in one bucket at every range. If the column
 //! effect showed up there too, the explanation attributed to it here would be wrong.
 
 #![allow(clippy::all)]
@@ -131,7 +131,7 @@ fn run_batch(engine: &TemporalEngine, commands: Vec<Command>) {
     }
 }
 
-/// The workload every cell is measured over: distinct routed string keys, one page each.
+/// The workload every cell is measured over: distinct routed string keys, one block each.
 fn seed_commands(count: usize) -> (Vec<String>, Vec<Command>) {
     let keys: Vec<String> = (0..count).map(|i| format!("fill-{i:06}")).collect();
     let commands = keys
@@ -204,7 +204,7 @@ impl BlocksPerBucket {
         self.counts.keys().copied().next().unwrap_or_default()
     }
 
-    /// Counted off the histogram, never interpolated: every value this can return is a page count
+    /// Counted off the histogram, never interpolated: every value this can return is a block count
     /// that some bucket actually holds.
     fn percentile(&self, fraction: f64) -> usize {
         let buckets = self.buckets();
@@ -224,7 +224,7 @@ impl BlocksPerBucket {
 
     fn line(&self, label: &str) {
         println!(
-            "    {label:<40} buckets {:>6} pages {:>6} | mean {:>8.3} min {:>4} p50 {:>4} \
+            "    {label:<40} buckets {:>6} blocks {:>6} | mean {:>8.3} min {:>4} p50 {:>4} \
              p90 {:>4} p99 {:>4} MAX {:>4}",
             self.buckets(),
             self.blocks(),
@@ -249,7 +249,7 @@ impl BlocksPerBucket {
         );
         if self.counts.len() > 24 {
             println!(
-                "        {} distinct page counts; printing the sixteen widest and the sixteen \
+                "        {} distinct block counts; printing the sixteen widest and the sixteen \
                  narrowest over a denominator of {buckets}",
                 self.counts.len()
             );
@@ -257,21 +257,21 @@ impl BlocksPerBucket {
                 self.counts.iter().map(|(h, c)| (*h, *c)).collect();
             for (held, count) in rows.iter().take(16) {
                 println!(
-                    "        {held:>6} page(s): {count:>6} buckets ({:>7.3}% of {buckets})",
+                    "        {held:>6} block(s): {count:>6} buckets ({:>7.3}% of {buckets})",
                     100.0 * *count as f64 / buckets.max(1) as f64
                 );
             }
             println!("        ...");
             for (held, count) in rows.iter().rev().take(16).rev() {
                 println!(
-                    "        {held:>6} page(s): {count:>6} buckets ({:>7.3}% of {buckets})",
+                    "        {held:>6} block(s): {count:>6} buckets ({:>7.3}% of {buckets})",
                     100.0 * *count as f64 / buckets.max(1) as f64
                 );
             }
         } else {
             for (held, count) in &self.counts {
                 println!(
-                    "        {held:>6} page(s): {count:>6} buckets ({:>7.3}% of {buckets})",
+                    "        {held:>6} block(s): {count:>6} buckets ({:>7.3}% of {buckets})",
                     100.0 * *count as f64 / buckets.max(1) as f64
                 );
             }
@@ -280,40 +280,43 @@ impl BlocksPerBucket {
 }
 
 fn blocks_per_bucket(engine: &TemporalEngine) -> BlocksPerBucket {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut hist = BlocksPerBucket::default();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        if bucket.block_index.is_empty() {
-            continue;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut hist = BlocksPerBucket::default();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            if bucket.block_index.is_empty() {
+                continue;
+            }
+            *hist.counts.entry(bucket.block_index.len()).or_default() += 1;
         }
-        *hist.counts.entry(bucket.block_index.len()).or_default() += 1;
-    }
-    hist
+        hist
+    })
 }
 
 /// (Empty, One, Many) arm counts over the whole bucket map -- released and empty buckets included,
-/// because a node exists whether or not its bucket holds a page and a node is what the per-bucket
+/// because a node exists whether or not its bucket holds a block and a node is what the per-bucket
 /// contribution is charged on.
 fn block_index_arms(engine: &TemporalEngine) -> (usize, usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut arms = (0usize, 0usize, 0usize);
-    for bucket in shard.bucket_index.bucket_map.values() {
-        match &bucket.block_index {
-            crate::engine::state::BlockIndexMap::Empty => arms.0 += 1,
-            crate::engine::state::BlockIndexMap::One(..) => arms.1 += 1,
-            crate::engine::state::BlockIndexMap::Many(..) => arms.2 += 1,
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut arms = (0usize, 0usize, 0usize);
+        for bucket in shard.bucket_index.bucket_map.values() {
+            match &bucket.block_index {
+                crate::engine::state::BlockIndexMap::Empty => arms.0 += 1,
+                crate::engine::state::BlockIndexMap::One(..) => arms.1 += 1,
+                crate::engine::state::BlockIndexMap::Many(..) => arms.2 += 1,
+            }
         }
-    }
-    arms
+        arms
+    })
 }
 
-/// Nodes in the bucket map, whether or not their bucket holds a page.
+/// Nodes in the bucket map, whether or not their bucket holds a block.
 fn node_count(engine: &TemporalEngine) -> usize {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    shard.bucket_index.bucket_map.len()
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        shard.bucket_index.bucket_map.len()
+    })
 }
 
 // =============================================================================================
@@ -322,9 +325,9 @@ fn node_count(engine: &TemporalEngine) -> usize {
 
 /// THE WIDTHS AT THIS END, READ WITH `size_of` RATHER THAN QUOTED, AND THE STRIDE BESIDE THEM.
 ///
-/// A struct width is not what memory costs. The page list holds PAIRS, and a pair re-aligns to the
+/// A struct width is not what memory costs. The block list holds PAIRS, and a pair re-aligns to the
 /// wider of its members' alignments and pads to a multiple of it -- so the number that multiplies
-/// by the page count is `size_of::<(u64, BlockIndex)>()` and not `size_of::<BlockIndex>()`. A
+/// by the block count is `size_of::<(u64, BlockIndex)>()` and not `size_of::<BlockIndex>()`. A
 /// narrowing that takes the entry below the next multiple of its alignment buys nothing at all in
 /// the container, and only the stride can say so.
 ///
@@ -350,7 +353,7 @@ fn the_widths_and_the_container_stride_at_this_end_of_the_campaign() {
         align_of::<BucketNode>()
     );
     println!(
-        "  BlockIndex      {entry:>4} B  (align {})   PER PAGE",
+        "  BlockIndex      {entry:>4} B  (align {})   PER BLOCK",
         align_of::<BlockIndex>()
     );
     println!(
@@ -358,12 +361,12 @@ fn the_widths_and_the_container_stride_at_this_end_of_the_campaign() {
         align_of::<BlockIndexMap>()
     );
     println!(
-        "  ElementEntry    {address:>4} B  (align {})   PER PAGE, inside the entry",
+        "  ElementEntry    {address:>4} B  (align {})   PER BLOCK, inside the entry",
         align_of::<crate::ElementEntry>()
     );
     println!("CONTAINER STRIDE");
     println!(
-        "  (u64, BlockIndex) {stride:>4} B  (align {})  <- THIS is what multiplies by the page \
+        "  (u64, BlockIndex) {stride:>4} B  (align {})  <- THIS is what multiplies by the block \
          count, not {entry}",
         align_of::<(u64, BlockIndex)>()
     );
@@ -478,7 +481,7 @@ impl Cell {
     fn node_bytes_per_record(&self, node_width: usize) -> f64 {
         (self.nodes * node_width) as f64 / self.records as f64
     }
-    /// The per-PAGE structure's share, per record: one container slot per page.
+    /// The per-BLOCK structure's share, per record: one container slot per block.
     fn block_bytes_per_record(&self, stride: usize) -> f64 {
         (self.blocks * stride) as f64 / self.records as f64
     }
@@ -512,7 +515,7 @@ fn measure_cell(arm: usize, records: usize, end_routing_bucket: u32) -> (Cell, B
     let nodes = node_count(&engine);
     assert!(
         hist.blocks() >= records,
-        "the cell on 0..{end_routing_bucket} at {records} records filed {} pages; the fixture did \
+        "the cell on 0..{end_routing_bucket} at {records} records filed {} blocks; the fixture did \
          not reach the population it claims",
         hist.blocks()
     );
@@ -580,7 +583,7 @@ fn the_four_cells_of_the_campaign_on_one_instrument_at_two_corpus_sizes() {
     let stride = size_of::<(u64, BlockIndex)>();
     println!(
         "THIS END: BucketNode {node_width} B per bucket, (u64, BlockIndex) stride {stride} B per \
-         page, store path {STORE_PATH_CHARS} characters"
+         block, store path {STORE_PATH_CHARS} characters"
     );
 
     let mut arm = 10usize;
@@ -619,7 +622,7 @@ fn the_four_cells_of_the_campaign_on_one_instrument_at_two_corpus_sizes() {
     println!("WHERE THE STRUCTURES LAND, PER RECORD -- THE TWO DIVIDE DIFFERENTLY");
     println!(
         "  {:<9} {:<12} {:>14} {:>14} {:>12} {:>12}",
-        "records", "range", "node B/rec", "page B/rec", "pages/bkt", "keys/bkt"
+        "records", "range", "node B/rec", "block B/rec", "pages/bkt", "keys/bkt"
     );
     for (cell, hist) in &cells {
         println!(
@@ -677,7 +680,7 @@ fn the_four_cells_of_the_campaign_on_one_instrument_at_two_corpus_sizes() {
             );
         }
 
-        // The mechanism: narrowing groups keys, so there are fewer nodes for the same pages.
+        // The mechanism: narrowing groups keys, so there are fewer nodes for the same blocks.
         assert!(
             narrow.nodes < wide.nodes,
             "narrowing to 0..{NARROW_END} left {} nodes against the whole keyspace's {}; if the \
@@ -687,16 +690,16 @@ fn the_four_cells_of_the_campaign_on_one_instrument_at_two_corpus_sizes() {
         );
         assert_eq!(
             wide.blocks, narrow.blocks,
-            "the two ranges filed {} and {} pages for the same {records} records; the range is \
-             supposed to move where a page is filed and never how many there are, and a row \
-             comparison over two different page counts is not one",
+            "the two ranges filed {} and {} blocks for the same {records} records; the range is \
+             supposed to move where a block is filed and never how many there are, and a row \
+             comparison over two different block counts is not one",
             wide.blocks, narrow.blocks
         );
     }
 }
 
 /// THE PER-CELL ARM SPLIT, SEPARATELY, BECAUSE THE ARM A BUCKET SITS IN IS WHAT DECIDES WHETHER
-/// ITS PAGE IS HELD INLINE OR BEHIND A POINTER -- AND THAT IS THE ONE THING THE REQUEST COLUMN
+/// ITS BLOCK IS HELD INLINE OR BEHIND A POINTER -- AND THAT IS THE ONE THING THE REQUEST COLUMN
 /// CANNOT SEE.
 ///
 /// rust-internal: reads the engine's own bucket index, no product behaviour
@@ -743,13 +746,13 @@ fn the_arm_a_bucket_sits_in_at_each_range_and_corpus_size() {
 // THE CONTROL
 // =============================================================================================
 
-/// THE RANGE BUYS NOTHING FOR A STORE WHOSE PAGES SHARE ONE OBJECT KEY -- AGAINST A NOISE BAND
+/// THE RANGE BUYS NOTHING FOR A STORE WHOSE BLOCKS SHARE ONE OBJECT KEY -- AGAINST A NOISE BAND
 /// THIS CONTROL MEASURES FIRST, IN ABBA ORDER.
 ///
 /// The column effect is attributed to one mechanism: the range width is the modulus, so narrowing
 /// it groups distinct OBJECT KEYS into shared buckets and amortises the per-bucket node. This is
 /// the workload where that mechanism predicts NOTHING -- routing takes the object key and never
-/// the component, so one key's many component pages sit in a single bucket at every range.
+/// the element name, so one key's many element name blocks sit in a single bucket at every range.
 ///
 /// A FIRST DRAFT OF THIS CONTROL COMPARED ONE ARM AGAINST ONE ARM and read -2.95% of request
 /// bytes, with the allocation COUNT apart by 8 in 110,629. Eight allocations cannot carry 189 kB.
@@ -763,7 +766,7 @@ fn the_arm_a_bucket_sits_in_at_each_range_and_corpus_size() {
 /// assertion is that the between-arm shift does not exceed the band the instrument itself showed.
 /// That bound comes from the data.
 ///
-/// THE STRUCTURAL FIGURES ARE HELD TO 0.00% EXACTLY, with no band at all: bucket count, page count
+/// THE STRUCTURAL FIGURES ARE HELD TO 0.00% EXACTLY, with no band at all: bucket count, block count
 /// and widest bucket are counts of what the engine filed, they are not subject to a buffer
 /// quantum, and if the range moved any of them the mechanism this module attributes the column
 /// effect to would be the wrong mechanism.
@@ -779,7 +782,7 @@ fn the_range_buys_nothing_for_a_store_whose_blocks_share_one_object_key() {
     const ABBA: [u32; 4] = [WIDE_END, NARROW_END, NARROW_END, WIDE_END];
 
     let mut arm = 70usize;
-    // (range, buckets, pages, widest, request, chunk, allocations)
+    // (range, buckets, blocks, widest, request, chunk, allocations)
     let mut runs: Vec<(u32, usize, usize, usize, u64, u64, u64)> = Vec::new();
 
     for end_routing_bucket in ABBA {
@@ -799,7 +802,7 @@ fn the_range_buys_nothing_for_a_store_whose_blocks_share_one_object_key() {
         let counts = probe.stop();
         let hist = blocks_per_bucket(&engine);
         println!(
-            "  run {} on {:<12} buckets {:>4} pages {:>6} MAX {:>6} | request {:>10} B chunk \
+            "  run {} on {:<12} buckets {:>4} blocks {:>6} MAX {:>6} | request {:>10} B chunk \
              {:>10} B allocations {:>8}",
             runs.len() + 1,
             range_label(end_routing_bucket),
@@ -824,20 +827,20 @@ fn the_range_buys_nothing_for_a_store_whose_blocks_share_one_object_key() {
     }
 
     // NON-VACUITY BEFORE ANYTHING ELSE. "No effect" over a store that wrote nothing is the
-    // cheapest false control available, and so is one whose components never shared a bucket.
+    // cheapest false control available, and so is one whose element names never shared a bucket.
     for (range, buckets, blocks, widest, ..) in &runs {
         assert!(
             *blocks >= MEMBERS,
-            "an arm on 0..{range} filed {blocks} pages for {MEMBERS} components"
+            "an arm on 0..{range} filed {blocks} blocks for {MEMBERS} element names"
         );
         assert_eq!(
             1, *buckets,
-            "an arm on 0..{range} occupied {buckets} buckets, so its components did not share a \
+            "an arm on 0..{range} occupied {buckets} buckets, so its element names did not share a \
              bucket and this is not the shape the control names"
         );
         assert!(
             *widest > 1,
-            "an arm on 0..{range} has a widest bucket of {widest} page, so nothing was grouped"
+            "an arm on 0..{range} has a widest bucket of {widest} block, so nothing was grouped"
         );
     }
 
@@ -847,8 +850,8 @@ fn the_range_buys_nothing_for_a_store_whose_blocks_share_one_object_key() {
         assert_eq!(
             first,
             (run.1, run.2, run.3),
-            "run {} on 0..{} filed {} buckets / {} pages / widest {} against run 1's {:?}; \
-             routing takes the object key and never the component, so the range cannot split one \
+            "run {} on 0..{} filed {} buckets / {} blocks / widest {} against run 1's {:?}; \
+             routing takes the object key and never the element name, so the range cannot split one \
              key -- if it did here, the mechanism the column effect is attributed to is not the \
              mechanism",
             i + 1,
@@ -860,7 +863,7 @@ fn the_range_buys_nothing_for_a_store_whose_blocks_share_one_object_key() {
         );
     }
     println!(
-        "  CONTROL structure: every one of the {} arms filed {:?} (buckets, pages, widest) -- \
+        "  CONTROL structure: every one of the {} arms filed {:?} (buckets, blocks, widest) -- \
          0.00%, exactly, with no band",
         runs.len(),
         first
@@ -899,7 +902,7 @@ fn the_range_buys_nothing_for_a_store_whose_blocks_share_one_object_key() {
         );
         assert!(
             between.abs() <= band.max(0.000_1),
-            "on a store whose pages all share one object key the range moved {label} by \
+            "on a store whose blocks all share one object key the range moved {label} by \
              {between:+.4}%, which is OUTSIDE the {band:.4}% band two runs of the SAME range \
              showed. A shift larger than the instrument's own spread on a workload where the \
              range can group nothing is a second channel, and the column effect measured in this \
@@ -950,7 +953,7 @@ fn rss_cell(arm: usize, records: usize, end_routing_bucket: u32) {
     println!(
         "RSS CELL {records} records on {} | baseline VmRSS {baseline_rss} kB VmHWM \
          {baseline_hwm} kB | after VmRSS {after_rss} kB VmHWM {after_hwm} kB | delta RSS {} kB \
-         = {:.2} B/record | peak {} kB = {:.2} B/record | buckets {} pages {}",
+         = {:.2} B/record | peak {} kB = {:.2} B/record | buckets {} blocks {}",
         range_label(end_routing_bucket),
         after_rss as i64 - baseline_rss as i64,
         1024.0 * (after_rss as f64 - baseline_rss as f64) / records as f64,

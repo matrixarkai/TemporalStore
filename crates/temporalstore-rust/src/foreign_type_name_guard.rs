@@ -63,6 +63,11 @@ const FIXED_WIDTH_INT_NEEDLES: &[&str] =
 /// The common argument, which does most of the work: this crate's methods are `snake_case`, so a
 /// `CamelCase` method name is already not Rust and its presence can only be a copy. The type
 /// names each get a specific argument about the word OUR vocabulary uses instead.
+///
+/// THESE NEEDLES ARE SOMEONE ELSE'S SPELLINGS, SO A RENAME SWEEP MUST NOT TOUCH THEM. A sweep that
+/// rewrote `page` to `block` here turned `MultiPageObject` into `MultiBlockObject`, which is the
+/// name of our own `BucketLayoutState` variant, and the guard then failed on our own source. A
+/// needle that equals a name this crate uses is the symptom.
 const FOREIGN_NAME_NEEDLES: &[(&str, &str)] = &[
     (
         "META_DIRTY",
@@ -75,7 +80,7 @@ const FOREIGN_NAME_NEEDLES: &[(&str, &str)] = &[
     (
         "TRIVIAL_PAGE",
         "From the same source and removed by the same change, as REDUNDANT rather than merely \
-         foreign: its documented meaning was that the page is deleted, which `BLOCK_DELETED` \
+         foreign: its documented meaning was that the block is deleted, which `BLOCK_DELETED` \
          already carries. Our word for this is `deleted`, which 141 files already use. Two bits \
          for one fact is the defect; the borrowed name was how it arrived.",
     ),
@@ -103,10 +108,10 @@ const FOREIGN_NAME_NEEDLES: &[(&str, &str)] = &[
     ),
     (
         "MultiPageObject",
-        "Our word for a stored unit is BLOCK, not page: `ElementEntry`, `block_size`, \
+        "Our word for a stored unit is BLOCK, not PAGE: `ElementEntry`, `block_size`, \
          `block_in_log`, and `page_segment_id` was renamed to `block_slab_id`. A new CamelCase \
-         `*Page*` type name is therefore a copy rather than a coinage. Our own layout policies \
-         spell this concept `single_block_object` and `component_block_object`, in snake_case, and \
+         `*Block*` type name is therefore a copy rather than a coinage. Our own layout policies \
+         spell this concept `single_block_object` and `element_block_object`, in snake_case, and \
          those are stored strings this scan leaves alone.",
     ),
     (
@@ -381,7 +386,7 @@ mod tests {
             "#[serde(rename = \"routing_slot\")]",
             "pub block_in_log: bool,",
             "    \"single_block_object\"",
-            "        \"hash\" | \"set\" => \"component_block_object\",",
+            "        \"hash\" | \"set\" => \"element_block_object\",",
             "let mut round_trips = 0; // skips and flips are fine too",
             "Sequence = \"sequence\" @ 5,",
             // What the repaired descriptor table now carries.

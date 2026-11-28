@@ -15,7 +15,7 @@
 //! refusal is untested is a bump that might not refuse.
 //!
 //! [`a_pre_bump_index_is_refused_rather_than_read`] drives a stale-stamped image through the real
-//! load path and asserts `RefusedStaleStamp`.
+//! load path and asserts the refusal is counted as `Undecodable`.
 //! [`an_index_at_the_new_stamp_is_accepted`] is the positive control -- the same fixture at 15 is
 //! accepted and its data comes back -- without which the refusal arm passes just as well when the
 //! fixture never reached the load path.
@@ -35,7 +35,7 @@
 //!
 //! # THE REPLAY CONSEQUENCE
 //!
-//! Every index written before 15 is refused on load, counted as `RefusedStaleStamp`, and the shard
+//! Every index written before 15 is refused on load, counted as `Undecodable`, and the shard
 //! rebuilds from its WAL. Slower and correct.
 //!
 //! # WHAT THIS CHANGE IS NOT
@@ -93,13 +93,14 @@ fn build_fixture(dir: &std::path::Path) {
 
 /// How many distinct members the shard holds for `KEY`, and in which representation.
 fn held(engine: &TemporalEngine) -> Option<(u64, bool)> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD)?;
-    let bucket = shard.control_state_changes.get(KEY)?.get(&BUCKET_MS)?;
-    Some((
-        bucket.distinct_hint(),
-        matches!(bucket, DistinctBucket::Sketch(_)),
-    ))
+    engine.shards.with_state(SHARD, |state| {
+        let shard = state?;
+        let bucket = shard.control_state_changes.get(KEY)?.get(&BUCKET_MS)?;
+        Some((
+            bucket.distinct_hint(),
+            matches!(bucket, DistinctBucket::Sketch(_)),
+        ))
+    })
 }
 
 /// A PRE-BUMP INDEX IS REFUSED BY THE STAMP, NOT READ.
@@ -110,29 +111,42 @@ fn a_pre_bump_index_is_refused_rather_than_read() {
 
     let path = base_index_path(dir.path());
     let bytes = std::fs::read(&path).expect("a flushed base index exists");
-    let mut restored = crate::engine::decode_index_bytes(&bytes).expect("the base index decodes");
+    let restored = crate::engine::decode_index_bytes(&bytes).expect("the base index decodes");
     assert_eq!(
         restored.index_format_version,
         crate::engine::SHARD_INDEX_FORMAT_VERSION,
         "denominator: the index just written must carry the CURRENT stamp, or staling it below \
          changes nothing"
     );
-    restored.index_format_version = crate::engine::SHARD_INDEX_FORMAT_VERSION - 1;
-    std::fs::write(&path, crate::engine::encode_index_bytes(&restored)).expect("write");
+    // THE STAMP IS THE CONTAINER HEADER'S: the same payload behind a header that names the previous
+    // struct version. The reader compares it before it reads the payload, so this is "an index an
+    // older build wrote" and the decode refuses it.
+    let stale = crate::engine::encode_index_bytes_at_version(
+        &restored,
+        crate::engine::SHARD_INDEX_FORMAT_VERSION - 1,
+    );
+    let refusal = crate::engine::decode_index_bytes(&stale)
+        .err()
+        .expect("an image stamped one version back must be refused by the decode");
+    assert!(
+        refusal.contains("struct version"),
+        "the stale image was refused, but not on its header's struct version: {refusal}"
+    );
+    std::fs::write(&path, &stale).expect("write");
 
     reset_index_load_path_counts();
     let reloaded = engine_at(dir.path());
     reloaded.load_shard(SHARD);
-    let (accepted_n, stale_n, absent_n, decode_n) = index_load_path_counts();
+    let (accepted_n, absent_n, decode_n) = index_load_path_counts();
     println!(
-        "  stamp {} against {} -> stale {stale_n}, decode {decode_n}, absent {absent_n}, accepted {accepted_n}",
+        "  stamp {} against {} -> decode {decode_n}, absent {absent_n}, accepted {accepted_n}",
         crate::engine::SHARD_INDEX_FORMAT_VERSION - 1,
         crate::engine::SHARD_INDEX_FORMAT_VERSION
     );
     assert!(
-        stale_n > 0,
-        "an index stamped below {} must be counted as a STALE-STAMP refusal; got stale {stale_n} \
-         decode {decode_n} absent {absent_n} accepted {accepted_n}",
+        decode_n > 0,
+        "an index stamped below {} must be REFUSED and counted; got decode {decode_n} absent \
+         {absent_n} accepted {accepted_n}",
         crate::engine::SHARD_INDEX_FORMAT_VERSION
     );
     // Refused and REBUILT, not refused and lost: replay re-derives the three members.
@@ -156,16 +170,16 @@ fn an_index_at_the_new_stamp_is_accepted() {
     reset_index_load_path_counts();
     let reloaded = engine_at(dir.path());
     reloaded.load_shard(SHARD);
-    let (accepted_n, stale_n, absent_n, decode_n) = index_load_path_counts();
+    let (accepted_n, absent_n, decode_n) = index_load_path_counts();
     println!(
-        "  stamp {} -> stale {stale_n}, decode {decode_n}, absent {absent_n}, accepted {accepted_n}",
+        "  stamp {} -> decode {decode_n}, absent {absent_n}, accepted {accepted_n}",
         crate::engine::SHARD_INDEX_FORMAT_VERSION
     );
     assert!(
         accepted_n > 0,
         "an index at the current stamp must be ACCEPTED, or the refusal arm is measuring a \
-         fixture that never reached the load path; got stale {stale_n} decode {decode_n} absent \
-         {absent_n} accepted {accepted_n}"
+         fixture that never reached the load path; got decode {decode_n} absent {absent_n} \
+         accepted {accepted_n}"
     );
     assert_eq!(
         Some((3, false)),
@@ -185,9 +199,8 @@ fn the_pre_bump_bucket_shape_cannot_be_read_as_the_new_one() {
     // Through the JSON codec so exactly ONE thing differs: the bucket's value shape. Building a
     // minimal hand-written image instead would also be missing every field that has no
     // `#[serde(default)]`, and the decode would fail for that reason rather than this one.
-    let json = crate::engine::encode_index_bytes_as_plain_json(&restored);
     let mut value: serde_json::Value =
-        serde_json::from_slice(&json).expect("a plain-JSON index parses as JSON");
+        serde_json::to_value(&restored).expect("the state serializes as a JSON value");
     let bucket = value
         .get_mut("control_state_changes")
         .and_then(|m| m.get_mut(KEY))
@@ -201,9 +214,12 @@ fn the_pre_bump_bucket_shape_cannot_be_read_as_the_new_one() {
     );
     // The pre-bump shape: the member set itself, with no variant tag around it.
     *bucket = serde_json::json!([[97], [98], [99]]);
-    let pre_bump = serde_json::to_vec(&value).expect("the rewritten image serializes");
 
-    let outcome = crate::engine::decode_index_bytes(&pre_bump);
+    // The TYPE's own reading of the doctored value. This asserted `decode_index_bytes` over plain
+    // JSON, whose only job here was to be `serde_json::from_slice::<ShardState>`; that reader is
+    // being retired, and the question -- can a pre-bump bucket value be read as the new shape -- is
+    // about the struct's deserializer, so it is asked of the struct's deserializer.
+    let outcome = serde_json::from_value::<crate::engine::state::ShardState>(value);
     println!("  decoding a pre-bump bucket against the new shape -> {outcome:?}");
     assert!(
         outcome.is_err(),
@@ -256,15 +272,16 @@ fn the_conversion_swaps_the_variant_in_place() {
     );
 
     {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&SHARD).expect("the shard is loaded");
-        assert!(
-            shard.control_distinct_sketch,
-            "denominator: the gate must be on the shard, or no conversion will happen"
-        );
-        for index in 0..=DISTINCT_SKETCH_THRESHOLD {
-            record_change(shard, KEY, BUCKET_MS, format!("member-{index}").into_bytes());
-        }
+        engine.shards.with_state_mut(SHARD, |state| {
+            let shard = state.expect("the shard is loaded");
+            assert!(
+                shard.control_distinct_sketch,
+                "denominator: the gate must be on the shard, or no conversion will happen"
+            );
+            for index in 0..=DISTINCT_SKETCH_THRESHOLD {
+                record_change(shard, KEY, BUCKET_MS, format!("member-{index}").into_bytes());
+            }
+        })
     }
 
     let (hint, sketched) = held(&engine).expect("the bucket exists");
@@ -275,24 +292,25 @@ fn the_conversion_swaps_the_variant_in_place() {
     );
     // ONE bucket, in ONE map. The old shape could hold the same (key, bucket) in two maps at
     // once; this one cannot represent that, which is the whole of what the merge buys.
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("the shard is loaded");
-    assert_eq!(
-        1,
-        shard
-            .control_state_changes
-            .get(KEY)
-            .map_or(0, |series| series.len()),
-        "the key must hold exactly the one bucket that was written to"
-    );
-    let counted = count_changes(shard, KEY, 0, BUCKET_MS + 1);
-    println!("  count_changes over the sketched window -> {counted}");
-    assert!(
-        counted > 3_500 && counted < 4_700,
-        "the estimate over a converted bucket of {} distinct members came back {counted}, which \
-         is outside what a P=12 sketch should produce",
-        DISTINCT_SKETCH_THRESHOLD + 2
-    );
+    engine.shards.with_state(SHARD, |state| {
+        let shard = state.expect("the shard is loaded");
+        assert_eq!(
+            1,
+            shard
+                .control_state_changes
+                .get(KEY)
+                .map_or(0, |series| series.len()),
+            "the key must hold exactly the one bucket that was written to"
+        );
+        let counted = count_changes(shard, KEY, 0, BUCKET_MS + 1);
+        println!("  count_changes over the sketched window -> {counted}");
+        assert!(
+            counted > 3_500 && counted < 4_700,
+            "the estimate over a converted bucket of {} distinct members came back {counted}, which \
+             is outside what a P=12 sketch should produce",
+            DISTINCT_SKETCH_THRESHOLD + 2
+        );
+    })
 }
 
 /// THE EXACT PATH IS UNCHANGED WHEN NOTHING IN THE WINDOW IS SKETCHED.
@@ -302,22 +320,23 @@ fn an_unsketched_window_still_counts_exactly() {
     let engine = engine_at(dir.path());
     engine.load_shard(SHARD);
     {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&SHARD).expect("the shard is loaded");
-        assert!(
-            !shard.control_distinct_sketch,
-            "denominator: the gate is off by default, which is the arm this measures"
-        );
-        for index in 0..10 {
-            record_change(shard, KEY, BUCKET_MS, format!("member-{index}").into_bytes());
-        }
-        // A duplicate, to show the count is DISTINCT and not a total.
-        record_change(shard, KEY, BUCKET_MS, b"member-0".to_vec());
-        assert_eq!(
-            10,
-            count_changes(shard, KEY, 0, BUCKET_MS + 1),
-            "an unsketched window must count exactly, duplicates absorbed"
-        );
+        engine.shards.with_state_mut(SHARD, |state| {
+            let shard = state.expect("the shard is loaded");
+            assert!(
+                !shard.control_distinct_sketch,
+                "denominator: the gate is off by default, which is the arm this measures"
+            );
+            for index in 0..10 {
+                record_change(shard, KEY, BUCKET_MS, format!("member-{index}").into_bytes());
+            }
+            // A duplicate, to show the count is DISTINCT and not a total.
+            record_change(shard, KEY, BUCKET_MS, b"member-0".to_vec());
+            assert_eq!(
+                10,
+                count_changes(shard, KEY, 0, BUCKET_MS + 1),
+                "an unsketched window must count exactly, duplicates absorbed"
+            );
+        })
     }
 }
 
@@ -429,39 +448,40 @@ fn the_conversion_no_longer_shrinks_the_membership_sum() {
             .ok
     );
 
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&SHARD).expect("the shard is loaded");
-    assert!(shard.control_distinct_sketch, "denominator: the gate must be on");
+    engine.shards.with_state_mut(SHARD, |state| {
+        let shard = state.expect("the shard is loaded");
+        assert!(shard.control_distinct_sketch, "denominator: the gate must be on");
 
-    // Fill to exactly the threshold -- still exact -- and read the sum. ONE SHORT OF THE
-    // THRESHOLD, because the seed write above already put a member in: the denominator below
-    // caught this as an already-converted bucket on the first run, which is what it is for.
-    for index in 0..DISTINCT_SKETCH_THRESHOLD - 1 {
-        record_change(shard, KEY, BUCKET_MS, format!("member-{index}").into_bytes());
-    }
-    let before = super::super::key_membership_size(shard, KEY);
-    let exact_before = matches!(
-        shard.control_state_changes.get(KEY).and_then(|s| s.get(&BUCKET_MS)),
-        Some(DistinctBucket::Exact(_))
-    );
-    assert!(exact_before, "denominator: the bucket must still be exact before the conversion");
+        // Fill to exactly the threshold -- still exact -- and read the sum. ONE SHORT OF THE
+        // THRESHOLD, because the seed write above already put a member in: the denominator below
+        // caught this as an already-converted bucket on the first run, which is what it is for.
+        for index in 0..DISTINCT_SKETCH_THRESHOLD - 1 {
+            record_change(shard, KEY, BUCKET_MS, format!("member-{index}").into_bytes());
+        }
+        let before = super::super::key_membership_size(shard, KEY);
+        let exact_before = matches!(
+            shard.control_state_changes.get(KEY).and_then(|s| s.get(&BUCKET_MS)),
+            Some(DistinctBucket::Exact(_))
+        );
+        assert!(exact_before, "denominator: the bucket must still be exact before the conversion");
 
-    // One more value tips it over, converting the bucket in place.
-    record_change(shard, KEY, BUCKET_MS, b"the-one-that-converts".to_vec());
-    let after = super::super::key_membership_size(shard, KEY);
-    let sketched_after = matches!(
-        shard.control_state_changes.get(KEY).and_then(|s| s.get(&BUCKET_MS)),
-        Some(DistinctBucket::Sketch(_))
-    );
-    println!("  membership sum {before} -> {after}, converted {sketched_after}");
-    assert!(
-        sketched_after,
-        "denominator: the conversion must have happened, or there is nothing to say about the sum"
-    );
-    assert_eq!(
-        before, after,
-        "the conversion changed the membership sum. If it SHRANK, the capture fires again and the          consequence this test documents has gone away -- which would be fine, but the doc above          is then wrong and should be deleted rather than left to mislead."
-    );
+        // One more value tips it over, converting the bucket in place.
+        record_change(shard, KEY, BUCKET_MS, b"the-one-that-converts".to_vec());
+        let after = super::super::key_membership_size(shard, KEY);
+        let sketched_after = matches!(
+            shard.control_state_changes.get(KEY).and_then(|s| s.get(&BUCKET_MS)),
+            Some(DistinctBucket::Sketch(_))
+        );
+        println!("  membership sum {before} -> {after}, converted {sketched_after}");
+        assert!(
+            sketched_after,
+            "denominator: the conversion must have happened, or there is nothing to say about the sum"
+        );
+        assert_eq!(
+            before, after,
+            "the conversion changed the membership sum. If it SHRANK, the capture fires again and the consequence this test documents has gone away -- which would be fine, but the doc above is then wrong and should be deleted rather than left to mislead."
+        );
+    })
 }
 
 /// THE COMPATIBILITY KEY IS GONE FROM THE STORED IMAGE, AND THE ROWS ARE IN THE CONSOLIDATED MAP.
@@ -503,19 +523,19 @@ fn the_stored_image_no_longer_carries_the_control_state_blocks_key() {
 
     // DENOMINATOR: the fixture really produced a control-state block.
     {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&SHARD).expect("the shard is loaded");
-        assert!(
-            !shard.control_state_blocks().is_empty(),
-            "denominator: the fixture wrote no control-state block, so the absence of the stored              key below would be satisfied by an empty store and would mean nothing"
-        );
+        engine.shards.with_state(SHARD, |state| {
+            let shard = state.expect("the shard is loaded");
+            assert!(
+                !shard.control_state_blocks().is_empty(),
+                "denominator: the fixture wrote no control-state block, so the absence of the stored key below would be satisfied by an empty store and would mean nothing"
+            );
+        })
     }
 
     let bytes = std::fs::read(base_index_path(dir.path())).expect("a flushed base index exists");
     let restored = crate::engine::decode_index_bytes(&bytes).expect("the base index decodes");
-    let json = crate::engine::encode_index_bytes_as_plain_json(&restored);
     let value: serde_json::Value =
-        serde_json::from_slice(&json).expect("a plain-JSON index parses as JSON");
+        serde_json::to_value(&restored).expect("the state serializes as a JSON value");
     let top_level: Vec<&String> = value
         .as_object()
         .expect("the index is a JSON object")
@@ -525,22 +545,23 @@ fn the_stored_image_no_longer_carries_the_control_state_blocks_key() {
         top_level.iter().filter(|k| k.contains("control")).collect::<Vec<_>>());
     assert!(
         value.get("control_state_blocks").is_none(),
-        "the stored image still spells the top-level `control_state_blocks` key. That is the          compatibility shim, and the stamp bump in this change is what paid for taking it out;          leaving it means the stamp was spent and the cost it was spent on is still being paid."
+        "the stored image still spells the top-level `control_state_blocks` key. That is the compatibility shim, and the stamp bump in this change is what paid for taking it out; leaving it means the stamp was spent and the cost it was spent on is still being paid."
     );
     assert!(
         value.get("objects").is_some(),
-        "denominator: the consolidated map is absent from the stored image, so the rows have no          home at all rather than having moved"
+        "denominator: the consolidated map is absent from the stored image, so the rows have no home at all rather than having moved"
     );
 
     // AND THE ROWS COME BACK. Reload and read them through the consolidated map.
     drop(engine);
     let reloaded = engine_at(dir.path());
     reloaded.load_shard(SHARD);
-    let shards = reloaded.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("the shard is loaded");
-    println!("  control-state blocks after reload: {}", shard.control_state_blocks().len());
-    assert!(
-        !shard.control_state_blocks().is_empty(),
-        "the control-state blocks did not survive a reload through the consolidated map alone.          That is the loss the compatibility shim existed to prevent, arriving because the shim was          removed without the consolidated map carrying the rows."
-    );
+    reloaded.shards.with_state(SHARD, |state| {
+        let shard = state.expect("the shard is loaded");
+        println!("  control-state blocks after reload: {}", shard.control_state_blocks().len());
+        assert!(
+            !shard.control_state_blocks().is_empty(),
+            "the control-state blocks did not survive a reload through the consolidated map alone. That is the loss the compatibility shim existed to prevent, arriving because the shim was removed without the consolidated map carrying the rows."
+        );
+    })
 }

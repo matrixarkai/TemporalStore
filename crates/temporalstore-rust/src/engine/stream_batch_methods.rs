@@ -3,6 +3,728 @@
 
 //! Stream read/scan + batch execute + index snapshot publish methods for TemporalEngine, split from engine.rs.
 use super::*;
+use crate::types::{BatchConditionalWriteResponse, BatchWriteError};
+use serde::ser::SerializeSeq;
+
+fn read_filled_hash_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TS_HASH_WRITE_AROUND")
+        .map(|value| value != "0").unwrap_or(true))
+}
+
+#[path = "interleaved_hash_rows.rs"]
+mod interleaved_hash_rows;
+
+#[cfg(test)]
+#[path = "tests/projected_read_snapshot.rs"]
+mod projected_read_snapshot_tests;
+
+#[cfg(test)]
+#[path = "tests/shared_row_commit.rs"]
+mod shared_row_commit_tests;
+
+#[cfg(test)]
+#[path = "tests/read_filled_cache.rs"]
+mod read_filled_cache_tests;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_SHARED_ROW_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine, ShardId, u64)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[path = "hash_batch_filed_tests.rs"]
+mod hash_batch_filed_tests;
+
+#[cfg(all(test, feature = "alloc-probe"))]
+#[path = "tests/feature_batch_cost.rs"]
+mod feature_batch_cost_tests;
+
+#[cfg(test)]
+#[path = "tests/packed_hash_cache_reclaim.rs"]
+mod packed_hash_cache_reclaim_tests;
+
+#[cfg(test)]
+thread_local! {
+    static HASH_BATCH_EXPANSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static AFTER_PROJECTED_READ_PLAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn reset_hash_batch_expansions() {
+    HASH_BATCH_EXPANSIONS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn hash_batch_expansions() -> u64 {
+    HASH_BATCH_EXPANSIONS.with(std::cell::Cell::get)
+}
+
+struct ProjectedBatchHashMultiGetRow(execute_on_shard::ProjectedHashValues);
+
+struct BinarySlice<'a>(&'a [u8]);
+
+impl serde::Serialize for BinarySlice<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+impl serde::Serialize for ProjectedBatchHashMultiGetRow {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for index in 0..self.0.len() {
+            match self.0.value_at(index) {
+                Some(value) => seq.serialize_element(&Some(BinarySlice(value)))?,
+                None => seq.serialize_element(&Option::<BinarySlice<'_>>::None)?,
+            }
+        }
+        seq.end()
+    }
+}
+
+fn encode_hash_multi_get_error(status: Status) -> Vec<u8> {
+    rmp_serde::to_vec_named(&BatchHashMultiGetResponse {
+        status,
+        rows: Vec::new(),
+        errors: Vec::new(),
+    })
+    .unwrap_or_default()
+}
+
+fn encode_hash_multi_get_failure() -> Vec<u8> {
+    encode_hash_multi_get_error(Status::error(
+        "response_encoding_failed",
+        "could not encode compact hash rows",
+    ))
+}
+
+fn serialize_named<T: serde::Serialize>(body: &mut Vec<u8>, value: &T) -> bool {
+    let mut serializer = rmp_serde::Serializer::new(body).with_struct_map();
+    value.serialize(&mut serializer).is_ok()
+}
+
+fn push_fixstr(body: &mut Vec<u8>, value: &str) {
+    debug_assert!(value.len() < 32);
+    body.push(0xa0 | value.len() as u8);
+    body.extend_from_slice(value.as_bytes());
+}
+
+fn push_array_len(body: &mut Vec<u8>, len: usize) -> bool {
+    if len <= 15 {
+        body.push(0x90 | len as u8);
+    } else if let Ok(len) = u16::try_from(len) {
+        body.push(0xdc);
+        body.extend_from_slice(&len.to_be_bytes());
+    } else if let Ok(len) = u32::try_from(len) {
+        body.push(0xdd);
+        body.extend_from_slice(&len.to_be_bytes());
+    } else {
+        return false;
+    }
+    true
+}
+
+use crate::types::{BorrowedHashTimestampRequest, BorrowedHashTimestampRow, BorrowedHashValue};
+
+enum BatchCommandSource<'a> {
+    Commands(std::vec::IntoIter<Command>),
+    SharedHashRows {
+        entries: Vec<(String, Vec<u8>)>,
+        ttl_ms: Option<u64>,
+        rows: std::vec::IntoIter<BatchHashMultiSetRow>,
+        completed_keys: &'a mut Vec<String>,
+    },
+    SharedTimestampRows {
+        entries: Vec<(String, Vec<u8>)>,
+        timestamp_field: Option<String>,
+        ttl_ms: Option<u64>,
+        rows: std::vec::IntoIter<BatchHashTimestampSetRow>,
+        completed_keys: &'a mut Vec<String>,
+    },
+    BorrowedTimestampRows {
+        entries: Vec<(String, Vec<u8>)>,
+        timestamp_field: Option<String>,
+        ttl_ms: Option<u64>,
+        rows: std::vec::IntoIter<BorrowedHashTimestampRow<'a>>,
+        current_values: Vec<BorrowedHashValue<'a>>,
+        completed_keys: &'a mut Vec<String>,
+    },
+}
+
+struct BatchExecutionResult {
+    status: Status,
+    responses: Vec<ExecuteResponse>,
+    applied: usize,
+    skipped: usize,
+    errors: Vec<BatchWriteError>,
+    pending_barrier_sequence: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BatchExecutionOptions<'a> {
+    max_commands: Option<usize>,
+    defer_barrier: bool,
+    shared_hash_fields: Option<&'a container_blocks::SharedHashFields>,
+}
+
+struct BatchResultCollector {
+    conditional_counts: Option<bool>,
+    responses: Vec<ExecuteResponse>,
+    applied: usize,
+    skipped: usize,
+    errors: Vec<BatchWriteError>,
+    next_index: usize,
+}
+
+impl BatchResultCollector {
+    fn new(command_count: usize, conditional_counts: Option<bool>) -> Self {
+        Self {
+            conditional_counts,
+            responses: if conditional_counts.is_none() {
+                Vec::with_capacity(command_count)
+            } else {
+                Vec::new()
+            },
+            applied: 0,
+            skipped: 0,
+            errors: Vec::new(),
+            next_index: 0,
+        }
+    }
+
+    fn push_success(&mut self, response: CommandResponse) {
+        let index = self.next_index;
+        self.next_index += 1;
+        let Some(conditional) = self.conditional_counts else {
+            self.responses.push(ExecuteResponse {
+                status: Status::ok(),
+                response,
+            });
+            return;
+        };
+        if !conditional {
+            self.applied += 1;
+            return;
+        }
+        match response {
+            CommandResponse::Integer { value: 1 } => self.applied += 1,
+            CommandResponse::Integer { value: 0 } => self.skipped += 1,
+            _ => self.errors.push(BatchWriteError {
+                index,
+                status: Status::error(
+                    "unexpected_write_response",
+                    "conditional hash write returned an invalid response",
+                ),
+            }),
+        }
+    }
+
+    fn push_error(&mut self, status: Status) {
+        let index = self.next_index;
+        self.next_index += 1;
+        if self.conditional_counts.is_none() {
+            self.responses.push(ExecuteResponse {
+                status,
+                response: CommandResponse::Empty,
+            });
+        } else {
+            self.errors.push(BatchWriteError { index, status });
+        }
+    }
+
+    fn finish(self, status: Status) -> BatchExecutionResult {
+        BatchExecutionResult {
+            status,
+            responses: self.responses,
+            applied: self.applied,
+            skipped: self.skipped,
+            errors: self.errors,
+            pending_barrier_sequence: None,
+        }
+    }
+}
+
+impl BatchExecutionResult {
+    fn into_full(self) -> BatchExecuteResponse {
+        BatchExecuteResponse {
+            status: self.status,
+            responses: self.responses,
+        }
+    }
+
+    fn into_compact(self) -> BatchConditionalWriteResponse {
+        if !self.status.ok {
+            return BatchConditionalWriteResponse {
+                status: self.status,
+                applied: 0,
+                skipped: 0,
+                errors: Vec::new(),
+            };
+        }
+        BatchConditionalWriteResponse {
+            status: self.status,
+            applied: self.applied,
+            skipped: self.skipped,
+            errors: self.errors,
+        }
+    }
+}
+
+impl BatchCommandSource<'_> {
+    fn supports_read_filled_frames(&self) -> bool {
+        match self {
+            Self::Commands(_) => false,
+            Self::SharedHashRows { entries, rows, .. } => rows.as_slice().iter()
+                .all(|row| row.1.len() == entries.len()),
+            Self::SharedTimestampRows { entries, timestamp_field, rows, .. } => {
+                let Some(column) = timestamp_field.as_ref()
+                    .and_then(|field| entries.iter().position(|entry| &entry.0 == field)) else {
+                    return false;
+                };
+                rows.as_slice().iter().all(|row| row.3.len() == entries.len()
+                    && row.3[column].0.len() <= 64)
+            }
+            Self::BorrowedTimestampRows { entries, timestamp_field, rows, .. } => {
+                let Some(column) = timestamp_field.as_ref()
+                    .and_then(|field| entries.iter().position(|entry| &entry.0 == field)) else {
+                    return false;
+                };
+                rows.as_slice().iter().all(|row| row.3.len() == entries.len()
+                    && row.3[column].0.len() <= 64)
+            }
+        }
+    }
+
+    fn command_count(&self) -> usize {
+        match self {
+            Self::Commands(commands) => commands.len(),
+            Self::SharedHashRows { rows, .. } => rows.len(),
+            Self::SharedTimestampRows { rows, .. } => rows.len(),
+            Self::BorrowedTimestampRows { rows, .. } => rows.len(),
+        }
+    }
+
+    fn next_command(&mut self) -> Option<Command> {
+        match self {
+            Self::BorrowedTimestampRows { entries, timestamp_field, ttl_ms, rows, current_values, .. } => {
+                let BorrowedHashTimestampRow(key, seconds, nanos, values) = rows.next()?;
+                debug_assert_eq!(entries.len(), values.len());
+                *current_values = values;
+                Some(Command::HashMultiSetIfTimestampOlder {
+                    key, timestamp_field: timestamp_field.take().expect("timestamp field recycled"),
+                    timestamp_seconds: seconds, timestamp_nanos: nanos, ttl_ms: *ttl_ms,
+                    entries: std::mem::take(entries),
+                })
+            }
+            Self::Commands(commands) => commands.next(),
+            Self::SharedHashRows { entries, rows, .. } => {
+                let BatchHashMultiSetRow(key, values) = rows.next()?;
+                debug_assert_eq!(entries.len(), values.len());
+                for ((_, slot), value) in entries.iter_mut().zip(values) {
+                    *slot = value.0;
+                }
+                Some(Command::HashMultiSet {
+                    key,
+                    entries: std::mem::take(entries),
+                })
+            }
+            Self::SharedTimestampRows {
+                entries,
+                timestamp_field,
+                ttl_ms,
+                rows,
+                ..
+            } => {
+                let BatchHashTimestampSetRow(
+                    key,
+                    timestamp_seconds,
+                    timestamp_nanos,
+                    values,
+                ) = rows.next()?;
+                debug_assert_eq!(entries.len(), values.len());
+                for ((_, slot), value) in entries.iter_mut().zip(values) {
+                    *slot = value.0;
+                }
+                Some(Command::HashMultiSetIfTimestampOlder {
+                    key,
+                    timestamp_field: timestamp_field
+                        .take()
+                        .expect("shared timestamp field returned after every row"),
+                    timestamp_seconds,
+                    timestamp_nanos,
+                    ttl_ms: *ttl_ms,
+                    entries: std::mem::take(entries),
+                })
+            }
+        }
+    }
+
+    fn recycle(&mut self, command: Command, mutated: bool) {
+        match self {
+            Self::Commands(_) => {}
+            Self::SharedHashRows {
+                entries: shared_entries,
+                completed_keys,
+                ..
+            } => {
+                let Command::HashMultiSet { key, entries } = command else {
+                    panic!("shared hash batch returned a different command kind");
+                };
+                debug_assert!(shared_entries.is_empty());
+                *shared_entries = entries;
+                if mutated {
+                    completed_keys.push(key);
+                }
+            }
+            Self::SharedTimestampRows {
+                entries: shared_entries,
+                timestamp_field,
+                completed_keys,
+                ..
+            } | Self::BorrowedTimestampRows {
+                entries: shared_entries,
+                timestamp_field,
+                completed_keys,
+                ..
+            } => {
+                let Command::HashMultiSetIfTimestampOlder {
+                    key,
+                    timestamp_field: returned_timestamp_field,
+                    entries,
+                    ..
+                } = command
+                else {
+                    panic!("shared timestamp batch returned a different command kind");
+                };
+                debug_assert!(shared_entries.is_empty());
+                *shared_entries = entries;
+                *timestamp_field = Some(returned_timestamp_field);
+                if mutated {
+                    completed_keys.push(key);
+                }
+            }
+        }
+        if let Self::BorrowedTimestampRows { current_values, .. } = self {
+            current_values.clear();
+        }
+    }
+
+    fn recycles_commands(&self) -> bool {
+        !matches!(self, Self::Commands(_))
+    }
+
+    fn shared_hash_entries(&self) -> Option<&[(String, Vec<u8>)]> {
+        match self {
+            Self::SharedHashRows { entries, .. } | Self::SharedTimestampRows { entries, .. }
+            | Self::BorrowedTimestampRows { entries, .. } => Some(entries),
+            Self::Commands(_) => None,
+        }
+    }
+
+    fn borrowed_hash_values(&self) -> Option<&[BorrowedHashValue<'_>]> {
+        match self {
+            Self::BorrowedTimestampRows { current_values, .. } => Some(current_values),
+            _ => None,
+        }
+    }
+
+    fn shared_hash_ttl_ms(&self) -> Option<u64> {
+        match self {
+            Self::SharedHashRows { ttl_ms, .. } => *ttl_ms,
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_timestamp_source_tests {
+    use super::*;
+    use crate::types::BatchHashMultiSetValue;
+
+    #[test]
+    fn reuses_unconditional_field_name_allocations_across_rows() {
+        let mut completed_keys = Vec::new();
+        let mut source = BatchCommandSource::SharedHashRows {
+            entries: vec![
+                ("score".to_owned(), Vec::new()),
+                ("embedding".to_owned(), Vec::new()),
+            ],
+            ttl_ms: None,
+            rows: vec![
+                BatchHashMultiSetRow(
+                    "feature:1".to_owned(),
+                    vec![
+                        BatchHashMultiSetValue(vec![1]),
+                        BatchHashMultiSetValue(vec![2]),
+                    ],
+                ),
+                BatchHashMultiSetRow(
+                    "feature:2".to_owned(),
+                    vec![
+                        BatchHashMultiSetValue(vec![3]),
+                        BatchHashMultiSetValue(vec![4]),
+                    ],
+                ),
+            ]
+            .into_iter(),
+            completed_keys: &mut completed_keys,
+        };
+
+        let first = source.next_command().expect("first row");
+        let Command::HashMultiSet { key, entries } = &first else {
+            panic!("unexpected command kind");
+        };
+        let first_key_ptr = key.as_ptr();
+        let field_ptrs = entries
+            .iter()
+            .map(|(field, _)| field.as_ptr())
+            .collect::<Vec<_>>();
+        let entries_ptr = entries.as_ptr();
+        source.recycle(first, true);
+
+        let second = source.next_command().expect("second row");
+        let Command::HashMultiSet { key, entries } = &second else {
+            panic!("unexpected command kind");
+        };
+        let second_key_ptr = key.as_ptr();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|(field, _)| field.as_ptr())
+                .collect::<Vec<_>>(),
+            field_ptrs
+        );
+        assert_eq!(entries.as_ptr(), entries_ptr);
+        source.recycle(second, true);
+        drop(source);
+        assert_eq!(completed_keys[0].as_ptr(), first_key_ptr);
+        assert_eq!(completed_keys[1].as_ptr(), second_key_ptr);
+    }
+
+    #[test]
+    fn reuses_shared_field_name_allocations_across_rows() {
+        let mut completed_keys = Vec::new();
+        let mut source = BatchCommandSource::SharedTimestampRows {
+            entries: vec![
+                ("event_time".to_owned(), Vec::new()),
+                ("score".to_owned(), Vec::new()),
+            ],
+            timestamp_field: Some("event_time".to_owned()),
+            ttl_ms: None,
+            rows: vec![
+                BatchHashTimestampSetRow(
+                    "feature:1".to_owned(),
+                    10,
+                    0,
+                    vec![
+                        BatchHashMultiSetValue(vec![1]),
+                        BatchHashMultiSetValue(vec![2]),
+                    ],
+                ),
+                BatchHashTimestampSetRow(
+                    "feature:2".to_owned(),
+                    11,
+                    0,
+                    vec![
+                        BatchHashMultiSetValue(vec![3]),
+                        BatchHashMultiSetValue(vec![4]),
+                    ],
+                ),
+            ]
+            .into_iter(),
+            completed_keys: &mut completed_keys,
+        };
+
+        let first = source.next_command().expect("first row");
+        let Command::HashMultiSetIfTimestampOlder {
+            key,
+            timestamp_field,
+            entries,
+            ..
+        } = &first
+        else {
+            panic!("unexpected command kind");
+        };
+        let first_key_ptr = key.as_ptr();
+        let timestamp_ptr = timestamp_field.as_ptr();
+        let entries_ptr = entries.as_ptr();
+        let field_ptrs = entries
+            .iter()
+            .map(|(field, _)| field.as_ptr())
+            .collect::<Vec<_>>();
+        source.recycle(first, true);
+
+        let second = source.next_command().expect("second row");
+        let Command::HashMultiSetIfTimestampOlder {
+            key,
+            timestamp_field,
+            entries,
+            ..
+        } = &second
+        else {
+            panic!("unexpected command kind");
+        };
+        let second_key_ptr = key.as_ptr();
+        assert_eq!(timestamp_field.as_ptr(), timestamp_ptr);
+        assert_eq!(entries.as_ptr(), entries_ptr);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|(field, _)| field.as_ptr())
+                .collect::<Vec<_>>(),
+            field_ptrs
+        );
+        source.recycle(second, true);
+        drop(source);
+        assert_eq!(completed_keys[0].as_ptr(), first_key_ptr);
+        assert_eq!(completed_keys[1].as_ptr(), second_key_ptr);
+    }
+
+    #[test]
+    #[cfg(feature = "alloc-probe")]
+    fn compact_write_results_do_not_allocate_a_success_vector() {
+        const ROWS: usize = 4096;
+
+        let full_probe = crate::alloc_probe::Probe::start();
+        let mut full = BatchResultCollector::new(ROWS, None);
+        for _ in 0..ROWS {
+            full.push_success(CommandResponse::Empty);
+        }
+        let full = full.finish(Status::ok());
+        let full_cost = full_probe.stop();
+
+        let compact_probe = crate::alloc_probe::Probe::start();
+        let mut compact = BatchResultCollector::new(ROWS, Some(false));
+        for _ in 0..ROWS {
+            compact.push_success(CommandResponse::Empty);
+        }
+        let compact = compact.finish(Status::ok());
+        let compact_cost = compact_probe.stop();
+
+        assert_eq!(full.responses.len(), ROWS);
+        assert_eq!(compact.applied, ROWS);
+        assert!(compact.responses.is_empty());
+        assert!(compact.errors.is_empty());
+        assert_eq!(compact_cost.allocs, 1, "compact={compact_cost:?}");
+        assert!(compact_cost.alloc_bytes <= 8, "compact={compact_cost:?}");
+        assert!(
+            full_cost.allocs >= (ROWS + 1) as u64,
+            "full={full_cost:?}"
+        );
+        assert!(
+            full_cost.alloc_bytes
+                >= (ROWS * std::mem::size_of::<ExecuteResponse>()) as u64,
+            "full={full_cost:?}"
+        );
+
+        let mut failed = BatchResultCollector::new(ROWS, Some(false));
+        failed.push_success(CommandResponse::Empty);
+        let failed = failed
+            .finish(Status::error("wal_commit_failed", "not durable"))
+            .into_compact();
+        assert!(!failed.status.ok);
+        assert_eq!(failed.applied, 0);
+        assert_eq!(failed.skipped, 0);
+        assert!(failed.errors.is_empty());
+        std::hint::black_box((full, compact));
+    }
+
+    #[test]
+    fn live_ttl_rows_keep_the_compact_projection_path() {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        for key in ["live", "expired"] {
+            let stored = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::HashMultiSet {
+                    key: key.to_string(),
+                    entries: vec![("value".to_string(), key.as_bytes().to_vec())],
+                },
+            });
+            assert!(stored.status.ok, "{stored:?}");
+        }
+        let live_ttl = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::CommonExpire {
+                key: "live".to_string(),
+                ttl_ms: 60_000,
+            },
+        });
+        assert!(live_ttl.status.ok, "{live_ttl:?}");
+        let expired_ttl = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::CommonExpire {
+                key: "expired".to_string(),
+                ttl_ms: 0,
+            },
+        });
+        assert!(expired_ttl.status.ok, "{expired_ttl:?}");
+
+        reset_hash_batch_expansions();
+        let live = engine.batch_hash_multi_get_compact_msgpack(BatchHashMultiGetRequest {
+            shard_id: 1,
+            keys: vec!["live".to_string()],
+            fields: vec!["value".to_string()],
+        });
+        let live = rmp_serde::from_slice::<BatchHashMultiGetResponse>(&live).unwrap();
+        assert!(live.status.ok, "{live:?}");
+        assert_eq!(live.rows[0].0, vec![Some(b"live".to_vec())]);
+        assert_eq!(hash_batch_expansions(), 0);
+
+        reset_hash_batch_expansions();
+        let expired = engine.batch_hash_multi_get_compact_msgpack(BatchHashMultiGetRequest {
+            shard_id: 1,
+            keys: vec!["expired".to_string()],
+            fields: vec!["value".to_string()],
+        });
+        let expired = rmp_serde::from_slice::<BatchHashMultiGetResponse>(&expired).unwrap();
+        assert!(expired.status.ok, "{expired:?}");
+        assert_eq!(expired.rows[0].0, vec![None]);
+        assert_eq!(hash_batch_expansions(), 1);
+    }
+
+    #[test]
+    fn compact_msgpack_visits_each_projected_value_once() {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let keys = ["first", "second", "third"];
+        let fields = ["alpha", "beta", "gamma", "delta"];
+        for key in keys {
+            let stored = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::HashMultiSet {
+                    key: key.to_string(),
+                    entries: fields
+                        .iter()
+                        .map(|field| (field.to_string(), format!("{key}-{field}").into_bytes()))
+                        .collect(),
+                },
+            });
+            assert!(stored.status.ok, "{stored:?}");
+        }
+
+        execute_on_shard::reset_projected_value_visits_for_test();
+        let direct = engine.batch_hash_multi_get_compact_msgpack(BatchHashMultiGetRequest {
+            shard_id: 1,
+            keys: keys.iter().map(ToString::to_string).collect(),
+            fields: fields.iter().map(ToString::to_string).collect(),
+        });
+        assert_eq!(
+            execute_on_shard::projected_value_visits_for_test(),
+            (keys.len() * fields.len()) as u64
+        );
+
+        let owned = engine.batch_hash_multi_get_compact(BatchHashMultiGetRequest {
+            shard_id: 1,
+            keys: keys.iter().map(ToString::to_string).collect(),
+            fields: fields.iter().map(ToString::to_string).collect(),
+        });
+        assert_eq!(direct, rmp_serde::to_vec_named(&owned).unwrap());
+    }
+}
 
 impl TemporalEngine {
     pub fn read_stream(&self, request: StreamReadRequest) -> StreamReadResponse {
@@ -169,7 +891,437 @@ impl TemporalEngine {
         }
     }
 
+    fn visit_batch_hash_multi_get(
+        &self,
+        request: BatchHashMultiGetRequest,
+        mut visit: impl FnMut(
+            usize,
+            Result<execute_on_shard::ProjectedHashValues, Status>,
+        ),
+    ) -> Result<(), Status> {
+        let BatchHashMultiGetRequest {
+            shard_id,
+            keys,
+            fields,
+        } = request;
+        if keys.is_empty() {
+            return Ok(());
+        }
+
+        let projection_plan = container_blocks::Utf8ProjectionPlan::new(&fields);
+        let captured = self.shards.with_state_mut(shard_id, |shard| {
+            let Some(shard) = shard else {
+                return Err(Status::error(
+                    "shard_not_loaded",
+                    "shard is not loaded on this server",
+                ));
+            };
+            let config = self
+                .configs
+                .read()
+                .expect("config lock poisoned")
+                .get(&shard_id)
+                .cloned()
+                .unwrap_or_default();
+            let info = self.request_shard_info(
+                shard_id,
+                config.table_read_qps.filter(|limit| *limit > 0).is_some(),
+            );
+            if !replaying_wal() && info.recovering {
+                return Err(Status::error(
+                    "shard_not_loaded",
+                    "shard is recovering (WAL replay in progress)",
+                ));
+            }
+
+            // Lazy expiry is a mutating read and retains the generic batch's WAL/index handling. A
+            // live deadline does not mutate anything, so it stays on the projection path instead of
+            // expanding every row into an owned command and cloning the shared fields per entity.
+            let requested_key_expired = if shard.expires_at_ms().is_empty() {
+                false
+            } else {
+                let now = resolve_now_ms();
+                keys.iter().any(|key| {
+                    shard
+                        .expires_at_ms()
+                        .get(key.as_str())
+                        .is_some_and(|expires_at| *expires_at <= now)
+                })
+            };
+            if requested_key_expired {
+                return Ok(None);
+            }
+
+            let start_routing_bucket = info.start_routing_bucket;
+            let end_routing_bucket = info.end_routing_bucket;
+            if !(self.wal_store.flat_append() && shard.promote_scan_done) {
+                self.promote_scans
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if promote_model_maps_to_bucket_index_authority(
+                    shard_id,
+                    shard,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                ) {
+                    reconcile_secondary_views_from_bucket_index(&self.block_store, shard, None);
+                }
+                if self.wal_store.flat_append() && shard_has_model_entries(shard) {
+                    shard.promote_scan_done = true;
+                }
+            }
+
+            let quota_checks_enabled = self.shard_quota_checks_enabled(shard_id);
+            let read_admission_enabled =
+                !admission_limits(shard_id, false, &config, info.table_name.as_deref()).is_empty();
+            let enforce_foreground_limits = !raft_applying() && !replaying_wal();
+            let mut projection_scratch = container_blocks::Utf8ProjectionScratch::new();
+            let mut snapshot = execute_on_shard::PreparedHashBatch::new(keys.len());
+            let mut wal_snapshot = None;
+            let mut slab_snapshot = None;
+            let recency_now = now_ms();
+            for (index, key) in keys.iter().enumerate() {
+                let rejected = if enforce_foreground_limits
+                    && (quota_checks_enabled || read_admission_enabled)
+                {
+                    if quota_checks_enabled && !self.charge_quota(shard_id, quota::QuotaKind::Read) {
+                        Some(Status::error(
+                            "quota_exhausted",
+                            format!("shard {shard_id} is over its read rate limit"),
+                        ))
+                    } else if read_admission_enabled {
+                        self.check_admission(
+                            shard_id,
+                            false,
+                            &config,
+                            info.table_name.as_deref(),
+                        )
+                        .err()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(status) = rejected {
+                    snapshot.push(index, 0, Err(status));
+                    continue;
+                }
+
+                let routing_bucket =
+                    block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
+                let plan = execute_on_shard::PreparedHashRead::prepare(
+                    &self.cache,
+                    shard_id,
+                    shard,
+                    key,
+                    &fields,
+                    &projection_plan,
+                    &mut projection_scratch,
+                    true,
+                    snapshot.cache_budget(),
+                );
+                plan.pin_records(&mut wal_snapshot, &mut slab_snapshot, &self.block_store, shard_id, key, &fields, keys.len())
+                    .map_err(|error| Status::error("slab_read_unavailable", error.to_string()))?;
+                crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::RecencyStamp, || {
+                    shard.bucket_recency.insert(routing_bucket, recency_now);
+                });
+                snapshot.push(index, routing_bucket, Ok(plan));
+            }
+            Ok(Some((snapshot, wal_snapshot, slab_snapshot, projection_scratch)))
+        })?;
+        let Some((snapshot, wal_snapshot, slab_snapshot, mut projection_scratch)) = captured
+        else {
+            #[cfg(test)]
+            HASH_BATCH_EXPANSIONS.with(|count| count.set(count.get().saturating_add(1)));
+            let response = self.batch_execute(BatchExecuteRequest {
+                shard_id,
+                commands: keys
+                    .into_iter()
+                    .map(|key| Command::HashMultiGet {
+                        key,
+                        fields: fields.clone(),
+                    })
+                    .collect(),
+            });
+            if !response.status.ok {
+                return Err(response.status);
+            }
+            for (index, item) in response.responses.into_iter().enumerate() {
+                if !item.status.ok {
+                    visit(index, Err(item.status));
+                    continue;
+                }
+                match item.response {
+                    CommandResponse::Values { values } => visit(
+                        index,
+                        Ok(execute_on_shard::ProjectedHashValues::Owned(values)),
+                    ),
+                    _ => visit(
+                        index,
+                        Err(Status::error(
+                            "unexpected_read_response",
+                            "hash multi-get returned a non-values response",
+                        )),
+                    ),
+                }
+            }
+            return Ok(());
+        };
+
+        #[cfg(test)]
+        if let Some(after) = AFTER_PROJECTED_READ_PLAN.with(|slot| slot.borrow_mut().take()) {
+            after();
+        }
+        for (index, bucket, result) in snapshot.into_rows() {
+            visit(index, result.map(|plan| plan.load(&self.cache, &self.block_store, shard_id,
+                bucket, &keys[index], &fields, &projection_plan, &mut projection_scratch)));
+        }
+        drop(wal_snapshot);
+        drop(slab_snapshot);
+        Ok(())
+    }
+
+    pub fn batch_hash_multi_get(
+        &self,
+        request: BatchHashMultiGetRequest,
+    ) -> BatchExecuteResponse {
+        let mut responses = Vec::with_capacity(request.keys.len());
+        let status = match self.visit_batch_hash_multi_get(request, |_, result| {
+            responses.push(match result {
+                Ok(values) => ExecuteResponse {
+                    status: Status::ok(),
+                    response: CommandResponse::Values { values: values.into_owned() },
+                },
+                Err(status) => ExecuteResponse {
+                    status,
+                    response: CommandResponse::Empty,
+                },
+            });
+        }) {
+            Ok(()) => Status::ok(),
+            Err(status) => status,
+        };
+        BatchExecuteResponse { status, responses }
+    }
+
+    /// Serve one shared field projection without expanding it into owned commands per row.
+    pub fn batch_hash_multi_get_compact(
+        &self,
+        request: BatchHashMultiGetRequest,
+    ) -> BatchHashMultiGetResponse {
+        let field_count = request.fields.len();
+        let mut rows = Vec::with_capacity(request.keys.len());
+        let mut errors = Vec::new();
+        let status = match self.visit_batch_hash_multi_get(request, |index, result| match result {
+            Ok(values) => {
+                rows.push(BatchHashMultiGetRow(values.into_owned()));
+            }
+            Err(status) => {
+                errors.push(BatchHashMultiGetError { index, status });
+                rows.push(BatchHashMultiGetRow(vec![None; field_count]));
+            }
+        }) {
+            Ok(()) => Status::ok(),
+            Err(status) => status,
+        };
+        BatchHashMultiGetResponse {
+            status,
+            rows,
+            errors,
+        }
+    }
+
+    /// Encode compact shared-field rows directly from retained packed frames.
+    pub fn batch_hash_multi_get_compact_msgpack(
+        &self,
+        request: BatchHashMultiGetRequest,
+    ) -> Vec<u8> {
+        let field_count = request.fields.len();
+        let row_count = request.keys.len();
+        let capacity = row_count
+            .saturating_mul(field_count.saturating_add(1))
+            .saturating_add(128);
+        let mut body = Vec::with_capacity(capacity);
+        body.push(0x83);
+        push_fixstr(&mut body, "status");
+        if !serialize_named(&mut body, &Status::ok()) {
+            return encode_hash_multi_get_failure();
+        }
+        push_fixstr(&mut body, "rows");
+        if !push_array_len(&mut body, row_count) {
+            return encode_hash_multi_get_failure();
+        }
+
+        let mut errors = Vec::new();
+        let mut encoding_ok = true;
+        let visited = self.visit_batch_hash_multi_get(request, |index, result| {
+            let row = match result {
+                Ok(values) => ProjectedBatchHashMultiGetRow(values),
+                Err(status) => {
+                    errors.push(BatchHashMultiGetError { index, status });
+                    ProjectedBatchHashMultiGetRow(
+                        execute_on_shard::ProjectedHashValues::Missing(field_count),
+                    )
+                }
+            };
+            encoding_ok &= serialize_named(&mut body, &row);
+        });
+        if let Err(status) = visited {
+            return encode_hash_multi_get_error(status);
+        }
+        if !encoding_ok {
+            return encode_hash_multi_get_failure();
+        }
+        push_fixstr(&mut body, "errors");
+        if !serialize_named(&mut body, &errors) {
+            return encode_hash_multi_get_failure();
+        }
+        body
+    }
+
     pub fn batch_execute(&self, request: BatchExecuteRequest) -> BatchExecuteResponse {
+        self.batch_execute_inner(
+            request.shard_id,
+            &mut BatchCommandSource::Commands(request.commands.into_iter()),
+            false,
+            None,
+            None,
+            BatchExecutionOptions::default(),
+        )
+        .into_full()
+    }
+
+    /// Execute a batch with synchronous storage regardless of the shard's async setting.
+    ///
+    /// This is the batch counterpart to `execute_durable`: commands share one shard lock,
+    /// crash-atomic WAL group, durability barrier, index-log append, and embedding-index publish.
+    pub fn batch_execute_durable(&self, request: BatchExecuteRequest) -> BatchExecuteResponse {
+        self.batch_execute_inner(
+            request.shard_id,
+            &mut BatchCommandSource::Commands(request.commands.into_iter()),
+            false,
+            Some(false),
+            None,
+            BatchExecutionOptions::default(),
+        )
+        .into_full()
+    }
+
+    pub(crate) fn batch_execute_shared_hash_rows(
+        &self,
+        request: BatchHashMultiSetRequest,
+    ) -> (BatchConditionalWriteResponse, Vec<String>) {
+        if !crate::wal::wal_data_only_enabled() {
+            return (
+                BatchConditionalWriteResponse {
+                    status: Status::error(
+                        "data_only_wal_required",
+                        "shared hash rows require the data-only WAL",
+                    ),
+                    applied: 0,
+                    skipped: 0,
+                    errors: Vec::new(),
+                },
+                Vec::new(),
+            );
+        }
+        let mut completed_keys = Vec::with_capacity(request.rows.len());
+        let ttl_ms = request.ttl_ms;
+        let response = self.batch_execute_inner(
+            request.shard_id,
+            &mut BatchCommandSource::SharedHashRows {
+                entries: request
+                    .fields
+                    .into_iter()
+                    .map(|field| (field, Vec::new()))
+                    .collect(),
+                ttl_ms,
+                rows: request.rows.into_iter(),
+                completed_keys: &mut completed_keys,
+            },
+            true,
+            None,
+            Some(false),
+            BatchExecutionOptions::default(),
+        )
+        .into_compact();
+        (response, completed_keys)
+    }
+
+    /// Execute timestamp-conditioned packed hash rows without retaining a second copy of every
+    /// value solely for the command-WAL fallback. Applied rows stage a complete packed block, so
+    /// the default data-only WAL can recover them from outcomes; rejected rows never enter the
+    /// WAL. The caller keeps this mode limited to that homogeneous request shape.
+    pub(crate) fn batch_execute_packed_hash_rows(
+        &self,
+        request: BatchHashTimestampSetRequest,
+    ) -> (BatchConditionalWriteResponse, Vec<String>) {
+        if !crate::wal::wal_data_only_enabled() {
+            return (
+                BatchConditionalWriteResponse {
+                    status: Status::error(
+                        "data_only_wal_required",
+                        "shared timestamp rows require the data-only WAL",
+                    ),
+                    applied: 0,
+                    skipped: 0,
+                    errors: Vec::new(),
+                },
+                Vec::new(),
+            );
+        }
+        let mut completed_keys = Vec::with_capacity(request.rows.len());
+        let response = self.batch_execute_inner(
+            request.shard_id,
+            &mut BatchCommandSource::SharedTimestampRows {
+                entries: request
+                    .fields
+                    .into_iter()
+                    .map(|field| (field, Vec::new()))
+                    .collect(),
+                timestamp_field: Some(request.timestamp_field),
+                ttl_ms: request.ttl_ms,
+                rows: request.rows.into_iter(),
+                completed_keys: &mut completed_keys,
+            },
+            true,
+            None,
+            Some(true),
+            BatchExecutionOptions::default(),
+        )
+        .into_compact();
+        (response, completed_keys)
+    }
+
+    pub(crate) fn batch_execute_borrowed_hash_rows(
+        &self,
+        request: BorrowedHashTimestampRequest<'_>,
+    ) -> (BatchConditionalWriteResponse, Vec<String>) {
+        if !crate::wal::wal_data_only_enabled() {
+            return self.batch_execute_packed_hash_rows(request.into_owned());
+        }
+        let mut completed_keys = Vec::with_capacity(request.rows.len());
+        let response = self.batch_execute_inner(request.shard_id,
+            &mut BatchCommandSource::BorrowedTimestampRows {
+                entries: request.fields.into_iter().map(|field| (field, Vec::new())).collect(),
+                timestamp_field: Some(request.timestamp_field), ttl_ms: request.ttl_ms,
+                rows: request.rows.into_iter(), current_values: Vec::new(),
+                completed_keys: &mut completed_keys,
+            }, true, None, Some(true), BatchExecutionOptions::default()).into_compact();
+        (response, completed_keys)
+    }
+
+    fn batch_execute_inner(
+        &self,
+        shard_id: ShardId,
+        command_source: &mut BatchCommandSource<'_>,
+        reuse_hash_command_metadata: bool,
+        async_storage_override: Option<bool>,
+        compact_conditional: Option<bool>,
+        options: BatchExecutionOptions<'_>,
+    ) -> BatchExecutionResult {
+        let reuse_hash_command_metadata =
+            reuse_hash_command_metadata && crate::wal::wal_data_only_enabled();
         // Every command here executes through `execute_on_shard`, which STAGES an outcome item,
         // and the records this path appends are built from the commands -- so nothing ever took
         // what was staged. Those items stayed in the thread's buffer, and the next write on that
@@ -187,575 +1339,949 @@ impl TemporalEngine {
             }
         }
         let _drain_staged = DrainStagedOnExit;
-        let command_count = request.commands.len();
-        let mut responses = Vec::with_capacity(command_count);
+        let command_count = options.max_commands.unwrap_or(usize::MAX).min(command_source.command_count());
+        let mut results = BatchResultCollector::new(command_count, compact_conditional);
         if command_count == 0 {
-            return BatchExecuteResponse {
-                status: Status::ok(),
-                responses,
-            };
+            return results.finish(Status::ok());
         }
-        let mut shards = self.shards.write().expect("engine lock poisoned");
-        let Some(shard) = shards.get_mut(&request.shard_id) else {
-            // returns a BATCH-LEVEL topology error with ZERO CmdResponse entries when the
-            // partition is missing/not-primary (a topology error: the client should
-            // refresh its shard map), not an OK batch full of per-command errors. The Rust client
-            // treats a batch-level shard_not_loaded status as topology-retryable
-            // (client/client_retry.rs status_is_topology_retryable) and refreshes + retries -- but it
-            // keys on the batch-level status, which the old ok+N-errors shape left ok, so the
-            // client never refreshed and kept hitting the wrong node. Return it batch-level.
-            return BatchExecuteResponse {
-                status: Status::error("shard_not_loaded", "shard is not loaded on this server"),
-                responses: Vec::new(),
-            };
-        };
-        // Mirror execute_with_storage_override: a shard replaying its WAL on load is present
-        // but not yet serving. Reject the whole batch with a retryable status so batch writes
-        // cannot interleave with replay (anchor regression / double-apply) -- the batch path
-        // must not be a hole around the single-execute recovery gate. Replay itself never
-        // routes through batch_execute, but replaying_wal() is checked for symmetry.
-        if !replaying_wal()
-            && self
-                .infos
-                .read()
-                .expect("info lock poisoned")
-                .get(&request.shard_id)
-                .map(|info| info.recovering)
-                .unwrap_or(false)
-        {
-            // Batch-level topology-retryable error with empty responses, as above (returns a
-            // partition-level error here, not a per-command one), so the client refreshes topology
-            // and retries rather than seeing an ok batch of failed commands.
-            return BatchExecuteResponse {
-                status: Status::error(
+        let _slab_target_scope = crate::storage_config::SlabTargetScope::new();
+        let prepared = self.shards.with_state_mut(shard_id, |shard| {
+            let Some(shard) = shard else {
+                // returns a BATCH-LEVEL topology error with ZERO CmdResponse entries when the
+                // partition is missing/not-primary (a topology error: the client should
+                // refresh its shard map), not an OK batch full of per-command errors. The Rust client
+                // treats a batch-level shard_not_loaded status as topology-retryable
+                // (client/client_retry.rs status_is_topology_retryable) and refreshes + retries -- but it
+                // keys on the batch-level status, which the old ok+N-errors shape left ok, so the
+                // client never refreshed and kept hitting the wrong node. Return it batch-level.
+                return Err(results.finish(Status::error(
                     "shard_not_loaded",
-                    "shard is recovering (WAL replay in progress)",
-                ),
-                responses: Vec::new(),
+                    "shard is not loaded on this server",
+                )));
             };
-        }
-        let readonly = self
-            .infos
-            .read()
-            .expect("info lock poisoned")
-            .get(&request.shard_id)
-            .map(|info| info.readonly)
-            .unwrap_or(false);
-        let config = self
-            .configs
-            .read()
-            .expect("config lock poisoned")
-            .get(&request.shard_id)
-            .cloned()
-            .unwrap_or_default();
-        let info = self
-            .infos
-            .read()
-            .expect("info lock poisoned")
-            .get(&request.shard_id)
-            .cloned();
-        let start_routing_bucket = info
-            .as_ref()
-            .map(|info| info.start_routing_bucket)
-            .unwrap_or_default();
-        let end_routing_bucket = info
-            .as_ref()
-            .map(|info| info.end_routing_bucket)
-            .unwrap_or(u32::MAX);
-        // Phase-1 flat-append fast-skip, the same one `execute_with_storage_override` applies to
-        // single commands. Without it the batch path pays the reconcile scan on EVERY batch, and
-        // that scan walks and CLONES every live model-map entry in the shard just to re-confirm
-        // that `bucket_index` -- which each mutating command already upserts before returning --
-        // is in sync. Measured on a 290 MB store, that made an ingest 1.65 s of pure proxy CPU
-        // against 0.15 s on a 26 MB one, and it was the single hottest frame in a stack profile
-        // of the write path. Every mem0 write arrives here, so the guarded path was the one that
-        // mattered and the unguarded one was the one being used.
-        //
-        // `promote_scan_done` is `#[serde(skip)]`, so a freshly loaded shard still pays exactly
-        // one full reconcile before the skip engages, and with the gate off the scan runs on
-        // every batch precisely as before.
-        if !(self.wal_store.flat_append() && shard.promote_scan_done) {
-            self.promote_scans
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if promote_model_maps_to_bucket_index_authority(
-                request.shard_id,
-                shard,
-                start_routing_bucket,
-                end_routing_bucket,
-            ) {
-                reconcile_secondary_views_from_bucket_index(&self.block_store, shard, None);
+            let mut config = self
+                .configs
+                .read()
+                .expect("config lock poisoned")
+                .get(&shard_id)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(async_storage) = async_storage_override {
+                config.async_storage = async_storage;
             }
-            // Latch only once the shard actually holds model-map state: `promote` returns false
-            // without establishing anything on an empty shard, so guarding on non-emptiness
-            // avoids latching before the first real write.
-            if self.wal_store.flat_append() && shard_has_model_entries(shard) {
-                shard.promote_scan_done = true;
+            let table_admission_enabled = config
+                .table_read_qps
+                .filter(|limit| *limit > 0)
+                .or_else(|| config.table_write_qps.filter(|limit| *limit > 0))
+                .is_some();
+            let info = self.request_shard_info(shard_id, table_admission_enabled);
+            let quota_checks_enabled = self.shard_quota_checks_enabled(shard_id);
+            let read_admission_enabled =
+                !admission_limits(shard_id, false, &config, info.table_name.as_deref()).is_empty();
+            let write_admission_enabled =
+                !admission_limits(shard_id, true, &config, info.table_name.as_deref()).is_empty();
+            let enforce_foreground_limits = !raft_applying() && !replaying_wal();
+            // Mirror execute_with_storage_override: a shard replaying its WAL on load is present
+            // but not yet serving. Reject the whole batch with a retryable status so batch writes
+            // cannot interleave with replay (anchor regression / double-apply) -- the batch path
+            // must not be a hole around the single-execute recovery gate. Replay itself never
+            // routes through batch_execute, but replaying_wal() is checked for symmetry.
+            if !replaying_wal() && info.recovering {
+                // Batch-level topology-retryable error with empty responses, as above (returns a
+                // partition-level error here, not a per-command one), so the client refreshes topology
+                // and retries rather than seeing an ok batch of failed commands.
+                return Err(results.finish(Status::error(
+                        "shard_not_loaded",
+                        "shard is recovering (WAL replay in progress)",
+                    )));
             }
-        }
-        let mut mutated_any = false;
-        // Set if any command in this batch rebuilt the bucket index, which invalidates the
-        // per-batch record of touched buckets and forces the full sweep below.
-        let mut rebuilt_bucket_index = false;
-        let mut wal_commands = Vec::new();
-        // Accumulate the object keys every mutating command in the batch touched, for the
-        // single O(delta) index-log append below (delta path). Empty when the flag is off.
-        let mut delta_command_keys: Vec<String> = Vec::new();
-        // Did ANY command in this batch remove something? Only then does the per-key membership
-        // capture below have anything to preserve -- see the single-command execute path, whose
-        // guard this mirrors.
-        let mut batch_membership_shrank = false;
-        // Some(components) while every mutating command in the batch is a pure page-upsert;
-        // one non-upsert write downgrades the whole record to snapshot semantics.
-        let mut batch_upsert_components: Option<Vec<(&'static str, String, Option<String>)>> =
-            Some(Vec::new());
-        // Every container element any command in this batch added or replaced. Unlike the
-        // components above this is never downgraded to `None`: it is a list of elements, not a
-        // claim that the whole record is a pure upsert, so one non-upsert command in the batch
-        // does not make the others' identities uncarryable.
-        let mut batch_touched_container_elements: Vec<TouchedContainerElement> = Vec::new();
-        for command in request.commands {
-            let write_command = is_write_command(&command);
-            if readonly && write_command {
-                responses.push(ExecuteResponse {
-                    status: Status::error("readonly_shard", "readonly shard rejects write command"),
-                    response: CommandResponse::Empty,
-                });
-                continue;
-            }
-            // Exempt under raft apply and under replay, as the single-command path is: a
-            // follower that refuses what its leader committed diverges from the leader, and a
-            // replay that refuses a record already in the log costs the whole shard load.
+            let readonly = info.readonly;
+            let start_routing_bucket = info.start_routing_bucket;
+            let end_routing_bucket = info.end_routing_bucket;
+            // Phase-1 flat-append fast-skip, the same one `execute_with_storage_override` applies to
+            // single commands. Without it the batch path pays the reconcile scan on EVERY batch, and
+            // that scan walks and CLONES every live model-map entry in the shard just to re-confirm
+            // that `bucket_index` -- which each mutating command already upserts before returning --
+            // is in sync. Measured on a 290 MB store, that made an ingest 1.65 s of pure proxy CPU
+            // against 0.15 s on a 26 MB one, and it was the single hottest frame in a stack profile
+            // of the write path. Every mem0 write arrives here, so the guarded path was the one that
+            // mattered and the unguarded one was the one being used.
             //
-            // Both are SYMMETRY here, deliberately and stated as such. Today neither reaches
-            // this function -- execute_raft_apply_batch and batch_execute_replicated both loop
-            // over the single-command path, and replay never batches -- exactly as the
-            // recovering-shard gate above says of replaying_wal(). A future batched apply that
-            // does route here would otherwise arrive at an ungated limit, and the failure it
-            // produces (a follower quietly skipping a committed entry) is not one that shows up
-            // as an error anywhere.
-            if !raft_applying() && !replaying_wal() {
-                // Charged per COMMAND, not per batch. The single-command path spends one token a
-                // command, and a batch is not one unit of work -- a limit that counted it as one
-                // would be escaped by batching, which is how most traffic arrives here.
-                let kind = if write_command {
-                    quota::QuotaKind::Write
-                } else {
-                    quota::QuotaKind::Read
-                };
-                if !self.charge_quota(request.shard_id, kind) {
-                    responses.push(ExecuteResponse {
-                        status: Status::error(
-                            "quota_exhausted",
-                            format!(
-                                "shard {} is over its {} rate limit",
-                                request.shard_id,
-                                match kind {
-                                    quota::QuotaKind::Write => "write",
-                                    quota::QuotaKind::Read => "read",
-                                }
-                            ),
-                        ),
-                        response: CommandResponse::Empty,
-                    });
-                    continue;
-                }
-                if let Err(status) =
-                    self.check_admission(request.shard_id, write_command, &config, &info)
-                {
-                    responses.push(ExecuteResponse {
-                        status,
-                        response: CommandResponse::Empty,
-                    });
-                    continue;
-                }
-            }
-            // Exempt under raft apply and under replay, as the single-command path is and for
-            // the same reason. Symmetry here, on the same footing as the admission guard above:
-            // neither reaches this function today.
-            if !raft_applying()
-                && !replaying_wal()
-                && write_command
-                && config
-                    .maxmemory_bytes
-                    // Current on-disk footprint (GC-decremented), not cumulative-ever
-                    // bytes_written -- see the single-command execute path.
-                    .map(|limit| self.block_store.slab_summary().total_known_physical_bytes >= limit)
-                    .unwrap_or(false)
-            {
-                responses.push(ExecuteResponse {
-                    status: Status::error(
-                        "storage_quota_exceeded",
-                        "shard maxmemory_bytes limit has been reached",
-                    ),
-                    response: CommandResponse::Empty,
-                });
-                continue;
-            }
-            if let Err(status) = validate_command_preconditions(
-                &self.cache,
-                &self.block_store,
-                request.shard_id,
-                shard,
-                &command,
-            ) {
-                responses.push(ExecuteResponse {
-                    status,
-                    response: CommandResponse::Empty,
-                });
-                continue;
-            }
-            let command_for_post_write = command.clone();
-            // What the touched keys held before this command, so the capture below can be
-            // skipped when nothing was removed. Sizes only -- no allocation.
-            let membership_before: Vec<(String, usize, Option<u64>)> =
-                command_object_keys(&command_for_post_write)
-                    .into_iter()
-                    .map(|key| {
-                        let size = key_membership_size(shard, &key);
-                        let deadline = shard.expires_at_ms().get(key.as_str()).copied();
-                        (key, size, deadline)
-                    })
-                    .collect();
-            let outcome = execute_on_shard(
-                &self.cache,
-                &self.block_store,
-                config.feature_max_size,
-                config.async_storage,
-                config.control_rollup_enabled(),
-                config.control_coalesce_persist_enabled(),
-                config.control_distinct_sketch_enabled(),
-                request.shard_id,
-                start_routing_bucket,
-                end_routing_bucket,
-                shard,
-                command,
-            );
-            // LRU recency: stamp the bucket(s) this command
-            // touched, read or write, so eviction can prefer least-recently-used buckets.
-            {
-                let now = now_ms();
-                crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::RecencyStamp, || {
-                    for_each_touched_key(&command_for_post_write, |key| {
-                        let recency_bucket =
-                            block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
-                        shard.bucket_recency.insert(recency_bucket, now);
-                    });
-                });
-            }
-            if outcome.mutated {
-                mutated_any = true;
-                let object_keys = command_object_keys(&command_for_post_write);
-                delta_command_keys.extend(object_keys.iter().cloned());
-                // Same question as the single-command path, through the SAME function: a
-                // membership shrink OR a deadline change. Two spellings of this test is how
-                // one of them keeps a bug the other fixed, so there is only one.
-                if !batch_membership_shrank {
-                    batch_membership_shrank = delta_key_state_change(shard, &membership_before);
-                }
-                match (
-                    &mut batch_upsert_components,
-                    command_upsert_components(&command_for_post_write, shard),
-                ) {
-                    (Some(collected), Some(components)) => collected.extend(components),
-                    (state, _) => *state = None,
-                }
-                batch_touched_container_elements.extend(command_touched_container_elements(
-                    &command_for_post_write,
+            // `promote_scan_done` is `#[serde(skip)]`, so a freshly loaded shard still pays exactly
+            // one full reconcile before the skip engages, and with the gate off the scan runs on
+            // every batch precisely as before.
+            if !(self.wal_store.flat_append() && shard.promote_scan_done) {
+                self.promote_scans
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if promote_model_maps_to_bucket_index_authority(
+                    shard_id,
                     shard,
-                ));
-                // The keys this write touched, for the maintenance below. `object_keys` is
-                // consumed by the loop, so they are kept as they go past.
-                let mut object_keys_for_maintenance: Vec<String> = Vec::new();
-                if object_keys.is_empty() {
-                    rebuild_bucket_block_ownership(
-                        request.shard_id,
-                        shard,
-                        start_routing_bucket,
-                        end_routing_bucket,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                ) {
+                    reconcile_secondary_views_from_bucket_index(&self.block_store, shard, None);
+                }
+                // Latch only once the shard actually holds model-map state: `promote` returns false
+                // without establishing anything on an empty shard, so guarding on non-emptiness
+                // avoids latching before the first real write.
+                if self.wal_store.flat_append() && shard_has_model_entries(shard) {
+                    shard.promote_scan_done = true;
+                }
+            }
+            let mut mutated_any = false;
+            let mut pending_barrier_seq = None;
+            // Set if any command in this batch rebuilt the bucket index, which invalidates the
+            // per-batch record of touched buckets and forces the full sweep below.
+            let mut rebuilt_bucket_index = false;
+            let mut wal_commands = Vec::new();
+            let mut wal_payloads_elided = false;
+            let mut context_embedding_commands = Vec::new();
+            // Shared rows can be served from retained WAL frames while materialization is deferred.
+            // This changes materialization only: the configured synchronous commit still fsyncs.
+            let defer_shared_hash_materialization = reuse_hash_command_metadata
+                && command_source.recycles_commands()
+                && !wal_legacy_recovery()
+                && config.maxmemory_bytes.is_none();
+            let hash_storage_async = config.async_storage || defer_shared_hash_materialization;
+            if options.defer_barrier && !defer_shared_hash_materialization {
+                return Err(results.finish(Status::error("interleaved_write_unavailable",
+                    "interleaved writes require retained data-only hash frames")));
+            }
+            // WAL-resident and bulk writes defer served-index persistence, so they do not consume the
+            // per-key delta metadata below. Building it anyway clones every touched hash key and
+            // field, then drops the complete batch without writing it.
+            let persist_index_delta = !hash_storage_async && !bulk_ingest_mode();
+            // Accumulate the object keys every mutating command in the batch touched, for the
+            // single O(delta) index-log append below (delta path). Empty when the flag is off.
+            let mut delta_command_keys: Vec<String> = Vec::new();
+            // Did ANY command in this batch remove something? Only then does the per-key membership
+            // capture below have anything to preserve -- see the single-command execute path, whose
+            // guard this mirrors.
+            let mut batch_membership_shrank = false;
+            // Some(element names) while every mutating command in the batch is a pure block-upsert;
+            // one non-upsert write downgrades the whole record to snapshot semantics.
+            let mut batch_upsert_element_names: Option<Vec<(&'static str, String, Option<String>)>> =
+                Some(Vec::new());
+            // Every container element any command in this batch added or replaced. Unlike the
+            // element names above this is never downgraded to `None`: it is a list of elements, not a
+            // claim that the whole record is a pure upsert, so one non-upsert command in the batch
+            // does not make the others' identities uncarryable.
+            let mut batch_touched_container_elements: Vec<TouchedContainerElement> = Vec::new();
+            let mut dirty_propagation_keys = BTreeSet::new();
+            let owned_shared_hash_fields = options.shared_hash_fields.is_none().then(|| command_source.shared_hash_entries()
+                .filter(|_| reuse_hash_command_metadata)
+                .and_then(|entries| super::container_blocks::SharedHashFields::new(
+                    entries.iter().map(|(field, _)| field.as_str())))).flatten();
+            let shared_hash_fields = options.shared_hash_fields.or(owned_shared_hash_fields.as_ref());
+            // Readers cannot observe these indexes until the synchronous WAL append has registered
+            // every frame. Conditional rows also retain the actual timestamp in the resident hint,
+            // so another row in this batch never needs an unregistered frame for its comparison.
+            let frame_cache = if read_filled_hash_cache_enabled()
+                && defer_shared_hash_materialization
+                && !config.async_storage
+                && !bulk_ingest_mode()
+                && !raft_applying()
+                && !replaying_wal()
+                && shared_hash_fields.is_some()
+                && command_source.supports_read_filled_frames()
+            {
+                execute_on_shard::PackedFrameCache::ReadThrough
+            } else {
+                execute_on_shard::PackedFrameCache::Eager
+            };
+            for _ in 0..command_count {
+                let Some(mut command) = command_source.next_command() else { break };
+                if !reuse_hash_command_metadata {
+                    if let (Command::HashMultiSetIfTimestampOlder { entries, .. }, Some(values)) =
+                        (&mut command, command_source.borrowed_hash_values())
+                    {
+                        for ((_, slot), value) in entries.iter_mut().zip(values) {
+                            *slot = value.0.to_vec();
+                        }
+                    }
+                }
+                let write_command = is_write_command(&command);
+                if readonly && write_command {
+                    results.push_error(Status::error(
+                        "readonly_shard",
+                        "readonly shard rejects write command",
+                    ));
+                    command_source.recycle(command, false);
+                    continue;
+                }
+                // Exempt under raft apply and under replay, as the single-command path is: a
+                // follower that refuses what its leader committed diverges from the leader, and a
+                // replay that refuses a record already in the log costs the whole shard load.
+                //
+                // Both are SYMMETRY here, deliberately and stated as such. Today neither reaches
+                // this function -- execute_raft_apply_batch and batch_execute_replicated both loop
+                // over the single-command path, and replay never batches -- exactly as the
+                // recovering-shard gate above says of replaying_wal(). A future batched apply that
+                // does route here would otherwise arrive at an ungated limit, and the failure it
+                // produces (a follower quietly skipping a committed entry) is not one that shows up
+                // as an error anywhere.
+                if enforce_foreground_limits
+                    && (quota_checks_enabled
+                        || if write_command {
+                            write_admission_enabled
+                        } else {
+                            read_admission_enabled
+                        })
+                {
+                    // Charged per COMMAND, not per batch. The single-command path spends one token a
+                    // command, and a batch is not one unit of work -- a limit that counted it as one
+                    // would be escaped by batching, which is how most traffic arrives here.
+                    let kind = if write_command {
+                        quota::QuotaKind::Write
+                    } else {
+                        quota::QuotaKind::Read
+                    };
+                    if quota_checks_enabled && !self.charge_quota(shard_id, kind) {
+                        results.push_error(Status::error(
+                                "quota_exhausted",
+                                format!(
+                                    "shard {} is over its {} rate limit",
+                                    shard_id,
+                                    match kind {
+                                        quota::QuotaKind::Write => "write",
+                                        quota::QuotaKind::Read => "read",
+                                    }
+                                ),
+                            ));
+                        command_source.recycle(command, false);
+                        continue;
+                    }
+                    let admission_enabled = if write_command {
+                        write_admission_enabled
+                    } else {
+                        read_admission_enabled
+                    };
+                    if admission_enabled {
+                        if let Err(status) = self.check_admission(
+                            shard_id,
+                            write_command,
+                            &config,
+                            info.table_name.as_deref(),
+                        ) {
+                            results.push_error(status);
+                            command_source.recycle(command, false);
+                            continue;
+                        }
+                    }
+                }
+                // Exempt under raft apply and under replay, as the single-command path is and for
+                // the same reason. Symmetry here, on the same footing as the admission guard above:
+                // neither reaches this function today.
+                if enforce_foreground_limits
+                    && write_command
+                    && config
+                        .maxmemory_bytes
+                        // Current on-disk footprint (GC-decremented), not cumulative-ever
+                        // bytes_written -- see the single-command execute path.
+                        .map(|limit| self.block_store.slab_summary().total_known_physical_bytes >= limit)
+                        .unwrap_or(false)
+                {
+                    results.push_error(Status::error(
+                            "storage_quota_exceeded",
+                            "shard maxmemory_bytes limit has been reached",
+                        ));
+                    command_source.recycle(command, false);
+                    continue;
+                }
+                if let Err(status) = validate_command_preconditions(
+                    &self.cache,
+                    &self.block_store,
+                    shard_id,
+                    shard,
+                    &command,
+                ) {
+                    results.push_error(status);
+                    command_source.recycle(command, false);
+                    continue;
+                }
+                let reuse_consumed_metadata = reuse_hash_command_metadata
+                    && matches!(
+                        &command,
+                        Command::HashMultiSet { .. }
+                            | Command::HashMultiSetIfTimestampOlder { .. }
                     );
-                } else {
-                    for object_key in object_keys {
-                        object_keys_for_maintenance.push(object_key.clone());
-                        // `mark_object_dirty` records the key together with the
-                        // routing bucket it computes on the next line. Inserting it here as well
-                        // was redundant when the set was flat and is wrong now: this site does
-                        // not know the bucket, and a key filed without one belongs to no bucket.
-                        mark_object_dirty(
-                            shard,
-                            &object_key,
+                let shared_row_routing_bucket = reuse_consumed_metadata.then(|| match &command {
+                    Command::HashMultiSet { key, .. }
+                    | Command::HashMultiSetIfTimestampOlder { key, .. } => {
+                        block_routing_bucket(key, start_routing_bucket, end_routing_bucket)
+                    }
+                    _ => unreachable!("only shared hash rows reuse command metadata"),
+                });
+                let shared_row_object_id = reuse_consumed_metadata.then(|| match &command {
+                    Command::HashMultiSet { key, .. }
+                    | Command::HashMultiSetIfTimestampOlder { key, .. } => {
+                        stable_block_object_id(shard_id, "hash", key)
+                    }
+                    _ => unreachable!("only shared hash rows reuse command metadata"),
+                });
+                // Shared async hash rows return the consumed command as their post-write metadata.
+                // Borrow its key below instead of cloning the same String into a one-element Vec.
+                let defer_object_key_clone = reuse_consumed_metadata && !persist_index_delta;
+                let mut owned_object_keys =
+                    (!defer_object_key_clone).then(|| command_object_keys(&command));
+                // Only a persisted served-index delta consumes this state. Async and bulk writes
+                // defer that delta, so avoid even the map probes on their per-row path.
+                let membership_before = persist_index_delta.then(|| {
+                    key_state_before(
+                        shard,
+                        owned_object_keys
+                            .as_deref()
+                            .expect("persisted index delta owns command keys"),
+                    )
+                });
+                let feature_trimmed_membership = persist_index_delta
+                    && command_will_trim_feature_membership(
+                        &command,
+                        shard,
+                        config.feature_max_size,
+                    );
+                let cloned_post_write = (!reuse_consumed_metadata).then(|| command.clone());
+                shard.feature_max_age_ms = config.feature_max_age_ms();
+                let (outcome, returned_post_write, hash_index_filed) = match command {
+                    Command::HashMultiSet { key, entries } if reuse_consumed_metadata => {
+                        let (outcome, metadata, filed) =
+                            execute_on_shard::execute_hash_multi_set_reusing_metadata_at_bucket(
+                                &self.cache,
+                                &self.block_store,
+                                shard_id,
+                                shared_row_routing_bucket
+                                    .expect("shared hash row has a routing bucket"),
+                                shared_row_object_id.expect("shared hash row has an object id"),
+                                shard,
+                                hash_storage_async,
+                                true,
+                                key,
+                                entries,
+                                true,
+                                shared_hash_fields,
+                                frame_cache,
+                            );
+                        (outcome, Some(metadata), filed)
+                    }
+                    Command::HashMultiSetIfTimestampOlder {
+                        key,
+                        timestamp_field,
+                        timestamp_seconds,
+                        timestamp_nanos,
+                        ttl_ms,
+                        entries,
+                    } if reuse_consumed_metadata => {
+                        let (outcome, metadata, filed) =
+                            execute_on_shard::execute_packed_conditional_hash_write_at_bucket(
+                                &self.cache,
+                                &self.block_store,
+                                shard_id,
+                                shared_row_routing_bucket
+                                    .expect("shared timestamp row has a routing bucket"),
+                                shared_row_object_id.expect("shared timestamp row has an object id"),
+                                shard,
+                                hash_storage_async,
+                                key,
+                                timestamp_field,
+                                timestamp_seconds,
+                                timestamp_nanos,
+                                ttl_ms,
+                                entries,
+                                true,
+                                shared_hash_fields,
+                                command_source.borrowed_hash_values(),
+                                frame_cache,
+                            );
+                        (outcome, Some(metadata), filed)
+                    }
+                    Command::HashMultiSet { key, entries } => {
+                        // Preserve the per-execute hints normally published by execute_on_shard.
+                        shard.control_coalesce_persist = config.control_coalesce_persist_enabled();
+                        shard.control_state_max_size = config.control_state_max_size();
+                        shard.control_distinct_sketch = config.control_distinct_sketch_enabled();
+                        shard.set_listing_from_map = config.set_listing_from_map_enabled();
+                        let (outcome, _, filed) =
+                            execute_on_shard::execute_hash_multi_set_reusing_metadata(
+                                &self.cache,
+                                &self.block_store,
+                                shard_id,
+                                start_routing_bucket,
+                                end_routing_bucket,
+                                shard,
+                                config.async_storage,
+                                false,
+                                key,
+                                entries,
+                            );
+                        // Keep the original retained command for WAL and post-write metadata.
+                        (outcome, None, filed)
+                    }
+                    command => (
+                        execute_on_shard(
+                            &self.cache,
+                            &self.block_store,
+                            config.feature_max_size,
+                            config.async_storage,
+                            config.control_rollup_enabled(),
+                            config.control_coalesce_persist_enabled(),
+                            config.control_state_max_size(),
+                            config.control_distinct_sketch_enabled(),
+                            config.trim_boundary_record_enabled(),
+                            config.set_listing_from_map_enabled(),
+                            shard_id,
                             start_routing_bucket,
                             end_routing_bucket,
+                            shard,
+                            command,
+                        ),
+                        None,
+                        None,
+                    ),
+                };
+                if outcome.mutated {
+                    if let Some(ttl_ms) = command_source.shared_hash_ttl_ms() {
+                        let command = returned_post_write
+                            .as_ref()
+                            .expect("shared hash write returns its metadata");
+                        let Command::HashMultiSet { key, .. } = command else {
+                            unreachable!("only shared hash rows carry a shared expiry")
+                        };
+                        execute_on_shard::apply_hash_expiry(
+                            shard_id,
+                            shared_row_routing_bucket
+                                .expect("shared hash row has a routing bucket"),
+                            shard,
+                            key,
+                            ttl_ms,
                         );
                     }
                 }
-                // The same maintenance the single-command path does. An ingest's writes are
-                // split across both paths, which is why covering only the other one removed
-                // exactly half the rebuild work and left the rest: 2404 page visits per add
-                // became 1205, and stayed there until this site was covered too.
-                //
-                // Same two guards: every touched key must report that it synced, or the rebuild
-                // still runs; and an empty bucket_map still rebuilds, because maintenance updates
-                // an index rather than constructing one.
-                let maintained_bucket_index = if shard.bucket_index.bucket_map.is_empty() {
-                    false
-                } else {
-                    // Prefer the components this command actually wrote. The whole-object sync
-                    // below re-upserts every field the object holds, which is quadratic in that
-                    // count; this is one upsert per written component. It reports false when it
-                    // cannot model the write, and the whole-object sync then runs.
-                    let written = command_upsert_components(&command_for_post_write, shard);
-                    let narrow = match written.as_deref() {
-                        Some(components) => {
-                            crate::engine::storage_bucket_internals::sync_blocks_for_written_components(
-                                shard,
-                                request.shard_id,
-                                components,
-                            )
+                let mut command_for_post_write = Some(
+                    returned_post_write
+                        .or(cloned_post_write)
+                        .expect("every batch command keeps post-write metadata"),
+                );
+                let command_for_post_write_ref = command_for_post_write
+                    .as_ref()
+                    .expect("post-write command remains available until WAL or recycle");
+                let object_keys: &[String] = match owned_object_keys.as_deref() {
+                    Some(keys) => keys,
+                    None => match command_for_post_write_ref {
+                        Command::HashMultiSet { key, .. }
+                        | Command::HashMultiSetIfTimestampOlder { key, .. } => {
+                            std::slice::from_ref(key)
                         }
-                        None => false,
-                    };
-                    narrow
-                        || (!object_keys_for_maintenance.is_empty()
-                            && object_keys_for_maintenance.iter().all(|object_key| {
-                                crate::engine::storage_bucket_internals::sync_context_blocks_for_object(
-                                    shard,
-                                    request.shard_id,
-                                    object_key,
-                                )
-                            }))
+                        _ => unreachable!("only shared hash rows defer their key clone"),
+                    },
                 };
-                if !maintained_bucket_index
-                    && !defer_bucket_index_reconstruct()
-                    // A command that writes no page cannot have changed the page index, so a
-                    // rebuild after one recomputes what it already held. The single-command path
-                    // has always skipped it here; this path did not, so the same command walked
-                    // the whole store when it arrived in a batch and nothing when it arrived
-                    // alone -- measured at one visit per page in the shard, per command.
-                    && !command_writes_no_block(&command_for_post_write)
-                    && (!command_updates_bucket_index_directly(&command_for_post_write)
-                        || shard.bucket_index.bucket_map.is_empty())
-                {
-                    rebuild_bucket_first_index(
-                        request.shard_id,
-                        shard,
-                        start_routing_bucket,
-                        end_routing_bucket,
+                let payload_elided = reuse_consumed_metadata;
+                if Self::command_updates_context_embedding(command_for_post_write_ref) {
+                    context_embedding_commands.push(command_for_post_write_ref.clone());
+                }
+                // LRU recency: stamp the bucket(s) this command
+                // touched, read or write, so eviction can prefer least-recently-used buckets.
+                if let Some(routing_bucket) = shared_row_routing_bucket {
+                    shard.bucket_recency.insert(routing_bucket, now_ms());
+                } else {
+                    let now = now_ms();
+                    crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::RecencyStamp, || {
+                        for_each_precomputed_touched_key(
+                            command_for_post_write_ref,
+                            object_keys,
+                            |key| {
+                                let recency_bucket = block_routing_bucket(
+                                    key,
+                                    start_routing_bucket,
+                                    end_routing_bucket,
+                                );
+                                shard.bucket_recency.insert(recency_bucket, now);
+                            },
+                        );
+                    });
+                }
+                if outcome.mutated {
+                    mutated_any = true;
+                    // Same question as the single-command path, through the SAME function: a
+                    // membership shrink OR a deadline change. Two spellings of this test is how
+                    // one of them keeps a bug the other fixed, so there is only one.
+                    if persist_index_delta && !batch_membership_shrank {
+                        batch_membership_shrank = feature_trimmed_membership
+                            || delta_key_state_change(
+                                shard,
+                                object_keys,
+                                membership_before
+                                    .as_ref()
+                                    .expect("persisted index delta captured pre-write state")
+                                    .as_slice(),
+                            );
+                    }
+                    let hash_command = matches!(
+                        command_for_post_write_ref,
+                        Command::HashSet { .. }
+                            | Command::HashMultiSet { .. }
+                            | Command::HashMultiSetIfTimestampOlder { .. }
+                            | Command::HashIncrBy { .. }
+                            | Command::HashDelete { .. }
                     );
-                    // The rebuild replaced bucket_map wholesale, so the record of which buckets
-                    // this batch touched no longer describes it.
-                    rebuilt_bucket_index = true;
-                }
-                if write_command {
-                    wal_commands.push(command_for_post_write);
-                }
-            }
-            responses.push(ExecuteResponse {
-                status: Status::ok(),
-                response: outcome.response,
-            });
-        }
-        if mutated_any {
-            if rebuilt_bucket_index {
-                // The reconstruct on the line above already recomputed every bucket's object
-                // index from its page index, so the sweep's own rebuild would redo that identical
-                // scan. Flags still refresh; only the duplicate scan is dropped.
-                refresh_bucket_runtime_flags_after_reconstruct(shard);
-            } else {
-                // Refresh only the buckets this batch disturbed. The full sweep is
-                // O(total pages), so running it per batch left bulk ingest quadratic in the
-                // corpus -- with a smaller constant than the per-write sweep, but the same shape.
-                refresh_pending_bucket_runtime_flags(shard);
-            }
-            // Every write records a WAL entry before any page is written. async_storage only
-            // changes whether the commit BLOCKS: sync -> fsync, async (or bulk backfill) ->
-            // buffered, no fsync (a fire-and-forget commit).
-            //
-            // The batch is logged as ONE crash-atomic group: all commands are appended under a
-            // single batch id and made durable by a SINGLE barrier (not a per-command fsync
-            // loop). A crash mid-batch therefore leaves an incomplete trailing batch that replay
-            // drops wholesale -- so a retry never double-applies a durable PREFIX of the batch,
-            // which for a non-idempotent / time-unspecified command (FeatureAppend occur_time=0 ->
-            // a fresh now on each apply) would otherwise duplicate points.
-            let sync = !config.async_storage && !bulk_ingest_mode();
-            // Use what the batch staged rather than discarding it. Every command here recorded
-            // what it DID; writing the commands instead left those items in the thread's buffer
-            // and put this whole path outside data-only, which is why a batch measured larger
-            // than the same writes made separately.
-            //
-            // one record carrying every item, when the items can be found again after a crash --
-            // the same rule a single write follows. Otherwise the commands go, as before.
-            let staged_outcomes = super::block_in_wal::take_outcomes();
-            let staged_blocks = super::block_in_wal::take_staged();
-            // ASKED PER RESULT, not per batch -- see `wal::every_result_can_be_found_again`. This
-            // was `sync || !staged_blocks.is_empty()`, which asked a per-result question at BATCH
-            // granularity: one carried page anywhere in the batch answered it for every result in
-            // the batch, and a measured batch left 12 of 20 acked results naming a block-store
-            // address and nothing else while the rule called the batch recoverable.
-            let recoverable =
-                crate::wal::every_result_can_be_found_again(&staged_outcomes, &staged_blocks);
-            let batch_result = if crate::wal::wal_data_only_enabled()
-                && !staged_outcomes.is_empty()
-                && recoverable
-            {
-                self.wal_store
-                    .append_batch_as_one_record(
-                        request.shard_id,
-                        staged_outcomes,
-                        staged_blocks,
-                        sync,
-                    )
-                    .map(|_| ())
-            } else {
-                self.wal_store
-                    .append_batch_atomic(request.shard_id, wal_commands, sync)
-                    .map(|_| ())
-            };
-            if let Err(err) = batch_result {
-                if sync {
-                    // A durable batch commit that failed is not durable; surface it rather than
-                    // acking undurable writes (mirrors the single-command execute path).
-                    return BatchExecuteResponse {
-                        status: Status::error(
-                            "wal_commit_failed",
-                            format!("durable WAL batch commit failed: {err}"),
-                        ),
-                        responses,
+                    let written_element_names = (!hash_command || persist_index_delta)
+                        .then(|| command_upsert_element_names(command_for_post_write_ref, shard))
+                        .flatten();
+                    if persist_index_delta {
+                        batch_touched_container_elements.extend(command_touched_container_elements(
+                            command_for_post_write_ref,
+                            shard,
+                        ));
+                    }
+                    if object_keys.is_empty() {
+                        rebuild_bucket_block_ownership(
+                            shard_id,
+                            shard,
+                            start_routing_bucket,
+                            end_routing_bucket,
+                        );
+                    } else {
+                        for object_key in object_keys {
+                            // `mark_object_dirty` records the key together with the
+                            // routing bucket it computes on the next line. Inserting it here as well
+                            // was redundant when the set was flat and is wrong now: this site does
+                            // not know the bucket, and a key filed without one belongs to no bucket.
+                            let routing_bucket = shared_row_routing_bucket.unwrap_or_else(|| {
+                                block_routing_bucket(object_key, start_routing_bucket, end_routing_bucket)
+                            });
+                            // An object that was already marked had its blocks pushed by that mark.
+                            if crate::engine::storage_bucket_internals::mark_object_dirty_at_bucket_deferred(
+                                shard, object_key, routing_bucket,
+                            ) {
+                                dirty_propagation_keys.insert(object_key.to_string());
+                            }
+                        }
+                    }
+                    // The same maintenance the single-command path does. An ingest's writes are
+                    // split across both paths, which is why covering only the other one removed
+                    // exactly half the rebuild work and left the rest: 2404 block visits per add
+                    // became 1205, and stayed there until this site was covered too.
+                    //
+                    // Same two guards: every touched key must report that it synced, or the rebuild
+                    // still runs; and an empty bucket_map still rebuilds, because maintenance updates
+                    // an index rather than constructing one.
+                    let maintained_bucket_index = if hash_index_filed.is_some()
+                        || matches!(command_for_post_write_ref, Command::SetAdd { .. } | Command::SetAddMany { .. })
+                    {
+                        // These writers already filed the applied elements and swept tombstones.
+                        true
+                    } else if shard.bucket_index.bucket_map.is_empty() {
+                        false
+                    } else {
+                        let narrow_hash = match command_for_post_write_ref {
+                            // Removal already updates the index; it files no new live block.
+                            Command::HashDelete { .. } => {
+                                crate::engine::storage_bucket_internals::hash_delete_maintained()
+                            }
+                            Command::HashSet { key, field, .. }
+                            | Command::HashIncrBy { key, field, .. } => {
+                                match shared_row_routing_bucket {
+                                    Some(routing_bucket) => crate::engine::storage_bucket_internals::sync_written_hash_fields_at_bucket(
+                                        shard,
+                                        shard_id,
+                                        key,
+                                        routing_bucket,
+                                        shared_row_object_id.expect("shared hash row has an object id"),
+                                        std::iter::once(field.as_str()),
+                                    ),
+                                    None => crate::engine::storage_bucket_internals::sync_written_hash_fields(
+                                        shard,
+                                        shard_id,
+                                        key,
+                                        std::iter::once(field.as_str()),
+                                    ),
+                                }
+                            }
+                            Command::HashMultiSet { key, entries }
+                            | Command::HashMultiSetIfTimestampOlder { key, entries, .. } => {
+                                match shared_row_routing_bucket {
+                                    Some(routing_bucket) => crate::engine::storage_bucket_internals::sync_written_hash_fields_at_bucket(
+                                        shard,
+                                        shard_id,
+                                        key,
+                                        routing_bucket,
+                                        shared_row_object_id.expect("shared hash row has an object id"),
+                                        entries.iter().map(|(field, _)| field.as_str()),
+                                    ),
+                                    None => crate::engine::storage_bucket_internals::sync_written_hash_fields(
+                                        shard,
+                                        shard_id,
+                                        key,
+                                        entries.iter().map(|(field, _)| field.as_str()),
+                                    ),
+                                }
+                            }
+                            _ => false,
+                        };
+                        // Prefer the element names this command actually wrote. The whole-object sync
+                        // below re-upserts every field the object holds, which is quadratic in that
+                        // count; this is one upsert per written element name. It reports false when it
+                        // cannot model the write, and the whole-object sync then runs.
+                        let narrow = !hash_command
+                            && match written_element_names.as_deref() {
+                                Some(element_names) => {
+                                    crate::engine::storage_bucket_internals::sync_blocks_for_written_element_names(
+                                        shard,
+                                        shard_id,
+                                        element_names,
+                                    )
+                                }
+                                None => false,
+                            };
+                        narrow_hash
+                            || narrow
+                            || (!object_keys.is_empty()
+                                && object_keys.iter().all(|object_key| {
+                                    crate::engine::storage_bucket_internals::sync_context_blocks_for_object(
+                                        shard,
+                                        shard_id,
+                                        object_key,
+                                    )
+                                }))
                     };
-                } else {
-                    tracing::error!(
-                        shard_id = request.shard_id,
-                        error = %err,
-                        "async WAL batch append failed: acked writes are NOT durable and will be \
-                         lost on a crash before the next flush"
-                    );
-                }
-            }
-            // Page/index materialization stays deferred to the background dump in
-            // async and bulk modes (index_log/persist already no-op under bulk).
-            if !config.async_storage && !bulk_ingest_mode() {
-                // Anchor the served index to the WAL sequence it reflects (see the
-                // single-command path) so shard load replays only records after it. Under
-                // flat append read the O(1) cached last sequence instead of `stats()` (which
-                // rescans the whole WAL file); without it the exact `stats()` value is kept.
-                // Where this batch STARTS in the log, taken before the anchor moves.
-                //
-                // The claim stamped below has to be the bucket's OLDEST undumped write, and for a
-                // batch that is the FIRST record it appended, not the last. The anchor still
-                // holding the previous write's position is one below that first record, so
-                // `+ 1` names it -- and when some other path wrote without anchoring, the value
-                // is only lower, which retains more rather than less. A claim ABOVE a bucket's
-                // oldest undumped write is the direction that frees records it still needs.
-                let batch_first_wal_sequence = shard
-                    .applied_wal_sequence
-                    .unwrap_or_default()
-                    .saturating_add(1);
-                shard.applied_wal_sequence = Some(if self.wal_store.flat_append() {
-                    self.wal_store.cached_last_sequence(request.shard_id)
-                } else {
-                    self.wal_store.stats(request.shard_id).last_sequence
-                });
-                // The WAL half of what each bucket this batch dirtied holds over the log, stamped
-                // the way the single-command path stamps it (engine.rs, after its own append).
-                //
-                // Without it a batch-dirtied bucket reported NO CLAIM RECORDED, which the reclaim
-                // plan reads as unknown rather than as "needs nothing" -- so every such bucket
-                // landed in `missing_bucket_generations` and refused the whole plan until a dump
-                // happened to cover it. A dump is capped per round, so on a shard written through
-                // this path the two logs simply grew.
-                //
-                // Only when unset, for the same reason as the sibling: the field is the OLDEST
-                // undumped write, so a later batch into an already-dirty bucket must not move it.
-                for key in &delta_command_keys {
-                    let routing_bucket =
-                        block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
-                    if let Some(bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
-                        if bucket.first_dirty_wal_sequence == 0 {
-                            bucket.first_dirty_wal_sequence = batch_first_wal_sequence;
+                    if persist_index_delta {
+                        match (&mut batch_upsert_element_names, written_element_names) {
+                            (Some(collected), Some(element_names)) => collected.extend(element_names),
+                            (state, _) => *state = None,
+                        }
+                    }
+                    // Every per-command consumer above borrows these keys. The batch delta keeps
+                    // them beyond this iteration, so transfer ownership only after maintenance.
+                    if persist_index_delta {
+                        delta_command_keys.extend(
+                            owned_object_keys
+                                .take()
+                                .expect("persisted index delta owns command keys"),
+                        );
+                    }
+                    if !maintained_bucket_index
+                        && !defer_bucket_index_reconstruct()
+                        // A command that writes no block cannot have changed the block index, so a
+                        // rebuild after one recomputes what it already held. The single-command path
+                        // has always skipped it here; this path did not, so the same command walked
+                        // the whole store when it arrived in a batch and nothing when it arrived
+                        // alone -- measured at one visit per block in the shard, per command.
+                        && !command_writes_no_block(command_for_post_write_ref)
+                        && (!command_updates_bucket_index_directly(command_for_post_write_ref)
+                            || shard.bucket_index.bucket_map.is_empty())
+                    {
+                        rebuild_bucket_first_index(
+                            shard_id,
+                            shard,
+                            start_routing_bucket,
+                            end_routing_bucket,
+                        );
+                        // The rebuild replaced bucket_map wholesale, so the record of which buckets
+                        // this batch touched no longer describes it.
+                        rebuilt_bucket_index = true;
+                    }
+                    if write_command {
+                        wal_payloads_elided |= payload_elided;
+                        if !command_source.recycles_commands() {
+                            wal_commands.push(
+                                command_for_post_write
+                                    .take()
+                                    .expect("post-write command is available for the WAL"),
+                            );
                         }
                     }
                 }
-                // Append the pages this batch changed (O(delta)) to the index-log (advances
-                // the sequence + populates the delta stream). The whole-index base rewrite is
-                // deferred to the next compaction point (see the single-command execute path).
-                let (items, upsert_record) = match batch_upsert_components.as_ref() {
-                    Some(components) => (
-                        collect_upsert_index_items(
-                            shard,
-                            request.shard_id,
-                            components,
-                            start_routing_bucket,
-                            end_routing_bucket,
-                        ),
-                        true,
-                    ),
-                    None => (
-                        collect_command_index_items(
-                            shard,
-                            &delta_command_keys,
-                            start_routing_bucket,
-                            end_routing_bucket,
-                        ),
-                        false,
-                    ),
-                };
-                // Capturing serializes every entry the per-key maps hold for each key, so
-                // appending to a posting of length N serialized all N -- 99.5% of the index log
-                // on a real corpus (3.53 GB against 16 MB for the same 20,001 messages). A write
-                // that only ADDED leaves nothing to resurrect, so it is skipped there, exactly as
-                // the single-command execute path already does.
-                let mut key_states = if batch_membership_shrank {
-                    capture_key_states(shard, &delta_command_keys)
+                if let Some(command) = command_for_post_write.take() {
+                    command_source.recycle(command, outcome.mutated);
+                }
+                results.push_success(outcome.response);
+            }
+            // Readers cannot observe the batch until this shard write guard is released.
+            for key in dirty_propagation_keys {
+                push_object_dirty_onto_its_existing_blocks(shard, &key);
+            }
+            if mutated_any {
+                if rebuilt_bucket_index {
+                    // The reconstruct on the line above already recomputed every bucket's object
+                    // index from its block index, so the sweep's own rebuild would redo that identical
+                    // scan. Flags still refresh; only the duplicate scan is dropped.
+                    refresh_bucket_runtime_flags_after_reconstruct(shard);
                 } else {
-                    Vec::new()
-                };
-                // Carried whether or not the shrink capture ran, for the reason the
-                // single-command path states: the gate above asks about a shrink or a deadline,
-                // and a pure add -- the write whose element the fold could not restore -- is
-                // neither.
-                key_states.extend(capture_container_element_states(
-                    shard,
-                    &batch_touched_container_elements,
-                ));
-                let appended_index_log_sequence = self
-                    .index_log_store
-                    .append_delta(
-                        request.shard_id,
-                        items,
-                        key_states,
-                        shard.applied_wal_sequence,
-                        None,
-                        upsert_record,
-                        // Non-blocking on the raft apply path (raft log is the durability
-                        // source).
-                        !raft_applying(),
-                    )
-                    .unwrap_or(0);
-                // The index-log half, and it is a SEPARATE half: the plan keeps two frontiers
-                // counted in two different sequences and requires both, so a bucket that can
-                // place itself in the WAL and not in the index log has still said nothing.
+                    // Refresh only the buckets this batch disturbed. The full sweep is
+                    // O(total blocks), so running it per batch left bulk ingest quadratic in the
+                    // corpus -- with a smaller constant than the per-write sweep, but the same shape.
+                    refresh_pending_bucket_runtime_flags(shard);
+                }
+                // Every write records a WAL entry before any block is written. async_storage only
+                // changes whether the commit BLOCKS: sync -> fsync, async (or bulk backfill) ->
+                // buffered, no fsync (a fire-and-forget commit).
                 //
-                // `append_delta` returns 0 when it wrote nothing, which is exactly "no claim" --
-                // the same guard the single-command path uses.
-                if appended_index_log_sequence > 0 {
+                // The batch is logged as ONE crash-atomic group: all commands are appended under a
+                // single batch id and made durable by a SINGLE barrier (not a per-command fsync
+                // loop). A crash mid-batch therefore leaves an incomplete trailing batch that replay
+                // drops wholesale -- so a retry never double-applies a durable PREFIX of the batch,
+                // which for a non-idempotent / time-unspecified command (FeatureAppend occur_time=0 ->
+                // a fresh now on each apply) would otherwise duplicate points.
+                let sync = !config.async_storage && !bulk_ingest_mode();
+                // Use what the batch staged rather than discarding it. Every command here recorded
+                // what it DID; writing the commands instead left those items in the thread's buffer
+                // and put this whole path outside data-only, which is why a batch measured larger
+                // than the same writes made separately.
+                //
+                // one record carrying every item, when the items can be found again after a crash --
+                // the same rule a single write follows. Otherwise the commands go, as before.
+                let staged_outcomes = super::block_in_wal::take_outcomes();
+                let staged_blocks = super::block_in_wal::take_staged();
+                // ASKED PER RESULT, not per batch -- see `wal::every_result_can_be_found_again`. This
+                // was `sync || !staged_blocks.is_empty()`, which asked a per-result question at BATCH
+                // granularity: one carried block anywhere in the batch answered it for every result in
+                // the batch, and a measured batch left 12 of 20 acked results naming a block-store
+                // address and nothing else while the rule called the batch recoverable.
+                let recoverable =
+                    crate::wal::every_result_can_be_found_again(&staged_outcomes, &staged_blocks);
+                let use_data_only =
+                    crate::wal::wal_data_only_enabled() && !staged_outcomes.is_empty() && recoverable;
+                if wal_payloads_elided && !use_data_only {
+                    return Err(results.finish(Status::error(
+                            "wal_commit_failed",
+                            "packed hash outcomes were not recoverable from the data-only WAL",
+                        )));
+                }
+                let oldest_unindexed_sequence = shard.applied_wal_sequence.unwrap_or_default().saturating_add(1);
+                let concurrent_commit = sync
+                    && use_data_only
+                    && defer_shared_hash_materialization
+                    && !persist_index_delta
+                    && !raft_applying()
+                    && !replaying_wal()
+                    && (options.defer_barrier || self.concurrent_commit.load(std::sync::atomic::Ordering::Relaxed));
+                let batch_result = if use_data_only {
+                    self.wal_store
+                        .append_batch_as_one_record_at(
+                            shard_id,
+                            staged_outcomes,
+                            staged_blocks,
+                            sync && !concurrent_commit,
+                        )
+                        .map(|(record, log_id)| {
+                            if concurrent_commit {
+                                pending_barrier_seq = Some(record.sequence);
+                            }
+                            shard.note_wal_application(record.sequence, record.sequence);
+                            // Materialization and the commit barrier are independent. A durable
+                            // shared-row batch can still need these locations after cache eviction.
+                            let has_wal_resident_blocks = record.outcomes.iter().any(|item| {
+                                item.resolved_address().is_some_and(|address| {
+                                    crate::wal_record::is_wal_resident(address.block_slab_id())
+                                })
+                            });
+                            if !sync || has_wal_resident_blocks
+                                || (reuse_hash_command_metadata && !shard.wal_resident_blocks.is_empty())
+                            {
+                                let locations = match shared_hash_fields {
+                                    Some(fields) => super::block_in_wal::register_shared_hash_record(
+                                        &self.block_store, shard_id, &record.staged_blocks, &record.outcomes,
+                                        log_id, record.sequence, &self.wal_store,
+                                        fields.names(),
+                                        shard,
+                                    ),
+                                    None => super::block_in_wal::register_record_with_outcomes(
+                                        &self.block_store, shard_id, &record.staged_blocks, &record.outcomes,
+                                        log_id, record.sequence, &self.wal_store,
+                                    ),
+                                };
+                                for folded in locations {
+                                    shard.wal_resident_blocks.insert(
+                                        folded,
+                                        super::state::WalResidentBlock {
+                                            log_id,
+                                            sequence: record.sequence,
+                                        },
+                                    );
+                                }
+                            }
+                            for item in &record.outcomes {
+                                if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&item.routing_bucket) {
+                                    if bucket.first_dirty_wal_sequence == 0 {
+                                        bucket.first_dirty_wal_sequence = oldest_unindexed_sequence.min(record.sequence);
+                                    }
+                                }
+                            }
+                        })
+                } else {
+                    self.wal_store
+                        .append_batch_atomic_recorded(shard_id, wal_commands, sync, staged_blocks, staged_outcomes)
+                        .map(|(records, carrier)| {
+                            if let (Some(first), Some(last)) = (records.first(), records.last()) {
+                                shard.note_wal_application(first.sequence, last.sequence);
+                                if let Some(log_id) = carrier {
+                                    let locations = super::block_in_wal::register_record_with_outcomes(
+                                        &self.block_store, shard_id, &last.staged_blocks, &last.outcomes,
+                                        log_id, last.sequence, &self.wal_store,
+                                    );
+                                    for folded in locations {
+                                        shard.wal_resident_blocks.insert(folded,
+                                            super::state::WalResidentBlock { log_id, sequence: last.sequence });
+                                    }
+                                }
+                            }
+                        })
+                };
+                if let Err(err) = batch_result {
+                    if sync {
+                        // A durable batch commit that failed is not durable; surface it rather than
+                        // acking undurable writes (mirrors the single-command execute path).
+                        return Err(results.finish(Status::error(
+                                "wal_commit_failed",
+                                format!("durable WAL batch commit failed: {err}"),
+                            )));
+                    } else {
+                        tracing::error!(
+                            shard_id,
+                            error = %err,
+                            "async WAL batch append failed: acked writes are NOT durable and will be \
+                             lost on a crash before the next flush"
+                        );
+                    }
+                }
+                // Block/index materialization stays deferred to the background dump in
+                // async and bulk modes (index_log/persist already no-op under bulk).
+                if persist_index_delta && shard.checkpoint_wal_sequence().is_some() {
+                    // The append receipts establish the applied boundary without
+                    // consulting a log tail that may include unapplied records.
+                    // Where this batch STARTS in the log, taken before the anchor moves.
+                    //
+                    // The claim stamped below has to be the bucket's OLDEST undumped write, and for a
+                    // batch that is the FIRST record it appended, not the last. The previous
+                    // anchor was captured before append -- and when some other path wrote without anchoring, the value
+                    // is only lower, which retains more rather than less. A claim ABOVE a bucket's
+                    // oldest undumped write is the direction that frees records it still needs.
+                    let batch_first_wal_sequence = oldest_unindexed_sequence;
+                    // The WAL half of what each bucket this batch dirtied holds over the log, stamped
+                    // the way the single-command path stamps it (engine.rs, after its own append).
+                    //
+                    // Without it a batch-dirtied bucket reported NO CLAIM RECORDED, which the reclaim
+                    // plan reads as unknown rather than as "needs nothing" -- so every such bucket
+                    // landed in `missing_bucket_generations` and refused the whole plan until a dump
+                    // happened to cover it. A dump is capped per round, so on a shard written through
+                    // this path the two logs simply grew.
+                    //
+                    // Only when unset, for the same reason as the sibling: the field is the OLDEST
+                    // undumped write, so a later batch into an already-dirty bucket must not move it.
                     for key in &delta_command_keys {
                         let routing_bucket =
                             block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
-                        if let Some(bucket) =
-                            shard.bucket_index.bucket_map.get_mut(&routing_bucket)
-                        {
-                            if bucket.first_dirty_index_log_sequence == 0 {
-                                bucket.first_dirty_index_log_sequence =
-                                    appended_index_log_sequence;
+                        if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
+                            if bucket.first_dirty_wal_sequence == 0 {
+                                bucket.first_dirty_wal_sequence = batch_first_wal_sequence;
+                            }
+                        }
+                    }
+                    // Append the blocks this batch changed (O(delta)) to the index-log (advances
+                    // the sequence + populates the delta stream). The whole-index base rewrite is
+                    // deferred to the next compaction point (see the single-command execute path).
+                    let (items, upsert_record) = match batch_upsert_element_names.as_ref() {
+                        Some(element_names) => (
+                            collect_upsert_index_items(
+                                shard,
+                                shard_id,
+                                element_names,
+                                start_routing_bucket,
+                                end_routing_bucket,
+                            ),
+                            true,
+                        ),
+                        None => (
+                            collect_command_index_items(
+                                shard,
+                                &delta_command_keys,
+                                start_routing_bucket,
+                                end_routing_bucket,
+                            ),
+                            false,
+                        ),
+                    };
+                    // Capturing serializes every entry the per-key maps hold for each key, so
+                    // appending to a posting of length N serialized all N -- 99.5% of the index log
+                    // on a real corpus (3.53 GB against 16 MB for the same 20,001 messages). A write
+                    // that only ADDED leaves nothing to resurrect, so it is skipped there, exactly as
+                    // the single-command execute path already does.
+                    let mut key_states = if batch_membership_shrank {
+                        capture_key_states(shard, &delta_command_keys)
+                    } else {
+                        Vec::new()
+                    };
+                    // Carried whether or not the shrink capture ran, for the reason the
+                    // single-command path states: the gate above asks about a shrink or a deadline,
+                    // and a pure add -- the write whose element the fold could not restore -- is
+                    // neither.
+                    key_states.extend(
+                        capture_container_element_states(shard, &batch_touched_container_elements)
+                            .into_iter()
+                            .map(crate::index_log::KeyState::from),
+                    );
+                    let appended_index_log_sequence = self
+                        .index_log_store
+                        .append_delta(
+                            shard_id,
+                            items,
+                            key_states,
+                            shard.applied_wal_sequence,
+                            None,
+                            upsert_record,
+                            // Match single writes: the WAL is the default durability source.
+                            // Legacy recovery still requires the index-log barrier.
+                            !raft_applying() && !wal_single_barrier(),
+                        )
+                        .unwrap_or(0);
+                    // The index-log half, and it is a SEPARATE half: the plan keeps two frontiers
+                    // counted in two different sequences and requires both, so a bucket that can
+                    // place itself in the WAL and not in the index log has still said nothing.
+                    //
+                    // `append_delta` returns 0 when it wrote nothing, which is exactly "no claim" --
+                    // the same guard the single-command path uses.
+                    if appended_index_log_sequence > 0 {
+                        for key in &delta_command_keys {
+                            let routing_bucket =
+                                block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
+                            if let Some(mut bucket) =
+                                shard.bucket_index.bucket_map.get_mut(&routing_bucket)
+                            {
+                                if bucket.first_dirty_index_log_sequence == 0 {
+                                    bucket.first_dirty_index_log_sequence =
+                                        appended_index_log_sequence;
+                                }
                             }
                         }
                     }
                 }
             }
+            Ok((results, pending_barrier_seq, context_embedding_commands))
+        });
+        let (results, pending_barrier_seq, context_embedding_commands) = match prepared {
+            Ok(batch) => batch,
+            Err(response) => return response,
+        };
+        if let Some(sequence) = pending_barrier_seq.filter(|_| !options.defer_barrier) {
+            if let Err(status) = self.commit_shared_row_barrier(shard_id, sequence) {
+                return results.finish(status);
+            }
         }
-        BatchExecuteResponse {
-            status: Status::ok(),
-            responses,
-        }
+        self.publish_context_embedding_commands(&context_embedding_commands);
+        let mut result = results.finish(Status::ok());
+        result.pending_barrier_sequence = pending_barrier_seq;
+        result
+    }
+
+    fn commit_shared_row_barrier(&self, shard_id: ShardId, sequence: u64) -> Result<(), Status> {
+        #[cfg(test)]
+        BEFORE_SHARED_ROW_COMMIT.with(|slot| {
+            let observer = slot.borrow_mut().take();
+            if let Some(observer) = observer {
+                observer(self, shard_id, sequence);
+            }
+        });
+        self.wal_store.commit_barrier(shard_id, sequence).map_err(|err| Status::error(
+            "wal_commit_failed", format!("durable WAL batch commit barrier failed: {err}")))
     }
 
     pub fn batch_execute_replicated(
@@ -816,7 +2342,7 @@ impl TemporalEngine {
         self.publish_shard_index_snapshot_for_keys(shard_id, Vec::<String>::new())
     }
 
-    /// Republish the named keys' log-resident pages into the block store, and checkpoint the
+    /// Republish the named keys' log-resident blocks into the block store, and checkpoint the
     /// served index when one is due.
     ///
     /// ANSWERS WITH THE SERVED-INDEX BYTES THIS CALL WROTE, which is what it always answered --
@@ -825,7 +2351,7 @@ impl TemporalEngine {
     /// interval and for why deferring the checkpoint loses nothing. Zero therefore means "this
     /// call wrote no index", which covers both the publish that found nothing log-resident and
     /// the publish whose checkpoint was deferred; it has never meant "nothing was published", and
-    /// the pages are republished either way before this returns.
+    /// the blocks are republished either way before this returns.
     pub fn publish_shard_index_snapshot_for_keys(
         &self,
         shard_id: ShardId,
@@ -837,10 +2363,10 @@ impl TemporalEngine {
         }
 
         impl PublishTarget {
-            /// The OBJECT key of the page, which is the key its routing bucket is derived from.
+            /// The OBJECT key of the block, which is the key its routing bucket is derived from.
             ///
-            /// A hash field's page is filed under the hash's key, not under the field -- the field
-            /// is the page's COMPONENT. Reading the bucket from the field would key the cache under
+            /// A hash field's block is filed under the hash's key, not under the field -- the field
+            /// is the block's ELEMENT NAME. Reading the bucket from the field would key the cache under
             /// a bucket nothing wrote.
             fn object_key(&self) -> &str {
                 match self {
@@ -849,10 +2375,10 @@ impl TemporalEngine {
                 }
             }
 
-            /// The ELEMENT of that object, which the comment above already calls the page's
-            /// component. It was named there and then thrown away; a read that resolves
-            /// through a log record needs it to pick the right page out of the record.
-            fn component(&self) -> Option<&str> {
+            /// The ELEMENT of that object, which the comment above already calls the block's
+            /// element name. It was named there and then thrown away; a read that resolves
+            /// through a log record needs it to pick the right block out of the record.
+            fn element_name(&self) -> Option<&str> {
                 match self {
                     PublishTarget::String { .. } => None,
                     PublishTarget::Hash { field, .. } => Some(field),
@@ -863,8 +2389,8 @@ impl TemporalEngine {
             ///
             /// Named here rather than at the read because the two variants ARE the two kinds, so a
             /// `match` at the call site would be this function written out again. The kind is not
-            /// recoverable from the key or the component: a `string` and a `hash` may share a key,
-            /// and it is the kind that tells their pages apart.
+            /// recoverable from the key or the element name: a `string` and a `hash` may share a key,
+            /// and it is the kind that tells their blocks apart.
             fn kind(&self) -> &'static str {
                 match self {
                     PublishTarget::String { .. } => "string",
@@ -878,15 +2404,17 @@ impl TemporalEngine {
             .filter(|key| !key.trim().is_empty())
             .collect::<BTreeSet<_>>();
         let publish_all = selected_keys.is_empty();
-        let publish_targets = {
-            let shards = self.shards.read().expect("engine lock poisoned");
-            let Some(shard) = shards.get(&shard_id) else {
+        let Some(owner) = self.shards.handle(shard_id) else {
+            return Err(Status::error("shard_not_loaded", "shard is not loaded on this server"));
+        };
+        let publish_targets = self.shards.with_handle_state(&owner, |shard| {
+            let Some(shard) = shard else {
                 return Err(Status::error(
                     "shard_not_loaded",
                     "shard is not loaded on this server",
                 ));
             };
-            if publish_all {
+            let targets = if publish_all {
                 let mut publish_targets = shard
                     .strings()
                     .iter()
@@ -897,7 +2425,7 @@ impl TemporalEngine {
                     .collect::<Vec<_>>();
                 publish_targets.extend(
                     shard
-                        .hashes
+                        .bucket_index.hashes
                         .iter()
                         .flat_map(|(key, fields)| {
                             fields.iter().filter_map(move |(field, address)| {
@@ -926,7 +2454,7 @@ impl TemporalEngine {
                             ));
                         }
                     }
-                    if let Some(fields) = shard.hashes.get(key) {
+                    if let Some(fields) = shard.bucket_index.hashes.get(key) {
                         publish_targets.extend(fields.iter().filter_map(|(field, address)| {
                             crate::wal_record::is_wal_resident(address.block_slab_id()).then(|| {
                                 (
@@ -941,8 +2469,9 @@ impl TemporalEngine {
                     }
                 }
                 publish_targets
-            }
-        };
+            };
+            Ok(targets)
+        })?;
         let (start_routing_bucket, end_routing_bucket) = self.shard_routing_range(shard_id);
         let mut publish_records = Vec::with_capacity(publish_targets.len());
         for (target, address) in publish_targets {
@@ -956,7 +2485,7 @@ impl TemporalEngine {
                 &self.block_store,
                 shard_id,
                 &address,
-                BlockIdentity::of(shard_id, target.kind(), target.object_key(), target.component()),
+                BlockIdentity::of(shard_id, target.kind(), target.object_key(), target.element_name()),
                 Some(routing_bucket),
             ) {
                 // Derived BEFORE `target` moves into the tuple: the terms are borrowed from it.
@@ -977,7 +2506,7 @@ impl TemporalEngine {
         let append_records = publish_records
             .iter()
             // `publish_records` owns these bytes and outlives the append, so the store can
-            // borrow them rather than take a copy of every page being published.
+            // borrow them rather than take a copy of every block being published.
             // This republishes a block that already exists, so it keeps the id it already
             // has. A block id is an index inside its object; handing out a fresh one here
             // would give the object two blocks claiming the same position.
@@ -992,11 +2521,10 @@ impl TemporalEngine {
             .collect::<Vec<BlockAppendRecord>>();
         let published_addresses = self
             .block_store
-            .append_batch_with_block_metadata(append_records)
+            .append_batch_with_block_metadata_for_shard(shard_id, append_records)
             .map_err(|err| Status::error("publish_visibility_failed", err.to_string()))?;
-        let index_bytes = {
-            let mut shards = self.shards.write().expect("engine lock poisoned");
-            let Some(shard) = shards.get_mut(&shard_id) else {
+        let index_bytes = self.shards.with_handle_state_mut(&owner, |shard| {
+            let Some(shard) = shard else {
                 return Err(Status::error(
                     "shard_not_loaded",
                     "shard is not loaded on this server",
@@ -1040,17 +2568,16 @@ impl TemporalEngine {
                         published_object_keys.insert(key.clone());
                         // ONE COPY OF THE CHARACTERS. `into_boxed_str` was a free move of the
                         // caller's buffer, so converting it to a bare `Arc::from` would have
-                        // ADDED an allocation rather than removed one. Take the handle the page
+                        // ADDED an allocation rather than removed one. Take the handle the block
                         // index already holds, and allocate only when it has none.
                         let shared = shard
                             .bucket_index
-                            .object_block_lookup
                             .any_shared_object_key(&key);
                         let stored = shared.unwrap_or_else(|| std::sync::Arc::from(key));
                         shard.set_string_address(stored, &published);
                     }
                     PublishTarget::Hash { key, field } => {
-                        let current = shard.hashes.get(&key).and_then(|fields| fields.get(&field));
+                        let current = shard.bucket_index.hashes.get(&key).and_then(|fields| fields.get(&field));
                         if current != Some(&original) {
                             continue;
                         }
@@ -1083,7 +2610,7 @@ impl TemporalEngine {
                 }
             }
             // COUNTED BEFORE THE SET IS CONSUMED BY THE LOOP BELOW. These are the keys whose
-            // pages this call actually relocated -- the ones that passed the concurrent-write
+            // blocks this call actually relocated -- the ones that passed the concurrent-write
             // check above -- which is the unit the interval is counted in.
             let published_key_count = published_object_keys.len() as u64;
             for object_key in published_object_keys {
@@ -1117,30 +2644,31 @@ impl TemporalEngine {
             shard.publish_index_flush_countdown = shard
                 .publish_index_flush_countdown
                 .saturating_sub(published_key_count);
-            if shard.publish_index_flush_countdown == 0 {
+            Ok(if shard.publish_index_flush_countdown == 0 && shard.checkpoint_wal_sequence().is_some() {
                 shard.publish_index_flush_countdown =
                     self.visibility_publish_index_flush_interval();
-                Some(serialize_index(shard))
+                let publication = self.checkpoint_publications.capture(shard_id);
+                Some((serialize_index(shard), publication))
             } else {
                 None
-            }
-        };
+            })
+        })?;
         // `None` when this call's published keys did not run the countdown out -- see the
         // countdown above. The index-log anchor goes with the index and not without it: an anchor
         // record carries the digest and length of the index file it names, so there is nothing for
         // it to name on a call that wrote no index.
-        let Some(index_bytes) = index_bytes else {
+        let Some((index_bytes, publication)) = index_bytes else {
             return Ok(0);
         };
-        if !bulk_ingest_mode() {
-            // Bulk backfill defers per-record index persistence to an explicit
-            // flush_shard_index() call; skip the O(n^2) rewrite + indexlog append here.
-            self.index_log_store
-                .append_index_bytes(shard_id, &index_bytes)
-                .map_err(|err| Status::error("publish_visibility_failed", err.to_string()))?;
-            self.persist_index_bytes(shard_id, &index_bytes)
-                .map_err(|err| Status::error("publish_visibility_failed", err.to_string()))?;
+        if !self.persist_captured_index_bytes(shard_id, &index_bytes, &publication)
+            .map_err(|err| Status::error("publish_visibility_failed", err.to_string()))?
+        {
+            return Ok(0);
         }
         Ok(index_bytes.len())
     }
 }
+
+#[cfg(test)]
+#[path = "batch_wal_barrier_tests.rs"]
+mod batch_wal_barrier_tests;

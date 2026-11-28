@@ -6,7 +6,7 @@
 //! `control_state_changes` and `control_state_selection` are two of the twelve maps
 //! `apply_key_state_field` folds (three of thirteen when this was written, before the two change
 //! maps became one). The consolidated map stores an `ObjectSlot`
-//! -- a record plus an element array, both of which describe WHERE PAGES LIVE. These three hold
+//! -- a record plus an element array, both of which describe WHERE BLOCKS LIVE. These three hold
 //! domain values. This file pins what is true of them, so the floor on the goal is recorded with
 //! its evidence rather than asserted in a report.
 //!
@@ -35,13 +35,13 @@
 //!
 //! 4. NONE OF THEM HAS AN OUTER KIND KEY.
 //!    [`none_of_these_maps_has_a_stored_model_kind`] asks `StoredModelKind::from_stored_name`
-//!    rather than reading a list. `control_state` has a variant because its data is PAGES; these
-//!    three have none because they have no pages at all.
+//!    rather than reading a list. `control_state` has a variant because its data is BLOCKS; these
+//!    three have none because they have no blocks at all.
 //!
 //! # THE FLOOR, AND THE ONE STEP OF IT THAT HAS SINCE BEEN TAKEN
 //!
 //! This module was written when `apply_key_state_field` folded THIRTEEN maps. NINE of them have
-//! `ElementEntry` values -- a page address, which is what a slot exists to hold: `features`,
+//! `ElementEntry` values -- a block address, which is what a slot exists to hold: `features`,
 //! `context_nodes`, `context_events`, `context_indexes`, `context_audits`, `context_entities`,
 //! `context_children`, `context_summaries`, `context_compressions`. FOUR did not, and the fourth
 //! was the one no list of the problem had mentioned -- `expires_at_ms`, whose value is a deadline.
@@ -53,7 +53,7 @@
 //! identically, kept mutually exclusive per `(key, bucket)` by `record_change` -- and they are now
 //! one map whose bucket value is `hll::DistinctBucket`. The three that remain outside the slot are:
 //!
-//! | map | value | a page address? |
+//! | map | value | a block address? |
 //! |---|---|---|
 //! | `control_state_changes` | `BTreeMap<u64, DistinctBucket>` | no -- members or a sketch |
 //! | `control_state_selection` | `ControlStateSelectionValue` | no -- time, bytes, kind |
@@ -89,18 +89,19 @@ fn engine_at(dir: &std::path::Path) -> TemporalEngine {
 /// only be counted once either way, which is the point.
 fn held(engine: &TemporalEngine) -> (usize, usize, bool) {
     use crate::engine::hll::DistinctBucket;
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    let (exact, sketched) = shard
-        .control_state_changes
-        .get(KEY)
-        .map_or((0, 0), |buckets| {
-            buckets.values().fold((0, 0), |(exact, sketched), bucket| match bucket {
-                DistinctBucket::Exact(_) => (exact + 1, sketched),
-                DistinctBucket::Sketch(_) => (exact, sketched + 1),
-            })
-        });
-    (exact, sketched, shard.control_state_selection.contains_key(KEY))
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 is loaded");
+        let (exact, sketched) = shard
+            .control_state_changes
+            .get(KEY)
+            .map_or((0, 0), |buckets| {
+                buckets.values().fold((0, 0), |(exact, sketched), bucket| match bucket {
+                    DistinctBucket::Exact(_) => (exact + 1, sketched),
+                    DistinctBucket::Sketch(_) => (exact, sketched + 1),
+                })
+            });
+        (exact, sketched, shard.control_state_selection.contains_key(KEY))
+    })
 }
 
 /// Turn the distinct-sketch gate on through the real config path, and confirm the shard field the
@@ -135,28 +136,30 @@ fn enable_distinct_sketch(engine: &TemporalEngine) {
         },
     });
     assert!(answer.status.ok, "the seed write failed: {}", answer.status.message);
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    assert!(
-        shard.control_distinct_sketch,
-        "the config gate is on but the shard field `record_change` reads is still false, so the \
-         per-execute assignment in `execute_on_shard` is not reaching it and the arms below would \
-         be measuring the default rather than the gate"
-    );
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 is loaded");
+        assert!(
+            shard.control_distinct_sketch,
+            "the config gate is on but the shard field `record_change` reads is still false, so the \
+             per-execute assignment in `execute_on_shard` is not reaching it and the arms below would \
+             be measuring the default rather than the gate"
+        );
+    });
 }
 
 /// Drive `record_change` past the conversion threshold on one bucket.
 fn fill_past_the_threshold(engine: &TemporalEngine) {
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&1).expect("shard 1 is loaded");
-    for index in 0..=crate::engine::hll::DISTINCT_SKETCH_THRESHOLD {
-        crate::engine::hll::record_change(
-            shard,
-            KEY,
-            BUCKET_MS,
-            format!("member-{index}").into_bytes(),
-        );
-    }
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.expect("shard 1 is loaded");
+        for index in 0..=crate::engine::hll::DISTINCT_SKETCH_THRESHOLD {
+            crate::engine::hll::record_change(
+                shard,
+                KEY,
+                BUCKET_MS,
+                format!("member-{index}").into_bytes(),
+            );
+        }
+    });
 }
 
 /// 1. DURABLE, NOT DERIVED -- driven as a round trip, not read off the attribute.
@@ -233,15 +236,14 @@ fn the_sketch_map_has_no_writer_until_its_flag_is_on() {
     let off_dir = tempfile::tempdir().expect("tempdir");
     let off = engine_at(off_dir.path());
     off.load_shard(1);
-    {
-        let shards = off.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1 is loaded");
+    off.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 is loaded");
         assert!(
             !shard.control_distinct_sketch,
             "denominator: the distinct-sketch gate must be OFF by default, or this arm is not \
              measuring the default. `Config::flag` is `flag_or(name, false)`."
         );
-    }
+    });
     fill_past_the_threshold(&off);
     let (exact_off, sketch_off, _) = held(&off);
     println!("  gate off -> exact buckets {exact_off}, sketched buckets {sketch_off}");
@@ -302,45 +304,46 @@ fn a_bucket_holds_exactly_one_representation() {
     fill_past_the_threshold(&engine);
 
     use crate::engine::hll::DistinctBucket;
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    let buckets = shard
-        .control_state_changes
-        .get(KEY)
-        .expect("the key holds a change series");
-    let shapes: Vec<(u64, &str)> = buckets
-        .iter()
-        .map(|(at, bucket)| {
-            (
-                *at,
-                match bucket {
-                    DistinctBucket::Exact(_) => "exact",
-                    DistinctBucket::Sketch(_) => "sketch",
-                },
-            )
-        })
-        .collect();
-    println!("  buckets held: {shapes:?}");
-    assert_eq!(
-        1,
-        shapes.len(),
-        "the conversion left {} buckets under one key where the fixture wrote to one. A \
-         conversion that ADDS a bucket rather than replacing one in place would look like this, \
-         and it would double the memory the sketch exists to bound.",
-        shapes.len()
-    );
-    assert_eq!(
-        "sketch", shapes[0].1,
-        "the bucket past the threshold with the gate on is still exact, so the conversion did \
-         not happen and this arm is measuring nothing"
-    );
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 is loaded");
+        let buckets = shard
+            .control_state_changes
+            .get(KEY)
+            .expect("the key holds a change series");
+        let shapes: Vec<(u64, &str)> = buckets
+            .iter()
+            .map(|(at, bucket)| {
+                (
+                    *at,
+                    match bucket {
+                        DistinctBucket::Exact(_) => "exact",
+                        DistinctBucket::Sketch(_) => "sketch",
+                    },
+                )
+            })
+            .collect();
+        println!("  buckets held: {shapes:?}");
+        assert_eq!(
+            1,
+            shapes.len(),
+            "the conversion left {} buckets under one key where the fixture wrote to one. A \
+             conversion that ADDS a bucket rather than replacing one in place would look like this, \
+             and it would double the memory the sketch exists to bound.",
+            shapes.len()
+        );
+        assert_eq!(
+            "sketch", shapes[0].1,
+            "the bucket past the threshold with the gate on is still exact, so the conversion did \
+             not happen and this arm is measuring nothing"
+        );
+    });
 }
 
 /// 4. NONE OF THE THREE HAS AN OUTER KIND KEY, WHICH IS WHY A SLOT CANNOT ADDRESS THEM.
 ///
 /// Asked of `StoredModelKind::from_stored_name` rather than of a list in a comment. A kind exists
-/// for data whose elements are PAGES; the positive control is `control_state`, whose blocks are
-/// pages and which does have one.
+/// for data whose elements are BLOCKS; the positive control is `control_state`, whose blocks are
+/// blocks and which does have one.
 #[test]
 fn none_of_these_maps_has_a_stored_model_kind() {
     assert!(
@@ -360,7 +363,7 @@ fn none_of_these_maps_has_a_stored_model_kind() {
             "`{absent}` now has a `StoredModelKind`. That is the outer key a consolidated map \
              would address it by, so if this is deliberate the floor of nine-of-thirteen has \
              moved and the slot's value type has to be able to hold whatever this map holds -- \
-             which for these is a domain value, not a page address."
+             which for these is a domain value, not a block address."
         );
     }
 }

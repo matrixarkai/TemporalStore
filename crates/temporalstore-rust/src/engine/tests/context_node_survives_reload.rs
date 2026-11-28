@@ -21,17 +21,17 @@
 //! and was being conflated with the index entry.
 //!
 //! AND A GENUINELY CONTAINER-ONLY ELEMENT SURVIVES ANYWAY, which is the finding the collapse work
-//! depends on. `LiveBlockKey` is `(slab_id, offset, length)`: a PAGE identity carrying no element,
-//! component or object key. So `fill_absent_elements` asks only whether the page is still there,
+//! depends on. `LiveBlockKey` is `(slab_id, offset, length)`: a BLOCK identity carrying no element,
+//! element name or object key. So `fill_absent_elements` asks only whether the block is still there,
 //! never whether the index names this element -- and an element the index has never heard of is
-//! kept as long as its page is live.
+//! kept as long as its block is live.
 //!
 //! WHY EACH CONTROL IS HERE, because a survival test without them asserts nothing:
 //!
 //!   * AN INDEX-REGISTERED FIELD, in every arm. Without it a reload that lost EVERYTHING would look
 //!     identical to the defect being probed.
-//!   * A DEAD-PAGE ADDRESS, in the arms that claim survival. An inert filter and a permissive one
-//!     are indistinguishable from a single passing case; the dead-page element must be REFUSED, and
+//!   * A DEAD-BLOCK ADDRESS, in the arms that claim survival. An inert filter and a permissive one
+//!     are indistinguishable from a single passing case; the dead-block element must be REFUSED, and
 //!     that is what proves the filter discriminates rather than waving everything through.
 //!
 //! ONE ASSERTION HERE WAS INVERTED RATHER THAN RE-GOLDENED, and the distinction is the point.
@@ -260,82 +260,83 @@ fn whether_the_reconcile_keeps_a_container_only_element_when_it_is_run_by_name()
     );
 
     let node_key = "ctx:node:7:1";
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&1).expect("shard is loaded");
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.expect("shard is loaded");
 
-    // 1. IS THE NODE IN THE BUCKET INDEX? Asked of the index itself rather than of a comment.
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut index_entries_for_node = Vec::new();
-    let mut index_entries_for_control = 0usize;
-    for (bucket_id, bucket) in &shard.bucket_index.bucket_map {
-        for (handle, block) in &bucket.block_index {
-            let object_key = named.at(*bucket_id, *handle);
-            if object_key.as_ref() == node_key {
-                index_entries_for_node.push((
-                    block.model_id.to_string(),
-                    None::<String>,
-                    block.deleted,
-                ));
-            }
-            if object_key.as_ref() == "control-hash" {
-                index_entries_for_control += 1;
+        // 1. IS THE NODE IN THE BUCKET INDEX? Asked of the index itself rather than of a comment.
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut index_entries_for_node = Vec::new();
+        let mut index_entries_for_control = 0usize;
+        for (bucket_id, bucket) in &shard.bucket_index.bucket_map {
+            for (handle, block) in &bucket.block_index {
+                let object_key = named.at(*bucket_id, *handle);
+                if object_key.as_ref() == node_key {
+                    index_entries_for_node.push((
+                        block.model_id().to_string(),
+                        None::<String>,
+                        block.deleted(),
+                    ));
+                }
+                if object_key.as_ref() == "control-hash" {
+                    index_entries_for_control += 1;
+                }
             }
         }
-    }
-    println!(
-        "[why] bucket-index entries naming {node_key}: {index_entries_for_node:?}  \
+        println!(
+            "[why] bucket-index entries naming {node_key}: {index_entries_for_node:?}  \
          (control-hash entries: {index_entries_for_control})"
-    );
-    assert!(
-        index_entries_for_control > 0,
-        "CONTROL: the index holds no entry for a HashSet field either, so this walk is not reading \
+        );
+        assert!(
+            index_entries_for_control > 0,
+            "CONTROL: the index holds no entry for a HashSet field either, so this walk is not reading \
          the index correctly and its answer about the node means nothing"
-    );
+        );
 
-    // 2. IS IT IN THE RESIDENT MAP before the reconcile?
-    let in_map_before = shard
-        .hashes
-        .get(node_key)
-        .map(|fields| fields.get("meta").is_some())
-        .unwrap_or(false);
-    println!("[why] resident hashes holds {node_key}/meta before the reconcile: {in_map_before}");
-    assert!(
-        in_map_before,
-        "the node is not in the resident map before the reconcile, so this test cannot ask what \
+        // 2. IS IT IN THE RESIDENT MAP before the reconcile?
+        let in_map_before = shard
+            .bucket_index.hashes
+            .get(node_key)
+            .map(|fields| fields.get("meta").is_some())
+            .unwrap_or(false);
+        println!("[why] resident hashes holds {node_key}/meta before the reconcile: {in_map_before}");
+        assert!(
+            in_map_before,
+            "the node is not in the resident map before the reconcile, so this test cannot ask what \
          the reconcile does to it"
-    );
+        );
 
-    // 3. RUN THE RECONCILE BY NAME, which is what no load path here is proven to do.
-    crate::engine::storage_bucket_internals::rebuild_unserialized_model_maps_from_bucket_index(
-        shard,
-    );
+        // 3. RUN THE RECONCILE BY NAME, which is what no load path here is proven to do.
+        crate::engine::storage_bucket_internals::rebuild_unserialized_model_maps_from_bucket_index(
+            shard,
+        );
 
-    let in_map_after = shard
-        .hashes
-        .get(node_key)
-        .map(|fields| fields.get("meta").is_some())
-        .unwrap_or(false);
-    let control_after = shard
-        .hashes
-        .get("control-hash")
-        .map(|fields| fields.get("f-0").is_some())
-        .unwrap_or(false);
-    println!(
-        "[why] after the reconcile: node={in_map_after} control={control_after}"
-    );
-    assert!(
-        control_after,
-        "CONTROL: the reconcile dropped the index-registered HashSet field too, so it is not \
+        let in_map_after = shard
+            .bucket_index.hashes
+            .get(node_key)
+            .map(|fields| fields.get("meta").is_some())
+            .unwrap_or(false);
+        let control_after = shard
+            .bucket_index.hashes
+            .get("control-hash")
+            .map(|fields| fields.get("f-0").is_some())
+            .unwrap_or(false);
+        println!(
+            "[why] after the reconcile: node={in_map_after} control={control_after}"
+        );
+        assert!(
+            control_after,
+            "CONTROL: the reconcile dropped the index-registered HashSet field too, so it is not \
          behaving as its own documentation describes and nothing here is attributable"
-    );
+        );
 
-    // No assertion on `in_map_after` either way -- this test REPORTS it. Which value is correct is
-    // the open question; pinning today's answer as an expectation would freeze the thing under
-    // discussion.
-    println!(
-        "[why] VERDICT: a container-only element {} the reconcile when it is run by name",
-        if in_map_after { "SURVIVES" } else { "DOES NOT SURVIVE" }
-    );
+        // No assertion on `in_map_after` either way -- this test REPORTS it. Which value is correct is
+        // the open question; pinning today's answer as an expectation would freeze the thing under
+        // discussion.
+        println!(
+            "[why] VERDICT: a container-only element {} the reconcile when it is run by name",
+            if in_map_after { "SURVIVES" } else { "DOES NOT SURVIVE" }
+        );
+    });
 }
 
 /// SO IS A CONTAINER-ONLY ELEMENT REACHABLE AT ALL, AND WHAT HAPPENS TO ONE?
@@ -367,108 +368,109 @@ fn a_container_only_element_survives_the_reconcile_when_its_block_is_still_live(
         }],
     );
 
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&1).expect("shard is loaded");
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.expect("shard is loaded");
 
-    // Borrow a real, live address from the control's own block so the subject cannot be refused
-    // merely for pointing at a page that does not exist. The ONLY thing that differs between the
-    // control and the subject is whether the INDEX names it.
-    let live_address = shard
-        .hashes
-        .get("control-hash")
-        .and_then(|fields| fields.get("f-0"))
-        .cloned()
-        .expect("the control field must be in the resident map to lend its address");
+        // Borrow a real, live address from the control's own block so the subject cannot be refused
+        // merely for pointing at a block that does not exist. The ONLY thing that differs between the
+        // control and the subject is whether the INDEX names it.
+        let live_address = shard
+            .bucket_index.hashes
+            .get("control-hash")
+            .and_then(|fields| fields.get("f-0"))
+            .cloned()
+            .expect("the control field must be in the resident map to lend its address");
 
-    shard
-        .hashes
-        .replay_install_element("orphan-object", std::sync::Arc::from("meta"), live_address);
+        shard
+            .bucket_index.hashes
+            .replay_install_element("orphan-object", std::sync::Arc::from("meta"), live_address);
 
-    let orphan_before = shard
-        .hashes
-        .get("orphan-object")
-        .map(|fields| fields.get("meta").is_some())
-        .unwrap_or(false);
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut index_names_orphan = false;
-    for (bucket_id, bucket) in &shard.bucket_index.bucket_map {
-        for (handle, _block) in &bucket.block_index {
-            if named.at(*bucket_id, *handle).as_ref() == "orphan-object" {
-                index_names_orphan = true;
+        let orphan_before = shard
+            .bucket_index.hashes
+            .get("orphan-object")
+            .map(|fields| fields.get("meta").is_some())
+            .unwrap_or(false);
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut index_names_orphan = false;
+        for (bucket_id, bucket) in &shard.bucket_index.bucket_map {
+            for (handle, _block) in &bucket.block_index {
+                if named.at(*bucket_id, *handle).as_ref() == "orphan-object" {
+                    index_names_orphan = true;
+                }
             }
         }
-    }
-    println!(
-        "[orphan] before the reconcile: in resident map={orphan_before} named by index={index_names_orphan}"
-    );
-    assert!(
-        orphan_before && !index_names_orphan,
-        "the fixture failed to build a CONTAINER-ONLY element (map={orphan_before}, \
+        println!(
+            "[orphan] before the reconcile: in resident map={orphan_before} named by index={index_names_orphan}"
+        );
+        assert!(
+            orphan_before && !index_names_orphan,
+            "the fixture failed to build a CONTAINER-ONLY element (map={orphan_before}, \
          index={index_names_orphan}), so this test cannot ask its question"
-    );
+        );
 
-    crate::engine::storage_bucket_internals::rebuild_unserialized_model_maps_from_bucket_index(
-        shard,
-    );
+        crate::engine::storage_bucket_internals::rebuild_unserialized_model_maps_from_bucket_index(
+            shard,
+        );
 
-    let orphan_after = shard
-        .hashes
-        .get("orphan-object")
-        .map(|fields| fields.get("meta").is_some())
-        .unwrap_or(false);
-    let control_after = shard
-        .hashes
-        .get("control-hash")
-        .map(|fields| fields.get("f-0").is_some())
-        .unwrap_or(false);
-    println!("[orphan] after the reconcile: orphan={orphan_after} control={control_after}");
-    assert!(
-        control_after,
-        "CONTROL: the index-registered field was dropped too, so the reconcile is not doing what \
-         its documentation says and the orphan result is not attributable to the live filter"
-    );
-    println!(
-        "[orphan] VERDICT: a container-only element {} the reconcile",
-        if orphan_after { "SURVIVES" } else { "IS REFUSED BY" }
-    );
-
-    // THE COMPLEMENTARY CONTROL, and without it the result above is unreadable: if the filter
-    // never fires at all, "survives" says nothing about why. A second orphan gets an address for a
-    // page NOTHING holds, so the only live-set lookup that can decide it must fail.
-    shard.hashes.replay_install_element(
-        "orphan-dead-page",
-        std::sync::Arc::from("meta"),
-        crate::engine::ElementEntry::from_parts(9_999, 1_234_567, 64, None, None),
-    );
-    assert!(
-        shard
-            .hashes
-            .get("orphan-dead-page")
+        let orphan_after = shard
+            .bucket_index.hashes
+            .get("orphan-object")
             .map(|fields| fields.get("meta").is_some())
-            .unwrap_or(false),
-        "the dead-page control was not installed, so it cannot test the filter"
-    );
-    crate::engine::storage_bucket_internals::rebuild_unserialized_model_maps_from_bucket_index(
-        shard,
-    );
-    let dead_after = shard
-        .hashes
-        .get("orphan-dead-page")
-        .map(|fields| fields.get("meta").is_some())
-        .unwrap_or(false);
-    println!("[orphan] dead-page control after the reconcile: {dead_after} (must be false)");
-    assert!(
-        !dead_after,
-        "THE LIVE FILTER NEVER FIRES: an element pointing at a page nothing holds also survived,          so the first result above cannot be read as `the page was live`"
-    );
-    // MEASURED, and it REFUTED the prediction this test was written to confirm: a container-only
-    // element whose PAGE is live SURVIVES. `LiveBlockKey` is `(slab_id, offset, length)` -- a page
-    // identity carrying no element, component or object key -- so the filter asks only whether the
-    // page is still there, never whether the index names this element.
-    assert!(
-        orphan_after,
-        "a container-only element on a LIVE page was dropped, contradicting the measured behaviour          this assertion records"
-    );
+            .unwrap_or(false);
+        let control_after = shard
+            .bucket_index.hashes
+            .get("control-hash")
+            .map(|fields| fields.get("f-0").is_some())
+            .unwrap_or(false);
+        println!("[orphan] after the reconcile: orphan={orphan_after} control={control_after}");
+        assert!(
+            control_after,
+            "CONTROL: the index-registered field was dropped too, so the reconcile is not doing what \
+         its documentation says and the orphan result is not attributable to the live filter"
+        );
+        println!(
+            "[orphan] VERDICT: a container-only element {} the reconcile",
+            if orphan_after { "SURVIVES" } else { "IS REFUSED BY" }
+        );
+
+        // THE COMPLEMENTARY CONTROL, and without it the result above is unreadable: if the filter
+        // never fires at all, "survives" says nothing about why. A second orphan gets an address for a
+        // block NOTHING holds, so the only live-set lookup that can decide it must fail.
+        shard.bucket_index.hashes.replay_install_element(
+            "orphan-dead-block",
+            std::sync::Arc::from("meta"),
+            crate::engine::ElementEntry::from_parts(9_999, 1_234_567, 64, None, None),
+        );
+        assert!(
+            shard
+                .bucket_index.hashes
+                .get("orphan-dead-block")
+                .map(|fields| fields.get("meta").is_some())
+                .unwrap_or(false),
+            "the dead-block control was not installed, so it cannot test the filter"
+        );
+        crate::engine::storage_bucket_internals::rebuild_unserialized_model_maps_from_bucket_index(
+            shard,
+        );
+        let dead_after = shard
+            .bucket_index.hashes
+            .get("orphan-dead-block")
+            .map(|fields| fields.get("meta").is_some())
+            .unwrap_or(false);
+        println!("[orphan] dead-block control after the reconcile: {dead_after} (must be false)");
+        assert!(
+            !dead_after,
+            "THE LIVE FILTER NEVER FIRES: an element pointing at a block nothing holds also survived, so the first result above cannot be read as `the block was live`"
+        );
+        // MEASURED, and it REFUTED the prediction this test was written to confirm: a container-only
+        // element whose BLOCK is live SURVIVES. `LiveBlockKey` is `(slab_id, offset, length)` -- a block
+        // identity carrying no element, element name or object key -- so the filter asks only whether the
+        // block is still there, never whether the index names this element.
+        assert!(
+            orphan_after,
+            "a container-only element on a LIVE block was dropped, contradicting the measured behaviour this assertion records"
+        );
+    });
 }
 
 /// THE SAME QUESTION FOR THE OTHER THREE KINDS, ASKED OF THE FUNCTION THAT DECIDES.
@@ -478,9 +480,9 @@ fn a_container_only_element_survives_the_reconcile_when_its_block_is_still_live(
 /// measured per kind is `fill_absent_elements` itself -- the function both reconcile sites call
 /// through `RecordedMap::reconcile_from_durable`, and the only place the live-address refusal
 /// lives. Each kind is driven with its OWN element and value type, because the whole question is
-/// whether the filter looks at anything but the page, and a single type could not show that.
+/// whether the filter looks at anything but the block, and a single type could not show that.
 ///
-/// Two elements per kind, and the pair is the test: one on a page the live set holds, one on a page
+/// Two elements per kind, and the pair is the test: one on a block the live set holds, one on a block
 /// it does not. The first must be KEPT and the second REFUSED. Either outcome alone would be
 /// unreadable -- all-kept means the filter is inert, all-refused means it ignores liveness.
 #[test]
@@ -503,8 +505,8 @@ fn the_live_filter_keeps_an_unnamed_element_on_a_live_block_for_every_kind() {
         let mut persisted: HashMap<String, crate::engine::hash_field_map::HashFieldMap> =
             HashMap::new();
         let fields = persisted.entry("obj".to_string()).or_default();
-        fields.insert(std::sync::Arc::from("on-live-page"), live_address.clone());
-        fields.insert(std::sync::Arc::from("on-dead-page"), dead_address.clone());
+        fields.insert(std::sync::Arc::from("on-live-block"), live_address.clone());
+        fields.insert(std::sync::Arc::from("on-dead-block"), dead_address.clone());
         let mut refused = 0usize;
         let merged = crate::engine::storage_bucket_internals::fill_absent_elements(
             HashMap::new(),
@@ -515,19 +517,19 @@ fn the_live_filter_keeps_an_unnamed_element_on_a_live_block_for_every_kind() {
         let kept = merged.get("obj");
         println!(
             "[per-kind] hashes: kept_live={} kept_dead={} refused={refused}",
-            kept.map(|f| f.get("on-live-page").is_some()).unwrap_or(false),
-            kept.map(|f| f.get("on-dead-page").is_some()).unwrap_or(false),
+            kept.map(|f| f.get("on-live-block").is_some()).unwrap_or(false),
+            kept.map(|f| f.get("on-dead-block").is_some()).unwrap_or(false),
         );
         assert!(
-            kept.map(|f| f.get("on-live-page").is_some()).unwrap_or(false),
-            "hashes: an element the derived map never named was dropped even though its page is live"
+            kept.map(|f| f.get("on-live-block").is_some()).unwrap_or(false),
+            "hashes: an element the derived map never named was dropped even though its block is live"
         );
         assert!(
-            !kept.map(|f| f.get("on-dead-page").is_some()).unwrap_or(false),
-            "hashes: THE FILTER IS INERT -- an element on a page nothing holds was kept too, so the \
+            !kept.map(|f| f.get("on-dead-block").is_some()).unwrap_or(false),
+            "hashes: THE FILTER IS INERT -- an element on a block nothing holds was kept too, so the \
              line above proves nothing about liveness"
         );
-        assert_eq!(1, refused, "hashes: exactly the dead-page element should be refused");
+        assert_eq!(1, refused, "hashes: exactly the dead-block element should be refused");
     }
 
     // SETS -- a B-tree keyed by member bytes, the kind the per-element collapse is being built on.
@@ -535,8 +537,8 @@ fn the_live_filter_keeps_an_unnamed_element_on_a_live_block_for_every_kind() {
         let mut persisted: HashMap<String, BTreeMap<Vec<u8>, crate::engine::ElementEntry>> =
             HashMap::new();
         let members = persisted.entry("obj".to_string()).or_default();
-        members.insert(b"on-live-page".to_vec(), live_address.clone());
-        members.insert(b"on-dead-page".to_vec(), dead_address.clone());
+        members.insert(b"on-live-block".to_vec(), live_address.clone());
+        members.insert(b"on-dead-block".to_vec(), dead_address.clone());
         let mut refused = 0usize;
         let merged = crate::engine::storage_bucket_internals::fill_absent_elements(
             HashMap::new(),
@@ -547,18 +549,18 @@ fn the_live_filter_keeps_an_unnamed_element_on_a_live_block_for_every_kind() {
         let kept = merged.get("obj");
         println!(
             "[per-kind] sets: kept_live={} kept_dead={} refused={refused}",
-            kept.map(|m| m.contains_key(b"on-live-page".as_slice())).unwrap_or(false),
-            kept.map(|m| m.contains_key(b"on-dead-page".as_slice())).unwrap_or(false),
+            kept.map(|m| m.contains_key(b"on-live-block".as_slice())).unwrap_or(false),
+            kept.map(|m| m.contains_key(b"on-dead-block".as_slice())).unwrap_or(false),
         );
         assert!(
-            kept.map(|m| m.contains_key(b"on-live-page".as_slice())).unwrap_or(false),
-            "sets: an unnamed member on a live page was dropped"
+            kept.map(|m| m.contains_key(b"on-live-block".as_slice())).unwrap_or(false),
+            "sets: an unnamed member on a live block was dropped"
         );
         assert!(
-            !kept.map(|m| m.contains_key(b"on-dead-page".as_slice())).unwrap_or(false),
+            !kept.map(|m| m.contains_key(b"on-dead-block".as_slice())).unwrap_or(false),
             "sets: THE FILTER IS INERT for this kind"
         );
-        assert_eq!(1, refused, "sets: exactly the dead-page member should be refused");
+        assert_eq!(1, refused, "sets: exactly the dead-block member should be refused");
     }
 
     // ZSETS -- a B-tree keyed by member bytes whose VALUE carries the score beside the address.
@@ -568,8 +570,8 @@ fn the_live_filter_keeps_an_unnamed_element_on_a_live_block_for_every_kind() {
             BTreeMap<Vec<u8>, (u64, crate::engine::ElementEntry)>,
         > = HashMap::new();
         let members = persisted.entry("obj".to_string()).or_default();
-        members.insert(b"on-live-page".to_vec(), (7, live_address.clone()));
-        members.insert(b"on-dead-page".to_vec(), (9, dead_address.clone()));
+        members.insert(b"on-live-block".to_vec(), (7, live_address.clone()));
+        members.insert(b"on-dead-block".to_vec(), (9, dead_address.clone()));
         let mut refused = 0usize;
         let merged = crate::engine::storage_bucket_internals::fill_absent_elements(
             HashMap::new(),
@@ -580,19 +582,19 @@ fn the_live_filter_keeps_an_unnamed_element_on_a_live_block_for_every_kind() {
         let kept = merged.get("obj");
         println!(
             "[per-kind] zsets: kept_live={} kept_dead={} refused={refused}",
-            kept.map(|m| m.contains_key(b"on-live-page".as_slice())).unwrap_or(false),
-            kept.map(|m| m.contains_key(b"on-dead-page".as_slice())).unwrap_or(false),
+            kept.map(|m| m.contains_key(b"on-live-block".as_slice())).unwrap_or(false),
+            kept.map(|m| m.contains_key(b"on-dead-block".as_slice())).unwrap_or(false),
         );
         assert!(
-            kept.map(|m| m.contains_key(b"on-live-page".as_slice())).unwrap_or(false),
-            "zsets: an unnamed member on a live page was dropped -- note the address is reached \
+            kept.map(|m| m.contains_key(b"on-live-block".as_slice())).unwrap_or(false),
+            "zsets: an unnamed member on a live block was dropped -- note the address is reached \
              through the VALUE here, so this also checks `CarriedValue` for the pair"
         );
         assert!(
-            !kept.map(|m| m.contains_key(b"on-dead-page".as_slice())).unwrap_or(false),
+            !kept.map(|m| m.contains_key(b"on-dead-block".as_slice())).unwrap_or(false),
             "zsets: THE FILTER IS INERT for this kind"
         );
-        assert_eq!(1, refused, "zsets: exactly the dead-page member should be refused");
+        assert_eq!(1, refused, "zsets: exactly the dead-block member should be refused");
     }
 
     // LISTS -- a B-tree keyed by an `i64` sequence rather than by bytes.
@@ -617,17 +619,17 @@ fn the_live_filter_keeps_an_unnamed_element_on_a_live_block_for_every_kind() {
         );
         assert!(
             kept.map(|m| m.contains_key(&1)).unwrap_or(false),
-            "lists: an unnamed sequence on a live page was dropped"
+            "lists: an unnamed sequence on a live block was dropped"
         );
         assert!(
             !kept.map(|m| m.contains_key(&2)).unwrap_or(false),
             "lists: THE FILTER IS INERT for this kind"
         );
-        assert_eq!(1, refused, "lists: exactly the dead-page sequence should be refused");
+        assert_eq!(1, refused, "lists: exactly the dead-block sequence should be refused");
     }
 
     println!(
-        "[per-kind] so for all four kinds the refusal is decided by the PAGE and not by whether \
+        "[per-kind] so for all four kinds the refusal is decided by the BLOCK and not by whether \
          the index names the element. The end-to-end path is measured for hashes only; for the \
          other three this is the deciding function, and the full path following suit is an \
          inference from shared generic code"

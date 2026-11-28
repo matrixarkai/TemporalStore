@@ -21,8 +21,8 @@
 //! and lost; `engine::tests::model_map_container_cost` carries the table.
 //!
 //! WHY THE OCCUPANCY IS ONE, AND WHY THAT IS A PROPERTY OF THE WRITE PATH AND NOT OF A FIXTURE.
-//! `write_context_node` in `execute_on_shard.rs` is the one producer of a context-node page, and it
-//! files that page under the single constant field `CONTEXT_NODE_FIELD` (`"meta"`). Seven readers
+//! `write_context_node` in `execute_on_shard.rs` is the one producer of a context-node block, and it
+//! files that block under the single constant field `CONTEXT_NODE_FIELD` (`"meta"`). Seven readers
 //! spell the same constant back. So every context node in a store is a hash of exactly one field,
 //! and measured at 4,000 and at 40,000 nodes the fields-per-hash histogram was p50 = p90 = p99 =
 //! MAX = 1 with a single distinct occupancy, 100% of keys, at both sizes. The only producer of a
@@ -30,7 +30,7 @@
 //!
 //! THE SHAPE IS THEREFORE BIMODAL IN A REAL STORE that uses both, and a bimodal histogram is a
 //! warning rather than a licence -- the mixed corpus measured a mean of 1.98 fields per hash over a
-//! population containing NO hash holding two, which is the same trap a mean of 1.98 pages per
+//! population containing NO hash holding two, which is the same trap a mean of 1.98 blocks per
 //! bucket set in this engine before. So the verdict was required to hold at BOTH arms, and it does:
 //! the vector is cheaper than the table at every occupancy measured from 1 to 256, by 76.5% at one
 //! field and by 51.4% at sixty-four.
@@ -44,13 +44,14 @@
 //!
 //! ORDER. The entries are kept sorted by field name, so iteration is ordered where the table's was
 //! arbitrary. Nothing depended on the arbitrary order -- `HashGetAll` and `HashLen` do not read
-//! this map at all, they resolve through `bucket_index_component_block_addresses`, which sorts its
+//! this map at all, they resolve through `bucket_index_element_name_block_addresses`, which sorts its
 //! own result -- and making the order defined can only remove a source of run-to-run difference.
 //!
 //! THE WIRE FORMAT IS UNCHANGED, BY CONSTRUCTION AND BY TEST, AND THAT IS WHY `hashes` COULD BECOME
 //! DURABLE WITHOUT A FORMAT STAMP. This type deserializes from and serializes to exactly the MAP
-//! shape the `HashMap` used, through `serde(from/into)`, so no snapshot, manifest or index-log
-//! encoding moves a byte. `hashes` is written now rather than skipped; because the shape it writes
+//! shape the `HashMap` used. Serialization borrows the ordered entries without cloning them;
+//! map-entry order is not part of the reader contract. `hashes` is written now rather than skipped;
+//! because the shape it writes
 //! is the shape the field always had, an index written by an older binary still decodes here -- the
 //! field is absent, `#[serde(default)]` supplies an empty map, and the reconcile's merge fills it
 //! from the bucket index exactly as it did before -- and an index written here still decodes in an
@@ -63,6 +64,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::block_store::ElementEntry;
 
+#[cfg(test)]
+thread_local! {
+    static BINARY_SEARCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_binary_search_count_for_test() {
+    BINARY_SEARCHES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn binary_search_count_for_test() -> u64 {
+    BINARY_SEARCHES.with(std::cell::Cell::get)
+}
+
 /// The field name as this map holds it: a SHARED handle, not an owned copy.
 ///
 /// Measured in `what_the_one_constant_field_name_costs_at_the_shape_the_product_writes`: the
@@ -70,7 +86,7 @@ use crate::block_store::ElementEntry;
 /// so an owned name is that constant copied once per object -- 32.0 bytes and one allocation
 /// per field at the narrow arm, 40.0 bytes and one allocation at the wide one. The handles come
 /// from `bucket_index.kind_pool`, which already interned exactly these names for the bucket
-/// index's component position.
+/// index's element name position.
 pub(super) type FieldName = std::sync::Arc<str>;
 
 /// Up to this many entries the vector is grown to EXACTLY what it holds; at or above it, it doubles
@@ -83,21 +99,58 @@ pub(super) type FieldName = std::sync::Arc<str>;
 /// Below it, slack is the thing being removed; at and above it, the reallocation count is.
 const EXACT_GROWTH_BELOW: usize = 8;
 
-/// The field map of one hash: field name -> the page that holds the field's value, kept sorted by
+/// The field map of one hash: field name -> the block that holds the field's value, kept sorted by
 /// field name.
 ///
 /// The inner vector is PRIVATE. Every reader goes through the methods below, which is what lets the
 /// container be reconsidered again later without another fifty-site rewrite -- and what stops a
 /// caller reaching in and leaving the entries unsorted, which every lookup here assumes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "HashMap<String, ElementEntry>", into = "HashMap<String, ElementEntry>")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "HashMap<String, ElementEntry>")]
 pub(super) struct HashFieldMap {
     entries: Vec<(FieldName, ElementEntry)>,
 }
 
+impl Serialize for HashFieldMap {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
+        for (name, address) in &self.entries {
+            map.serialize_entry(name.as_ref(), address)?;
+        }
+        map.end()
+    }
+}
+
+#[cfg(test)]
+#[path = "hash_field_serialize_tests.rs"]
+mod hash_field_serialize_tests;
+
 impl HashFieldMap {
+    pub(super) fn from_shared_fields(
+        fields: &super::container_blocks::SharedHashFields,
+        pool: &mut std::collections::HashSet<FieldName>,
+        address: &ElementEntry,
+    ) -> Self {
+        // SharedHashFields guarantees unique sorted names. Size the new row once.
+        let entries = fields.sorted_names().iter().map(|name| {
+            (super::state::intern_shared(pool, name), address.clone())
+        }).collect();
+        Self { entries }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity_for_test(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// Where `field` is, or where it would go.
     fn slot(&self, field: &str) -> Result<usize, usize> {
+        #[cfg(test)]
+        BINARY_SEARCHES.with(|count| count.set(count.get().saturating_add(1)));
         self.entries
             .binary_search_by(|(name, _)| name[..].cmp(field))
     }
@@ -114,6 +167,10 @@ impl HashFieldMap {
     /// The whole level-two value, for the steps that move the entry here.
     pub(super) fn entry(&self, field: &str) -> Option<&ElementEntry> {
         self.slot(field).ok().map(|at| &self.entries[at].1)
+    }
+
+    pub(super) fn named_entry(&self, field: &str) -> Option<(&FieldName, &ElementEntry)> {
+        self.slot(field).ok().map(|at| (&self.entries[at].0, &self.entries[at].1))
     }
 
     pub(super) fn get_mut(&mut self, field: &str) -> Option<&mut ElementEntry> {
@@ -345,10 +402,7 @@ impl IntoIterator for HashFieldMap {
     }
 }
 
-/// THE WIRE SHAPE IS THE TABLE'S. Both directions go through `HashMap`, so an encoding that
-/// carried this field before it became `skip_serializing` still decodes, and anything that
-/// serializes a `ShardState` through a path that does not skip it writes the same map it always
-/// wrote.
+/// Decode the original map wire shape into the ordered field vector.
 impl From<HashMap<String, ElementEntry>> for HashFieldMap {
     fn from(map: HashMap<String, ElementEntry>) -> Self {
         map.into_iter().collect()
@@ -356,9 +410,7 @@ impl From<HashMap<String, ElementEntry>> for HashFieldMap {
 }
 
 impl From<HashFieldMap> for HashMap<String, ElementEntry> {
-    /// THE ONE PLACE A HANDLE BECOMES AN OWNED NAME AGAIN, and it has to: the wire shape is
-    /// the table's, which is what keeps `SHARD_INDEX_FORMAT_VERSION` from moving. The cost is
-    /// one allocation per field at ENCODE time, which is a dump or an index write, not a serve.
+    /// Explicit owned-map conversion. Serialization instead borrows the field names above.
     fn from(fields: HashFieldMap) -> Self {
         fields
             .entries
@@ -367,3 +419,7 @@ impl From<HashFieldMap> for HashMap<String, ElementEntry> {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "hash_shared_field_tests.rs"]
+mod shared_field_tests;

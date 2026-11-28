@@ -98,7 +98,7 @@ matrixraft            https://github.com/matrixarkai/MatrixRaft.git         (Raf
 matrixcache           https://github.com/matrixarkai/MatrixCache.git        (tiered cache + RocksDB SSD store)
 ```
 
-An optional object-store backend sits behind `--features matrixobject`, for putting a shared store behind a set of otherwise stateless nodes. It is **off by default**, because a single-node store needs nothing of it — but it is an ordinary dependency now, Apache-2.0 and pinned to an exact revision alongside the two above, so turning the feature on builds from a clean checkout with nothing to add by hand.
+The MatrixObject object-store backend is part of the default build: there is no feature to switch on. A shared store behind a set of otherwise stateless nodes is reached through a MatrixObject cluster, directly or through a gateway (see `docs/MATRIXOBJECT_DIRECT_MODE.md`). The crate is Apache-2.0 and pinned to an exact revision alongside the other dependencies, so a clean checkout builds with nothing to add by hand.
 
 Each dependency is pinned to an exact revision, so builds are reproducible. You
 do not clone these repos by hand — you only need `git` and network access to
@@ -363,6 +363,19 @@ Ollama/Qwen setup:
   --pull-ollama \
   --ollama-models "qwen2.5:0.5b qwen2.5:1.5b nomic-embed-text"
 ```
+
+Use the native Rust Ollama client for extraction and embeddings:
+
+```bash
+export TEMPORALSTORE_CONTEXT_PROVIDER=ollama
+export TEMPORALSTORE_OLLAMA_BASE_URL=http://127.0.0.1:11434
+export TEMPORALSTORE_OLLAMA_EXTRACTION_MODEL=qwen2.5:1.5b
+export TEMPORALSTORE_OLLAMA_EMBEDDING_MODEL=nomic-embed-text
+```
+
+These settings are consumed by live context hooks, bulk ingestion, query
+embedding, and the embedding drainer. `MATRIXARK_OLLAMA_*` remains a compatible
+fallback for existing deployments.
 
 vLLM setup, for stronger local OpenAI-compatible readers:
 

@@ -248,7 +248,7 @@ impl ArmCensus {
         let (empty, one, many) = self.arm_samples();
         let pct = |n: usize| 100.0 * n as f64 / buckets.max(1) as f64;
         println!(
-            "  {label}: {buckets} buckets / {} pages | would-be arms Empty {empty} ({:.3}%) One \
+            "  {label}: {buckets} buckets / {} blocks | would-be arms Empty {empty} ({:.3}%) One \
              {one} ({:.3}%) Many {many} ({:.3}%)",
             self.blocks(),
             pct(empty),
@@ -256,7 +256,7 @@ impl ArmCensus {
             pct(many)
         );
         println!(
-            "      pages held per bucket: p50 {} / p90 {} / p99 {} / MAX {}   (denominator \
+            "      blocks held per bucket: p50 {} / p90 {} / p99 {} / MAX {}   (denominator \
              {buckets} buckets)",
             self.percentile(0.50),
             self.percentile(0.90),
@@ -266,7 +266,7 @@ impl ArmCensus {
         for (held, count) in &self.held {
             if *held <= 4 || held % 8 == 0 || *held == self.widest() {
                 println!(
-                    "      {held:>4} page(s): {count:>6} buckets ({:>7.3}% of {buckets})",
+                    "      {held:>4} block(s): {count:>6} buckets ({:>7.3}% of {buckets})",
                     pct(*count)
                 );
             }
@@ -275,16 +275,17 @@ impl ArmCensus {
 }
 
 fn arm_census(engine: &TemporalEngine) -> ArmCensus {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut census = ArmCensus {
-        held: BTreeMap::new(),
-        declared_buckets: shard.bucket_index.bucket_map.len(),
-    };
-    for bucket in shard.bucket_index.bucket_map.values() {
-        *census.held.entry(bucket.block_index.len()).or_default() += 1;
-    }
-    census
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        let mut census = ArmCensus {
+            held: BTreeMap::new(),
+            declared_buckets: shard.bucket_index.bucket_map.len(),
+        };
+        for bucket in shard.bucket_index.bucket_map.values() {
+            *census.held.entry(bucket.block_index.len()).or_default() += 1;
+        }
+        census
+    })
 }
 
 /// One real block entry, cloned out of a seeded store. The shapes below hold REAL entries rather
@@ -295,23 +296,24 @@ fn arm_census(engine: &TemporalEngine) -> ArmCensus {
 /// in this module is taken over entries the engine itself filed, because a synthesised entry could
 /// differ from a real one in `Arc` sharing and that is exactly what a clone-based instrument sees.
 fn one_real_block_free_standing() -> BlockIndex {
-    BlockIndex {
-        model_id: crate::engine::storage_bucket_internals::StoredModelKind::String,
-        address: crate::block_store::ElementEntry::from_parts(1, 64, 32, Some(7), Some(11)),
-        dirty: false,
-        deleted: false,
-    }
+    BlockIndex::new(
+        crate::engine::storage_bucket_internals::StoredModelKind::String,
+        crate::block_store::ElementEntry::from_parts(1, 64, 32, Some(7), Some(11)),
+        false,
+        false,
+    )
 }
 
 fn one_real_block(engine: &TemporalEngine) -> BlockIndex {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for block in bucket.block_index.values() {
-            return block.clone();
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for block in bucket.block_index.values() {
+                return block.clone();
+            }
         }
-    }
-    panic!("a seeded store holds a page");
+        panic!("a seeded store holds a block");
+    })
 }
 
 // =============================================================================================
@@ -471,7 +473,7 @@ fn priced_population(census: &ArmCensus, block: &BlockIndex) -> Vec<(&'static st
     });
 
     // THE FOURTH SHAPE, AND IT IS THE OBVIOUS SYNTHESIS OF THE OTHER THREE: drop the arm, but take
-    // the first block EXACTLY rather than a whole growth step. A single-page bucket then pays one
+    // the first block EXACTLY rather than a whole growth step. A single-block bucket then pays one
     // entry instead of four, which is what the boxed arm's advantage over dropping consists of --
     // without a third arm to maintain. What it costs is one extra reallocation on the way up, paid
     // by every bucket that reaches two blocks, which at the shipped range is almost all of them.
@@ -638,9 +640,29 @@ fn the_shape_that_shipped_is_the_live_declaration_and_boxing_recovers_what_dropp
         "the inline entry is {keep} B against the shipped {live} B. If holding a whole entry inline \
          were not wider than holding a pointer, there was never a width to recover"
     );
+    // NOT 'EXACTLY A HANDLE PLUS AN ENTRY' -- THAT WAS TRUE BY COINCIDENCE AND IS NOW FALSE.
+    //
+    // `ShapeKeep` is an ENUM with an inline `One(u64, BlockIndex)` arm. Its `Vec` arm owns the
+    // only pointer niche here and `One` cannot share it, so the enum must carry a tag and pays a
+    // whole word for it. At a 24-byte entry that came to 8 + 24 = 32 and the tag happened to land
+    // in the `One` arm's padding, so `keep == 8 + entry` held -- for an arithmetic reason nobody
+    // had checked. At 16 the pair is 24 and the enum is still 32, so the equality breaks while
+    // nothing about the SHAPE changed.
+    //
+    // The relation is asserted instead, with the tag named, so the next width change moves both
+    // sides together. This is the same correction made in two other arms tonight: a comparison
+    // against `8 + size_of::<BlockIndex>()` is a PROXY for an inline arm, and the proxy collided
+    // with its subject when the entry narrowed. MEASURE THE ENUM, NOT THE VARIANT.
+    assert!(
+        keep > 8 + std::mem::size_of::<BlockIndex>(),
+        "the inline mirror is {keep} B and a bare handle-plus-entry pair is {} B; the mirror must \
+         cost MORE, because its `One` arm has no niche for the tag -- if they are equal the mirror \
+         is not carrying a tag and is not a faithful stand-in for an inline arm",
+        8 + std::mem::size_of::<BlockIndex>()
+    );
     assert_eq!(
         keep,
-        8 + std::mem::size_of::<BlockIndex>(),
+        8 + std::mem::size_of::<BlockIndex>() + 8,
         "the inline arm was exactly a handle plus an entry, and `ShapeKeep` is {keep} B against {}",
         8 + std::mem::size_of::<BlockIndex>()
     );
@@ -652,7 +674,7 @@ fn the_shape_that_shipped_is_the_live_declaration_and_boxing_recovers_what_dropp
          re-reading"
     );
     println!(
-        "  page index shapes: keep {keep} B, drop {dropped} B, box {live} B (LIVE) | entry {} B, \
+        "  block index shapes: keep {keep} B, drop {dropped} B, box {live} B (LIVE) | entry {} B, \
          handle+entry {} B",
         std::mem::size_of::<BlockIndex>(),
         8 + std::mem::size_of::<BlockIndex>()
@@ -695,7 +717,7 @@ fn the_arm_histogram_at_both_routing_ranges_carries_its_denominator_on_every_row
             assert_eq!(
                 keys.len(),
                 census.blocks(),
-                "{label}: the census holds {} pages for {} keys, so its denominator is not the \
+                "{label}: the census holds {} blocks for {} keys, so its denominator is not the \
                  fixture's",
                 census.blocks(),
                 keys.len()
@@ -732,8 +754,8 @@ fn the_arm_histogram_at_both_routing_ranges_carries_its_denominator_on_every_row
         assert_eq!(
             wide.buckets(),
             wide.single_block_buckets(),
-            "{records} on the whole keyspace: {} of {} buckets hold one page -- the wide range is \
-             single-page BY CONSTRUCTION and a fixture showing otherwise is not that range",
+            "{records} on the whole keyspace: {} of {} buckets hold one block -- the wide range is \
+             single-block BY CONSTRUCTION and a fixture showing otherwise is not that range",
             wide.single_block_buckets(),
             wide.buckets()
         );
@@ -741,14 +763,14 @@ fn the_arm_histogram_at_both_routing_ranges_carries_its_denominator_on_every_row
         let narrow = &observed[&(records, NARROW_END)];
         assert!(
             narrow.widest() > 1,
-            "{records} on 0..{NARROW_END}: the widest bucket holds {} page(s). A fixture that \
+            "{records} on 0..{NARROW_END}: the widest bucket holds {} block(s). A fixture that \
              never fills a bucket cannot tell a correct census from a constant answering one",
             narrow.widest()
         );
         assert!(
             narrow.single_block_buckets() * 2 < narrow.buckets(),
-            "{records} on 0..{NARROW_END}: {} of {} buckets are single-page. If the shipped \
-             default were still mostly single-page, #1964's premise would still hold and this \
+            "{records} on 0..{NARROW_END}: {} of {} buckets are single-block. If the shipped \
+             default were still mostly single-block, #1964's premise would still hold and this \
              module's conclusion would not follow",
             narrow.single_block_buckets(),
             narrow.buckets()
@@ -762,14 +784,14 @@ fn the_arm_histogram_at_both_routing_ranges_carries_its_denominator_on_every_row
         let wide_share = wide.single_block_buckets() as f64 / wide.buckets() as f64;
         let narrow_share = narrow.single_block_buckets() as f64 / narrow.buckets() as f64;
         println!(
-            "  {records} records: single-page buckets {wide_share:.5} of {} on the whole keyspace \
+            "  {records} records: single-block buckets {wide_share:.5} of {} on the whole keyspace \
              -> {narrow_share:.5} of {} on the shipped default",
             wide.buckets(),
             narrow.buckets()
         );
         assert!(
             narrow_share < wide_share,
-            "{records}: the shipped default is {narrow_share:.5} single-page against the wide \
+            "{records}: the shipped default is {narrow_share:.5} single-block against the wide \
              range's {wide_share:.5}; the population did not invert and #1964's premise survives"
         );
     }
@@ -807,7 +829,7 @@ fn the_arm_histogram_at_both_routing_ranges_carries_its_denominator_on_every_row
 fn the_two_numbers_that_kept_the_inline_arm_re_derived_on_this_tree() {
     println!("\n=== #1964's two numbers, re-derived ===");
     println!(
-        "  quoted from #1964: save 160.9 B on every bucket, pay 112.0 B on every single-page one"
+        "  quoted from #1964: save 160.9 B on every bucket, pay 112.0 B on every single-block one"
     );
     println!(
         "  inline widths on THIS tree: keep {} B, box {} B, drop {} B (LIVE BlockIndexMap {} B, \
@@ -854,7 +876,7 @@ fn the_two_numbers_that_kept_the_inline_arm_re_derived_on_this_tree() {
             println!(
                 "  {label}: SAVE {save_chunk:+.2} B/bucket chunk ({save_request:+.2} B request) \
                  over {} buckets | PAY {} B chunk ({} B request, {} alloc) on each of {single} \
-                 single-page bucket(s), {:.5} of the population",
+                 single-block bucket(s), {:.5} of the population",
                 census.buckets(),
                 pay.chunk_bytes,
                 pay.request_bytes,
@@ -969,7 +991,7 @@ fn pay_per_single_block_bucket(block: &BlockIndex) -> ShapeCost {
 #[test]
 #[ignore = "the counting allocator is process-wide; run by name"]
 fn a_single_block_bucket_costs_exactly_one_allocation_whether_it_is_boxed_or_listed() {
-    println!("\n=== the allocation per single-page bucket, at both ranges ===");
+    println!("\n=== the allocation per single-block bucket, at both ranges ===");
 
     let mut path_lengths: Vec<usize> = Vec::new();
     for records in [SMALL, LARGE] {
@@ -992,7 +1014,7 @@ fn a_single_block_bucket_costs_exactly_one_allocation_whether_it_is_boxed_or_lis
             let listed = pay_per_single_block_bucket(&block);
             assert_eq!(
                 1, listed.allocs,
-                "{label}: a one-entry page list took {} allocations, not one. #1964's case rests \
+                "{label}: a one-entry block list took {} allocations, not one. #1964's case rests \
                  on this being exactly one",
                 listed.allocs
             );
@@ -1026,7 +1048,7 @@ fn a_single_block_bucket_costs_exactly_one_allocation_whether_it_is_boxed_or_lis
             let inline = measure(0, 1, || ShapeKeep::One(0, block.clone()));
             assert_eq!(
                 0, inline.allocs,
-                "{label}: holding a page INLINE took {} allocations; the inline entry's whole case \
+                "{label}: holding a block INLINE took {} allocations; the inline entry's whole case \
                  was that it takes none",
                 inline.allocs
             );
@@ -1034,7 +1056,7 @@ fn a_single_block_bucket_costs_exactly_one_allocation_whether_it_is_boxed_or_lis
             let single = census.single_block_buckets();
             let buckets = census.buckets();
             println!(
-                "  {label}: {single} single-page bucket(s) of {buckets} ({:.5}) x 1 allocation = \
+                "  {label}: {single} single-block bucket(s) of {buckets} ({:.5}) x 1 allocation = \
                  {single} allocation(s) added on the write path, {:.5} a bucket. Inline took \
                  {} allocs / 0 B; BOXED (shipped) 1 alloc / {} B served; a one-entry LIST 1 alloc \
                  / {} B served",
@@ -1100,7 +1122,7 @@ fn the_read_path_examines_no_entry_for_a_single_block_bucket_and_one_if_the_arm_
         );
         println!(
             "  0..{end_routing_bucket}: {examined} entries examined over {hits} reads = {:.4} \
-             entries a lookup | single-page buckets {} of {} ({:.5})",
+             entries a lookup | single-block buckets {} of {} ({:.5})",
             examined as f64 / hits as f64,
             census.single_block_buckets(),
             census.buckets(),
@@ -1114,15 +1136,15 @@ fn the_read_path_examines_no_entry_for_a_single_block_bucket_and_one_if_the_arm_
         if end_routing_bucket == WIDE_END {
             assert_eq!(
                 0, examined,
-                "on the whole keyspace every bucket holds one page, so no lookup should reach \
+                "on the whole keyspace every bucket holds one block, so no lookup should reach \
                  `find_block` at all -- it examined {examined} entries over {hits} reads, which \
-                 means the single-page arm is no longer answering without a search"
+                 means the single-block arm is no longer answering without a search"
             );
         } else {
             assert!(
                 examined > 0,
                 "on 0..{end_routing_bucket} the lookup counter read zero over {hits} reads. Most \
-                 buckets there hold several pages, so a zero is the instrument failing rather than \
+                 buckets there hold several blocks, so a zero is the instrument failing rather than \
                  the lookup being free"
             );
         }
@@ -1138,7 +1160,7 @@ fn the_read_path_examines_no_entry_for_a_single_block_bucket_and_one_if_the_arm_
     crate::engine::state::reset_block_lookup_entries_examined();
     let found = crate::engine::state::find_block(&single, &single[0].0);
     let one_entry = crate::engine::state::block_lookup_entries_examined();
-    assert!(found.is_ok(), "the fixture's own page must be found in its own list");
+    assert!(found.is_ok(), "the fixture's own block must be found in its own list");
     assert_eq!(
         1, one_entry,
         "a bisection over a list of one examined {one_entry} entries, not one"
@@ -1158,7 +1180,7 @@ fn the_read_path_examines_no_entry_for_a_single_block_bucket_and_one_if_the_arm_
 /// The mechanism claimed here is specific: the ROUTING RANGE decides how many object keys share a
 /// bucket, and that is what moved the single-block share. It follows that a workload whose blocks
 /// already share ONE bucket at EVERY range cannot move -- routing takes the object key and never
-/// sees the component, so a container's fields are many blocks under one key and one bucket at any
+/// sees the element name, so a container's fields are many blocks under one key and one bucket at any
 /// width. If the occupancy moved for such a store, the explanation above would be describing
 /// something other than the range.
 ///
@@ -1166,7 +1188,7 @@ fn the_read_path_examines_no_entry_for_a_single_block_bucket_and_one_if_the_arm_
 #[test]
 #[ignore = "seeds two container stores; run by name"]
 fn a_container_store_is_the_control_where_the_range_predicts_no_change() {
-    println!("\n=== the control: pages already sharing one bucket at every range ===");
+    println!("\n=== the control: blocks already sharing one bucket at every range ===");
     let mut seen: Vec<(u32, ArmCensus)> = Vec::new();
     for end_routing_bucket in [WIDE_END, NARROW_END] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1198,13 +1220,13 @@ fn a_container_store_is_the_control_where_the_range_predicts_no_change() {
     let moved = (wide.single_block_buckets() as f64 - narrow.single_block_buckets() as f64).abs()
         / wide.buckets().max(1) as f64;
     println!(
-        "  the control's single-page share moved by {:.2}% between the two ranges -- the mechanism \
+        "  the control's single-block share moved by {:.2}% between the two ranges -- the mechanism \
          predicts 0.00% and a non-zero reading would refute the explanation, not the change",
         100.0 * moved
     );
     assert_eq!(
         0.0, moved,
-        "the control's single-page share moved by {moved:.5}, and the mechanism predicts exactly \
+        "the control's single-block share moved by {moved:.5}, and the mechanism predicts exactly \
          zero"
     );
 }
@@ -1238,7 +1260,7 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
     assert_eq!(
         std::mem::size_of::<Vec<(u64, BlockIndex)>>(),
         std::mem::size_of::<BlockIndexMap>(),
-        "the page index is {} B against a bare page list's {} B -- `Empty` is only free while it \
+        "the block index is {} B against a bare block list's {} B -- `Empty` is only free while it \
          rides in the vector pointer's niche, and if it has stopped doing so it is no longer a \
          name that costs nothing",
         std::mem::size_of::<BlockIndexMap>(),
@@ -1247,8 +1269,8 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
 
     // An empty block index allocates nothing, which is the other half of "free".
     let empty = BlockIndexMap::default();
-    assert!(empty.is_empty(), "a default page index must hold no pages");
-    assert_eq!(0, empty.len(), "a default page index must be length zero");
+    assert!(empty.is_empty(), "a default block index must hold no blocks");
+    assert_eq!(0, empty.len(), "a default block index must be length zero");
 
     // AND "NO BLOCKS" MUST NOT DEPEND ON WHICH SPELLING OF IT YOU ARE HOLDING.
     //
@@ -1266,14 +1288,14 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
     let un_normalised = BlockIndexMap::Many(Vec::new());
     assert!(
         un_normalised.is_empty(),
-        "a page index holding an EMPTY LIST reported itself non-empty. `Empty` and `Many(vec![])` \
+        "a block index holding an EMPTY LIST reported itself non-empty. `Empty` and `Many(vec![])` \
          are the same state, and `is_empty` must read the length rather than the discriminant or a \
          path that forgets to normalise turns a released bucket into a resident one"
     );
     assert_eq!(
         0,
         un_normalised.len(),
-        "a page index holding an empty list reported {} pages",
+        "a block index holding an empty list reported {} blocks",
         un_normalised.len()
     );
     // The negative control on that pair: a list with something in it must NOT read as empty, or the
@@ -1281,9 +1303,9 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
     let one_block = BlockIndexMap::Many(vec![(1u64, one_real_block_free_standing())]);
     assert!(
         !one_block.is_empty(),
-        "a page index holding one page reported itself empty, so `is_empty` answers a constant"
+        "a block index holding one block reported itself empty, so `is_empty` answers a constant"
     );
-    assert_eq!(1, one_block.len(), "a one-entry list must report one page");
+    assert_eq!(1, one_block.len(), "a one-entry list must report one block");
 
     // And the release/reload round trip, which is what the lifecycle actually depends on.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1293,11 +1315,10 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
     let before = read_back_count(&engine, &keys);
     assert_eq!(keys.len(), before, "the fixture must read back before it is released");
 
-    let candidates: Vec<u32> = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let candidates: Vec<u32> = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
         shard.bucket_index.bucket_map.keys().copied().collect()
-    };
+    });
     assert!(!candidates.is_empty(), "the fixture holds no buckets to release");
 
     // THE DUMP IS NOT OPTIONAL HERE, AND THAT IS THE POINT THIS TEST NEARLY MISSED.
@@ -1323,9 +1344,8 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
 
     // The released buckets really are in the empty state, and their object index really was kept --
     // which is the pair that distinguishes a released bucket from one holding nothing.
-    let (empty_indexes, kept_object_indexes) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let (empty_indexes, kept_object_indexes) = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
         let mut empty = 0usize;
         let mut kept = 0usize;
         for routing_bucket in &shard.bucket_index.released_buckets {
@@ -1339,17 +1359,17 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
             }
         }
         (empty, kept)
-    };
+    });
     assert_eq!(
         released, empty_indexes,
-        "{released} buckets were released but {empty_indexes} hold an empty page index; the empty \
+        "{released} buckets were released but {empty_indexes} hold an empty block index; the empty \
          state IS what a release leaves behind"
     );
     assert_eq!(
         released, kept_object_indexes,
         "{released} buckets were released but only {kept_object_indexes} kept an object index. The \
          object index is what makes a released bucket distinguishable from one that legitimately \
-         holds nothing -- the page index's arm is not"
+         holds nothing -- the block index's arm is not"
     );
 
     let mut reloaded = 0usize;
@@ -1361,7 +1381,7 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
     let after = read_back_count(&engine, &keys);
     assert_eq!(
         before, after,
-        "{before} keys read back before release and {after} after reload; the empty page index is \
+        "{before} keys read back before release and {after} after reload; the empty block index is \
          the state a release leaves behind and the reload must undo it exactly"
     );
     assert_eq!(
@@ -1370,7 +1390,7 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
          the empty state is not reversible"
     );
     println!(
-        "  release/reload round trip: {released} released ({empty_indexes} with an empty page \
+        "  release/reload round trip: {released} released ({empty_indexes} with an empty block \
          index, {kept_object_indexes} keeping their object index), {reloaded} reloaded, {before} \
          -> {after} keys readable"
     );
@@ -1529,7 +1549,7 @@ struct MirrorWideAddress {
 struct MirrorWideEntry {
     object_key: std::sync::Arc<str>,
     model_id: crate::engine::storage_bucket_internals::StoredModelKind,
-    component: Option<std::sync::Arc<str>>,
+    element_name: Option<std::sync::Arc<str>>,
     address: MirrorWideAddress,
     dirty: bool,
     deleted: bool,
@@ -1656,7 +1676,7 @@ fn what_the_narrower_entry_is_worth_on_the_heap_now_that_it_is_behind_a_pointer(
     // a default run selects nothing and prints "0 passed; 0 failed". Reaching it takes
     // `--features alloc-probe -- --ignored` and the name. Third assertion state: not true, not
     // false, UNREACHABLE.
-    assert_eq!(24, narrow, "the live page entry is {narrow} B, not 24");
+    assert_eq!(24, narrow, "the live block entry is {narrow} B, not 24");
     assert_eq!(
         72, wide,
         "the mirror of the former entry is {wide} B, not 72; it is not the shape this change replaced"
@@ -1671,8 +1691,8 @@ fn what_the_narrower_entry_is_worth_on_the_heap_now_that_it_is_behind_a_pointer(
     // marked stale.
     // The mirror is the entry as it stood before the ADDRESS narrowed; one step took the routing
     // bucket and the block id's upper half, a second took the object id, and a THIRD took the
-    // object IDENTITY -- the pointer naming which object the page belongs to, read from beside the
-    // page now. Asserted exactly, so a
+    // object IDENTITY -- the pointer naming which object the block belongs to, read from beside the
+    // block now. Asserted exactly, so a
     // fourth step fails here rather than widening quietly -- which is what it just did for the
     // third.
     assert_eq!(
@@ -1730,17 +1750,17 @@ fn what_the_narrower_entry_is_worth_on_the_heap_now_that_it_is_behind_a_pointer(
         let census = arm_census(&engine);
         census.assert_denominators(&format!("{label} @ {records}"));
         let block = one_real_block(&engine);
-        // THE MIRROR'S KEY IS NAMED HERE BECAUSE THE PAGE HAS NONE. The mirror models the entry as
+        // THE MIRROR'S KEY IS NAMED HERE BECAUSE THE BLOCK HAS NONE. The mirror models the entry as
         // it was WHEN IT WAS WIDE, and the term it is modelling is a sixteen-byte shared pointer:
         // what the pointer points AT decides nothing about the width or the heap this arm
         // measures, so the fixture names a key of the length a routed key has rather than
-        // pretending to recover the one this page belongs to.
+        // pretending to recover the one this block belongs to.
         let wide_block = MirrorWideEntry {
             object_key: std::sync::Arc::from("mirror-of-a-wide-entry"),
-            model_id: block.model_id,
+            model_id: block.model_id(),
             // The MIRROR models the entry as it was WHEN IT WAS WIDE, so it keeps the slot and
             // fills it with the absence a real entry no longer has a field for.
-            component: None,
+            element_name: None,
             address: MirrorWideAddress {
                 address: 0,
                 object_id: 0,
@@ -1749,8 +1769,8 @@ fn what_the_narrower_entry_is_worth_on_the_heap_now_that_it_is_behind_a_pointer(
                 routing_bucket: 0,
                 present: 0,
             },
-            dirty: block.dirty,
-            deleted: block.deleted,
+            dirty: block.dirty(),
+            deleted: block.deleted(),
             log_backed: block.log_backed(),
         };
 
@@ -1781,13 +1801,13 @@ fn what_the_narrower_entry_is_worth_on_the_heap_now_that_it_is_behind_a_pointer(
 
         println!(
             "--- {label} @ {records} records: {buckets} buckets (Empty {empty_arms} / One \
-             {one_arms} / Many {many_arms}), p50 {} pages ---",
+             {one_arms} / Many {many_arms}), p50 {} blocks ---",
             census.percentile(0.50)
         );
         for (arm, was, is, denominator) in [
             ("whole population", &before, &now, buckets),
-            ("the boxed single-page arm", &one_before, &one_now, one_arms),
-            ("the page-list arm", &many_before, &many_now, many_count),
+            ("the boxed single-block arm", &one_before, &one_now, one_arms),
+            ("the block-list arm", &many_before, &many_now, many_count),
         ] {
             let den = denominator.max(1) as f64;
             println!(
@@ -1861,7 +1881,7 @@ fn what_the_narrower_entry_is_worth_on_the_heap_now_that_it_is_behind_a_pointer(
         let blocks = census.blocks() as u64;
         assert!(
             slots >= blocks,
-            "{label} @ {records}: {slots} entry slots for {blocks} pages, which cannot be -- the \
+            "{label} @ {records}: {slots} entry slots for {blocks} blocks, which cannot be -- the \
              slot arithmetic does not describe the lists the builder grew"
         );
         if slots > 0 {
@@ -1869,13 +1889,13 @@ fn what_the_narrower_entry_is_worth_on_the_heap_now_that_it_is_behind_a_pointer(
                 per_slot * slots,
                 before.request_bytes - now.request_bytes,
                 "{label} @ {records}: the request column saved {} B over {slots} entry slots \
-                 ({blocks} pages), not {per_slot} a slot. Either the mirror is not the former shape \
+                 ({blocks} blocks), not {per_slot} a slot. Either the mirror is not the former shape \
                  or the two populations were not built to the same growth ladder",
                 before.request_bytes - now.request_bytes
             );
             println!(
                 "    the request column saves {per_slot} B on every one of {slots} entry slots \
-                 holding {blocks} pages = {} B, all of it real; what the chunk column keeps of it is \
+                 holding {blocks} blocks = {} B, all of it real; what the chunk column keeps of it is \
                  the line above",
                 per_slot * slots
             );
@@ -1931,7 +1951,7 @@ fn what_the_narrower_entry_is_worth_on_the_heap_now_that_it_is_behind_a_pointer(
             }
         } else {
             println!(
-                "    no single-page bucket at this range and size, so the arm that rounds the \
+                "    no single-block bucket at this range and size, so the arm that rounds the \
                  saving away is absent from the total above"
             );
         }
@@ -1940,7 +1960,7 @@ fn what_the_narrower_entry_is_worth_on_the_heap_now_that_it_is_behind_a_pointer(
         if many_plan.len() > 0 {
             assert!(
                 many_now.chunk_bytes < many_before.chunk_bytes,
-                "{label} @ {records}: the page-list arm charged {} B now against {} B before over \
+                "{label} @ {records}: the block-list arm charged {} B now against {} B before over \
                  {} buckets. A list of n entries is one allocation of n x width, so a narrower \
                  entry has to show here or the list is not holding the entry inline",
                 many_now.chunk_bytes,

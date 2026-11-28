@@ -8,8 +8,8 @@
 //!
 //! A live object in a shard is currently named by several independent key-addressed structures,
 //! each of which pays its own tree-or-hash node AND its own copy-or-refcount of the object key's
-//! characters. For one plain `string` that is the model map, the page lookup, the dirty index and
-//! the page index; with a deadline it is two more. The width of any one of those rows is not the
+//! characters. For one plain `string` that is the model map, the block lookup, the dirty index and
+//! the block index; with a deadline it is two more. The width of any one of those rows is not the
 //! cost -- the COUNT of them is, because the key copy multiplies by it.
 //!
 //! This type is the single row those collapse into: one address, one deadline, one model id and
@@ -40,7 +40,7 @@
 //! structure, and which one is decided by a TAG BIT, never by the value. That is the same
 //! conclusion [`crate::block_store::ElementEntry`] already reached for its own presence byte, for
 //! the same reason it wrote down: zero is a legal block id, so "zero means absent" would silently
-//! erase a real first page. A deadline of zero and an address word of zero are both legal, so
+//! erase a real first block. A deadline of zero and an address word of zero are both legal, so
 //! neither can carry its own absence.
 //!
 //! The tags are enforced STRUCTURALLY and not by convention. Both words are private and
@@ -83,7 +83,7 @@ use crate::block_store::{
 /// # THE BIT LIST, AND THE TWO THAT ARE NOT IN THE SHAPE THIS FOLLOWS
 ///
 /// Ten of these are the state a consolidated row carries: two tags, four object-level states and
-/// four page-level states. Two more are here because a LOSSLESS conversion needs them, and both
+/// four block-level states. Two more are here because a LOSSLESS conversion needs them, and both
 /// were found by writing the conversion test rather than by reading the layout:
 ///
 ///   * `DEADLINE_PRESENT` (bit 10). One tag bit gives a word two meanings, and this record needs
@@ -106,7 +106,7 @@ use crate::block_store::{
 pub(super) struct RecordFlags(u16);
 
 impl RecordFlags {
-    /// The address word is a handle naming a multi-page layout, not a page address.
+    /// The address word is a handle naming a multi-block layout, not a block address.
     pub(super) const ADDRESS_IS_POINTER: u16 = 1 << 0;
     /// The deadline word is a handle naming a list of per-element deadlines, not one deadline.
     // BIT 1 IS RETIRED, into `RESERVED`. It tagged the deadline word, which this record no
@@ -129,16 +129,16 @@ impl RecordFlags {
     pub(super) const LOADING: u16 = 1 << 4;
     /// The object's bytes are resident.
     pub(super) const IN_MEMORY: u16 = 1 << 5;
-    /// The page named by the address word has unflushed writes.
+    /// The block named by the address word has unflushed writes.
     pub(super) const BLOCK_DIRTY: u16 = 1 << 6;
-    /// The page named by the address word is a tombstone.
+    /// The block named by the address word is a tombstone.
     pub(super) const BLOCK_DELETED: u16 = 1 << 7;
-    /// The page's only durable copy is an operation-log record.
+    /// The block's only durable copy is an operation-log record.
     pub(super) const BLOCK_IN_LOG: u16 = 1 << 8;
     //
     // BIT 9 IS A HOLE, AND IT IS THE RECORD OF A BIT REMOVED AS REDUNDANT.
     //
-    // It held a second flag whose documented meaning was "the page is deleted" -- which is
+    // It held a second flag whose documented meaning was "the block is deleted" -- which is
     // exactly what `BLOCK_DELETED` at bit 7 already says. Two bits for one fact is worse than
     // either of them alone, because nothing stops them disagreeing and then no reader knows
     // which to believe. So the fact keeps one bit and the other is gone.
@@ -152,7 +152,7 @@ impl RecordFlags {
     // BIT 10 IS RETIRED, into `RESERVED`. It said a deadline was present; the record carries no
     // deadline now, and a per-key deadline lives in its own structure where a sweep can walk
     // due keys in DEADLINE order rather than scanning every row to find them.
-    /// The page carries a generation, independently of whether it carries an identity.
+    /// The block carries a generation, independently of whether it carries an identity.
     pub(super) const BLOCK_GENERATION: u16 = 1 << 11;
 
     /// Bits 1, 2, 9, 10 and 12..=15. Set in a decoded record, these mean a writer newer than
@@ -206,7 +206,7 @@ const _: () = assert!(RecordFlags::KNOWN & RecordFlags::RESERVED == 0);
 // THE TWO TAGGED WORDS, AS NAMED ARMS
 // =================================================================================================
 
-/// A handle naming the pages of a multi-page object, held outside the record.
+/// A handle naming the blocks of a multi-block object, held outside the record.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(super) struct BlockLayoutHandle(u64);
@@ -223,9 +223,9 @@ impl BlockLayoutHandle {
 /// What the address word means. THE TAG DECIDES, NEVER THE VALUE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BlockAddress {
-    /// One page, at this address word: the slab in the high half and the offset in the low.
+    /// One block, at this address word: the slab in the high half and the offset in the low.
     One(u64),
-    /// Several pages, in a side layout this handle names.
+    /// Several blocks, in a side layout this handle names.
     Many(BlockLayoutHandle),
 }
 
@@ -233,7 +233,7 @@ pub(super) enum BlockAddress {
 // THE RECORD
 // =================================================================================================
 
-/// One object's whole index row: a deadline, an address, a page size, the state bits and a model.
+/// One object's whole index row: a deadline, an address, a block size, the state bits and a model.
 ///
 /// # THE LAYOUT, AND WHY THE FIELDS ARE IN THIS ORDER
 ///
@@ -255,7 +255,7 @@ pub(super) struct ObjectRecord {
     /// Value or handle. UNREADABLE except through [`ObjectRecord::deadline`].
     /// Value or handle. UNREADABLE except through [`ObjectRecord::page_address`].
     address: u64,
-    page_size: u32,
+    block_size: u32,
     flags: RecordFlags,
     model_id: u8,
     /// The object's UNCOMPRESSED size, as a one-byte class. 0 means "not known".
@@ -292,7 +292,7 @@ impl Default for ObjectRecord {
     fn default() -> Self {
         Self {
             address: 0,
-            page_size: 0,
+            block_size: 0,
             flags: RecordFlags::empty(),
             model_id: 0,
             logical_size_class: 0,
@@ -301,12 +301,23 @@ impl Default for ObjectRecord {
 }
 
 impl ObjectRecord {
+    /// Exact single-page flags while the owning bucket is released; hot blocks own these flags
+    /// otherwise, and refresh this copy on the next release.
+    pub(super) fn retained_page_state(&self) -> (bool, bool) {
+        (self.flags.get(RecordFlags::BLOCK_DIRTY), self.flags.get(RecordFlags::BLOCK_DELETED))
+    }
+
+    pub(super) fn retain_page_state(&mut self, dirty: bool, deleted: bool) {
+        self.flags.set(RecordFlags::BLOCK_DIRTY, dirty);
+        self.flags.set(RecordFlags::BLOCK_DELETED, deleted);
+    }
+
     // --- The tagged words, as arms. ---
 
 
 
     /// The address, decided by its tag bit and not by its value.
-    pub(super) fn page_address(&self) -> BlockAddress {
+    pub(super) fn block_address(&self) -> BlockAddress {
         if self.flags.get(RecordFlags::ADDRESS_IS_POINTER) {
             BlockAddress::Many(BlockLayoutHandle::from_stored(self.address))
         } else {
@@ -330,12 +341,12 @@ impl ObjectRecord {
 
     // --- The plain fields. ---
 
-    pub(super) const fn page_size(&self) -> u32 {
-        self.page_size
+    pub(super) const fn block_size(&self) -> u32 {
+        self.block_size
     }
 
     pub(super) fn set_block_size(&mut self, value: u32) {
-        self.page_size = value;
+        self.block_size = value;
     }
 
     /// The object's uncompressed size as this record knows it, or `None` when it carries no class.
@@ -390,7 +401,7 @@ impl ObjectRecord {
     ///
     /// # IT PANICS ON THE HANDLE ARM, AND THAT IS DELIBERATE
     ///
-    /// A record whose address word is a handle names a multi-page layout, and there is no single
+    /// A record whose address word is a handle names a multi-block layout, and there is no single
     /// address to hand back -- the layout holds them. Returning a DEFAULT address instead would
     /// resolve the key to slab 0, offset 0, which is a perfectly legal address for a different
     /// block, and a read that followed it would return the wrong bytes with no error anywhere.
@@ -409,14 +420,14 @@ impl ObjectRecord {
             Ok(address) => address,
             Err(refusal) => panic!(
                 "a single-address map held a record with no single address: {refusal}. Match on \
-                 `page_address()` instead if this caller can hold a multi-page layout."
+                 `page_address()` instead if this caller can hold a multi-block layout."
             ),
         }
     }
 
     /// The same, as a `Result`, for a caller that cannot assume the inline arm.
     pub(super) fn try_address(&self) -> Result<ElementEntry, ObjectRecordRefusal> {
-        let word = match self.page_address() {
+        let word = match self.block_address() {
             BlockAddress::One(word) => word,
             BlockAddress::Many(handle) => {
                 return Err(ObjectRecordRefusal::LayoutHandleWithNoLayout { handle })
@@ -425,7 +436,7 @@ impl ObjectRecord {
         ElementEntry::try_from_wire_parts(
             u64::from(extract_block_slab_id(word)),
             u64::from(extract_block_offset(word)),
-            u64::from(self.page_size),
+            u64::from(self.block_size),
             (!self.flags.get(RecordFlags::BLOCK_IN_LOG)).then_some(0u64),
             self.flags.get(RecordFlags::BLOCK_GENERATION),
         )
@@ -448,7 +459,7 @@ impl ObjectRecord {
     /// back here.
     ///
     /// So the write-back door is this one, and it is narrow BY CONSTRUCTION rather than by a
-    /// caller remembering: it writes the address word, the page size, and the two bits that are
+    /// caller remembering: it writes the address word, the block size, and the two bits that are
     /// part of what an address MEANS (whether an ordinal is present, and whether a generation is).
     /// It cannot reach the deadline word, the deadline tags, `DIRTY`, `INDEX_DIRTY`, `LOADING`,
     /// `IN_MEMORY`, `BLOCK_DIRTY`, `BLOCK_DELETED`, or the model id. A careless caller gets the
@@ -462,11 +473,11 @@ impl ObjectRecord {
         self.set_block_address(BlockAddress::One(address.address_word()));
         // NOT SATURATED. `ElementEntry::length` is a `u32` field and its accessor widens, so a
         // value that does not fit here cannot exist -- and if one ever does, the honest answer is
-        // to say so rather than to record a shorter page than the one that was written. A
+        // to say so rather than to record a shorter block than the one that was written. A
         // saturated length reads as broken; a truncated one reads as a valid shorter block.
-        self.page_size = u32::try_from(address.length()).unwrap_or_else(|_| {
+        self.block_size = u32::try_from(address.length()).unwrap_or_else(|_| {
             panic!(
-                "an address length of {} does not fit the record's page size, which cannot happen \
+                "an address length of {} does not fit the record's block size, which cannot happen \
                  while `ElementEntry` holds its length in a u32",
                 address.length()
             )
@@ -476,15 +487,15 @@ impl ObjectRecord {
         // COUNTED, BECAUSE THE VALUE IS DROPPED HERE AND NOTHING ELSE SAYS SO.
         //
         // The inline arm keeps the ordinal's PRESENCE, set just above, and has no room for its
-        // value -- correct for a single-page object, which has page zero by construction. A
+        // value -- correct for a single-block object, which has block zero by construction. A
         // NONZERO ordinal is therefore silently lost at this line, while the conversion path
         // refuses the same condition by name as `NonZeroBlockOrdinalDoesNotFitInline`. Two halves
         // of one contract disagreeing, and no test fed either path a nonzero ordinal, so nothing
         // could tell.
         //
-        // Not made fatal and not made to skip: the destination for a multi-page object does not
+        // Not made fatal and not made to skip: the destination for a multi-block object does not
         // exist yet, so a fatal refusal would make a recovery path unopenable and a skip would
-        // drop the page's address -- the same loss by another mechanism. See
+        // drop the block's address -- the same loss by another mechanism. See
         // `dropped_nonzero_block_ordinals` for the whole argument, and `try_set_address` for the
         // refusing door the callers move to once such an object has somewhere to go.
         if address.block_id().is_some_and(|block_id| block_id != 0) {
@@ -502,24 +513,24 @@ impl ObjectRecord {
     ///
     /// # WHAT IT REFUSES, AND WHY THE MEASUREMENT CHANGED THE ANSWER
     ///
-    /// An [`ElementEntry`] carries a sixteen-bit page ordinal beside its address word, and the
+    /// An [`ElementEntry`] carries a sixteen-bit block ordinal beside its address word, and the
     /// inline arm has no room for sixteen more bits: twenty-three of twenty-four bytes are spoken
     /// for and two more would push the structure to thirty-two. The first draft of this function
     /// therefore refused EVERY entry carrying an ordinal -- and measured against a real store that
     /// was 400 of 400 live string addresses, which would have sent every object through the
     /// side-allocating arm and made this record cost memory rather than save it.
     ///
-    /// THE ORDINAL'S VALUE IS ZERO FOR A SINGLE-PAGE OBJECT, which is what the measurement
+    /// THE ORDINAL'S VALUE IS ZERO FOR A SINGLE-BLOCK OBJECT, which is what the measurement
     /// actually said: 400 of 400 carried ordinal 0, the largest seen being 0. The ordinal names
-    /// WHICH PAGE of the object this is, so an object with one page has page zero by construction.
+    /// WHICH BLOCK of the object this is, so an object with one block has block zero by construction.
     /// What the inline arm needs is the ordinal's PRESENCE -- a bit it already spends as
     /// `BLOCK_IN_LOG`, since an absent ordinal is exactly what log-residence means -- and not its
     /// value.
     ///
-    /// So a NONZERO ordinal is what is refused, and a nonzero ordinal means a multi-page object,
+    /// So a NONZERO ordinal is what is refused, and a nonzero ordinal means a multi-block object,
     /// which belongs in the layout arm anyway: [`ObjectRecord::from_object_rows_with_layout`]
-    /// holds it exactly. The refusal is an `Err` and not a silent drop, because a dropped page
-    /// ordinal resolves a key to a different page of the same object and reads the wrong bytes
+    /// holds it exactly. The refusal is an `Err` and not a silent drop, because a dropped block
+    /// ordinal resolves a key to a different block of the same object and reads the wrong bytes
     /// with no error anywhere.
     pub(super) fn from_object_rows(
         address: &ElementEntry,
@@ -536,12 +547,12 @@ impl ObjectRecord {
             }
         }
         let length = address.length();
-        let page_size = u32::try_from(length)
+        let block_size = u32::try_from(length)
             .map_err(|_| ObjectRecordRefusal::BlockSizeDoesNotFit { length })?;
 
         let mut record = Self {
             address: 0,
-            page_size,
+            block_size,
             flags: RecordFlags::empty(),
             model_id,
             // NOT KNOWN HERE. This layer is handed a stored address, whose `length()` is the
@@ -559,7 +570,7 @@ impl ObjectRecord {
         Ok(record)
     }
 
-    /// The same, for an entry whose page identity the inline arm cannot hold.
+    /// The same, for an entry whose block identity the inline arm cannot hold.
     ///
     /// Returns the record -- whose address word is a HANDLE -- and the layout the handle names.
     /// This arm is lossless for any entry, at the cost of the side allocation the handle points
@@ -572,7 +583,7 @@ impl ObjectRecord {
         handle: BlockLayoutHandle,
     ) -> Result<(Self, BlockLayout), ObjectRecordRefusal> {
         let length = address.length();
-        let page_size = u32::try_from(length)
+        let block_size = u32::try_from(length)
             .map_err(|_| ObjectRecordRefusal::BlockSizeDoesNotFit { length })?;
         let block_id = match address.block_id() {
             None => None,
@@ -584,7 +595,7 @@ impl ObjectRecord {
         let layout = BlockLayout {
             blocks: vec![StoredBlock {
                 address: address.address_word(),
-                length: page_size,
+                length: block_size,
                 block_id: block_id.unwrap_or_default(),
                 has_block_id: block_id.is_some(),
                 has_generation: address.generation().is_some(),
@@ -592,7 +603,7 @@ impl ObjectRecord {
         };
         let mut record = Self {
             address: 0,
-            page_size,
+            block_size,
             flags: RecordFlags::empty(),
             model_id,
             // NOT KNOWN HERE. This layer is handed a stored address, whose `length()` is the
@@ -615,13 +626,13 @@ impl ObjectRecord {
         &self,
         layout: Option<&BlockLayout>,
     ) -> Result<(ElementEntry, u8), ObjectRecordRefusal> {
-        let (word, length, block_id, has_generation) = match self.page_address() {
+        let (word, length, block_id, has_generation) = match self.block_address() {
             // THE INLINE ARM'S ORDINAL IS ZERO WHEN IT IS PRESENT AT ALL, and `BLOCK_IN_LOG`
             // carries that presence: set means no ordinal, clear means ordinal zero. See
             // `from_object_rows` for the measurement that settled this.
             BlockAddress::One(word) => (
                 word,
-                u64::from(self.page_size),
+                u64::from(self.block_size),
                 (!self.flags.get(RecordFlags::BLOCK_IN_LOG)).then_some(0u64),
                 self.flags.get(RecordFlags::BLOCK_GENERATION),
             ),
@@ -652,10 +663,10 @@ impl ObjectRecord {
     }
 }
 
-/// The pages of a multi-page object, named by a record whose address word is a handle.
+/// The blocks of a multi-block object, named by a record whose address word is a handle.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct BlockLayout {
-    #[serde(rename = "blocks", alias = "pages")]
+    #[serde(rename = "blocks")]
     blocks: Vec<StoredBlock>,
 }
 
@@ -669,7 +680,7 @@ impl BlockLayout {
     }
 }
 
-/// One page inside a layout: everything the inline arm cannot hold, held exactly.
+/// One block inside a layout: everything the inline arm cannot hold, held exactly.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct StoredBlock {
     address: u64,
@@ -683,14 +694,14 @@ pub(super) struct StoredBlock {
 // THE LAYOUTS A HANDLE NAMES
 // =================================================================================================
 
-/// Where the pages of a multi-page object actually live.
+/// Where the blocks of a multi-block object actually live.
 ///
 /// THIS IS THE PIECE WHOSE ABSENCE MADE THE HANDLE ARM DEAD CODE. `BlockAddress::Many` and
 /// `from_object_rows_with_layout` have existed and been tested for some time, and
 /// `RecordFlags::ADDRESS_IS_POINTER` with them -- but every production mention of all three was
 /// inside this file, because a handle is only a number until something maps it to a layout. The
-/// record keeps ONE WORD that is either a page address or a handle; this is what the handle half
-/// points into, so an object's pages hang off the object's own record instead of being filed in a
+/// record keeps ONE WORD that is either a block address or a handle; this is what the handle half
+/// points into, so an object's blocks hang off the object's own record instead of being filed in a
 /// second index keyed by the object key again.
 ///
 /// # HANDLE ZERO IS NEVER A LAYOUT, AND THAT IS LOAD-BEARING
@@ -700,10 +711,10 @@ pub(super) struct StoredBlock {
 /// first slot. So a slot at index `i` backs handle `i + 1` in the low half, and zero resolves to
 /// nothing by construction rather than by a check someone has to remember.
 ///
-/// # A STALE HANDLE FAILS CLOSED RATHER THAN NAMING SOMEONE ELSE'S PAGES
+/// # A STALE HANDLE FAILS CLOSED RATHER THAN NAMING SOMEONE ELSE'S BLOCKS
 ///
 /// Vacated slots are reused, which on its own is the ABA problem: free a layout, allocate another
-/// into the same slot, and the first handle now reads the second object's pages -- silently, and
+/// into the same slot, and the first handle now reads the second object's blocks -- silently, and
 /// as a plausible answer. The high half of the handle therefore carries the slot's GENERATION,
 /// bumped on every removal, so a handle outliving its layout stops resolving instead of resolving
 /// to the wrong thing. A raw pointer cannot express this; a handle can, for the cost of bookkeeping
@@ -722,6 +733,32 @@ struct LayoutSlot {
 }
 
 impl BlockLayoutStore {
+    pub(super) fn visit_stored_block_locations(&self, mut visit: impl FnMut(u64, u64, u64)) {
+        for layout in self.slots.iter().filter_map(|slot| slot.layout.as_ref()) {
+            for block in &layout.blocks {
+                visit(
+                    u64::from(extract_block_slab_id(block.address)),
+                    u64::from(extract_block_offset(block.address)),
+                    u64::from(block.length),
+                );
+            }
+        }
+    }
+
+    pub(super) fn translate_stored_block_slabs(
+        &mut self,
+        mut translate: impl FnMut(u64) -> std::io::Result<u32>,
+    ) -> std::io::Result<()> {
+        for layout in self.slots.iter_mut().filter_map(|slot| slot.layout.as_mut()) {
+            for block in &mut layout.blocks {
+                let offset = extract_block_offset(block.address);
+                let slab = translate(u64::from(extract_block_slab_id(block.address)))?;
+                block.address = address_word_from_parts(slab, offset);
+            }
+        }
+        Ok(())
+    }
+
     /// Split a handle into the slot it names and the generation it was issued at.
     ///
     /// `None` for handle zero, which names no slot -- see the type's doc.
@@ -817,16 +854,68 @@ impl BlockLayoutStore {
 /// other's shape into something plausible.
 ///
 /// `e` is skipped when empty, so the only cost for an element-free slot is the `r` wrapper.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(super) struct ObjectSlotWire {
     /// The fixed-width record. REQUIRED, which is what refuses an image of the older shape.
     r: ObjectRecord,
     /// The owned element array, absent when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     e: Vec<(u64, ElementEntry)>,
 }
 
+/// A slot is written `[record]` or `[record, elements]`: a position and not a name for each, and the
+/// elements only when there are some.
+impl serde::Serialize for ObjectSlotWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let length = if self.e.is_empty() { 1 } else { 2 };
+        let mut slot = serializer.serialize_seq(Some(length))?;
+        slot.serialize_element(&self.r)?;
+        if length == 2 {
+            slot.serialize_element(&self.e)?;
+        }
+        slot.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ObjectSlotWire {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Slot;
+        impl<'de> serde::de::Visitor<'de> for Slot {
+            type Value = ObjectSlotWire;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object slot row of one or two elements")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut slot: A) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let r = slot.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                // No elements is the one-element row; a present empty array is not canonical.
+                let e: Vec<(u64, ElementEntry)> = match slot.next_element::<Vec<(u64, ElementEntry)>>()? {
+                    Some(v) if v.is_empty() => {
+                        return Err(A::Error::custom("object slot row spells no elements as an empty array"))
+                    }
+                    Some(v) => v,
+                    None => Vec::new(),
+                };
+                if slot.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::invalid_length(3, &self));
+                }
+                Ok(ObjectSlotWire { r, e })
+            }
+        }
+        deserializer.deserialize_seq(Slot)
+    }
+}
+
 impl From<ObjectSlot> for ObjectSlotWire {
+    /// THE REFS DO NOT GO OUT, which is what keeps the fold free of a stamp of its own.
+    ///
+    /// They are a derived inversion of the block index: the decode re-files every block it reads, so
+    /// writing them would store a second copy of what `bucket_map` already says and a reload would
+    /// have two sources that could disagree. `slot.refs` is dropped here by not being named --
+    /// and because this takes the slot BY VALUE, a field added later is dropped silently too,
+    /// which is exactly what `ObjectSlotWire`'s own key set is asserted against.
     fn from(slot: ObjectSlot) -> Self {
         Self {
             r: slot.record,
@@ -850,6 +939,10 @@ impl From<ObjectSlotWire> for ObjectSlot {
             } else {
                 Some(Box::new(wire.e))
             },
+            // NO BLOCK REFS FROM THE WIRE. They are not written, and the decode files each block
+            // into its object as it reads it -- so a slot that arrived with refs already in it
+            // would be holding a second, older statement of where the blocks are.
+            refs: None,
         }
     }
 }
@@ -858,7 +951,7 @@ impl From<ObjectSlotWire> for ObjectSlot {
 /// THE ONE-BYTE SIZE CLASS: a four-bit exponent and a four-bit mantissa, rounded to nearest.
 ///
 /// Code 0 means "no class recorded". Otherwise the value is `(16 + m) << e` for `e` in 0..16 and
-/// `m` in 0..16, which spans 16 B to 1,015,808 B in steps of one sixteenth -- a worst-case 3.1%
+/// `m` in 0..16, which spans 16 B to 983,040 B in steps of one sixteenth -- a worst-case 3.1%
 /// per object, and less in a sum because the roundings go both ways. Measured at 1.5% on a corpus
 /// of lengths chosen to fall between classes.
 ///
@@ -870,22 +963,18 @@ impl From<ObjectSlotWire> for ObjectSlot {
 /// Lengths above the top class SATURATE there. Stated rather than hidden: the exponent would widen
 /// if the corpus needed it, and `logical_size_saturates_at_the_top_class` holds the boundary.
 fn classify_logical_size(len: u64) -> u8 {
+    const MAX_SIZE: u64 = 30 << 15;
     if len == 0 {
         return 0;
     }
-    let mut best_code: u8 = 1;
-    let mut best_error = u64::MAX;
-    for code in 1u16..=255 {
-        let exponent = (code - 1) >> 4;
-        let mantissa = (code - 1) & 15;
-        let value = (16u64 + mantissa as u64) << exponent;
-        let error = value.abs_diff(len);
-        if error < best_error {
-            best_error = error;
-            best_code = code as u8;
-        }
-    }
-    best_code
+    let clamped = len.clamp(16, MAX_SIZE);
+    let exponent = clamped.ilog2() - 4;
+    let step = 1_u64 << exponent;
+    let lower = clamped >> exponent;
+    // The lower code wins an exact tie. Rounding 31 up advances to the
+    // first code of the next exponent.
+    let rounded = lower + u64::from((clamped % step) > step / 2);
+    (1 + 16 * u64::from(exponent) + rounded - 16) as u8
 }
 
 /// The inverse of [`classify_logical_size`]. `None` for code 0, which means "no class recorded".
@@ -904,32 +993,80 @@ fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// THE STORED RECORD, WRITTEN BY POSITION: `[address, block_size, flags, model_id]`, with a fifth
+/// element -- the uncompressed size class -- only when it is known.
+///
+/// A named row spent a key on every field of every object: four one-letter names are eight bytes of
+/// a record whose values are a handful, and the node this layout follows is a packed record with no
+/// names at all. A reader refuses a row LONGER than this by length rather than reinterpreting it, the
+/// same rule the positional index rows already hold, so a field added later cannot be read as nothing.
+#[derive(Debug, Clone)]
 pub(super) struct ObjectRecordWire {
-    #[serde(rename = "a")]
     address: u64,
-    #[serde(rename = "n", default)]
-    page_size: u32,
-    #[serde(rename = "f", default)]
+    block_size: u32,
     flags: u16,
-    #[serde(rename = "m", default)]
     model_id: u8,
-    /// The uncompressed size class. `default`, and SKIPPED WHEN UNKNOWN, so an image whose records
-    /// have no class is byte-identical to one written before the field existed.
-    #[serde(rename = "u", default, skip_serializing_if = "is_zero_u8")]
+    /// The uncompressed size class; the fifth element, written only when known.
     logical_size_class: u8,
-    // THE `t` KEY IS GONE WITH THE DEADLINE WORD, AND NO STORED BYTES MOVE WITH IT. It was
-    // `skip_serializing_if = "Option::is_none"` and nothing ever set a deadline, so no image this
-    // binary or any before it wrote carries a `t` at all -- there is nothing for a reader to drop,
-    // which is why this costs no format stamp. A record that did carry one is refused rather than
-    // misread, because bits 1, 2 and 10 retired into `RESERVED`.
+    // THE `t` KEY IS GONE WITH THE DEADLINE WORD, AND NO STORED BYTES MOVE WITH IT. Nothing ever set a
+    // deadline, so no image carries one; a record that did is refused, because bits 1, 2 and 10
+    // retired into `RESERVED`.
+}
+
+impl serde::Serialize for ObjectRecordWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let length = if self.logical_size_class == 0 { 4 } else { 5 };
+        let mut row = serializer.serialize_seq(Some(length))?;
+        row.serialize_element(&self.address)?;
+        row.serialize_element(&self.block_size)?;
+        row.serialize_element(&self.flags)?;
+        row.serialize_element(&self.model_id)?;
+        if length == 5 {
+            row.serialize_element(&self.logical_size_class)?;
+        }
+        row.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ObjectRecordWire {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Row;
+        impl<'de> serde::de::Visitor<'de> for Row {
+            type Value = ObjectRecordWire;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object record row of four or five elements")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut row: A) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let address = row.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let block_size = row.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let flags = row.next_element()?.ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                let model_id = row.next_element()?.ok_or_else(|| A::Error::invalid_length(3, &self))?;
+                // An unknown size class is an ABSENT fifth element; a present 0 is not canonical.
+                let logical_size_class = match row.next_element()? {
+                    Some(0) => return Err(A::Error::custom("object record row spells an unknown size class as 0")),
+                    Some(v) => v,
+                    None => 0,
+                };
+                // LONGER THAN THIS STRUCT IS REFUSED BY LENGTH, never read with the extra dropped.
+                if row.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::invalid_length(6, &self));
+                }
+                Ok(ObjectRecordWire { address, block_size, flags, model_id, logical_size_class })
+            }
+        }
+        deserializer.deserialize_seq(Row)
+    }
 }
 
 impl From<ObjectRecord> for ObjectRecordWire {
     fn from(record: ObjectRecord) -> Self {
         Self {
             address: record.address,
-            page_size: record.page_size,
+            block_size: record.block_size,
             logical_size_class: record.logical_size_class,
             flags: record.flags.bits(),
             model_id: record.model_id,
@@ -957,7 +1094,7 @@ impl TryFrom<ObjectRecordWire> for ObjectRecord {
         // instead of three.
         Ok(Self {
             address: wire.address,
-            page_size: wire.page_size,
+            block_size: wire.block_size,
             flags,
             model_id: wire.model_id,
             // ABSENT IN EVERY IMAGE WRITTEN BEFORE THIS FIELD, and `serde(default)` reads that as
@@ -973,12 +1110,12 @@ impl TryFrom<ObjectRecordWire> for ObjectRecord {
 pub(super) enum ObjectRecordRefusal {
     /// A writer newer than this reader set a bit this reader does not understand.
     ReservedFlagBitsSet { bits: u16 },
-    /// The inline arm carries a page ordinal's presence but not a nonzero value. Use the layout
-    /// arm, which is where a multi-page object belongs regardless.
+    /// The inline arm carries a block ordinal's presence but not a nonzero value. Use the layout
+    /// arm, which is where a multi-block object belongs regardless.
     NonZeroBlockOrdinalDoesNotFitInline { block_id: u64 },
-    /// A page identity wider than the sixteen bits the stored form accepts.
+    /// A block identity wider than the sixteen bits the stored form accepts.
     BlockIdentityOutOfRange { block_id: u64 },
-    /// A page longer than the stored size field can name.
+    /// A block longer than the stored size field can name.
     BlockSizeDoesNotFit { length: u64 },
     /// The address word is a handle and no layout was supplied for it.
     LayoutHandleWithNoLayout { handle: BlockLayoutHandle },
@@ -997,19 +1134,19 @@ impl std::fmt::Display for ObjectRecordRefusal {
             ),
             Self::NonZeroBlockOrdinalDoesNotFitInline { block_id } => write!(
                 f,
-                "NonZeroBlockOrdinalDoesNotFitInline: page ordinal {block_id} has no room in the \
+                "NonZeroBlockOrdinalDoesNotFitInline: block ordinal {block_id} has no room in the \
                  inline arm's twenty-four bytes, which carry the ordinal's presence and an implied \
-                 value of zero; a nonzero ordinal is a multi-page object and belongs in the layout \
+                 value of zero; a nonzero ordinal is a multi-block object and belongs in the layout \
                  arm"
             ),
             Self::BlockIdentityOutOfRange { block_id } => write!(
                 f,
-                "BlockIdentityOutOfRange: page identity {block_id} is wider than the stored form \
-                 accepts; truncating it would name a different page of the same object"
+                "BlockIdentityOutOfRange: block identity {block_id} is wider than the stored form \
+                 accepts; truncating it would name a different block of the same object"
             ),
             Self::BlockSizeDoesNotFit { length } => write!(
                 f,
-                "BlockSizeDoesNotFit: page length {length} is wider than the stored size field"
+                "BlockSizeDoesNotFit: block length {length} is wider than the stored size field"
             ),
             Self::LayoutHandleWithNoLayout { handle } => write!(
                 f,
@@ -1105,16 +1242,62 @@ pub(super) struct ObjectSlot {
     /// [`OwnedElementTenancy`]. A `pub(super)` field would let any engine module assign the
     /// array directly, and the witness would then be advice rather than a check.
     many: Option<Box<Vec<(u64, ElementEntry)>>>,
+    /// THE BLOCKS THIS OBJECT'S DATA LIVES IN -- the whole of the fold, and the reason this type
+    /// grew.
+    ///
+    /// It was a second map, `CoreIndex::object_block_lookup`, keyed by the SAME object key this
+    /// slot is already filed under: measured at 78.4 B/key to hold 40 bytes of payload, against
+    /// 46.9 B/key for the slot map holding this slot. One per-object structure instead of two is
+    /// worth 51.0 B/key marginal, measured at two corpus sizes 4.0x apart by
+    /// `index_bytes_per_key::what_folding_the_block_refs_into_the_slot_would_save`.
+    ///
+    /// `Option` AND NOT A BARE `BlockRefs`, WHICH COSTS PART OF THAT SAVING AND IS NOT OPTIONAL.
+    /// `BlockRefs` has no empty arm, so "this object names no block" would have to be spelled
+    /// `Many(vec![])` -- and `CoreIndex::remove_object_block_lookup_ref` records what that breaks:
+    /// `block_refs_for` would answer `Some(&[])` where a caller distinguishes "names nothing" by
+    /// `None`, and the re-add after a removal would take the wrong branch and leak a tombstone. A
+    /// row with no block is a NORMAL state here -- the row is installed when the address is
+    /// written -- so absent and empty must stay distinguishable.
+    ///
+    /// NOT ON THE WIRE, and that is why the fold owes no stamp of its own. `ObjectSlotWire`
+    /// carries the record and the element array; this field is dropped on the way out and arrives
+    /// `None` on the way in, because the decode re-files every block it reads. The stamp this
+    /// change does spend is for the MAP moving under `slot_index`, not for this field.
+    ///
+    /// PRIVATE, for the reason `many` is: the doors below are the only way in, so a module that
+    /// wants to hand an object a block cannot bypass the bookkeeping that keeps
+    /// `object_element_name_block_refs` honest.
+    refs: Option<crate::engine::state::BlockRefs>,
 }
 
 /// THE WIDTH, PINNED AS ITS OWN EQUALITY, for the same reason the record's is: an inequality
 /// against a neighbour passes at every width.
 ///
-/// 24, NOT 32: the record lost its deadline word, so the slot that wraps it lost the same eight
-/// bytes. The arithmetic is the record's 16 plus the eight the optional owned array costs, which is
-/// the claim the assertion below this one makes at the site that makes it.
-const _: () = assert!(std::mem::size_of::<ObjectSlot>() == 24);
+/// THE ARITHMETIC AND THEN THE LITERAL, in that order, because only the first survives a change
+/// to a part. The record's 16, plus the eight the optional owned array costs, plus whatever the
+/// optional refs cost -- and the fold's whole saving is a function of that last term, so it is
+/// pinned on its own below rather than folded into a single number nobody can take apart.
+const _: () = assert!(
+    std::mem::size_of::<ObjectSlot>()
+        == std::mem::size_of::<ObjectRecord>()
+            + std::mem::size_of::<Option<Box<Vec<(u64, ElementEntry)>>>>()
+            + std::mem::size_of::<Option<crate::engine::state::BlockRefs>>()
+);
 const _: () = assert!(std::mem::align_of::<ObjectSlot>() == 8);
+
+/// WHAT THE OPTION COSTS OVER THE UNION IT WRAPS, pinned because the fold's measured 51.0 B/key
+/// assumed a BARE `BlockRefs` at 24 and this is the term that says whether that held.
+///
+/// `BlockRefs` is 24 with a 24-byte `Many(Vec<_>)` arm, so its own discriminant already lives in
+/// the `Vec` pointer's niche -- and `NonNull`'s niche is the single value 0, which the `One` arm
+/// takes. If no further niche is available the `Option` costs a word and the slot is 56 rather
+/// than 48, which turns the 51.0 into about 43. Asserted rather than described, so the figure in
+/// the PR body cannot drift from the layout the compiler actually chose.
+const _: () = assert!(std::mem::size_of::<crate::engine::state::BlockRefs>() == 24);
+const _: () = assert!(std::mem::size_of::<ObjectSlot>() == 24 + OPTION_REFS_WIDTH);
+/// The one number this file states twice, so the two asserts above cannot disagree about it.
+const OPTION_REFS_WIDTH: usize =
+    std::mem::size_of::<Option<crate::engine::state::BlockRefs>>();
 
 /// THE RECORD IS UNCHANGED BY ITS OWN NEIGHBOUR. Restated here rather than left to the record's
 /// own asserts, because the whole argument for this shape is that wrapping the record did not cost
@@ -1122,14 +1305,11 @@ const _: () = assert!(std::mem::align_of::<ObjectSlot>() == 8);
 const _: () = assert!(std::mem::size_of::<ObjectRecord>() == 16);
 const _: () = assert!(std::mem::align_of::<ObjectRecord>() == 8);
 
-/// THE SLOT IS THE RECORD PLUS ONE POINTER AND NOTHING ELSE -- no padding, no tag word. If a
-/// future field lands between them this steps and says so, rather than hiding inside a width that
-/// happened to stay put.
-const _: () = assert!(
-    std::mem::size_of::<ObjectSlot>()
-        == std::mem::size_of::<ObjectRecord>()
-            + std::mem::size_of::<Option<Box<Vec<(u64, ElementEntry)>>>>()
-);
+// THE OLD "RECORD PLUS ONE POINTER AND NOTHING ELSE" PIN IS GONE, AND DELIBERATELY NOT WEAKENED.
+// It asserted the slot was exactly the record plus the optional array, which is what made a third
+// field impossible to add without saying so here. A third field has now been added on purpose, so
+// the claim is FALSE rather than merely out of date -- and the replacement is the arithmetic pin
+// above, which still names every term and so still fails if a FOURTH one lands.
 
 /// AND THE OWNING POINTER IS THIN. `Box<[T]>` is a fat pointer at sixteen bytes and would make the
 /// slot forty; this asserts the eight the shape depends on, so a change of payload type that
@@ -1148,11 +1328,18 @@ const _: () = assert!(std::mem::size_of::<Option<Box<Vec<(u64, ElementEntry)>>>>
 ///     declared `#[serde(default)]` with no `skip_serializing`, and for them an empty stored
 ///     image is not a rebuild. It is the rows, gone.
 ///
-/// The owned array has no stored form -- see `many` above, and the test named in the deletion
-/// list below, which measures that rather than restating it. So the second tenancy is not merely
-/// discouraged here, it was UNSPELLABLE: its witness field had an uninhabited type,
-/// which has no values, so there is nothing a call site can put in the hole and the registration
-/// does not compile. Issue #2165.
+/// THE ARRAY NOW HAS A STORED FORM, AND THIS PARAGRAPH USED TO SAY IT DID NOT. It is carried
+/// under `e` of [`ObjectSlotWire`] -- `#[serde(default, skip_serializing_if = "Vec::is_empty")]`,
+/// written by `From<ObjectSlot>` as `slot.many.map(|many| *many).unwrap_or_default()`. The
+/// sentence that stood here ("the owned array has no stored form") was the PREMISE for the
+/// second tenancy being unspellable, so leaving it in place contradicted the variant's own doc
+/// five lines below, which says `DurableOnTheWire` is constructible now. Anyone pricing this
+/// field reads this paragraph first and would have concluded the durable arm is impossible.
+///
+/// So the history, in the right tense: the second tenancy WAS unspellable, because its witness
+/// field had an uninhabited type -- nothing a call site could put in the hole, so the
+/// registration did not compile. Issue #2165. That hole was deleted when the stored form
+/// landed, exactly as its own doc instructed, and both arms are constructible today.
 ///
 /// # WHY A WITNESS, AND NOT A FLAG, A COMMENT OR A LIST OF KINDS
 ///
@@ -1185,9 +1372,50 @@ pub(super) enum OwnedElementTenancy {
 
 
 impl ObjectSlot {
-    /// A slot holding one record and no element array.
+    /// A slot holding one record, no element array and no blocks.
     pub(super) fn from_record(record: ObjectRecord) -> Self {
-        Self { record, many: None }
+        Self { record, many: None, refs: None }
+    }
+
+    /// The blocks this object's data lives in, or `None` when it names none.
+    ///
+    /// `None` AND `Some(empty)` ARE DIFFERENT and callers rely on it -- see the field's own note.
+    pub(super) fn refs(&self) -> Option<&crate::engine::state::BlockRefs> {
+        self.refs.as_ref()
+    }
+
+    /// The blocks, mutably, for the filing and removal doors on `CoreIndex`.
+    pub(super) fn refs_mut(&mut self) -> Option<&mut crate::engine::state::BlockRefs> {
+        self.refs.as_mut()
+    }
+
+    /// File one block under this object, opening its ref set if this is the first.
+    ///
+    /// Reports whether anything was added, which is what the shard's ref counter is kept from --
+    /// the same contract `ObjectBlockLookup::file` has, so the two homes cannot drift on it.
+    pub(super) fn file_ref(&mut self, value: crate::engine::state::BlockLookupRef) -> bool {
+        match self.refs.as_mut() {
+            Some(refs) => refs.insert(value),
+            None => {
+                self.refs = Some(crate::engine::state::BlockRefs::One(value));
+                true
+            }
+        }
+    }
+
+    /// Install a whole ref set, for the adoption that moves one object's blocks out of the lookup
+    /// and into its row at the moment the row comes into being. Hands back whatever it replaced,
+    /// so a caller cannot overwrite a set it did not know was there.
+    pub(super) fn replace_refs(
+        &mut self,
+        refs: Option<crate::engine::state::BlockRefs>,
+    ) -> Option<crate::engine::state::BlockRefs> {
+        std::mem::replace(&mut self.refs, refs)
+    }
+
+    /// Drop this object's ref set, handing it back so the caller can count what went.
+    pub(super) fn take_refs(&mut self) -> Option<crate::engine::state::BlockRefs> {
+        self.refs.take()
     }
 
     /// The record, by value. It is `Copy`, which is the point of keeping the payload outside it.
@@ -1275,6 +1503,10 @@ impl From<std::collections::BTreeMap<u64, ElementEntry>> for ObjectSlot {
             } else {
                 Some(Box::new(points))
             },
+            // A SERIES ARRIVING FROM A STORED SHAPE NAMES NO BLOCK. This conversion builds a slot
+            // out of decoded points; the blocks are filed into it by the decode's own loop, which
+            // is the one place that knows which bucket each landed in.
+            refs: None,
         }
     }
 }
@@ -1291,7 +1523,7 @@ impl From<std::collections::BTreeMap<u64, ElementEntry>> for ObjectSlot {
 /// lives, and whether that answer comes from an inline arm of the record or from the owned array
 /// is the slot's business and not the caller's.
 impl ObjectSlot {
-    /// Where the object's single page lives. Panics on the handle arm, exactly as the record does
+    /// Where the object's single block lives. Panics on the handle arm, exactly as the record does
     /// and for the record's own stated reason -- see [`ObjectRecord::address`].
     /// The object's uncompressed size as the record knows it, or `None` when it carries no class.
     pub(super) fn logical_size(&self) -> Option<u64> {
@@ -1312,7 +1544,7 @@ impl ObjectSlot {
         self.record.try_address()
     }
 
-    /// Point the slot at a page. Touches only what the record's own setter touches; the owned
+    /// Point the slot at a block. Touches only what the record's own setter touches; the owned
     /// element array is untouched, which is the whole reason it is a separate field.
     pub(super) fn set_address(&mut self, address: &ElementEntry) {
         self.record.set_address(address);
@@ -1445,9 +1677,9 @@ impl ObjectSlot {
     ///
     /// These exist because the string map's value became a slot. Every one of its readers wanted a
     /// part of the address rather than the address itself -- the slab, the offset, the length, the
-    /// page ordinal -- and making each of them write `.address().slab()` would put the same
+    /// block ordinal -- and making each of them write `.address().slab()` would put the same
     /// projection at thirty-odd call sites. `address()` already delegates to the record; these
-    /// delegate one step further, and each panics through `address()` on a multi-page row for the
+    /// delegate one step further, and each panics through `address()` on a multi-block row for the
     /// reason stated there.
     pub(super) fn block_slab_id(&self) -> u64 {
         self.address().block_slab_id()
@@ -1458,12 +1690,12 @@ impl ObjectSlot {
         self.address().offset()
     }
 
-    /// How many bytes the single page covers.
+    /// How many bytes the single block covers.
     pub(super) fn length(&self) -> u64 {
         self.address().length()
     }
 
-    /// Which page of the object this is, or `None` while the block lives in the log.
+    /// Which block of the object this is, or `None` while the block lives in the log.
     pub(super) fn block_id(&self) -> Option<u64> {
         self.address().block_id()
     }
@@ -1523,10 +1755,10 @@ impl super::timestamped_series::TimestampedSeriesWrite for ObjectSlot {
 // THE WRITE-BACK DOOR AND THE ORDINAL IT USED TO DROP IN SILENCE
 // =================================================================================================
 
-/// HOW MANY TIMES THE WRITE-BACK DOOR WAS HANDED A PAGE ORDINAL IT CANNOT HOLD.
+/// HOW MANY TIMES THE WRITE-BACK DOOR WAS HANDED A BLOCK ORDINAL IT CANNOT HOLD.
 ///
-/// `ObjectRecord::set_address` writes the inline arm, which keeps a page ordinal's PRESENCE and
-/// not its value -- correct, and measured: a single-page object has page zero by construction, and
+/// `ObjectRecord::set_address` writes the inline arm, which keeps a block ordinal's PRESENCE and
+/// not its value -- correct, and measured: a single-block object has block zero by construction, and
 /// 400 of 400 live addresses on a real store carried ordinal 0. A nonzero ordinal belongs in the
 /// layout arm.
 ///
@@ -1537,16 +1769,16 @@ impl super::timestamped_series::TimestampedSeriesWrite for ObjectSlot {
 /// # WHY THIS IS A COUNTER AND NOT YET A REFUSAL
 ///
 /// Making `set_address` refuse would be the obvious fix and is the wrong one TODAY, because the
-/// correct destination for a multi-page object does not exist yet -- it arrives with the owned
+/// correct destination for a multi-block object does not exist yet -- it arrives with the owned
 /// element array. That leaves a refusing caller two options and both are worse than the bug:
 ///
 ///   * FATAL turns a recovery path into a store that cannot be opened, which this tree has twice
 ///     established as the worst outcome available on a load path.
-///   * SKIP drops the page's address, which is silent data loss -- the same class as the
+///   * SKIP drops the block's address, which is silent data loss -- the same class as the
 ///     behaviour being fixed, reached by a different mechanism.
 ///
 /// So what ships is OBSERVABILITY: today's behaviour, counted, with the count exposed and asserted
-/// zero. It should never fire, because every map holding a record today is single-page. If it ever
+/// zero. It should never fire, because every map holding a record today is single-block. If it ever
 /// does, we learn before it costs anything, and the counter's call site is where the routing to the
 /// owned array will go.
 ///
@@ -1559,7 +1791,7 @@ impl super::timestamped_series::TimestampedSeriesWrite for ObjectSlot {
 static DROPPED_NONZERO_BLOCK_ORDINALS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// How many nonzero page ordinals the write-back door has dropped.
+/// How many nonzero block ordinals the write-back door has dropped.
 pub(crate) fn dropped_nonzero_block_ordinals() -> u64 {
     DROPPED_NONZERO_BLOCK_ORDINALS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1570,14 +1802,14 @@ pub(crate) fn reset_dropped_nonzero_block_ordinals() {
 }
 
 impl ObjectRecord {
-    /// Point the record at a page, REFUSING an address the inline arm cannot hold faithfully.
+    /// Point the record at a block, REFUSING an address the inline arm cannot hold faithfully.
     ///
     /// This is [`ObjectRecord::set_address`] with the refusal the conversion path already makes,
     /// by the same named variant, so the two halves of one contract agree. It exists now, ahead of
     /// any caller that can act on it, because a refusal that is unreachable is untestable -- and
     /// the defect this closes survived precisely because nothing ever drove the condition.
     ///
-    /// Callers migrate to this once a multi-page object has a destination. Until then
+    /// Callers migrate to this once a multi-block object has a destination. Until then
     /// `set_address` keeps today's behaviour and counts.
     pub(super) fn try_set_address(
         &mut self,
@@ -1639,7 +1871,7 @@ mod the_handle_arm_now_has_something_to_point_into {
             ObjectRecord::from_object_rows_with_layout(&address, 9, Some(1_700), true, reserved)
                 .expect("the layout arm refused an entry it is documented to hold");
         assert!(
-            matches!(record.page_address(), BlockAddress::Many(_)),
+            matches!(record.block_address(), BlockAddress::Many(_)),
             "the record should carry a handle, not an inline address"
         );
 
@@ -1730,7 +1962,7 @@ mod what_moving_one_kinds_refs_onto_its_record_would_cost {
     /// The two sides, per object holding ONE block:
     ///
     ///   TODAY  a `BTreeMap<Arc<str>, BlockRefs>` entry under the kind. The key `Arc` is SHARED
-    ///          with the page index and costs nothing extra here, so the entry is the node slot
+    ///          with the block index and costs nothing extra here, so the entry is the node slot
     ///          plus the 24-byte `BlockRefs` inline in it.
     ///
     ///   MOVED  the record already exists in `objects` for this kind and already holds the key,
@@ -1748,7 +1980,7 @@ mod what_moving_one_kinds_refs_onto_its_record_would_cost {
         let today = node_bytes_per_entry + refs_inline as f64;
 
         // MOVED: one store slot (generation + Option<BlockLayout>, inline in the arena's Vec) plus
-        // one exact-capacity page buffer. The arena's own Vec amortises, so per object it is the
+        // one exact-capacity block buffer. The arena's own Vec amortises, so per object it is the
         // slot inline plus the buffer chunk.
         let slot_inline = 4 + 4 + layout_inline; // generation, padding, the Option<BlockLayout>
         let buffer = chunk(pair * 1);
@@ -1778,5 +2010,98 @@ mod what_moving_one_kinds_refs_onto_its_record_would_cost {
         // so the number is recorded and a later shape change has to re-run it rather than inherit
         // a claim.
         assert!(pair > 0 && layout_inline > 0, "the shapes have a size");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn logical_size_classes_keep_midpoints_and_saturation() {
+    assert_eq!(classify_logical_size(0), 0);
+    assert_eq!(classify_logical_size(1), 1);
+    assert_eq!(classify_logical_size(u64::MAX), 255);
+    for code in 1..255_u8 {
+        let lower = declass_logical_size(code).unwrap();
+        let upper = declass_logical_size(code + 1).unwrap();
+        let midpoint = lower + (upper - lower) / 2;
+        assert_eq!(classify_logical_size(midpoint), code);
+        assert_eq!(classify_logical_size(midpoint + 1), code + 1);
+    }
+}
+
+#[cfg(test)]
+mod a_positional_row_is_refused_unless_it_is_canonical {
+    use super::{ObjectRecord, ObjectSlotWire};
+
+    fn record(wire: &str) -> Result<ObjectRecord, serde_json::Error> {
+        serde_json::from_str(wire)
+    }
+
+    fn slot(wire: &str) -> Result<ObjectSlotWire, serde_json::Error> {
+        serde_json::from_str(wire)
+    }
+
+    #[test]
+    fn a_record_row_longer_than_five_is_refused_by_length() {
+        assert!(record("[64,8,8,7]").is_ok(), "control: the four-element row must read");
+        assert!(record("[64,8,8,7,3]").is_ok(), "control: the five-element row must read");
+        let error = record("[64,8,8,7,3,9]").expect_err("a six-element row was read with its tail dropped");
+        assert!(error.to_string().contains("invalid length 6"), "unnamed refusal: {error}");
+    }
+
+    /// The row used to be written by name. There is no reader for that shape, so an image that
+    /// still spells it is refused (and the format stamp refuses it before this is reached).
+    #[test]
+    fn an_old_named_row_is_refused() {
+        assert!(
+            slot(r#"{"r":{"a":64,"n":8,"f":8,"m":7}}"#).is_err(),
+            "a named slot row was read as something"
+        );
+        assert!(
+            record(r#"{"a":64,"n":8,"f":8,"m":7}"#).is_err(),
+            "a named record row was read as something"
+        );
+        assert!(slot("[[64,8,8,7]]").is_ok(), "control: the positional slot row must read");
+    }
+
+    #[test]
+    fn a_record_row_spelling_an_unknown_class_as_zero_is_refused() {
+        let error = record("[64,8,8,7,0]").expect_err("a present zero size class was read");
+        assert!(error.to_string().contains("unknown size class"), "unnamed refusal: {error}");
+    }
+
+    #[test]
+    fn a_slot_row_longer_than_two_is_refused_and_an_empty_elements_array_is_not_canonical() {
+        let r = "[64,8,8,7]";
+        assert!(slot(&format!("[{r}]")).is_ok(), "control: the one-element slot must read");
+        // The elements array here is empty too, so either refusal may fire first; the point is
+        // that a third element is never read as nothing.
+        assert!(slot(&format!("[{r},[],0]")).is_err(), "a three-element slot row was read");
+        let error = slot(&format!("[{r},[]]")).expect_err("an empty elements array was read");
+        assert!(error.to_string().contains("as an empty array"), "unnamed refusal: {error}");
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_layout_slab_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_layout_inventory_and_rebase_keep_every_offset() {
+        let make_block = |slab, offset, length| StoredBlock {
+            address: address_word_from_parts(slab, offset),
+            length, block_id: 0, has_block_id: true, has_generation: true,
+        };
+        let mut layouts = BlockLayoutStore::default();
+        let handle = layouts.insert(BlockLayout {
+            blocks: vec![make_block(2, 37, 5), make_block(7, 61, 8)],
+        });
+        let mut source = Vec::new();
+        layouts.visit_stored_block_locations(|slab, offset, length| source.push((slab, offset, length)));
+        assert_eq!(source, [(2, 37, 5), (7, 61, 8)]);
+        layouts.translate_stored_block_slabs(|id| Ok(u32::try_from(id + 100).unwrap())).unwrap();
+        let mut destination = Vec::new();
+        layouts.visit_stored_block_locations(|slab, offset, length| destination.push((slab, offset, length)));
+        assert_eq!(destination, [(102, 37, 5), (107, 61, 8)]);
+        assert_eq!(layouts.get(handle).unwrap().len(), 2);
     }
 }

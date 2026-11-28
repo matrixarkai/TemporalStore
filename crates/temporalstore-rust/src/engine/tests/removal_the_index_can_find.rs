@@ -5,32 +5,32 @@
 //!
 //! # THE STATE THIS IS ABOUT
 //!
-//! Under `TS_CONTAINER_ONE_ENTRY_A_PAGE` a removal still appends a tombstone page, and that page
+//! Under `TS_CONTAINER_ONE_ENTRY_A_PAGE` a removal still appends a tombstone block, and that block
 //! still names the element in its payload -- step six established both. Then
 //! `mark_bucket_index_block_deleted_recording` goes looking for the entry to tombstone **by
-//! component**, and a page-named entry has none. Nothing is selected, nothing is filed, and the
-//! tombstone page ends up **unreachable from the index**.
+//! element name**, and a block-named entry has none. Nothing is selected, nothing is filed, and the
+//! tombstone block ends up **unreachable from the index**.
 //!
 //! Step six measured exactly that and recorded it as harmless: `1 live entry, 0 tombstoned`, with
-//! the pages still stating the removed member. It *was* harmless, because the durable map was the
-//! authority and the listing never consulted the pages.
+//! the blocks still stating the removed member. It *was* harmless, because the durable map was the
+//! authority and the listing never consulted the blocks.
 //!
 //! # WHY IT STOPS BEING HARMLESS NOW
 //!
-//! The listing today asks the ENTRIES which members exist and the page only what each one holds,
+//! The listing today asks the ENTRIES which members exist and the block only what each one holds,
 //! and it is written that way because an earlier attempt enumerated the payload instead and
 //! **resurrected a removed member**. Under the gate there are no per-element entries, so a gated
 //! listing has to enumerate the payload -- the direction that failed before. The thing that makes
-//! it safe is `container_membership::derive_membership`, which folds every page of an object by
+//! it safe is `container_membership::derive_membership`, which folds every block of an object by
 //! `append_position`, last writer wins, treating a value and a tombstone as the same kind of
 //! statement. That is the precedence a hand-rolled loop lacks, and it is why that function has no
 //! production callers yet: it was built for this step.
 //!
-//! But a fold can only fold what it is given, and it is given the pages THE INDEX NAMES.
+//! But a fold can only fold what it is given, and it is given the blocks THE INDEX NAMES.
 //!
 //! # UNREACHABLE IS WORSE THAN ABSENT, WHICH IS WHY IT IS ITS OWN TEST
 //!
-//! A tombstone page that does not exist and a tombstone page nothing points at produce the same
+//! A tombstone block that does not exist and a tombstone block nothing points at produce the same
 //! silence, and a reader cannot tell "no removal happened" from "a removal I cannot see". The
 //! second is worse, because the store did everything right -- the bytes are on disk, correct and
 //! decodable -- and the only broken thing is that no entry mentions them.
@@ -38,8 +38,8 @@
 //! # AND `is_complete()` CANNOT CATCH IT
 //!
 //! This is the part worth saying out loud rather than routing around. `DerivedMembership::is_complete`
-//! is false when a page could not be read, could not be decoded, was unframed, or held an item whose
-//! key would not render. **Every one of those is a page the fold TRIED.** An unreachable page is
+//! is false when a block could not be read, could not be decoded, was unframed, or held an item whose
+//! key would not render. **Every one of those is a block the fold TRIED.** An unreachable block is
 //! never tried, so nothing is counted, and the derivation reports itself complete while being wrong.
 //!
 //! So the completeness signal has a hole exactly where this defect lives, and the test asserts
@@ -96,40 +96,41 @@ fn write(engine: &TemporalEngine, command: Command) {
     assert!(response.status.ok, "write failed: {response:?}");
 }
 
-/// Every page address THE INDEX NAMES for this object, live entries and tombstoned alike, with the
+/// Every block address THE INDEX NAMES for this object, live entries and tombstoned alike, with the
 /// two counted separately so the shape of the index is visible and not merely its size.
 fn addresses_the_index_names(engine: &TemporalEngine) -> (Vec<ElementEntry>, usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut addresses = Vec::new();
-    let mut live = 0usize;
-    let mut tombstoned = 0usize;
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.model_id.as_str() != "set"
-                || &**named.at(bucket.routing_bucket, *handle) != KEY
-            {
-                continue;
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard 1 is loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut addresses = Vec::new();
+        let mut live = 0usize;
+        let mut tombstoned = 0usize;
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.model_id().as_str() != "set"
+                    || &**named.at(bucket.routing_bucket, *handle) != KEY
+                {
+                    continue;
+                }
+                if block.deleted() {
+                    tombstoned += 1;
+                } else {
+                    live += 1;
+                }
+                addresses.push(block.address.clone());
             }
-            if block.deleted {
-                tombstoned += 1;
-            } else {
-                live += 1;
-            }
-            addresses.push(block.address.clone());
         }
-    }
-    (addresses, live, tombstoned)
+        (addresses, live, tombstoned)
+    })
 }
 
-/// The live components the PAGES THE INDEX NAMES state, read off the bytes directly.
+/// The live element names the BLOCKS THE INDEX NAMES state, read off the bytes directly.
 ///
 /// This is the middle step of the arm: it establishes that the two sources disagree BEFORE any
 /// reader is consulted. Without it this would be an agreement test, and a presence-only guard
 /// cannot see a resurrection -- a listing with a working source-proof and a working negative
 /// control still served a removed member earlier in this campaign.
-fn components_the_named_blocks_state(engine: &TemporalEngine) -> BTreeSet<String> {
+fn element_names_the_named_blocks_state(engine: &TemporalEngine) -> BTreeSet<String> {
     let (addresses, _, _) = addresses_the_index_names(engine);
     let mut stated = BTreeSet::new();
     for address in &addresses {
@@ -144,10 +145,10 @@ fn components_the_named_blocks_state(engine: &TemporalEngine) -> BTreeSet<String
                 if item.deleted {
                     continue;
                 }
-                if let Some(component) =
-                    crate::engine::container_blocks::component_from_element_key(spelling, &item.key)
+                if let Some(element_name) =
+                    crate::engine::container_blocks::element_name_from_element_key(spelling, &item.key)
                 {
-                    stated.insert(component);
+                    stated.insert(element_name);
                 }
             }
         }
@@ -155,7 +156,7 @@ fn components_the_named_blocks_state(engine: &TemporalEngine) -> BTreeSet<String
     stated
 }
 
-/// rust-internal: a gated removal must leave a tombstone page the index actually names
+/// rust-internal: a gated removal must leave a tombstone block the index actually names
 #[test]
 fn a_gated_removal_leaves_a_tombstone_block_the_index_can_reach() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -172,8 +173,8 @@ fn a_gated_removal_leaves_a_tombstone_block_the_index_can_reach() {
         );
     }
 
-    // FOLD FIRST, so the survivors share a page. Before a fold each member owns its own page, so
-    // removing one takes its page with it and there is nothing left to disagree -- the fixture
+    // FOLD FIRST, so the survivors share a block. Before a fold each member owns its own block, so
+    // removing one takes its block with it and there is nothing left to disagree -- the fixture
     // would pass for the wrong reason.
     engine
         .compact_shard_blocks(1)
@@ -181,7 +182,7 @@ fn a_gated_removal_leaves_a_tombstone_block_the_index_can_reach() {
 
     let (_, live_before, tombstoned_before) = addresses_the_index_names(&engine);
     let victim = member_bytes(7);
-    let victim_component = hex::encode(&victim);
+    let victim_element_name = hex::encode(&victim);
 
     // 1. REMOVE THROUGH THE REAL SURFACE, not by reaching into the index.
     write(
@@ -194,11 +195,11 @@ fn a_gated_removal_leaves_a_tombstone_block_the_index_can_reach() {
 
     let (addresses, live_after, tombstoned_after) = addresses_the_index_names(&engine);
 
-    // 2. THE PAGES THE INDEX NAMES STILL STATE THE MEMBER -- the disagreement, observed.
-    let stated = components_the_named_blocks_state(&engine);
+    // 2. THE BLOCKS THE INDEX NAMES STILL STATE THE MEMBER -- the disagreement, observed.
+    let stated = element_names_the_named_blocks_state(&engine);
 
-    // 3. WHAT A FOLD OF THOSE PAGES CONCLUDES. `derive_membership` owns the ordering and the
-    //    precedence; it is handed exactly the pages the index names, which is the whole question.
+    // 3. WHAT A FOLD OF THOSE BLOCKS CONCLUDES. `derive_membership` owns the ordering and the
+    //    precedence; it is handed exactly the blocks the index names, which is the whole question.
     let store = &engine.block_store;
     let derived = crate::engine::container_membership::derive_membership(
         "set",
@@ -211,9 +212,9 @@ fn a_gated_removal_leaves_a_tombstone_block_the_index_can_reach() {
     println!("  entries after:  {live_after} live, {tombstoned_after} tombstoned");
     println!("  addresses the index names: {}", addresses.len());
     println!(
-        "  pages those addresses state {} live component(s); victim still stated: {}",
+        "  blocks those addresses state {} live element_name(s); victim still stated: {}",
         stated.len(),
-        stated.contains(&victim_component)
+        stated.contains(&victim_element_name)
     );
     println!(
         "  derived from them: {} live, {} removed, blocks_read={}, complete={}",
@@ -230,23 +231,23 @@ fn a_gated_removal_leaves_a_tombstone_block_the_index_can_reach() {
     );
     assert!(
         !addresses.is_empty(),
-        "the index names no page at all for this object, so the fold below is handed nothing and \
+        "the index names no block at all for this object, so the fold below is handed nothing and \
          its answer would be empty for a reason that has nothing to do with the removal"
     );
     assert!(
         derived.blocks_read > 0,
-        "the fold read no page, so its conclusion is about nothing"
+        "the fold read no block, so its conclusion is about nothing"
     );
 
     // ---- THE HOLE IN THE COMPLETENESS SIGNAL, asserted rather than mentioned ----
-    // `is_complete` is false for a page that was READ and failed. An unreachable page is never
+    // `is_complete` is false for a block that was READ and failed. An unreachable block is never
     // read, so nothing is counted and this stays true even when the answer below is wrong. The
     // assertion is here so the hole is a recorded property and not a remark.
     assert!(
         derived.is_complete(),
         "this derivation reports itself INCOMPLETE ({} read failures, {} undecodable, {} unframed, \
          {} unrenderable). That is a different defect from the one under test: the point here is \
-         that an unreachable page leaves completeness UNDISTURBED",
+         that an unreachable block leaves completeness UNDISTURBED",
         derived.read_failures,
         derived.undecodable,
         derived.unframed,
@@ -255,19 +256,19 @@ fn a_gated_removal_leaves_a_tombstone_block_the_index_can_reach() {
 
     // ---- THE PROPERTY UNDER TEST ----
     assert!(
-        !derived.live.contains_key(&victim_component),
-        "A MEMBERSHIP FOLDED FROM THE PAGES THE INDEX NAMES STILL HOLDS THE REMOVED MEMBER.\n\
-         The removal appended a tombstone page that names the element, but \
-         `mark_bucket_index_block_deleted_recording` selects the entry to tombstone BY COMPONENT \
-         and a page-named entry has none -- so nothing was filed and the tombstone page is \
+        !derived.live.contains_key(&victim_element_name),
+        "A MEMBERSHIP FOLDED FROM THE BLOCKS THE INDEX NAMES STILL HOLDS THE REMOVED MEMBER.\n\
+         The removal appended a tombstone block that names the element, but \
+         `mark_bucket_index_block_deleted_recording` selects the entry to tombstone BY ELEMENT NAME \
+         and a block-named entry has none -- so nothing was filed and the tombstone block is \
          UNREACHABLE from the index ({live_after} live / {tombstoned_after} tombstoned entries, \
-         {} address(es) named). The fold calls itself COMPLETE because an unreachable page is \
+         {} address(es) named). The fold calls itself COMPLETE because an unreachable block is \
          never read and therefore never counted as a failure.",
         addresses.len()
     );
     assert!(
-        derived.removed.contains(&victim_component),
-        "the fold does not name the victim as removed either, so the pages the index reaches say \
+        derived.removed.contains(&victim_element_name),
+        "the fold does not name the victim as removed either, so the blocks the index reaches say \
          nothing about it at all -- which is the silence a reader cannot tell from 'no removal'"
     );
 }

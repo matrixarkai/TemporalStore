@@ -17,7 +17,7 @@
 //! of those established results carried up to mx#1934's own fixture and sizes.
 //!
 //! REPRODUCED FIRST, BIT FOR BIT. Every figure mx#1934 published reproduces on this tree:
-//! 377,824 -> 1,897,824 live-page entries for the all-pending round (5.023x), 609,052 ->
+//! 377,824 -> 1,897,824 live-block entries for the all-pending round (5.023x), 609,052 ->
 //! 2,849,052 for the fixed-pending round (4.678x), and 304.526 -> 1,424.526 entries per record of
 //! work retired. Nothing below disputes a number it reported.
 //!
@@ -25,7 +25,9 @@
 //! buckets were REAL. In that fixture the round never dumps, so nothing is ever retired and every
 //! bucket in the store genuinely is dirty -- the round was reporting the truth, not failing to
 //! distinguish anything. The fixture seeds in batches of 500, so 20,000 records make FORTY log
-//! sequences; `min_undumped_wal_records` is 1,000, which is also the production default; 40 <
+//! sequences; `min_undumped_wal_records` is 1,000 in this fixture -- the value the shipped default
+//! used to carry, and no longer does, because the record trigger now ships off
+//! (`WAL_DUMP_RECORD_TRIGGER_OFF`) and the gate decides on undumped BYTES; 40 <
 //! 1,000 delays the dump on every round for ever, `selected_dump_buckets` is empty every round,
 //! `clear_dumped_bucket_dirty_state` is never reached, and the dirty set is drained ZERO times in
 //! the life of the store. Asserted at mx#1934's own size by
@@ -46,7 +48,7 @@
 //!
 //! SO WHAT IS THE DEFECT? THE ROUND'S COST NEVER CONSULTS ANY OF IT. With the dump firing and the
 //! dirty set drained to EMPTY -- no pending work of any kind, nothing to dump, nothing to retire
-//! -- a round still walks the whole live page set. This is `an_idle_round_still_walks_the_live_block_set`
+//! -- a round still walks the whole live block set. This is `an_idle_round_still_walks_the_live_block_set`
 //! carried to the two sizes above the 100,000-record line, where it can be scaled rather than
 //! stated, and set beside a fixed backlog so the two terms can be separated:
 //!
@@ -60,7 +62,7 @@
 //!                                                          RECORD OF WORK
 //! ```
 //!
-//! A round with NOTHING TO DO costs 2,889,724 live-page entries at 100,000 records and 569,724 at
+//! A round with NOTHING TO DO costs 2,889,724 live-block entries at 100,000 records and 569,724 at
 //! 20,000: 5.072x for a store 5x larger, and 81% of what the 2,000-record round costs. That figure
 //! divided by the work retired is not large, it is UNDEFINED -- the work retired is zero. Per
 //! record of WORK retired the backlog's own marginal cost goes 92.656 -> 332.656, 3.590x, because
@@ -99,25 +101,25 @@
 //!
 //! WHAT WAS PRICED AND DECLINED. Scoping `bucket_storage_summaries` to the dirty bucket set is the
 //! obvious change and would take 2,889,724 entries off the empty round at 100,000 records. It is
-//! declined here because it is not provably exact. The walk credits each page to
+//! declined here because it is not provably exact. The walk credits each block to
 //! `entry.address.routing_bucket()` with a hash fallback over the SHARD'S range, while
-//! `upsert_bucket_index_block_inner` files that same page under a fallback over `0..u32::MAX`, so
-//! a page whose address carries no explicit routing bucket can be filed under one bucket and
+//! `upsert_bucket_index_block_inner` files that same block under a fallback over `0..u32::MAX`, so
+//! a block whose address carries no explicit routing bucket can be filed under one bucket and
 //! summarised under another. A walk scoped to the dirty buckets would then miss it, which is the
-//! losing direction. Measured on this fixture the branch does not fire -- zero unrouted pages and
-//! zero misfiled pages at both sizes -- but "does not fire on this fixture" is not the same
+//! losing direction. Measured on this fixture the branch does not fire -- zero unrouted blocks and
+//! zero misfiled blocks at both sizes -- but "does not fire on this fixture" is not the same
 //! statement as "cannot fire", and the shortfall is the whole argument.
 //!
 //! SUM THE INTEGRAL. The floor is the term that matters, because it is paid whether or not
 //! anything happened. A store grown to N records with one round every `k` records pays about
-//! `28.9 N^2 / 2k` live-page entries in floor alone -- 1.445e12 at a million records with a round
+//! `28.9 N^2 / 2k` live-block entries in floor alone -- 1.445e12 at a million records with a round
 //! every 10,000 -- and every one of those rounds truthfully reports zero dirty buckets.
 //!
 //! CRASH AND RESTART. The dirty set is in memory only and is EMPTY after a restart: 2,000 dirty
 //! objects become 0. That is safe for data and is asserted to be -- every sampled record is still
 //! readable after the restart, after a round that dumped nothing, and after a second restart --
 //! because durability is anchored on the persisted bucket index and the log, not on the dirty set.
-//! `load_shard_with` clears every bucket and page dirty flag on load and
+//! `load_shard_with` clears every bucket and block dirty flag on load and
 //! `refresh_bucket_runtime_flags` recomputes `bucket.dirty` from the empty set, which is the
 //! clear-dirty-on-load contract. What a restart DOES take away is dump SELECTION: the round after
 //! a restart selects no bucket to dump even though the log still counts those writes as undumped.
@@ -140,8 +142,15 @@ const FIXED_PENDING: usize = 2_000;
 /// log threshold counts SEQUENCES, and a batch is one sequence.
 const SEED_BATCH: usize = 500;
 
-/// `default_storage_manager_min_undumped_wal_records()`, which is also what mx#1934's fixture
-/// asked for. Held here as a constant so the arithmetic against `SEED_BATCH` is visible.
+/// What mx#1934's fixture asked for, which is also what
+/// `default_storage_manager_min_undumped_wal_records()` used to return.
+///
+/// IT NO LONGER RETURNS IT. The record trigger ships off (`WAL_DUMP_RECORD_TRIGGER_OFF`) and the
+/// shipped gate decides on undumped bytes, so this is a LITERAL this fixture pins in order to
+/// reproduce mx#1934's regime -- not a mirror of a live default. Reproducing that regime is the
+/// whole point of the arm that uses it, so the value stays put; what changed is that it is no
+/// longer also a statement about what a server ships with. Held here as a constant so the
+/// arithmetic against `SEED_BATCH` is visible.
 const PUBLISHED_MIN_UNDUMPED_WAL_RECORDS: u64 = 1_000;
 
 /// The threshold the control arm uses instead, so the dump actually fires. The ONLY setting that
@@ -214,7 +223,7 @@ fn seed(engine: &TemporalEngine, from: usize, count: usize) -> Vec<String> {
             assert!(
                 after > before,
                 "the fixture asked for a slab roll and got none ({before} -> {after}), so the \
-                 store is one slab and compaction and page reclaim have no choice to make"
+                 store is one slab and compaction and block reclaim have no choice to make"
             );
         }
     }
@@ -251,23 +260,24 @@ fn round_request(min_undumped_wal_records: u64) -> StorageManagerCycleRequest {
 
 /// How many dirty objects the shard is holding, and in how many buckets.
 fn dirty_state(engine: &TemporalEngine) -> (usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1");
-    (
-        shard.dirty_objects.len(),
-        shard.dirty_objects.bucket_ids().count(),
-    )
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard 1");
+        (
+            shard.dirty_objects.len(),
+            shard.dirty_objects.bucket_ids().count(),
+        )
+    })
 }
 
 /// The buckets the engine says are dirty, read from the dirty index itself.
 fn dirty_bucket_set(engine: &TemporalEngine) -> BTreeSet<u32> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    shards
-        .get(&1)
-        .expect("shard 1")
-        .dirty_objects
-        .bucket_ids()
-        .collect()
+    engine.shards.with_state(1, |shard_state| {
+        shard_state
+            .expect("shard 1")
+            .dirty_objects
+            .bucket_ids()
+            .collect()
+    })
 }
 
 /// The shard's own routing range, which is what the witness below has to hash with.
@@ -384,7 +394,7 @@ fn measure(records: usize, backlog: usize) -> RoundCost {
     // zero, and every row below would be the first wearing the second's clothes.
     assert!(
         whole_call_entries > 0,
-        "{records} records / {backlog} backlog: the round materialised no live-page entry at all"
+        "{records} records / {backlog} backlog: the round materialised no live-block entry at all"
     );
     let slabs = report.plan.live_block_slab_ids.len();
     println!(
@@ -443,8 +453,19 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
     std::thread::sleep(std::time::Duration::from_millis(30));
     let drained_before = drained_total();
     let mut last = None;
-    for _ in 0..3 {
-        let (report, _) = one_round(&engine, PUBLISHED_MIN_UNDUMPED_WAL_RECORDS);
+    for round_index in 0..3 {
+        let ((report, _), captures) =
+            crate::engine::storage_lifecycle_methods::with_dirty_plan_captures(|| {
+                one_round(&engine, PUBLISHED_MIN_UNDUMPED_WAL_RECORDS)
+            });
+        emit_dirty_plan_captures(&format!("published-round-{round_index}"), &captures, &report);
+        assert!(
+            report.completed && report.errors.is_empty(),
+            "round {round_index} did not complete: errors={:?}, stages={:?}, install_roll_forward={:?}",
+            report.errors,
+            report.stage_boundary_order,
+            report.lifecycle_report.as_ref().map(|report| &report.install_roll_forward_reports),
+        );
         assert!(
             report.plan.selected_dump_buckets.is_empty(),
             "the published settings selected {} buckets to dump. This whole test rests on the \
@@ -478,6 +499,28 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
         "every one of the {RECORDS} seeded records should still be dirty under the published \
          settings, and {published_objects} are"
     );
+    if published.pressure_signals.dirty_bucket_count != published_buckets {
+        let (node_count, flagged, cached) = engine.shards.with_state(1, |state| {
+            let nodes = &state.expect("fixture shard").bucket_index.bucket_map;
+            (
+                nodes.len(),
+                nodes.values().filter(|node| node.dirty()).count(),
+                nodes.dirty_buckets().len(),
+            )
+        });
+        let plan_summaries = published.plan.bucket_summaries.as_ref();
+        eprintln!(
+            "dirty report mismatch: plan_dirty={}, plan_summaries={:?}, plan_dirty_summaries={:?}, \
+             after_node_count={}, after_flagged={}, after_cached={}, install_roll_forward={:?}",
+            published.plan.dirty_buckets.len(),
+            plan_summaries.map(Vec::len),
+            plan_summaries.map(|summaries| summaries.iter().filter(|row| row.dirty_object_count > 0).count()),
+            node_count,
+            flagged,
+            cached,
+            published.lifecycle_report.as_ref().map(|report| &report.install_roll_forward_reports),
+        );
+    }
     assert_eq!(
         published.pressure_signals.dirty_bucket_count, published_buckets,
         "the round reported {} dirty buckets and the shard is holding {published_buckets}. The \
@@ -491,7 +534,16 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
     seed(&control, 0, RECORDS);
     std::thread::sleep(std::time::Duration::from_millis(30));
     let control_drained_before = drained_total();
-    let (control_report, _) = one_round(&control, DUMPING_MIN_UNDUMPED_WAL_RECORDS);
+    let ((control_report, _), captures) =
+        crate::engine::storage_lifecycle_methods::with_dirty_plan_captures(|| {
+            one_round(&control, DUMPING_MIN_UNDUMPED_WAL_RECORDS)
+        });
+    emit_dirty_plan_captures("dumping-control", &captures, &control_report);
+    assert!(
+        control_report.completed && control_report.errors.is_empty(),
+        "dump control round did not complete: {:?}",
+        control_report.errors,
+    );
     let control_drained = drained_total() - control_drained_before;
     let (control_objects, control_buckets) = dirty_state(&control);
     println!(
@@ -511,6 +563,73 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
         "the control arm left {control_objects} dirty objects behind. The point of the arm is \
          that the SAME store, with only the dump threshold moved, retires everything"
     );
+}
+
+// Full ID vectors are captured under one owner read; comparisons and bounded output happen here.
+// Every planner invocation in the scoped round is numbered, so a later lifecycle plan cannot be
+// mistaken for the initial plan whose pressure snapshot the cycle returns.
+fn emit_dirty_plan_captures(
+    label: &str,
+    captures: &[crate::engine::storage_lifecycle_methods::DirtyPlanCapture],
+    report: &StorageManagerCycleReport,
+) {
+    assert!(!captures.is_empty(), "the real round must reach the instrumented planner");
+    eprintln!(
+        "dirty-plan {label}: captures={}, report_dirty={}, plan_dirty={}, selected={}, summaries={:?}",
+        captures.len(), report.pressure_signals.dirty_bucket_count,
+        report.plan.dirty_buckets.len(), report.plan.selected_dump_buckets.len(),
+        report.plan.bucket_summaries.as_ref().map(Vec::len),
+    );
+    for (index, capture) in captures.iter().enumerate() {
+        assert_eq!(capture.shard_id, 1, "this fixture observes only its own shard");
+        eprintln!(
+            "dirty-plan {label}/{index}: nodes={}, logical_objects={}, C={}, F={}, K={}, D={}",
+            capture.node_count, capture.logical_object_count, capture.claim_ids.len(),
+            capture.flagged_ids.len(), capture.cached_ids.len(), capture.logical_ids.len(),
+        );
+        let mut sets = vec![
+            ("C", capture.claim_ids.iter().copied().collect::<BTreeSet<_>>()),
+            ("F", capture.flagged_ids.iter().copied().collect()),
+            ("K", capture.cached_ids.iter().copied().collect()),
+            ("D", capture.logical_ids.iter().copied().collect()),
+        ];
+        if let Some(ids) = &capture.summary_ids {
+            sets.push(("S", ids.iter().copied().collect()));
+            sets.push(("CxS", capture.claim_summary_intersection_ids.as_ref()
+                .expect("the measured summary candidates have a captured intersection")
+                .iter().copied().collect()));
+        } else {
+            eprintln!("dirty-plan {label}/{index}: S=unmeasured, CxS=unmeasured");
+        }
+        sets.push(("ranked", capture.ranked_ids.as_ref().expect("ranking completed")
+            .iter().copied().collect()));
+        eprintln!("dirty-plan {label}/{index}: ranking populations={:?}",
+            sets.iter().map(|(name, ids)| (*name, ids.len())).collect::<Vec<_>>());
+        for (left, right) in [(0, 1), (1, 2), (0, 2), (0, 3)] {
+            let only_left = sets[left].1.difference(&sets[right].1).copied().collect::<Vec<_>>();
+            let only_right = sets[right].1.difference(&sets[left].1).copied().collect::<Vec<_>>();
+            eprintln!(
+                "dirty-plan {label}/{index}: {}-{}={} sample={:?}; {}-{}={} sample={:?}",
+                sets[left].0, sets[right].0, only_left.len(),
+                only_left.iter().take(16).copied().collect::<Vec<_>>(),
+                sets[right].0, sets[left].0, only_right.len(),
+                only_right.iter().take(16).copied().collect::<Vec<_>>(),
+            );
+        }
+        if capture.summary_ids.is_some() {
+            for (left, right) in [(0, 4), (3, 4), (5, 6)] {
+                let only_left = sets[left].1.difference(&sets[right].1).copied().collect::<Vec<_>>();
+                let only_right = sets[right].1.difference(&sets[left].1).copied().collect::<Vec<_>>();
+                eprintln!(
+                    "dirty-plan {label}/{index}: {}-{}={} sample={:?}; {}-{}={} sample={:?}",
+                    sets[left].0, sets[right].0, only_left.len(),
+                    only_left.iter().take(16).copied().collect::<Vec<_>>(),
+                    sets[right].0, sets[left].0, only_right.len(),
+                    only_right.iter().take(16).copied().collect::<Vec<_>>(),
+                );
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -638,7 +757,7 @@ fn the_set_of_buckets_the_round_acts_on_equals_a_witness_built_outside_the_engin
 /// Two backlogs -- NOTHING pending, and a fixed 2,000 records pending -- at two store sizes five
 /// times apart, with the dump firing so the backlog in each arm is the one the fixture asked for.
 ///
-/// The empty-backlog arm is the finding. It retires zero records and walks 2,889,724 live-page
+/// The empty-backlog arm is the finding. It retires zero records and walks 2,889,724 live-block
 /// entries at 100,000 records. Per record of work retired that is not a large number, it is
 /// undefined; per record of STORE it is 28.9 and it is the same 28.9 at a fifth of the size.
 ///
@@ -812,7 +931,7 @@ fn a_round_with_an_empty_backlog_still_costs_the_whole_store() {
 /// A dirty set that empties on restart is either safe -- everything is rebuilt -- or a silent loss,
 /// and which one it is cannot be argued from the fact that it empties. It is safe here, because
 /// durability is anchored on the persisted bucket index and the log rather than on the dirty set:
-/// `load_shard_with` clears every bucket and page dirty flag on load and
+/// `load_shard_with` clears every bucket and block dirty flag on load and
 /// `refresh_bucket_runtime_flags` recomputes `bucket.dirty` from the (empty) set, which is the
 /// clear-dirty-on-load contract. Asserted by reading the records back, after the restart, after a
 /// round that dumped nothing, and after a SECOND restart -- because a fix that preserves data for
@@ -938,7 +1057,7 @@ fn a_restart_empties_the_dirty_set_and_no_record_is_lost() {
 ///
 /// So the span is widened to start BEFORE the round, where a real whole-store quantity can be put
 /// inside it that no stage row can see: a `bucket_storage_summaries` call made just before the
-/// round materialises the entire live page set, is charged to the process-wide counter, and is
+/// round materialises the entire live block set, is charged to the process-wide counter, and is
 /// charged to no stage because the stage accumulators are cleared when the round starts. Two
 /// rounds, identical but for that plant, and the residual has to move by exactly the plant.
 #[test]
@@ -983,7 +1102,7 @@ fn the_residual_outside_the_round_stage_rows_recovers_a_planted_whole_store_walk
     assert!(
         planted as usize > RECORDS / 2,
         "the plant walked {planted} entries on an {RECORDS}-record store. It is supposed to be \
-         the whole live page set; something this small means the engine walked something else and \
+         the whole live block set; something this small means the engine walked something else and \
          the recovery below is about the wrong quantity"
     );
     assert_eq!(
@@ -999,4 +1118,180 @@ fn the_residual_outside_the_round_stage_rows_recovers_a_planted_whole_store_walk
          {control_residual} to {planted_residual}. A residual that does not move by exactly what \
          is put in front of it is not measuring what is outside the stage rows"
     );
+}
+
+#[test]
+fn a_full_no_dump_cycle_names_the_first_owner_claim_transition() {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    #[derive(Debug)]
+    struct OwnerRow {
+        dirty: bool,
+        deleted: bool,
+        generation: u64,
+        wal: u64,
+        index: u64,
+        deleted_ids: BTreeSet<u64>,
+        blocks: usize,
+    }
+    struct Snapshot {
+        round: usize,
+        boundary: &'static str,
+        same_owner: bool,
+        applied_wal: Option<u64>,
+        checkpoint_wal: Option<u64>,
+        logical: BTreeSet<u32>,
+        claims: BTreeSet<u32>,
+        flags: BTreeSet<u32>,
+        cache: BTreeSet<u32>,
+        rows: BTreeMap<u32, OwnerRow>,
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = round_engine(dir.path());
+    seed(&engine, 0, SMALL);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let initial_owner = engine.shards.handle(1).expect("seeded owner");
+    let snapshots = Rc::new(RefCell::new(Vec::<Snapshot>::new()));
+    let round = Rc::new(Cell::new(0usize));
+    let recorded = Rc::clone(&snapshots);
+    let observed_round = Rc::clone(&round);
+    let drained_before = drained_total();
+    let reports = crate::engine::storage_manager_cycle::with_owner_stage_observer(
+        move |engine, shard_id, boundary| {
+            let current = engine.shards.handle(shard_id).expect("cycle owner disappeared");
+            let same_owner = initial_owner.same_incarnation(&current);
+            let snapshot = current.with_read(|state| {
+                let state = state.expect("cycle owner retired");
+                let (claims, _) = crate::engine::storage_reporting::dirty_bucket_claims_with_summary_state(state);
+                let nodes = &state.bucket_index.bucket_map;
+                Snapshot {
+                    round: observed_round.get(),
+                    boundary,
+                    same_owner,
+                    applied_wal: state.applied_wal_sequence,
+                    checkpoint_wal: state.checkpoint_wal_sequence(),
+                    logical: state.dirty_objects.bucket_ids().collect(),
+                    claims: claims.into_keys().collect(),
+                    flags: nodes.iter().filter_map(|(&id, node)| node.dirty().then_some(id)).collect(),
+                    cache: nodes.dirty_buckets().clone(),
+                    rows: nodes.iter().map(|(&id, node)| (id, OwnerRow {
+                        dirty: node.dirty(),
+                        deleted: node.deleted(),
+                        generation: node.dirty_generation,
+                        wal: node.first_dirty_wal_sequence,
+                        index: node.first_dirty_index_log_sequence,
+                        deleted_ids: node.deleted_object_index.iter().copied().collect(),
+                        blocks: node.block_index.len(),
+                    })).collect(),
+                }
+            });
+            recorded.borrow_mut().push(snapshot);
+        },
+        || {
+            (0..3).map(|index| {
+                round.set(index);
+                engine.run_storage_manager_cycle(round_request(PUBLISHED_MIN_UNDUMPED_WAL_RECORDS))
+            }).collect::<Vec<_>>()
+        },
+    );
+
+    let snapshots = snapshots.borrow();
+    let expected_boundaries = [
+        "before_initial_plan", "after_initial_plan", "after_prepare",
+        "after_materialize_before_lifecycle", "after_reclaim_wal", "after_expire",
+        "after_evict", "after_reclaim_page", "after_install_prune_before_catalog",
+        "after_catalog_before_index_gc_report", "after_index_gc", "after_merged_policy",
+        "after_compact", "after_reap_metrics", "before_return",
+    ];
+    assert_eq!(snapshots.len(), 3 * expected_boundaries.len(), "all real cycle hooks must run");
+    for index in 0..3 {
+        assert_eq!(
+            snapshots.iter().filter(|snapshot| snapshot.round == index)
+                .map(|snapshot| snapshot.boundary).collect::<Vec<_>>(),
+            expected_boundaries.to_vec(),
+            "round {index} did not traverse the exact actual-work boundaries",
+        );
+    }
+    let mut first_membership_loss = None;
+    let mut first_debt_loss = None;
+    for (position, snapshot) in snapshots.iter().enumerate() {
+        let missing: Vec<_> = snapshot.logical.difference(&snapshot.flags).copied().collect();
+        eprintln!(
+            "owner-boundary round={} boundary={} same_owner={} nodes={} logical={} C={} F={} K={} applied={:?} checkpoint={:?} missing={} sample={:?}",
+            snapshot.round, snapshot.boundary, snapshot.same_owner, snapshot.rows.len(),
+            snapshot.logical.len(), snapshot.claims.len(), snapshot.flags.len(), snapshot.cache.len(),
+            snapshot.applied_wal, snapshot.checkpoint_wal, missing.len(),
+            missing.iter().take(16).collect::<Vec<_>>(),
+        );
+        if !snapshot.same_owner || !missing.is_empty()
+            || snapshot.claims != snapshot.flags || snapshot.cache != snapshot.flags
+        {
+            first_membership_loss.get_or_insert((snapshot.round, snapshot.boundary));
+        }
+        let Some(previous) = position.checked_sub(1).map(|index| &snapshots[index]) else { continue; };
+        let mut lost_dirty = Vec::new();
+        let mut lost_wal = Vec::new();
+        let mut lost_index = Vec::new();
+        let mut lost_generation = Vec::new();
+        let mut lost_deleted_ids = Vec::new();
+        for (&id, old) in &previous.rows {
+            let next = snapshot.rows.get(&id);
+            if old.dirty && next.is_none_or(|node| !node.dirty) { lost_dirty.push(id); }
+            if snapshot.logical.contains(&id) {
+                if old.wal > 0 && next.is_none_or(|node| node.wal == 0 || node.wal > old.wal) { lost_wal.push(id); }
+                if old.index > 0 && next.is_none_or(|node| node.index == 0 || node.index > old.index) { lost_index.push(id); }
+                if next.is_none_or(|node| node.generation < old.generation) { lost_generation.push(id); }
+            }
+            for object in &old.deleted_ids {
+                if next.is_none_or(|node| !node.deleted_ids.contains(object)) {
+                    lost_deleted_ids.push((id, *object));
+                }
+            }
+        }
+        if !lost_wal.is_empty() || !lost_index.is_empty() || !lost_deleted_ids.is_empty() {
+            first_debt_loss.get_or_insert((snapshot.round, snapshot.boundary));
+        }
+        if !lost_dirty.is_empty() || !lost_wal.is_empty() || !lost_index.is_empty()
+            || !lost_generation.is_empty() || !lost_deleted_ids.is_empty()
+        {
+            eprintln!(
+                "owner-transition {}:{} -> {}:{} lost_dirty={} lost_wal={} lost_index={} regressed_generation={} lost_deleted_ids={} samples={:?}/{:?}/{:?}/{:?}/{:?}",
+                previous.round, previous.boundary, snapshot.round, snapshot.boundary,
+                lost_dirty.len(), lost_wal.len(), lost_index.len(), lost_generation.len(), lost_deleted_ids.len(),
+                lost_dirty.iter().take(16).collect::<Vec<_>>(), lost_wal.iter().take(16).collect::<Vec<_>>(),
+                lost_index.iter().take(16).collect::<Vec<_>>(), lost_generation.iter().take(16).collect::<Vec<_>>(),
+                lost_deleted_ids.iter().take(16).collect::<Vec<_>>(),
+            );
+            for id in lost_dirty.iter().chain(&lost_wal).chain(&lost_index).chain(&lost_generation)
+                .copied().collect::<BTreeSet<_>>().iter().take(16)
+            {
+                eprintln!("owner-row {id}: before={:?} after={:?}", previous.rows.get(id), snapshot.rows.get(id));
+            }
+        }
+        // Retain deletion classification separately from released live owners.
+        let deleted_empty = snapshot.rows.values().filter(|row| row.deleted && row.blocks == 0).count();
+        let live_empty_with_ids = snapshot.rows.values()
+            .filter(|row| !row.deleted && row.blocks == 0 && !row.deleted_ids.is_empty()).count();
+        eprintln!("owner-classes deleted_empty={deleted_empty} live_empty_with_deleted_ids={live_empty_with_ids}");
+    }
+    for (index, report) in reports.iter().enumerate() {
+        assert!(report.completed && report.errors.is_empty(), "round {index}: {:?}", report.errors);
+        assert!(report.plan.selected_dump_buckets.is_empty(), "diagnostic changed no-dump regime");
+        assert!(report.pressure_signals.undumped_wal_records < PUBLISHED_MIN_UNDUMPED_WAL_RECORDS);
+        for name in ["prepare", "reclaim_wal", "expire", "evict", "reclaim_page", "index_gc", "compact", "reap_metrics"] {
+            assert!(report.stages.iter().find(|stage| stage.stage == name)
+                .expect("every enabled real stage must be reported").enabled);
+        }
+        assert!(report.lifecycle_report.as_ref().is_some_and(|lifecycle| lifecycle.dump_manifest.is_none() && lifecycle.install_roll_forward_reports.is_empty()));
+        eprintln!("owner-cycle {index}: expire={:?} compaction={} dirty_report={} selected={}", report.expiry_report, report.compaction_report.is_some(), report.pressure_signals.dirty_bucket_count, report.plan.selected_dump_buckets.len());
+    }
+    assert_eq!(drained_total() - drained_before, 0, "no dirty drain is permitted in this arm");
+    assert_eq!(dirty_state(&engine).0, SMALL);
+    eprintln!("first owner membership loss={first_membership_loss:?}; first claim/deleted-ID loss={first_debt_loss:?}");
+    assert!(first_membership_loss.is_none(), "first owner membership disagreement: {first_membership_loss:?}");
+    assert!(first_debt_loss.is_none(), "no-dump arm lost accepted owner debt: {first_debt_loss:?}");
+    assert_eq!(reports.last().unwrap().pressure_signals.dirty_bucket_count, dirty_state(&engine).1);
 }

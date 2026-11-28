@@ -73,14 +73,23 @@ use super::state::ShardState;
 use super::storage_bucket_internals::{BlockFiled, ObjectDeletionFiled};
 use super::{ElementMap, LiveBlockKey};
 
+#[path = "container_ordinal_cache.rs"]
+mod ordinals;
+use ordinals::{OrdinalCache, OrdinalSummary};
+
 /// What distinguishes one model kind from another, and nothing else.
 pub(super) trait RecordedKind: Sized + 'static {
     /// The elements of one object, which is the level-2 container.
-    type Elements: ElementMap;
+    type Elements: ElementMap<Value: super::CarriedValue> + AddressedElementMap;
 
     /// The model kind as the bucket index spells it. Spelled ONCE per kind here, so no arm can
     /// misspell it and no two arms can disagree.
     const KIND: &'static str;
+
+    /// Whether a write of this kind appends one block for one element, so that two elements share a
+    /// block only after a compaction fold or a load of one. True for set, sorted set and list; a hash
+    /// packs several fields into one block.
+    const ONE_ELEMENT_PER_BLOCK: bool = false;
 
     /// How this kind's map is encoded, and there is deliberately NO DEFAULT.
     ///
@@ -119,10 +128,10 @@ pub(super) trait RecordedKind: Sized + 'static {
     /// every kind already carries -- and deliberately NO DEFAULT, for the same reason
     /// `serialize_entries` has none.
     ///
-    /// THIS EXISTS BECAUSE A ZSET'S COMPONENT STOPPED SPELLING THE SCORE. Every other kind's level-2
-    /// value is fully named by its component and its address -- a hash field, a set member, a list
+    /// THIS EXISTS BECAUSE A ZSET'S ELEMENT NAME STOPPED SPELLING THE SCORE. Every other kind's level-2
+    /// value is fully named by its element name and its address -- a hash field, a set member, a list
     /// sequence -- so `None` costs them nothing. A zset's value is `(u64, BlockAddress)`, and the
-    /// `u64` had been riding the component as `{biased:016x}` until that string collapsed to the
+    /// `u64` had been riding the element name as `{biased:016x}` until that string collapsed to the
     /// member alone; this is where it rides instead, on replay's only remaining path to it. A kind
     /// added later that also needs a byte string beside its address has to say so here rather than
     /// inherit silence -- the same defect class `serialize_entries`'s own doc comment describes.
@@ -146,7 +155,7 @@ pub(super) trait RepacksAfterDecode: RecordedKind {}
 /// `entries` is private to this module. That single fact is the invariant: `rustc` refuses a
 /// `&mut shard.<kind>.entries` from any other module, so the complete set of operations that can
 /// change a model map is the set declared here -- once, for every kind.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct RecordedMap<K: RecordedKind> {
     /// PRIVATE, AND THE WHOLE POINT. Do not add an accessor returning `&mut` to this.
     /// `engine::tests::recorded_map_invariant` fails if the module grows one.
@@ -158,12 +167,66 @@ pub(super) struct RecordedMap<K: RecordedKind> {
     /// that true for so long: the key could not be converted from outside this module, so the
     /// adoption had to arrive as a declared operation here. See `adopt_key` below.
     entries: HashMap<ModelKey, K::Elements>,
+    ordinals: OrdinalCache,
+    timestamp_hints: HashMap<ModelKey, TimestampHint>,
 }
+
+#[derive(Debug)]
+struct TimestampHint {
+    // User-field data only, never an index or WAL ordering stamp.
+    field: super::hash_field_map::FieldName,
+    address: ElementEntry,
+    value: TimestampHintValue,
+}
+
+#[derive(Debug)]
+pub(super) enum TimestampHintValue {
+    Inline { bytes: [u8; 24], length: u8 },
+    Parsed(Option<(i64, i32)>),
+}
+
+impl TimestampHintValue {
+    pub(super) fn from_bytes(value: &[u8]) -> Self {
+        if value.len() <= 24 {
+            let mut bytes = [0; 24];
+            bytes[..value.len()].copy_from_slice(value);
+            Self::Inline { bytes, length: value.len() as u8 }
+        } else {
+            Self::Parsed(super::execute_on_shard::decode_hash_timestamp(value))
+        }
+    }
+
+    pub(super) fn parsed(&self) -> Option<(i64, i32)> {
+        match self {
+            Self::Inline { bytes, length } => super::execute_on_shard::decode_hash_timestamp(&bytes[..*length as usize]),
+            Self::Parsed(value) => *value,
+        }
+    }
+
+    pub(super) fn raw_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Inline { bytes, length } => Some(&bytes[..*length as usize]),
+            Self::Parsed(_) => None,
+        }
+    }
+}
+
+impl<K: RecordedKind> Clone for RecordedMap<K> where K::Elements: Clone {
+    fn clone(&self) -> Self { Self::from_decoded(self.entries.clone()) }
+}
+
+impl<K: RecordedKind> PartialEq for RecordedMap<K> where K::Elements: PartialEq {
+    fn eq(&self, other: &Self) -> bool { self.entries == other.entries }
+}
+
+impl<K: RecordedKind> Eq for RecordedMap<K> where K::Elements: Eq {}
 
 impl<K: RecordedKind> Default for RecordedMap<K> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            ordinals: OrdinalCache::default(),
+            timestamp_hints: HashMap::new(),
         }
     }
 }
@@ -174,7 +237,7 @@ impl<K: RecordedKind> Default for RecordedMap<K> {
 // ---------------------------------------------------------------------------------------------
 
 /// PROOF THAT THE DURABLE RECORD FOR ONE ELEMENT IS ALREADY OUT.
-#[must_use = "a recorded element that is never installed leaves the record describing a page the \
+#[must_use = "a recorded element that is never installed leaves the record describing a block the \
               resident map does not hold"]
 pub(super) struct RecordedElement<K: RecordedKind> {
     /// The emitter's witness. Not read -- HOLDING it is the point, because it cannot be obtained
@@ -193,7 +256,7 @@ pub(super) struct RecordedElement<K: RecordedKind> {
 /// means changing all seven. Measured, not guessed, and the same is true for every kind -- which is
 /// one small argument for this type: the gap is now in ONE place instead of once per kind.
 #[must_use = "a recorded element removal that is never applied leaves the element resident after \
-              its page was tombstoned"]
+              its block was tombstoned"]
 pub(super) struct RecordedElementRemoval<K: RecordedKind> {
     object_key: String,
     element: <K::Elements as ElementMap>::Element,
@@ -215,7 +278,7 @@ pub(super) struct RecordedObjectRemoval<K: RecordedKind> {
 //
 // FREE FUNCTIONS, NOT METHODS, and that is forced rather than stylistic.
 // `upsert_bucket_index_block` takes `&mut ShardState` -- the WHOLE shard -- because filing a block
-// reloads a released bucket, interns the component name and touches the pending-flag set. A model
+// reloads a released bucket, interns the element name and touches the pending-flag set. A model
 // map is a FIELD of `ShardState`, so a method holding `&mut self` cannot lend the whole shard to
 // the emitter, and a closure capturing the shard fails for the same reason. A free function clears
 // it because the two borrows are SEQUENTIAL: the emitter's `&mut shard` ends when it returns, and
@@ -224,9 +287,9 @@ pub(super) struct RecordedObjectRemoval<K: RecordedKind> {
 
 /// Record an element's block and put it in the resident map, in that order, in one call.
 ///
-/// `component` is the element rendered the way the page index names it; `element` is the level-2
+/// `element_name` is the element rendered the way the block index names it; `element` is the level-2
 /// key. BOTH are taken rather than one derived from the other, because every caller has already
-/// computed the component to derive the block ordinal and the page frame from it, and deriving it
+/// computed the element name to derive the block ordinal and the block frame from it, and deriving it
 /// again here would be a second rendering of one identity -- the shape that let a claim about a
 /// hash function be relayed as a claim about a hash path.
 ///
@@ -236,7 +299,7 @@ pub(super) struct RecordedObjectRemoval<K: RecordedKind> {
 /// field, a set member, a zset member or a list position that anything READS on the replay
 /// path". That was true of the code it was written against and is FALSE now, which is why it is
 /// quoted rather than quietly overwritten: `apply_outcome_item`'s four container arms read the
-/// element off the PAGE, live and removed, so nothing on the replay path reads the outcome's
+/// element off the BLOCK, live and removed, so nothing on the replay path reads the outcome's
 /// copy for those kinds any more. What the earlier note got right is the conclusion -- the
 /// parameter stays -- and it got it right for a reason that has since changed, which is exactly
 /// the shape this tree records rather than deletes.
@@ -247,15 +310,14 @@ pub(super) struct RecordedObjectRemoval<K: RecordedKind> {
 /// it removes the authority". IT IS NOT THAT, and the correction is worth having even though the
 /// conclusion survives: the map's key is `element`, the parameter beside it, and the two are
 /// different VALUES rather than two spellings of one. For `SetKind` the caller passes
-/// `Some(hex::encode(member))` here and the raw `member` bytes as `element`; the map is keyed by
+/// `Some(set_element_name(member))` here and the raw `member` bytes as `element`; the map is keyed by
 /// the bytes.
 ///
 /// WHAT IT FEEDS, AFTER THE REPLAY PATH STOPPED ASKING THE OUTCOME. Both readers are inside
-/// `upsert_bucket_index_block_inner`, which splits it into `ElementComponent` and
-/// `FiledComponent`:
+/// `upsert_bucket_index_block_inner`:
 ///
-///   1. `WalOutcomeItem::component`. The replay path no longer READS that field for a container
-///      kind -- it reads the page -- so this reader is now the record's own copy rather than
+///   1. `WalOutcomeItem::element_name`. The replay path no longer READS that field for a container
+///      kind -- it reads the block -- so this reader is now the record's own copy rather than
 ///      something a recovery depends on. It is still written, because the field cannot be removed
 ///      while six timestamped kinds read it and its absence is a meaning; the argument is set out
 ///      in full at the field.
@@ -266,10 +328,10 @@ pub(super) struct RecordedObjectRemoval<K: RecordedKind> {
 ///      `engine::tests::write_after_fold::a_re_add_after_a_removal_does_not_bring_the_removed_member_back`
 ///      holds.
 ///
-/// # AND IT COULD BE RESOLVED FROM THE PAGE, WHICH IS EXACTLY WHY IT SHOULD NOT BE
+/// # AND IT COULD BE RESOLVED FROM THE BLOCK, WHICH IS EXACTLY WHY IT SHOULD NOT BE
 ///
 /// The sweep runs on the WRITE path, where the element name is the caller's own input -- already
-/// computed, already in hand, one `&str` away. Decoding the page being written to recover a value
+/// computed, already in hand, one `&str` away. Decoding the block being written to recover a value
 /// the caller passed in would be the same rendering done twice, which is what the paragraph above
 /// this one exists to prevent. The rule that retires a derivable stored field does not reach a
 /// plain argument: nothing here is STORED and nothing is RECONSTRUCTED, so there is no omission to
@@ -283,7 +345,98 @@ pub(super) fn install_element<K: RecordedKind>(
     shard: &mut ShardState,
     shard_id: ShardId,
     object_key: &str,
-    component: Option<String>,
+    element_name: Option<String>,
+    element: <K::Elements as ElementMap>::Element,
+    value: <K::Elements as ElementMap>::Value,
+    dirty: bool,
+    address: ElementEntry,
+) where
+    K::Elements: AddressedElementMap,
+{
+    install_element_with_policy::<false, K>(
+        shard, shard_id, object_key, element_name, element, value, dirty, address,
+    );
+}
+
+/// Only for a frame just returned by an append, never for replay or refiling an existing address.
+pub(super) fn install_appended_element<K: RecordedKind>(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    object_key: &str,
+    element_name: Option<String>,
+    element: <K::Elements as ElementMap>::Element,
+    value: <K::Elements as ElementMap>::Value,
+    dirty: bool,
+    address: ElementEntry,
+) where
+    K::Elements: AddressedElementMap,
+{
+    install_element_with_policy::<true, K>(
+        shard, shard_id, object_key, element_name, element, value, dirty, address,
+    );
+}
+
+fn install_element_with_policy<const APPENDED: bool, K: RecordedKind>(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    object_key: &str,
+    element_name: Option<String>,
+    element: <K::Elements as ElementMap>::Element,
+    value: <K::Elements as ElementMap>::Value,
+    dirty: bool,
+    address: ElementEntry,
+) where
+    K::Elements: AddressedElementMap,
+{
+    let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
+    let routing_bucket = super::hashing::block_routing_bucket(
+        object_key,
+        start_routing_bucket,
+        end_routing_bucket,
+    );
+    let object_id = super::stable_block_object_id(shard_id, K::KIND, object_key);
+    install_element_at_bucket_with_policy::<APPENDED, K>(
+        shard,
+        shard_id,
+        routing_bucket,
+        object_id,
+        object_key,
+        element_name,
+        element,
+        value,
+        dirty,
+        address,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn install_element_at_bucket<K: RecordedKind>(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    routing_bucket: u32,
+    object_id: u64,
+    object_key: &str,
+    element_name: Option<String>,
+    element: <K::Elements as ElementMap>::Element,
+    value: <K::Elements as ElementMap>::Value,
+    dirty: bool,
+    address: ElementEntry,
+) where
+    K::Elements: AddressedElementMap,
+{
+    install_element_at_bucket_with_policy::<false, K>(
+        shard, shard_id, routing_bucket, object_id, object_key, element_name, element, value, dirty, address,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_element_at_bucket_with_policy<const APPENDED: bool, K: RecordedKind>(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    routing_bucket: u32,
+    object_id: u64,
+    object_key: &str,
+    element_name: Option<String>,
     element: <K::Elements as ElementMap>::Element,
     value: <K::Elements as ElementMap>::Value,
     dirty: bool,
@@ -292,17 +445,17 @@ pub(super) fn install_element<K: RecordedKind>(
     K::Elements: AddressedElementMap,
 {
     // COMPUTED BEFORE `value` MOVES INTO THE RECORD BELOW. The only producer of a `Some` today is
-    // `ZSetKind`, whose score has nowhere else to ride now that the component does not spell it.
+    // `ZSetKind`, whose score has nowhere else to ride now that the element name does not spell it.
     let outcome_value = K::outcome_value(&value);
-    // WHICH PAGE THIS WRITE REPLACES, ASKED WHILE THE MAP STILL HOLDS THE OLD ANSWER.
+    // WHICH BLOCK THIS WRITE REPLACES, ASKED WHILE THE MAP STILL HOLDS THE OLD ANSWER.
     //
-    // The filer cannot derive this. Under one entry a page an entry carries no element name, so
+    // The filer cannot derive this. Under one entry a block an entry carries no element name, so
     // the only discriminator it has is the address -- and a rewrite lands at a NEW address, so the
     // landing key names no existing entry and the element's previous entry is never superseded.
     // See `AddressedElementMap` for the two measured losses that leaves.
     //
-    // ASKED ONLY WHEN THE ENTRY IS PAGE-NAMED. While an entry names its element the filer's own
-    // component-keyed supersede already takes the predecessor, so there is nothing to tell it and
+    // ASKED ONLY WHEN THE ENTRY IS BLOCK-NAMED. While an entry names its element the filer's own
+    // element-name-keyed supersede already takes the predecessor, so there is nothing to tell it and
     // nothing to pay for: the ungated path does not reach the scan at all.
     let replaces = if super::storage_bucket_internals::index_entry_names_a_block(K::KIND) {
         K::resident(shard).block_an_element_vacates(object_key, &element, &address)
@@ -311,16 +464,23 @@ pub(super) fn install_element<K: RecordedKind>(
     };
     // THE RECORD FIRST. The proof below cannot be built without the witness this returns, so
     // deleting this call is a compile error rather than a silent unrecorded write.
-    let filed = super::storage_bucket_internals::upsert_bucket_index_block_filed(
+    let replaced = if APPENDED && replaces.is_none() {
+        super::storage_bucket_internals::ReplacedBlock::Appended
+    } else {
+        super::storage_bucket_internals::ReplacedBlock::of(replaces)
+    };
+    let filed = super::storage_bucket_internals::upsert_bucket_index_block_filed_at_bucket(
         shard,
         shard_id,
+        routing_bucket,
+        object_id,
         K::KIND,
         object_key,
-        component,
+        element_name,
         address,
         dirty,
         outcome_value,
-        super::storage_bucket_internals::ReplacedBlock::of(replaces),
+        replaced,
     );
     // THEN THE MUTATION, through the proof.
     K::resident(shard).install(RecordedElement::<K> {
@@ -329,6 +489,149 @@ pub(super) fn install_element<K: RecordedKind>(
         element,
         value,
     });
+    if !APPENDED {
+        K::resident(shard).ordinals.forget_unshared(object_key);
+    }
+}
+
+enum WrittenHashFields<'a, 'b> {
+    Shared(&'b super::container_blocks::SharedHashFields),
+    Owned(HashSet<&'a str>),
+}
+
+impl WrittenHashFields<'_, '_> {
+    fn contains(&self, field: &str) -> bool {
+        match self {
+            Self::Shared(fields) => fields.contains(field),
+            Self::Owned(fields) => fields.contains(field),
+        }
+    }
+}
+
+fn written_hash_fields<'a, 'b>(
+    fields: impl Iterator<Item = &'a str> + Clone,
+    shared: Option<&'b super::container_blocks::SharedHashFields>,
+) -> WrittenHashFields<'a, 'b> {
+    match shared.filter(|shared| shared.matches(fields.clone())) {
+        Some(shared) => WrittenHashFields::Shared(shared),
+        None => WrittenHashFields::Owned(fields.collect()),
+    }
+}
+
+pub(super) fn install_packed_hash_block_at_bucket<'a>(
+    cache: &matrixcache::MultiLayerCache,
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    routing_bucket: u32,
+    object_id: u64,
+    object_key: &str,
+    fields: impl Iterator<Item = &'a str> + Clone,
+    address: ElementEntry,
+    shared: Option<&super::container_blocks::SharedHashFields>,
+) {
+    let Some(first) = fields.clone().next() else {
+        return;
+    };
+    super::storage_bucket_internals::reload_released_bucket(shard, shard_id, routing_bucket);
+    let existing = shard.bucket_index.hashes.get(object_key);
+    let shared = shared.filter(|shared| shared.matches(fields.clone()));
+    let complete = existing.zip(shared).is_some_and(|(existing, shared)| {
+        existing.len() == shared.names().len()
+            && existing.keys().map(|name| name.as_ref())
+                .eq(shared.sorted_names().iter().map(|name| name.as_ref()))
+    });
+    let mut written = None;
+    let replaces = if let Some(existing) = existing {
+        let landing = super::live_block_key(&address);
+        let mut vacated = if complete {
+            super::storage_bucket_internals::ReplacedBlock::from_keys(existing.values()
+                .map(super::live_block_key).filter(|key| *key != landing))
+        } else {
+            super::storage_bucket_internals::ReplacedBlock::from_keys(fields.clone()
+                .filter_map(|field| existing.get(field))
+                .map(super::live_block_key).filter(|key| *key != landing))
+        };
+        if !complete && !vacated.is_empty() {
+            let names = written_hash_fields(fields.clone(), shared);
+            for (field, old) in existing.iter() {
+                if !names.contains(field.as_ref()) {
+                    vacated.remove(super::live_block_key(old));
+                    if vacated.is_empty() {
+                        break;
+                    }
+                }
+            }
+            written = Some(names);
+        }
+        vacated
+    } else {
+        super::storage_bucket_internals::ReplacedBlock::none()
+    };
+    // Only frames unused by surviving fields are retired; partial updates keep shared frames.
+    replaces.visit(|(slab, offset, length)| {
+        super::command_validation::invalidate_if_cached(
+            cache,
+            matrixcache::CacheKey::page_with_slot(shard_id, slab, offset, length, Some(routing_bucket)),
+        );
+    });
+    // Replay expands the framed block into every field; one filed outcome records the whole row.
+    let filed = super::storage_bucket_internals::upsert_bucket_index_block_filed_at_bucket(
+        shard,
+        shard_id,
+        routing_bucket,
+        object_id,
+        HashKind::KIND,
+        object_key,
+        Some(first.to_string()),
+        address.clone(),
+        true,
+        None,
+        replaces,
+    );
+    // A re-add must clear every written field's tombstone, not just the outcome's first name.
+    if shard.bucket_index.bucket_map.get(&routing_bucket)
+        .is_some_and(|bucket| !bucket.tombstone_elements.is_empty())
+    {
+        let written = written.get_or_insert_with(|| written_hash_fields(fields.clone(), shared));
+        super::storage_bucket_internals::sweep_packed_hash_tombstones(
+            shard, routing_bucket, object_key, |field| written.contains(field),
+        );
+    }
+    install_packed_hash_fields(shard, object_key, fields, address, filed, complete, shared);
+}
+
+fn install_packed_hash_fields<'a>(
+    shard: &mut ShardState,
+    object_key: &str,
+    fields: impl Iterator<Item = &'a str>,
+    address: ElementEntry,
+    _filed: BlockFiled,
+    complete: bool,
+    shared: Option<&super::container_blocks::SharedHashFields>,
+) {
+    // Exact names were checked under this exclusive shard borrow before the block was filed.
+    if complete {
+        if let Some(existing) = HashKind::resident(shard).entries.get_mut(object_key) {
+            for held in existing.values_mut() {
+                *held = address.clone();
+            }
+            return;
+        }
+    }
+    if let Some(shared) = shared.filter(|_| !shard.bucket_index.hashes.contains_key(object_key)) {
+        let fields = super::hash_field_map::HashFieldMap::from_shared_fields(
+            shared, &mut shard.bucket_index.kind_pool, &address,
+        );
+        let resident = HashKind::resident(shard);
+        resident.ordinals.invalidate(object_key);
+        resident.timestamp_hints.remove(object_key);
+        resident.entries.insert(std::sync::Arc::from(object_key), fields);
+        return;
+    }
+    for field in fields {
+        let handle = super::state::intern_shared(&mut shard.bucket_index.kind_pool, field);
+        HashKind::resident(shard).install_into(object_key, handle, address.clone());
+    }
 }
 
 /// The same, for a record that is a STAGED OUTCOME and no bucket-index entry.
@@ -349,16 +652,16 @@ pub(super) fn install_element_staged_only<K: RecordedKind>(
     shard_id: ShardId,
     staged_kind: &str,
     object_key: &str,
-    component: &str,
+    element_name: &str,
     routing_bucket: u32,
     element: <K::Elements as ElementMap>::Element,
     value: <K::Elements as ElementMap>::Value,
     address: ElementEntry,
 ) {
     let staged = super::block_in_wal::stage_outcome_attested(crate::wal::WalOutcomeItem {
-        kind: staged_kind.to_string(),
+        kind: staged_kind.into(),
         object_key: object_key.to_string(),
-        component: Some(component.to_string()),
+        element_name: Some(element_name.to_string()),
         object_id: super::stable_block_object_id(shard_id, staged_kind, object_key),
         routing_bucket,
         address: Some(address),
@@ -375,11 +678,11 @@ pub(super) fn install_element_staged_only<K: RecordedKind>(
     });
 }
 
-/// Tombstone the element's page, clear its bucket-index entry, and drop it from the resident map.
+/// Tombstone the element's block, clear its bucket-index entry, and drop it from the resident map.
 ///
 /// Returns whether anything changed -- the removal's own answer OR the resident drop's. Both are
 /// folded here because every caller OR-ed them into one `mutated` flag, and a removal that found no
-/// page still has to reach the resident map: the resident map is exactly where a stale copy would
+/// block still has to reach the resident map: the resident map is exactly where a stale copy would
 /// survive.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remove_element<K: RecordedKind>(
@@ -388,23 +691,24 @@ pub(super) fn remove_element<K: RecordedKind>(
     shard: &mut ShardState,
     shard_id: ShardId,
     object_key: &str,
-    component: &str,
+    element_name: &str,
     element: <K::Elements as ElementMap>::Element,
     start_routing_bucket: u32,
     end_routing_bucket: u32,
     async_storage: bool,
 ) -> bool
 where
-    K::Elements: RemovableElementMap,
+    K::Elements: RemovableElementMap + AddressedElementMap,
 {
-    let removed = super::execute_on_shard::remove_container_element(
+    let vacated = K::resident(shard).block_an_element_removal_vacates(object_key, &element);
+    let removal = super::execute_on_shard::remove_container_element(
         cache,
         block_store,
         shard,
         shard_id,
         K::KIND,
         object_key,
-        component,
+        element_name,
         start_routing_bucket,
         end_routing_bucket,
         async_storage,
@@ -413,13 +717,18 @@ where
         object_key: object_key.to_string(),
         element,
     });
+    if removal.tombstone_written && dropped {
+        if let Some(address) = vacated {
+            super::storage_bucket_internals::drop_vacated_live_block(shard, K::KIND, object_key, &address);
+        }
+    }
     // AND WHEN THAT WAS THE LAST ELEMENT, THE INDEX HAS TO LET GO TOO.
     //
     // EXISTENCE HAS TWO SOURCES AND EMPTYING ONE DOES NOT EMPTY THE KEY. `record_exists_exact` ORs
     // the resident map's answer together with the bucket index's, so an object is gone only once
     // BOTH are. The resident removal above is unconditional -- which is why membership is right
-    // under either projection -- but under one entry a page the removal deliberately keeps the live
-    // page entry, on the stated grounds that the page still holds the object's other members.
+    // under either projection -- but under one entry a block the removal deliberately keeps the live
+    // block entry, on the stated grounds that the block still holds the object's other members.
     //
     // That justification is false for the LAST element: there are none. The retained entry then
     // keeps the key enumerable with nothing in it, and KEYS, SCAN, DBSIZE, EXISTS, TYPE and EXPIRE
@@ -432,7 +741,7 @@ where
     if K::resident(shard).get(object_key).is_none() {
         // THE LIVE ENTRIES ONLY. Not `mark_bucket_index_object_deleted`, which takes the tombstones
         // too: one live entry and one tombstone are different facts. The live entry claims this
-        // object has a page with members on it, which is false once the last member goes. The
+        // object has a block with members on it, which is false once the last member goes. The
         // tombstone records that a NAMED element was removed, which stays true and is what makes
         // the removal win a fold by append position -- taking it along would undo the removal it
         // records, and `container_tombstone_entry::a_re_add_clears_the_tombstone_entry_so_churn_on_
@@ -440,7 +749,20 @@ where
         // tombstone per cycle.
         super::storage_bucket_internals::drop_live_object_entries(shard, K::KIND, object_key);
     }
-    removed || dropped
+    removal.index_removed || dropped
+}
+
+/// Return a vacated block so replay can file its tombstone before retiring that block.
+pub(super) fn remove_replayed_element<K: RecordedKind>(
+    shard: &mut ShardState,
+    object_key: &str,
+    element: &<K::Elements as ElementMap>::Element,
+) -> Option<ElementEntry>
+where
+    K::Elements: RemovableElementMap + AddressedElementMap,
+{
+    let vacated = K::resident(shard).block_an_element_removal_vacates(object_key, element);
+    K::resident(shard).replay_remove_element(object_key, element).then_some(vacated).flatten()
 }
 
 /// Drop a recorded object's whole element map.
@@ -479,7 +801,7 @@ pub(super) trait RemovableElementMap: ElementMap {
 // ---------------------------------------------------------------------------------------------
 
 impl<K: RecordedKind> RecordedMap<K> {
-    /// Move this object's entry onto the shared key handle the page index owns, returning whether
+    /// Move this object's entry onto the shared key handle the block index owns, returning whether
     /// anything moved.
     ///
     /// A DECLARED OPERATION RATHER THAN A `&mut` ACCESSOR. The invariant this module exists to
@@ -492,7 +814,7 @@ impl<K: RecordedKind> RecordedMap<K> {
     /// how many allocations hold that text: before this existed, all four kinds owned their own
     /// copy of a key the adopted maps already shared.
     ///
-    /// Call it AFTER the page is filed. Before that the page index holds no handle to borrow, the
+    /// Call it AFTER the block is filed. Before that the block index holds no handle to borrow, the
     /// caller has nothing to pass, and the entry keeps the copy it minted at its write site --
     /// which is exactly how a wired sharing mechanism went 0 for 40,040 once before.
     pub(super) fn adopt_key(&mut self, object_key: &str, canonical: &ModelKey) -> bool {
@@ -506,6 +828,10 @@ impl<K: RecordedKind> RecordedMap<K> {
         match self.entries.remove(object_key) {
             Some(value) => {
                 self.entries.insert(std::sync::Arc::clone(canonical), value);
+                self.ordinals.adopt_key(canonical);
+                if let Some(hint) = self.timestamp_hints.remove(object_key) {
+                    self.timestamp_hints.insert(canonical.clone(), hint);
+                }
                 true
             }
             None => false,
@@ -514,6 +840,25 @@ impl<K: RecordedKind> RecordedMap<K> {
 
     pub(super) fn get(&self, object_key: &str) -> Option<&K::Elements> {
         self.entries.get(object_key)
+    }
+
+    pub(super) fn highest_block_id(&self, object_key: &str) -> Option<u64> {
+        let Some((key, elements)) = self.entries.get_key_value(object_key) else {
+            #[cfg(test)]
+            super::state::SIBLING_SCAN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        };
+        self.ordinals.highest(key, || {
+            #[cfg(test)]
+            super::state::SIBLING_SCAN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut summary = OrdinalSummary::default();
+            elements.visit_addresses(|address| {
+                #[cfg(test)]
+                super::state::SIBLING_SCAN_ELEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(id) = address.block_id() { summary.insert(id); }
+            });
+            summary
+        })
     }
 
     /// Point every ELEMENT name in every entry at the pool's copy, and answer how many moved.
@@ -570,16 +915,16 @@ impl<K: RecordedKind> RecordedMap<K> {
         &self.entries
     }
 
-    /// THE PAGE THIS WRITE VACATES, or nothing when it vacates none.
+    /// THE BLOCK THIS WRITE VACATES, or nothing when it vacates none.
     ///
     /// `Some` only when all three hold:
     ///
     ///   * the map already holds `element`, so this is a REWRITE and not a first write;
-    ///   * the address it holds names a DIFFERENT page from the one the write is landing on -- a
-    ///     rewrite that lands back on its own page is superseded through the landing key and needs
+    ///   * the address it holds names a DIFFERENT block from the one the write is landing on -- a
+    ///     rewrite that lands back on its own block is superseded through the landing key and needs
     ///     nothing extra;
-    ///   * and NO OTHER element of the same object is still on the page being left, because an
-    ///     entry under the gate stands for the PAGE and a page with a sibling still on it is still
+    ///   * and NO OTHER element of the same object is still on the block being left, because an
+    ///     entry under the gate stands for the BLOCK and a block with a sibling still on it is still
     ///     live.
     ///
     /// ASKED BEFORE THE MUTATION, which is the only reason it can be asked at all: the caller files
@@ -587,9 +932,9 @@ impl<K: RecordedKind> RecordedMap<K> {
     ///
     /// THE SCAN IS THE SAME ORDER AS WHAT THE FILER ALREADY PAYS. The third test is a
     /// short-circuiting `any` over ONE OBJECT's elements, where `upsert_bucket_index_block_inner`
-    /// already walks the whole BUCKET's pages twice per write -- once to decide whether the object
-    /// still has a page there and once for the tombstone probe. One object's elements are a subset
-    /// of its bucket's pages, so this does not change the order of a container write.
+    /// already walks the whole BUCKET's blocks twice per write -- once to decide whether the object
+    /// still has a block there and once for the tombstone probe. One object's elements are a subset
+    /// of its bucket's blocks, so this does not change the order of a container write.
     pub(super) fn block_an_element_vacates(
         &self,
         object_key: &str,
@@ -604,10 +949,58 @@ impl<K: RecordedKind> RecordedMap<K> {
         if super::live_block_key(previous) == super::live_block_key(landing) {
             return None;
         }
-        if elements.any_element_other_than_at(element, previous) {
+        if self.another_element_shares(object_key, elements, element, previous) {
             return None;
         }
         Some(previous.clone())
+    }
+
+    /// WHETHER ANOTHER ELEMENT OF THE OBJECT IS STILL ON THE BLOCK `previous` NAMES.
+    ///
+    /// Asked by every rewrite and every removal, and answered by a pass over every element of the
+    /// object, which made each of them cost the members the object held. For a kind that writes one
+    /// block per element the answer is "no" until a compaction fold or a load puts two on one, so
+    /// the object is checked ONCE (one pass, a set of the block keys) and remembered
+    /// (`OrdinalCache::is_unshared`); an append of a block of its own keeps it, and every event that
+    /// can change which block an element is on forgets it. An object that is shared, or a kind that
+    /// packs several elements into a block, is asked the old way.
+    fn another_element_shares(
+        &self,
+        object_key: &str,
+        elements: &K::Elements,
+        element: &<K::Elements as ElementMap>::Element,
+        previous: &ElementEntry,
+    ) -> bool
+    where
+        K::Elements: AddressedElementMap,
+    {
+        if K::ONE_ELEMENT_PER_BLOCK {
+            if self.ordinals.is_unshared(object_key) {
+                return false;
+            }
+            #[cfg(test)]
+            ELEMENT_SCANS.with(|scans| scans.set(scans.get() + 1));
+            if elements.no_two_elements_share_a_block() {
+                if let Some((held, _)) = self.entries.get_key_value(object_key) {
+                    self.ordinals.mark_unshared(held);
+                }
+                return false;
+            }
+        }
+        elements.any_element_other_than_at(element, previous)
+    }
+
+    fn block_an_element_removal_vacates(
+        &self,
+        object_key: &str,
+        element: &<K::Elements as ElementMap>::Element,
+    ) -> Option<ElementEntry>
+    where
+        K::Elements: AddressedElementMap,
+    {
+        let elements = self.entries.get(object_key)?;
+        let previous = elements.element_address(element)?;
+        (!self.another_element_shares(object_key, elements, element, previous)).then(|| previous.clone())
     }
 }
 
@@ -627,6 +1020,42 @@ impl<'a, K: RecordedKind> IntoIterator for &'a RecordedMap<K> {
 // ---------------------------------------------------------------------------------------------
 
 impl<K: RecordedKind> RecordedMap<K> {
+    /// Install an element, reaching an already-live object through a BORROW.
+    ///
+    /// `Arc::from(&str)` always mallocs and copies, and `entry()` takes its key BY VALUE -- so
+    /// handing it a freshly built `Arc` for a slot that already exists allocates the key, copies
+    /// the text into it, and drops it again. Measured at the map, 400 installs into ONE existing
+    /// object: 64.9 B per write at an 8-byte key against 264.9 B at a 208-byte key -- a 200.0 B
+    /// difference for a 200 B key, with the allocation COUNT identical in both arms, which is the
+    /// signature of a copy rather than an extra allocation. `remove_element` below has always done
+    /// the borrowed thing.
+    ///
+    /// ONE HOME FOR THE RULE. Every install arm routes here, so the borrow cannot be right in one
+    /// and forgotten in another -- a second copy of a rule is wrong even while it agrees. The MISS
+    /// path still builds the `Arc`, because then the map genuinely needs to own the key; that costs
+    /// one extra hash of the key, once per object instead of once per element.
+    fn install_into(
+        &mut self,
+        object_key: &str,
+        element: <K::Elements as ElementMap>::Element,
+        value: <K::Elements as ElementMap>::Value,
+    ) {
+        if self.ordinals.contains(object_key) {
+            let previous = self.entries.get(object_key)
+                .and_then(|elements| elements.element_address(&element))
+                .and_then(ElementEntry::block_id);
+            self.ordinals.replace(object_key, previous, super::CarriedValue::carried_address(&value).block_id());
+        }
+        if let Some(elements) = self.entries.get_mut(object_key) {
+            elements.insert_element(element, value);
+            return;
+        }
+        self.entries
+            .entry(std::sync::Arc::from(object_key))
+            .or_default()
+            .insert_element(element, value);
+    }
+
     fn install(&mut self, recorded: RecordedElement<K>) {
         let RecordedElement {
             filed: _,
@@ -634,10 +1063,7 @@ impl<K: RecordedKind> RecordedMap<K> {
             element,
             value,
         } = recorded;
-        self.entries
-            .entry(std::sync::Arc::from(&object_key[..]))
-            .or_default()
-            .insert_element(element, value);
+        self.install_into(&object_key, element, value);
     }
 
     /// Drop a recorded element, and the key with it when that element was its last.
@@ -661,14 +1087,22 @@ impl<K: RecordedKind> RecordedMap<K> {
         let Some(elements) = self.entries.get_mut(&object_key[..]) else {
             return false;
         };
+        let previous = self.ordinals.contains(&object_key)
+            .then(|| elements.element_address(&element).and_then(ElementEntry::block_id))
+            .flatten();
         let removed = elements.remove_element(&element);
+        if removed { self.ordinals.replace(&object_key, previous, None); }
         if elements.is_empty_map() {
             self.entries.remove(&object_key[..]);
+            self.ordinals.invalidate(&object_key);
+            self.timestamp_hints.remove(&object_key[..]);
         }
         removed
     }
 
     fn remove_object(&mut self, recorded: RecordedObjectRemoval<K>) -> bool {
+        self.ordinals.invalidate(&recorded.object_key);
+        self.timestamp_hints.remove(&recorded.object_key[..]);
         self.entries.remove(&recorded.object_key[..]).is_some()
     }
 }
@@ -687,7 +1121,7 @@ impl<K: RecordedKind> RecordedMap<K> {
     /// `sets` from a hand-written impl, so neither named it -- and collapsing the two is what
     /// surfaced it as a path. Naming it is strictly better than a derive doing it silently.
     pub(super) fn from_decoded(entries: HashMap<ModelKey, K::Elements>) -> Self {
-        Self { entries }
+        Self { entries, ordinals: OrdinalCache::default(), timestamp_hints: HashMap::new() }
     }
 
     /// SHARED EXCEPTION 2 -- THE RECONCILE, where the durable index DECIDES and this map is the
@@ -710,10 +1144,12 @@ impl<K: RecordedKind> RecordedMap<K> {
             ),
         >,
         <K::Elements as ElementMap>::Element: std::hash::Hash + Eq + Clone,
-        // `fill_absent_elements` drops a durable element whose page the settled index does not
-        // hold, and it asks the VALUE for that address -- so the live-page filter needs this too.
+        // `fill_absent_elements` drops a durable element whose block the settled index does not
+        // hold, and it asks the VALUE for that address -- so the live-block filter needs this too.
         <K::Elements as ElementMap>::Value: super::CarriedValue,
     {
+        self.ordinals.clear();
+        self.timestamp_hints = HashMap::new();
         let persisted = std::mem::take(&mut self.entries);
         self.entries = super::storage_bucket_internals::fill_absent_elements(
             derived,
@@ -736,6 +1172,8 @@ impl<K: RecordedKind> RecordedMap<K> {
     ) where
         <K::Elements as ElementMap>::Value: super::CarriedValue,
     {
+        self.ordinals.invalidate(object_key);
+        self.timestamp_hints.remove(object_key);
         super::merge_container_elements(&mut self.entries, object_key, carried, live, skipped);
     }
 
@@ -753,16 +1191,17 @@ impl<K: RecordedKind> RecordedMap<K> {
     where
         K::Elements: RemovableElementMap,
     {
+        self.ordinals.invalidate(object_key);
         self.entries
             .get_mut(object_key)
             .map(|elements| elements.remove_element(element))
             .unwrap_or(false)
     }
 
-    /// SHARED EXCEPTION 5 -- COMPACTION REWRITES WHERE A PAGE LIVES, NEVER WHICH PAGES LIVE.
+    /// SHARED EXCEPTION 5 -- COMPACTION REWRITES WHERE A BLOCK LIVES, NEVER WHICH BLOCKS LIVE.
     ///
     /// The move is what the compactor records; the address rewrite is bookkeeping that follows it,
-    /// and a record of its own would say a page was installed when none was.
+    /// and a record of its own would say a block was installed when none was.
     ///
     /// Narrowed by the lend: each item yields the object key and an [`ElementValuesMut`], which
     /// lends `&mut` to the VALUES and nothing else -- no insert, no remove, no retain -- so this
@@ -771,9 +1210,32 @@ impl<K: RecordedKind> RecordedMap<K> {
     pub(super) fn element_values_mut(
         &mut self,
     ) -> impl Iterator<Item = (&str, ElementValuesMut<'_, K>)> {
+        self.ordinals.clear();
         self.entries
             .iter_mut()
             .map(|(object_key, elements)| (&**object_key, ElementValuesMut { elements }))
+    }
+
+    /// Visit address values without lending membership mutation. A selected visit uses direct
+    /// object lookups and invalidates only those objects' cached ordinals.
+    pub(super) fn try_visit_element_values_mut<E>(
+        &mut self,
+        selected: Option<&HashSet<ModelKey>>,
+        mut visit: impl FnMut(&str, ElementValuesMut<'_, K>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(keys) = selected {
+            for key in keys {
+                self.ordinals.invalidate(key);
+                if let Some(elements) = self.entries.get_mut(&**key) {
+                    visit(key, ElementValuesMut { elements })?;
+                }
+            }
+        } else {
+            for (key, elements) in self.element_values_mut() {
+                visit(key, elements)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -795,10 +1257,7 @@ impl<K: ReplaysInstallsUnrecorded> RecordedMap<K> {
         element: <K::Elements as ElementMap>::Element,
         value: <K::Elements as ElementMap>::Value,
     ) {
-        self.entries
-            .entry(std::sync::Arc::from(object_key))
-            .or_default()
-            .insert_element(element, value);
+        self.install_into(object_key, element, value);
     }
 }
 
@@ -863,14 +1322,14 @@ pub(super) trait IterableMutElementMap: ElementMap {
     ) -> impl Iterator<Item = (&Self::Element, &mut Self::Value)>;
 }
 
-/// WHICH PAGE AN ELEMENT IS MOVING OFF, read from the map that is keyed BY THE ELEMENT.
+/// WHICH BLOCK AN ELEMENT IS MOVING OFF, read from the map that is keyed BY THE ELEMENT.
 ///
 /// # WHY THE FILER CANNOT WORK THIS OUT FOR ITSELF
 ///
-/// Under one entry a page an index entry carries NO element name, so the entry a rewrite
+/// Under one entry a block an index entry carries NO element name, so the entry a rewrite
 /// supersedes cannot be picked out by naming the element. Keying the supersede on the address the
-/// write LANDS AT finds the entry over the page it lands on -- which is right for an element
-/// appended to a page that already has an entry, and finds NOTHING AT ALL for an element rewritten
+/// write LANDS AT finds the entry over the block it lands on -- which is right for an element
+/// appended to a block that already has an entry, and finds NOTHING AT ALL for an element rewritten
 /// IN PLACE, because a rewrite is written to a NEW address.
 ///
 /// MEASURED, not reasoned: with the supersede keyed on the landing address alone, a gated hash
@@ -885,19 +1344,32 @@ pub(super) trait IterableMutElementMap: ElementMap {
 ///
 /// # AND THE PREVIOUS ADDRESS ALONE IS NOT THE ANSWER
 ///
-/// An entry under the gate stands for a PAGE, not for an element. Retiring the entry over the page
-/// an element vacates is WRONG whenever a SIBLING element of the same object is still on that page:
-/// the page is still live, and its entry is what keeps the siblings reachable. So the question has
+/// An entry under the gate stands for a BLOCK, not for an element. Retiring the entry over the block
+/// an element vacates is WRONG whenever a SIBLING element of the same object is still on that block:
+/// the block is still live, and its entry is what keeps the siblings reachable. So the question has
 /// two halves, and [`AddressedElementMap::any_element_other_than_at`] is the second.
 pub(super) trait AddressedElementMap: ElementMap {
+    fn visit_addresses(&self, visit: impl FnMut(&ElementEntry));
     /// The address this map currently holds for `element`, if it holds the element at all.
     fn element_address(&self, element: &Self::Element) -> Option<&ElementEntry>;
 
-    /// Whether any element OTHER THAN `skip` currently sits on the page `page` names.
+    /// Whether any element OTHER THAN `skip` currently sits on the block `page` names.
     ///
-    /// Compared by PAGE KEY -- slab, offset and length -- and not by the whole address, because
+    /// Compared by BLOCK KEY -- slab, offset and length -- and not by the whole address, because
     /// that triple is what an index entry's identity is under the gate.
     fn any_element_other_than_at(&self, skip: &Self::Element, block: &ElementEntry) -> bool;
+
+    /// Whether every element sits on a block of its own: one pass, and a set of the block keys seen.
+    fn no_two_elements_share_a_block(&self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut distinct = true;
+        self.visit_addresses(|address| {
+            if !seen.insert(super::live_block_key(address)) {
+                distinct = false;
+            }
+        });
+        distinct
+    }
 }
 
 // =============================================================================================
@@ -906,9 +1378,42 @@ pub(super) trait AddressedElementMap: ElementMap {
 // is written once.
 // =============================================================================================
 
-/// `shard.hashes` -- field name to block.
+/// `shard.bucket_index.hashes` -- field name to block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct HashKind;
+
+impl RecordedMap<HashKind> {
+    /// A hint is usable only while the resident field still names the same immutable block.
+    fn timestamp_hint(&self, object_key: &str, field: &str) -> Option<&TimestampHint> {
+        let hint = self.timestamp_hints.get(object_key)?;
+        if &*hint.field != field { return None; }
+        let current = self.entries.get(object_key)?.get(field)?;
+        (current == &hint.address).then_some(hint)
+    }
+
+    pub(super) fn cached_timestamp(&self, object_key: &str, field: &str) -> Option<Option<(i64, i32)>> {
+        self.timestamp_hint(object_key, field).map(|hint| hint.value.parsed())
+    }
+
+    pub(super) fn cached_timestamp_bytes(&self, object_key: &str, field: &str) -> Option<&[u8]> {
+        self.timestamp_hint(object_key, field)?.value.raw_bytes()
+    }
+
+    /// At most one comparator per resident hash; clone/serialization do not carry these hints.
+    pub(super) fn remember_timestamp_value(&mut self, object_key: &str, field: &str, value: TimestampHintValue) {
+        let Some((key, fields)) = self.entries.get_key_value(object_key) else { return };
+        let Some((name, address)) = fields.named_entry(field) else { return };
+        if let Some(hint) = self.timestamp_hints.get_mut(object_key) {
+            hint.field = name.clone();
+            hint.address = address.clone();
+            hint.value = value;
+        } else {
+            self.timestamp_hints.insert(key.clone(), TimestampHint {
+                field: name.clone(), address: address.clone(), value,
+            });
+        }
+    }
+}
 
 impl RecordedKind for HashKind {
     type Elements = super::hash_field_map::HashFieldMap;
@@ -937,7 +1442,7 @@ impl RecordedKind for HashKind {
     }
 
     fn resident(shard: &mut ShardState) -> &mut RecordedMap<Self> {
-        &mut shard.hashes
+        &mut shard.bucket_index.hashes
     }
 
     /// A hash field's value is its address, which the outcome already carries whole. Nothing else
@@ -957,13 +1462,14 @@ impl ReplaysInstallsUnrecorded for HashKind {}
 // AND IT DELIBERATELY DOES NOT DECLARE `RepacksAfterDecode`: `HashFieldMap` is a sorted vector
 // whose length IS its capacity below its growth threshold, so a decode leaves it exactly packed.
 
-/// `shard.sets` -- member bytes to block.
+/// `shard.bucket_index.sets` -- member bytes to block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SetKind;
 
 impl RecordedKind for SetKind {
     type Elements = std::collections::BTreeMap<Vec<u8>, ElementEntry>;
     const KIND: &'static str = "set";
+    const ONE_ELEMENT_PER_BLOCK: bool = true;
 
     /// `set_index_serde`, WHICH IS THE CODEC THIS FIELD HAS ALWAYS USED, and the one the first
     /// version of the generic type silently dropped.
@@ -992,7 +1498,7 @@ impl RecordedKind for SetKind {
     }
 
     fn resident(shard: &mut ShardState) -> &mut RecordedMap<Self> {
-        &mut shard.sets
+        &mut shard.bucket_index.sets
     }
 
     /// A set member's value is its address, which the outcome already carries whole. Nothing else
@@ -1009,7 +1515,7 @@ impl RepacksAfterDecode for SetKind {}
 // block through the bucket index before installing, so it goes through `install_element` like any
 // other recorded write. One exception each way, and neither was predictable from the other kind.
 
-/// `shard.zsets` -- member bytes to a score-and-block pair.
+/// `shard.bucket_index.zsets` -- member bytes to a score-and-block pair.
 ///
 /// THE ONE MOST LIKELY TO HAVE RESISTED, AND IT DID NOT. A zset element is a member AND a score, so
 /// a composite key would have been the obvious guess -- and it is wrong: the score lives in the
@@ -1025,6 +1531,7 @@ pub(super) struct ZSetKind;
 impl RecordedKind for ZSetKind {
     type Elements = std::collections::BTreeMap<Vec<u8>, (u64, ElementEntry)>;
     const KIND: &'static str = "zset";
+    const ONE_ELEMENT_PER_BLOCK: bool = true;
 
     /// `zset_index_serde`, for the same reason `sets` needs its own: a member is `Vec<u8>` and a
     /// JSON object key is a string. STATED rather than inherited -- the codec is a required
@@ -1050,11 +1557,11 @@ impl RecordedKind for ZSetKind {
     }
 
     fn resident(shard: &mut ShardState) -> &mut RecordedMap<Self> {
-        &mut shard.zsets
+        &mut shard.bucket_index.zsets
     }
 
     /// EIGHT BIG-ENDIAN BYTES OF THE BIASED SCORE -- the one kind that answers `Some` here, and
-    /// the whole reason the function exists. `component` no longer spells this; replay's only
+    /// the whole reason the function exists. `element_name` no longer spells this; replay's only
     /// other source for a zset insert's score, so a value-less install on that path is a replay
     /// that cannot recover what the write did and must refuse rather than guess (see
     /// `lifecycle`'s `"zset"` replay arm).
@@ -1070,7 +1577,7 @@ impl RepacksAfterDecode for ZSetKind {}
 // through `upsert_bucket_index_block` before installing, so it goes through the recorded path.
 // Read from the arm rather than assumed.
 
-/// `shard.lists` -- a biased sequence number to a block.
+/// `shard.bucket_index.lists` -- a biased sequence number to a block.
 ///
 /// THIS KIND FOLDS IN FOR UNIFORMITY, NOT FOR BYTES, and the body of its change says so in those
 /// words. #2087 measured the list shape at **499.5 moves per insert**, which is n/2 by construction
@@ -1085,6 +1592,7 @@ pub(super) struct ListKind;
 impl RecordedKind for ListKind {
     type Elements = std::collections::BTreeMap<i64, ElementEntry>;
     const KIND: &'static str = "list";
+    const ONE_ELEMENT_PER_BLOCK: bool = true;
 
     /// THE PLAIN MAP, which is what this field always was -- a `#[serde(default)]` map with no
     /// `with =`. An `i64` key has a string form a JSON object can carry, which is exactly why this
@@ -1109,7 +1617,7 @@ impl RecordedKind for ListKind {
     }
 
     fn resident(shard: &mut ShardState) -> &mut RecordedMap<Self> {
-        &mut shard.lists
+        &mut shard.bucket_index.lists
     }
 
     /// A list element's value is its address, which the outcome already carries whole. Nothing
@@ -1200,6 +1708,7 @@ where
 }
 
 impl AddressedElementMap for super::hash_field_map::HashFieldMap {
+    fn visit_addresses(&self, visit: impl FnMut(&ElementEntry)) { self.values().for_each(visit); }
     fn element_address(&self, element: &super::hash_field_map::FieldName) -> Option<&ElementEntry> {
         self.get(&element[..])
     }
@@ -1211,22 +1720,25 @@ impl AddressedElementMap for super::hash_field_map::HashFieldMap {
         // explicit slice comparison says so at the site rather than relying on the reader
         // knowing which of the two it is.
         self.iter().any(|(field, address)| {
-            field[..] != skip[..] && super::live_block_key(address) == block
+            super::live_block_key(address) == block && field[..] != skip[..]
         })
     }
 }
 
-/// `sets`, `zsets` and `lists`, through the one bound that tells a level-2 value where its page is.
+/// `sets`, `zsets` and `lists`, through the one bound that tells a level-2 value where its block is.
 ///
 /// `CarriedValue` is already the trait that answers "which address does this value name" -- the
 /// delta fold reads it to decide whether a carried element's block is still there. Reusing it is
-/// what keeps a zset's `(score, page)` from needing an arm of its own here: the pair already
-/// declares which half is the page.
+/// what keeps a zset's `(score, block)` from needing an arm of its own here: the pair already
+/// declares which half is the block.
 impl<E, V> AddressedElementMap for std::collections::BTreeMap<E, V>
 where
     E: Ord + serde::de::DeserializeOwned,
     V: serde::de::DeserializeOwned + super::CarriedValue,
 {
+    fn visit_addresses(&self, mut visit: impl FnMut(&ElementEntry)) {
+        self.values().for_each(|value| visit(super::CarriedValue::carried_address(value)));
+    }
     fn element_address(&self, element: &E) -> Option<&ElementEntry> {
         self.get(element).map(super::CarriedValue::carried_address)
     }
@@ -1234,11 +1746,33 @@ where
     fn any_element_other_than_at(&self, skip: &E, block: &ElementEntry) -> bool {
         let block = super::live_block_key(block);
         self.iter().any(|(element, value)| {
-            element != skip
-                && super::live_block_key(super::CarriedValue::carried_address(value)) == block
+            super::live_block_key(super::CarriedValue::carried_address(value)) == block
+                && element != skip
         })
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    static ELEMENT_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a rewrite or a removal had to look at the whole object to answer whether another
+/// element shares its block, on this thread since the last reset.
+#[cfg(test)]
+pub(in crate::engine) fn element_scans_for_test(reset: bool) -> u64 {
+    ELEMENT_SCANS.with(|scans| {
+        let now = scans.get();
+        if reset {
+            scans.set(0);
+        }
+        now
+    })
+}
+
+#[cfg(test)]
+#[path = "block_owner_query_tests.rs"]
+mod block_owner_query_tests;
 
 // =============================================================================================
 // THE WIRE. One impl pair, generic, delegating to whatever codec the kind's field already named.
@@ -1277,6 +1811,29 @@ impl<'de, K: RecordedKind> serde::Deserialize<'de> for RecordedMap<K> {
 }
 
 // ---------------------------------------------------------------------------------------------
+#[cfg(test)]
+#[path = "tests/shared_hash_fields.rs"]
+mod shared_hash_fields_tests;
+
+#[cfg(test)]
+#[path = "recorded_selected_compaction_tests.rs"]
+mod selected_compaction_visits;
+
+#[cfg(test)]
+#[path = "recorded_ordinal_tests.rs"]
+mod recorded_ordinal_tests;
+
+#[cfg(test)]
+#[path = "resident_timestamp_hint_tests.rs"]
+mod resident_timestamp_hint_tests;
+
+#[cfg(test)]
+impl RecordedMap<HashKind> {
+    fn remember_timestamp(&mut self, object_key: &str, field: &str, value: Option<(i64, i32)>) {
+        self.remember_timestamp_value(object_key, field, TimestampHintValue::Parsed(value));
+    }
+}
+
 // TEST FIXTURES. `#[cfg(test)]`, so none of this exists in a shipped binary, and each is named
 // `_for_test` so a production use cannot be mistaken for an ordinary write.
 // ---------------------------------------------------------------------------------------------
@@ -1289,33 +1846,131 @@ impl<K: RecordedKind> RecordedMap<K> {
         element: <K::Elements as ElementMap>::Element,
         value: <K::Elements as ElementMap>::Value,
     ) {
-        self.entries
-            .entry(std::sync::Arc::from(object_key))
-            .or_default()
-            .insert_element(element, value);
+        self.install_into(object_key, element, value);
     }
 
     pub(super) fn insert_elements_for_test(&mut self, object_key: &str, elements: K::Elements) {
+        self.ordinals.invalidate(object_key);
         self.entries.insert(std::sync::Arc::from(object_key), elements);
     }
 
     pub(super) fn remove_for_test(&mut self, object_key: &str) -> Option<K::Elements> {
+        self.ordinals.invalidate(object_key);
+        self.timestamp_hints.remove(object_key);
         self.entries.remove(object_key)
     }
 
     pub(super) fn clear_for_test(&mut self) {
+        self.ordinals.clear();
+        self.timestamp_hints = HashMap::new();
         self.entries.clear();
     }
 
     pub(super) fn elements_mut_for_test(&mut self, object_key: &str) -> Option<&mut K::Elements> {
+        self.ordinals.invalidate(object_key);
         self.entries.get_mut(object_key)
     }
 
     pub(super) fn take_for_test(&mut self) -> HashMap<ModelKey, K::Elements> {
+        self.ordinals.clear();
+        self.timestamp_hints = HashMap::new();
         std::mem::take(&mut self.entries)
     }
 
     pub(super) fn restore_for_test(&mut self, entries: HashMap<ModelKey, K::Elements>) {
+        self.ordinals.clear();
+        self.timestamp_hints = HashMap::new();
         self.entries = entries;
+    }
+}
+
+/// WHAT AN ELEMENT WRITE INTO A LIVE OBJECT ALLOCATES, measured at the map and not at the engine.
+///
+/// Every install arm here reaches the resident map through
+/// `entries.entry(Arc::from(object_key))`. `Arc::from(&str)` ALWAYS mallocs and copies, and
+/// `entry()` takes its key BY VALUE, so on an OCCUPIED slot the fresh `Arc` is built, copied into
+/// and dropped immediately: a malloc, a memcpy and a free for a key the map already holds.
+/// `remove_element` in this same file does the borrowed thing and allocates nothing.
+///
+/// KEY LENGTH IS THE DIMENSION, because a key COPY costs its own length. While the defect is
+/// present the per-write `alloc_bytes` of a long-keyed object exceeds a short-keyed one by about
+/// the key-length difference; once the install borrows, per-write bytes are INDEPENDENT of key
+/// length. That is a value only the fixed path can produce.
+///
+/// AND IT IS MEASURED AT THE MAP, NOT THROUGH `engine.execute`. Driving the public write path was
+/// tried first and cannot attribute: a write there allocated ~254 KB and grew 4,687 B per write
+/// when the key grew 200 B, because the key is carried about twenty-three times across the WAL
+/// record, the block record and the index entries. No fix to the install alone could flatten that,
+/// so the number proved nothing about this line. Varying a dimension that reaches far more than the
+/// function under test is not a control.
+///
+/// Every element is built BEFORE the probe opens; `format!` and `Arc::from` on the FIELD allocate
+/// too, and although a field name's length is equal in both arms, building them inside would put
+/// the measurement's own noise inside the window.
+#[cfg(test)]
+mod element_write_key_allocation {
+    use super::{HashKind, RecordedMap};
+
+    const WRITES: usize = 400;
+    const SHORT_KEY: usize = 8;
+    const LONG_KEY: usize = 208;
+
+    fn per_write(key_len: usize) -> (u64, f64) {
+        let key = "k".repeat(key_len);
+        let mut map: RecordedMap<HashKind> = RecordedMap::default();
+        // The FIRST install creates the slot. Everything measured below lands on an occupied one.
+        map.insert_element_for_test(
+            &key,
+            std::sync::Arc::from("seed"),
+            crate::block_store::ElementEntry::default(),
+        );
+        let elements: Vec<std::sync::Arc<str>> = (0..WRITES)
+            .map(|index| std::sync::Arc::from(format!("f{index:06}").as_str()))
+            .collect();
+        let probe = crate::alloc_probe::Probe::start();
+        for element in elements {
+            map.insert_element_for_test(
+                &key,
+                element,
+                crate::block_store::ElementEntry::default(),
+            );
+        }
+        let counts = probe.stop();
+        (counts.allocs, counts.alloc_bytes as f64 / WRITES as f64)
+    }
+
+    #[test]
+    #[ignore = "allocation measurement; needs --features alloc-probe"]
+    fn an_element_write_into_a_live_object_does_not_copy_its_key() {
+        // THE CANARY. Without `--features alloc-probe` the counting allocator is not installed,
+        // every counter reads zero, and the assertion below would pass on a zero that means
+        // nothing. Fail loudly on a known allocation instead.
+        let canary = crate::alloc_probe::Probe::start();
+        let sink: Vec<u8> = Vec::with_capacity(8192);
+        assert!(
+            canary.stop().allocs > 0,
+            "the counting allocator is not installed -- rerun with `--features alloc-probe`, or \
+             every number this test prints is a zero that means nothing"
+        );
+        drop(sink);
+
+        let (short_allocs, short_per) = per_write(SHORT_KEY);
+        let (long_allocs, long_per) = per_write(LONG_KEY);
+        let delta = long_per - short_per;
+        let key_delta = (LONG_KEY - SHORT_KEY) as f64;
+        eprintln!(
+            "  [element-write] {WRITES} installs into ONE existing object\n    \
+             short key ({SHORT_KEY} B): {short_allocs} allocs, {short_per:.1} B/write\n    \
+             long  key ({LONG_KEY} B): {long_allocs} allocs, {long_per:.1} B/write\n    \
+             per-write delta {delta:.1} B against a key-length delta of {key_delta:.0} B"
+        );
+
+        assert!(
+            delta < key_delta / 4.0,
+            "per-write allocation grew {delta:.1} B when the key grew {key_delta:.0} B, so an \
+             install into an EXISTING object is still copying the key it already has. Reach an \
+             occupied slot through a borrow, the way `remove_element` does, instead of building an \
+             `Arc` for `entry()` to drop"
+        );
     }
 }

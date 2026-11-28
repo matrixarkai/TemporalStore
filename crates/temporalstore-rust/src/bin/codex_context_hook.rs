@@ -3,18 +3,19 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use temporalstore_rust::{
-    extract_context, inject_context, ContextExtractRequest, ContextInjectRequest,
-    ContextModelProviderConfig, ContextRetrieveRequest, ContextSourceKind, ContextTier,
-    TemporalEngine,
+    context_provider_from_env, context_scope_nodes, extract_context, inject_context,
+    remember_context_scope, remember_context_scope_node, ContextExtractRequest, ContextIndexRef,
+    ContextInjectRequest, ContextModelProviderConfig, ContextRetrieveRequest, ContextSourceKind,
+    ContextTier, TemporalEngine, CONTEXT_SCOPE_NODE_CANDIDATE_LIMIT,
 };
 
 #[derive(Debug, Clone)]
@@ -22,8 +23,6 @@ struct Args {
     agent_name: String,
     event: String,
     root: PathBuf,
-    event_log: Option<PathBuf>,
-    event_log_enabled: bool,
     account_id: String,
     tenant_id: String,
     user_id: String,
@@ -32,7 +31,7 @@ struct Args {
     max_context_tokens: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 struct SessionIndex {
     sessions: BTreeMap<String, Vec<u64>>,
 }
@@ -66,11 +65,17 @@ fn main() {
         args.root.join("indexes"),
     );
     engine.load_shard(1);
+    let provider = context_provider_from_env();
 
     let tenant_hash = stable_hash64(&format!(
         "{}:{}:{}:{}",
         args.account_id, args.tenant_id, args.user_id, args.session_id
     ));
+    let catalog_hash = stable_hash64(&format!(
+        "{}:{}:{}",
+        args.account_id, args.tenant_id, args.user_id
+    ));
+    let _ = remember_context_scope(&engine, 1, catalog_hash, &args.session_id);
     let now_ms = now_ms();
     let source_id = format!(
         "{}:{}:{}:{:016x}",
@@ -98,7 +103,7 @@ fn main() {
                     text
                 ),
                 timestamp_ms: now_ms,
-                provider: ContextModelProviderConfig::default(),
+                provider: provider.clone(),
             },
         );
         ingest_status = json!({
@@ -114,16 +119,18 @@ fn main() {
         });
         if extract.status.ok && extract.node.node_hash != 0 {
             extracted_node_hash = Some(extract.node.node_hash);
-            remember_session_node(
-                &args.root,
-                &args.agent_name,
-                &args.session_id,
-                extract.node.node_hash,
-            );
+            let _ = remember_context_scope_node(&engine, 1, tenant_hash, &extract.index_ref);
         }
     }
 
-    let mut node_hashes = session_nodes(&args.root, &args.agent_name, &args.session_id);
+    let mut node_hashes = scope_nodes_with_legacy_import(
+        &engine,
+        tenant_hash,
+        catalog_hash,
+        &args.root,
+        &args.agent_name,
+        &args.session_id,
+    );
     if let Some(node_hash) = extracted_node_hash {
         node_hashes.push(node_hash);
     }
@@ -142,15 +149,38 @@ fn main() {
         // Durable memory, resources, skills, and promoted facts are ingested under
         // the stable `_global` scope; a brand-new session has no own nodes but still
         // receives global memory -- this is what surfaces cross-session context.
-        let (sess_ctx, sess_blocks, sess_tokens) =
-            retrieve_scope(&engine, tenant_hash, &node_hashes, &query, now_ms, &args, "session");
+        let (sess_ctx, sess_blocks, sess_tokens) = retrieve_scope(
+            &engine,
+            tenant_hash,
+            &node_hashes,
+            &query,
+            now_ms,
+            &args,
+            "session",
+            &provider,
+        );
         let global_tenant_hash = stable_hash64(&format!(
             "{}:{}:{}:_global",
             args.account_id, args.tenant_id, args.user_id
         ));
-        let global_nodes = session_nodes(&args.root, &args.agent_name, "_global");
-        let (glob_ctx, glob_blocks, glob_tokens) =
-            retrieve_scope(&engine, global_tenant_hash, &global_nodes, &query, now_ms, &args, "global");
+        let global_nodes = scope_nodes_with_legacy_import(
+            &engine,
+            global_tenant_hash,
+            catalog_hash,
+            &args.root,
+            &args.agent_name,
+            "_global",
+        );
+        let (glob_ctx, glob_blocks, glob_tokens) = retrieve_scope(
+            &engine,
+            global_tenant_hash,
+            &global_nodes,
+            &query,
+            now_ms,
+            &args,
+            "global",
+            &provider,
+        );
         let merged = merge_context_blocks(&[sess_ctx.as_str(), glob_ctx.as_str()]);
         if !merged.is_empty() {
             retrieve_status = json!({
@@ -188,13 +218,11 @@ fn main() {
         "retrieve": retrieve_status,
         "node_index": {
             "session_node_count": node_hashes.len(),
-            "path": session_index_path(&args.root, &args.agent_name),
+            "storage": "temporalstore",
+            "candidate_limit": CONTEXT_SCOPE_NODE_CANDIDATE_LIMIT,
         },
         "root": args.root,
-        "event_log": args.event_log.as_ref().map(|path| path.display().to_string()),
-        "event_log_enabled": args.event_log_enabled,
     });
-    append_event_log(args.event_log.as_ref(), args.event_log_enabled, &report);
     println!(
         "{}",
         serde_json::to_string(&report).expect("hook report should serialize")
@@ -213,11 +241,6 @@ fn parse_args() -> Args {
             std::env::var("TEMPORALSTORE_RUST_CODEX_HOOK_ROOT")
                 .unwrap_or_else(|_| "/tmp/temporalstore-rust-codex-hook".to_string()),
         ),
-        event_log: std::env::var("TEMPORALSTORE_RUST_CODEX_EVENT_LOG")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .map(PathBuf::from),
-        event_log_enabled: env_bool("TEMPORALSTORE_RUST_CODEX_EVENT_LOG_ENABLE"),
         account_id: std::env::var("MATRIXARK_ACCOUNT_ID")
             .unwrap_or_else(|_| "acct_codex".to_string()),
         tenant_id: std::env::var("MATRIXARK_TENANT_ID")
@@ -240,10 +263,6 @@ fn parse_args() -> Args {
             }
             "--event" => parsed.event = args.next().unwrap_or(parsed.event),
             "--root" => parsed.root = PathBuf::from(args.next().unwrap_or_default()),
-            "--event-log" => {
-                parsed.event_log = Some(PathBuf::from(args.next().unwrap_or_default()));
-                parsed.event_log_enabled = true;
-            }
             "--account-id" => parsed.account_id = args.next().unwrap_or(parsed.account_id),
             "--tenant-id" => parsed.tenant_id = args.next().unwrap_or(parsed.tenant_id),
             "--user-id" => parsed.user_id = args.next().unwrap_or(parsed.user_id),
@@ -368,7 +387,7 @@ fn role_for_event(event: &str) -> &'static str {
     }
 }
 
-fn session_nodes(root: &PathBuf, agent_name: &str, session_id: &str) -> Vec<u64> {
+fn legacy_session_nodes(root: &PathBuf, agent_name: &str, session_id: &str) -> Vec<u64> {
     let path = session_index_path(root, agent_name);
     fs::read_to_string(path)
         .ok()
@@ -377,20 +396,36 @@ fn session_nodes(root: &PathBuf, agent_name: &str, session_id: &str) -> Vec<u64>
         .unwrap_or_default()
 }
 
-fn remember_session_node(root: &PathBuf, agent_name: &str, session_id: &str, node_hash: u64) {
-    let path = session_index_path(root, agent_name);
-    let mut index = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<SessionIndex>(&text).ok())
-        .unwrap_or_default();
-    let nodes = index.sessions.entry(session_id.to_string()).or_default();
-    nodes.push(node_hash);
-    nodes.sort_unstable();
-    nodes.dedup();
-    let _ = fs::write(
-        path,
-        serde_json::to_vec_pretty(&index).expect("session index should serialize"),
-    );
+fn scope_nodes_with_legacy_import(
+    engine: &TemporalEngine,
+    tenant_hash: u64,
+    catalog_hash: u64,
+    root: &PathBuf,
+    agent_name: &str,
+    session_id: &str,
+) -> Vec<u64> {
+    let nodes = context_scope_nodes(engine, 1, tenant_hash);
+    if !nodes.is_empty() {
+        return nodes;
+    }
+
+    let legacy_nodes = legacy_session_nodes(root, agent_name, session_id);
+    if !legacy_nodes.is_empty() {
+        let _ = remember_context_scope(engine, 1, catalog_hash, session_id);
+    }
+    for node_hash in legacy_nodes {
+        let _ = remember_context_scope_node(
+            engine,
+            1,
+            tenant_hash,
+            &ContextIndexRef {
+                primary_node_hash: node_hash,
+                primary_event_time_ms: 1,
+                event_id_hash: node_hash,
+            },
+        );
+    }
+    context_scope_nodes(engine, 1, tenant_hash)
 }
 
 fn session_index_path(root: &PathBuf, agent_name: &str) -> PathBuf {
@@ -428,18 +463,14 @@ fn agent_profile(agent_name: &str) -> &'static str {
     }
 }
 
-fn env_bool(name: &str) -> bool {
-    temporalstore_rust::env_flag::env_bool(name, false)
-}
-
 /// How many characters of retrieved context one hook invocation may hand back.
 ///
-/// The operator page states the rule this control follows: "The value is floored at 1000 -- a
+/// The operator block states the rule this control follows: "The value is floored at 1000 -- a
 /// smaller number is raised to it -- and a value that is not an integer falls back to 40000
 /// without complaining." `matrixark_codex_hook` and `matrixark_agent_hook` both apply that floor.
 /// This reader did not, and it also read `0` as "not set" rather than as a number below the floor:
 ///
-/// | written | the page, and both python readers | this reader, before |
+/// | written | the block, and both python readers | this reader, before |
 /// |---|---|---|
 /// | `500` | 1000 | 500 |
 /// | `100` | 1000 | 100 |
@@ -451,7 +482,7 @@ fn env_bool(name: &str) -> bool {
 /// is present and this binary when it is not. So `=0` meant 1000 characters on one box and 40000
 /// on another, for a reason that is not configuration.
 ///
-/// Signed on purpose. The page says a value BELOW the floor is raised to it, and `-1` is below the
+/// Signed on purpose. The block says a value BELOW the floor is raised to it, and `-1` is below the
 /// floor; parsed as a `usize` it is not a number at all and takes the unset path instead.
 fn additional_context_char_limit() -> usize {
     let written: i64 = temporalstore_rust::env_flag::env_number(
@@ -480,25 +511,6 @@ fn additional_context_from_injected(injected: &str, limit: usize) -> String {
     }
 }
 
-fn append_event_log(path: Option<&PathBuf>, enabled: bool, report: &Value) {
-    if !enabled {
-        return;
-    }
-    let Some(path) = path else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(
-            file,
-            "{}",
-            serde_json::to_string(report).expect("hook event should serialize")
-        );
-    }
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -522,6 +534,7 @@ fn retrieve_scope(
     now_ms: u64,
     args: &Args,
     scope: &str,
+    provider: &ContextModelProviderConfig,
 ) -> (String, usize, u64) {
     if node_hashes.is_empty() {
         return (String::new(), 0, 0);
@@ -541,7 +554,8 @@ fn retrieve_scope(
         max_event_nodes: 8,
         prefer_current_agent: false,
         current_agent_scope_key: format!("agent:{}", agent_profile(&args.agent_name)),
-        provider: ContextModelProviderConfig::default(),
+        provider: provider.clone(),
+        include_debug: false,
     };
     let inject = inject_context(
         engine,
@@ -551,12 +565,16 @@ fn retrieve_scope(
             session_hash: stable_hash64(&format!("{}:{}", args.session_id, scope)),
             query_id: format!("{}:{}:{:016x}", args.event, scope, stable_hash64(query)),
             max_prompt_tokens: args.max_context_tokens,
-            provider: ContextModelProviderConfig::default(),
+            provider: provider.clone(),
         },
     );
     let ctx =
         additional_context_from_injected(&inject.injected_prompt, additional_context_char_limit());
-    (ctx, inject.selected_blocks.len(), inject.audit.selected_tokens as u64)
+    (
+        ctx,
+        inject.selected_blocks.len(),
+        inject.audit.selected_tokens as u64,
+    )
 }
 
 /// Merge multiple `<context>...</context>` blocks into one, dropping empties.
@@ -660,24 +678,6 @@ mod tests {
         );
         assert_eq!(role_for_event("cursor.tool"), "tool");
         assert_eq!(role_for_event("claude.stop"), "assistant");
-    }
-
-    #[test]
-    fn external_event_log_is_debug_opt_in() {
-        let path = std::env::temp_dir().join(format!(
-            "temporalstore-rust-codex-hook-test-{}.jsonl",
-            now_ms()
-        ));
-        let _ = fs::remove_file(&path);
-        let report = json!({"status": "ok", "event": "UserPromptSubmit"});
-
-        append_event_log(Some(&path), false, &report);
-        assert!(!path.exists());
-
-        append_event_log(Some(&path), true, &report);
-        let written = fs::read_to_string(&path).expect("debug event log should be written");
-        assert!(written.contains("UserPromptSubmit"));
-        let _ = fs::remove_file(&path);
     }
 
     // shared-corpus: codex_mcp_multi_agent_context_hook_parity

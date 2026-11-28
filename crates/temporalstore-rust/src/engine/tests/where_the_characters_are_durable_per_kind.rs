@@ -7,11 +7,11 @@
 //! [`super::the_entry_cannot_name_its_object_by_slot`] refuses a bucket-relative ordinal on Ground
 //! 2 -- the entry is the only durable home of the key's characters -- and
 //! [`super::an_assigned_durable_id_defeats_ground_one_only`] prices an assigned id and finds it
-//! orthogonal to that ground. BOTH WERE ARGUED ABOUT THE PAGE ENTRY, AND THE ENTRY HAS SINCE LOST
+//! orthogonal to that ground. BOTH WERE ARGUED ABOUT THE BLOCK ENTRY, AND THE ENTRY HAS SINCE LOST
 //! THE FIELD: `BlockIndex` is `model_id`, `address`, `dirty`, `deleted` and nothing else,
 //! const-asserted at 24 bytes. So the refusals' subject is gone and their ground has MOVED one
 //! structure outwards, to `ObjectBlockLookup` -- which is keyed by `Arc<str>` and from which
-//! `impl Serialize for CoreIndex` composes every page's written key through
+//! `impl Serialize for CoreIndex` composes every block's written key through
 //! `BlockKeysByPosition::from_lookup`.
 //!
 //! WHICH MAKES THE OPEN QUESTION NARROWER AND ANSWERABLE: if the key's characters are ALREADY held
@@ -33,11 +33,11 @@
 //!     rather than assumed: [`the_lookup_is_empty_after_a_round_trip_so_it_cannot_be_the_source`]
 //!     measures that `object_block_lookup` comes back EMPTY, which is what makes every other arm
 //!     here a statement about some OTHER structure.
-//!   * WITHOUT A PAGE READ -- the measurement is taken on the decode alone. `ShardState`'s serde
+//!   * WITHOUT A BLOCK READ -- the measurement is taken on the decode alone. `ShardState`'s serde
 //!     impls are the whole apparatus; there is no block store in this module, so a recovery that
 //!     needed one could not register as a success. That matters because the kinds that refuse are
 //!     precisely the ones whose maps `reconcile_secondary_views_from_bucket_index` restores by
-//!     READING BLOCKS, which is a page read and is also downstream of the index's own page keys.
+//!     READING BLOCKS, which is a block read and is also downstream of the index's own block keys.
 //!
 //! # THE ANSWER, PER KIND
 //!
@@ -94,7 +94,7 @@
 //! `skip_serializing` and there is no second durable map keyed by its object key -- the shape that
 //! saves `context_event` simply does not exist for it. `released_model_kind_is_addressable`'s own
 //! first term says the same thing from the other side: these two maps "are rebuilt FROM the bucket
-//! index on load", so for them the index's stored page key is the only durable home of the
+//! index on load", so for them the index's stored block key is the only durable home of the
 //! characters, and an index that stopped storing characters would leave them nothing. That is
 //! Ground 2, intact, for one kind out of fifteen.
 //!
@@ -161,22 +161,22 @@ fn shard_with_one_object_of_every_kind(suffix: &str) -> ShardState {
     shard
         .set_string_address(key_for("string", &suffix).as_str().into(), &address());
     shard
-        .hashes
+        .bucket_index.hashes
         .insert_element_for_test(
             &key_for("hash", suffix),
             std::sync::Arc::from("field-a"),
             address(),
         );
     shard
-        .sets
+        .bucket_index.sets
         .insert_element_for_test(&key_for("set", suffix), b"member-a".to_vec(), address());
-    shard.zsets.insert_element_for_test(
+    shard.bucket_index.zsets.insert_element_for_test(
         &key_for("zset", suffix),
         b"member-a".to_vec(),
         (7, address()),
     );
     shard
-        .lists
+        .bucket_index.lists
         .insert_element_for_test(&key_for("list", suffix), 1i64, address());
 
     let mut series = BTreeMap::new();
@@ -290,10 +290,10 @@ fn kind_map_holds(shard: &ShardState, kind: &str, suffix: &str) -> bool {
     let key = key_for(kind, suffix);
     match kind {
         "string" => shard.strings().contains_key(key.as_str()),
-        "hash" => shard.hashes.contains_key(&key),
-        "set" => shard.sets.contains_key(&key),
-        "zset" => shard.zsets.contains_key(&key),
-        "list" => shard.lists.contains_key(&key),
+        "hash" => shard.bucket_index.hashes.contains_key(&key),
+        "set" => shard.bucket_index.sets.contains_key(&key),
+        "zset" => shard.bucket_index.zsets.contains_key(&key),
+        "list" => shard.bucket_index.lists.contains_key(&key),
         "feature" => shard.features().contains_key(&key[..]),
         "control_state" => shard.control_state_blocks().contains_key(key.as_str()),
         "context_node" => shard.context_nodes().contains_key(key.as_str()),
@@ -492,7 +492,7 @@ fn an_event_object_with_no_timeline_entry_now_has_a_durable_home() {
     );
     assert!(
         !reloaded.context_event_timeline.contains_key(key.as_str()),
-        "the timeline entry was removed before the trip and must still be absent, or this arm is          not about the state it claims to construct"
+        "the timeline entry was removed before the trip and must still be absent, or this arm is not about the state it claims to construct"
     );
 }
 
@@ -552,16 +552,16 @@ fn maps_naming(shard: &ShardState, key: &str) -> Vec<&'static str> {
     if shard.strings().contains_key(key) {
         found.push("strings");
     }
-    if shard.hashes.contains_key(key) {
+    if shard.bucket_index.hashes.contains_key(key) {
         found.push("hashes");
     }
-    if shard.sets.contains_key(key) {
+    if shard.bucket_index.sets.contains_key(key) {
         found.push("sets");
     }
-    if shard.zsets.contains_key(key) {
+    if shard.bucket_index.zsets.contains_key(key) {
         found.push("zsets");
     }
-    if shard.lists.contains_key(key) {
+    if shard.bucket_index.lists.contains_key(key) {
         found.push("lists");
     }
     if shard.features().contains_key(key) {

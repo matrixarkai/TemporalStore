@@ -152,7 +152,7 @@ fn main() {
         .unwrap_or_else(default_root);
     fs::create_dir_all(root.join("cache-a")).expect("create cache-a");
     fs::create_dir_all(root.join("cache-b")).expect("create cache-b");
-    fs::create_dir_all(root.join("blocks")).expect("create pages");
+    fs::create_dir_all(root.join("blocks")).expect("create blocks");
     fs::create_dir_all(root.join("indexes")).expect("create indexes");
 
     let engine = TemporalEngine::with_local_dirs(
@@ -340,6 +340,7 @@ fn write_context_records(engine: &TemporalEngine) -> usize {
                     compact_attrs: Vec::new(),
                     // No vector on this fixture; empty is what a record without one holds.
                     vector: Vec::new(),
+                    embedding_model_hash: 0,
                 }),
                 first_write_only: true,
                 cold_storage: false,
@@ -427,6 +428,7 @@ fn append_context_records_after_restart(engine: &TemporalEngine) -> usize {
                     compact_attrs: Vec::new(),
                     // No vector on this fixture; empty is what a record without one holds.
                     vector: Vec::new(),
+                    embedding_model_hash: 0,
                 }),
                 first_write_only: true,
                 cold_storage: false,

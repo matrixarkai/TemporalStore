@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! THE PAGE LIST OF ONE BUCKET, AS A CONTAINER.
+//! THE BLOCK LIST OF ONE BUCKET, AS A CONTAINER.
 //!
 //! `BlockIndexMap::Many` held a `BTreeMap<u64, BlockIndex>` from #654 until #1963. This module is
 //! the measurement that replaced it with a flat list, and the guards that make the replacement a
 //! container change rather than a behaviour change.
 //!
 //! WHAT A TREE COSTS HERE. A `BTreeMap` leaf carries eleven value slots whether or not it fills
-//! them. At a 104-byte page entry that is 16 + 11x8 + 11x104 = 1,248 bytes of node per eleven
-//! pages, and the fill was measured at 63% -- so a page in a tree pays for about one and a half
+//! them. At a 104-byte block entry that is 16 + 11x8 + 11x104 = 1,248 bytes of node per eleven
+//! blocks, and the fill was measured at 63% -- so a block in a tree pays for about one and a half
 //! slots. A list pays for its own entry and for whatever capacity slack the growth policy leaves,
 //! and the growth policy is something this engine chooses. That is the whole of the argument, and
 //! every figure below is a measurement of one side of it.
@@ -23,7 +23,7 @@
 //!     representation, not by a sort at each reader.
 //!   * DUPLICATES. A map deduplicated by construction; a list does not.
 //!     `a_second_insert_of_the_same_block_replaces_it_rather_than_adding_beside_it` drives the
-//!     rewrite that would otherwise file a page twice, on both arms.
+//!     rewrite that would otherwise file a block twice, on both arms.
 //!   * THE STORED SHAPE. `BlockIndexMap` serializes as the same map of rendered string keys, in
 //!     the same string order, that it always did.
 //!     `the_stored_block_index_is_byte_for_byte_what_the_tree_wrote` holds that with an injection
@@ -34,7 +34,7 @@
 //! no `Many` arm is ever built, so a measurement taken there cannot say anything about the shape
 //! this module changes. `docs/runtime_tuning.md` tells an operator to set
 //! `TS_SHARD_END_ROUTING_BUCKET=1023`. Both ranges are measured at both corpus sizes, and the
-//! narrow arm ASSERTS it reached a multi-page bucket before any figure taken from it is believed.
+//! narrow arm ASSERTS it reached a multi-block bucket before any figure taken from it is believed.
 #![allow(clippy::all)]
 use super::*;
 use crate::engine::state::{
@@ -44,7 +44,7 @@ use crate::engine::state::{
 };
 use std::mem::size_of;
 
-/// The shortest list the `Many` arm ever holds. A bucket with one page is held inline and a
+/// The shortest list the `Many` arm ever holds. A bucket with one block is held inline and a
 /// bucket with none is `Empty`, so no shorter list exists to choose a strategy for.
 const SHORTEST_MANY: usize = 2;
 use std::collections::BTreeMap;
@@ -76,7 +76,7 @@ fn engine_on(dir: &std::path::Path) -> TemporalEngine {
 fn load_on(engine: &TemporalEngine, end_routing_bucket: u32) {
     let response = engine.load_shard_with(crate::control::LoadShardRequest {
         shard_id: 1,
-        table_name: "flat-page-list".to_string(),
+        table_name: "flat-block-list".to_string(),
         shard_uri: "local://flat-page-list/1".to_string(),
         start_routing_bucket: 0,
         end_routing_bucket,
@@ -119,7 +119,7 @@ fn seed_routed(engine: &TemporalEngine, count: usize) -> Vec<String> {
 // 1. PRICE THE LENGTH FIRST: THE DISTRIBUTION, NEVER A MEAN
 // =============================================================================================
 
-/// Pages held per routing bucket, as bucket counts keyed by pages held.
+/// Blocks held per routing bucket, as bucket counts keyed by blocks held.
 #[derive(Debug, Default, Clone)]
 struct Lengths {
     counts: BTreeMap<usize, usize>,
@@ -140,7 +140,7 @@ impl Lengths {
 
     /// The length at or below which `fraction` of BUCKETS sit.
     ///
-    /// Over buckets and not over pages, because the question a representation asks is "how long is
+    /// Over buckets and not over blocks, because the question a representation asks is "how long is
     /// the list I am about to walk", and every bucket asks it once.
     fn percentile(&self, fraction: f64) -> usize {
         let buckets = self.buckets();
@@ -170,7 +170,7 @@ impl Lengths {
 
     fn report(&self, label: &str) {
         println!(
-            "  {label}: {} buckets, {} pages | p50 {} p90 {} p99 {} MAX {} | mean {:.4}",
+            "  {label}: {} buckets, {} blocks | p50 {} p90 {} p99 {} MAX {} | mean {:.4}",
             self.buckets(),
             self.blocks(),
             self.percentile(0.50),
@@ -184,37 +184,39 @@ impl Lengths {
 
 /// Lengths of the `Many` arm only -- the lists a scan actually walks.
 fn many_arm_lengths(engine: &TemporalEngine) -> Lengths {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut lengths = Lengths::default();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        if matches!(bucket.block_index, BlockIndexMap::Many(_)) {
-            *lengths.counts.entry(bucket.block_index.len()).or_default() += 1;
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        let mut lengths = Lengths::default();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            if matches!(bucket.block_index, BlockIndexMap::Many(_)) {
+                *lengths.counts.entry(bucket.block_index.len()).or_default() += 1;
+            }
         }
-    }
-    lengths
+        lengths
+    })
 }
 
 /// (Empty, One, Many) bucket counts.
 ///
-/// The single-page arm holds a POINTER rather than an inline entry now, so `One` costs eight bytes
+/// The single-block arm holds a POINTER rather than an inline entry now, so `One` costs eight bytes
 /// in the node plus one allocation instead of the width of a whole entry. The three-way split is
 /// unchanged, and it is still what the container decision turns on.
 fn arms(engine: &TemporalEngine) -> (usize, usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut counts = (0usize, 0usize, 0usize);
-    for bucket in shard.bucket_index.bucket_map.values() {
-        match &bucket.block_index {
-            BlockIndexMap::Empty => counts.0 += 1,
-            BlockIndexMap::One(_, _) => counts.1 += 1,
-            BlockIndexMap::Many(_) => counts.2 += 1,
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        let mut counts = (0usize, 0usize, 0usize);
+        for bucket in shard.bucket_index.bucket_map.values() {
+            match &bucket.block_index {
+                BlockIndexMap::Empty => counts.0 += 1,
+                BlockIndexMap::One(_, _) => counts.1 += 1,
+                BlockIndexMap::Many(_) => counts.2 += 1,
+            }
         }
-    }
-    counts
+        counts
+    })
 }
 
-/// THE ARM HISTOGRAM AND THE PAGES-PER-KEY DISTRIBUTION, AT BOTH RANGES, AT TWO CORPUS SIZES.
+/// THE ARM HISTOGRAM AND THE BLOCKS-PER-KEY DISTRIBUTION, AT BOTH RANGES, AT TWO CORPUS SIZES.
 ///
 /// The number a container decision rests on is the LENGTH DISTRIBUTION, and a mean cannot carry
 /// it: a scan's cost lives entirely in the tail, and the tail is what a mean hides. So this
@@ -247,25 +249,24 @@ fn the_block_list_length_distribution_is_reported_as_a_histogram() {
             for (held, count) in &lengths.counts {
                 if *held <= 4 || held % 8 == 0 || *held == lengths.widest() {
                     println!(
-                        "      {held:>4} page(s): {count:>6} buckets ({:>7.3}%)",
+                        "      {held:>4} block(s): {count:>6} buckets ({:>7.3}%)",
                         100.0 * *count as f64 / lengths.buckets().max(1) as f64
                     );
                 }
             }
-            let indexed: usize = {
-                let shards = engine.shards.read().expect("engine lock poisoned");
-                let shard = shards.get(&1).expect("shard is loaded");
+            let indexed: usize = engine.shards.with_state(1, |shard| {
+                let shard = shard.expect("shard is loaded");
                 shard
                     .bucket_index
                     .bucket_map
                     .values()
                     .map(|bucket| bucket.block_index.len())
                     .sum()
-            };
+            });
             assert_eq!(
                 indexed,
                 keys.len(),
-                "{records}/{range}: the index holds {indexed} pages for {} written keys, so the \
+                "{records}/{range}: the index holds {indexed} blocks for {} written keys, so the \
                  distribution above is not this fixture's",
                 keys.len()
             );
@@ -280,26 +281,26 @@ fn the_block_list_length_distribution_is_reported_as_a_histogram() {
                 assert!(
                     lengths.widest() >= 2,
                     "{records} records on {range}: the widest `Many` list holds \
-                     {} page(s), which is not a multi-page list",
+                     {} block(s), which is not a multi-block list",
                     lengths.widest()
                 );
             } else {
                 assert_eq!(
                     many, 0,
                     "{records} records on the whole keyspace put {many} bucket(s) on the `Many` \
-                     arm; at one page a bucket none should be, and if any are then this arm is \
-                     not the single-page shape it is being read as"
+                     arm; at one block a bucket none should be, and if any are then this arm is \
+                     not the single-block shape it is being read as"
                 );
             }
         }
     }
     assert!(
         narrow_reached_many > 0 && widest_seen >= 2,
-        "no multi-page list was built at either corpus size; every figure above would be vacuous"
+        "no multi-block list was built at either corpus size; every figure above would be vacuous"
     );
     println!(
-        "  the widest page list seen across both corpus sizes on 0..{NARROW_END} holds \
-         {widest_seen} pages"
+        "  the widest block list seen across both corpus sizes on 0..{NARROW_END} holds \
+         {widest_seen} blocks"
     );
 }
 
@@ -307,32 +308,27 @@ fn the_block_list_length_distribution_is_reported_as_a_histogram() {
 // 2. ORDER -- THE CENTRAL RISK, ANSWERED BY THE REPRESENTATION
 // =============================================================================================
 
-/// One page WITH ITS OBJECT KEY BESIDE IT rather than on it.
+/// One block WITH ITS OBJECT KEY BESIDE IT rather than on it.
 ///
 /// The pair is the shape every production site uses: `BlockIndexMap::insert`, `insert_released`
 /// and `block_index_handle` all take the identity as a PARAMETER, because the entry is losing its
 /// own copy. A fixture handing back a bare entry would force each caller to read the key off the
-/// page, which is the one thing this change removes.
+/// block, which is the one thing this change removes.
 fn block(
     object_key: &str,
-    component: Option<&str>,
+    element_name: Option<&str>,
     slab: u64,
     offset: u64,
 ) -> (std::sync::Arc<str>, BlockIndex) {
     (
         std::sync::Arc::from(object_key),
-        BlockIndex {
-            model_id: crate::engine::storage_bucket_internals::StoredModelKind::String,
-            address: crate::block_store::ElementEntry::from_parts(
+        BlockIndex::new(crate::engine::storage_bucket_internals::StoredModelKind::String, crate::block_store::ElementEntry::from_parts(
                 slab,
                 offset,
                 32,
                 Some(7),
                 Some(11),
-            ),
-            dirty: false,
-            deleted: false,
-        },
+            ), false, false),
     )
 }
 
@@ -355,23 +351,23 @@ fn walk(index: &BlockIndexMap) -> Vec<u64> {
 /// production readers depend on that, and none of them would fail a test if it changed -- each
 /// would quietly produce a different answer:
 ///
-///   1. `engine::collect_command_index_items_for` emits one index-log item per page IN THIS
+///   1. `engine::collect_command_index_items_for` emits one index-log item per block IN THIS
 ///      ORDER, so the order is what goes into the index log.
-///   2. `storage_bucket_internals::collect_live_block_entries` materialises the live page set in
+///   2. `storage_bucket_internals::collect_live_block_entries` materialises the live block set in
 ///      this order; the dump manifest, WAL reclaim, compaction and the GC snapshot all read it.
 ///   3. `storage_bucket_internals`' storage-topology sampler walks it and BREAKS at
-///      `MAX_STORAGE_TOPOLOGY_SAMPLES`, so the order decides WHICH pages are sampled.
+///      `MAX_STORAGE_TOPOLOGY_SAMPLES`, so the order decides WHICH blocks are sampled.
 ///   4. `engine::bucket_index_shape_for_test` renders it as the string that a shard built by
 ///      commands is compared against a shard rebuilt from records -- two different fill orders.
 ///   5. `bucket_store::bucket_index_block_address`'s whole-scan fallback takes the FIRST match.
 ///
 /// Keeping the list sorted by the handle the tree was keyed by makes all five see the identical
-/// sequence. This asserts exactly that, by filling the same pages in three different orders.
+/// sequence. This asserts exactly that, by filling the same blocks in three different orders.
 ///
-/// AND IT CARRIES ITS OWN NEGATIVE CONTROL: the same pages appended UNSORTED are shown to give a
+/// AND IT CARRIES ITS OWN NEGATIVE CONTROL: the same blocks appended UNSORTED are shown to give a
 /// different walk, so a run in which the sort silently stopped happening cannot pass.
 ///
-/// rust-internal: page index ordering, no product behaviour
+/// rust-internal: block index ordering, no product behaviour
 #[test]
 fn an_unsorted_block_list_would_reorder_every_walk_of_this_index() {
     let blocks: Vec<(std::sync::Arc<str>, BlockIndex)> = (0..24)
@@ -391,17 +387,17 @@ fn an_unsorted_block_list_would_reorder_every_walk_of_this_index() {
     assert_eq!(
         forwards.len(),
         blocks.len(),
-        "the fixture filed {} of {} pages, so the walk below is not over the set it claims",
+        "the fixture filed {} of {} blocks, so the walk below is not over the set it claims",
         forwards.len(),
         blocks.len()
     );
     assert_eq!(
         forwards, backwards,
-        "filling the same pages in the opposite order produced a different walk"
+        "filling the same blocks in the opposite order produced a different walk"
     );
     assert_eq!(
         forwards, shuffled,
-        "filling the same pages in a third order produced a different walk"
+        "filling the same blocks in a third order produced a different walk"
     );
     assert!(
         forwards.windows(2).all(|pair| pair[0] < pair[1]),
@@ -422,12 +418,12 @@ fn an_unsorted_block_list_would_reorder_every_walk_of_this_index() {
     );
 }
 
-/// The walk survives a page being REMOVED from the middle and another inserted after it.
+/// The walk survives a block being REMOVED from the middle and another inserted after it.
 ///
 /// A sorted list inserts in the middle; a guard that only ever appends would not notice a policy
 /// that pushed to the back.
 ///
-/// rust-internal: page index ordering, no product behaviour
+/// rust-internal: block index ordering, no product behaviour
 #[test]
 fn the_walk_stays_ascending_across_removals_and_middle_inserts() {
     let mut live = BlockSlabLiveIndex::default();
@@ -453,7 +449,7 @@ fn the_walk_stays_ascending_across_removals_and_middle_inserts() {
     let handles = walk(&index);
     assert!(
         handles.len() > 16,
-        "only {} pages survived the churn; the list is too short to say anything about order",
+        "only {} blocks survived the churn; the list is too short to say anything about order",
         handles.len()
     );
     assert!(
@@ -470,33 +466,33 @@ fn the_walk_stays_ascending_across_removals_and_middle_inserts() {
 ///
 /// EVERY INSERT PATH REACHES `insert_unaccounted`: `BlockIndexMap::insert` (the accounted write
 /// path, four production call sites), `insert_released` (the one caller that re-files a released
-/// bucket's already-counted pages), and the `FromIterator` a load arrives through. So the
+/// bucket's already-counted blocks), and the `FromIterator` a load arrives through. So the
 /// duplicate decision is made in one place, and it is REPLACE -- which is what the map did, and
-/// what a rewrite of the same page needs, because the lookup refs on disk hold the handle and a
-/// second entry under it would be a page that can be found twice or lost on the next rewrite.
+/// what a rewrite of the same block needs, because the lookup refs on disk hold the handle and a
+/// second entry under it would be a block that can be found twice or lost on the next rewrite.
 ///
 /// Driven on BOTH arms: a duplicate arriving at `One` and a duplicate arriving at `Many`.
 ///
-/// rust-internal: page index insert semantics, no product behaviour
+/// rust-internal: block index insert semantics, no product behaviour
 #[test]
 fn a_second_insert_of_the_same_block_replaces_it_rather_than_adding_beside_it() {
     let mut live = BlockSlabLiveIndex::default();
 
-    // --- The One arm, whose entry is now behind a pointer. A rewrite of the same page replaces the
+    // --- The One arm, whose entry is now behind a pointer. A rewrite of the same block replaces the
     // --- entry INSIDE the box it already has, so it allocates nothing and does not spill.
     //
     // WHAT A "REWRITE" IS HERE, BECAUSE IT IS NARROWER THAN IT SOUNDS. `block_index_handle` hashes
-    // the model kind, the object key, the component AND the address -- slab, offset, length, block id
-    // and generation. So a page that MOVES gets a different handle and is a different entry; the only
-    // thing that reaches the replace branch is re-filing the BYTE-IDENTICAL page, which is what a
+    // the model kind, the object key, the element name AND the address -- slab, offset, length, block id
+    // and generation. So a block that MOVES gets a different handle and is a different entry; the only
+    // thing that reaches the replace branch is re-filing the BYTE-IDENTICAL block, which is what a
     // repeated append of an unchanged value produces.
     //
     // AND THAT IS WHY THE OBSERVABLE IS THE TALLY RATHER THAN THE ENTRY. A mutation run replaced
-    // `mem::replace(&mut **held, page)` with a no-op returning `None` and it SURVIVED: the stored
+    // `mem::replace(&mut **held, block)` with a no-op returning `None` and it SURVIVED: the stored
     // entry is byte-identical either way, so no amount of reading it back can tell the two apart.
     // What CAN tell them apart is the accounting. `insert` discharges the displaced address and
-    // charges the new one, which for an identical page nets to zero; a branch that reports no
-    // displaced address charges without discharging and DOUBLE-COUNTS the page. One page filed twice
+    // charges the new one, which for an identical block nets to zero; a branch that reports no
+    // displaced address charges without discharging and DOUBLE-COUNTS the block. One block filed twice
     // must leave one live ref, not two, and that is what this asserts.
     let mut index = BlockIndexMap::default();
     let (only_key, only) = block("solo", None, 5, 128);
@@ -504,12 +500,12 @@ fn a_second_insert_of_the_same_block_replaces_it_rather_than_adding_beside_it() 
     assert_eq!(
         1,
         live.tally(5).block_refs,
-        "one page filed once left {} live ref(s) on its slab, not 1",
+        "one block filed once left {} live ref(s) on its slab, not 1",
         live.tally(5).block_refs
     );
     let again = index.insert(&only_key, only.clone(), &mut live);
-    assert_eq!(first, again, "the same page took two different handles");
-    assert_eq!(1, index.len(), "a rewrite on the One arm filed {} pages", index.len());
+    assert_eq!(first, again, "the same block took two different handles");
+    assert_eq!(1, index.len(), "a rewrite on the One arm filed {} blocks", index.len());
     assert!(
         matches!(index, BlockIndexMap::One(..)),
         "a rewrite on the One arm spilled the bucket onto a list"
@@ -517,15 +513,15 @@ fn a_second_insert_of_the_same_block_replaces_it_rather_than_adding_beside_it() 
     assert_eq!(
         1,
         live.tally(5).block_refs,
-        "one page filed TWICE left {} live ref(s) on its slab. The replace branch must report the \
+        "one block filed TWICE left {} live ref(s) on its slab. The replace branch must report the \
          address it displaced so the tally can discharge it; a branch that reports none charges \
-         without discharging and the store believes it holds twice the pages it does",
+         without discharging and the store believes it holds twice the blocks it does",
         live.tally(5).block_refs
     );
     assert_eq!(
         only.address.length(),
         live.tally(5).bytes,
-        "one page filed twice left {} live bytes on its slab against the page's own {}; the \
+        "one block filed twice left {} live bytes on its slab against the block's own {}; the \
          displaced address was not discharged",
         live.tally(5).bytes,
         only.address.length()
@@ -545,7 +541,7 @@ fn a_second_insert_of_the_same_block_replaces_it_rather_than_adding_beside_it() 
         for (object_key, entry) in &blocks {
             index.insert(object_key, entry.clone(), &mut live);
         }
-        assert_eq!(length, index.len(), "the fixture filed the wrong number of pages");
+        assert_eq!(length, index.len(), "the fixture filed the wrong number of blocks");
         assert!(
             matches!(index, BlockIndexMap::Many(_)),
             "a list of {length} did not reach the Many arm"
@@ -555,49 +551,49 @@ fn a_second_insert_of_the_same_block_replaces_it_rather_than_adding_beside_it() 
         assert_eq!(
             length,
             index.len(),
-            "re-filing a page at length {length} grew the list to {}; the list is holding the \
-             same page twice",
+            "re-filing a block at length {length} grew the list to {}; the list is holding the \
+             same block twice",
             index.len()
         );
         assert_eq!(
             block_index_handle(target_key, target),
             handle,
-            "the rewrite was filed under a handle that is not the page's own"
+            "the rewrite was filed under a handle that is not the block's own"
         );
         assert!(
             walk(&index).windows(2).all(|pair| pair[0] < pair[1]),
             "the list stopped being sorted after a duplicate insert at length {length}"
         );
-        // And the page that came back is the one just written, not the one it displaced.
-        let stored = index.get(&handle).expect("the rewritten page is findable");
+        // And the block that came back is the one just written, not the one it displaced.
+        let stored = index.get(&handle).expect("the rewritten block is findable");
         assert_eq!(
             target.address, stored.address,
             "the duplicate insert left the displaced address in place"
         );
         // AND THE TALLY DID NOT DOUBLE-COUNT IT -- the same blind spot the One arm had. A handle
-        // hashes the address, so a re-filed page is byte-identical and reading the entry back cannot
-        // distinguish a replacement from a no-op. The accounting can: this list's pages each sit on
+        // hashes the address, so a re-filed block is byte-identical and reading the entry back cannot
+        // distinguish a replacement from a no-op. The accounting can: this list's blocks each sit on
         // slab 9, so `length` refs is right and `length + 1` is the overwrite failing to discharge.
         assert_eq!(
             length as u64,
             live.tally(9).block_refs,
-            "a list of {length} with one page re-filed holds {} live ref(s) on its slab, not \
+            "a list of {length} with one block re-filed holds {} live ref(s) on its slab, not \
              {length}; the overwrite charged the new address without discharging the one it displaced",
             live.tally(9).block_refs
         );
     }
 }
 
-/// A rewrite that MOVES the page charges the tally the move, which is what a replace has to do
+/// A rewrite that MOVES the block charges the tally the move, which is what a replace has to do
 /// and what an append would get wrong twice over.
 ///
-/// The handle is a hash of identity AND address, so a page whose address moved takes a NEW handle
+/// The handle is a hash of identity AND address, so a block whose address moved takes a NEW handle
 /// and is a genuinely new entry -- the old one is removed by its own path. What this covers is the
 /// other case: the same handle arriving twice, where the map used to discharge the displaced
 /// address and charge the new one. `insert` returns the handle and discharges through
 /// `BlockSlabLiveIndex`, so the tally is the observable.
 ///
-/// rust-internal: page index accounting, no product behaviour
+/// rust-internal: block index accounting, no product behaviour
 #[test]
 fn replacing_a_block_discharges_the_address_it_displaced() {
     let mut live = BlockSlabLiveIndex::default();
@@ -611,7 +607,7 @@ fn replacing_a_block_discharges_the_address_it_displaced() {
     let before = live.tally(4);
     assert_eq!(
         6, before.block_refs,
-        "the fixture charged {} pages to slab 4, not the six it filed",
+        "the fixture charged {} blocks to slab 4, not the six it filed",
         before.block_refs
     );
     let (replayed_key, replayed) = &blocks[3];
@@ -619,7 +615,7 @@ fn replacing_a_block_discharges_the_address_it_displaced() {
     let after = live.tally(4);
     assert_eq!(
         before, after,
-        "re-filing the same page moved the live tally from {before:?} to {after:?}; a replace is \
+        "re-filing the same block moved the live tally from {before:?} to {after:?}; a replace is \
          supposed to discharge exactly what it displaces"
     );
 }
@@ -630,7 +626,7 @@ fn replacing_a_block_discharges_the_address_it_displaced() {
 
 /// THE LIST, AND THE ONE OBJECT KEY EVERY ENTRY IN IT BELONGS TO.
 ///
-/// Every page here is a component of the same object, so ONE key names the whole list and the
+/// Every block here is an element name of the same object, so ONE key names the whole list and the
 /// element type stays exactly `(u64, BlockIndex)`. That is load-bearing rather than tidy: two
 /// callers below measure `Vec<(u64, BlockIndex)>`'s own growth against this list's, and a key
 /// folded into the element would widen the very thing being measured and move both columns.
@@ -654,9 +650,9 @@ fn sorted_list(length: usize) -> (std::sync::Arc<str>, Vec<(u64, BlockIndex)>) {
 /// answering a correctness question it had no business answering.
 ///
 /// Covers hits and MISSES: the miss arm is the one that decides where an insert lands, so a
-/// strategy that got misses wrong would corrupt the sort rather than return a wrong page.
+/// strategy that got misses wrong would corrupt the sort rather than return a wrong block.
 ///
-/// rust-internal: page index lookup, no product behaviour
+/// rust-internal: block index lookup, no product behaviour
 #[test]
 fn the_walk_and_the_bisection_answer_identically_at_every_length() {
     let mut checked = 0usize;
@@ -721,10 +717,10 @@ fn the_walk_and_the_bisection_answer_identically_at_every_length() {
 /// WHAT IT SETTLES. The bisection becomes the cheaper of the two at a list of THREE, and the
 /// `Many` arm exists only from TWO -- where the two tie exactly. There is therefore no length
 /// this arm ever holds at which a walk is ahead, and no ceiling worth carrying. At the measured
-/// p50 of 39 pages a bucket the walk touches twenty entries against the bisection's five, which
+/// p50 of 39 blocks a bucket the walk touches twenty entries against the bisection's five, which
 /// is far outside any correction contiguity could make to a count.
 ///
-/// rust-internal: page index lookup cost, no product behaviour
+/// rust-internal: block index lookup cost, no product behaviour
 #[test]
 fn the_walk_and_the_bisection_cross_over_where_the_measurement_says() {
     println!(
@@ -791,7 +787,7 @@ fn the_walk_and_the_bisection_cross_over_where_the_measurement_says() {
     // AND THE MARGIN AT THE MEASURED p50, which is the number the decision actually rests on.
     let (walk_39, bisect_39) = at_thirty_nine.expect("the table covers the measured p50 of 39");
     println!(
-        "  at the measured p50 of 39 pages a bucket: walk {walk_39:.3} entries a hit, bisection \
+        "  at the measured p50 of 39 blocks a bucket: walk {walk_39:.3} entries a hit, bisection \
          {bisect_39:.3} -- {:.2}x",
         walk_39 / bisect_39
     );
@@ -822,7 +818,7 @@ fn the_walk_and_the_bisection_cross_over_where_the_measurement_says() {
     });
     assert_eq!(
         through_the_bisection, through_the_door,
-        "the shipped lookup charged {through_the_door} entries over 39 pages and the bisection \
+        "the shipped lookup charged {through_the_door} entries over 39 blocks and the bisection \
          charged {through_the_bisection}; production is not running the strategy this test picked"
     );
     assert_ne!(
@@ -938,15 +934,15 @@ fn span_counts_both(body: impl FnOnce()) -> (u64, u64, u64) {
     (counts.alloc_bytes, counts.chunk_bytes, counts.allocs)
 }
 
-/// WHAT THE PAGE INDEX OF A REAL STORE COSTS AS A LIST AGAINST WHAT IT COST AS A TREE.
+/// WHAT THE BLOCK INDEX OF A REAL STORE COSTS AS A LIST AGAINST WHAT IT COST AS A TREE.
 ///
 /// BYTES AND ALLOCATIONS PER RECORD, AT TWO CORPUS SIZES, ON ONE INSTRUMENT. Both sides are built
-/// here, in one process, from the SAME pages the engine filed, at the real length distribution --
+/// here, in one process, from the SAME blocks the engine filed, at the real length distribution --
 /// so this is a before/after rather than a measurement set against an arithmetic. A published
 /// decline in this area had its sign inverted by comparing a `size_of` saving against an
 /// allocator cost; no `size_of` appears in this comparison.
 ///
-/// AT THE CONFIGURED RANGE. On the default whole keyspace every bucket holds its page inline and
+/// AT THE CONFIGURED RANGE. On the default whole keyspace every bucket holds its block inline and
 /// there is no container to compare, which is the trap #1959 fell into; the range measured here
 /// is the one `docs/runtime_tuning.md` tells an operator to set, and the fixture asserts it
 /// reached the `Many` arm before reporting anything.
@@ -974,17 +970,14 @@ fn the_block_index_of_a_real_store_costs_less_as_a_list_than_as_a_tree() {
         load_on(&engine, NARROW_END);
         let keys = seed_routed(&engine, records);
 
-        // The pages, bucket by bucket, exactly as the engine filed them -- EACH WITH THE KEY
+        // The blocks, bucket by bucket, exactly as the engine filed them -- EACH WITH THE KEY
         // THE BUCKET'S OWN LOOKUP NAMES IT BY. The entry carries no identity of its own, so the
         // pair is taken from `block_identities_in`, which is the same per-bucket projection every
         // production sweep uses. Built OUTSIDE the counted spans below, so the two container
         // measurements are over the identical values they were before.
-        let by_bucket: Vec<Vec<(std::sync::Arc<str>, BlockIndex)>> = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
-            let keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-                &shard.bucket_index.object_block_lookup,
-            );
+        let by_bucket: Vec<Vec<(std::sync::Arc<str>, BlockIndex)>> = engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("shard is loaded");
+            let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
             shard
                 .bucket_index
                 .bucket_map
@@ -997,7 +990,7 @@ fn the_block_index_of_a_real_store_costs_less_as_a_list_than_as_a_tree() {
                         .map(|(handle, block)| {
                             let key = named.get(handle).unwrap_or_else(|| {
                                 panic!(
-                                    "the page at handle {handle} is named by nothing beside it,                                      so this fixture cannot hand it on"
+                                    "the block at handle {handle} is named by nothing beside it, so this fixture cannot hand it on"
                                 )
                             });
                             (std::sync::Arc::clone(key), block.clone())
@@ -1006,19 +999,19 @@ fn the_block_index_of_a_real_store_costs_less_as_a_list_than_as_a_tree() {
                 })
                 .filter(|blocks: &Vec<(std::sync::Arc<str>, BlockIndex)>| !blocks.is_empty())
                 .collect()
-        };
+        });
         let blocks: usize = by_bucket.iter().map(|b| b.len()).sum();
         assert_eq!(
             blocks,
             keys.len(),
-            "{records}: the index holds {blocks} pages for {} written keys, so the per-record \
+            "{records}: the index holds {blocks} blocks for {} written keys, so the per-record \
              divisor below is not the fixture's",
             keys.len()
         );
         let multi = by_bucket.iter().filter(|b| b.len() > 1).count();
         assert!(
             multi > 0,
-            "{records}: no bucket held more than one page, so there is no container to compare"
+            "{records}: no bucket held more than one block, so there is no container to compare"
         );
 
         let mut trees: Vec<BTreeMap<u64, BlockIndex>> = Vec::with_capacity(by_bucket.len());
@@ -1046,7 +1039,7 @@ fn the_block_index_of_a_real_store_costs_less_as_a_list_than_as_a_tree() {
         assert_eq!(
             trees.iter().map(|t| t.len()).sum::<usize>(),
             lists.iter().map(|l| l.len()).sum::<usize>(),
-            "{records}: the two containers hold different numbers of pages"
+            "{records}: the two containers hold different numbers of blocks"
         );
         assert!(
             tree_bytes > 0 && tree_allocs > 0 && list_bytes > 0 && list_allocs > 0,
@@ -1092,7 +1085,7 @@ fn the_block_index_of_a_real_store_costs_less_as_a_list_than_as_a_tree() {
         assert!(
             *ratio < 1.0,
             "at {records} records the list charged {ratio:.3}x the tree's bytes for the same \
-             pages; the container change does not pay"
+             blocks; the container change does not pay"
         );
     }
 }
@@ -1156,7 +1149,7 @@ fn the_block_list_growth_step_is_what_keeps_the_slack_off_the_measurement() {
     println!("  the step policy's worst byte saving against doubling is {worst:.1}%");
     // NEVER BEHIND. A policy that saves at the long lengths and LOSES at the short ones is a
     // policy that costs bytes on the corpus most buckets are in: at 4,000 records the measured
-    // p50 is 4 pages and the maximum is 8. The first spill taking two steps instead of one made
+    // p50 is 4 blocks and the maximum is 8. The first spill taking two steps instead of one made
     // a list of three cost twice what `Vec` would have, and this is what said so.
     assert!(
         worst >= 0.0,
@@ -1204,12 +1197,344 @@ fn the_block_list_growth_step_is_what_keeps_the_slack_off_the_measurement() {
     }
 }
 
-/// The single-page arm holding its entry INLINE, as a MIRROR of the shape that was replaced.
+/// WHAT THE SLOT'S OWNED-ELEMENT HEADROOM COSTS, AND THAT NOTHING IN PRODUCTION USES IT YET.
+///
+/// `ObjectSlot` is 48 bytes: 16 of `ObjectRecord`, 8 of `Option<Box<Vec<(u64, ElementEntry)>>>`
+/// -- the owned element array -- and 24 of `Option<BlockRefs>`. The middle term is the subject
+/// here. It is paid by EVERY slot in EVERY kind's map, and `strings` is the largest row of the
+/// published resident index, so eight bytes a slot is not a rounding error there.
+///
+/// # THIS IS HEADROOM, NOT WASTE, AND THE DISTINCTION IS THE WHOLE POINT
+///
+/// The array is deliberate and has a stored form under `e` of `ObjectSlotWire`. Its write door
+/// `set_owned_elements` demands an `OwnedElementTenancy` witness, and the witness exists because
+/// roughly eight context maps are candidates for migrating into the consolidated map, where the
+/// difference between "re-derived at load" and "this IS the stored copy" decides whether an
+/// empty image is a rebuild or the rows gone. So the eight bytes buy a migration's correctness
+/// argument, and this arm does NOT propose deleting them.
+///
+/// What it does is put a number on them, because nothing did, and the next reader pricing the
+/// `strings` row would otherwise re-derive it -- as this session did, twice.
+///
+/// # WHAT IS MEASURED VERSUS WHAT IS REASONED
+///
+/// MEASURED here: that a real workload leaves the array empty in every slot of every kind.
+/// REASONED, and stated as arithmetic with its premise named rather than asserted: eight bytes
+/// a bucket is 8 x (buckets / keys) per key, and the published arm sizes its corpora at 7/8 of a
+/// power of two so its table sits at hashbrown's maximum load -- 2,048 buckets for 1,792 keys.
+/// At that factor the field is 8 x 2048 / 1792 = 9.14 B/key of the `strings` row.
+///
+/// NOT measured here, and it is the stronger evidence, so it belongs in the change's own body:
+/// renaming `set_owned_elements` leaves `cargo check --lib` at 0 errors and breaks exactly one
+/// caller under `--all-targets`, a test -- with a planted error in the same file proving `--lib`
+/// reaches it. A test cannot run that control, so it is recorded rather than re-performed.
+///
+/// # WHY THIS IS A TRIPWIRE
+///
+/// The day a tenant registers and fills the array, the assertion below fails. That is the
+/// correct outcome, and the message says so: the headroom has become load-bearing and the
+/// 9.14 B/key stops being a price paid for nothing. A comment would have gone stale silently.
+///
+/// rust-internal: measures this crate's own resident structures, no product behaviour
+///
+///   cargo test -p temporalstore-rust --lib engine::tests::flat_block_list::what_the_slots_owned_element_headroom_costs -- --exact --nocapture
+#[test]
+fn what_the_slots_owned_element_headroom_costs() {
+    use crate::engine::object_record::ObjectSlot;
+    const SHIPPED_END: u32 = 1_023;
+    const KEYS: usize = 1_792;
+    const VALUE: usize = 256;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine_on(dir.path());
+    load_on(&engine, SHIPPED_END);
+    run_batch(
+        &engine,
+        (0..KEYS)
+            .map(|i| Command::StringSet {
+                key: format!("amp-{i:06}"),
+                value: vec![b'v'; VALUE],
+            })
+            .collect(),
+    );
+
+    let (slots, with_array, kinds) = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        let mut slots = 0usize;
+        let mut with_array = 0usize;
+        let mut kinds = 0usize;
+        for map in shard.bucket_index.objects.values() {
+            kinds += 1;
+            for slot in map.values() {
+                slots += 1;
+                if slot.owned_element_count() > 0 {
+                    with_array += 1;
+                }
+            }
+        }
+        (slots, with_array, kinds)
+    });
+
+    let array_width = std::mem::size_of::<Option<Box<Vec<(u64, ElementEntry)>>>>();
+    let slot = std::mem::size_of::<ObjectSlot>();
+    let bucket = std::mem::size_of::<(std::sync::Arc<str>, ObjectSlot)>() + 1;
+    println!();
+    println!("  {slots} slots across {kinds} registered kind(s); {with_array} hold an owned array");
+    println!("  the array term is {array_width} B of a {slot} B slot, in a {bucket} B bucket");
+    println!(
+        "  without it the bucket would be {} B, so the row scales by {:.4}",
+        bucket - array_width,
+        (bucket - array_width) as f64 / bucket as f64
+    );
+    println!(
+        "  at the published arm's 2048/1792 table factor that is {:.2} B/key of `strings`",
+        array_width as f64 * 2048.0 / 1792.0
+    );
+
+    // NON-VACUITY FIRST. A zero-slot walk satisfies the claim below trivially, which is the
+    // failure mode an undefended verdict has: it would report "nothing uses the array" on the
+    // strength of having looked at no slots.
+    assert!(
+        slots >= KEYS,
+        "the walk saw {slots} slots for {KEYS} keys written, so it is not looking at the \
+         population this claim is about"
+    );
+
+    // THE CLAIM, AND THE TRIPWIRE.
+    assert_eq!(
+        0, with_array,
+        "{with_array} of {slots} slots now hold an owned element array. The headroom has become \
+         load-bearing, so it is no longer {array_width} B a slot paid for nothing -- re-derive \
+         what it costs and what it buys before quoting the old figure"
+    );
+
+    // THE WIDTHS, AS A DIFFERENCE AND NOT AS LITERALS. An absolute `size_of` pin here fires on
+    // any change to any term, including ones this claim survives, and a const assert that fails
+    // takes the whole lib-test target offline at compile time.
+    assert_eq!(
+        slot,
+        std::mem::size_of::<crate::engine::object_record::ObjectRecord>()
+            + array_width
+            + std::mem::size_of::<Option<crate::engine::state::BlockRefs>>(),
+        "the slot is no longer its three named terms, so the arithmetic above describes a shape \
+         that no longer exists"
+    );
+}
+/// WHAT THE PUBLISHED AMPLIFICATION ARM CANNOT SEE: ONE ROW, TWO QUANTITIES.
+///
+/// `the_amplification_set_at_two_arms_four_times_apart` weighs the index through
+/// `deep_heap_columns`, which CLONES -- and `Vec::clone` takes exactly `len` capacity. The
+/// production model `BlockIndexMap::resident_heap_bytes` charges `capacity`. So on every row
+/// holding a geometrically grown buffer **the published figure and the figure an eviction
+/// trigger reads are different quantities, and the published one is the smaller of the two.**
+/// This measures the difference.
+///
+/// # THIS ARM CHANGES NOTHING AND RECLAIMS NOTHING
+///
+/// It is a census. Giving the slack back at dump time was built and measured and is NOT
+/// landed: it lowers `bucket_index_resident_bytes` on a round that releases nothing, which two
+/// eviction guards reject correctly -- `the_shipped_default_opens_the_bound_and_never_the_wide_gate`
+/// asserts the resident index does not move on such a round, and
+/// `the_eviction_loop_settles_below_its_threshold_instead_of_refiring` states in its own doc
+/// that "the only term left moving is the resident index, which is the one eviction acts on".
+/// Reclaiming at dump gives that term a SECOND MOVER, and whether it may fall on a round that
+/// evicts nothing is a question for the eviction path, not for a footprint change. So the
+/// NUMBER lands here and the behaviour does not.
+///
+/// # WHY BOTH CONTAINERS
+///
+/// The block list steps capacity up by `BLOCK_LIST_GROWTH_STEP` with `reserve_exact`; the slot
+/// array `push`es, which DOUBLES, while `drop_trailing_placeholders` `pop`s. Neither ever
+/// lowers capacity. At the larger corpus the slot arrays carried MORE spare slots than the
+/// block lists, so a census of the lists alone reports about half of it.
+///
+/// # THE FIXTURE IS THE PUBLISHED ONE, DELIBERATELY
+///
+/// 1,792 and 7,168 keys -- 7/8 of two powers of two, exactly 4.0x apart -- with the same
+/// 256-byte value, so the figure reads beside the published rows. A per-unit figure taken from
+/// a neighbouring arm's fixture is not comparable: the 0..1023 arm of
+/// `what_the_bucket_map_footprint_is_made_of_on_both_routing_ranges` seeds 8,000 records and
+/// reports 11.2 B/block of list slack, which is NOT this corpus' figure. The marginal is what
+/// is quoted, because the per-corpus figures fall with scale and only the marginal is
+/// base-independent.
+///
+/// rust-internal: measures container footprint, no product behaviour
+///
+///   cargo test -p temporalstore-rust --lib engine::tests::flat_block_list::what_the_published_arm_cannot_see_in_container_capacity -- --exact --nocapture
+#[test]
+fn what_the_published_arm_cannot_see_in_container_capacity() {
+    const SHIPPED_END: u32 = 1_023;
+    /// 7/8 of 2,048.
+    const ONE_X: usize = 1_792;
+    /// 7/8 of 8,192, exactly 4.0x `ONE_X`.
+    const FOUR_X: usize = 7_168;
+    /// The width the published arm writes, so the block population per key matches.
+    const VALUE: usize = 256;
+
+    let block_entry = std::mem::size_of::<(u64, BlockIndex)>();
+    let slot_entry = std::mem::size_of::<u64>();
+
+    let weigh = |keys: usize| -> (usize, usize, usize) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = engine_on(dir.path());
+        load_on(&engine, SHIPPED_END);
+        run_batch(
+            &engine,
+            (0..keys)
+                .map(|i| Command::StringSet {
+                    key: format!("amp-{i:06}"),
+                    value: vec![b'v'; VALUE],
+                })
+                .collect(),
+        );
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("shard is loaded");
+            let (mut bl, mut bc, mut ol, mut oc) = (0usize, 0usize, 0usize, 0usize);
+            for bucket in shard.bucket_index.bucket_map.values() {
+                let (l, c) = bucket.block_index.list_len_and_capacity();
+                bl += l;
+                bc += c;
+                let (l, c) = bucket.object_index.slots_len_and_capacity();
+                ol += l;
+                oc += c;
+            }
+            let unseen = (bc - bl) * block_entry + (oc - ol) * slot_entry;
+            println!();
+            println!("  {keys} keys, {VALUE}-byte values, shipped 0..{SHIPPED_END}");
+            println!("    block lists  len {bl} cap {bc}   ({block_entry} B an entry)");
+            println!("    slot arrays  len {ol} cap {oc}   ({slot_entry} B an entry)");
+            println!(
+                "    unseen by the clone: {unseen} B = {:.2} B/key",
+                unseen as f64 / keys as f64
+            );
+            // NON-VACUITY, both containers populated, or this census is over nothing.
+            assert!(bl > 0, "{keys} keys produced no block list, so this is not the shipped range");
+            assert!(ol > 0, "{keys} keys produced no slot array");
+            (keys, unseen, bc - bl + oc - ol)
+        })
+    };
+
+    let (k1, u1, s1) = weigh(ONE_X);
+    let (k4, u4, s4) = weigh(FOUR_X);
+    let marginal = (u4 as f64 - u1 as f64) / (k4 - k1) as f64;
+    println!();
+    println!("  MARGINAL, the figure to quote: {marginal:.2} B/key of resident container");
+    println!("  capacity that `resident_heap_bytes` charges and the published arm cannot see.");
+    println!("  spare slots {s1} -> {s4}");
+
+    // THE DIVERGENCE EXISTS AT BOTH SIZES. If either reads zero the two instruments agree and
+    // this arm is a band around nothing.
+    assert!(u1 > 0, "no unseen capacity at {k1} keys, so the two instruments agree there");
+    assert!(u4 > 0, "no unseen capacity at {k4} keys");
+    // AND IT SURVIVES THE SCALE-UP. A divergence real at one corpus size and gone at 4.0x would
+    // be a property of that fixture, which is the error that produced an 11.2 B/block figure
+    // from a neighbouring arm's 8,000-record corpus.
+    assert!(
+        marginal > 0.0,
+        "the marginal unseen capacity is {marginal:.2} B/key ({u1} B at {k1} keys, {u4} at \
+         {k4}), so the divergence does not scale and belongs to one corpus size"
+    );
+}
+/// WHAT A RETAIN LEAVES IN THE LIST'S CAPACITY, against the cap the growth policy claims.
+///
+/// `the_block_list_growth_step_is_what_keeps_the_slack_off_the_measurement` asserts a live list
+/// carries fewer than four unused slots, and `BLOCK_LIST_GROWTH_STEP`'s own doc says stepping by
+/// four "caps the waste at three entries". **BOTH ARE STATEMENTS ABOUT THE GROWTH PATH ONLY.**
+/// `BlockIndexMap::retain` ends in `Vec::retain_mut`, which moves the survivors down and leaves
+/// the buffer at its high-water capacity; the `shrink` that follows normalised only lengths zero
+/// and one. So a list that reached sixty-five entries and retained two kept sixty-five slots,
+/// and `resident_heap_bytes` charges `capacity`, not `len`.
+///
+/// THE MIRROR IS WHAT MAKES THIS A MEASUREMENT AND NOT AN ASSERTION ABOUT ITSELF. The same
+/// population is driven through a bare `Vec` grown by the same step rule and retained the same
+/// way, with no shrink. That arm carries the OLD behaviour, so the saving is the difference
+/// between two measured capacities rather than a figure this test chose.
+///
+/// rust-internal: measures container footprint, no product behaviour
+///
+///   cargo test -p temporalstore-rust --lib engine::tests::flat_block_list::what_a_retain_leaves_in_the_block_lists_capacity -- --exact --nocapture
+#[test]
+fn what_a_retain_leaves_in_the_block_lists_capacity() {
+    const STEP: usize = crate::engine::state::BLOCK_LIST_GROWTH_STEP;
+    let entry_bytes = std::mem::size_of::<(u64, BlockIndex)>();
+    println!();
+    println!("  one list, grown then retained down; the entry is {entry_bytes} B");
+    println!(
+        "  {:>6} {:>8} {:>12} {:>12} {:>12} {:>12}",
+        "grown", "kept", "shipped cap", "mirror cap", "slots saved", "B saved"
+    );
+
+    let mut rows = 0usize;
+    let mut worst_shipped_slack = 0usize;
+    let mut total_saved = 0usize;
+    for (grown, kept) in [(65usize, 2usize), (65, 9), (39, 3), (20, 5), (12, 2), (8, 2)] {
+        let (object_key, blocks) = sorted_list(grown);
+        let keep_handles: std::collections::HashSet<u64> =
+            blocks.iter().take(kept).map(|(handle, _)| *handle).collect();
+
+        // --- the shipped structure ---
+        let mut shipped = BlockIndexMap::default();
+        for (_, block) in &blocks {
+            shipped.insert_released(&object_key, block.clone());
+        }
+        let mut live = BlockSlabLiveIndex::default();
+        shipped.retain(&mut live, crate::engine::state::StaleCause::Removed, |handle, _block| {
+            keep_handles.contains(handle)
+        });
+        let (shipped_len, shipped_cap) = match &shipped {
+            BlockIndexMap::Many(entries) => (entries.len(), entries.capacity()),
+            other => panic!("{grown} grown and {kept} kept took the {other:?} arm"),
+        };
+        assert_eq!(kept, shipped_len, "the retain did not keep the {kept} it was asked to");
+
+        // --- THE MIRROR: the same growth rule, the same retain, and no shrink. ---
+        let mut mirror: Vec<(u64, BlockIndex)> = Vec::new();
+        for entry in &blocks {
+            if mirror.len() == mirror.capacity() {
+                let want = (mirror.len() + 1).div_ceil(STEP) * STEP;
+                mirror.reserve_exact(want - mirror.len());
+            }
+            mirror.push(entry.clone());
+        }
+        mirror.retain(|(handle, _)| keep_handles.contains(handle));
+        let mirror_cap = mirror.capacity();
+        assert_eq!(kept, mirror.len(), "the mirror kept a different population");
+
+        let saved_slots = mirror_cap.saturating_sub(shipped_cap);
+        total_saved += saved_slots * entry_bytes;
+        worst_shipped_slack = worst_shipped_slack.max(shipped_cap - shipped_len);
+        println!(
+            "  {grown:>6} {kept:>8} {shipped_cap:>12} {mirror_cap:>12} {saved_slots:>12} {:>12}",
+            saved_slots * entry_bytes
+        );
+        rows += 1;
+    }
+    assert!(rows >= 6, "only {rows} shapes measured");
+
+    // THE CLAIM, ON THE PATH THAT DID NOT HOLD IT. The growth arm asserts this bound for lists
+    // built by pushing; this asserts the SAME bound survives a retain, which is what was new.
+    assert!(
+        worst_shipped_slack < STEP,
+        "after a retain the worst list carried {worst_shipped_slack} unused slots, which is not \
+         below the growth step of {STEP}; capacity is charged by `resident_heap_bytes`, so the \
+         step policy must bound it on the way DOWN as well as up"
+    );
+
+    // AND THE MIRROR MUST ACTUALLY DIFFER, or the bound above is a band around nothing and this
+    // test would keep passing if the shrink were deleted.
+    assert!(
+        total_saved > 0,
+        "the mirror carried the same capacity as the shipped structure at every shape, so this \
+         measured no difference and cannot tell the shrink from its absence"
+    );
+    println!("  the retain-path shrink reclaims {total_saved} B over these six shapes");
+}
+/// The single-block arm holding its entry INLINE, as a MIRROR of the shape that was replaced.
 ///
 /// Built from the same field types the declaration used, so the width below is a statement about
 /// that shape rather than an estimate of it. Its other two arms are the shipped ones, which is what
 /// makes the only difference between it and `BlockIndexMap` the one under discussion: whether the
-/// single page sits in the node or behind a pointer.
+/// single block sits in the node or behind a pointer.
 #[allow(dead_code)]
 enum MirrorInlineArm {
     Empty,
@@ -1221,8 +1546,8 @@ enum MirrorInlineArm {
 ///
 /// THE TWO SIDES OF THE TRADE, AND #1964's OWN ARITHMETIC RE-DERIVED ON THIS TREE. #1964 kept the
 /// entry inline and recorded two numbers for it: "save 160.9 B on every bucket through `BucketMap`
-/// and pay 112.0 B on every single-page one, so it loses at every occupancy including the default
-/// range's 100%". Neither number is reused here -- every term in them has moved, the page entry
+/// and pay 112.0 B on every single-block one, so it loses at every occupancy including the default
+/// range's 100%". Neither number is reused here -- every term in them has moved, the block entry
 /// twice -- and the second column it never read is added:
 ///
 ///   SAVED, per bucket, everywhere: the inline arm's width is `8 + size_of::<BlockIndex>()` and the
@@ -1233,23 +1558,23 @@ enum MirrorInlineArm {
 ///   `BTreeMap`'s node cost depends on nothing else about the value, and a literal would go stale
 ///   the next time the entry narrows.
 ///
-///   PAID, per SINGLE-PAGE bucket only: one heap allocation holding one entry, in BOTH byte
+///   PAID, per SINGLE-BLOCK bucket only: one heap allocation holding one entry, in BOTH byte
 ///   columns. The served column is the one that decides; it is where a fresh allocation's rounding
 ///   appears, and an inline payload has no rounding to pay.
 ///
-/// SO THE ANSWER IS A CROSSOVER IN THE FRACTION OF BUCKETS HOLDING EXACTLY ONE PAGE, and what
+/// SO THE ANSWER IS A CROSSOVER IN THE FRACTION OF BUCKETS HOLDING EXACTLY ONE BLOCK, and what
 /// changed between #1964 and now is not the crossover but the FRACTION. #1964 measured on
 /// `load_shard`'s default of the whole `u32` routing keyspace, where every key lands in a bucket of
 /// its own by construction and the fraction is 100% for any workload. #1973 made 1023 the shipped
 /// default, where the same routed keys give 4.510% at 4,000 records and 0.000% at 40,000.
 ///
 /// WHAT #1964 SAID KEPT THE ARM, AND IT IS THE HALF THAT DOES NOT INVERT: "one allocation per
-/// single-page bucket on the write path." That is still exactly one allocation. What inverted is how
+/// single-block bucket on the write path." That is still exactly one allocation. What inverted is how
 /// many buckets pay it -- a twentieth of them at the small corpus and none at the large one -- so
 /// the COST is a twentieth of what it was, and the saving is unchanged on every bucket.
 ///
 /// AND THE ARM ITSELF SURVIVES. Boxing recovers the identical width dropping it would, measured, so
-/// the single-page case keeps a representation of its own; `inline_arm_trade.rs` is where dropping
+/// the single-block case keeps a representation of its own; `inline_arm_trade.rs` is where dropping
 /// and boxing are separated, and it is separated on the heap rather than on the width.
 ///
 /// rust-internal: measures container footprint, no product behaviour
@@ -1257,14 +1582,14 @@ enum MirrorInlineArm {
 #[test]
 #[ignore = "the counting allocator is process-wide; run by name"]
 fn the_inline_entry_no_longer_earns_its_width_and_this_is_the_occupancy_where_it_would() {
-    // --- What the inline entry SAVED a bucket that holds one page: the whole heap cost of it. ---
+    // --- What the inline entry SAVED a bucket that holds one block: the whole heap cost of it. ---
     let (object_key, blocks) = sorted_list(1);
     let single = blocks[0].1.clone();
     let mut listed = BlockIndexMap::default();
     listed.insert_released(&object_key, single.clone());
     assert!(
         matches!(listed, BlockIndexMap::One(..)),
-        "one page did not take the single-page arm, so this comparison is not about the arm that \
+        "one block did not take the single-block arm, so this comparison is not about the arm that \
          shipped"
     );
     let (inline_bytes, inline_chunk, inline_allocs) = span_counts_both(|| {
@@ -1285,7 +1610,7 @@ fn the_inline_entry_no_longer_earns_its_width_and_this_is_the_occupancy_where_it
          {inline_allocs} alloc(s)"
     );
     println!(
-        "  the same page in the SHIPPED boxed arm: {listed_bytes} B asked / {listed_chunk} B served \
+        "  the same block in the SHIPPED boxed arm: {listed_bytes} B asked / {listed_chunk} B served \
          in {listed_allocs} alloc(s)"
     );
     assert_eq!(
@@ -1314,7 +1639,7 @@ fn the_inline_entry_no_longer_earns_its_width_and_this_is_the_occupancy_where_it
     // --- What the inline entry cost EVERY bucket: the width it added, through the bucket map. ---
     //
     // BOTH STAND-INS DERIVED, NOT WRITTEN. `WIDE_WORDS` and `NARROW_WORDS` are computed from
-    // `size_of`, so the next change to the page entry moves them instead of silently leaving this
+    // `size_of`, so the next change to the block entry moves them instead of silently leaving this
     // test pricing a node width the engine no longer has.
     const BUCKETS: u32 = 4_096;
     const LIST_WIDTH: usize = size_of::<BlockIndexMap>();
@@ -1379,7 +1704,7 @@ fn the_inline_entry_no_longer_earns_its_width_and_this_is_the_occupancy_where_it
     println!(
         "  RE-DERIVED: boxing the inline entry SAVES {saved_per_bucket:.1} B asked / \
          {saved_per_bucket_chunk:.1} B served on EVERY bucket and PAYS {paid_per_single:.1} B \
-         asked / {paid_per_single_chunk:.1} B served on every SINGLE-PAGE one"
+         asked / {paid_per_single_chunk:.1} B served on every SINGLE-BLOCK one"
     );
     println!("  #1964 recorded 160.9 B saved and 112.0 B paid, on the request column only");
     assert!(
@@ -1390,11 +1715,11 @@ fn the_inline_entry_no_longer_earns_its_width_and_this_is_the_occupancy_where_it
     let crossover = saved_per_bucket_chunk / paid_per_single_chunk;
     println!(
         "  SO: boxing the entry pays in BYTES wherever fewer than {:.1}% of buckets hold exactly \
-         one page (served column)",
+         one block (served column)",
         100.0 * crossover
     );
     println!(
-        "  MEASURED single-page fractions: 100.000% on the whole keyspace at both corpus sizes; \
+        "  MEASURED single-block fractions: 100.000% on the whole keyspace at both corpus sizes; \
          4.510% at 4,000 records and 0.000% at 40,000 on 0..{NARROW_END} -- and 1023 is the SHIPPED \
          default since #1973. See `inline_arm_trade.rs` for the histogram and for dropping the arm \
          altogether priced beside these two."
@@ -1408,15 +1733,15 @@ fn the_inline_entry_no_longer_earns_its_width_and_this_is_the_occupancy_where_it
     // shipped routing range is above or below it -- which is what the default decides and what is
     // asserted here.
     //
-    // 0.04510 is the measured single-page fraction at 4,000 records on the shipped range, and it is
+    // 0.04510 is the measured single-block fraction at 4,000 records on the shipped range, and it is
     // the WORST of the two corpus sizes for this change: at 40,000 the fraction is zero. If the
     // crossover ever falls below it, the inline entry has started paying for itself at the shipped
-    // default -- a node that narrowed further, or a page entry that widened -- and this change
+    // default -- a node that narrowed further, or a block entry that widened -- and this change
     // should be reconsidered rather than the assertion relaxed.
     const WORST_SHIPPED_SINGLE_BLOCK_FRACTION: f64 = 0.04510;
     assert!(
         crossover > WORST_SHIPPED_SINGLE_BLOCK_FRACTION,
-        "the inline entry pays for itself in bytes below {:.3}% single-page occupancy, and the \
+        "the inline entry pays for itself in bytes below {:.3}% single-block occupancy, and the \
          shipped routing range measures {:.3}% at its worst corpus size. On this reading boxing \
          the entry is a LOSS at the default the operator runs, and the change should be reconsidered",
         100.0 * crossover,
@@ -1435,10 +1760,10 @@ fn the_inline_entry_no_longer_earns_its_width_and_this_is_the_occupancy_where_it
 /// moved. So an index written by a build from before #1963 loads here, and one written here loads
 /// there, and this asserts it at the byte level rather than at the "it round-trips" level.
 ///
-/// WITH AN INJECTION CONTROL: one page altered must move the bytes, or a byte comparison that
+/// WITH AN INJECTION CONTROL: one block altered must move the bytes, or a byte comparison that
 /// always passes is proving nothing.
 ///
-/// rust-internal: page index wire shape, no product behaviour
+/// rust-internal: block index wire shape, no product behaviour
 #[test]
 fn the_stored_block_index_is_byte_for_byte_what_the_tree_wrote() {
     let (object_key, blocks) = sorted_list(24);
@@ -1448,12 +1773,12 @@ fn the_stored_block_index_is_byte_for_byte_what_the_tree_wrote() {
     for (_, entry) in &blocks {
         list.insert(&object_key, entry.clone(), &mut live);
     }
-    // ONE OBJECT NAMES THE WHOLE LIST: `sorted_list` builds components of `bag`.
+    // ONE OBJECT NAMES THE WHOLE LIST: `sorted_list` builds element names of `bag`.
     let written =
-        serde_json::to_vec(&crate::engine::state::BlockIndexNamedBy(&list, &["bag"])).expect("the page index serializes");
+        serde_json::to_vec(&crate::engine::state::BlockIndexNamedBy(&list, &["bag"])).expect("the block index serializes");
     assert!(
         written.len() > 1_000,
-        "the fixture wrote {} bytes for 24 pages; too small to be the index",
+        "the fixture wrote {} bytes for 24 blocks; too small to be the index",
         written.len()
     );
 
@@ -1464,15 +1789,15 @@ fn the_stored_block_index_is_byte_for_byte_what_the_tree_wrote() {
         backwards.insert(&object_key, entry.clone(), &mut live);
     }
     let written_backwards =
-        serde_json::to_vec(&crate::engine::state::BlockIndexNamedBy(&backwards, &["bag"])).expect("the page index serializes");
+        serde_json::to_vec(&crate::engine::state::BlockIndexNamedBy(&backwards, &["bag"])).expect("the block index serializes");
     assert_eq!(
         written, written_backwards,
-        "the same pages filled in the opposite order wrote different bytes"
+        "the same blocks filled in the opposite order wrote different bytes"
     );
 
     // And it loads back as the same walk, through the same `From<BTreeMap<String, BlockIndex>>`
     // the stored shape has always been read by.
-    let loaded: BlockIndexMap = serde_json::from_slice(&written).expect("the page index loads");
+    let loaded: BlockIndexMap = serde_json::from_slice(&written).expect("the block index loads");
     assert_eq!(
         walk(&list),
         walk(&loaded),
@@ -1486,20 +1811,20 @@ fn the_stored_block_index_is_byte_for_byte_what_the_tree_wrote() {
         written.len()
     );
 
-    // INJECTION CONTROL: a single altered page must move the bytes.
+    // INJECTION CONTROL: a single altered block must move the bytes.
     let mut injected = BlockIndexMap::default();
     for (at, (_, entry)) in blocks.iter().enumerate() {
         let mut entry = entry.clone();
         if at == 7 {
-            entry.deleted = true;
+            entry.set_deleted(true);
         }
         injected.insert(&object_key, entry, &mut live);
     }
     let with_injection =
-        serde_json::to_vec(&crate::engine::state::BlockIndexNamedBy(&injected, &["bag"])).expect("the page index serializes");
+        serde_json::to_vec(&crate::engine::state::BlockIndexNamedBy(&injected, &["bag"])).expect("the block index serializes");
     assert_ne!(
         written, with_injection,
-        "altering one page of twenty-four left the written bytes unchanged; this comparison \
+        "altering one block of twenty-four left the written bytes unchanged; this comparison \
          cannot see a change and its passing above means nothing"
     );
 }
@@ -1521,7 +1846,7 @@ fn the_stored_block_index_is_byte_for_byte_what_the_tree_wrote() {
 /// the cache.
 ///
 /// THE CONTROL ON THE EXPLANATION: the same resolutions on the WHOLE keyspace, where every bucket
-/// holds one page inline and no list lookup happens at all, must charge ZERO. If that arm moves,
+/// holds one block inline and no list lookup happens at all, must charge ZERO. If that arm moves,
 /// the counter is counting something other than the list lookup and the narrow figure below
 /// cannot be attributed to it.
 ///
@@ -1536,34 +1861,35 @@ fn a_read_examines_entries_only_where_a_block_list_exists() {
         load_on(&engine, end_routing_bucket);
         let keys = seed_routed(&engine, SMALL);
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        reset_block_lookup_entries_examined();
-        let mut served = 0usize;
-        for key in keys.iter().take(1_000) {
-            if crate::engine::bucket_store::bucket_index_block_address(
-                shard, "string", key, None,
-            )
-            .is_some()
-            {
-                served += 1;
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("shard is loaded");
+            reset_block_lookup_entries_examined();
+            let mut served = 0usize;
+            for key in keys.iter().take(1_000) {
+                if crate::engine::bucket_store::bucket_index_block_address(
+                    shard, "string", key, None,
+                )
+                .is_some()
+                {
+                    served += 1;
+                }
             }
-        }
-        let examined = block_lookup_entries_examined();
-        assert_eq!(1_000, served, "the fixture resolved {served} of 1,000 keys");
-        charged.insert(end_routing_bucket, (examined, served));
-        println!(
-            "  0..{end_routing_bucket}: {examined} list entries examined over {served} \
+            let examined = block_lookup_entries_examined();
+            assert_eq!(1_000, served, "the fixture resolved {served} of 1,000 keys");
+            charged.insert(end_routing_bucket, (examined, served));
+            println!(
+                "  0..{end_routing_bucket}: {examined} list entries examined over {served} \
              resolutions ({:.4} a read)",
-            examined as f64 / served as f64
-        );
+                examined as f64 / served as f64
+            );
+        });
     }
 
     let (wide_examined, _) = charged[&WIDE_END];
     let (narrow_examined, narrow_served) = charged[&NARROW_END];
     assert_eq!(
         0, wide_examined,
-        "on the whole keyspace every bucket holds its page inline and no list is walked, yet the \
+        "on the whole keyspace every bucket holds its block inline and no list is walked, yet the \
          counter charged {wide_examined} entries; it is counting something else"
     );
     assert!(
@@ -1582,13 +1908,13 @@ fn a_read_examines_entries_only_where_a_block_list_exists() {
 // 8. AN INDEPENDENT RESIDUAL
 // =============================================================================================
 
-/// EVERY PAGE THE ENGINE WROTE IS IN EXACTLY ONE LIST, COUNTED FROM THE OTHER END.
+/// EVERY BLOCK THE ENGINE WROTE IS IN EXACTLY ONE LIST, COUNTED FROM THE OTHER END.
 ///
 /// Not the sum of the rows above: this walks the bucket index and counts distinct HANDLES, then
-/// sets that against the keys the fixture wrote. A list that lost a page to a duplicate, or held
+/// sets that against the keys the fixture wrote. A list that lost a block to a duplicate, or held
 /// one twice, shows here as a non-zero residual with a name.
 ///
-/// WITH A PLANTED MARKER: a page is removed from the index behind the engine's back and the
+/// WITH A PLANTED MARKER: a block is removed from the index behind the engine's back and the
 /// residual must come back at exactly one, so a residual of zero is a measurement rather than an
 /// instrument that cannot count.
 ///
@@ -1601,16 +1927,13 @@ fn every_written_block_sits_in_exactly_one_list_and_a_planted_loss_shows_up() {
     load_on(&engine, NARROW_END);
     let keys = seed_routed(&engine, SMALL);
 
-    let (distinct, total, listed_keys) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        // THE KEYS COME FROM THE LOOKUP BESIDE THE PAGES, not from the pages. That is a
-        // STRONGER claim than the field read was, and deliberately: a page the lookup does not
+    let (distinct, total, listed_keys) = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        // THE KEYS COME FROM THE LOOKUP BESIDE THE BLOCKS, not from the blocks. That is a
+        // STRONGER claim than the field read was, and deliberately: a block the lookup does not
         // name would have been counted under its own copy of the key before, and is refused
         // here -- which is the state `insert_object_block_lookup` exists to rule out.
-        let keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-            &shard.bucket_index.object_block_lookup,
-        );
+        let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
         let mut handles = std::collections::BTreeSet::new();
         let mut total = 0usize;
         let mut object_keys = std::collections::BTreeSet::new();
@@ -1622,7 +1945,7 @@ fn every_written_block_sits_in_exactly_one_list_and_a_planted_loss_shows_up() {
                     named
                         .get(handle)
                         .unwrap_or_else(|| {
-                            panic!("the page at handle {handle} is named by nothing beside it")
+                            panic!("the block at handle {handle} is named by nothing beside it")
                         })
                         .to_string(),
                 );
@@ -1630,78 +1953,75 @@ fn every_written_block_sits_in_exactly_one_list_and_a_planted_loss_shows_up() {
             }
         }
         (handles.len(), total, object_keys)
-    };
+    });
 
     assert_eq!(
         total, distinct,
-        "the index walks {total} entries but only {distinct} distinct handles; {} page(s) are \
+        "the index walks {total} entries but only {distinct} distinct handles; {} block(s) are \
          filed twice",
         total - distinct
     );
     let missing: Vec<&String> = keys.iter().filter(|key| !listed_keys.contains(*key)).collect();
     assert!(
         missing.is_empty(),
-        "{} written key(s) have no page in any list; the first few are {:?}",
+        "{} written key(s) have no block in any list; the first few are {:?}",
         missing.len(),
         missing.iter().take(5).collect::<Vec<_>>()
     );
-    println!("  {total} pages in {distinct} distinct handles over {} written keys; residual 0", keys.len());
+    println!("  {total} blocks in {distinct} distinct handles over {} written keys; residual 0", keys.len());
 
-    // THE PLANTED LOSS. Take one page out from under the index and confirm the count above sees
+    // THE PLANTED LOSS. Take one block out from under the index and confirm the count above sees
     // it -- a residual that reads zero because it cannot count is worse than none.
     // NAMED UNDER THE READ LOCK, REMOVED UNDER THE WRITE ONE. The key is drawn from the
-    // bucket's lookup, which is a SIBLING FIELD of the bucket map -- so naming the page and
+    // bucket's lookup, which is a SIBLING FIELD of the bucket map -- so naming the block and
     // taking it out cannot be one borrow, and splitting them into two phases is simpler than
     // splitting the borrow.
     let planted = {
-        let (routing_bucket, handle, key) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
-            let keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-                &shard.bucket_index.object_block_lookup,
-            );
+        let (routing_bucket, handle, key) = engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("shard is loaded");
+            let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
             let mut found = None;
             for bucket in shard.bucket_index.bucket_map.values() {
                 if let Some((handle, block)) = bucket.block_index.iter().next() {
                     let beside = keys
                         .identity_of(bucket, *handle, block)
-                        .expect("the page the index holds is named beside it");
+                        .expect("the block the index holds is named beside it");
                     found =
                         Some((bucket.routing_bucket, *handle, beside.object_key.to_string()));
                     break;
                 }
             }
-            found.expect("the index held at least one page to plant a loss in")
-        };
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard is loaded");
-        let mut live = BlockSlabLiveIndex::default();
-        let bucket = shard
-            .bucket_index
-            .bucket_map
-            .get_mut(&routing_bucket)
-            .expect("the bucket named a moment ago is still there");
-        assert!(
-            bucket.block_index.remove(&handle, &mut live, crate::engine::state::StaleCause::Removed).is_some(),
-            "the planted removal took nothing out, so the count below cannot have moved"
-        );
-        key
+            found.expect("the index held at least one block to plant a loss in")
+        });
+        engine.shards.with_state_mut(1, |shard| {
+            let shard = shard.expect("shard is loaded");
+            let mut live = BlockSlabLiveIndex::default();
+            let mut bucket = shard
+                .bucket_index
+                .bucket_map
+                .get_mut(&routing_bucket)
+                .expect("the bucket named a moment ago is still there");
+            assert!(
+                bucket.block_index.remove(&handle, &mut live, crate::engine::state::StaleCause::Removed).is_some(),
+                "the planted removal took nothing out, so the count below cannot have moved"
+            );
+            key
+        })
     };
-    let after: usize = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let after: usize = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
         shard
             .bucket_index
             .bucket_map
             .values()
             .map(|bucket| bucket.block_index.len())
             .sum()
-    };
+    });
     assert_eq!(
         total - 1,
         after,
-        "a planted removal of the page for {planted} moved the count from {total} to {after}; the \
-         residual instrument cannot see a lost page and its zero above says nothing"
+        "a planted removal of the block for {planted} moved the count from {total} to {after}; the \
+         residual instrument cannot see a lost block and its zero above says nothing"
     );
-    println!("  the planted loss of one page for {planted} was recovered exactly");
+    println!("  the planted loss of one block for {planted} was recovered exactly");
 }

@@ -32,15 +32,15 @@
 //!
 //! ```text
 //!     objects/string                                     the model map's key          1.000
-//!     slot_index/bucket_map/*/block_index                 the page entry's map key     1.000
+//!     slot_index/bucket_map/*/block_index                 the block entry's map key     1.000
 //!                                                                                     -----
 //!                                                                                     2.000
 //! ```
 //!
 //! AND IT WAS THREE UNTIL THE THIRD HOME WAS CLOSED, WHICH IS THIS MODULE'S OWN PROPOSAL CLOSING.
-//! The third row was `slot_index/bucket_map/*/block_index/*/object_key`, the page entry's own field,
+//! The third row was `slot_index/bucket_map/*/block_index/*/object_key`, the block entry's own field,
 //! at 1.000 per object. The entry stopped writing it at `SHARD_INDEX_FORMAT_VERSION` 27, when the
-//! decoder began parsing the composite key the page is filed under -- and this module is where the
+//! decoder began parsing the composite key the block is filed under -- and this module is where the
 //! removal was CONFIRMED to have landed in the place it said the copy lived: the clause asserting
 //! that term non-zero failed on the first suite run after the change, and it is inverted now, to
 //! assert the entry holds no copy at all. Every surface figure below was taken at three copies and
@@ -93,8 +93,8 @@
 //! # THE COUNT IS MEASURED, NOT READ OFF THE STRUCTURE
 //!
 //! A count derived by reading the serde attributes would be a document that rots, and it would
-//! have been wrong in the case that mattered: the page entry does NOT hold the key -- `BlockIndex`
-//! is `model_id`, `address`, `dirty`, `deleted` and nothing else -- and yet the page entry's
+//! have been wrong in the case that mattered: the block entry does NOT hold the key -- `BlockIndex`
+//! is `model_id`, `address`, `dirty`, `deleted` and nothing else -- and yet the block entry's
 //! WRITTEN form carried `object_key`, injected from beside it by `impl Serialize for CoreIndex`. A
 //! reader auditing the struct would have concluded the characters were not there; they were, twice
 //! over inside the core index alone.
@@ -141,7 +141,7 @@
 //! The per-part counts are asserted to SUM to the count taken on the whole stream, and the per-part
 //! BYTES to sum to the stream plus its punctuation. A decomposition whose last term is "everything
 //! else" can be wrong in every other term and still add up, because the last term absorbs the error
-//! -- so there is no such term here. The split of a page entry into its map KEY and its field is
+//! -- so there is no such term here. The split of a block entry into its map KEY and its field is
 //! taken as a difference between two measured totals rather than by looking at either one's name,
 //! because no walk over a map's values can see what its keys cost.
 //!
@@ -411,31 +411,32 @@ fn reading_on(
         written += 1;
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("shard is loaded");
-    assert_eq!(
-        written,
-        shard.strings().len(),
-        "[CLAUSE seed-landed] the fixture acked {written} string object(s) and the index holds \
-         {}, so the denominator every figure below is taken against is not the corpus",
-        shard.strings().len()
-    );
+    engine.shards.with_state(SHARD, |state| {
+        let shard = state.expect("shard is loaded");
+        assert_eq!(
+            written,
+            shard.strings().len(),
+            "[CLAUSE seed-landed] the fixture acked {written} string object(s) and the index holds \
+             {}, so the denominator every figure below is taken against is not the corpus",
+            shard.strings().len()
+        );
 
-    let container = crate::engine::encode_index_bytes(shard);
-    let msgpack = msgpack_stream_of(&container);
-    let json = serde_json::to_vec(shard).expect("the index must serialize as JSON");
-    let value = serde_json::to_value(shard).expect("the index must serialize as a value");
-    Reading {
-        keys: written,
-        width,
-        shape,
-        ordinals: keys + 2,
-        buckets: shard.bucket_index.bucket_map.len(),
-        container: container.len(),
-        msgpack,
-        json,
-        value,
-    }
+        let container = crate::engine::encode_index_bytes(shard);
+        let msgpack = msgpack_stream_of(&container);
+        let json = serde_json::to_vec(shard).expect("the index must serialize as JSON");
+        let value = serde_json::to_value(shard).expect("the index must serialize as a value");
+        Reading {
+            keys: written,
+            width,
+            shape,
+            ordinals: keys + 2,
+            buckets: shard.bucket_index.bucket_map.len(),
+            container: container.len(),
+            msgpack,
+            json,
+            value,
+        }
+    })
 }
 
 impl Reading {
@@ -653,7 +654,7 @@ fn where_an_object_keys_characters_are_written_in_the_durable_index() {
         );
     }
 
-    // ---- ONE PAGE INDEX, SPLIT INTO ITS MAP KEYS AND ITS FIELDS BY SUBTRACTION ----
+    // ---- ONE BLOCK INDEX, SPLIT INTO ITS MAP KEYS AND ITS FIELDS BY SUBTRACTION ----
     //
     // THE SPLIT IS A DIFFERENCE BETWEEN TWO MEASURED TOTALS, not a reading of either one's name: a
     // map's instances are its keys' plus its values', and the values are counted directly, so the
@@ -680,9 +681,9 @@ fn where_an_object_keys_characters_are_written_in_the_durable_index() {
     let mut node_counts: BTreeMap<usize, usize> = BTreeMap::new();
     let mut block_key_instances = 0usize;
     let mut block_field_instances = 0usize;
-    // THE COMPOSITE AROUND THE CHARACTERS, counted beside them. A page entry is filed under a
+    // THE COMPOSITE AROUND THE CHARACTERS, counted beside them. A block entry is filed under a
     // COMPOSED name -- the kind, the object key and five address terms -- so the key's characters
-    // are only part of what naming the page costs. A change replacing the key with a fixed-width
+    // are only part of what naming the block costs. A change replacing the key with a fixed-width
     // stand-in would move the whole composite, not just the characters inside it, and a report
     // counting only the characters would understate it.
     let mut block_name_bytes = 0usize;
@@ -697,11 +698,11 @@ fn where_an_object_keys_characters_are_written_in_the_durable_index() {
         let in_whole_map = reading.instances_in(block_index);
         let blocks = block_index
             .as_object()
-            .expect("the page index writes an object");
+            .expect("the block index writes an object");
         let in_values: usize = blocks.values().map(|entry| reading.instances_in(entry)).sum();
         assert!(
             in_whole_map >= in_values,
-            "[CLAUSE part-sum] a page index holds {in_whole_map} instance(s) while its entries \
+            "[CLAUSE part-sum] a block index holds {in_whole_map} instance(s) while its entries \
              alone hold {in_values}, so the map's own serialization is not its keys plus its \
              values and the subtraction below is not a split"
         );
@@ -716,13 +717,13 @@ fn where_an_object_keys_characters_are_written_in_the_durable_index() {
         }
         block_field_instances += in_values;
         block_key_instances += in_whole_map - in_values;
-        // THE CHARACTERS MOVED RATHER THAN LEFT, PER BUCKET. The entry's copy is gone, so a page
+        // THE CHARACTERS MOVED RATHER THAN LEFT, PER BUCKET. The entry's copy is gone, so a block
         // index's whole count must now be its KEYS' count -- asserted here, bucket by bucket,
         // because a total asserted once could be satisfied by some buckets holding a field copy and
         // others holding no key at all.
         assert_eq!(
             in_whole_map, in_whole_map - in_values,
-            "[CLAUSE the-entry-holds-no-copy] a page index holds {in_whole_map} key instance(s) of \
+            "[CLAUSE the-entry-holds-no-copy] a block index holds {in_whole_map} key instance(s) of \
              which {in_values} are inside its ENTRIES, so this bucket's entries still carry a copy \
              of the object key"
         );
@@ -734,39 +735,39 @@ fn where_an_object_keys_characters_are_written_in_the_durable_index() {
         println!("  {count:>12} {nodes:>14}");
     }
     println!(
-        "  page-entry MAP KEYS       {block_key_instances:>8} instance(s), {:.3} per object",
+        "  block-entry MAP KEYS       {block_key_instances:>8} instance(s), {:.3} per object",
         block_key_instances as f64 / reading.keys as f64
     );
     println!(
-        "  page-entry `object_key`   {block_field_instances:>8} instance(s), {:.3} per object",
+        "  block-entry `object_key`   {block_field_instances:>8} instance(s), {:.3} per object",
         block_field_instances as f64 / reading.keys as f64
     );
     assert!(
         block_key_instances > 0,
-        "[CLAUSE each-term-nonzero] the page-entry map keys hold no key characters, so this term \
+        "[CLAUSE each-term-nonzero] the block-entry map keys hold no key characters, so this term \
          is a zero that would have been absorbed into another"
     );
     // AND THIS TERM IS NOW EXACTLY ZERO, WHICH IS A SUBJECT CHANGE AND NOT A RELAXED CLAUSE.
     //
     // It read `block_field_instances > 0` under `each-term-nonzero`, and it FAILED on the first
-    // suite run after the page entry stopped writing its own copy of the object key -- which is
+    // suite run after the block entry stopped writing its own copy of the object key -- which is
     // how the removal was confirmed to have landed where this module says the copy lived. The
     // clause is INVERTED rather than deleted: the term has to be zero now, and a non-zero here
     // would mean the field came back.
     //
     // THE NON-ZERO DISCIPLINE MOVES ONTO THE IDENTITY BESIDE IT. A term asserted zero says nothing
     // about whether the characters are still durable, so the two statements that carry the weight
-    // are that the map KEYS hold them (asserted above) and that the page index's instances are now
+    // are that the map KEYS hold them (asserted above) and that the block index's instances are now
     // ENTIRELY in its keys -- the characters moved, they did not leave the index.
     assert_eq!(
         0, block_field_instances,
-        "[CLAUSE the-entry-holds-no-copy] the page entries hold {block_field_instances} instance(s) \
+        "[CLAUSE the-entry-holds-no-copy] the block entries hold {block_field_instances} instance(s) \
          of an object key's characters. `object_key` left the entry at \
          `SHARD_INDEX_FORMAT_VERSION` 27 because the composite key the entry is filed under \
          already spells it, so a copy on the entry means the field has come back"
     );
     println!(
-        "  page-entry names          {block_name_bytes:>8} B in all, {:.2} B/object as written",
+        "  block-entry names          {block_name_bytes:>8} B in all, {:.2} B/object as written",
         block_name_bytes as f64 / reading.keys as f64
     );
     println!(
@@ -776,7 +777,7 @@ fn where_an_object_keys_characters_are_written_in_the_durable_index() {
     );
     assert!(
         block_name_key_chars > 0 && block_name_key_chars < block_name_bytes,
-        "[CLAUSE each-term-nonzero] the page-entry names are {block_name_bytes} B of which \
+        "[CLAUSE each-term-nonzero] the block-entry names are {block_name_bytes} B of which \
          {block_name_key_chars} B are key characters -- a share of none says the composite does not \
          name the object, a share of all says it names nothing else, and neither matches a \
          composed name"

@@ -5,21 +5,118 @@
 use super::*;
 use super::record::sha256_bytes;
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_NEXT_SYNC: std::cell::RefCell<Option<(usize, Box<dyn FnOnce()>)>> =
+        std::cell::RefCell::new(None);
+}
+
 impl BlockStore {
+    #[cfg(test)]
+    pub(crate) fn with_after_next_sync_for_test<R>(
+        &self,
+        after: impl FnOnce() + 'static,
+        action: impl FnOnce() -> R,
+    ) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_NEXT_SYNC.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        AFTER_NEXT_SYNC.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            assert!(slot.is_none());
+            *slot = Some((self.store_id(), Box::new(after)));
+        });
+        let _reset = Reset;
+        action()
+    }
+
     /// Force durability for writes made under relaxed (bulk) mode: fsync the
     /// active slab's data and persist the extent manifest once. No-op when
     /// nothing was deferred (e.g. the live per-append-fsync path).
     pub fn sync_durable(&self) -> Result<(), BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        if !inner.relaxed_dirty {
-            return Ok(());
+        self.check_legacy_writer_callback()?;
+        let owned_writers = self.owned_directory.snapshot()?;
+        self.sync_durable_writers(owned_writers, true)
+    }
+
+    /// Commit locally relocated destinations without waiting for unrelated writers.
+    /// Whole images must use the complete barrier instead.
+    pub(crate) fn sync_relocation_destinations<'a>(
+        &self,
+        shard_id: u64,
+        destinations: impl IntoIterator<Item = &'a ElementEntry>,
+    ) -> Result<(), BlockStoreError> {
+        let nonempty = {
+            let inner = self.inner.lock().expect("block store lock poisoned");
+            inner.check_owned_recovery()?;
+            let mut nonempty = false;
+            for destination in destinations {
+                nonempty = true;
+                if inner.slabs.get(&destination.block_slab_id())
+                    .and_then(|slab| slab.owner_shard_id) != Some(shard_id)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "relocation destination does not belong to the selected writer",
+                    ).into());
+                }
+            }
+            nonempty
+        };
+        let writer = if nonempty {
+                Some(self.owned_directory.existing(shard_id)?.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData,
+                        "relocation destination writer is not loaded")
+                })?)
+        } else {
+            None
+        };
+        self.sync_durable_writers(writer, false)
+    }
+
+    fn sync_durable_writers(
+        &self,
+        writers: impl IntoIterator<Item = Arc<owned_writer::OwnedWriterEntry>>,
+        include_legacy: bool,
+    ) -> Result<(), BlockStoreError> {
+        for writer in writers {
+            let mut writer = self.owned_directory.lock_writer(&writer);
+            writer.sync(&self.read_view.root)?;
+            self.confirm_owned_cursor_if_pending(&mut writer)?;
         }
-        let path = slab_path(&inner.root, inner.block_slab_id);
-        if let Ok(file) = OpenOptions::new().append(true).open(&path) {
-            file.sync_data()?;
+        if include_legacy {
+            let _legacy = self.lock_legacy_writer()?;
+            let mut inner = self.catalog();
+            let dirty = inner.relaxed_dirty;
+            if dirty {
+                let path = slab_path(&inner.root, inner.block_slab_id);
+                inner.unlocked(|| {
+                    OpenOptions::new().append(true).open(&path)?.sync_data()?;
+                    Ok(())
+                })?;
+            }
+            if dirty || inner.manifest_requested > inner.manifest_committed {
+                inner.persist_slab_manifest_counted()?;
+                inner.relaxed_dirty = false;
+            }
         }
-        inner.persist_slab_manifest_counted()?;
-        inner.relaxed_dirty = false;
+        #[cfg(test)]
+        {
+            let after = AFTER_NEXT_SYNC.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.as_ref().is_some_and(|(owner, _)| *owner == self.store_id()) {
+                    slot.take().map(|(_, after)| after)
+                } else {
+                    None
+                }
+            });
+            if let Some(after) = after {
+                after();
+            }
+        }
         Ok(())
     }
 
@@ -57,8 +154,15 @@ impl BlockStore {
         routing_bucket: Option<u32>,
         block_ordinal: u32,
     ) -> Result<ElementEntry, BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        std::fs::create_dir_all(&inner.root)?;
+        let mut retired = Vec::new();
+        let _legacy = self.lock_legacy_writer()?;
+        let mut inner = self.catalog();
+        inner.check_owned_recovery()?;
+        if !inner.root_created {
+            let root = inner.root.clone();
+            inner.unlocked(|| Ok(std::fs::create_dir_all(&root)?))?;
+            inner.root_created = true;
+        }
         let slab_target_bytes = effective_block_slab_target_bytes();
         let block_id = u64::from(block_ordinal);
         // ENCODED ONCE, INCLUDING ACROSS A ROLL. This used to re-encode the whole record after
@@ -69,42 +173,50 @@ impl BlockStore {
         // 16,237 ns per append, and one roll per 2,568,760 appends at the shipped 1 GiB slab
         // target -- 1.3e-7 of append time, which is noise by any measure. It is removed because
         // it re-encoded for a field nothing keeps, not because it cost anything.
-        let record =
-            encode_block_record(bytes, block_id, object_id, routing_bucket, inner.options)?;
+        let options = inner.owned_directory.options();
+        let record = inner.unlocked(|| encode_block_record(bytes, block_id, object_id, routing_bucket, options))?;
         if should_roll_before_append(
             inner.write_offset,
             record.bytes.len() as u64,
             slab_target_bytes,
         ) {
-            roll_slab_inner(&mut inner)?;
+            roll_slab_inner(&mut inner, &mut retired)?;
         }
-        let path = slab_path(&inner.root, inner.block_slab_id);
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        if inner.active_append_file.is_none() {
+            let id = inner.block_slab_id;
+            inner.unlocked(|| self.create_legacy_root(id))?;
+            let path = slab_path(&inner.root, inner.block_slab_id);
+            let file = inner.unlocked(|| Ok(OpenOptions::new().append(true).open(path)?))?;
+            inner.active_append_file = Some(file);
+        }
         // CHECKED, NOT SATURATED. The slab target is capped so `write_offset` fits in the
         // address word's low half, but the cap binds what a store may be CONFIGURED with, not
         // what a slab file on disk already is: a slab grown past 4 GiB under an older, uncapped
         // target is recovered into `write_offset` verbatim (`read.rs` sets it from the file's
         // length), and the very next append would record an offset that does not fit. Refusing
-        // the write turns that into a failed append; truncating it would turn it into a page
-        // that reads back as a different page.
+        // the write turns that into a failed append; truncating it would turn it into a block
+        // that reads back as a different block.
         let address = ElementEntry::try_from_parts(inner.block_slab_id, inner.write_offset, record.bytes.len() as u64, Some(block_id), object_id)?;
-        file.write_all(&record.bytes)?;
-        file.flush()?;
+        let mut file = inner.active_append_file.take().expect("active slab file");
         // Two INDEPENDENT relaxations:
-        //  * `defer_data_sync` skips this record's data-page fdatasync. UNSAFE on the live
-        //    path: the served index references pages by (slab,offset,page_id) and recovery
+        //  * `defer_data_sync` skips this record's data-block fdatasync. UNSAFE on the live
+        //    path: the served index references blocks by (slab,offset,page_id) and recovery
         //    may skip WAL replay when the index anchor is current, leaving dangling refs to
-        //    an un-synced page (verified data loss under SIGKILL). Only bulk backfill --
+        //    an un-synced block (verified data loss under SIGKILL). Only bulk backfill --
         //    which pins the replay anchor and re-drives the whole chunk -- may defer it.
         //  * `defer_manifest` defers the per-record extent-manifest persist (write-tmp +
         //    fsync + rename EVERY record -- barriers 5/6) to sync_durable()/slab-seal. SAFE
-        //    even with pages kept durable: the manifest is slab/GC metadata reconstructed
-        //    by reconcile-on-open from the durable page records, never a read dependency.
+        //    even with blocks kept durable: the manifest is slab/GC metadata reconstructed
+        //    by reconcile-on-open from the durable block records, never a read dependency.
         let defer_data_sync = bulk_relaxed_durability() || block_wal_single_barrier();
-        let defer_manifest = bulk_relaxed_durability() || block_wal_only_sync();
-        if !defer_data_sync {
-            file.sync_data()?;
-        }
+        let defer_manifest = defer_data_sync;
+        let result = inner.unlocked(|| {
+            file.write_all(&record.bytes)?;
+            if !defer_data_sync { file.sync_data()?; }
+            Ok(())
+        });
+        inner.active_append_file = Some(file);
+        result?;
         inner.write_offset += address.length();
         let block_slab_id = inner.block_slab_id;
         let write_offset = inner.write_offset;
@@ -120,28 +232,35 @@ impl BlockStore {
         } else {
             inner.persist_slab_manifest_counted()?;
         }
-        inner.stats.writes += 1;
-        inner.stats.bytes_written += address.length();
-        inner.stats.logical_bytes_written += record.logical_len as u64;
-        if record.compression == BlockRecordCompression::Zstd {
-            inner.stats.compressed_records_written += 1;
-            inner.stats.compression_bytes_saved +=
-                record.logical_len.saturating_sub(record.stored_len) as u64;
-        }
+        let compressed = record.compression == BlockRecordCompression::Zstd;
+        self.write_accounting.add(1, address.length(), record.logical_len as u64,
+            u64::from(compressed), if compressed { record.logical_len.saturating_sub(record.stored_len) as u64 } else { 0 });
         Ok(address)
     }
 
     pub fn append_batch_with_block_metadata(
         &self,
-        records: Vec<BlockAppendRecord<'_>>,
+        mut records: Vec<BlockAppendRecord<'_>>,
     ) -> Result<Vec<ElementEntry>, BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
+        if records.len() == 1 {
+            let (bytes, object_id, routing_bucket, ordinal) = records.pop().expect("one record");
+            return self.append_block_of_object(bytes, object_id, routing_bucket, ordinal)
+                .map(|address| vec![address]);
+        }
+        let mut retired = Vec::new();
+        let _legacy = self.lock_legacy_writer()?;
+        let mut file = None::<std::fs::File>;
+        let mut inner = self.catalog();
+        inner.check_owned_recovery()?;
         if records.is_empty() {
             return Ok(Vec::new());
         }
-        std::fs::create_dir_all(&inner.root)?;
+        if !inner.root_created {
+            let root = inner.root.clone();
+            inner.unlocked(|| Ok(std::fs::create_dir_all(&root)?))?;
+            inner.root_created = true;
+        }
         let slab_target_bytes = effective_block_slab_target_bytes();
-        let mut file = None::<std::fs::File>;
         let mut addresses = Vec::with_capacity(records.len());
         let mut writes = 0u64;
         let mut bytes_written = 0u64;
@@ -152,27 +271,33 @@ impl BlockStore {
         for (bytes, object_id, routing_bucket, block_ordinal) in records {
             let block_id = u64::from(block_ordinal);
             // Encoded once, including across a roll -- see the note on the single-record path.
-            let record =
-                encode_block_record(bytes, block_id, object_id, routing_bucket, inner.options)?;
+            let options = inner.owned_directory.options();
+            let record = inner.unlocked(|| encode_block_record(bytes, block_id, object_id, routing_bucket, options))?;
             if should_roll_before_append(
                 inner.write_offset,
                 record.bytes.len() as u64,
                 slab_target_bytes,
             ) {
                 if let Some(mut current) = file.take() {
-                    current.flush()?;
-                    current.sync_data()?;
+                    inner.unlocked(|| {
+                        current.flush()?;
+                        current.sync_data()?;
+                        drop(current);
+                        Ok(())
+                    })?;
                 }
-                roll_slab_inner(&mut inner)?;
+                roll_slab_inner(&mut inner, &mut retired)?;
             }
             if file.is_none() {
+                let id = inner.block_slab_id;
+                inner.unlocked(|| self.create_legacy_root(id))?;
                 let path = slab_path(&inner.root, inner.block_slab_id);
-                file = Some(OpenOptions::new().create(true).append(true).open(path)?);
+                file = Some(inner.unlocked(|| Ok(OpenOptions::new().append(true).open(path)?))?);
             }
             // Checked, not saturated -- see the single-record path.
             let address = ElementEntry::try_from_parts(inner.block_slab_id, inner.write_offset, record.bytes.len() as u64, Some(block_id), object_id)?;
             if let Some(current) = file.as_mut() {
-                current.write_all(&record.bytes)?;
+                inner.unlocked(|| Ok(current.write_all(&record.bytes)?))?;
             }
             inner.write_offset += address.length();
             let block_slab_id = inner.block_slab_id;
@@ -195,38 +320,48 @@ impl BlockStore {
             addresses.push(address);
         }
         // The batch already amortizes the data barrier across all its records (one
-        // sync_data for the whole batch). Under the single-barrier default both the data-page
+        // sync_data for the whole batch). Under the single-barrier default both the data-block
         // fdatasync and the extent-manifest persist are deferred (the manifest is reconciled on
-        // open); base-only recovery re-derives every post-dump page by WAL replay, so a
-        // never-fsync'd page is rebuilt, never left dangling. Under the TS_WAL_LEGACY_RECOVERY
+        // open); base-only recovery re-derives every post-dump block by WAL replay, so a
+        // never-fsync'd block is rebuilt, never left dangling. Under the TS_WAL_LEGACY_RECOVERY
         // escape hatch both barriers stay synchronous on the live path (delta-fold recovery).
         let defer_data_sync = bulk_relaxed_durability() || block_wal_single_barrier();
-        let defer_manifest = bulk_relaxed_durability() || block_wal_only_sync();
+        let defer_manifest = defer_data_sync;
         if let Some(mut current) = file {
-            current.flush()?;
-            if !defer_data_sync {
-                current.sync_data()?;
-            }
+            inner.unlocked(|| {
+                current.flush()?;
+                if !defer_data_sync { current.sync_data()?; }
+                drop(current);
+                Ok(())
+            })?;
         }
         if defer_manifest {
             inner.relaxed_dirty = true;
         } else {
             inner.persist_slab_manifest_counted()?;
         }
-        inner.stats.writes = inner.stats.writes.saturating_add(writes);
-        inner.stats.bytes_written = inner.stats.bytes_written.saturating_add(bytes_written);
-        inner.stats.logical_bytes_written = inner
-            .stats
-            .logical_bytes_written
-            .saturating_add(logical_bytes_written);
-        inner.stats.compressed_records_written = inner
-            .stats
-            .compressed_records_written
-            .saturating_add(compressed_records_written);
-        inner.stats.compression_bytes_saved = inner
-            .stats
-            .compression_bytes_saved
-            .saturating_add(compression_bytes_saved);
+        self.write_accounting.add_batch(writes, bytes_written, logical_bytes_written,
+            compressed_records_written, compression_bytes_saved);
         Ok(addresses)
+    }
+}
+
+#[cfg(test)]
+#[path = "block_store_append_operation_tests.rs"]
+mod append_operation_tests;
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    #[test]
+    fn missing_active_slab_refuses_the_durability_barrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(dir.path());
+        let address = store.append(b"pending checkpoint data").unwrap();
+        store.inner.lock().unwrap().relaxed_dirty = true;
+        std::fs::remove_file(slab_path(dir.path(), address.block_slab_id())).unwrap();
+        assert!(store.sync_durable().is_err());
+        assert!(store.inner.lock().unwrap().relaxed_dirty);
     }
 }

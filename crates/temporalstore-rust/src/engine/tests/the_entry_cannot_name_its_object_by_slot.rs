@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! CAN A PAGE ENTRY NAME ITS OBJECT BY ITS SLOT IN THE BUCKET'S OBJECT LIST? NO, AND THE TWO
+//! CAN A BLOCK ENTRY NAME ITS OBJECT BY ITS SLOT IN THE BUCKET'S OBJECT LIST? NO, AND THE TWO
 //! GROUNDS ARE INDEPENDENT.
 //!
 //! THE PROPOSAL, AND IT IS THE BEST-SHAPED ONE THIS ROUTE HAS HAD. `BlockIndex::object_key` is an
@@ -50,14 +50,14 @@
 //!
 //!   * DRAFT ONE asserted that a `SetRemove` frees the tombstoned object's slot. It does not: the
 //!     remove path at `storage_bucket_internals.rs:4086` drops an id only when NO ENTRY names it
-//!     -- `block_index.values().any(|page| page.object_id(shard_id) == removed_object_id)`, with
-//!     no `!page.deleted` filter -- so a tombstone holds its slot, which is exactly the invariant
+//!     -- `block_index.values().any(|block| block.object_id(shard_id) == removed_object_id)`, with
+//!     no `!block.deleted` filter -- so a tombstone holds its slot, which is exactly the invariant
 //!     a durable ordinal needs. `reconcile_object_index_with_live_blocks`'s own doc comment had
 //!     said in advance that the load is "the fatal one for anything that stored a slot, and it is
 //!     also the quietest, which is why a test driving a write and finding nothing proves nothing
 //!     here". A write is what draft one drove.
 //!   * DRAFT TWO asserted that the load frees the TOMBSTONE'S slot and leaves the live object's
-//!     alone, since `update_bucket_layout` filters `!page.deleted`. THE CONTROL caught it: the
+//!     alone, since `update_bucket_layout` filters `!block.deleted`. THE CONTROL caught it: the
 //!     live witness moved too. The ground is wider than a tombstone.
 //!   * DRAFT THREE named a RECONSTRUCT as the branch that renumbered it. THE COUNTER caught it:
 //!     `rebuilds +5, reconstructs +0, list_held_an_object_no_block_names +1` -- the load
@@ -86,11 +86,11 @@
 //!
 //!   * `BUCKET_NODE_FIELDS` is thirteen names. `object_index` and `deleted_object_index` are bare
 //!     ids. `block_index` is the `BlockIndex` rows. Nothing else on a node carries text.
-//!   * The block store does not keep a key with a page; `object_key` appears in `block_store.rs`
+//!   * The block store does not keep a key with a block; `object_key` appears in `block_store.rs`
 //!     only in prose about routing.
 //!   * The index-log row DOES carry `object_key` as text -- and it is not a fallback, for two
 //!     reasons that compose. It is WRITTEN FROM THE ENTRY (`collect_command_index_items_for` sets
-//!     `object_key: page.object_key.clone()` at `engine.rs:3328`), so it is downstream of the
+//!     `object_key: block.object_key.clone()` at `engine.rs:3328`), so it is downstream of the
 //!     field rather than independent of it, and the compiler census is the proof of that
 //!     dependency; and `dump_and_reclaim_index_logs_with_min_reclaimable` gives the log back once
 //!     a dump has made the base index authoritative, so it is not durable past a dump either.
@@ -118,9 +118,9 @@
 //! matcher controlled on both sides over the same byte search.
 //!
 //! THE PRECEDENT THAT DOES NOT TRANSFER, and it is worth naming because it is the obvious hope. A
-//! tombstone page already stores its own element key, so "ask what already holds the fact" is the
-//! right question here. The answer is that nothing does: a tombstone stores a COMPONENT, which is
-//! a different field, and it stores it per page rather than per object.
+//! tombstone block already stores its own element key, so "ask what already holds the fact" is the
+//! right question here. The answer is that nothing does: a tombstone stores an ELEMENT NAME, which is
+//! a different field, and it stores it per block rather than per object.
 //!
 //! # THE READER CENSUS, BY COMPILER AND NOT BY GREP
 //!
@@ -133,7 +133,7 @@
 //! Split by what each site actually wants, and the split is what decides the leg:
 //!
 //!   * 28 sites use the text only AS AN IDENTITY and an ordinal serves them. 14 are
-//!     `&*page.object_key == key` against a caller's `&str`; 6 compare the entry against another
+//!     `&*block.object_key == key` against a caller's `&str`; 6 compare the entry against another
 //!     in-tree row that could carry the ordinal too; 2 are `contains` over a caller's key set;
 //!     1 is `block_index_handle`, which hashes the key to a handle and would hash
 //!     `(routing_bucket, ordinal)` instead -- both terms on the entry; and 5 reach
@@ -154,7 +154,7 @@
 //!
 //! WHAT WOULD REOPEN THIS. Ground 1 is a fixable defect, and the fix is not the one that looks
 //! obvious: the load path would have to preserve positions THROUGH the reconcile -- a live set
-//! taken over every entry rather than every live page, no collapse that can move a surviving id,
+//! taken over every entry rather than every live block, no collapse that can move a surviving id,
 //! and no give-back of trailing positions -- at the cost of an array no longer bounded by the
 //! bucket's live high water mark. Ground 2 is not fixable without a durable ordinal-to-characters
 //! map, which is the second index this leg exists to avoid. So the leg is refused on Ground 2, and
@@ -165,7 +165,7 @@
 //! ordinal-to-characters map and calls it a second index. What
 //! [`super::where_the_characters_are_durable_per_kind`] measures is that no such map has to be
 //! ADDED: the characters are already held durably, per kind, by the model map that kind's objects
-//! live in, recoverable from a decode with no page read. Twelve kinds hand the key back from their
+//! live in, recoverable from a decode with no block read. Twelve kinds hand the key back from their
 //! own map, `context_entity` by composing two durable terms, `context_event` only from the time
 //! index -- with a constructed hole where even that fails -- and `context_index` not at all.
 //!
@@ -227,7 +227,7 @@ use crate::engine::storage_bucket_internals::StoredModelKind;
 ///
 /// IT KEEPS ITS ELEMENT-NAME TERM ON PURPOSE, AND THAT MAKES IT A HISTORICAL FIGURE NOW. 44 of
 /// field in 48 is the ordinal step applied to the entry as it stood at `2ae24a03d`, which still
-/// carried `component`. This branch removed that field, so the ordinal step applied to the LIVE
+/// carried `element_name`. This branch removed that field, so the ordinal step applied to the LIVE
 /// entry is `BothGoneEntry` below -- 28 in 32 -- and that is the figure a reader should take from
 /// this module.
 ///
@@ -252,15 +252,15 @@ struct OrdinalEntry {
     _routing_bucket: u32,
     _object_ordinal: u32,
     _model_id: StoredModelKind,
-    _component: Option<Arc<str>>,
+    _element_name: Option<Arc<str>>,
     _address: ElementEntry,
     _dirty: bool,
     _deleted: bool,
 }
 
-/// THE FIELD SET ONCE `component` HAS GONE TOO -- the 28/32 this leg of the campaign is aiming at.
+/// THE FIELD SET ONCE `element_name` HAS GONE TOO -- the 28/32 this leg of the campaign is aiming at.
 ///
-/// AND IT IS THE LIVE TARGET NOW, NOT THE ONE AFTER NEXT. This read "`component` is another lane's
+/// AND IT IS THE LIVE TARGET NOW, NOT THE ONE AFTER NEXT. This read "`element_name` is another lane's
 /// change and nothing here touches it." That lane has LANDED: `BlockIndex` has no element-name
 /// field, so this structure is the live entry with its object key swapped for an ordinal, and
 /// reaching 32 is ONE step rather than two. The probe is unchanged -- it was already written
@@ -300,7 +300,7 @@ fn ordinal_entry_field_sum() -> usize {
         _routing_bucket: 0,
         _object_ordinal: 0,
         _model_id: StoredModelKind::String,
-        _component: None,
+        _element_name: None,
         _address: an_address(),
         _dirty: false,
         _deleted: false,
@@ -309,7 +309,7 @@ fn ordinal_entry_field_sum() -> usize {
         + std::mem::size_of_val(&probe._routing_bucket)
         + std::mem::size_of_val(&probe._object_ordinal)
         + std::mem::size_of_val(&probe._model_id)
-        + std::mem::size_of_val(&probe._component)
+        + std::mem::size_of_val(&probe._element_name)
         + std::mem::size_of_val(&probe._address)
         + std::mem::size_of_val(&probe._dirty)
         + std::mem::size_of_val(&probe._deleted)
@@ -341,21 +341,16 @@ fn both_gone_field_sum() -> usize {
 /// left the declaration (E0560), because it builds a real entry rather than listing widths beside
 /// one. A parallel literal would have gone on summing a field that was no longer there.
 fn live_entry_field_sum() -> usize {
-    let probe = BlockIndex {
-        model_id: StoredModelKind::String,
-        address: an_address(),
-        dirty: false,
-        deleted: false,
-    };
+    let probe = BlockIndex::new(StoredModelKind::String, an_address(), false, false);
     // FOUR TERMS NOW. The `object_key` term went with the field, and this function is the one
     // that EARNED its shape twice: it builds a real `BlockIndex` and reads `size_of_val` off each
     // field, so a field leaving the declaration stops it compiling. A parallel list of widths
     // would have gone on summing a term that was no longer there, which is what happened to four
     // mirrors elsewhere in this tree.
-    std::mem::size_of_val(&probe.model_id)
+    std::mem::size_of_val(&probe.model_id())
         + std::mem::size_of_val(&probe.address)
-        + std::mem::size_of_val(&probe.dirty)
-        + std::mem::size_of_val(&probe.deleted)
+        + std::mem::size_of_val(&probe.dirty())
+        + std::mem::size_of_val(&probe.deleted())
 }
 
 /// rust-internal: arithmetic over this crate's own types, no external surface
@@ -373,7 +368,7 @@ fn the_width_an_object_ordinal_would_reach_against_the_live_entrys_own() {
         std::mem::size_of::<OrdinalEntry>()
     );
     println!(
-        "  and component gone   field_sum {:>3}  size_of {:>3}",
+        "  and element name gone   field_sum {:>3}  size_of {:>3}",
         both_gone_field_sum(),
         std::mem::size_of::<BothGoneEntry>()
     );
@@ -382,9 +377,9 @@ fn the_width_an_object_ordinal_would_reach_against_the_live_entrys_own() {
     //
     // FORTY, NOT FIFTY-SIX, AND THESE TWO ASSERTIONS ARE WHY THAT WAS NOT MISSED. They arrived
     // from main pinning 56 and the field sum beside it. `BlockIndex` has no element-name field on
-    // this branch -- `component: Option<Arc<str>>`, sixteen bytes -- so the entry is seven fields
+    // this branch -- `element_name: Option<Arc<str>>`, sixteen bytes -- so the entry is seven fields
     // and 40. `live_entry_field_sum` built a real `BlockIndex` and refused to compile at all
-    // (E0560, "has no field named `component`"), which is the strongest form of this guard: the
+    // (E0560, "has no field named `element_name`"), which is the strongest form of this guard: the
     // sum is taken off a real instance rather than a parallel literal, so a field that leaves the
     // declaration cannot leave the sum silently.
     assert_eq!(
@@ -447,7 +442,7 @@ fn the_width_an_object_ordinal_would_reach_against_the_live_entrys_own() {
             std::mem::size_of::<OrdinalEntry>(),
         ),
         (
-            "and component gone",
+            "and element name gone",
             both_gone_field_sum(),
             std::mem::size_of::<BothGoneEntry>(),
         ),
@@ -530,7 +525,7 @@ fn the_width_an_object_ordinal_would_reach_against_the_live_entrys_own() {
                 _routing_bucket: u32,
                 _object_ordinal: $width,
                 _model_id: StoredModelKind,
-                _component: Option<Arc<str>>,
+                _element_name: Option<Arc<str>>,
                 _address: ElementEntry,
                 _dirty: bool,
                 _deleted: bool,
@@ -603,52 +598,55 @@ fn write(engine: &TemporalEngine, command: Command) {
 
 /// The slot array of one bucket, as `(slot, id)` for the slots that hold an id.
 fn slots_of(engine: &TemporalEngine, routing_bucket: u32) -> BTreeMap<usize, u64> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("shard is loaded");
-    let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) else {
-        return BTreeMap::new();
-    };
-    (0..bucket.object_index.slot_count())
-        .filter_map(|slot| bucket.object_index.id_at(slot).map(|id| (slot, id)))
-        .collect()
+    engine.shards.with_state(SHARD, |state| {
+        let shard = state.expect("shard is loaded");
+        let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) else {
+            return BTreeMap::new();
+        };
+        (0..bucket.object_index.slot_count())
+            .filter_map(|slot| bucket.object_index.id_at(slot).map(|id| (slot, id)))
+            .collect()
+    })
 }
 
 /// The object list of one bucket AS IT SERIALIZES, which is the stored positions.
 fn stored_object_index(engine: &TemporalEngine, routing_bucket: u32) -> Vec<Option<u64>> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("shard is loaded");
-    let bucket = shard
-        .bucket_index
-        .bucket_map
-        .get(&routing_bucket)
-        .expect("APPARATUS: the bucket under test is not resident");
-    serde_json::from_value(
-        serde_json::to_value(&bucket.object_index).expect("an object list serializes"),
-    )
-    .expect("an object list's stored form is a sequence of ids and placeholders")
+    engine.shards.with_state(SHARD, |state| {
+        let shard = state.expect("shard is loaded");
+        let bucket = shard
+            .bucket_index
+            .bucket_map
+            .get(&routing_bucket)
+            .expect("APPARATUS: the bucket under test is not resident");
+        serde_json::from_value(
+            serde_json::to_value(&bucket.object_index).expect("an object list serializes"),
+        )
+        .expect("an object list's stored form is a sequence of ids and placeholders")
+    })
 }
 
 /// How many entries in one bucket name this object, split by whether each is a tombstone.
 fn entries_naming(engine: &TemporalEngine, routing_bucket: u32, object_id: u64) -> (usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("shard is loaded");
-    let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) else {
-        return (0, 0);
-    };
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut live = 0usize;
-    let mut tombstoned = 0usize;
-    for (handle, block) in &bucket.block_index {
-        if block.object_id(SHARD, named.at(routing_bucket, *handle)) != object_id {
-            continue;
+    engine.shards.with_state(SHARD, |state| {
+        let shard = state.expect("shard is loaded");
+        let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) else {
+            return (0, 0);
+        };
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut live = 0usize;
+        let mut tombstoned = 0usize;
+        for (handle, block) in &bucket.block_index {
+            if block.object_id(SHARD, named.at(routing_bucket, *handle)) != object_id {
+                continue;
+            }
+            if block.deleted() {
+                tombstoned += 1;
+            } else {
+                live += 1;
+            }
         }
-        if block.deleted {
-            tombstoned += 1;
-        } else {
-            live += 1;
-        }
-    }
-    (live, tombstoned)
+        (live, tombstoned)
+    })
 }
 
 /// The object id of a `(kind, key)` under the shard this module loads.
@@ -693,14 +691,14 @@ fn three_keys_in_one_bucket(prefix: &str) -> (u32, String, String, String) {
 /// DRAFT ONE asserted that a `SetRemove` frees the tombstoned object's slot. It does not, and it
 /// does not for a good reason: the remove path at `storage_bucket_internals.rs:4086` drops an
 /// object from the list only when NO ENTRY in the bucket names it --
-/// `block_index.values().any(|page| page.object_id(shard_id) == removed_object_id)`, with no
-/// `!page.deleted` filter -- so while a tombstone entry is filed, the id and its slot stay. That
+/// `block_index.values().any(|block| block.object_id(shard_id) == removed_object_id)`, with no
+/// `!block.deleted` filter -- so while a tombstone entry is filed, the id and its slot stay. That
 /// is exactly the invariant a durable ordinal needs, and the in-session path already holds it. The
 /// run printed `after the removal: {0: .., 1: ..}`, unchanged, and the assertion failed.
 ///
 /// DRAFT TWO asserted that the LOAD frees the tombstone's slot and leaves the live object's alone,
 /// because `persistence.rs:487` runs `update_bucket_layout` over every bucket and that function
-/// derives its live set as `block_index.values().filter(|page| !page.deleted)`. The first half is
+/// derives its live set as `block_index.values().filter(|block| !block.deleted)`. The first half is
 /// right. The second half is wrong, and the CONTROL is what caught it: the live witness moved from
 /// slot 1 to slot 0 across the same reload.
 ///
@@ -746,7 +744,7 @@ fn no_entrys_slot_survives_an_engine_reload_so_a_stored_ordinal_cannot_name_an_o
         let engine = engine_on(dir.path());
         load_on(&engine, "slot-reuse", 1);
 
-        // ONE MEMBER EACH, so the victim's removal takes its last live page and nothing else.
+        // ONE MEMBER EACH, so the victim's removal takes its last live block and nothing else.
         for key in [&victim, &witness] {
             write(
                 &engine,
@@ -795,7 +793,7 @@ fn no_entrys_slot_survives_an_engine_reload_so_a_stored_ordinal_cannot_name_an_o
         assert_eq!(
             0, live_here,
             "APPARATUS: the victim still has {live_here} live entries, so its object is still in \
-             the live set and nothing below is about an object with no live page"
+             the live set and nothing below is about an object with no live block"
         );
         assert_eq!(
             Some(victim_id),
@@ -990,7 +988,7 @@ fn the_block_entry_is_the_only_durable_home_of_an_object_keys_characters() {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // ARM 1 -- WITHIN THE DURABLE NODE SHAPE, ONLY THE PAGE ROWS CARRY TEXT.
+    // ARM 1 -- WITHIN THE DURABLE NODE SHAPE, ONLY THE BLOCK ROWS CARRY TEXT.
     //
     // MEASURED OFF THE SERIALIZED NODE AND NOT OFF THE FIELD LIST, because the field list is prose.
     // It is also not measured off the FILE: the stored index is COMPRESSED -- `shard-1.index.json`
@@ -1000,41 +998,49 @@ fn the_block_entry_is_the_only_durable_home_of_an_object_keys_characters() {
     // ---------------------------------------------------------------------------------------------
     let routing_bucket = routing_bucket_of(PRESENT_KEY);
     let node_wire = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&SHARD).expect("shard is loaded");
-        let bucket = shard
-            .bucket_index
-            .bucket_map
-            .get(&routing_bucket)
-            .expect("APPARATUS: the bucket holding the key under test is not resident");
-        // EVERY OBJECT THIS BUCKET HOLDS, TAKEN FROM THE INDEX'S OWN LOOKUP.
-        //
-        // Naming only the key under test was wrong and the encoder said so on the first run: the
-        // forty filler keys route over the same slot space and at least one of them lands here,
-        // so a list of one left a page unaccounted for. That is the hole `NodeNamedBy` exists to
-        // refuse -- the keyless encode used to write a key naming nothing, once per page, and
-        // return `Ok` -- and it is also why this list is DERIVED rather than written out: a
-        // hand-written one goes stale the next time the fixture's key count or slot range moves.
-        //
-        // THE KEY UNDER TEST IS STILL ASSERTED TO BE AMONG THEM, because the arm below reads the
-        // serialized node for that key's characters and a bucket that did not hold it would make
-        // every row of that search vacuous.
-        let objects: Vec<&str> = shard
-            .bucket_index
-            .object_block_lookup
-            .iter()
-            .filter(|(_, _, refs)| {
-                refs.iter().any(|block_ref| block_ref.routing_bucket == routing_bucket)
-            })
-            .map(|(_, object, _)| object.as_ref())
-            .collect();
-        assert!(
-            objects.iter().any(|object| *object == PRESENT_KEY),
-            "APPARATUS: the bucket this test reads does not hold {PRESENT_KEY}, so the search \
-             below is over a node that never carried it"
-        );
-        serde_json::to_value(crate::engine::state::NodeNamedBy(bucket, &objects))
-            .expect("a bucket node serializes to its stored shape")
+        engine.shards.with_state(SHARD, |state| {
+            let shard = state.expect("shard is loaded");
+            let bucket = shard
+                .bucket_index
+                .bucket_map
+                .get(&routing_bucket)
+                .expect("APPARATUS: the bucket holding the key under test is not resident");
+            // EVERY OBJECT THIS BUCKET HOLDS, TAKEN FROM BOTH HOMES OF THE INDEX'S REFS.
+            //
+            // Naming only the key under test was wrong and the encoder said so on the first run: the
+            // forty filler keys route over the same slot space and at least one of them lands here,
+            // so a list of one left a block unaccounted for. That is the hole `NodeNamedBy` exists to
+            // refuse -- the keyless encode used to write a key naming nothing, once per block, and
+            // return `Ok` -- and it is also why this list is DERIVED rather than written out: a
+            // hand-written one goes stale the next time the fixture's key count or slot range moves.
+            //
+            // THE KEY UNDER TEST IS STILL ASSERTED TO BE AMONG THEM, because the arm below reads the
+            // serialized node for that key's characters and a bucket that did not hold it would make
+            // every row of that search vacuous.
+            //
+            // AND IT ASKS `every_object_with_refs`, NOT THE LOOKUP. This read the lookup alone, which
+            // is why this arm was red on `main` for several merges: refs have two homes since the
+            // fold -- an object's own slot row for the kinds that have one, `object_block_lookup` for
+            // the rest -- and this fixture writes `StringSet`, whose refs moved to the slot. The
+            // lookup answered with the container objects only, the key under test was not among them,
+            // and the APPARATUS assertion below is what caught it. A reader that means EVERY object
+            // must say so.
+            let objects: Vec<&str> = shard
+                .bucket_index
+                .every_object_with_refs()
+                .filter(|(_, _, refs)| {
+                    refs.iter().any(|block_ref| block_ref.routing_bucket == routing_bucket)
+                })
+                .map(|(_, object, _)| object)
+                .collect();
+            assert!(
+                objects.iter().any(|object| *object == PRESENT_KEY),
+                "APPARATUS: the bucket this test reads does not hold {PRESENT_KEY}, so the search \
+                 below is over a node that never carried it"
+            );
+            serde_json::to_value(crate::engine::state::NodeNamedBy(bucket, &objects))
+                .expect("a bucket node serializes to its stored shape")
+        })
     };
     let members = node_wire.as_object().expect(
         "APPARATUS: a bucket node does not serialize as an object, so its members cannot be \
@@ -1064,7 +1070,7 @@ fn the_block_entry_is_the_only_durable_home_of_an_object_keys_characters() {
     assert!(
         !carrying.is_empty(),
         "THE POSITIVE CONTROL FAILED: a key that WAS written is in none of the {} members of the \
-         node that holds it, so this scan cannot tell 'only the page rows carry it' from 'the \
+         node that holds it, so this scan cannot tell 'only the block rows carry it' from 'the \
          scan finds nothing'",
         members.len()
     );
@@ -1072,7 +1078,7 @@ fn the_block_entry_is_the_only_durable_home_of_an_object_keys_characters() {
         vec!["block_index".to_string()],
         carrying,
         "the key's characters are carried by {carrying:?} rather than by `block_index` alone, so \
-         the page entry is NOT the only member of a stored node that holds them and this ground \
+         the block entry is NOT the only member of a stored node that holds them and this ground \
          does not hold"
     );
 
@@ -1119,7 +1125,7 @@ fn the_block_entry_is_the_only_durable_home_of_an_object_keys_characters() {
     // reasons, and only the second is measured here:
     //
     //   * IT IS DOWNSTREAM OF THE FIELD. `collect_command_index_items_for` builds every row from
-    //     the resident entry -- `object_key: page.object_key.clone()` at `engine.rs:3328` -- so a
+    //     the resident entry -- `object_key: block.object_key.clone()` at `engine.rs:3328` -- so a
     //     row cannot hold what the entry does not. That is a COMPILE-TIME dependency and the
     //     compiler census is its proof: replacing the field reddens that construction (E0560).
     //   * IT DOES NOT OUTLIVE A DUMP. `dump_and_reclaim_index_logs_with_min_reclaimable` gives the
@@ -1171,7 +1177,7 @@ fn the_block_entry_is_the_only_durable_home_of_an_object_keys_characters() {
             .get("block_index")
             .expect("APPARATUS: a stored node has no `block_index` member"),
     )
-    .expect("the page rows serialize");
+    .expect("the block rows serialize");
     let haystack = block_index_text.as_bytes();
     assert!(
         needle.len() <= haystack.len()
@@ -1179,9 +1185,9 @@ fn the_block_entry_is_the_only_durable_home_of_an_object_keys_characters() {
                 .windows(needle.len())
                 .any(|window| window == needle),
         "THE MATCHER'S POSITIVE CONTROL FAILED: the same byte search does not find the key in the \
-         page rows that Arm 1 just showed carry it, so its absence from the log says nothing"
+         block rows that Arm 1 just showed carry it, so its absence from the log says nothing"
     );
-    println!("  the same byte search finds the key in the page rows, so the absence above is real");
+    println!("  the same byte search finds the key in the block rows, so the absence above is real");
 
     println!(
         "\n  REFUSED: the characters have one durable home and it is the field this leg removes. A \

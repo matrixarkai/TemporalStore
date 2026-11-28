@@ -15,6 +15,10 @@ struct CrashHarnessSummary {
 
 #[test]
 fn storage_crash_harness_recovers_after_abrupt_process_abort() {
+    // Asserts an artefact of the two-copy placement (a block segment on disk, a per-write index-log
+    // delta, an advancing index-log sequence). The single-copy placement has none of them by design,
+    // and has its own crash tests in `engine/tests/sync_value_once.rs`.
+    std::env::set_var("TS_SYNC_VALUE_ONCE", "0");
     let bin = env!("CARGO_BIN_EXE_storage_crash_harness");
     let dir = tempfile::tempdir().unwrap();
 
@@ -65,6 +69,10 @@ fn storage_crash_harness_recovers_after_abrupt_process_abort() {
 
 #[test]
 fn storage_crash_harness_reports_corrupt_block_after_process_abort() {
+    // Asserts an artefact of the two-copy placement (a block segment on disk, a per-write index-log
+    // delta, an advancing index-log sequence). The single-copy placement has none of them by design,
+    // and has its own crash tests in `engine/tests/sync_value_once.rs`.
+    std::env::set_var("TS_SYNC_VALUE_ONCE", "0");
     let bin = env!("CARGO_BIN_EXE_storage_crash_harness");
     let dir = tempfile::tempdir().unwrap();
 
@@ -111,16 +119,16 @@ fn storage_crash_harness_reports_corrupt_block_after_process_abort() {
 
     let summary: CrashHarnessSummary =
         serde_json::from_slice(&recovered.stdout).expect("recover output should be JSON");
-    // WHAT THIS TEST IS FOR, which is what its name says: the corrupt page is REPORTED. That is
+    // WHAT THIS TEST IS FOR, which is what its name says: the corrupt block is REPORTED. That is
     // the block of assertions below, and none of it is about what a read answers.
     //
-    // This line used to read `assert_eq!(summary.before_value, None)` -- "a corrupt page is a
-    // read miss". That was true when a load went to the page store for its answers. It is not
+    // This line used to read `assert_eq!(summary.before_value, None)` -- "a corrupt block is a
+    // read miss". That was true when a load went to the block store for its answers. It is not
     // the design any more: reconstruction on the default path is the durable base plus a replay
     // of the WAL tail past its anchor (see the header of `delta_index_log_gc.rs`), and the WAL
-    // here still holds both records, so `before` comes back from the replay while its page stays
+    // here still holds both records, so `before` comes back from the replay while its block stays
     // corrupt and unreadable. The engine is not hiding the damage -- it reports it below -- it is
-    // answering from the log, which is the authority the page only materialises.
+    // answering from the log, which is the authority the block only materialises.
     //
     // The old form was also satisfied by ANY absent answer: a shard that failed to load, a
     // harness whose recover mode did nothing, a key that was never written. A test that passes
@@ -129,16 +137,16 @@ fn storage_crash_harness_reports_corrupt_block_after_process_abort() {
     assert!(
         summary.recovery.wal_records >= 2,
         "the WAL must still hold both records for the replay to serve `before` past its corrupt \
-         page -- the report says {} record(s), so this is no longer a test about corruption, it \
+         block -- the report says {} record(s), so this is no longer a test about corruption, it \
          is a test about a truncated WAL",
         summary.recovery.wal_records
     );
     assert_eq!(
         summary.before_value.as_deref(),
         Some("before-value"),
-        "`before` must come back from the WAL replay even though the page holding it is corrupt. \
+        "`before` must come back from the WAL replay even though the block holding it is corrupt. \
          Getting nothing here would NOT prove the corruption was detected -- it is equally what a \
-         shard that never loaded answers. Detection is proved by the unreadable-page-ref \
+         shard that never loaded answers. Detection is proved by the unreadable-block-ref \
          assertions below, and those are this test's subject."
     );
     assert_eq!(summary.after_value.as_deref(), Some("after-value"));

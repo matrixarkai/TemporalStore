@@ -4,13 +4,13 @@
 //! DOES A CONTAINER'S RESIDENT MAP STILL HOLD ITS ELEMENTS AFTER A RELOAD?
 //!
 //! #2054 made `hashes` durable -- `#[serde(default)]` with no `skip_serializing` -- which is what
-//! makes it possible for `HashLen` to answer from the container instead of from the page-index entry
+//! makes it possible for `HashLen` to answer from the container instead of from the block-index entry
 //! count. `HashLen` answers from the entry count today
-//! (`bucket_index_component_block_addresses(..).len()`), and that fact is what closed the batching
+//! (`bucket_index_element_name_block_addresses(..).len()`), and that fact is what closed the batching
 //! route in #1999: an entry that stopped naming an element would silently change what HLEN returns.
 //!
 //! SO THE REROUTE DEPENDS ON A PROPERTY NOBODY HAS ASSERTED IN GENERAL. #2054 drove exactly one
-//! case -- a page entry carrying no component, where only the durable map can supply the element --
+//! case -- a block entry carrying no element name, where only the durable map can supply the element --
 //! and asserted both fields present after a reload. That is the mechanism working, not the general
 //! claim that the map's LENGTH is right after a reload for an arbitrary container. This module
 //! asserts the general claim, for the four container kinds, before anything is pointed at it.
@@ -72,72 +72,74 @@ fn write_to(engine: &TemporalEngine, command: Command) {
 
 /// (map length, map's element names) for one container, read straight off the resident map.
 fn map_state(engine: &TemporalEngine, kind: &str, key: &str) -> (usize, Vec<String>) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    match kind {
-        "hash" => shard
-            .hashes
-            .get(key)
-            .map(|fields| {
-                let mut names: Vec<String> = fields.keys().map(|k| k.to_string()).collect();
-                names.sort();
-                (fields.len(), names)
-            })
-            .unwrap_or((0, Vec::new())),
-        "set" => shard
-            .sets
-            .get(key)
-            .map(|members| {
-                let mut names: Vec<String> = members
-                    .keys()
-                    .map(|m| String::from_utf8_lossy(m).to_string())
-                    .collect();
-                names.sort();
-                (members.len(), names)
-            })
-            .unwrap_or((0, Vec::new())),
-        "zset" => shard
-            .zsets
-            .get(key)
-            .map(|members| {
-                let mut names: Vec<String> = members
-                    .keys()
-                    .map(|m| String::from_utf8_lossy(m).to_string())
-                    .collect();
-                names.sort();
-                (members.len(), names)
-            })
-            .unwrap_or((0, Vec::new())),
-        "list" => shard
-            .lists
-            .get(key)
-            .map(|elements| (elements.len(), Vec::new()))
-            .unwrap_or((0, Vec::new())),
-        other => panic!("unclassified kind {other}"),
-    }
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        match kind {
+            "hash" => shard
+                .bucket_index.hashes
+                .get(key)
+                .map(|fields| {
+                    let mut names: Vec<String> = fields.keys().map(|k| k.to_string()).collect();
+                    names.sort();
+                    (fields.len(), names)
+                })
+                .unwrap_or((0, Vec::new())),
+            "set" => shard
+                .bucket_index.sets
+                .get(key)
+                .map(|members| {
+                    let mut names: Vec<String> = members
+                        .keys()
+                        .map(|m| String::from_utf8_lossy(m).to_string())
+                        .collect();
+                    names.sort();
+                    (members.len(), names)
+                })
+                .unwrap_or((0, Vec::new())),
+            "zset" => shard
+                .bucket_index.zsets
+                .get(key)
+                .map(|members| {
+                    let mut names: Vec<String> = members
+                        .keys()
+                        .map(|m| String::from_utf8_lossy(m).to_string())
+                        .collect();
+                    names.sort();
+                    (members.len(), names)
+                })
+                .unwrap_or((0, Vec::new())),
+            "list" => shard
+                .bucket_index.lists
+                .get(key)
+                .map(|elements| (elements.len(), Vec::new()))
+                .unwrap_or((0, Vec::new())),
+            other => panic!("unclassified kind {other}"),
+        }
+    })
 }
 
-/// Live page-index entries for one container -- what `HashLen` answers from TODAY.
+/// Live block-index entries for one container -- what `HashLen` answers from TODAY.
 fn live_entries(engine: &TemporalEngine, kind: &str, key: &str) -> usize {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    shard
-        .bucket_index
-        .bucket_map
-        .values()
-        .flat_map(|bucket| {
-            bucket
-                .block_index
-                .iter()
-                .map(move |(handle, block)| (bucket.routing_bucket, *handle, block))
-        })
-        .filter(|(routing_bucket, handle, block)| {
-            !block.deleted
-                && block.model_id.as_str() == kind
-                && &**named.at(*routing_bucket, *handle) == key
-        })
-        .count()
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        shard
+            .bucket_index
+            .bucket_map
+            .values()
+            .flat_map(|bucket| {
+                bucket
+                    .block_index
+                    .iter()
+                    .map(move |(handle, block)| (bucket.routing_bucket, *handle, block))
+            })
+            .filter(|(routing_bucket, handle, block)| {
+                !block.deleted()
+                    && block.model_id().as_str() == kind
+                    && &**named.at(*routing_bucket, *handle) == key
+            })
+            .count()
+    })
 }
 
 fn hash_len_served(engine: &TemporalEngine, key: &str) -> i64 {
@@ -157,7 +159,7 @@ fn hash_len_served(engine: &TemporalEngine, key: &str) -> i64 {
 /// THE CONTAINER'S RESIDENT MAP STILL HOLDS ITS ELEMENTS AFTER AN UNLOAD AND A RELOAD.
 ///
 /// Four kinds, `ELEMENTS` elements each, the population asserted BEFORE the unload so a failure
-/// afterwards is about the reload. The page-index entry count is printed beside the map length at
+/// afterwards is about the reload. The block-index entry count is printed beside the map length at
 /// both points, because whether those two agree is exactly what decides whether pointing `HashLen` at
 /// the map changes an answer.
 ///
@@ -208,7 +210,7 @@ fn a_containers_resident_map_still_holds_its_elements_after_a_reload() {
     for (kind, key) in kinds {
         let (len, names) = map_state(&engine, kind, key);
         let entries = live_entries(&engine, kind, key);
-        println!("  {kind:<5} map len {len:>3}   live page entries {entries:>3}");
+        println!("  {kind:<5} map len {len:>3}   live block entries {entries:>3}");
         assert_eq!(
             ELEMENTS, len,
             "DENOMINATOR: {kind}'s resident map holds {len} of {ELEMENTS} BEFORE any reload, so a \
@@ -228,7 +230,7 @@ fn a_containers_resident_map_still_holds_its_elements_after_a_reload() {
         let (len, names) = map_state(&engine, kind, key);
         let entries = live_entries(&engine, kind, key);
         println!(
-            "  {kind:<5} map len {len:>3} (was {len_before})   live page entries {entries:>3} (was {entries_before})"
+            "  {kind:<5} map len {len:>3} (was {len_before})   live block entries {entries:>3} (was {entries_before})"
         );
         if len != *len_before {
             holes.push(format!(
@@ -257,7 +259,7 @@ fn a_containers_resident_map_still_holds_its_elements_after_a_reload() {
     assert!(
         holes.is_empty(),
         "A CONTAINER'S RESIDENT MAP DID NOT SURVIVE A RELOAD, which is the property a reroute of \
-         HashLen to `shard.hashes` would depend on:\n  {}",
+         HashLen to `shard.bucket_index.hashes` would depend on:\n  {}",
         holes.join("\n  ")
     );
     assert_eq!(

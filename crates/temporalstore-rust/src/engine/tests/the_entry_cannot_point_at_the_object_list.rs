@@ -8,7 +8,7 @@
 //! verdicts:
 //!
 //!   * STEP 1b -- the key moved to the bucket's object list -- entry 48, stride 56, REFUTED. On
-//!     bytes it is two populations with opposite signs: -15.76 to -15.84 B a page on containers but
+//!     bytes it is two populations with opposite signs: -15.76 to -15.84 B a block on containers but
 //!     +8.11 to +9.10 on routed keys at the shipped `0..=1023` range, because the object list grows
 //!     by a key for every object and a routed bucket holds forty of them. On identity it is refuted
 //!     outright: with the key off the entry, an entry's only handle on its object is
@@ -17,8 +17,8 @@
 //!     falls with it".
 //!
 //! SO WHY THIS MODULE EXISTS. Step 1b was measured while `bucket.object_index` held ONE ROW PER
-//! PAGE -- #2007 measured 0.9983. #2019 collapsed that to one row per `(kind, key)`, measured 0.0400
-//! per page on the container arm. The row count is the term step 1b's byte arithmetic divides by, so
+//! BLOCK -- #2007 measured 0.9983. #2019 collapsed that to one row per `(kind, key)`, measured 0.0400
+//! per block on the container arm. The row count is the term step 1b's byte arithmetic divides by, so
 //! the single number the refutation rested on changed by a factor of twenty-five two hours before
 //! this module was written. That is a real reason to reopen it, and reopening it is what this module
 //! does. THE VERDICT DOES NOT MOVE, and the reasons it does not are worth pinning because the next
@@ -27,21 +27,21 @@
 //! WHAT IS RE-MEASURED, AND WHAT IS NEW.
 //!
 //!   1. THE ARITHMETIC IS STILL SOUND, AND THE `u8` STILL BUYS NOTHING. Replacing `object_key`
-//!      alone takes the entry 64 -> 48 and the stride 72 -> 56: sixteen bytes a page, reconstructed
+//!      alone takes the entry 64 -> 48 and the stride 72 -> 56: sixteen bytes a block, reconstructed
 //!      with `offset_of!` on mirror structures rather than asserted. A `u8` ordinal lands on the
 //!      SAME 48, so its ceiling of 255 objects a bucket -- reachable, since a bucket is a hash
 //!      bucket that fills with the corpus -- buys precisely zero additional bytes. Nothing should be
 //!      spent on it. (`block_entry_name_pointer`'s step 2 row reads 40/48 because it composes an
-//!      ordinal with step 1a's thin `component` as well; this row substitutes `object_key` only.)
+//!      ordinal with step 1a's thin `element_name` as well; this row substitutes `object_key` only.)
 //!
 //!   2. #2019'S COLLAPSE DOES NOT REOPEN STEP 1b, and the reason is the arm it did not touch. The
-//!      trade is `saving * pages - name_row * rows`, and it is positive only where a key holds more
-//!      than one page. Measured per arm and never averaged: the container arm is where #2019's
-//!      collapse lands and it pays, and THE ROUTED ARM STILL HOLDS ONE ROW PER PAGE -- its component
+//!      trade is `saving * blocks - name_row * rows`, and it is positive only where a key holds more
+//!      than one block. Measured per arm and never averaged: the container arm is where #2019's
+//!      collapse lands and it pays, and THE ROUTED ARM STILL HOLDS ONE ROW PER BLOCK -- its element name
 //!      was already absent, so #2019 was the identity on it -- which makes its trade a CEILING of
 //!      zero before the list's own allocation is charged at all. The standing +8.11 to +9.10 is that
 //!      ceiling with the allocation charged. #2019 published the distribution that decides which arm
-//!      a real store is and it is repeated here rather than buried: ACROSS A REAL CORPUS, pages per
+//!      a real store is and it is repeated here rather than buried: ACROSS A REAL CORPUS, blocks per
 //!      `(kind, key)` is p50 1, p90 1, p99 1. This module's fixture is deliberately NOT that
 //!      distribution -- 8 containers beside 200 routed keys puts a container at p99 -- because a
 //!      sample matching the corpus would hold no visible container effect to measure the ceiling on.
@@ -89,7 +89,7 @@
 //! characters, to key `dirty_objects` and `expires_at_ms`, to probe the character-keyed
 //! `ObjectBlockLookup`, to render `block_index_written_key`, or to report the key. Four have no
 //! `BucketNode` in scope at all -- `block_index_handle` and `block_index_written_key` take a bare
-//! `&BlockIndex`, and `block_index_handle` is the hottest reader in the tree, one call per page
+//! `&BlockIndex`, and `block_index_handle` is the hottest reader in the tree, one call per block
 //! insert -- so for those an ordinal has no bucket to resolve against. Six more sit inside `retain`
 //! or `blocks_mut_unaccounted` closures where the node is MUTABLY borrowed. Those counts are stated
 //! as a dated measurement, not as a list this module maintains.
@@ -102,7 +102,7 @@
 //! halves. It was `nothing_persists_a_slot_so_the_written_bytes_do_not_move`, and it is the
 //! tripwire that went red when the slot became durable.
 //!
-//! THE STAMP IS WHAT THE NEXT STEP WOULD NEED, not this one. A page entry naming its object by slot
+//! THE STAMP IS WHAT THE NEXT STEP WOULD NEED, not this one. A block entry naming its object by slot
 //! makes the slot DURABLE, and that is the change that takes the next value above
 //! `SHARD_INDEX_FORMAT_VERSION` -- never a reserved one, because `persistence.rs` compares with `<`
 //! and so ACCEPTS a lower stamp and misreads it rather than refusing it. #2019's own bump records the
@@ -129,13 +129,13 @@ const OPERATOR_END: u32 = 1023;
 /// The population #2019 measured on, so the rows here are comparable to its line for line.
 const CONTAINER_KEYS: usize = 8;
 const MEMBERS_PER_KEY: usize = 25;
-/// The CONTROL population: a string page's component is already `None`, one page per key, so #2019
+/// The CONTROL population: a string block's element name is already `None`, one block per key, so #2019
 /// was the identity on it and its trade has a ceiling of zero. Both facts are asserted, not assumed.
 const ROUTED_KEYS: usize = 200;
 
-/// What the entry gives up per page if `object_key` becomes a `u16` ordinal -- NOTHING, NOW.
+/// What the entry gives up per block if `object_key` becomes a `u16` ordinal -- NOTHING, NOW.
 ///
-/// It was sixteen, and the sixteen were real: an `Arc<str>` on every page against a two-byte
+/// It was sixteen, and the sixteen were real: an `Arc<str>` on every block against a two-byte
 /// ordinal. THOSE SIXTEEN BYTES HAVE BEEN TAKEN, by a different route. The identity left the entry
 /// altogether and lives once per object in `CoreIndex::object_block_lookup`; the entry is
 /// twenty-four bytes and the stride thirty-two, which is exactly where the ordinal would have
@@ -222,7 +222,7 @@ fn seed_routed_strings(engine: &TemporalEngine) {
     );
 }
 
-/// `(live pages, distinct object-index rows)` for one kind, read off the buckets themselves. The
+/// `(live blocks, distinct object-index rows)` for one kind, read off the buckets themselves. The
 /// same shape #2019's `blocks_and_index_rows` uses, so the two modules' rows are comparable.
 fn blocks_and_index_rows(
     engine: &TemporalEngine,
@@ -233,29 +233,30 @@ fn blocks_and_index_rows(
         .iter()
         .map(|key| stable_block_object_id(1, kind, key))
         .collect();
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    let mut blocks = 0usize;
-    let mut rows: BTreeSet<u64> = BTreeSet::new();
-    for (_routing_bucket, _handle, object_key, block) in
-        super::blocks_with_identity(&shard.bucket_index)
-    {
-        if block.deleted || block.model_id.as_str() != kind {
-            continue;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 is loaded");
+        let mut blocks = 0usize;
+        let mut rows: BTreeSet<u64> = BTreeSet::new();
+        for (_routing_bucket, _handle, object_key, block) in
+            super::blocks_with_identity(&shard.bucket_index)
+        {
+            if block.deleted() || block.model_id().as_str() != kind {
+                continue;
+            }
+            if !keys.contains(&*object_key) {
+                continue;
+            }
+            blocks += 1;
         }
-        if !keys.contains(&*object_key) {
-            continue;
-        }
-        blocks += 1;
-    }
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for object_id in &bucket.object_index {
-            if wanted.contains(object_id) {
-                rows.insert(*object_id);
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for object_id in &bucket.object_index {
+                if wanted.contains(object_id) {
+                    rows.insert(*object_id);
+                }
             }
         }
-    }
-    (blocks, rows.len())
+        (blocks, rows.len())
+    })
 }
 
 fn percentile(sorted: &[usize], p: f64) -> usize {
@@ -264,19 +265,20 @@ fn percentile(sorted: &[usize], p: f64) -> usize {
     sorted[rank.min(sorted.len()) - 1]
 }
 
-/// The pages one `(kind, key)` holds, counted off the bucket index.
+/// The blocks one `(kind, key)` holds, counted off the bucket index.
 fn blocks_of_key(engine: &TemporalEngine, kind: &str, key: &str) -> usize {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    let mut held = 0usize;
-    for (_routing_bucket, _handle, object_key, block) in
-        super::blocks_with_identity(&shard.bucket_index)
-    {
-        if !block.deleted && block.model_id.as_str() == kind && &*object_key == key {
-            held += 1;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 is loaded");
+        let mut held = 0usize;
+        for (_routing_bucket, _handle, object_key, block) in
+            super::blocks_with_identity(&shard.bucket_index)
+        {
+            if !block.deleted() && block.model_id().as_str() == kind && &*object_key == key {
+                held += 1;
+            }
         }
-    }
-    held
+        held
+    })
 }
 
 // =================================================================================================
@@ -290,7 +292,7 @@ fn blocks_of_key(engine: &TemporalEngine, kind: &str, key: &str) -> usize {
 // THE MIRRORS LOSE THEIR NAME SLOT WITH THE REAL ENTRY'S.
 //
 // Both of these swap the entry's `object_key` for an ordinal into the bucket's object list, and
-// both carried `component: Option<Arc<str>>` beside it because the real entry did. It does not, so
+// both carried `element_name: Option<Arc<str>>` beside it because the real entry did. It does not, so
 // a mirror that kept the slot would be sixteen bytes wider than the thing it mirrors and the
 // counterfactual would price a shape the engine cannot reach. The ordinal proposal is about the
 // OBJECT KEY and is unaffected by the element name leaving -- which is why these are restated
@@ -337,13 +339,13 @@ fn reconstruct(fields: &[(&'static str, usize, usize)], word: usize) -> usize {
 }
 
 // =================================================================================================
-// 1. THE ARITHMETIC, WHICH IS SOUND. SIXTEEN BYTES A PAGE, AND A `u8` BUYS NOTHING OVER A `u16`.
+// 1. THE ARITHMETIC, WHICH IS SOUND. SIXTEEN BYTES A BLOCK, AND A `u8` BUYS NOTHING OVER A `u16`.
 // =================================================================================================
 
 /// THE ENTRY AND THE STRIDE, BEFORE AND AFTER, RECONSTRUCTED RATHER THAN ASSERTED AS LITERALS.
 ///
-/// The stride is the number that matters and it is not the struct width: the page list is
-/// `Vec<(u64, BlockIndex)>`, so a page costs its handle plus its entry. 64 + 8 = 72 today.
+/// The stride is the number that matters and it is not the struct width: the block list is
+/// `Vec<(u64, BlockIndex)>`, so a block costs its handle plus its entry. 64 + 8 = 72 today.
 ///
 /// THE `u8` IS MEASURED AND DISMISSED IN THE SAME BREATH. Both ordinals leave a six- and a
 /// five-byte tail, both round to eight, and both land the struct on 48 -- so the `u8`'s ceiling of
@@ -367,13 +369,21 @@ fn a_u8_ordinal_buys_nothing_over_a_u16_because_both_tails_round_the_same() {
         // holds rather than totalled as a literal, which is what makes deleting a row safe: a
         // list that stops matching the type fails at the reconstruction rather than describing a
         // structure that moved.
-        ("model_id", offset_of!(BlockIndex, model_id), size_of::<StoredModelKind>()),
-        // The `component` row is gone with the field: sixteen bytes between `model_id` and
+        // THE THREE PACKED FIELDS HAVE NO OFFSETS, WHICH IS WHY THEY ARE NOT LISTED.
+        //
+        // `model_id`, `dirty` and `deleted` are five bits and two bits inside the flag word
+        // `ElementEntry` lends its holder. An offset can only speak about a FIELD, so their rows
+        // are gone rather than moved -- and `offset_of!` of a field that does not exist does not
+        // compile, which is how this table refused the leg that packed them.
+        //
+        // What replaces the check for them is the same kind of claim one level down: that their
+        // bits do not collide and fit the eight borrowed, asserted beside the packed accessors in
+        // `engine_storage_state.rs`. A bit budget is to a packed field what an offset is to a
+        // declared one.
+        // The `element_name` row is gone with the field: sixteen bytes between `model_id` and
         // `address`, and the whole of the 56 -> 40 step. The reconstruction assertion below is
         // what keeps this list honest against the type.
         ("address", offset_of!(BlockIndex, address), size_of::<ElementEntry>()),
-        ("dirty", offset_of!(BlockIndex, dirty), size_of::<bool>()),
-        ("deleted", offset_of!(BlockIndex, deleted), size_of::<bool>()),
     ];
     let (covered, slack) = account(&entry_fields, entry_total);
 
@@ -416,7 +426,7 @@ fn a_u8_ordinal_buys_nothing_over_a_u16_because_both_tails_round_the_same() {
         "the mirror structure's reconstruction does not add up, so its width is not evidence"
     );
 
-    // The stride: a handle plus an entry, which is what the page list actually holds an element of.
+    // The stride: a handle plus an entry, which is what the block list actually holds an element of.
     let stride_now = size_of::<(u64, BlockIndex)>();
     let stride_u16 = size_of::<(u64, OrdinalEntryU16)>();
     let stride_u8 = size_of::<(u64, OrdinalEntryU8)>();
@@ -427,12 +437,12 @@ fn a_u8_ordinal_buys_nothing_over_a_u16_because_both_tails_round_the_same() {
     println!("  object_key     {entry_total:>5}  {stride_now:>6}");
     println!("  u16 ordinal    {u16_total:>5}  {stride_u16:>6}");
     println!("  u8  ordinal    {u8_total:>5}  {stride_u8:>6}");
-    println!("  saving per page: {saving} bytes of stride");
+    println!("  saving per block: {saving} bytes of stride");
 
     assert_eq!(
         stride_now,
         size_of::<u64>() + entry_total,
-        "the stride is not a handle plus an entry, so the page list is not the shape this \
+        "the stride is not a handle plus an entry, so the block list is not the shape this \
          measurement prices"
     );
     // THE ORDINAL LANDS EXACTLY WHERE THE ENTRY ALREADY IS, which is why this is an equality and
@@ -441,7 +451,7 @@ fn a_u8_ordinal_buys_nothing_over_a_u16_because_both_tails_round_the_same() {
     assert_eq!(
         u16_total, entry_total,
         "a u16 ordinal lands on {u16_total} against the live entry's {entry_total}. The sixteen \
-         bytes a page it was priced at have already been taken by the identity leaving the entry, \
+         bytes a block it was priced at have already been taken by the identity leaving the entry, \
          so it must land on exactly the same width -- if it narrows further, something else has \
          moved and this module's arithmetic needs remeasuring"
     );
@@ -462,7 +472,7 @@ fn a_u8_ordinal_buys_nothing_over_a_u16_because_both_tails_round_the_same() {
          this number and must be recomputed"
     );
     println!(
-        "  VERDICT: the arithmetic is SPENT -- {saving} bytes a page, because the sixteen it \
+        "  VERDICT: the arithmetic is SPENT -- {saving} bytes a block, because the sixteen it \
          priced were taken by the identity leaving the entry. The u8 adds nothing to the u16 and \
          the u16 adds nothing to today. What follows is why the route was refused on identity \
          grounds that never depended on the width."
@@ -493,60 +503,61 @@ fn the_object_list_holds_ids_and_the_entry_already_answers_the_id_without_one() 
     load_on(&engine);
     seed_hash_containers(&engine);
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 is loaded");
 
-    let ordinal_names = super::BlockObjects::of(&shard.bucket_index);
-    let mut rows_seen = 0usize;
-    let mut blocks_seen = 0usize;
-    let mut id_already_answered = 0usize;
-    // Every row of every object list, and what an ordinal into it would resolve TO.
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for _id in &bucket.object_index {
-            // The item type of this iterator IS `&u64`. Binding it as one is the assertion: if the
-            // list ever starts holding a name, this stops compiling and this module is what says
-            // the refutation needs revisiting.
-            let _: &u64 = _id;
-            rows_seen += 1;
-        }
-        for (handle, block) in &bucket.block_index {
-            // Only the kind this fixture seeded, so an incidental page of another kind cannot
-            // decide the assertion below.
-            if block.deleted || block.model_id.as_str() != "hash" {
-                continue;
+        let ordinal_names = super::BlockObjects::of(&shard.bucket_index);
+        let mut rows_seen = 0usize;
+        let mut blocks_seen = 0usize;
+        let mut id_already_answered = 0usize;
+        // Every row of every object list, and what an ordinal into it would resolve TO.
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for _id in &bucket.object_index {
+                // The item type of this iterator IS `&u64`. Binding it as one is the assertion: if the
+                // list ever starts holding a name, this stops compiling and this module is what says
+                // the refutation needs revisiting.
+                let _: &u64 = _id;
+                rows_seen += 1;
             }
-            blocks_seen += 1;
-            let object_key = ordinal_names.at(bucket.routing_bucket, *handle);
-            // What the entry can answer WITHOUT an ordinal, from the address alone.
-            let from_address = block.object_id(1, object_key);
-            let recomputed = stable_block_object_id(1, block.model_id.as_str(), object_key);
-            if from_address == recomputed {
-                id_already_answered += 1;
+            for (handle, block) in &bucket.block_index {
+                // Only the kind this fixture seeded, so an incidental block of another kind cannot
+                // decide the assertion below.
+                if block.deleted() || block.model_id().as_str() != "hash" {
+                    continue;
+                }
+                blocks_seen += 1;
+                let object_key = ordinal_names.at(bucket.routing_bucket, *handle);
+                // What the entry can answer WITHOUT an ordinal, from the address alone.
+                let from_address = block.object_id(1, object_key);
+                let recomputed = stable_block_object_id(1, block.model_id().as_str(), object_key);
+                if from_address == recomputed {
+                    id_already_answered += 1;
+                }
             }
         }
-    }
 
-    println!("\n=== what an ordinal into the object list would resolve to ===");
-    println!("  object-index rows walked : {rows_seen}");
-    println!("  live pages walked        : {blocks_seen}");
-    println!("  pages whose id the entry already answers from its address: {id_already_answered}");
+        println!("\n=== what an ordinal into the object list would resolve to ===");
+        println!("  object-index rows walked : {rows_seen}");
+        println!("  live blocks walked        : {blocks_seen}");
+        println!("  blocks whose id the entry already answers from its address: {id_already_answered}");
 
-    assert!(
-        blocks_seen > 0 && rows_seen > 0,
-        "DENOMINATOR: {blocks_seen} pages and {rows_seen} rows walked. A store that filed nothing \
-         would satisfy every assertion below while observing nothing"
-    );
-    assert_eq!(
-        id_already_answered, blocks_seen,
-        "only {id_already_answered} of {blocks_seen} pages answer their own object id from the \
-         address. The refutation's first reason is that an ordinal buys a second route to \
-         something already free; if the address has stopped answering, that reason weakens"
-    );
-    println!(
-        "  VERDICT: the list is {rows_seen} rows of u64 id. The id is ALREADY free from the \
-         address on {id_already_answered}/{blocks_seen} pages, and the NAME is not in the list at \
-         all -- so the ordinal serves no reader of `object_key`."
-    );
+        assert!(
+            blocks_seen > 0 && rows_seen > 0,
+            "DENOMINATOR: {blocks_seen} blocks and {rows_seen} rows walked. A store that filed nothing \
+             would satisfy every assertion below while observing nothing"
+        );
+        assert_eq!(
+            id_already_answered, blocks_seen,
+            "only {id_already_answered} of {blocks_seen} blocks answer their own object id from the \
+             address. The refutation's first reason is that an ordinal buys a second route to \
+             something already free; if the address has stopped answering, that reason weakens"
+        );
+        println!(
+            "  VERDICT: the list is {rows_seen} rows of u64 id. The id is ALREADY free from the \
+             address on {id_already_answered}/{blocks_seen} blocks, and the NAME is not in the list at \
+             all -- so the ordinal serves no reader of `object_key`."
+        );
+    })
 }
 
 // =================================================================================================
@@ -762,23 +773,23 @@ fn a_slot_into_the_object_list_survives_the_three_mutations_that_invalidated_an_
 /// THE ROW COUNT #2019 COLLAPSED IS THE TERM STEP 1b DIVIDES BY, AND THE ROUTED ARM DID NOT MOVE.
 ///
 /// A name the entry stops holding has to be held somewhere, once per row, so the trade is
-/// `saving * pages - name_row * rows`. DIVIDED PER ARM AND NEVER AVERAGED: that division is what
+/// `saving * blocks - name_row * rows`. DIVIDED PER ARM AND NEVER AVERAGED: that division is what
 /// #2007's routed arms failed, and an average across the two arms would report a win.
 ///
 /// THIS IS A CEILING ON THE PRIZE, NOT THE PRIZE. Only the name pointer is charged here -- one
 /// `Arc<str>` a row. The list's own allocation is NOT charged: a `Box<Vec<u64>>` widened to carry
 /// names pays a vector header once a bucket, allocator rounding, and growth slack, none of which
 /// appears below. So the real figure is WORSE than this on every arm, and the standing measurement
-/// says how much worse: `block_entry_name_pointer` scores step 1b at -15.76 to -15.84 B a page on
+/// says how much worse: `block_entry_name_pointer` scores step 1b at -15.76 to -15.84 B a block on
 /// containers and +8.11 to +9.10 on routed keys at the shipped range, where the sign has flipped
 /// because the list grows by a key for every object and a routed bucket holds forty.
 ///
 /// A CEILING IS THE RIGHT SHAPE FOR THIS CLAIM. If even the ceiling is zero on the routed arm, no
 /// accounting of the list can make that arm pay, and the arm is where a real store's keys are.
 ///
-/// THE CONTROL IS THE ROUTED ARM, whose component was already absent -- so #2019 was the IDENTITY
-/// on it and its rows-per-page cannot have moved off 1.0000. Its page count and its row count are
-/// both asserted BEFORE its result: a control that exercised no pages reports no movement for the
+/// THE CONTROL IS THE ROUTED ARM, whose element name was already absent -- so #2019 was the IDENTITY
+/// on it and its rows-per-block cannot have moved off 1.0000. Its block count and its row count are
+/// both asserted BEFORE its result: a control that exercised no blocks reports no movement for the
 /// wrong reason, and a control over zero rows reports success whatever the trade.
 ///
 /// rust-internal: reads the engine's own bucket index, no external surface
@@ -814,9 +825,9 @@ fn the_row_collapse_does_not_reopen_the_route_because_the_routed_arm_did_not_mov
     let string_net = net_per_block(string_blocks, string_rows);
 
     println!("\n=== the trade, per arm, never averaged -- A CEILING ON THE PRIZE ===");
-    println!("  saving {saving} B/page of stride, name row {row_cost} B");
+    println!("  saving {saving} B/block of stride, name row {row_cost} B");
     println!("  the list's own allocation is NOT charged, so every row below is optimistic");
-    println!("  arm       keys  pages  rows  rows/page  ceiling B/page");
+    println!("  arm       keys  blocks  rows  rows/block  ceiling B/block");
     for (arm, keys, blocks, rows, net) in [
         ("hash", hash_keys.len(), hash_blocks, hash_rows, hash_net),
         ("string", string_keys.len(), string_blocks, string_rows, string_net),
@@ -831,12 +842,12 @@ fn the_row_collapse_does_not_reopen_the_route_because_the_routed_arm_did_not_mov
     assert_eq!(
         hash_blocks,
         CONTAINER_KEYS * MEMBERS_PER_KEY,
-        "the container arm exercised {hash_blocks} pages, not {}",
+        "the container arm exercised {hash_blocks} blocks, not {}",
         CONTAINER_KEYS * MEMBERS_PER_KEY
     );
     assert_eq!(
         string_blocks, ROUTED_KEYS,
-        "CONTROL NOT EXERCISED: {string_blocks} string pages, not {ROUTED_KEYS}. A control that \
+        "CONTROL NOT EXERCISED: {string_blocks} string blocks, not {ROUTED_KEYS}. A control that \
          read nothing reports no movement for the wrong reason"
     );
     assert!(
@@ -845,22 +856,22 @@ fn the_row_collapse_does_not_reopen_the_route_because_the_routed_arm_did_not_mov
     );
     assert!(
         hash_blocks > hash_rows,
-        "DENOMINATOR: {hash_blocks} pages and {hash_rows} rows on the container arm. A fixture \
-         whose keys held one page each would measure nothing"
+        "DENOMINATOR: {hash_blocks} blocks and {hash_rows} rows on the container arm. A fixture \
+         whose keys held one block each would measure nothing"
     );
 
-    // THE CONTROL. #2019 was the IDENTITY on this arm -- a string page's component was already
-    // absent -- so its rows-per-page cannot have moved off 1.0000, and that is the whole reason the
+    // THE CONTROL. #2019 was the IDENTITY on this arm -- a string block's element name was already
+    // absent -- so its rows-per-block cannot have moved off 1.0000, and that is the whole reason the
     // collapse does not reopen the route.
     assert_eq!(
         string_rows, string_blocks,
-        "the control holds {string_rows} rows for {string_blocks} pages. #2019 was the identity on \
-         this arm, so one row per page is what it must still hold; if this has moved, the route IS \
+        "the control holds {string_rows} rows for {string_blocks} blocks. #2019 was the identity on \
+         this arm, so one row per block is what it must still hold; if this has moved, the route IS \
          reopened and this module's verdict needs remeasuring"
     );
     assert!(
         string_net <= 0.0,
-        "the control's CEILING is {string_net:+.4} B/page, above zero. Only the name pointer is \
+        "the control's CEILING is {string_net:+.4} B/block, above zero. Only the name pointer is \
          charged here, so a positive ceiling would mean the arm could pay once the list's \
          allocation is charged too -- which is the opposite of what the standing +8.11 to +9.10 \
          measures"
@@ -870,7 +881,7 @@ fn the_row_collapse_does_not_reopen_the_route_because_the_routed_arm_did_not_mov
     // CEILING AGAINST IS ZERO.
     //
     // They read `hash_net > 0.0` and `hash_net < saving as f64`, where
-    // `hash_net = (saving * pages - row_cost * rows) / pages`. The stride saving an ordinal would
+    // `hash_net = (saving * blocks - row_cost * rows) / blocks`. The stride saving an ordinal would
     // buy is now nothing -- `CLAIMED_SAVING_PER_BLOCK` carries why -- so `hash_net` is the row cost
     // with a minus sign, and a ceiling expressed as a fraction of a zero saving is not a ceiling.
     //
@@ -881,20 +892,20 @@ fn the_row_collapse_does_not_reopen_the_route_because_the_routed_arm_did_not_mov
     //
     // AND THIS TEST'S OWN SUBJECT IS UNTOUCHED, which is why it survives rather than being
     // retired whole. Its name is the claim: the row collapse does not reopen the route BECAUSE
-    // THE ROUTED ARM DID NOT MOVE, and the control above -- one row per page on the string arm,
+    // THE ROUTED ARM DID NOT MOVE, and the control above -- one row per block on the string arm,
     // with a ceiling at or below zero -- is what holds that. Both of those still assert and both
     // still pass.
     assert!(
         hash_net <= 0.0,
-        "the container arm's ceiling is {hash_net:+.4} B/page against a {saving} B/page stride \
+        "the container arm's ceiling is {hash_net:+.4} B/block against a {saving} B/block stride \
          saving. With nothing left to save, the only thing this expression can report is the \
          list's own row cost as a negative -- a positive here would mean the saving is back"
     );
 
     println!(
-        "  VERDICT: container ceiling {hash_net:+.2} B/page, CONTROL routed ceiling \
-         {string_net:+.2} B/page over {string_blocks} pages and {string_rows} rows. #2019 collapsed \
-         the container arm's rows/page by 25x and did NOT move the routed arm, whose ceiling is \
+        "  VERDICT: container ceiling {hash_net:+.2} B/block, CONTROL routed ceiling \
+         {string_net:+.2} B/block over {string_blocks} blocks and {string_rows} rows. #2019 collapsed \
+         the container arm's rows/block by 25x and did NOT move the routed arm, whose ceiling is \
          zero before the list's allocation is charged at all -- so step 1b stays refuted."
     );
 
@@ -910,7 +921,7 @@ fn the_row_collapse_does_not_reopen_the_route_because_the_routed_arm_did_not_mov
     per_key.sort();
     let single: usize = per_key.iter().filter(|blocks| **blocks <= 1).count();
     println!(
-        "  pages per (kind,key) over {} keys: p50={} p90={} p99={} MAX={}",
+        "  blocks per (kind,key) over {} keys: p50={} p90={} p99={} MAX={}",
         per_key.len(),
         percentile(&per_key, 50.0),
         percentile(&per_key, 90.0),
@@ -918,25 +929,25 @@ fn the_row_collapse_does_not_reopen_the_route_because_the_routed_arm_did_not_mov
         per_key.last().copied().unwrap_or(0)
     );
     println!(
-        "  keys holding ONE page: {single}/{} ({:.2}%) -- each of them nets exactly zero",
+        "  keys holding ONE block: {single}/{} ({:.2}%) -- each of them nets exactly zero",
         per_key.len(),
         100.0 * single as f64 / per_key.len() as f64
     );
     assert_eq!(
         percentile(&per_key, 50.0),
         1,
-        "p50 pages per key is not 1 on a fixture that is {ROUTED_KEYS} single-page keys beside \
+        "p50 blocks per key is not 1 on a fixture that is {ROUTED_KEYS} single-block keys beside \
          {CONTAINER_KEYS} containers, so the caveat this module repeats would be wrong"
     );
     assert_eq!(
         per_key.last().copied().unwrap_or(0),
         MEMBERS_PER_KEY,
-        "MAX pages per key is not {MEMBERS_PER_KEY}: the container arm is what makes the effect \
+        "MAX blocks per key is not {MEMBERS_PER_KEY}: the container arm is what makes the effect \
          visible and it is not in this sample"
     );
     assert!(
         single > 0,
-        "no key in the sample holds a single page, so the zero-net population is unobserved"
+        "no key in the sample holds a single block, so the zero-net population is unobserved"
     );
 }
 
@@ -986,15 +997,16 @@ fn the_join_a_name_reader_would_pay_is_a_walk_now_and_was_logarithmic_as_a_sorte
     let mut run_lengths: Vec<usize> = Vec::new();
     let mut slot_counts: Vec<usize> = Vec::new();
     {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1 is loaded");
-        for bucket in shard.bucket_index.bucket_map.values() {
-            let len = bucket.object_index.object_count();
-            if len > 0 {
-                run_lengths.push(len);
-                slot_counts.push(bucket.object_index.slot_count());
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1 is loaded");
+            for bucket in shard.bucket_index.bucket_map.values() {
+                let len = bucket.object_index.object_count();
+                if len > 0 {
+                    run_lengths.push(len);
+                    slot_counts.push(bucket.object_index.slot_count());
+                }
             }
-        }
+        })
     }
     assert!(
         !run_lengths.is_empty(),
@@ -1006,19 +1018,20 @@ fn the_join_a_name_reader_would_pay_is_a_walk_now_and_was_logarithmic_as_a_sorte
     // One membership question per bucket, charged through the product's own door.
     reset_object_index_entries_examined();
     let probed = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1 is loaded");
-        let mut asked = 0usize;
-        for bucket in shard.bucket_index.bucket_map.values() {
-            if let Some(first) = bucket.object_index.iter().next().copied() {
-                assert!(
-                    bucket.object_index.contains(&first),
-                    "a bucket's own first id is not in its own list"
-                );
-                asked += 1;
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1 is loaded");
+            let mut asked = 0usize;
+            for bucket in shard.bucket_index.bucket_map.values() {
+                if let Some(first) = bucket.object_index.iter().next().copied() {
+                    assert!(
+                        bucket.object_index.contains(&first),
+                        "a bucket's own first id is not in its own list"
+                    );
+                    asked += 1;
+                }
             }
-        }
-        asked
+            asked
+        })
     };
     let examined = object_index_entries_examined();
 
@@ -1265,7 +1278,7 @@ fn the_object_index_is_a_tag_and_one_pointer() {
         size_of::<ObjectIndex>()
     );
 
-    // The thing a page entry would store, priced here so the two numbers sit together. Both widths
+    // The thing a block entry would store, priced here so the two numbers sit together. Both widths
     // land the entry on the same place -- see
     // `a_u16_ordinal_would_take_the_entry_from_sixty_four_to_forty_eight_and_a_u8_adds_nothing` --
     // so a ceiling on slots per bucket buys nothing and must be chosen for the array's own reasons.
@@ -1606,7 +1619,7 @@ fn what_a_slot_array_costs_under_churn() {
 ///
 /// WHAT IS STORED IS THE SLOTS AND NOT A SET OF IDS, which is what the stamp pays for. A load
 /// restores positions rather than re-filing through `insert`, so a slot is a DURABLE fact and the
-/// page entry that names its object by one has something it can rely on. This is the step the old
+/// block entry that names its object by one has something it can rely on. This is the step the old
 /// wording named as the limit of #2057, and taking it moved `SHARD_INDEX_FORMAT_VERSION`.
 ///
 /// AN OLDER INDEX STILL LOADS WHERE IT WOULD HAVE. An ascending run of bare ids restores to

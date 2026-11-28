@@ -323,7 +323,7 @@ fn what_the_compaction_budget_buys() {
             .expect("compaction should run");
         let elapsed = started.elapsed();
         eprintln!(
-            "  [budget] {:>9} KiB -> first round {:>9.1} ms, {:>6} page refs moved",
+            "  [budget] {:>9} KiB -> first round {:>9.1} ms, {:>6} block refs moved",
             budget / 1024,
             elapsed.as_secs_f64() * 1000.0,
             report.rewritten_block_refs,
@@ -356,7 +356,7 @@ fn what_a_whole_shard_compaction_costs() {
         let report = engine.compact_shard_blocks(1).expect("compaction runs");
         let elapsed = started.elapsed();
         println!(
-            "  [compaction] {objects:>6} objects -> {:>7.1} ms holding the shard, {} page refs rewritten ({:.1} us each)",
+            "  [compaction] {objects:>6} objects -> {:>7.1} ms holding the shard, {} block refs rewritten ({:.1} us each)",
             elapsed.as_secs_f64() * 1000.0,
             report.rewritten_block_refs,
             elapsed.as_secs_f64() * 1_000_000.0 / report.rewritten_block_refs.max(1) as f64,
@@ -375,7 +375,16 @@ fn stale_shard_index_is_refused_rather_than_decoded_with_the_wrong_key_meaning()
     // Built from a REAL serialized shard rather than hand-written JSON, so the fixture cannot
     // drift from the struct and quietly stop exercising the decode path.
     let shard = super::super::state::ShardState::default();
-    let stamped = super::super::stamp_index_format_version(&shard);
+    // The stamp a current writer puts on the image, set on a JSON value by hand: the helper that
+    // used to do this is gone, and this test needs a JSON image only because it removes a key.
+    let mut stamped = serde_json::to_value(&shard).expect("a shard serializes");
+    stamped
+        .as_object_mut()
+        .expect("index is a json object")
+        .insert(
+            "index_format_version".to_string(),
+            serde_json::Value::from(super::super::SHARD_INDEX_FORMAT_VERSION),
+        );
     assert_eq!(
         stamped.get("index_format_version").and_then(|v| v.as_u64()),
         Some(u64::from(super::super::SHARD_INDEX_FORMAT_VERSION)),
@@ -556,6 +565,7 @@ fn context_models_match_keys_timeline_blocks_and_filters() {
         confidence: 0.97,
         source_event_hashes: vec![5],
         vector: Vec::new(),
+        embedding_model_hash: 0,
     };
     let entity_upsert = engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -620,6 +630,7 @@ fn context_models_match_keys_timeline_blocks_and_filters() {
         related_node_hashes: vec![42],
         compact_attrs: vec![1, 2, 3],
         vector: Vec::new(),
+        embedding_model_hash: 0,
     };
     let mut event_b = event_a.clone();
     event_b.event_id_hash = 6;
@@ -687,6 +698,21 @@ fn context_models_match_keys_timeline_blocks_and_filters() {
                     == vec!["second", "first"]
     ));
 
+    let exact = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::ContextQueryEventsByIds {
+            tenant_hash: 11,
+            node_hash: 42,
+            event_id_hashes: vec![5],
+            limit: Some(1),
+        },
+    });
+    assert!(matches!(
+        exact.response,
+        CommandResponse::ContextEvents { ref events, .. }
+            if events.len() == 1 && events[0].event_id_hash == 5 && events[0].text == "first"
+    ));
+
     let index_ref = ContextIndexRef {
         primary_node_hash: 42,
         primary_event_time_ms: 1_000,
@@ -741,6 +767,7 @@ fn context_models_match_keys_timeline_blocks_and_filters() {
         related_node_hashes: vec![42],
         compact_attrs: Vec::new(),
         vector: Vec::new(),
+        embedding_model_hash: 0,
     };
     let extracted = engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -824,6 +851,7 @@ fn context_models_match_keys_timeline_blocks_and_filters() {
                 related_node_hashes: vec![43],
                 compact_attrs: Vec::new(),
                 vector: Vec::new(),
+                embedding_model_hash: 0,
             }),
             indexes: ContextExtractedEventIndexes {
                 scope_hash: 3001,
@@ -951,7 +979,7 @@ fn context_models_match_keys_timeline_blocks_and_filters() {
     let recovery = engine.storage_recovery_report(1);
     assert!(
         recovery.total_block_refs >= 5,
-        "context pages should be visible to recovery accounting"
+        "context blocks should be visible to recovery accounting"
     );
 }
 
@@ -979,6 +1007,7 @@ fn context_query_events_applies_limit_after_filter_like_native() {
         related_node_hashes: vec![42],
         compact_attrs: vec![],
         vector: Vec::new(),
+        embedding_model_hash: 0,
     };
     // 100 low-confidence events at earlier timestamps, then 5 high-confidence ones later.
     for i in 0..100u64 {
@@ -1325,6 +1354,7 @@ fn context_temporal_compression_builds_replayable_summary_without_deleting_sourc
                     related_node_hashes: Vec::new(),
                     compact_attrs: Vec::new(),
                     vector: Vec::new(),
+                    embedding_model_hash: 0,
                 }),
                 first_write_only: false,
                 cold_storage: false,
@@ -1421,6 +1451,7 @@ fn context_temporal_compression_and_raw_backfill_use_cold_storage_without_cache_
                     related_node_hashes: Vec::new(),
                     compact_attrs: Vec::new(),
                     vector: Vec::new(),
+                    embedding_model_hash: 0,
                 }),
                 first_write_only: false,
                 cold_storage: true,
@@ -1465,12 +1496,12 @@ fn live_block_slab_ids_scan_all_index_backed_data_models() {
     shard.set_string_address(
         "string".into(), &ElementEntry::from_parts(7, 0, 1, None, None),
     );
-    shard.hashes.insert_element_for_test(
+    shard.bucket_index.hashes.insert_element_for_test(
         "hash",
         std::sync::Arc::from("field"),
         ElementEntry::from_parts(8, 0, 1, None, None),
     );
-    shard.sets.insert_element_for_test(
+    shard.bucket_index.sets.insert_element_for_test(
         "set",
         b"member".to_vec(),
         ElementEntry::from_parts(9, 0, 1, None, None),
@@ -1570,12 +1601,11 @@ fn block_compaction_rewrites_live_addresses_and_allows_old_slab_gc() {
     assert_eq!(report.after.stale_block_estimate, 0);
     assert_eq!(report.after.live_ref_density_basis_points, 10_000);
     assert_eq!(engine.live_block_slab_ids(1), vec![1]);
-    {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
         let string_address = shard.string_address("k").expect("string address");
         let hash_address = shard
-            .hashes
+            .bucket_index.hashes
             .get("h")
             .and_then(|fields| fields.get("f"))
             .expect("hash address");
@@ -1584,7 +1614,7 @@ fn block_compaction_rewrites_live_addresses_and_allows_old_slab_gc() {
         // is asserted against the ids the write path stored.
         // WHERE THE BLOCK IS FILED, not what the address claims -- the address carries no bucket.
         // The bucket map's key is the container's answer, and it has to be the key's own bucket.
-        // WHICH BUCKET HOLDS A PAGE OF THIS OBJECT, asked of the structures beside the pages.
+        // WHICH BUCKET HOLDS A BLOCK OF THIS OBJECT, asked of the structures beside the blocks.
         let placed = super::blocks_with_identity(&shard.bucket_index);
         let buckets_holding = |object: &str| -> Vec<u32> {
             let mut found: Vec<u32> = placed
@@ -1598,7 +1628,7 @@ fn block_compaction_rewrites_live_addresses_and_allows_old_slab_gc() {
         assert_eq!(buckets_holding("k"), vec![block_routing_bucket("k", 0, u32::MAX)]);
         // As above: the id is derived from the entry's terms, not read off the address.
         assert_eq!(buckets_holding("h"), vec![block_routing_bucket("h", 0, u32::MAX)]);
-    }
+    });
 
     let gc = block_store
         .gc_slabs_before_with_live_refs(1, engine.live_block_slab_ids(1))
@@ -1722,6 +1752,7 @@ fn block_compaction_reports_model_layouts_delete_markers_object_blocks_and_densi
                 related_node_hashes: Vec::new(),
                 compact_attrs: Vec::new(),
                 vector: Vec::new(),
+                embedding_model_hash: 0,
             }),
             first_write_only: false,
             cold_storage: false,
@@ -1965,6 +1996,10 @@ fn storage_manager_cycle_runs_prepare_reclaim_evict_expire_compact_and_index_gc(
     }
     assert!(report.lifecycle_report.is_some());
     assert!(report
+        .stages
+        .iter()
+        .any(|stage| stage.stage == "reclaim_wal" && stage.dumped_bucket_count > 0));
+    assert!(report
         .expiry_report
         .as_ref()
         .is_some_and(|expiry| expiry.expired_records_removed >= 1));
@@ -1994,11 +2029,21 @@ fn storage_manager_cycle_runs_prepare_reclaim_evict_expire_compact_and_index_gc(
             "reap_metrics",
         ]
     );
+    assert_eq!(report.stage_boundary_order, report.native_stage_order);
+    assert_eq!(
+        report
+            .stages
+            .iter()
+            .filter(|stage| stage.stage != "plan" && stage.stage != "merged_dump_load_policy")
+            .map(|stage| stage.stage.as_str())
+            .collect::<Vec<_>>(),
+        report.stage_boundary_order.iter().map(String::as_str).collect::<Vec<_>>()
+    );
 }
 
 // shared-corpus: storage_data_structure_api_parity
 #[test]
-fn storage_data_structure_api_parity_report_covers_stream_block_and_manager_surfaces() {
+fn storage_api_readiness_requires_a_durable_dump() {
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         1024,
@@ -2030,6 +2075,9 @@ fn storage_data_structure_api_parity_report_covers_stream_block_and_manager_surf
     });
     assert!(response.status.ok, "{response:?}");
 
+    let initial = engine.storage_data_structure_api_parity_report(1);
+    assert!(!initial.storage_manager_merged_dump_load_api_ready);
+    engine.create_bucket_dump_manifest(1, []).unwrap();
     let report = engine.storage_data_structure_api_parity_report(1);
     assert!(report.ready, "{report:?}");
     assert!(report.bucket_object_block_authority_ready);
@@ -2164,7 +2212,7 @@ fn storage_manager_loop_runs_prepare_reclaim_evict_expire_compact_and_index_gc()
 
 /// RETIRED: THE MISMATCH THIS PLANTED CANNOT BE PLANTED ANY MORE.
 ///
-/// It set a wrong object id on a page's address and asserted that
+/// It set a wrong object id on a block's address and asserted that
 /// `storage_recovery_report` reported one `owner_mismatch_block_ref` and refused compaction. Both
 /// halves rested on an address carrying an id that could disagree with the entry's. An address
 /// carries none now, so there is no value to make wrong -- and the detection went with it, because
@@ -2185,8 +2233,8 @@ fn recovery_reports_owner_mismatch_and_compaction_refuses_it() {
 
 /// RETIRED: A REUSED ID CANNOT BE PLANTED BY ASSIGNMENT ANY MORE.
 ///
-/// It copied one page's object id onto another page's address and asserted the recovery report
-/// named the reuse. The id is derived from (shard, kind, key) now, so the only way two pages share
+/// It copied one block's object id onto another block's address and asserted the recovery report
+/// named the reuse. The id is derived from (shard, kind, key) now, so the only way two blocks share
 /// one is a genuine hash collision, which this fixture cannot manufacture.
 ///
 /// The check itself is NOT gone: `object_lifecycle_report_from_entries` still reports
@@ -2439,12 +2487,11 @@ fn cold_index_block_address_reads_from_disk_cache_or_block_store_and_refills_mem
             .ok
     );
 
-    let block_key = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
-        let address = shard.string_address("cold-key").expect("indexed page address");
+    let block_key = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
+        let address = shard.string_address("cold-key").expect("indexed block address");
         assert_ne!(address.block_slab_id(), HOT_BLOCK_SLAB_ID);
-        // THE SAME DERIVATION THE READ PATH USES: the page cache key's slot is the KEY's bucket
+        // THE SAME DERIVATION THE READ PATH USES: the block cache key's slot is the KEY's bucket
         // over the range the shard is stamped with, not a field on the address.
         let (start, end) = shard.routing_range();
         CacheKey::page_with_slot(
@@ -2454,7 +2501,7 @@ fn cold_index_block_address_reads_from_disk_cache_or_block_store_and_refills_mem
             address.length(),
             Some(block_routing_bucket("cold-key", start, end)),
         )
-    };
+    });
 
     let first = engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -2572,7 +2619,7 @@ fn crash_recovery_rebuilds_missing_slab_manifest_from_block_stream() {
             .ok
     );
 
-    fs::remove_file(block_dir.join("block_extent_manifest.json")).unwrap();
+    fs::remove_file(block_dir.join("slab_manifest.pb")).unwrap();
     let recovered = TemporalEngine::with_local_dirs(256, &cache_dir, &block_dir, &index_dir);
     recovered.load_shard(1);
     let report = recovered.storage_recovery_report(1);
@@ -2582,7 +2629,7 @@ fn crash_recovery_rebuilds_missing_slab_manifest_from_block_stream() {
     assert!(report.slab_summary.live_physical_bytes > 0);
     // The slab manifest was rebuilt (from the block stream on the default path; from WAL-replayed
     // blocks under the single barrier). Recovery of both acked writes is asserted by the reads below.
-    assert!(block_dir.join("block_extent_manifest.json").exists());
+    assert!(block_dir.join("slab_manifest.pb").exists());
     if !crate::engine::wal_single_barrier() {
         // Default path: the delta fold reconstructs the exact on-disk block layout at the original
         // addresses, so the sealed(slab 0)+active(slab 1) split from the out-of-band roll_slab()
@@ -2677,43 +2724,44 @@ fn durable_writes_stamp_stable_object_ids_on_block_addresses() {
             .ok
     );
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("loaded shard");
-    let string_address = shard.string_address("k").expect("string address");
-    let hash_address = shard
-        .hashes
-        .get("h")
-        .and_then(|fields| fields.get("f"))
-        .expect("hash address");
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
+        let string_address = shard.string_address("k").expect("string address");
+        let hash_address = shard
+            .bucket_index.hashes
+            .get("h")
+            .and_then(|fields| fields.get("f"))
+            .expect("hash address");
 
-    // See the note in `block_compaction_rewrites_live_addresses_and_allows_old_slab_gc`: a durable
-    // write no longer stamps an id onto the address, so what this asserted is now a property of the
-    // entry. The FILING assertions below are the part of this test that still reads the address.
-    // The FILING, on a shard loaded 10..20 -- see the note at the string arm above.
-    let placed = super::blocks_with_identity(&shard.bucket_index);
-    let buckets_holding = |object: &str| -> Vec<u32> {
-        let mut found: Vec<u32> = placed
-            .iter()
-            .filter(|(_, _, named, _)| named.as_ref() == object)
-            .map(|(routing_bucket, ..)| *routing_bucket)
-            .collect();
-        found.dedup();
-        found
-    };
-    assert_eq!(buckets_holding("k"), vec![block_routing_bucket("k", 10, 20)]);
-    assert_eq!(
-        string_address.slab_id(),
-        Some(string_address.block_slab_id())
-    );
-    // As above.
-    assert_eq!(buckets_holding("h"), vec![block_routing_bucket("h", 10, 20)]);
-    assert_eq!(hash_address.slab_id(), Some(hash_address.block_slab_id()));
-    // TWO KEYS STILL GET TWO IDS, which is the claim this line was making; it is now stated over
-    // the derivation rather than over two fields that no longer exist.
-    assert_ne!(
-        stable_block_object_id(1, "string", "k"),
-        stable_block_object_id(1, "hash", "h")
-    );
+        // See the note in `block_compaction_rewrites_live_addresses_and_allows_old_slab_gc`: a durable
+        // write no longer stamps an id onto the address, so what this asserted is now a property of the
+        // entry. The FILING assertions below are the part of this test that still reads the address.
+        // The FILING, on a shard loaded 10..20 -- see the note at the string arm above.
+        let placed = super::blocks_with_identity(&shard.bucket_index);
+        let buckets_holding = |object: &str| -> Vec<u32> {
+            let mut found: Vec<u32> = placed
+                .iter()
+                .filter(|(_, _, named, _)| named.as_ref() == object)
+                .map(|(routing_bucket, ..)| *routing_bucket)
+                .collect();
+            found.dedup();
+            found
+        };
+        assert_eq!(buckets_holding("k"), vec![block_routing_bucket("k", 10, 20)]);
+        assert_eq!(
+            string_address.slab_id(),
+            Some(string_address.block_slab_id())
+        );
+        // As above.
+        assert_eq!(buckets_holding("h"), vec![block_routing_bucket("h", 10, 20)]);
+        assert_eq!(hash_address.slab_id(), Some(hash_address.block_slab_id()));
+        // TWO KEYS STILL GET TWO IDS, which is the claim this line was making; it is now stated over
+        // the derivation rather than over two fields that no longer exist.
+        assert_ne!(
+            stable_block_object_id(1, "string", "k"),
+            stable_block_object_id(1, "hash", "h")
+        );
+    });
 }
 
 #[test]
@@ -2762,6 +2810,7 @@ fn string_setex_sets_value_and_ttl() {
 #[derive(Debug, Default)]
 struct RecordingWalSink {
     seen: std::sync::Mutex<Vec<(ShardId, Command)>>,
+    frames: std::sync::Mutex<Vec<(ShardId, Vec<crate::wal::WalOutcomeItem>)>>,
 }
 
 impl crate::data_node::SharedWalSink for RecordingWalSink {
@@ -2770,6 +2819,9 @@ impl crate::data_node::SharedWalSink for RecordingWalSink {
             .lock()
             .expect("recording sink lock poisoned")
             .push((shard_id, command.clone()));
+    }
+    fn record_outcomes(&self, shard_id: ShardId, outcomes: &[crate::wal::WalOutcomeItem]) {
+        self.frames.lock().unwrap().push((shard_id, outcomes.to_vec()));
     }
 }
 
@@ -2806,21 +2858,15 @@ fn an_expiry_deletion_reaches_the_maintenance_mirror() {
     let report = engine.sweep_expired_records(1).unwrap();
     assert_eq!(report.expired_records_removed, 1);
 
-    let seen = sink
-        .seen
-        .lock()
-        .expect("recording sink lock poisoned")
-        .clone();
-    assert_eq!(
-        seen,
-        vec![(
-            1u64,
-            Command::CommonDelete {
-                key: "expire-me".to_string()
-            }
-        )],
-        "the expiry tombstone must reach the mirror, not just the local log"
-    );
+    assert!(sink.seen.lock().unwrap().is_empty());
+    let frames = sink.frames.lock().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].0, 1);
+    assert_eq!(frames[0].1.len(), 1);
+    let item = &frames[0].1[0];
+    assert_eq!(item.object_key, "expire-me");
+    assert_eq!(item.kind, "record");
+    assert!(item.deleted && item.meta && item.address.is_none());
 }
 
 /// The mirror sink is looked up ONCE per round, not once per expired key.
@@ -2872,15 +2918,15 @@ fn the_maintenance_mirror_is_looked_up_once_per_round_not_once_per_key() {
         })
         .expect("sweep");
     let sweep_lookups = crate::engine::maintenance_mirror_sink_lookups();
-    let mirrored = sink
-        .seen
-        .lock()
-        .expect("recording sink lock poisoned")
-        .len();
+    let mirrored = {
+        let frames = sink.frames.lock().unwrap();
+        assert_eq!(frames.len(), 1, "one committed frame must use one mirror call");
+        frames.iter().map(|(_, outcomes)| outcomes.len()).sum::<usize>()
+    };
 
     eprintln!(
         "[mirror lookup] {sweep_lookups} lookup(s) for {} expired record(s), {mirrored} \
-command(s) mirrored",
+outcome(s) mirrored",
         report.expired_records_removed,
     );
 
@@ -2992,34 +3038,43 @@ fn expiry_sweep_removes_expired_records_without_lazy_read() {
 }
 
 #[test]
-fn string_get_uses_memory_cache() {
+fn string_get_populates_cache_once_then_hits_memory() {
     let dir = tempfile::tempdir().unwrap();
     let cache = MultiLayerCache::new(1024, dir.path());
     let engine = TemporalEngine::new(cache.clone());
     engine.load_shard(1);
-    engine.execute(ExecuteRequest {
+    let write = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
             key: "k".to_string(),
             value: b"v".to_vec(),
         },
     });
-    engine.execute(ExecuteRequest {
+    assert!(write.status.ok);
+    cache.invalidate_shard(1).unwrap();
+    let before = cache.stats();
+    let cold_read = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringGet {
             key: "k".to_string(),
         },
     });
-    engine.execute(ExecuteRequest {
+    assert!(cold_read.status.ok);
+    assert_eq!(cold_read.response, CommandResponse::Bytes { value: Some(b"v".to_vec()) });
+    let cold = cache.stats();
+    assert_eq!(cold.misses, before.misses + 1);
+    assert!(cold.puts > before.puts);
+    let warm_read = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringGet {
             key: "k".to_string(),
         },
     });
-    let stats = cache.stats();
-    assert_eq!(stats.misses, 2);
-    assert!(stats.memory_hits >= 1);
-    assert!(stats.puts >= 2);
+    assert!(warm_read.status.ok);
+    assert_eq!(warm_read.response, CommandResponse::Bytes { value: Some(b"v".to_vec()) });
+    let warm = cache.stats();
+    assert_eq!(warm.misses, cold.misses);
+    assert!(warm.memory_hits > cold.memory_hits);
 }
 
 // shared-corpus: context_dirty_coalescing_is_visible
@@ -3547,7 +3602,7 @@ fn scratch_engine_index_dir_dies_with_the_last_engine_clone() {
 }
 
 #[test]
-fn served_index_container_round_trips_and_still_reads_plain_json() {
+fn served_index_container_round_trips_and_refuses_plain_json() {
     use crate::engine::{decode_index_bytes, encode_index_bytes, encode_index_bytes_as_plain_json};
 
     let mut shard = ShardState::default();
@@ -3558,9 +3613,11 @@ fn served_index_container_round_trips_and_still_reads_plain_json() {
     // Raw JSON, which is what an older binary wrote. Nothing in production produces this any
     // more, so the test names the shape it wants rather than setting a variable to select it.
     let plain = encode_index_bytes_as_plain_json(&shard);
-    assert_eq!(plain.first(), Some(&b'{'), "container off must write JSON");
-    let decoded = decode_index_bytes(&plain).expect("json index decodes");
-    assert!(decoded.strings().contains_key("container-probe"));
+    assert_eq!(plain.first(), Some(&b'{'), "the plain shape is JSON");
+    // PLAIN JSON IS REFUSED, NOT READ: nothing writes it, and a reader for a shape no writer
+    // produces is a door a stale image can walk through. The refusal names what was wrong with it.
+    let refused = decode_index_bytes(&plain).expect_err("a plain-JSON index is not a served index");
+    assert!(refused.contains("not a container"), "unhelpful refusal: {refused}");
 
     // And what production writes: a magic-prefixed payload that decodes back to the same state.
     let wrapped = encode_index_bytes(&shard);
@@ -3593,16 +3650,14 @@ fn binary_index_payload_round_trips_and_refuses_a_shape_it_cannot_read() {
             std::sync::Arc::from(format!("object-{i}").as_str()), &ElementEntry::from_parts(i, i * 7, i + 1, Some(i), Some(i * 3)),
         );
     }
-    shard.hashes.insert_element_for_test(
+    shard.bucket_index.hashes.insert_element_for_test(
         "hash-object",
-        std::sync::Arc::from("component"),
+        std::sync::Arc::from("attribute"),
         ElementEntry::from_parts(9, 1, 2, None, None),
     );
     shard.applied_wal_sequence = Some(4242);
 
-    std::env::set_var("TS_INDEX_CODEC", "msgpack");
     let binary = encode_index_bytes(&shard);
-    std::env::remove_var("TS_INDEX_CODEC");
 
     assert!(binary.starts_with(b"TSIDX\x01"), "binary payload must ride the container");
     assert_eq!(binary[6], 2, "payload codec id");
@@ -3625,13 +3680,13 @@ fn binary_index_payload_round_trips_and_refuses_a_shape_it_cannot_read() {
     // come back as the SAME state and not a plausible one, and a length check alone would pass an
     // image whose addresses had all moved.
     assert_eq!(
-        decoded.hashes.len(),
-        shard.hashes.len(),
+        decoded.bucket_index.hashes.len(),
+        shard.bucket_index.hashes.len(),
         "the decoded image holds a different number of hash keys"
     );
-    for (key, fields) in &shard.hashes {
+    for (key, fields) in &shard.bucket_index.hashes {
         let got = decoded
-            .hashes
+            .bucket_index.hashes
             .get(key)
             .unwrap_or_else(|| panic!("hash key {key} did not survive the round trip"));
         assert_eq!(
@@ -3649,7 +3704,7 @@ fn binary_index_payload_round_trips_and_refuses_a_shape_it_cannot_read() {
     }
     // THE DENOMINATOR. Every assertion above is satisfied by two empty maps.
     assert!(
-        !shard.hashes.is_empty(),
+        !shard.bucket_index.hashes.is_empty(),
         "the shard under test must actually have hashes, or the assertions above prove nothing"
     );
     assert_eq!(decoded.applied_wal_sequence, shard.applied_wal_sequence);
@@ -3663,22 +3718,20 @@ fn binary_index_payload_round_trips_and_refuses_a_shape_it_cannot_read() {
     let refused = decode_index_bytes(&wrong_version).expect_err("a foreign struct version refuses");
     assert!(refused.contains("struct version"), "unhelpful refusal: {refused}");
 
-    // And every older on-disk shape still loads: plain JSON, and the compressed-JSON payload.
+    // And every older on-disk shape is REFUSED, never guessed at: plain JSON, and the
+    // compressed-JSON payload (codec 1) that an older binary wrote. Neither has a writer or a
+    // reader left, and a reader for a shape no writer produces is a door a stale image can walk
+    // through.
     let plain = encode_index_bytes_as_plain_json(&shard);
-    assert_eq!(plain.first(), Some(&b'{'), "container off still writes JSON");
-    assert_eq!(
-        decode_index_bytes(&plain).expect("json decodes").strings().len(),
-        shard.strings().len()
-    );
+    assert_eq!(plain.first(), Some(&b'{'), "the plain shape is JSON");
+    let refused = decode_index_bytes(&plain).expect_err("plain json is refused");
+    assert!(refused.contains("not a container"), "unhelpful refusal: {refused}");
 
-    std::env::set_var("TS_INDEX_CODEC", "zstd-json");
-    let compressed_json = encode_index_bytes(&shard);
-    std::env::remove_var("TS_INDEX_CODEC");
-    assert_eq!(compressed_json[6], 1, "zstd-json keeps codec id 1");
-    assert_eq!(
-        decode_index_bytes(&compressed_json).expect("zstd-json decodes").strings().len(),
-        shard.strings().len()
-    );
+    let mut compressed_json = binary.clone();
+    compressed_json[6] = 1;
+    let refused =
+        decode_index_bytes(&compressed_json).expect_err("the compressed-json payload is refused");
+    assert!(refused.contains("cannot read"), "unhelpful refusal: {refused}");
 
     // The binary payload is the smaller one -- that is the whole point of adding it.
     assert!(
@@ -3743,9 +3796,8 @@ fn what_reading_one_summary_actually_costs() {
             assert!(response.status.ok, "{:?}", response.status);
         }
 
-        let (address, object_key, routing_bucket) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("loaded shard");
+        let (address, object_key, routing_bucket) = engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("loaded shard");
             let key = super::context::context_summary_key(7201, 60, 2);
             let series = shard
                 .context_summaries()
@@ -3762,7 +3814,7 @@ fn what_reading_one_summary_actually_costs() {
                 key.clone(),
                 Some(super::hashing::block_routing_bucket(&key, start, end)),
             )
-        };
+        });
 
         // Warm, so neither half is charged for filling a cache that a steady-state read finds warm.
         let _ = super::read_block_bytes(&engine.cache, &engine.block_store, 1, &address, crate::engine::hashing::BlockIdentity::of(1, "context_summary", &object_key, None), routing_bucket);
@@ -3777,7 +3829,7 @@ fn what_reading_one_summary_actually_costs() {
         let mut bytes = Vec::new();
         for _ in 0..5 {
             bytes = super::read_block_bytes(&engine.cache, &engine.block_store, 1, &address, crate::engine::hashing::BlockIdentity::of(1, "context_summary", &object_key, None), routing_bucket)
-                .expect("the page must read, or the split below is measuring a None");
+                .expect("the block must read, or the split below is measuring a None");
         }
         let read = read_probe.stop();
 
@@ -3808,9 +3860,8 @@ fn what_reading_one_summary_actually_costs() {
         // reason given at the first probe in this test: the derivation allocates nothing, so it
         // cannot move an allocation count, and hoisting it keeps the numbers comparable with the
         // runs taken before the bucket became an argument.
-        let addresses_with_buckets: Vec<(u32, String, crate::block_store::ElementEntry)> = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("loaded shard");
+        let addresses_with_buckets: Vec<(u32, String, crate::block_store::ElementEntry)> = engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("loaded shard");
             let (start, end) = shard.routing_range();
             (1..=120u64)
                 .filter_map(|node_hash| {
@@ -3828,7 +3879,7 @@ fn what_reading_one_summary_actually_costs() {
                         })
                 })
                 .collect()
-        };
+        });
         let addresses: Vec<crate::block_store::ElementEntry> = addresses_with_buckets
             .iter()
             .map(|(_, _, address)| address.clone())
@@ -3893,7 +3944,7 @@ fn what_reading_one_summary_actually_costs() {
     }
     println!(
         "
-  points/extent > 1 means siblings ARE decoded for every read, and a page-granular cache pays.
+  points/extent > 1 means siblings ARE decoded for every read, and a block-granular cache pays.
   points/extent == 1 means each record has its own extent and the cost is inside one record.
 "
     );
@@ -3958,9 +4009,8 @@ fn how_many_blocks_do_a_retrieves_candidates_span() {
         }
 
         // The addresses the scoring pass would read, straight from the shard's own map.
-        let (extents, slabs, bytes) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("loaded shard");
+        let (extents, slabs, bytes) = engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("loaded shard");
             let mut extents: std::collections::BTreeSet<(u64, u64, u64)> =
                 std::collections::BTreeSet::new();
             let mut slabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
@@ -3968,7 +4018,7 @@ fn how_many_blocks_do_a_retrieves_candidates_span() {
             for node_hash in 1..=count {
                 let key = super::context::context_node_key(tenant, node_hash);
                 let address = shard
-                    .hashes
+                    .bucket_index.hashes
                     .get(&key)
                     .and_then(|fields| fields.values().next())
                     .or_else(|| shard.context_nodes().get(key.as_str()));
@@ -3980,7 +4030,7 @@ fn how_many_blocks_do_a_retrieves_candidates_span() {
                 }
             }
             (extents.len(), slabs.len(), bytes)
-        };
+        });
         assert!(extents > 0, "no node addresses resolved -- this measures nothing");
         println!(
             "  {count:>5}   {extents:>16}   {:>12.2}   {slabs:>14}   {bytes:>15}",
@@ -3990,14 +4040,13 @@ fn how_many_blocks_do_a_retrieves_candidates_span() {
         // Span versus payload: if these extents are adjacent, `read_range` can fetch many nodes in
         // one read and slice them apart, which needs no durable format change. If they are spread
         // through the slab, only a real re-layout helps.
-        let (span, largest_gap, ordered) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("loaded shard");
+        let (span, largest_gap, ordered) = engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("loaded shard");
             let mut ranges: Vec<(u64, u64)> = Vec::new();
             for node_hash in 1..=count {
                 let key = super::context::context_node_key(tenant, node_hash);
                 if let Some(address) = shard
-                    .hashes
+                    .bucket_index.hashes
                     .get(&key)
                     .and_then(|fields| fields.values().next())
                     .or_else(|| shard.context_nodes().get(key.as_str()))
@@ -4017,7 +4066,7 @@ fn how_many_blocks_do_a_retrieves_candidates_span() {
                 largest_gap = largest_gap.max(pair[1].0.saturating_sub(end_of_first));
             }
             (span, largest_gap, ordered)
-        };
+        });
         println!(
             "          span {span} bytes over {ordered} extents holding {bytes} bytes  \
 ({:.2}x the payload), largest gap {largest_gap}",
@@ -4026,8 +4075,8 @@ fn how_many_blocks_do_a_retrieves_candidates_span() {
     }
     println!(
         "
-  nodes/extent near 1.0  => every candidate costs its own page read; clustering is the lever.
-  nodes/extent high      => candidates already share pages and a layout change wins nothing.
+  nodes/extent near 1.0  => every candidate costs its own block read; clustering is the lever.
+  nodes/extent high      => candidates already share blocks and a layout change wins nothing.
 "
     );
 }
@@ -4101,52 +4150,53 @@ fn how_scattered_are_node_extents_after_a_real_ingest() {
         node_hashes.dedup();
         assert!(!node_hashes.is_empty(), "no nodes ingested -- nothing to measure");
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
-        let mut ranges: Vec<(u64, u64, u64)> = Vec::new(); // (slab, offset, length)
-        for node_hash in &node_hashes {
-            let key = super::context::context_node_key(tenant, *node_hash);
-            if let Some(address) = shard
-                .hashes
-                .get(&key)
-                .and_then(|fields| fields.values().next())
-                .or_else(|| shard.context_nodes().get(key.as_str()))
-            {
-                ranges.push((address.block_slab_id(), address.offset(), address.length()));
-            }
-        }
-        ranges.sort_unstable();
-        let node_bytes: u64 = ranges.iter().map(|r| r.2).sum();
-
-        // A run is a maximal group of extents that a single range read could cover: same slab, and
-        // each starting where the previous ended.
-        let mut runs = 0_usize;
-        let mut span = 0_u64;
-        let mut previous: Option<(u64, u64)> = None; // (slab, end offset)
-        let mut run_start: Option<(u64, u64)> = None;
-        for (slab, offset, length) in &ranges {
-            match previous {
-                Some((prev_slab, prev_end)) if prev_slab == *slab && prev_end == *offset => {}
-                _ => {
-                    if let (Some((_, start)), Some((_, end))) = (run_start, previous) {
-                        span += end.saturating_sub(start);
-                    }
-                    runs += 1;
-                    run_start = Some((*slab, *offset));
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("loaded shard");
+            let mut ranges: Vec<(u64, u64, u64)> = Vec::new(); // (slab, offset, length)
+            for node_hash in &node_hashes {
+                let key = super::context::context_node_key(tenant, *node_hash);
+                if let Some(address) = shard
+                    .bucket_index.hashes
+                    .get(&key)
+                    .and_then(|fields| fields.values().next())
+                    .or_else(|| shard.context_nodes().get(key.as_str()))
+                {
+                    ranges.push((address.block_slab_id(), address.offset(), address.length()));
                 }
             }
-            previous = Some((*slab, offset + length));
-        }
-        if let (Some((_, start)), Some((_, end))) = (run_start, previous) {
-            span += end.saturating_sub(start);
-        }
+            ranges.sort_unstable();
+            let node_bytes: u64 = ranges.iter().map(|r| r.2).sum();
 
-        println!(
-            "  {adds:>4}   {:>12}   {runs:>4}   {:>11.2}   {node_bytes:>10}   {span:>10}   {:>21}",
-            ranges.len(),
-            ranges.len() as f64 / runs.max(1) as f64,
-            span.saturating_sub(node_bytes),
-        );
+            // A run is a maximal group of extents that a single range read could cover: same slab, and
+            // each starting where the previous ended.
+            let mut runs = 0_usize;
+            let mut span = 0_u64;
+            let mut previous: Option<(u64, u64)> = None; // (slab, end offset)
+            let mut run_start: Option<(u64, u64)> = None;
+            for (slab, offset, length) in &ranges {
+                match previous {
+                    Some((prev_slab, prev_end)) if prev_slab == *slab && prev_end == *offset => {}
+                    _ => {
+                        if let (Some((_, start)), Some((_, end))) = (run_start, previous) {
+                            span += end.saturating_sub(start);
+                        }
+                        runs += 1;
+                        run_start = Some((*slab, *offset));
+                    }
+                }
+                previous = Some((*slab, offset + length));
+            }
+            if let (Some((_, start)), Some((_, end))) = (run_start, previous) {
+                span += end.saturating_sub(start);
+            }
+
+            println!(
+                "  {adds:>4}   {:>12}   {runs:>4}   {:>11.2}   {node_bytes:>10}   {span:>10}   {:>21}",
+                ranges.len(),
+                ranges.len() as f64 / runs.max(1) as f64,
+                span.saturating_sub(node_bytes),
+            );
+        });
     }
     println!(
         "
@@ -4181,26 +4231,27 @@ fn does_the_per_ingest_reconstruct_change_anything() {
     type Shape = (u32, usize, usize, usize, String, bool, bool);
 
     fn snapshot(engine: &TemporalEngine) -> Vec<Shape> {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
-        let mut out: Vec<Shape> = shard
-            .bucket_index
-            .bucket_map
-            .iter()
-            .map(|(routing_bucket, bucket)| {
-                (
-                    *routing_bucket,
-                    bucket.block_index.len(),
-                    bucket.object_index.object_count(),
-                    bucket.deleted_object_index.object_count(),
-                    format!("{:?}", bucket.layout),
-                    bucket.deleted(),
-                    bucket.in_memory(),
-                )
-            })
-            .collect();
-        out.sort_unstable();
-        out
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("loaded shard");
+            let mut out: Vec<Shape> = shard
+                .bucket_index
+                .bucket_map
+                .iter()
+                .map(|(routing_bucket, bucket)| {
+                    (
+                        *routing_bucket,
+                        bucket.block_index.len(),
+                        bucket.object_index.object_count(),
+                        bucket.deleted_object_index.object_count(),
+                        format!("{:?}", bucket.layout),
+                        bucket.deleted(),
+                        bucket.in_memory(),
+                    )
+                })
+                .collect();
+            out.sort_unstable();
+            out
+        })
     }
 
     for rung in [40_usize, 160] {
@@ -4330,48 +4381,49 @@ fn deep_compare_the_index_a_reconstruct_produces() {
 
     /// Every field of every block entry, ordered, so two indexes compare exactly.
     fn deep(engine: &TemporalEngine) -> Vec<String> {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
-        // THE IDENTITY, TAKEN ONCE AND KEYED BY POSITION. The walk itself has to stay per
-        // bucket because it also emits a row per object-index and per deleted-object-index
-        // member, which belong to the bucket and not to any page.
-        let named: std::collections::HashMap<(u32, u64), std::sync::Arc<str>> =
-            super::blocks_with_identity(&shard.bucket_index)
-                .into_iter()
-                .map(|(routing_bucket, handle, object_key, _block)| {
-                    ((routing_bucket, handle), object_key)
-                })
-                .collect();
-        let mut rows: Vec<String> = Vec::new();
-        for (routing_bucket, bucket) in shard.bucket_index.bucket_map.iter() {
-            for (field_key, block) in bucket.block_index.iter() {
-                let object_key = named
-                    .get(&(*routing_bucket, *field_key))
-                    .expect("every page walked above was named beside it");
-                rows.push(format!(
-                    "{routing_bucket}|{field_key}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
-                    object_key,
-                    block.model_id,
-                    None::<std::sync::Arc<str>>,
-                    block.object_id(1, object_key),
-                    block.address.block_slab_id(),
-                    block.address.offset(),
-                    block.address.length(),
-                    block.dirty,
-                    block.deleted,
-                    block.log_backed(),
-                    bucket.layout as u8 as u32,
-                ));
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("loaded shard");
+            // THE IDENTITY, TAKEN ONCE AND KEYED BY POSITION. The walk itself has to stay per
+            // bucket because it also emits a row per object-index and per deleted-object-index
+            // member, which belong to the bucket and not to any block.
+            let named: std::collections::HashMap<(u32, u64), std::sync::Arc<str>> =
+                super::blocks_with_identity(&shard.bucket_index)
+                    .into_iter()
+                    .map(|(routing_bucket, handle, object_key, _block)| {
+                        ((routing_bucket, handle), object_key)
+                    })
+                    .collect();
+            let mut rows: Vec<String> = Vec::new();
+            for (routing_bucket, bucket) in shard.bucket_index.bucket_map.iter() {
+                for (field_key, block) in bucket.block_index.iter() {
+                    let object_key = named
+                        .get(&(*routing_bucket, *field_key))
+                        .expect("every block walked above was named beside it");
+                    rows.push(format!(
+                        "{routing_bucket}|{field_key}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
+                        object_key,
+                        block.model_id(),
+                        None::<std::sync::Arc<str>>,
+                        block.object_id(1, object_key),
+                        block.address.block_slab_id(),
+                        block.address.offset(),
+                        block.address.length(),
+                        block.dirty(),
+                        block.deleted(),
+                        block.log_backed(),
+                        bucket.layout as u8 as u32,
+                    ));
+                }
+                for object_id in bucket.object_index.iter() {
+                    rows.push(format!("{routing_bucket}|obj|{object_id}"));
+                }
+                for object_id in bucket.deleted_object_index.iter() {
+                    rows.push(format!("{routing_bucket}|tomb|{object_id}"));
+                }
             }
-            for object_id in bucket.object_index.iter() {
-                rows.push(format!("{routing_bucket}|obj|{object_id}"));
-            }
-            for object_id in bucket.deleted_object_index.iter() {
-                rows.push(format!("{routing_bucket}|tomb|{object_id}"));
-            }
-        }
-        rows.sort_unstable();
-        rows
+            rows.sort_unstable();
+            rows
+        })
     }
 
     for rung in [30_usize, 120] {
@@ -4429,7 +4481,7 @@ fn deep_compare_the_index_a_reconstruct_produces() {
         let only_before = before.iter().filter(|row| !after.contains(row)).count();
         let only_after = after.iter().filter(|row| !before.contains(row)).count();
         println!(
-            "  corpus {rung:>4}: {} page/index rows   only-before {only_before}   only-after {only_after}",
+            "  corpus {rung:>4}: {} block/index rows   only-before {only_before}   only-after {only_after}",
             before.len(),
         );
         for row in before.iter().filter(|row| !after.contains(row)).take(2) {
@@ -4529,9 +4581,9 @@ fn which_write_primitive_grows_with_the_store() {
         }
 
         let payload = vec![7_u8; 512];
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let _ = shards.get(&1).expect("loaded shard");
-        drop(shards);
+        engine.shards.with_state(1, |shard| {
+            let _ = shard.expect("loaded shard");
+        });
 
         // The series primitive, on a fresh key.
         let warm_key = format!("probe:series:warm:{rung}");
@@ -4618,7 +4670,7 @@ fn which_write_primitive_grows_with_the_store() {
 /// at ~197. The append primitives underneath both are flat, no rebuild fires, and every counted
 /// bucket walk is flat -- so the cost is in the maintenance that succeeds, not in the write and not
 /// in a fallback. The two arms differ in which branch of `sync_context_blocks_for_object` they take:
-/// a node's block is filed under `shard.hashes` and goes through `upsert_bucket_index_block_with`, a
+/// a node's block is filed under `shard.bucket_index.hashes` and goes through `upsert_bucket_index_block_with`, a
 /// summary is a timestamped series and goes through `sync_bucket_index_object_blocks`.
 ///
 /// Calling maintenance directly, on the same grown stores, one key of each kind, decides it.
@@ -4734,20 +4786,21 @@ fn what_post_write_maintenance_costs_per_key_kind() {
         let node_key = super::context::context_node_key(TENANT, node_hash);
         let summary_key = super::context::context_summary_key(TENANT, node_hash, 2);
 
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("loaded shard");
-        for (label, key) in [("context node   ", &node_key), ("context summary", &summary_key)] {
-            // Warm once: the first maintenance of a key does one-off work.
-            let _ = super::storage_bucket_internals::sync_context_blocks_for_object(
-                shard, 1, key,
-            );
-            let probe = crate::alloc_probe::Probe::start();
-            let covered = super::storage_bucket_internals::sync_context_blocks_for_object(
-                shard, 1, key,
-            );
-            let allocs = probe.stop().allocs;
-            println!("  {rung:>6}   {label}      {allocs:>9}   {covered}");
-        }
+        engine.shards.with_state_mut(1, |shard| {
+            let shard = shard.expect("loaded shard");
+            for (label, key) in [("context node   ", &node_key), ("context summary", &summary_key)] {
+                // Warm once: the first maintenance of a key does one-off work.
+                let _ = super::storage_bucket_internals::sync_context_blocks_for_object(
+                    shard, 1, key,
+                );
+                let probe = crate::alloc_probe::Probe::start();
+                let covered = super::storage_bucket_internals::sync_context_blocks_for_object(
+                    shard, 1, key,
+                );
+                let allocs = probe.stop().allocs;
+                println!("  {rung:>6}   {label}      {allocs:>9}   {covered}");
+            }
+        });
     }
 
     println!(
@@ -4768,7 +4821,7 @@ fn what_post_write_maintenance_costs_per_key_kind() {
 // `part1::the_maintained_block_lookup_matches_a_rebuilt_one` did the same over a whole ingest.
 // Twenty-one defects were caught by that shape across this change.
 //
-// THE REBUILD WALKED THE PAGES AND READ EACH ONE'S KEY, so with the identity off the entry there
+// THE REBUILD WALKED THE BLOCKS AND READ EACH ONE'S KEY, so with the identity off the entry there
 // is nothing to rebuild FROM, and the oracle has one side. `rebuild_object_block_lookup` is
 // deleted in `engine_storage_state.rs` with the reasoning; these three go with it rather than being rewritten to
 // compare the maintained lookup with itself.
@@ -4776,7 +4829,7 @@ fn what_post_write_maintenance_costs_per_key_kind() {
 // WHAT THE ORACLE BOUGHT, so it outlives the assertions: it is the whole of the evidence that
 // filing-as-you-go leaves the lookup exactly where a whole-shard rebuild would have, which is
 // what licensed removing two rebuild calls from the load path and one from the delete path. The
-// obligation is at the producers now -- every site that places a page files it, every site that
+// obligation is at the producers now -- every site that places a block files it, every site that
 // drops one un-files it, and `fold_delta_block_items` carries the note that those are ONE
 // obligation.
 //
@@ -4821,37 +4874,38 @@ fn where_a_record_is_kept() {
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("loaded shard");
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
 
-    let rows: Vec<(&str, usize)> = vec![
-        ("strings", shard.strings().len()),
-        ("hashes", shard.hashes.len()),
-        ("sets", shard.sets.len()),
-        ("expires_at_ms", shard.expires_at_ms().len()),
-        ("seen", shard.seen.len()),
-        ("wal_resident_pages", shard.wal_resident_blocks.len()),
-        ("buckets_pending_flag_refresh", shard.buckets_pending_flag_refresh.len()),
-    ];
+        let rows: Vec<(&str, usize)> = vec![
+            ("strings", shard.strings().len()),
+            ("hashes", shard.bucket_index.hashes.len()),
+            ("sets", shard.bucket_index.sets.len()),
+            ("expires_at_ms", shard.expires_at_ms().len()),
+            ("seen", shard.seen.len()),
+            ("wal_resident_pages", shard.wal_resident_blocks.len()),
+            ("buckets_pending_flag_refresh", shard.buckets_pending_flag_refresh.len()),
+        ];
 
-    println!();
-    println!("  {RECORDS} plain string writes land in:");
-    println!("  structure                        entries   per record");
-    let mut per_record_total = 0.0;
-    for (name, count) in &rows {
-        let per = *count as f64 / RECORDS as f64;
-        per_record_total += per;
-        println!("  {name:32} {count:>7} {per:>12.2}");
-    }
-    println!("  ------------------------------------------------------");
-    println!("  {:32} {:>7} {per_record_total:>12.2}", "counted here", "");
-    println!();
-    println!("  A structure at 1.00 per record holds every record; one at 0.00 holds none of");
-    println!("  them and is not where the memory goes. Anything the six entries' worth is made");
-    println!("  of that does NOT appear above lives outside ShardState -- the bucket index and");
-    println!("  the page-address maps beneath it are the next place to look.");
+        println!();
+        println!("  {RECORDS} plain string writes land in:");
+        println!("  structure                        entries   per record");
+        let mut per_record_total = 0.0;
+        for (name, count) in &rows {
+            let per = *count as f64 / RECORDS as f64;
+            per_record_total += per;
+            println!("  {name:32} {count:>7} {per:>12.2}");
+        }
+        println!("  ------------------------------------------------------");
+        println!("  {:32} {:>7} {per_record_total:>12.2}", "counted here", "");
+        println!();
+        println!("  A structure at 1.00 per record holds every record; one at 0.00 holds none of");
+        println!("  them and is not where the memory goes. Anything the six entries' worth is made");
+        println!("  of that does NOT appear above lives outside ShardState -- the bucket index and");
+        println!("  the block-address maps beneath it are the next place to look.");
 
-    assert_eq!(shard.strings().len(), RECORDS, "every write should be in strings");
+        assert_eq!(shard.strings().len(), RECORDS, "every write should be in strings");
+    });
 }
 
 /// How many map entries' worth of memory does one record actually occupy?
@@ -4893,11 +4947,10 @@ fn how_many_map_entries_is_one_record() {
         });
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
-    let address = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
-        shard.strings().values().next().map(|slot| slot.address()).expect("a written page")
-    };
+    let address = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
+        shard.strings().values().next().map(|slot| slot.address()).expect("a written block")
+    });
 
     // The floor: the same key and the same address, in a map of their own.
     let probe = crate::alloc_probe::Probe::start();
@@ -5302,7 +5355,7 @@ fn is_a_put_expensive_to_store_or_to_evict() {
         println!("  STORING dominates: the cost is paid by every put, pressure or not.");
     } else {
         println!("  EVICTING dominates: a cache with room is cheap and one under pressure is not,");
-        println!("  so the fix is to stop admitting pages that will be evicted before they are");
+        println!("  so the fix is to stop admitting blocks that will be evicted before they are");
         println!("  read again, rather than to make the store itself cheaper.");
     }
 
@@ -5462,7 +5515,7 @@ fn what_the_block_cache_costs_per_call() {
     }
 
     println!();
-    println!("  call                     allocs   bytes    (1 KB page, cache too small to hold it)");
+    println!("  call                     allocs   bytes    (1 KB block, cache too small to hold it)");
     println!("  CacheKey::page_with_slot {:>7.2} {:>7.0}", per(key_allocs), per(key_bytes));
     println!("  get (misses)             {:>7.2} {:>7.0}", per(miss_allocs), per(miss_bytes));
     println!("  put (stores + evicts)    {:>7.2} {:>7.0}", per(put_allocs), per(put_bytes));
@@ -5472,7 +5525,7 @@ fn what_the_block_cache_costs_per_call() {
              per(key_bytes) + per(miss_bytes) + per(put_bytes));
     println!();
     println!("  The read path calls all three on every miss. Whichever dominates is where the");
-    println!("  read path's memory goes, and a page nothing will ask for again pays it for");
+    println!("  read path's memory goes, and a block nothing will ask for again pays it for");
     println!("  nothing.");
 
     assert!(key_allocs + miss_allocs + put_allocs > 0, "measured nothing");
@@ -5509,9 +5562,8 @@ fn where_a_block_read_miss_allocates() {
         });
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
-    let addresses: Vec<(Option<u32>, String, crate::block_store::ElementEntry)> = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
+    let addresses: Vec<(Option<u32>, String, crate::block_store::ElementEntry)> = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
         let (start, end) = shard.routing_range();
         shard
             .strings()
@@ -5527,8 +5579,8 @@ fn where_a_block_read_miss_allocates() {
                 )
             })
             .collect()
-    };
-    assert!(addresses.len() >= 8, "need several pages: {}", addresses.len());
+    });
+    assert!(addresses.len() >= 8, "need several blocks: {}", addresses.len());
     let block_store = &engine.block_store;
 
     const ROUNDS: u64 = 100;
@@ -5542,7 +5594,7 @@ fn where_a_block_read_miss_allocates() {
         let probe = crate::alloc_probe::Probe::start();
         let got = block_store.read(address);
         let counts = probe.stop();
-        assert!(got.is_ok(), "the page must read back from the block store");
+        assert!(got.is_ok(), "the block must read back from the block store");
         store_allocs += counts.allocs;
         store_bytes += counts.alloc_bytes;
     }
@@ -5555,7 +5607,7 @@ fn where_a_block_read_miss_allocates() {
         let probe = crate::alloc_probe::Probe::start();
         let got = super::read_block_bytes(&engine.cache, block_store, 1, address, crate::engine::hashing::BlockIdentity::of(1, "string", key, None), *routing_bucket);
         let counts = probe.stop();
-        assert!(got.is_some(), "the page must read back");
+        assert!(got.is_some(), "the block must read back");
         whole_allocs += counts.allocs;
         whole_bytes += counts.alloc_bytes;
     }
@@ -5564,7 +5616,7 @@ fn where_a_block_read_miss_allocates() {
     println!("  part                          allocs/read   bytes/read");
     println!("  block-store read alone        {:>11.2} {:>12.0}",
              per(store_allocs), per(store_bytes));
-    println!("  whole miss (read_page_bytes)  {:>11.2} {:>12.0}",
+    println!("  whole miss (read_block_bytes)  {:>11.2} {:>12.0}",
              per(whole_allocs), per(whole_bytes));
     println!("  ---------------------------------------------------------");
     println!("  cache lookup + put + key      {:>11.2} {:>12.0}",
@@ -5573,8 +5625,8 @@ fn where_a_block_read_miss_allocates() {
     if per(store_allocs) > per(whole_allocs) - per(store_allocs) {
         println!("  the BLOCK STORE dominates: the read itself is the cost, and caching it is cheap.");
     } else {
-        println!("  the CACHE dominates: reading the page is cheap and storing it is not, so an");
-        println!("  admission policy that declined to cache a page nothing will ask for again");
+        println!("  the CACHE dominates: reading the block is cheap and storing it is not, so an");
+        println!("  admission policy that declined to cache a block nothing will ask for again");
         println!("  would remove most of a miss.");
     }
 
@@ -5615,16 +5667,15 @@ fn what_a_block_read_costs_hit_against_miss() {
         let response = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::StringSet {
-                key: format!("page-read-{index:03}"),
+                key: format!("block-read-{index:03}"),
                 value: vec![b'v'; 1024],
             },
         });
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
 
-    let (address, object_key, routing_bucket) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
+    let (address, object_key, routing_bucket) = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
         let (start, end) = shard.routing_range();
         shard
             .strings()
@@ -5637,8 +5688,8 @@ fn what_a_block_read_costs_hit_against_miss() {
                     Some(super::hashing::block_routing_bucket(key, start, end)),
                 )
             })
-            .expect("the writes above put at least one page in the index")
-    };
+            .expect("the writes above put at least one block in the index")
+    });
 
     let cache = &engine.cache;
     let block_store = &engine.block_store;
@@ -5646,8 +5697,8 @@ fn what_a_block_read_costs_hit_against_miss() {
     // Warm once: the first read of anything touches one-off structures that would otherwise be
     // counted against whichever arm ran first.
     let warm = super::read_block_shared(cache, block_store, 1, &address.address(), crate::engine::hashing::BlockIdentity::of(1, "string", &object_key, None), routing_bucket)
-        .expect("the page reads back");
-    assert!(!warm.is_empty(), "an empty page would make every number below meaningless");
+        .expect("the block reads back");
+    assert!(!warm.is_empty(), "an empty block would make every number below meaningless");
 
     const ROUNDS: u64 = 100;
 
@@ -5657,7 +5708,7 @@ fn what_a_block_read_costs_hit_against_miss() {
         let probe = crate::alloc_probe::Probe::start();
         let got = super::read_block_shared(cache, block_store, 1, &address.address(), crate::engine::hashing::BlockIdentity::of(1, "string", &object_key, None), routing_bucket);
         let counts = probe.stop();
-        assert!(got.is_some(), "the page must read back on the hit path");
+        assert!(got.is_some(), "the block must read back on the hit path");
         hit_allocs += counts.allocs;
         hit_bytes += counts.alloc_bytes;
     }
@@ -5672,9 +5723,8 @@ fn what_a_block_read_costs_hit_against_miss() {
         dir.path().join("indexes"),
     );
     small.load_shard(1);
-    let addresses: Vec<(Option<u32>, String, crate::block_store::ElementEntry)> = {
-        let shards = small.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
+    let addresses: Vec<(Option<u32>, String, crate::block_store::ElementEntry)> = small.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
         let (start, end) = shard.routing_range();
         shard
             .strings()
@@ -5690,8 +5740,8 @@ fn what_a_block_read_costs_hit_against_miss() {
                 )
             })
             .collect()
-    };
-    assert!(addresses.len() >= 8, "need several pages to cycle through: {}", addresses.len());
+    });
+    assert!(addresses.len() >= 8, "need several blocks to cycle through: {}", addresses.len());
     let small_cache = &small.cache;
     let small_blocks = &small.block_store;
     for (routing_bucket, key, address) in &addresses {
@@ -5705,7 +5755,7 @@ fn what_a_block_read_costs_hit_against_miss() {
         let probe = crate::alloc_probe::Probe::start();
         let got = super::read_block_shared(small_cache, small_blocks, 1, address, crate::engine::hashing::BlockIdentity::of(1, "string", key, None), *routing_bucket);
         let counts = probe.stop();
-        assert!(got.is_some(), "the page must read back on the miss path");
+        assert!(got.is_some(), "the block must read back on the miss path");
         miss_allocs += counts.allocs;
         miss_bytes += counts.alloc_bytes;
     }
@@ -5719,7 +5769,7 @@ fn what_a_block_read_costs_hit_against_miss() {
         let probe = crate::alloc_probe::Probe::start();
         let got = super::read_block_bytes(small_cache, small_blocks, 1, address, crate::engine::hashing::BlockIdentity::of(1, "string", key, None), *routing_bucket);
         let counts = probe.stop();
-        assert!(got.is_some(), "the page must read back");
+        assert!(got.is_some(), "the block must read back");
         owning_allocs += counts.allocs;
         owning_bytes += counts.alloc_bytes;
     }
@@ -5729,7 +5779,7 @@ fn what_a_block_read_costs_hit_against_miss() {
     println!("  path                       allocs/read   bytes/read");
     println!("  shared, cache hit          {:>11.2} {:>12.0}", per(hit_allocs), per(hit_bytes));
     println!("  shared, cache miss         {:>11.2} {:>12.0}", per(miss_allocs), per(miss_bytes));
-    println!("  owning (read_page_bytes)   {:>11.2} {:>12.0}", per(owning_allocs), per(owning_bytes));
+    println!("  owning (read_block_bytes)   {:>11.2} {:>12.0}", per(owning_allocs), per(owning_bytes));
     println!();
     println!(
         "  a miss costs {:+.2} allocations and {:+.0} bytes against a hit",
@@ -5742,7 +5792,7 @@ fn what_a_block_read_costs_hit_against_miss() {
         per(miss_bytes) - per(owning_bytes)
     );
     println!("  delegates to on a miss -- the Arc::from is the difference. Positive means the");
-    println!("  zero-copy read is the more expensive one whenever the page is not already cached.");
+    println!("  zero-copy read is the more expensive one whenever the block is not already cached.");
 
     assert!(hit_allocs > 0, "measured nothing on the hit path");
     assert!(
@@ -5821,53 +5871,53 @@ fn what_the_two_halves_of_a_node_fetch_cost() {
     }
 
     // A node that exists, found the way retrieval finds one.
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("loaded shard");
-    let (object_key, address) = shard
-        .hashes
-        .iter()
-        .find_map(|(key, fields)| {
-            fields
-                .get(super::constants::CONTEXT_NODE_FIELD)
-                .map(|address| (key.clone(), address.clone()))
-        })
-        .expect("the ingest wrote at least one context node page");
-    let routing_bucket = {
-        let (start, end) = shard.routing_range();
-        Some(super::hashing::block_routing_bucket(&object_key, start, end))
-    };
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
+        let (object_key, address) = shard
+            .bucket_index.hashes
+            .iter()
+            .find_map(|(key, fields)| {
+                fields
+                    .get(super::constants::CONTEXT_NODE_FIELD)
+                    .map(|address| (key.clone(), address.clone()))
+            })
+            .expect("the ingest wrote at least one context node block");
+        let routing_bucket = {
+            let (start, end) = shard.routing_range();
+            Some(super::hashing::block_routing_bucket(&object_key, start, end))
+        };
 
-    let cache = &engine.cache;
-    let block_store = &engine.block_store;
+        let cache = &engine.cache;
+        let block_store = &engine.block_store;
 
-    // Warm: the first read of a block touches one-off structures.
-    let warm = super::read_block_bytes(cache, block_store, 1, &address, crate::engine::hashing::BlockIdentity::of(1, "hash", &object_key, Some(super::constants::CONTEXT_NODE_FIELD)), routing_bucket)
-        .expect("the page reads back");
-    assert!(!warm.is_empty(), "an empty page would make every number below meaningless");
+        // Warm: the first read of a block touches one-off structures.
+        let warm = super::read_block_bytes(cache, block_store, 1, &address, crate::engine::hashing::BlockIdentity::of(1, "hash", &object_key, Some(super::constants::CONTEXT_NODE_FIELD)), routing_bucket)
+            .expect("the block reads back");
+        assert!(!warm.is_empty(), "an empty block would make every number below meaningless");
 
-    let probe = crate::alloc_probe::Probe::start();
-    let bytes = super::read_block_bytes(cache, block_store, 1, &address, crate::engine::hashing::BlockIdentity::of(1, "hash", &object_key, Some(super::constants::CONTEXT_NODE_FIELD)), routing_bucket)
-        .expect("the page reads back");
-    let read_allocs = probe.stop().allocs;
+        let probe = crate::alloc_probe::Probe::start();
+        let bytes = super::read_block_bytes(cache, block_store, 1, &address, crate::engine::hashing::BlockIdentity::of(1, "hash", &object_key, Some(super::constants::CONTEXT_NODE_FIELD)), routing_bucket)
+            .expect("the block reads back");
+        let read_allocs = probe.stop().allocs;
 
-    let probe = crate::alloc_probe::Probe::start();
-    let node = super::context::context_from_bytes::<crate::types::ContextNode>(&bytes)
-        .expect("the page decodes to a node");
-    let decode_allocs = probe.stop().allocs;
+        let probe = crate::alloc_probe::Probe::start();
+        let node = super::context::context_from_bytes::<crate::types::ContextNode>(&bytes)
+            .expect("the block decodes to a node");
+        let decode_allocs = probe.stop().allocs;
 
-    println!(
-        "
+        println!(
+            "
   half                         allocs
   read_page_bytes           {read_allocs:>9}
   context_from_bytes        {decode_allocs:>9}
   ------------------------------------
   together                  {:>9}   (a whole fetch measures ~15 per candidate)
 ",
-        read_allocs + decode_allocs,
-    );
+            read_allocs + decode_allocs,
+        );
 
-    println!(
-        "  what the decode built, and what scoring actually reads:
+        println!(
+            "  what the decode built, and what scoring actually reads:
     canonical_name    {:>5} bytes
     l0                {:>5} bytes   <- the discarded text
     l1_ref            {:>5} bytes
@@ -5875,19 +5925,20 @@ fn what_the_two_halves_of_a_node_fetch_cost() {
     vector            {:>5} floats
     summary_vector    {:>5} floats  <- the one scoring reads
 ",
-        node.canonical_name.len(),
-        node.l0.len(),
-        node.l1_ref.len(),
-        node.raw_metadata_ref.len(),
-        node.vector.len(),
-        node.summary_vector.len(),
-    );
-    println!(
-        "  read >> decode => reuse the read buffer.
+            node.canonical_name.len(),
+            node.l0.len(),
+            node.l1_ref.len(),
+            node.raw_metadata_ref.len(),
+            node.vector.len(),
+            node.summary_vector.len(),
+        );
+        println!(
+            "  read >> decode => reuse the read buffer.
   decode >> read => the record's shape is the cost, and a projection that skips fields scoring
                     never reads is worth its complexity.
 "
-    );
+        );
+    });
 }
 
 
@@ -6543,42 +6594,43 @@ fn what_capturing_a_writes_key_states_costs() {
     assert!(node_hash != 0, "the ingest reported no node, so there is no real key to capture");
 
     let key = super::context::context_node_key(TENANT, node_hash);
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("loaded shard");
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
 
-    let keys = vec![key.clone()];
-    // Warm: the first call of a shape touches one-off structures.
-    let warm = super::capture_key_states(shard, &keys);
-    assert_eq!(warm.len(), 1, "one key in, one blob out");
-    assert!(
-        warm[0].get("context_nodes").is_some() || warm[0].get("key").is_some(),
-        "the blob must actually describe the key, or this measures an empty object"
-    );
+        let keys = vec![key.clone()];
+        // Warm: the first call of a shape touches one-off structures.
+        let warm = super::capture_key_states(shard, &keys);
+        assert_eq!(warm.len(), 1, "one key in, one blob out");
+        assert!(
+            { let blob = warm[0].to_value(); blob.get("context_nodes").is_some() || blob.get("key").is_some() },
+            "the blob must actually describe the key, or this measures an empty object"
+        );
 
-    let probe = crate::alloc_probe::Probe::start();
-    let states = super::capture_key_states(shard, &keys);
-    let counts = probe.stop();
-    assert_eq!(states.len(), 1);
+        let probe = crate::alloc_probe::Probe::start();
+        let states = super::capture_key_states(shard, &keys);
+        let counts = probe.stop();
+        assert_eq!(states.len(), 1);
 
-    // What it costs to then serialise that blob, which is what the delta record does with it.
-    let probe = crate::alloc_probe::Probe::start();
-    let encoded = serde_json::to_vec(&states).expect("the blob serialises");
-    let encode_counts = probe.stop();
+        // What it costs to then serialise that blob, which is what the delta record does with it.
+        let probe = crate::alloc_probe::Probe::start();
+        let encoded = serde_json::to_vec(&states).expect("the blob serialises");
+        let encode_counts = probe.stop();
 
-    println!(
-        "
+        println!(
+            "
   capturing one key's state: {} allocations, {} bytes
   serialising it:            {} allocations, {} bytes produced
 
   a whole node write is 155 allocations, of which 144 are machinery rather than the record.
   this piece is {} of that machinery, and it runs once per touched key on every write.
 ",
-        counts.allocs,
-        counts.alloc_bytes,
-        encode_counts.allocs,
-        encoded.len(),
-        counts.allocs,
-    );
+            counts.allocs,
+            counts.alloc_bytes,
+            encode_counts.allocs,
+            encoded.len(),
+            counts.allocs,
+        );
+    });
 }
 
 
@@ -7230,11 +7282,10 @@ fn what_resizing_a_shard_map_costs() {
         command: Command::StringSet { key: "seed".into(), value: vec![b'v'; 512] },
     });
     assert!(response.status.ok, "seed write: {:?}", response.status);
-    let address = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
-        shard.strings().values().next().map(|slot| slot.address()).expect("a written page")
-    };
+    let address = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
+        shard.strings().values().next().map(|slot| slot.address()).expect("a written block")
+    });
 
     // Just past a 7/8 boundary, so the incremental build pays for a resize the pre-sized one skips.
     const ENTRIES: usize = 300_000;
@@ -7400,10 +7451,9 @@ fn what_grows_outside_the_shard_index() {
         }
         let descriptors = engine.block_store.slab_descriptors().len();
         let slabs = engine.block_store.slab_ids().map(|v| v.len()).unwrap_or(0);
-        let strings = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            shards.get(&1).expect("loaded shard").strings().len()
-        };
+        let strings = engine.shards.with_state(1, |shard| {
+            shard.expect("loaded shard").strings().len()
+        });
         (descriptors, slabs, strings)
     };
 
@@ -7421,14 +7471,14 @@ fn what_grows_outside_the_shard_index() {
         per
     };
     let slab_per = row("slab descriptors", small_slab_descriptors, large_slab_descriptors);
-    row("page slabs", small_slabs, large_slabs);
+    row("block slabs", small_slabs, large_slabs);
     row("index entries", small_strings, large_strings);
 
     println!();
     println!("  A slab descriptor is on the order of 100 bytes, so at {slab_per:.4} descriptors per");
     println!("  record it accounts for roughly {:.1} bytes of the ~842 unattributed.", slab_per * 100.0);
     if slab_per * 100.0 < 100.0 {
-        println!("  That is nowhere near enough: the page store is NOT where the memory goes, and");
+        println!("  That is nowhere near enough: the block store is NOT where the memory goes, and");
         println!("  the remaining structure is somewhere these counts do not reach.");
     }
 
@@ -7481,7 +7531,8 @@ fn what_dropping_the_shard_gives_back() {
     // Free ONLY the shard. The engine, its stores and its caches stay alive, so whatever comes
     // back was held by the shard and nothing else.
     let release = crate::alloc_probe::Probe::start();
-    let shard = engine.shards.write().expect("engine lock poisoned").remove(&1);
+    let shard = engine.shards.handle(1)
+        .and_then(|handle| engine.shards.retire_if_current(&handle));
     drop(shard);
     let released = release.stop();
     let freed_by_shard = released.free_bytes.saturating_sub(released.alloc_bytes);
@@ -7550,152 +7601,153 @@ fn where_a_record_is_kept_everywhere() {
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("loaded shard");
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("loaded shard");
 
-    // The bucket index keeps its own per-object maps, one set per bucket, so they have to be
-    // summed across buckets rather than read off a single length.
-    let buckets = &shard.bucket_index.bucket_map;
-    let object_index: usize = buckets.values().map(|b| b.object_index.object_count()).sum();
-    let deleted_object_index: usize = buckets.values().map(|b| b.deleted_object_index.object_count()).sum();
-    let block_index: usize = buckets.values().map(|b| b.block_index.len()).sum();
+        // The bucket index keeps its own per-object maps, one set per bucket, so they have to be
+        // summed across buckets rather than read off a single length.
+        let buckets = &shard.bucket_index.bucket_map;
+        let object_index: usize = buckets.values().map(|b| b.object_index.object_count()).sum();
+        let deleted_object_index: usize = buckets.values().map(|b| b.deleted_object_index.object_count()).sum();
+        let block_index: usize = buckets.values().map(|b| b.block_index.len()).sum();
 
-    let rows: Vec<(&str, usize)> = vec![
-        ("strings", shard.strings().len()),
-        ("hashes", shard.hashes.len()),
-        ("sets", shard.sets.len()),
-        ("zsets", shard.zsets.len()),
-        ("lists", shard.lists.len()),
-        ("seen", shard.seen.len()),
-        ("buckets", shard.buckets.len()),
-        ("expires_at_ms", shard.expires_at_ms().len()),
-        ("features", shard.features().len()),
-        ("feature_values", shard.feature_values().len()),
-        ("feature_rollups", shard.feature_rollups().len()),
-        ("control_state", shard.control_state().len()),
-        ("control_state_pages", shard.control_state_blocks().len()),
-        ("control_state_changes", shard.control_state_changes.len()),
-        ("control_state_selection", shard.control_state_selection.len()),
-        ("control_state_uuid", shard.control_state_uuid().len()),
-        ("control_state_rollups", shard.control_state_rollups().len()),
-        ("context_nodes", shard.context_nodes().len()),
-        ("context_events", shard.context_events().len()),
-        ("context_event_timeline", shard.context_event_timeline.len()),
-        ("context_indexes", shard.context_indexes().len()),
-        ("context_audits", shard.context_audits().len()),
-        ("context_entities", shard.context_entities().len()),
-        ("context_children", shard.context_children().len()),
-        ("context_summaries", shard.context_summaries().len()),
-        ("context_compressions", shard.context_compressions().len()),
-        ("context_dirty_index", shard.context_dirty_index.len()),
-        ("context_compression_watermark", shard.context_compression_watermark().len()),
-        ("wal_resident_pages", shard.wal_resident_blocks.len()),
-        ("buckets_pending_flag_refresh", shard.buckets_pending_flag_refresh.len()),
-        ("dirty_objects", shard.dirty_objects.len()),
-        ("bucket_recency", shard.bucket_recency.len()),
-        ("object_block_layouts", shard.object_block_layouts.len()),
-        ("bucket_index.bucket_map", buckets.len()),
-        ("bucket_index.kind_pool", shard.bucket_index.kind_pool.len()),
-        ("bucket_index.object_page_lookup", shard.bucket_index.object_block_lookup.len()),
-        ("  .object_index", object_index),
-        ("  .deleted_object_index", deleted_object_index),
-        ("  .page_index", block_index),
-    ];
+        let rows: Vec<(&str, usize)> = vec![
+            ("strings", shard.strings().len()),
+            ("hashes", shard.bucket_index.hashes.len()),
+            ("sets", shard.bucket_index.sets.len()),
+            ("zsets", shard.bucket_index.zsets.len()),
+            ("lists", shard.bucket_index.lists.len()),
+            ("seen", shard.seen.len()),
+            ("buckets", shard.buckets.len()),
+            ("expires_at_ms", shard.expires_at_ms().len()),
+            ("features", shard.features().len()),
+            ("feature_values", shard.feature_values().len()),
+            ("feature_rollups", shard.feature_rollups().len()),
+            ("control_state", shard.control_state().len()),
+            ("control_state_pages", shard.control_state_blocks().len()),
+            ("control_state_changes", shard.control_state_changes.len()),
+            ("control_state_selection", shard.control_state_selection.len()),
+            ("control_state_uuid", shard.control_state_uuid().len()),
+            ("control_state_rollups", shard.control_state_rollups().len()),
+            ("context_nodes", shard.context_nodes().len()),
+            ("context_events", shard.context_events().len()),
+            ("context_event_timeline", shard.context_event_timeline.len()),
+            ("context_indexes", shard.context_indexes().len()),
+            ("context_audits", shard.context_audits().len()),
+            ("context_entities", shard.context_entities().len()),
+            ("context_children", shard.context_children().len()),
+            ("context_summaries", shard.context_summaries().len()),
+            ("context_compressions", shard.context_compressions().len()),
+            ("context_dirty_index", shard.context_dirty_index.len()),
+            ("context_compression_watermark", shard.context_compression_watermark().len()),
+            ("wal_resident_pages", shard.wal_resident_blocks.len()),
+            ("buckets_pending_flag_refresh", shard.buckets_pending_flag_refresh.len()),
+            ("dirty_objects", shard.dirty_objects.len()),
+            ("bucket_recency", shard.bucket_recency.len()),
+            ("object_block_layouts", shard.object_block_layouts.len()),
+            ("bucket_index.bucket_map", buckets.len()),
+            ("bucket_index.kind_pool", shard.bucket_index.kind_pool.len()),
+            ("bucket_index.object_block_lookup", shard.bucket_index.object_block_lookup.len()),
+            ("  .object_index", object_index),
+            ("  .deleted_object_index", deleted_object_index),
+            ("  .page_index", block_index),
+        ];
 
-    // Extent, so this cannot silently under-report the way its predecessor did. The fields this
-    // probe ACCOUNTS FOR, exactly once each:
-    //
-    //   34  top-level containers, every one listed above
-    //    6  scalars that cannot hold a per-record entry (index_format_version,
-    //       control_coalesce_persist, control_distinct_sketch, applied_wal_sequence,
-    //       promote_scan_done, evict_sampler)
-    //    1  bucket_index, expanded into the 6 rows above: its own bucket_map, kind_pool and
-    //       object_page_lookup, plus the three per-object maps summed across buckets
-    //
-    // 40 NAMED FIELDS, AND THAT IS NOT THE STRUCT'S FIELD COUNT. This block read "ShardState has
-    // 42 fields", and the assert under it compared 35 + 6 + 1 against the literal 42 -- an
-    // identity between three constants written in one place, true whatever the struct does.
-    // Measured: `ShardState` has 48 fields. `expiry_by_deadline` is a container this probe does
-    // not list, and five scalars (routing_range_start, routing_range_end, routing_range_known,
-    // shard_id, shard_id_known) are not among the six named above. So the claim is stated as what
-    // it is -- the extent of THIS LIST.
-    //
-    // WHAT THESE TWO ASSERTS CAN AND CANNOT SEE, because the sentence that stood here claimed
-    // more than either delivers. It said the count "stops matching the struct" when a field is
-    // added to `ShardState` and not listed. IT CANNOT. Both asserts compare constants and a row
-    // count written in THIS function; neither side is derived from `ShardState`, so a field added
-    // to the struct moves nothing here and both asserts keep passing.
-    //
-    // The first assert is a tautology over three literals, as the note above already says of its
-    // predecessor. The second is live, but reaches one direction only: it fails when a row LEAVES
-    // the list without the constant following. That is worth keeping -- it is what caught both
-    // numbers below being wrong -- but it is not coverage of the struct.
-    //
-    // WHAT DOES CATCH A FIELD ARRIVING: `state::repack_decoded_btrees` destructures `ShardState`
-    // with every field named and no `..`, so adding one is a COMPILE error there. That is the
-    // guard this claim belongs to, and the one to cite instead of this count.
-    //
-    // BOTH CONSTANTS BELOW WERE WRONG, AND `#[ignore]` IS WHY. No branch gate runs this test, so
-    // the assert sat UNREACHABLE rather than true or false. On the commit this correction was
-    // written against, the list held 39 rows while `TOP_LEVEL_CONTAINERS + BUCKET_INDEX_ROWS`
-    // read 40 -- already failing, invisibly -- and taking the row for the merged embedding index
-    // out of the list made it 38 against the same 40. Counted from the list as it now stands:
-    // 32 top-level rows, 6 expanded out of bucket_index.
-    const TOP_LEVEL_CONTAINERS: usize = 33;
-    const NON_CONTAINER_FIELDS: usize = 6;
-    const BUCKET_INDEX_ROWS: usize = 6;
-    const NAMED_FIELDS: usize = 40;
-    assert_eq!(
-        TOP_LEVEL_CONTAINERS + NON_CONTAINER_FIELDS + 1,
-        NAMED_FIELDS,
-        "the three constants above no longer sum to the number of fields this probe names"
-    );
-    assert_eq!(
-        rows.len(),
-        TOP_LEVEL_CONTAINERS + BUCKET_INDEX_ROWS,
-        "a listed field is missing from the rows above"
-    );
+        // Extent, so this cannot silently under-report the way its predecessor did. The fields this
+        // probe ACCOUNTS FOR, exactly once each:
+        //
+        //   34  top-level containers, every one listed above
+        //    6  scalars that cannot hold a per-record entry (index_format_version,
+        //       control_coalesce_persist, control_distinct_sketch, applied_wal_sequence,
+        //       promote_scan_done, evict_sampler)
+        //    1  bucket_index, expanded into the 6 rows above: its own bucket_map, kind_pool and
+        //       object_page_lookup, plus the three per-object maps summed across buckets
+        //
+        // 40 NAMED FIELDS, AND THAT IS NOT THE STRUCT'S FIELD COUNT. This block read "ShardState has
+        // 42 fields", and the assert under it compared 35 + 6 + 1 against the literal 42 -- an
+        // identity between three constants written in one place, true whatever the struct does.
+        // Measured: `ShardState` has 48 fields. `expiry_by_deadline` is a container this probe does
+        // not list, and five scalars (routing_range_start, routing_range_end, routing_range_known,
+        // shard_id, shard_id_known) are not among the six named above. So the claim is stated as what
+        // it is -- the extent of THIS LIST.
+        //
+        // WHAT THESE TWO ASSERTS CAN AND CANNOT SEE, because the sentence that stood here claimed
+        // more than either delivers. It said the count "stops matching the struct" when a field is
+        // added to `ShardState` and not listed. IT CANNOT. Both asserts compare constants and a row
+        // count written in THIS function; neither side is derived from `ShardState`, so a field added
+        // to the struct moves nothing here and both asserts keep passing.
+        //
+        // The first assert is a tautology over three literals, as the note above already says of its
+        // predecessor. The second is live, but reaches one direction only: it fails when a row LEAVES
+        // the list without the constant following. That is worth keeping -- it is what caught both
+        // numbers below being wrong -- but it is not coverage of the struct.
+        //
+        // WHAT DOES CATCH A FIELD ARRIVING: `state::repack_decoded_btrees` destructures `ShardState`
+        // with every field named and no `..`, so adding one is a COMPILE error there. That is the
+        // guard this claim belongs to, and the one to cite instead of this count.
+        //
+        // BOTH CONSTANTS BELOW WERE WRONG, AND `#[ignore]` IS WHY. No branch gate runs this test, so
+        // the assert sat UNREACHABLE rather than true or false. On the commit this correction was
+        // written against, the list held 39 rows while `TOP_LEVEL_CONTAINERS + BUCKET_INDEX_ROWS`
+        // read 40 -- already failing, invisibly -- and taking the row for the merged embedding index
+        // out of the list made it 38 against the same 40. Counted from the list as it now stands:
+        // 32 top-level rows, 6 expanded out of bucket_index.
+        const TOP_LEVEL_CONTAINERS: usize = 33;
+        const NON_CONTAINER_FIELDS: usize = 6;
+        const BUCKET_INDEX_ROWS: usize = 6;
+        const NAMED_FIELDS: usize = 40;
+        assert_eq!(
+            TOP_LEVEL_CONTAINERS + NON_CONTAINER_FIELDS + 1,
+            NAMED_FIELDS,
+            "the three constants above no longer sum to the number of fields this probe names"
+        );
+        assert_eq!(
+            rows.len(),
+            TOP_LEVEL_CONTAINERS + BUCKET_INDEX_ROWS,
+            "a listed field is missing from the rows above"
+        );
 
-    // A count alone cannot see a name listed TWICE: a copy-paste that duplicates one row and
-    // drops another keeps `rows.len()` correct while the probe reads one container twice and a
-    // second one never. The row count above cannot distinguish that from a correct list, so it
-    // is ruled out separately here rather than assumed.
-    let mut listed: Vec<&str> = rows.iter().map(|(name, _)| *name).collect();
-    let listed_len = listed.len();
-    listed.sort_unstable();
-    listed.dedup();
-    assert_eq!(
-        listed.len(),
-        listed_len,
-        "a container is listed twice in the rows above, so some other one is listed not at all"
-    );
+        // A count alone cannot see a name listed TWICE: a copy-paste that duplicates one row and
+        // drops another keeps `rows.len()` correct while the probe reads one container twice and a
+        // second one never. The row count above cannot distinguish that from a correct list, so it
+        // is ruled out separately here rather than assumed.
+        let mut listed: Vec<&str> = rows.iter().map(|(name, _)| *name).collect();
+        let listed_len = listed.len();
+        listed.sort_unstable();
+        listed.dedup();
+        assert_eq!(
+            listed.len(),
+            listed_len,
+            "a container is listed twice in the rows above, so some other one is listed not at all"
+        );
 
-    println!();
-    println!("  {RECORDS} plain string writes, every container the shard owns:");
-    println!("  structure                        entries   per record");
-    let mut homes = 0;
-    let mut total = 0.0;
-    for (name, count) in &rows {
-        let per = *count as f64 / RECORDS as f64;
-        total += per;
-        if per > 0.01 {
-            homes += 1;
-            println!("  {name:32} {count:>7} {per:>12.2}   <-- holds every record");
-        } else if *count > 0 {
-            println!("  {name:32} {count:>7} {per:>12.4}", );
+        println!();
+        println!("  {RECORDS} plain string writes, every container the shard owns:");
+        println!("  structure                        entries   per record");
+        let mut homes = 0;
+        let mut total = 0.0;
+        for (name, count) in &rows {
+            let per = *count as f64 / RECORDS as f64;
+            total += per;
+            if per > 0.01 {
+                homes += 1;
+                println!("  {name:32} {count:>7} {per:>12.2}   <-- holds every record");
+            } else if *count > 0 {
+                println!("  {name:32} {count:>7} {per:>12.4}", );
+            }
         }
-    }
-    println!("  {:32} {:>7} {total:>12.2}", "counted, per record", "");
-    println!();
-    println!("  {homes} structures hold roughly one entry per record.");
-    println!("  Dropping the shard returns 963 B/record and one map entry costs 184, so a record");
-    println!("  paying for {homes} homes is the shape of that {:.1}x -- and the fix is to keep it in", 963.0 / 184.0);
-    println!("  fewer places rather than to shrink any one of them.");
-    println!();
-    println!("  ({TOP_LEVEL_CONTAINERS} of the {NAMED_FIELDS} ShardState fields this probe names are containers and all");
-    println!("   are listed, plus {BUCKET_INDEX_ROWS} rows expanded out of bucket_index; the other {NON_CONTAINER_FIELDS} are scalars.)");
+        println!("  {:32} {:>7} {total:>12.2}", "counted, per record", "");
+        println!();
+        println!("  {homes} structures hold roughly one entry per record.");
+        println!("  Dropping the shard returns 963 B/record and one map entry costs 184, so a record");
+        println!("  paying for {homes} homes is the shape of that {:.1}x -- and the fix is to keep it in", 963.0 / 184.0);
+        println!("  fewer places rather than to shrink any one of them.");
+        println!();
+        println!("  ({TOP_LEVEL_CONTAINERS} of the {NAMED_FIELDS} ShardState fields this probe names are containers and all");
+        println!("   are listed, plus {BUCKET_INDEX_ROWS} rows expanded out of bucket_index; the other {NON_CONTAINER_FIELDS} are scalars.)");
 
-    assert_eq!(shard.strings().len(), RECORDS, "every write should be in strings");
+        assert_eq!(shard.strings().len(), RECORDS, "every write should be in strings");
+    });
 }
 
 /// What a bounded routing-slot range would save a one-box node.
@@ -7765,13 +7817,11 @@ fn what_a_bucket_costs() {
         }
         let counts = probe.stop();
         let live = counts.alloc_bytes.saturating_sub(counts.free_bytes);
-        let buckets = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            shards
-                .get(&1)
+        let buckets = engine.shards.with_state(1, |shard| {
+            shard
                 .map(|shard| shard.bucket_index.bucket_map.len())
                 .unwrap_or(0)
-        };
+        });
         eprintln!(
             "  {records:>6} records -> {buckets:>6} buckets: {live:>12} live bytes, \
              {:>8.0} B per record, {:>8.0} B per bucket",
@@ -7930,7 +7980,7 @@ fn fingerprinting_does_not_scale_with_the_manifest_count() {
     );
     assert!(
         few_volume > 0 && many_volume > 0,
-        "the plan scanned no live pages, so this measures nothing: {few_volume} then {many_volume}",
+        "the plan scanned no live blocks, so this measures nothing: {few_volume} then {many_volume}",
     );
 
     // The 8-manifest shard also holds 4x the records, so its per-plan walk is legitimately
@@ -7992,7 +8042,7 @@ fn the_object_lifecycle_snapshot_walks_the_shard_once() {
         .sum();
     // Denominator: with no live blocks every walk count is 0 and the equality below would hold
     // for a shard that stored nothing.
-    assert!(live_blocks > 0, "fixture stored no live pages, so this measures nothing");
+    assert!(live_blocks > 0, "fixture stored no live blocks, so this measures nothing");
 
     crate::engine::reset_live_block_scan_entries();
     let report = engine.storage_object_lifecycle_snapshot(1);
@@ -8007,8 +8057,8 @@ fn the_object_lifecycle_snapshot_walks_the_shard_once() {
 
     assert_eq!(
         walked, live_blocks,
-        "storage_object_lifecycle_snapshot materialized {walked} live-page entries for a shard \
-holding {live_blocks} live pages -- that is {:.1} walks, and it should be exactly one. Its three \
+        "storage_object_lifecycle_snapshot materialized {walked} live-block entries for a shard \
+holding {live_blocks} live blocks -- that is {:.1} walks, and it should be exactly one. Its three \
 consumers (ownership validation, the lifecycle report, the per-slab ref counts) share one walk; \
 if a fourth consumer was added, give it the slice rather than its own scan.",
         walked as f64 / live_blocks as f64,
@@ -8078,11 +8128,11 @@ fn what_apply_storage_lifecycle_walks() {
     };
 
     let (baseline, live_blocks) = walks_for(all_on());
-    assert!(live_blocks > 0, "fixture stored no live pages");
+    assert!(live_blocks > 0, "fixture stored no live blocks");
     assert!(baseline > 0, "apply_storage_lifecycle walked nothing; this attributes nothing");
     eprintln!(
         "  [apply-lc] everything on                        {baseline:>8} entries = {:>5.1}x the shard \
-({live_blocks} live pages)",
+({live_blocks} live blocks)",
         baseline as f64 / live_blocks as f64,
     );
 
@@ -8134,9 +8184,13 @@ fn what_apply_storage_lifecycle_walks() {
 /// `collect_live_block_entries`, and this round makes two whole-shard passes that go around it:
 /// `rebuild_bucket_block_ownership` and `rebuild_bucket_first_index` both call
 /// `collect_model_live_block_entries` directly. The sharing work was real and the progression is
-/// real; the absolute numbers were 11.0x, 9.0x and 6.0x. The bound below now sits between 6 and
-/// 9, so losing any of that sharing still fails it. The per-site split is PRINTED above the
+/// real; the absolute numbers were 11.0x, 9.0x and 6.0x. The per-site split is PRINTED above the
 /// assertion, so the next person reading a moved bound sees which site moved it.
+///
+/// THE ROUND NO LONGER REBUILDS THE BUCKET INDEX, it updates the entry of each block it moved, so
+/// the whole-shard model walk the rebuild paid is gone: a round measures 3.0x (validation's listing
+/// and the two registration walks at the publish) and the bound sits just above it. Putting a
+/// rebuild back, or a second listing, moves the figure by a whole 1.0x and fails it.
 ///
 /// It is a BOUND and not an equality, unlike `the_object_lifecycle_snapshot_walks_the_shard_once`.
 /// That one owns every walk in its function and can name the exact number; this round also walks
@@ -8170,7 +8224,7 @@ fn a_compaction_round_shares_one_walk_across_its_live_block_consumers() {
         .iter()
         .map(|summary| summary.block_ref_count as u64)
         .sum();
-    assert!(live_blocks > 0, "fixture stored no live pages, so this measures nothing");
+    assert!(live_blocks > 0, "fixture stored no live blocks, so this measures nothing");
 
     crate::engine::reset_live_block_scan_entries();
     crate::engine::reset_live_block_scan_sites();
@@ -8178,7 +8232,7 @@ fn a_compaction_round_shares_one_walk_across_its_live_block_consumers() {
     let walked = crate::engine::live_block_scan_entries();
     let sites = crate::engine::live_block_scan_sites_snapshot();
     assert!(report.is_ok(), "compaction failed: {report:?}");
-    eprintln!("  [compaction] {walked} entries for {live_blocks} live pages, {} site(s)", sites.len());
+    eprintln!("  [compaction] {walked} entries for {live_blocks} live blocks, {} site(s)", sites.len());
     for (site, entries) in &sites {
         eprintln!("    {:>5.1}x  {site}", *entries as f64 / live_blocks as f64);
     }
@@ -8191,13 +8245,12 @@ fn a_compaction_round_shares_one_walk_across_its_live_block_consumers() {
 
     let multiple = walked as f64 / live_blocks as f64;
     assert!(
-        multiple <= 7.0,
+        multiple <= 3.5,
         "a compaction round walked {multiple:.1}x the shard ({walked} entries for {live_blocks} \
-live pages) from {} site(s). Its ownership validation, utility report, object lifecycle report \
+live blocks) from {} site(s). Its ownership validation, utility report, object lifecycle report \
 and object-manager report all share ONE `collect_live_page_entries`: 11.0x when each walked for \
-itself, 9.0x with three sharing, 6.0x with all four, the last two of the six being the bucket \
-ownership and first-index rebuilds. If a new preamble report needs the live-page set, pass it \
-the existing slice rather than calling `collect_live_page_entries` again -- the split printed \
+itself, 9.0x with three sharing, 3.0x now that the bucket index is updated in place rather than \
+rebuilt. If a new preamble report needs the live-block set, pass it the existing slice rather than calling `collect_live_page_entries` again -- the split printed \
 above names whichever site moved this.",
         sites.len(),
     );
@@ -8487,13 +8540,13 @@ fn the_cache_warmup_reads_blocks_after_the_shard_guard_drops() {
     let (shipped, shipped_warmed) = measured_cache_warmup(&shipped_engine);
 
     eprintln!(
-        "[cache warmup] under the guard: {} of {} page read(s) under the guard, \
-{control_warmed} page refs warmed",
+        "[cache warmup] under the guard: {} of {} block read(s) under the guard, \
+{control_warmed} block refs warmed",
         control.block_reads_under_guard, control.block_reads_total,
     );
     eprintln!(
-        "[cache warmup] shipped:         {} of {} page read(s) under the guard, \
-{shipped_warmed} page refs warmed",
+        "[cache warmup] shipped:         {} of {} block read(s) under the guard, \
+{shipped_warmed} block refs warmed",
         shipped.block_reads_under_guard, shipped.block_reads_total,
     );
 
@@ -8501,30 +8554,30 @@ fn the_cache_warmup_reads_blocks_after_the_shard_guard_drops() {
     // cached, satisfies "no read under the guard" by never reaching a read.
     assert!(
         control_warmed > 0 && shipped_warmed > 0,
-        "an arm warmed no page refs ({control_warmed} / {shipped_warmed}), so the loop below the \
+        "an arm warmed no block refs ({control_warmed} / {shipped_warmed}), so the loop below the \
 guard never ran and nothing here is measuring the warm-up",
     );
     assert_eq!(
         control_warmed, shipped_warmed,
-        "the arms must warm the same pages for their read counts to be comparable",
+        "the arms must warm the same blocks for their read counts to be comparable",
     );
     assert!(
         control.block_reads_total > 0 && shipped.block_reads_total > 0,
-        "an arm read no pages off the block store at all ({} / {}), so the fixture was already \
+        "an arm read no blocks off the block store at all ({} / {}), so the fixture was already \
 cached and neither arm is a subject for the claim below",
         control.block_reads_total,
         shipped.block_reads_total,
     );
     assert_eq!(
         control.block_reads_total, shipped.block_reads_total,
-        "the arms read a different number of pages ({} vs {}), so the counts are not comparable",
+        "the arms read a different number of blocks ({} vs {}), so the counts are not comparable",
         control.block_reads_total, shipped.block_reads_total,
     );
 
     // POSITIVE CONTROL: the counter can see a read inside the region, because here is one.
     assert_eq!(
         control.block_reads_under_guard, control.block_reads_total,
-        "the control arm reads every page inside the guarded region and the counter saw {} of \
+        "the control arm reads every block inside the guarded region and the counter saw {} of \
 {}. The measurement is broken, not the code under it: the assertion below would pass against an \
 engine that had stopped counting entirely",
         control.block_reads_under_guard, control.block_reads_total,
@@ -8533,7 +8586,7 @@ engine that had stopped counting entirely",
     // THE ASSERTION THE REGION CHANGE MADE.
     assert_eq!(
         shipped.block_reads_under_guard, 0,
-        "the cache warm-up read {} of {} pages off the block store while still holding the \
+        "the cache warm-up read {} of {} blocks off the block store while still holding the \
 shard-table read guard. A read guard excludes every writer, so a warm of the whole shard stops \
 all writes on it for the length of the I/O -- and the warm-up has no per-round budget, so that \
 length grows with the store. Collect the addresses under the guard, drop it, then read: \
@@ -8591,7 +8644,7 @@ fn the_compaction_flush_stays_inside_its_write_guard() {
     let counts = crate::engine::index_encode_counts();
 
     eprintln!(
-        "[compaction flush] {} encode(s) / {} bytes under the guard, {} / {} total, {} page refs \
+        "[compaction flush] {} encode(s) / {} bytes under the guard, {} / {} total, {} block refs \
 rewritten",
         counts.encodes_under_guard,
         counts.encode_bytes_under_guard,
@@ -8661,93 +8714,93 @@ fn what_the_compaction_preamble_walks() {
         .iter()
         .map(|summary| summary.block_ref_count as u64)
         .sum();
-    assert!(live_blocks > 0, "fixture stored no live pages");
+    assert!(live_blocks > 0, "fixture stored no live blocks");
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 is loaded");
 
-    let mut total = 0u64;
-    let mut report = |label: &str, walked: u64| {
-        eprintln!(
-            "  [preamble] {label:<38} {walked:>8} entries = {:>5.1}x the shard",
-            walked as f64 / live_blocks as f64,
+        let mut total = 0u64;
+        let mut report = |label: &str, walked: u64| {
+            eprintln!(
+                "  [preamble] {label:<38} {walked:>8} entries = {:>5.1}x the shard",
+                walked as f64 / live_blocks as f64,
+            );
+        };
+
+        crate::engine::reset_live_block_scan_entries();
+        let _ = engine.validate_shard_block_ownership(1, shard);
+        let walked = crate::engine::live_block_scan_entries();
+        total += walked;
+        report("validate_shard_block_ownership", walked);
+
+        crate::engine::reset_live_block_scan_entries();
+        let _ = crate::engine::collect_live_block_slab_ids(shard);
+        let walked = crate::engine::live_block_scan_entries();
+        total += walked;
+        report("collect_live_block_slab_ids", walked);
+
+        crate::engine::reset_live_block_scan_entries();
+        let _ = crate::engine::compaction::compaction_utility_report(&engine.block_store, shard);
+        let walked = crate::engine::live_block_scan_entries();
+        total += walked;
+        report("compaction_utility_report", walked);
+
+        crate::engine::reset_live_block_scan_entries();
+        let _ = crate::engine::storage_reporting::storage_object_lifecycle_report(1, shard);
+        let walked = crate::engine::live_block_scan_entries();
+        total += walked;
+        report("storage_object_lifecycle_report", walked);
+
+        crate::engine::reset_live_block_scan_entries();
+        let _ = crate::engine::compaction::compaction_model_layout_reports(&engine.block_store, shard);
+        let walked = crate::engine::live_block_scan_entries();
+        total += walked;
+        report("compaction_model_layout_reports", walked);
+
+        crate::engine::reset_live_block_scan_entries();
+        let _ = crate::engine::storage_reporting::object_manager_runtime_report(1, shard, 0, u32::MAX);
+        let walked = crate::engine::live_block_scan_entries();
+        total += walked;
+        report("object_manager_runtime_report", walked);
+
+        // Split that 2.0x between its two callees rather than inferring which one walks. It calls
+        // exactly these two, and `object_manager::runtime_report` iterates `bucket_index.bucket_map`
+        // directly rather than the live-block set -- so it SHOULD contribute nothing here, and if it
+        // does the assumption is wrong. These two rows are not added to the total above; they are a
+        // breakdown OF it.
+        crate::engine::reset_live_block_scan_entries();
+        let _ = crate::engine::storage_reporting::bucket_object_block_ownership_report(
+            1, shard, 0, u32::MAX,
         );
-    };
+        report(
+            "  of which: bucket_object_block_ownership",
+            crate::engine::live_block_scan_entries(),
+        );
 
-    crate::engine::reset_live_block_scan_entries();
-    let _ = engine.validate_shard_block_ownership(1, shard);
-    let walked = crate::engine::live_block_scan_entries();
-    total += walked;
-    report("validate_shard_block_ownership", walked);
+        crate::engine::reset_live_block_scan_entries();
+        let _ = crate::engine::object_manager::runtime_report(shard);
+        report(
+            "  of which: object_manager::runtime_report",
+            crate::engine::live_block_scan_entries(),
+        );
 
-    crate::engine::reset_live_block_scan_entries();
-    let _ = crate::engine::collect_live_block_slab_ids(shard);
-    let walked = crate::engine::live_block_scan_entries();
-    total += walked;
-    report("collect_live_block_slab_ids", walked);
+        eprintln!(
+            "  [preamble] {:<38} {total:>8} entries = {:>5.1}x the shard ({live_blocks} live blocks)",
+            "SUM OF STANDALONE CALLS",
+            total as f64 / live_blocks as f64,
+        );
+        assert!(total > 0, "the preamble walked nothing; this attributes nothing");
 
-    crate::engine::reset_live_block_scan_entries();
-    let _ = crate::engine::compaction::compaction_utility_report(&engine.block_store, shard);
-    let walked = crate::engine::live_block_scan_entries();
-    total += walked;
-    report("compaction_utility_report", walked);
-
-    crate::engine::reset_live_block_scan_entries();
-    let _ = crate::engine::storage_reporting::storage_object_lifecycle_report(1, shard);
-    let walked = crate::engine::live_block_scan_entries();
-    total += walked;
-    report("storage_object_lifecycle_report", walked);
-
-    crate::engine::reset_live_block_scan_entries();
-    let _ = crate::engine::compaction::compaction_model_layout_reports(&engine.block_store, shard);
-    let walked = crate::engine::live_block_scan_entries();
-    total += walked;
-    report("compaction_model_layout_reports", walked);
-
-    crate::engine::reset_live_block_scan_entries();
-    let _ = crate::engine::storage_reporting::object_manager_runtime_report(1, shard, 0, u32::MAX);
-    let walked = crate::engine::live_block_scan_entries();
-    total += walked;
-    report("object_manager_runtime_report", walked);
-
-    // Split that 2.0x between its two callees rather than inferring which one walks. It calls
-    // exactly these two, and `object_manager::runtime_report` iterates `bucket_index.bucket_map`
-    // directly rather than the live-block set -- so it SHOULD contribute nothing here, and if it
-    // does the assumption is wrong. These two rows are not added to the total above; they are a
-    // breakdown OF it.
-    crate::engine::reset_live_block_scan_entries();
-    let _ = crate::engine::storage_reporting::bucket_object_block_ownership_report(
-        1, shard, 0, u32::MAX,
-    );
-    report(
-        "  of which: bucket_object_page_ownership",
-        crate::engine::live_block_scan_entries(),
-    );
-
-    crate::engine::reset_live_block_scan_entries();
-    let _ = crate::engine::object_manager::runtime_report(shard);
-    report(
-        "  of which: object_manager::runtime_report",
-        crate::engine::live_block_scan_entries(),
-    );
-
-    eprintln!(
-        "  [preamble] {:<38} {total:>8} entries = {:>5.1}x the shard ({live_blocks} live pages)",
-        "SUM OF STANDALONE CALLS",
-        total as f64 / live_blocks as f64,
-    );
-    assert!(total > 0, "the preamble walked nothing; this attributes nothing");
-
-    // THE NUMBER A HOIST ACTUALLY MOVES.
-    //
-    // The rows above call each report on its own, and each one walks for itself by design -- the
-    // `_from_entries` refactors keep a standalone wrapper precisely so callers with nothing to
-    // share are unaffected. So those rows do NOT change when the preamble starts sharing a walk,
-    // and reading them for that would show a fix doing nothing.
-    //
-    // What changes is the real call, where the sharing happens. Measured last because it takes the
-    // shard WRITE lock and mutates.
-    drop(shards);
+        // THE NUMBER A HOIST ACTUALLY MOVES.
+        //
+        // The rows above call each report on its own, and each one walks for itself by design -- the
+        // `_from_entries` refactors keep a standalone wrapper precisely so callers with nothing to
+        // share are unaffected. So those rows do NOT change when the preamble starts sharing a walk,
+        // and reading them for that would show a fix doing nothing.
+        //
+        // What changes is the real call, where the sharing happens. Measured last because it takes the
+        // shard WRITE lock and mutates.
+    });
     crate::engine::reset_live_block_scan_entries();
     let compaction = engine.compact_shard_blocks_with_budgets(1, u64::MAX, usize::MAX);
     let walked = crate::engine::live_block_scan_entries();
@@ -8983,7 +9036,11 @@ before the dump.",
 #[test]
 fn one_call_walks_the_live_blocks_a_known_number_of_times() {
     const RECORDS: usize = 1_000;
-    const EXPECTED_MULTIPLE: u64 = 6;
+    // 6 -> 5: the plan's summaries and digests come off one listing (`a_plan_lists_the_shards_blocks_once`).
+    // 5 -> 4: the dump manifest's bucket summaries come off the capture's listing
+    // (`a_dump_manifest_lists_the_shard_once`).
+    // 4 -> 3: the object lifecycle and the four samples share one listing (`an_apply_lists_the_shard_once_for_its_report`).
+    const EXPECTED_MULTIPLE: u64 = 3;
 
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
@@ -9010,7 +9067,7 @@ fn one_call_walks_the_live_blocks_a_known_number_of_times() {
         .map(|summary| summary.block_ref_count as u64)
         .sum();
     // Denominator: with no live blocks every walk materializes nothing and any multiple holds.
-    assert!(live_blocks > 0, "fixture stored no live pages, so this measures nothing");
+    assert!(live_blocks > 0, "fixture stored no live blocks, so this measures nothing");
 
     crate::engine::reset_live_block_scan_entries();
     crate::engine::reset_live_block_scan_sites();
@@ -9035,8 +9092,8 @@ fn one_call_walks_the_live_blocks_a_known_number_of_times() {
             })
             .collect::<String>();
         panic!(
-            "one `apply_storage_lifecycle` walked the live pages {multiple}x, expected \
-{EXPECTED_MULTIPLE}x ({walked} entries for {live_blocks} live pages). Per site:{breakdown}\n  Higher means a new walk was added -- pass it the slice the call already has. Lower means one was \
+            "one `apply_storage_lifecycle` walked the live blocks {multiple}x, expected \
+{EXPECTED_MULTIPLE}x ({walked} entries for {live_blocks} live blocks). Per site:{breakdown}\n  Higher means a new walk was added -- pass it the slice the call already has. Lower means one was \
 removed -- lower EXPECTED_MULTIPLE and name it in the commit. Three of the seven are irreducible \
 and the doc above says why; do not file the constant down without reading it."
         );
@@ -9085,7 +9142,7 @@ fn who_walks_the_shard() {
         .iter()
         .map(|summary| summary.block_ref_count as u64)
         .sum();
-    assert!(live_blocks > 0, "fixture stored no live pages");
+    assert!(live_blocks > 0, "fixture stored no live blocks");
 
     crate::engine::reset_live_block_scan_entries();
     crate::engine::reset_live_block_scan_sites();
@@ -9106,7 +9163,7 @@ fn who_walks_the_shard() {
     );
 
     eprintln!(
-        "  [who] apply_storage_lifecycle -> {total} entries = {:>4.1}x the shard ({live_blocks} live pages)",
+        "  [who] apply_storage_lifecycle -> {total} entries = {:>4.1}x the shard ({live_blocks} live blocks)",
         total as f64 / live_blocks as f64,
     );
     let mut rows: Vec<(&String, &u64)> = sites.iter().collect();
@@ -9172,7 +9229,7 @@ fn what_each_plan_call_walks() {
         .iter()
         .map(|summary| summary.block_ref_count as u64)
         .sum();
-    assert!(live_blocks > 0, "fixture stored no live pages");
+    assert!(live_blocks > 0, "fixture stored no live blocks");
 
     let lifecycle_request = || crate::engine::reports::StorageLifecycleRequest {
         shard_id: 1,
@@ -9325,7 +9382,7 @@ fn what_each_plan_call_walks() {
         });
     });
 
-    eprintln!("  [per-call] shard holds {live_blocks} live pages");
+    eprintln!("  [per-call] shard holds {live_blocks} live blocks");
 }
 
 ///   cargo test --features alloc-probe -p temporalstore-rust --lib what_a_bounded_bucket_range_saves -- --ignored --nocapture --test-threads=1
@@ -9368,12 +9425,13 @@ fn what_a_bounded_bucket_range_saves() {
         let counts = probe.stop();
         let live = counts.alloc_bytes.saturating_sub(counts.free_bytes);
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
-        let buckets = &shard.bucket_index.bucket_map;
-        let objects: usize = buckets.values().map(|b| b.object_index.object_count()).sum();
-        let blocks: usize = buckets.values().map(|b| b.block_index.len()).sum();
-        (buckets.len(), shard.bucket_recency.len(), objects, blocks, live)
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("loaded shard");
+            let buckets = &shard.bucket_index.bucket_map;
+            let objects: usize = buckets.values().map(|b| b.object_index.object_count()).sum();
+            let blocks: usize = buckets.values().map(|b| b.block_index.len()).sum();
+            (buckets.len(), shard.bucket_recency.len(), objects, blocks, live)
+        })
     };
 
     let (wide_buckets, wide_recency, wide_objects, wide_blocks, wide_live) = run(u32::MAX);
@@ -9386,7 +9444,7 @@ fn what_a_bounded_bucket_range_saves() {
     println!("  slot map          {wide_buckets:>13} {narrow_buckets:>12}");
     println!("  slot recency      {wide_recency:>13} {narrow_recency:>12}");
     println!("  object index      {wide_objects:>13} {narrow_objects:>12}");
-    println!("  page index        {wide_blocks:>13} {narrow_blocks:>12}");
+    println!("  block index        {wide_blocks:>13} {narrow_blocks:>12}");
     println!();
     println!("  live memory       {:>11.0} B {:>10.0} B  per record",
              per(wide_live), per(narrow_live));
@@ -9394,7 +9452,7 @@ fn what_a_bounded_bucket_range_saves() {
              per(wide_live) - per(narrow_live),
              100.0 * (per(wide_live) - per(narrow_live)) / per(wide_live));
     println!();
-    println!("  The object and page indexes still hold one entry per record either way -- an");
+    println!("  The object and block indexes still hold one entry per record either way -- an");
     println!("  object has to be findable. What collapses is the PER-SLOT overhead: one slot");
     println!("  node per record becomes one per 1024 records, and slot recency with it.");
 
@@ -9541,75 +9599,76 @@ fn what_each_home_costs() {
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
 
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&1).expect("loaded shard");
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.expect("loaded shard");
 
-    // Captures nothing, so it does not fight the closures below for the shard borrow.
-    let freed_by = |f: &mut dyn FnMut()| -> f64 {
-        let probe = crate::alloc_probe::Probe::start();
-        f();
-        let counts = probe.stop();
-        counts.free_bytes.saturating_sub(counts.alloc_bytes) as f64 / RECORDS as f64
-    };
+        // Captures nothing, so it does not fight the closures below for the shard borrow.
+        let freed_by = |f: &mut dyn FnMut()| -> f64 {
+            let probe = crate::alloc_probe::Probe::start();
+            f();
+            let counts = probe.stop();
+            counts.free_bytes.saturating_sub(counts.alloc_bytes) as f64 / RECORDS as f64
+        };
 
-    // Least entangled first: these own nothing the others need.
-    let mut freed_rows: Vec<(&str, f64)> = Vec::new();
-    let per = freed_by(&mut || shard.bucket_recency.clear());
-    freed_rows.push(("bucket_recency", per));
-    let per = freed_by(&mut || shard.dirty_objects.clear());
-    freed_rows.push(("dirty_objects", per));
-    let per = freed_by(&mut || shard.bucket_index.object_block_lookup.clear());
-    freed_rows.push(("bucket_index.object_page_lookup", per));
-    let per = freed_by(&mut || {
-        for bucket in shard.bucket_index.bucket_map.values_mut() {
-            bucket.object_index.clear();
+        // Least entangled first: these own nothing the others need.
+        let mut freed_rows: Vec<(&str, f64)> = Vec::new();
+        let per = freed_by(&mut || shard.bucket_recency.clear());
+        freed_rows.push(("bucket_recency", per));
+        let per = freed_by(&mut || shard.dirty_objects.clear());
+        freed_rows.push(("dirty_objects", per));
+        let per = freed_by(&mut || shard.bucket_index.object_block_lookup.clear());
+        freed_rows.push(("bucket_index.object_block_lookup", per));
+        let per = freed_by(&mut || {
+            for bucket in shard.bucket_index.bucket_map.values_mut() {
+                bucket.object_index.clear();
+            }
+        });
+        freed_rows.push(("bucket_map .object_index", per));
+        let per = freed_by(&mut || shard.bucket_index.bucket_map.clear());
+        freed_rows.push(("bucket_map (the rest)", per));
+        let per = freed_by(&mut || shard.strings_mut().clear());
+        freed_rows.push(("strings", per));
+
+        println!();
+        println!("  {RECORDS} records, each home freed in turn");
+        println!("  home                              freed B/record");
+        let mut total = 0.0;
+        for (label, per) in &freed_rows {
+            total += per;
+            println!("  {label:34} {per:>10.0}");
         }
+        println!("  ----------------------------------------------");
+        println!("  {:34} {total:>10.0}", "accounted for");
+        println!("  {:34} {:>10}", "the shard holds (measured separately)", 963);
+        println!();
+        println!("  Two things keep the rows below the total, and neither is an error:");
+        println!("   - `clear()` drops entries but KEEPS the table, by design, so a row is credited");
+        println!("     with its entries and not with its capacity. The shortfall above is mostly");
+        println!("     retained tables.");
+        println!("   - a row reading 0 can be correct rather than broken: a HashMap<u32, u64> has no");
+        println!("     per-entry heap at all, and ObjectIndex is inline while a slot holds one object.");
+        println!();
+        println!("  Order is fixed and matters: a structure that owns its keys frees them, so an");
+        println!("  earlier row is credited with anything a later row merely borrowed. The block index");
+        println!("  is not freed separately because it goes with the slot map it lives in -- which is");
+        println!("  why the slot map is the largest row and why bounding the slot range only recovers");
+        println!("  the per-slot part of it, not the per-object part.");
+
+        assert!(total > 0.0, "measured nothing");
     });
-    freed_rows.push(("bucket_map .object_index", per));
-    let per = freed_by(&mut || shard.bucket_index.bucket_map.clear());
-    freed_rows.push(("bucket_map (the rest)", per));
-    let per = freed_by(&mut || shard.strings_mut().clear());
-    freed_rows.push(("strings", per));
-
-    println!();
-    println!("  {RECORDS} records, each home freed in turn");
-    println!("  home                              freed B/record");
-    let mut total = 0.0;
-    for (label, per) in &freed_rows {
-        total += per;
-        println!("  {label:34} {per:>10.0}");
-    }
-    println!("  ----------------------------------------------");
-    println!("  {:34} {total:>10.0}", "accounted for");
-    println!("  {:34} {:>10}", "the shard holds (measured separately)", 963);
-    println!();
-    println!("  Two things keep the rows below the total, and neither is an error:");
-    println!("   - `clear()` drops entries but KEEPS the table, by design, so a row is credited");
-    println!("     with its entries and not with its capacity. The shortfall above is mostly");
-    println!("     retained tables.");
-    println!("   - a row reading 0 can be correct rather than broken: a HashMap<u32, u64> has no");
-    println!("     per-entry heap at all, and ObjectIndex is inline while a slot holds one object.");
-    println!();
-    println!("  Order is fixed and matters: a structure that owns its keys frees them, so an");
-    println!("  earlier row is credited with anything a later row merely borrowed. The page index");
-    println!("  is not freed separately because it goes with the slot map it lives in -- which is");
-    println!("  why the slot map is the largest row and why bounding the slot range only recovers");
-    println!("  the per-slot part of it, not the per-object part.");
-
-    assert!(total > 0.0, "measured nothing");
 }
 
-// `would_an_inline_component_pay` WAS HERE, AND THE QUESTION IT HELD OPEN IS ANSWERED.
+// `would_an_inline_element_name_pay` WAS HERE, AND THE QUESTION IT HELD OPEN IS ANSWERED.
 //
-// It asked whether specialising `ObjectBlockRefs::by_component` for the one-component case would
+// It asked whether specialising `ObjectBlockRefs::by_element_name` for the one-element-name case would
 // pay -- an inline `One`/`Many` enum in place of the outer `Vec`, mirroring what `BlockRefs`
 // already did for the inner list. It was deliberately left undone pending a measurement, because
 // inline was 56 bytes against a `Vec` header's 24 and the byte comparison alone was a wash, so it
-// measured both halves: how many components an object really has, and what the two shapes cost in
+// measured both halves: how many element names an object really has, and what the two shapes cost in
 // allocations as well as bytes.
 //
 // IT WAS DONE, AND THEN SUPERSEDED BY A STRONGER RESULT. The specialisation shipped --
-// `ComponentList` was exactly that enum -- and it is now deleted along with `ComponentBlocks` and
+// `ElementNameList` was exactly that enum -- and it is now deleted along with `ElementNameBlocks` and
 // `ObjectBlockRefs`, because the thing the list was holding was a caller-supplied element name and
 // there is no longer a name to hold. An object maps straight to its `BlockRefs`. Removing the
 // level beats inlining it, so there is no comparison left to run.
@@ -9618,7 +9677,7 @@ fn what_each_home_costs() {
 // 238 B/record (`what_each_home_costs`), second only to the slot map, and unlike the slot map it
 // did not shrink when the slot range was bounded because it is keyed per object either way. That
 // per-object cost is now 24 bytes of `BlockRefs` where it was 40 of `ObjectBlockRefs` over 40 of
-// `ComponentList` over 40 of `ComponentBlocks`.
+// `ElementNameList` over 40 of `ElementNameBlocks`.
 //
 // It would not have reported any of this itself. Its sole assertion was `objects > 0` after 20,000
 // writes whose responses were already checked one by one, so it could not fail; and it carried
@@ -10036,7 +10095,7 @@ fn a_bounded_compaction_round_resumes_instead_of_rolling_again() {
     );
     assert!(
         relocated >= KEYS as usize,
-        "the rounds together must move at least every key's page, moved {relocated}"
+        "the rounds together must move at least every key's block, moved {relocated}"
     );
 
     // The control: with the real budget a compaction finishes in one round, leaving nothing
@@ -10081,24 +10140,22 @@ fn emptied_buckets_are_dropped_without_walking_the_map() {
         });
         assert!(r.status.ok, "write: {:?}", r.status);
     }
-    let before = {
-        let shards = engine.shards.read().expect("lock");
-        shards.get(&1).expect("shard").bucket_index.bucket_map.len()
-    };
+    let before = engine.shards.with_state(1, |shard| {
+        shard.expect("shard").bucket_index.bucket_map.len()
+    });
     for index in 0..200u64 {
         let r = engine.execute(ExecuteRequest {
             shard_id: 1, command: Command::StringDelete { key: format!("drop-{index}") } });
         assert!(r.status.ok, "delete: {:?}", r.status);
     }
-    let (after, empties) = {
-        let shards = engine.shards.read().expect("lock");
-        let map = &shards.get(&1).expect("shard").bucket_index.bucket_map;
+    let (after, empties) = engine.shards.with_state(1, |shard| {
+        let map = &shard.expect("shard").bucket_index.bucket_map;
         let empties = map
             .values()
             .filter(|b| b.block_index.is_empty() && b.object_index.is_empty())
             .count();
         (map.len(), empties)
-    };
+    });
     println!();
     println!("  buckets after 200 writes: {before}, after deleting all: {after} ({empties} empty)");
     assert!(before > 0, "the writes should have created buckets");
@@ -10128,7 +10185,7 @@ fn emptied_buckets_are_dropped_without_walking_the_map() {
                     actor_hash: 42, status: 1, valid_until_ms: 0, confidence: 1.0,
                     importance: 1.0, text: "body".to_string(),
                     source_ref: format!("msg-{nid}"), related_node_hashes: Vec::new(),
-                    compact_attrs: Vec::new(), vector: Vec::new(),
+                    compact_attrs: Vec::new(), vector: Vec::new(), embedding_model_hash: 0,
                 }),
             },
             Command::ContextWriteIndexRef {
@@ -10226,21 +10283,22 @@ fn the_two_expiry_indexes_agree() {
         });
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    // The denominator: an empty index agrees with an empty index, and proves nothing.
-    assert!(
-        !shard.expires_at_ms().is_empty(),
-        "no deadlines survived the workload, so agreement here is vacuous"
-    );
-    assert_eq!(
-        crate::engine::expiry_index_disagreements(shard),
-        0,
-        "the key-ordered and deadline-ordered expiry indexes disagree: {} deadlines vs {} ordered \
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 is loaded");
+        // The denominator: an empty index agrees with an empty index, and proves nothing.
+        assert!(
+            !shard.expires_at_ms().is_empty(),
+            "no deadlines survived the workload, so agreement here is vacuous"
+        );
+        assert_eq!(
+            crate::engine::expiry_index_disagreements(shard),
+            0,
+            "the key-ordered and deadline-ordered expiry indexes disagree: {} deadlines vs {} ordered \
          entries -- a write path is bypassing set_expiry/clear_expiry",
-        shard.expires_at_ms().len(),
-        shard.expiry_by_deadline.len(),
-    );
+            shard.expires_at_ms().len(),
+            shard.expiry_by_deadline.len(),
+        );
+    });
 }
 
 /// A cycle request with every stage OFF except prepare.
@@ -10282,7 +10340,8 @@ fn shard_with_a_full_data_slab(
     let mut written = 0usize;
     while !engine
         .block_store()
-        .needs_slab_preparation_with_target(target)
+        .owned_slab_position_for_test(1)
+        .is_some_and(|(_, offset)| offset >= target)
     {
         let response = engine.execute(ExecuteRequest {
             shard_id: 1,
@@ -10327,7 +10386,8 @@ fn the_prepare_stage_rolls_the_next_data_slab() {
     assert!(
         engine
             .block_store()
-            .needs_slab_preparation_with_target(TARGET),
+            .owned_slab_position_for_test(1)
+            .is_some_and(|(_, offset)| offset >= TARGET),
         "the fixture did not fill a slab to the target, so prepare has nothing to do",
     );
 
@@ -10354,7 +10414,8 @@ fn the_prepare_stage_rolls_the_next_data_slab() {
     assert!(
         !engine
             .block_store()
-            .needs_slab_preparation_with_target(TARGET),
+            .owned_slab_position_for_test(1)
+            .is_some_and(|(_, offset)| offset >= TARGET),
         "the active slab is still at target after prepare ran",
     );
 
@@ -10445,7 +10506,8 @@ fn a_disabled_or_dry_run_prepare_stage_rolls_nothing() {
     assert!(
         engine
             .block_store()
-            .needs_slab_preparation_with_target(TARGET),
+            .owned_slab_position_for_test(1)
+            .is_some_and(|(_, offset)| offset >= TARGET),
         "the fixture did not fill a slab, so neither arm below is refusing anything",
     );
 
@@ -10511,8 +10573,10 @@ fn a_disabled_or_dry_run_prepare_stage_rolls_nothing() {
 /// O(slabs), so the walk is not shared or deferred -- it is not performed. It fell on BOTH halves
 /// because that report is taken whether or not the round has work, which is exactly why the idle
 /// half is measured separately.
-const EXPECTED_IDLE_MULTIPLE: u64 = 2;
-const EXPECTED_DIRTY_MULTIPLE: u64 = 6;
+// 2 -> 1: the idle round's apply lists the shard once for its object lifecycle and samples (`an_apply_lists_the_shard_once_for_its_report`).
+const EXPECTED_IDLE_MULTIPLE: u64 = 1;
+// 6 -> 5 -> 4 -> 3 for the same reasons as `EXPECTED_MULTIPLE` in `one_call_walks_the_live_blocks_a_known_number_of_times`.
+const EXPECTED_DIRTY_MULTIPLE: u64 = 3;
 
 /// What one round walked, at one corpus size.
 struct RoundWalkMeasurement {
@@ -10547,7 +10611,7 @@ fn an_idle_round_does_not_walk_the_live_blocks_to_populate_a_report() {
 
     for measurement in [&small, &large] {
         eprintln!(
-            "{} records ({} live pages): idle {}x, one dirty bucket {}x",
+            "{} records ({} live blocks): idle {}x, one dirty bucket {}x",
             measurement.records,
             measurement.live_blocks,
             measurement.idle_multiple,
@@ -10559,8 +10623,8 @@ fn an_idle_round_does_not_walk_the_live_blocks_to_populate_a_report() {
     for measurement in [&small, &large] {
         assert_eq!(
             measurement.idle_multiple, EXPECTED_IDLE_MULTIPLE,
-            "{} records, IDLE round: walked the live pages {}x, expected {EXPECTED_IDLE_MULTIPLE}x \
-({} live pages). Per site:{}\n  An idle round must not walk the shard to fill a report field. \
+            "{} records, IDLE round: walked the live blocks {}x, expected {EXPECTED_IDLE_MULTIPLE}x \
+({} live blocks). Per site:{}\n  An idle round must not walk the shard to fill a report field. \
 Higher means a walk came back; lower means one more was removed -- lower the constant and name it.",
             measurement.records,
             measurement.idle_multiple,
@@ -10571,8 +10635,8 @@ Higher means a walk came back; lower means one more was removed -- lower the con
     for measurement in [&small, &large] {
         assert_eq!(
             measurement.dirty_multiple, EXPECTED_DIRTY_MULTIPLE,
-            "{} records, ONE DIRTY BUCKET: walked the live pages {}x, expected \
-{EXPECTED_DIRTY_MULTIPLE}x ({} live pages). Per site:{}\n  A round with work must still take its \
+            "{} records, ONE DIRTY BUCKET: walked the live blocks {}x, expected \
+{EXPECTED_DIRTY_MULTIPLE}x ({} live blocks). Per site:{}\n  A round with work must still take its \
 walks. If this fell to the idle number, the conditional is firing when it must not, and a plan \
 that did not look is being reported as a plan that found nothing.",
             measurement.records,
@@ -10658,7 +10722,7 @@ taken on a shard that still has work to do. Nothing below is evidence until this
         .sum();
     assert!(
         live_blocks > 0,
-        "{records} records: the shard holds no live pages, so every walk materialises nothing and \
+        "{records} records: the shard holds no live blocks, so every walk materialises nothing and \
 any walk count holds vacuously"
     );
     let dirty_now: u64 = summaries
@@ -10789,7 +10853,7 @@ fn a_compaction_round_that_fails_partway_keeps_its_resume_anchor() {
         .sum();
     assert!(
         live_blocks > RELOCATIONS_BEFORE_FAILURE,
-        "fixture holds {live_blocks} live page refs, which is not more than the \
+        "fixture holds {live_blocks} live block refs, which is not more than the \
          {RELOCATIONS_BEFORE_FAILURE} relocations the round is told to survive -- the round \
          would not fail PARTWAY and this test would prove nothing",
     );
@@ -10863,7 +10927,7 @@ fn a_compaction_round_that_fails_partway_keeps_its_resume_anchor() {
     assert_eq!(
         second_round.rewritten_block_refs,
         live_blocks - RELOCATIONS_BEFORE_FAILURE,
-        "round two relocated {} of {live_blocks} live page refs; resuming should have moved only \
+        "round two relocated {} of {live_blocks} live block refs; resuming should have moved only \
          the {} round one never reached, and re-moving all {live_blocks} means it rolled fresh",
         second_round.rewritten_block_refs,
         live_blocks - RELOCATIONS_BEFORE_FAILURE,
@@ -10879,5 +10943,129 @@ fn a_compaction_round_that_fails_partway_keeps_its_resume_anchor() {
             .get(&1)
             .is_none(),
         "a round that finished its work must close, so the next round rolls a fresh slab",
+    );
+}
+
+/// AN UNREADABLE BLOCK STOPS ITSELF, NOT THE BLOCKS BEHIND IT.
+///
+/// One read in the middle of the walk fails and every other read succeeds. The round must still
+/// FAIL -- an incomplete round stays loud and commits its partial index -- but it must have walked
+/// past the bad block first. Blocks already moved are skipped by the next round, so a round that
+/// stopped AT the bad block would arrive at it first again and never reach anything after it.
+///
+/// Two numbers, asserted separately: the failed round's message names the one block it left, and the
+/// round after it moves exactly that one block and nothing else. A round that stopped at the bad
+/// block would leave every block behind it, so the second round would move all of those too.
+#[test]
+fn a_round_walks_past_one_unreadable_block_and_still_fails() {
+    const RECORDS: usize = 32;
+    const UNREADABLE_READ: usize = 2;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    for index in 0..RECORDS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: format!("unreadable-{index:04}"),
+                value: vec![b'v'; 64],
+            },
+        });
+        assert!(response.status.ok, "write {index}: {:?}", response.status);
+    }
+    let live_blocks: usize = engine
+        .bucket_storage_summaries(1)
+        .iter()
+        .map(|summary| summary.block_ref_count as usize)
+        .sum();
+    assert!(
+        live_blocks > UNREADABLE_READ + 1,
+        "{live_blocks} live block refs leaves nothing behind the unreadable one"
+    );
+
+    crate::engine::compaction::fail_only_compaction_block_read_at_for_test(Some(UNREADABLE_READ));
+    let first_round = engine.compact_shard_blocks_with_budgets(1, u64::MAX, usize::MAX);
+    crate::engine::compaction::fail_only_compaction_block_read_at_for_test(None);
+    let failure = first_round.expect_err("a round that left a block unread must not report success");
+    assert_eq!(failure.code, "block_compaction_failed", "{failure:?}");
+    assert!(
+        failure.message.contains("1 block(s)"),
+        "the failure should name the one block it left: {failure:?}"
+    );
+
+    let second_round = engine
+        .compact_shard_blocks_with_budgets(1, u64::MAX, usize::MAX)
+        .expect("round two reads every block");
+    assert_eq!(
+        second_round.rewritten_block_refs, 1,
+        "round two moved {} blocks; the failed round should have moved all but the one it could \
+         not read ({live_blocks} live), and moving more means it stopped at the bad block",
+        second_round.rewritten_block_refs,
+    );
+}
+
+/// A dump that fails is counted, and a dump that succeeds is not.
+///
+/// `apply_storage_lifecycle` consumes a dump error and leaves the buckets dirty for the next round,
+/// which is safe and was silent: nothing recorded that a dump had been attempted and refused, so a
+/// persistent failure looked like a shard with nothing to do. The failing dump here names a shard
+/// this engine never loaded, which `create_bucket_dump_manifest` refuses with `shard_not_loaded`;
+/// the counter must read exactly that many failures and the successful dump beside it must add
+/// none.
+#[test]
+fn a_dump_that_fails_is_counted_and_one_that_succeeds_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    let written = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet {
+            key: "dump-failure-key".to_string(),
+            value: vec![b'v'; 64],
+        },
+    });
+    assert!(written.status.ok, "fixture write: {:?}", written.status);
+    assert_eq!(engine.storage_dump_failures(), 0, "nothing has failed yet");
+
+    for attempt in 1..=2u64 {
+        let refused = engine.apply_storage_lifecycle(crate::StorageLifecycleRequest {
+            shard_id: 99,
+            selected_dump_buckets: vec![0],
+            ..Default::default()
+        });
+        assert!(
+            refused.dump_manifest.is_none(),
+            "a dump of a shard that is not loaded produced a manifest"
+        );
+        assert_eq!(
+            engine.storage_dump_failures(),
+            attempt,
+            "failed dump {attempt} was not counted"
+        );
+    }
+
+    let dumped = engine.apply_storage_lifecycle(crate::StorageLifecycleRequest {
+        shard_id: 1,
+        ..Default::default()
+    });
+    assert!(
+        dumped.dump_manifest.is_some(),
+        "the control dump of the loaded dirty shard did not run, so it proves nothing"
+    );
+    assert_eq!(
+        engine.storage_dump_failures(),
+        2,
+        "a dump that succeeded was counted as a failure"
     );
 }

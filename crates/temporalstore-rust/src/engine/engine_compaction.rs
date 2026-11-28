@@ -7,21 +7,21 @@ use super::*;
 
 /// How many bytes one compaction round may relocate.
 ///
-/// Compaction used to relocate EVERY live page of every model in one pass, holding the shard
+/// Compaction used to relocate EVERY live block of every model in one pass, holding the shard
 /// write lock throughout, so the stall grew with the store. A bound makes the round's cost a
 /// property of the constant rather than of the corpus.
 ///
-/// Large enough that a store whose live pages fit inside it still compacts in a single round --
+/// Large enough that a store whose live blocks fit inside it still compacts in a single round --
 /// which is every store the suite builds, so the existing assertions about what one compaction
 /// leaves behind are unchanged. A store bigger than this takes several rounds, and each one
-/// relocates pages that have not moved yet rather than re-moving the last round's work.
+/// relocates blocks that have not moved yet rather than re-moving the last round's work.
 pub(super) const COMPACTION_ROUND_BYTES: u64 = 256 * 1024 * 1024;
 
-/// How many page refs one compaction round may relocate.
+/// How many block refs one compaction round may relocate.
 ///
 /// The stall this bounds tracks the NUMBER of refs moved, not their size: measured in release,
-/// a relocation costs ~200 us per ref almost regardless of page size. So a byte budget bounds it
-/// only through average page size, and the same byte constant gives wildly different stalls --
+/// a relocation costs ~200 us per ref almost regardless of block size. So a byte budget bounds it
+/// only through average block size, and the same byte constant gives wildly different stalls --
 /// 256 KiB is ~2,400 refs of 100-byte values but ~64 refs of 4 KiB ones. A ref budget bounds the
 /// stall directly.
 ///
@@ -46,7 +46,7 @@ pub(super) const COMPACTION_ROUND_BLOCK_REFS: usize = 2_048;
 ///
 /// The relocation itself was never the problem -- it has a 256 MiB budget and resumes. This is
 /// the survey around it.
-fn slab_block_counts_by_slab(block_store: &BlockStore) -> BTreeMap<u64, u64> {
+pub(super) fn slab_block_counts_by_slab(block_store: &BlockStore) -> BTreeMap<u64, u64> {
     block_store
         .slab_block_counts()
         .unwrap_or_default()
@@ -62,15 +62,24 @@ pub(super) fn compaction_utility_report(
     compaction_utility_report_from_entries(block_store, shard, &collect_live_block_entries(shard))
 }
 
-/// The same report, from live-page entries the caller ALREADY has.
+/// The same report, from live-block entries the caller ALREADY has.
 ///
-/// `collect_live_block_entries` materializes every live page in the shard. The compaction preamble
+/// `collect_live_block_entries` materializes every live block in the shard. The compaction preamble
 /// builds several reports from that same set, so one walk can serve them all; the wrapper above
 /// keeps the old signature for callers with nothing to share.
 pub(super) fn compaction_utility_report_from_entries(
     block_store: &BlockStore,
     shard: &ShardState,
     entries: &[LiveBlockEntry],
+) -> ShardCompactionUtilityReport {
+    let counts = slab_block_counts_by_slab(block_store);
+    compaction_utility_report_from_counts(shard, entries, &counts)
+}
+
+pub(super) fn compaction_utility_report_from_counts(
+    shard: &ShardState,
+    entries: &[LiveBlockEntry],
+    slab_block_counts: &BTreeMap<u64, u64>,
 ) -> ShardCompactionUtilityReport {
     let addresses = entries
         .iter()
@@ -81,7 +90,6 @@ pub(super) fn compaction_utility_report_from_entries(
         .iter()
         .map(|address| address.block_slab_id())
         .collect::<BTreeSet<_>>();
-    let slab_block_counts = slab_block_counts_by_slab(block_store);
     let total_block_count = live_block_slab_ids
         .iter()
         .map(|block_slab_id| {
@@ -104,7 +112,7 @@ pub(super) fn compaction_utility_report_from_entries(
         live_block_refs,
         stale_block_estimate,
         live_ref_density_basis_points,
-        model_policies: model_compaction_policy_reports(shard, &entries, &slab_block_counts),
+        model_policies: model_compaction_policy_reports(shard, entries, slab_block_counts),
     }
 }
 
@@ -135,13 +143,13 @@ pub(super) fn model_compaction_policy_reports(
         .iter()
         .filter(|key| !record_exists(shard, key))
     {
-        let model_id = if shard.hashes.contains_key(key) {
+        let model_id = if shard.bucket_index.hashes.contains_key(key) {
             "hash"
-        } else if shard.sets.contains_key(key) {
+        } else if shard.bucket_index.sets.contains_key(key) {
             "set"
-        } else if shard.lists.contains_key(key) {
+        } else if shard.bucket_index.lists.contains_key(key) {
             "list"
-        } else if shard.zsets.contains_key(key) {
+        } else if shard.bucket_index.zsets.contains_key(key) {
             "zset"
         } else if shard.features().contains_key(key) {
             "feature"
@@ -234,7 +242,7 @@ pub(super) fn compaction_layout_policy_for_model(model_id: &str) -> &'static str
         "string" | "control_state" | "context_node" | "context_entity" | "context_embedding" => {
             "single_block_object"
         }
-        "hash" | "set" => "component_block_object",
+        "hash" | "set" => "element_block_object",
         "feature" | "sequence" => "timestamped_chunked_blocks",
         model if model.starts_with("context_") => "context_timeline_or_sidecar_blocks",
         _ => "generic_block_object",
@@ -244,7 +252,7 @@ pub(super) fn compaction_layout_policy_for_model(model_id: &str) -> &'static str
 pub(super) fn compaction_object_block_packing_enabled(model_id: &str) -> bool {
     matches!(
         compaction_layout_policy_for_model(model_id),
-        "single_block_object" | "component_block_object"
+        "single_block_object" | "element_block_object"
     )
 }
 
@@ -267,15 +275,16 @@ pub(super) fn compaction_action_for_policy(
 
 #[derive(Debug, Default)]
 pub(super) struct CompactionRewriteStats {
+    pub(super) retired_container_wal_blocks: Vec<(u64, String)>,
     pub(super) rewritten_block_refs: usize,
     pub(super) cold_block_rewrite_refs: usize,
     by_model: BTreeMap<String, ModelCompactionRewriteStats>,
-    /// The slab this round is filling. A page already there does not move.
+    /// The slab this round is filling. A block already there does not move.
     target_block_slab_id: u64,
     /// Bytes this round may still relocate. Saturates at zero, and a round that reaches zero
     /// leaves the rest where it is for the next one.
     budget_bytes: u64,
-    /// Page refs this round may still relocate, the bound that actually tracks the stall.
+    /// Block refs this round may still relocate, the bound that actually tracks the stall.
     /// Same saturating behaviour as `budget_bytes`; whichever runs out first ends the round.
     budget_block_refs: usize,
     pub(super) skipped_by_budget: usize,
@@ -283,28 +292,84 @@ pub(super) struct CompactionRewriteStats {
     /// Bytes this round committed to copying, charged at the same point the byte budget is.
     ///
     /// This is the cost of the round stated in the unit that matters. `rewritten_block_refs`
-    /// counts relocations; a relocation reads a page and appends it verbatim somewhere else, so
+    /// counts relocations; a relocation reads a block and appends it verbatim somewhere else, so
     /// what it actually spends is its LENGTH, and two rounds with the same ref count can differ
     /// by orders of magnitude in what they moved.
     pub(super) relocated_bytes: u64,
-    /// The slabs the caller asked this round to empty, or `None` for every live page.
+    /// The slabs the caller asked this round to empty, or `None` for every live block.
     ///
     /// `None` is what a DIRECT compaction has always meant and still means: the operator RPC
     /// and the on-demand cycle are instructions, not suggestions. `Some` is what the PERIODIC
     /// loop issues, and it names the only slabs a relocation can recover anything for -- the ones
-    /// carrying dead space that objects still hold pages on. A page on any OTHER slab comes out
+    /// carrying dead space that objects still hold blocks on. A block on any OTHER slab comes out
     /// of a relocation byte for byte what it went in as, on a slab that is now the one carrying
     /// the dead space, so moving it recovers nothing and costs a read, an append and a share of
     /// an index record.
     drain_block_slab_ids: Option<BTreeSet<u64>>,
-    /// Pages left where they are because emptying their slab was not asked for.
+    /// Blocks left where they are because emptying their slab was not asked for.
     ///
     /// NOT work left behind, and the distinction is the termination argument: a later round will
     /// not want these either, so this must never keep the round open. That is why
     /// `should_relocate` tests the drain set BEFORE the budget -- charging these to
     /// `skipped_by_budget` would make `left_work_behind` true for ever on any shard with a
-    /// page outside the drain set, and the round would never close.
+    /// block outside the drain set, and the round would never close.
     pub(super) skipped_off_drain_set: usize,
+    /// Blocks whose bytes could not be read, left where they are while the round carries on.
+    pub(super) skipped_unreadable: usize,
+    /// Blocks `should_relocate` was asked about. A drain round is bounded by what its drain set
+    /// names, and this is what shows it: keys with no block on a drain slab are never asked.
+    pub(super) decisions: usize,
+    /// Every block this round moved, old address beside new. The bucket index is updated for
+    /// exactly these blocks, so a round no longer rebuilds the whole index from the model maps.
+    pub(super) moved: Vec<MovedBlock>,
+    /// The blocks of `moved` that the log held, each with its placement. Filled by
+    /// [`CompactionRewriteStats::note_relocated_wal_blocks`], which the round calls once it has moved
+    /// what it is going to move.
+    pub(super) relocated_wal_blocks: Vec<RelocatedWalBlock>,
+}
+
+/// One block a round relocated: the object it belongs to, the model that holds it, and where it
+/// was and now is. The index entry that named `old` is the one the round has to replace.
+#[derive(Debug, Clone)]
+pub(super) struct MovedBlock {
+    pub(super) model_id: String,
+    pub(super) object_key: String,
+    /// The element the block holds, for a container element; `None` for a string or a series block.
+    pub(super) element_name: Option<String>,
+    pub(super) old: ElementEntry,
+    pub(super) new: ElementEntry,
+}
+
+/// A block a round relocated that the log was holding, with the placement it had then. A log record
+/// may be reclaimed only once nothing needs the placement any more, and the round is what knows
+/// which blocks it took out of the log: this names each, and the placement lets the finish tell a
+/// registration nobody has touched from one a writer has replaced since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RelocatedWalBlock {
+    pub(super) object_id: u64,
+    pub(super) element_name: Option<String>,
+    pub(super) from_log_id: u64,
+    pub(super) from_sequence: u64,
+}
+
+impl CompactionRewriteStats {
+    /// Name, for every block this round moved, the log placement it held when it moved, if it held
+    /// one. Any address kind: a string or series block is looked up by its object alone, a
+    /// container element by its object and element name. A block with no registration is not named.
+    pub(super) fn note_relocated_wal_blocks(&mut self, shard_id: ShardId, shard: &ShardState) {
+        for moved in &self.moved {
+            let object_id = stable_block_object_id(shard_id, &moved.model_id, &moved.object_key);
+            let key = super::block_in_wal::wal_resident_key(object_id, moved.element_name.as_deref());
+            if let Some(placement) = shard.wal_resident_blocks.get(&key) {
+                self.relocated_wal_blocks.push(RelocatedWalBlock {
+                    object_id,
+                    element_name: moved.element_name.clone(),
+                    from_log_id: placement.log_id,
+                    from_sequence: placement.sequence,
+                });
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -329,11 +394,11 @@ impl CompactionRewriteStats {
         }
     }
 
-    /// The same round, restricted to the pages sitting on `drain_block_slab_ids`.
+    /// The same round, restricted to the blocks sitting on `drain_block_slab_ids`.
     ///
     /// The set comes off the reclaim plan the maintenance round has already built, so asking for
     /// it costs no walk of the shard -- see `compaction_drain_block_slab_ids`. A round built
-    /// this way moves exactly the pages the relocation hint names: the ones whose movement
+    /// this way moves exactly the blocks the relocation hint names: the ones whose movement
     /// empties a slab, and nothing else.
     pub(super) fn for_drain_round(
         target_block_slab_id: u64,
@@ -352,14 +417,15 @@ impl CompactionRewriteStats {
     /// Three reasons not to move one: it is already on the slab this round is filling, which is
     /// how a resumed round avoids redoing its predecessor's work; its slab is not one this round
     /// was asked to empty, so moving it would recover nothing; or the round has spent its budget,
-    /// which is how it stays bounded. The budget is charged BEFORE the page is read, since
+    /// which is how it stays bounded. The budget is charged BEFORE the block is read, since
     /// reading is the expensive half and the length is known from the address.
     ///
-    /// ORDER MATTERS between the last two. A page outside the drain set must not be charged to
+    /// ORDER MATTERS between the last two. A block outside the drain set must not be charged to
     /// `skipped_by_budget`, because that is what `left_work_behind` reads to keep a round
-    /// open for the next one -- and a round kept open by pages nobody will ever want moved never
+    /// open for the next one -- and a round kept open by blocks nobody will ever want moved never
     /// closes.
     pub(super) fn should_relocate(&mut self, address: &ElementEntry) -> bool {
+        self.decisions = self.decisions.saturating_add(1);
         if address.block_slab_id() == self.target_block_slab_id {
             return false;
         }
@@ -381,6 +447,19 @@ impl CompactionRewriteStats {
         self.budget_block_refs = self.budget_block_refs.saturating_sub(1);
         self.relocated_bytes = self.relocated_bytes.saturating_add(address.length());
         true
+    }
+
+    /// A block `should_relocate` approved turned out to be unreadable.
+    ///
+    /// Nothing moved, so the refs and bytes charged for it are given back: an unreadable block
+    /// must not spend the budget that readable ones behind it are waiting on. It is counted, not
+    /// hidden, and it does not count as work left by the budget (it would keep the round open
+    /// for ever).
+    pub(super) fn skip_unreadable(&mut self, address: &ElementEntry) {
+        self.budget_bytes = self.budget_bytes.saturating_add(address.length());
+        self.budget_block_refs = self.budget_block_refs.saturating_add(1);
+        self.relocated_bytes = self.relocated_bytes.saturating_sub(address.length());
+        self.skipped_unreadable = self.skipped_unreadable.saturating_add(1);
     }
 
     /// Whether the round stopped early, so the engine keeps it open for the next one.
@@ -468,9 +547,9 @@ pub(super) fn compaction_model_layout_reports(
     ));
     reports.push(compaction_layout_from_addresses(
         "hash",
-        shard.hashes.len(),
+        shard.bucket_index.hashes.len(),
         shard
-            .hashes
+            .bucket_index.hashes
             .values()
             .flat_map(|fields| fields.values().cloned()),
         &slab_block_counts,
@@ -478,9 +557,9 @@ pub(super) fn compaction_model_layout_reports(
     ));
     reports.push(compaction_layout_from_addresses(
         "zset",
-        shard.zsets.len(),
+        shard.bucket_index.zsets.len(),
         shard
-            .zsets
+            .bucket_index.zsets
             .values()
             .flat_map(|members| members.values().map(|(_, address)| address.clone())),
         &slab_block_counts,
@@ -488,9 +567,9 @@ pub(super) fn compaction_model_layout_reports(
     ));
     reports.push(compaction_layout_from_addresses(
         "list",
-        shard.lists.len(),
+        shard.bucket_index.lists.len(),
         shard
-            .lists
+            .bucket_index.lists
             .values()
             .flat_map(|elements| elements.values().cloned()),
         &slab_block_counts,
@@ -498,9 +577,9 @@ pub(super) fn compaction_model_layout_reports(
     ));
     reports.push(compaction_layout_from_addresses(
         "set",
-        shard.sets.len(),
+        shard.bucket_index.sets.len(),
         shard
-            .sets
+            .bucket_index.sets
             .values()
             .flat_map(|members| members.values().cloned()),
         &slab_block_counts,
@@ -656,7 +735,7 @@ impl CompactionLayoutIndexRefs for ShardCompactionModelLayoutReport {
 /// Fault seam: make the block read inside a compaction round fail after N relocations.
 ///
 /// The ONLY way a round fails partway in production is `read_block_bytes` returning `None` --
-/// a torn or missing page -- and nothing else in the round can produce that state on demand. The
+/// a torn or missing block -- and nothing else in the round can produce that state on demand. The
 /// resume-anchor behaviour on the partial-failure path is therefore untestable without a seam, so
 /// this is it. Thread-local, because a round runs on its caller's thread and tests that set it
 /// must not reach a round another test is driving.
@@ -664,6 +743,21 @@ impl CompactionLayoutIndexRefs for ShardCompactionModelLayoutReport {
 thread_local! {
     static FAIL_BLOCK_READ_AFTER: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    static FEATURE_ADDRESS_REMAP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Fault seam: make exactly ONE block read inside a compaction round fail, the `n`th (0-based),
+/// and every other read succeed. The seam above fails every read after its threshold, which cannot
+/// say whether a round walked PAST the bad block.
+#[cfg(test)]
+thread_local! {
+    static FAIL_ONLY_BLOCK_READ_AT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_only_compaction_block_read_at_for_test(read: Option<usize>) {
+    FAIL_ONLY_BLOCK_READ_AT.with(|cell| cell.set(read));
 }
 
 /// Arm (`Some(n)`) or disarm (`None`) the seam above. `Some(0)` fails the first read.
@@ -679,9 +773,9 @@ fn read_block_bytes_for_compaction(
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
-    // WHICH PAGE, which this function could not say and now must. The element stays `None` for the
+    // WHICH BLOCK, which this function could not say and now must. The element stays `None` for the
     // reason spelled out below; what changed is that the OBJECT is stated from the key rather than
-    // recovered from the address, so a relocation cannot read a page it cannot name.
+    // recovered from the address, so a relocation cannot read a block it cannot name.
     identity: BlockIdentity<'_>,
     routing_bucket: Option<u32>,
 ) -> Option<Vec<u8>> {
@@ -694,53 +788,64 @@ fn read_block_bytes_for_compaction(
             }
             FAIL_BLOCK_READ_AFTER.with(|cell| cell.set(Some(remaining - 1)));
         }
+        let only = FAIL_ONLY_BLOCK_READ_AT.with(|cell| cell.get());
+        if let Some(remaining) = only {
+            FAIL_ONLY_BLOCK_READ_AT.with(|cell| cell.set(remaining.checked_sub(1)));
+            if remaining == 0 {
+                return None;
+            }
+        }
     }
-    // `None`, AND THIS IS THE ONE PLACE IN THIS CHANGE THAT PASSES IT WITHOUT THE PAGE BEING
+    // `None`, AND THIS IS THE ONE PLACE IN THIS CHANGE THAT PASSES IT WITHOUT THE BLOCK BEING
     // A WHOLE OBJECT. Compaction walks the model maps, and for the container kinds those maps
     // are keyed by the element's VALUE (a set's member bytes, a zset's member, a list's
-    // sequence) rather than by the component the index filed the page under -- which is a
-    // rendering of it: `hex::encode(member)` for a set, `{score:016x}` before that hex for a
-    // zset, `{:016x}` of the biased sequence for a list. There is no shared renderer to call;
-    // each write site spells it out inline. Re-spelling them here would be a second copy of
-    // four rules, free to drift from the four originals, and a component that drifted would
-    // be indistinguishable from this `None` in its effect.
+    // sequence) rather than by the element name the index filed the block under -- which is a
+    // rendering of it: `member_element_name(member)` for a set and for a zset alike -- one tag byte
+    // then the member, the score having left the zset string -- and `{:016x}` of the biased
+    // sequence for a list.
+    //
+    // SET AND ZSET DO HAVE A SHARED RENDERER NOW, which this comment used to deny: both reach
+    // `member_element_name` through `set_element_name` and `zset_element_name`. List and hash are still
+    // spelled inline, so the drift argument below holds over those two rather than over all
+    // four. Re-spelling them here would be a second copy of those rules, free to drift from the
+    // originals, and an element name that drifted would be indistinguishable from this `None` in its
+    // effect -- which is why the decision is unchanged even though one of its two reasons is.
     //
     // WHAT IT COSTS, stated rather than implied: the in-log fallback inside `read_block_bytes`
-    // will not resolve a container ELEMENT page whose only durable copy is still a WAL record,
-    // so compaction cannot relocate that page -- and the round FAILS rather than skipping it.
-    // Both callers turn this `None` into `Status::error("block_compaction_failed", ...)` with `?`,
-    // which is what CP4 requires: a round that stops partway must propagate, so the consistent
-    // partial index is durably committed, or reclaim purges a slab the durable index still names.
-    // The fault seam above says the same from the other side -- returning `None` here is THE way
-    // a round fails partway in production. Do NOT read this paragraph as permission to make the
-    // caller skip the entry and leave the address alone; the guard is
-    // `part4::partial_compaction_failure_durably_persists_the_consistent_partial_index`, and that
-    // misreading has already turned it red once. The bytes are never wrong either way -- what is
-    // at stake is whether the failure stays loud.
-    // Whole-object pages, which is every `string` and `control_state`, are unaffected: `None`
-    // is their actual component.
+    // will not resolve a container ELEMENT block whose only durable copy is still a WAL record,
+    // so compaction cannot relocate that block -- and the round FAILS.
+    // The callers leave that block's address alone (`skip_unreadable`) and keep walking, so the
+    // blocks behind it still move, and the round returns `Status::error("block_compaction_failed",
+    // ...)` once the walk is done. That is what CP4 requires: a round that did not complete must
+    // propagate, so the consistent partial index is durably committed, or reclaim purges a slab
+    // the durable index still names. Do NOT make the round return success past an unreadable
+    // block; the guard is
+    // `part4::partial_compaction_failure_durably_persists_the_consistent_partial_index`. The
+    // bytes are never wrong either way -- what is at stake is whether the failure stays loud.
+    // Whole-object blocks, which is every `string` and `control_state`, are unaffected: `None`
+    // is their actual element name.
     read_block_bytes(cache, block_store, shard_id, address, identity, routing_bucket)
 }
 
-/// How many elements one rewritten container page may hold.
+/// How many elements one rewritten container block may hold.
 ///
 /// A cap and not a target: the byte target below is what usually binds, and this stops a container
 /// of tiny elements -- a set of eight-byte members, a hash of counters -- from putting tens of
 /// thousands of them behind one address. Everything behind one address shares a cache entry, a
-/// checksum and a read, so a page that holds the whole container turns every point read into a read
+/// checksum and a read, so a block that holds the whole container turns every point read into a read
 /// of the container.
 ///
 /// 128 because that is the order the comparison design bounds its own delta chain at, and because
 /// the measured saving is nearly all spent by then: `container_blocks`'s ladder puts a set of
-/// eight-byte members at 12 bytes of framing per element at one per page and 3.1 at 128, and the
+/// eight-byte members at 12 bytes of framing per element at one per block and 3.1 at 128, and the
 /// curve between 32 and 128 is worth half a byte.
 pub const CONTAINER_BATCH_ELEMENT_CAP: usize = 128;
 
-/// The byte target a rewritten container page is chunked against.
+/// The byte target a rewritten container block is chunked against.
 ///
 /// The SAME target the timestamped chunker uses (`context_block_target_bytes`), deliberately, so the
-/// engine has one answer to "how big should a page be" rather than two that can drift. A container
-/// page and a packed series page are read by the same block store through the same cache with the
+/// engine has one answer to "how big should a block be" rather than two that can drift. A container
+/// block and a packed series block are read by the same block store through the same cache with the
 /// same record header; nothing about a container makes a different size right, and a second constant
 /// would be a second thing to tune.
 fn container_batch_target_bytes() -> usize {
@@ -749,56 +854,107 @@ fn container_batch_target_bytes() -> usize {
 
 /// One element of a container, as compaction sees it: the bytes that name it, and where it lives.
 ///
-/// The KEY BYTES and not the component. The component is a rendering of these -- hex for a set,
+/// The KEY BYTES and not the element name. The element name is a rendering of these -- hex for a set,
 /// a score before that hex for a zset, the biased word for a list, the field name itself for a hash
-/// -- and `container_blocks::component_from_element_key` is the one renderer for all four. Before it
+/// -- and `container_blocks::element_name_from_element_key` is the one renderer for all four. Before it
 /// existed, `read_block_bytes_for_compaction` documented at length why this function could not have
-/// the component: "There is no shared renderer to call; each write site spells it out inline.
+/// the element name: "There is no shared renderer to call; each write site spells it out inline.
 /// Re-spelling them here would be a second copy of four rules, free to drift from the four
 /// originals." There is a renderer now, so the caller hands over key bytes and this asks it.
 pub(super) struct ContainerElementRef<'a> {
-    pub(super) key: Vec<u8>,
+    key: DeferredContainerKey<'a>,
     pub(super) address: &'a mut ElementEntry,
 }
 
-/// Rewrite a container's pages as FEWER, LARGER pages that each hold several elements.
+enum DeferredContainerKey<'a> {
+    Bytes(&'a [u8]),
+    Inline([u8; 8]),
+    Prefixed([u8; 8], &'a [u8]),
+}
+
+impl DeferredContainerKey<'_> {
+    fn encode(self) -> Vec<u8> {
+        match self {
+            Self::Bytes(bytes) => bytes.to_vec(),
+            Self::Inline(bytes) => bytes.to_vec(),
+            Self::Prefixed(prefix, bytes) => {
+                let mut key = Vec::with_capacity(prefix.len() + bytes.len());
+                key.extend_from_slice(&prefix);
+                key.extend_from_slice(bytes);
+                key
+            }
+        }
+    }
+}
+
+impl<'a> ContainerElementRef<'a> {
+    pub(super) fn bytes(key: &'a [u8], address: &'a mut ElementEntry) -> Self {
+        Self { key: DeferredContainerKey::Bytes(key), address }
+    }
+
+    pub(super) fn inline(key: [u8; 8], address: &'a mut ElementEntry) -> Self {
+        Self { key: DeferredContainerKey::Inline(key), address }
+    }
+
+    pub(super) fn prefixed(prefix: [u8; 8], key: &'a [u8], address: &'a mut ElementEntry) -> Self {
+        Self { key: DeferredContainerKey::Prefixed(prefix, key), address }
+    }
+}
+
+#[cfg(test)]
+mod deferred_container_key_tests {
+    use super::DeferredContainerKey;
+
+    #[test]
+    fn deferred_compaction_keys_preserve_encoded_bytes() {
+        assert_eq!(DeferredContainerKey::Bytes(b"field").encode(), b"field");
+        assert_eq!(DeferredContainerKey::Bytes(&[0, 255]).encode(), [0, 255]);
+        let prefix = 17u64.to_be_bytes();
+        assert_eq!(DeferredContainerKey::Inline(prefix).encode(), prefix);
+        let mut expected = prefix.to_vec();
+        expected.extend_from_slice(&[0, 255]);
+        assert_eq!(DeferredContainerKey::Prefixed(prefix, &[0, 255]).encode(), expected);
+    }
+}
+
+/// Rewrite a container's blocks as FEWER, LARGER blocks that each hold several elements.
 ///
 /// # WHAT THIS CHANGES AND WHAT IT DOES NOT
 ///
-/// It changes the PAGE count and the ENTRY count falls with it. Several elements come to share one
+/// It changes the BLOCK count and the ENTRY count falls with it. Several elements come to share one
 /// address, and `block_index_handle` hashes the model spelling, the object key and that address and
-/// nothing per-element, so entries converge on pages -- `entry_count_versus_block_count`'s
+/// nothing per-element, so entries converge on blocks -- `entry_count_versus_block_count`'s
 /// `one_block_is_one_entry_because_the_handle_can_no_longer_name_an_element` holds the mechanism and
 /// `container_blocks_are_batched::a_compaction_round_folds_a_containers_pages_and_folds_its_entry_
-/// count_with_them` measures it through a round, 40 entries over 40 pages before and 1 over 1 after.
+/// count_with_them` measures it through a round, 40 entries over 40 blocks before and 1 over 1 after.
 ///
-/// THIS PARAGRAPH SAID THE OPPOSITE AND IT WAS TRUE WHEN IT WAS WRITTEN: "It changes the PAGE count
-/// and not the ENTRY count ... `block_index_handle` hashes the component beside the address, so the
-/// page index still holds one entry per element ... The entry count is a later stage's subject."
+/// THIS PARAGRAPH SAID THE OPPOSITE AND IT WAS TRUE WHEN IT WAS WRITTEN: "It changes the BLOCK count
+/// and not the ENTRY count ... `block_index_handle` hashes the element name beside the address, so the
+/// block index still holds one entry per element ... The entry count is a later stage's subject."
 /// That later stage has landed -- `BlockIndex` has no element-name field -- so the entry count is
 /// this round's subject too.
 ///
-/// Page count is what a load path that reads every page pays, which is why it comes first: a replay
-/// that read a page per element once read 987 MB off a 32 MB log, and the reason that was
-/// affordable anywhere is that the timestamped kinds hold many items per page already.
+/// Block count is what a load path that reads every block pays, which is why it comes first: a replay
+/// that read a block per element once read 987 MB off a 32 MB log, and the reason that was
+/// affordable anywhere is that the timestamped kinds hold many items per block already.
 ///
-/// # ONLY PAGES THIS ROUND WOULD HAVE MOVED ANYWAY
+/// # ONLY BLOCKS THIS ROUND WOULD HAVE MOVED ANYWAY
 ///
 /// `should_relocate` is asked per element and an element it refuses is left where it is, its address
 /// untouched, and is NOT pulled into a batch. So this adds no reads and no writes to a round: it
 /// changes the shape of what a round was already going to rewrite. A round that relocates nothing
 /// batches nothing.
 ///
-/// # AND IT IS THE MIGRATION OFF UNFRAMED PAGES
+/// # AND IT IS THE MIGRATION OFF UNFRAMED BLOCKS
 ///
-/// A page written before `container_blocks` carries a bare value and no element key. Read through the
-/// funnel with its component it hands that value back, and this function writes it into a frame that
+/// A block written before `container_blocks` carries a bare value and no element key. Read through the
+/// funnel with its element name it hands that value back, and this function writes it into a frame that
 /// names it. So an old store becomes a framed one as it is compacted, without a migration pass of
 /// its own.
 ///
 /// # THE READ THAT MUST NOT BE SILENTLY EMPTY, AND MUST NOT BE SILENTLY SKIPPED EITHER
 ///
-/// An element whose page cannot be read FAILS THE ROUND, which is what `compact_block_addresses`
+/// An element whose block cannot be read FAILS THE ROUND, which is what `compact_block_addresses`
 /// does for the same case and is not what this function did when it was first written. Both halves
 /// of that matter and they are different failures:
 ///
@@ -806,7 +962,7 @@ pub(super) struct ContainerElementRef<'a> {
 ///     and it would read back as PRESENT AND EMPTY -- #1989's shape, and worse than a miss because a
 ///     miss is visible. That is why the read's failure arm is not an `unwrap_or_default`.
 ///   * SKIPPING the element and carrying on would be safe for the element and unsafe for the ROUND.
-///     CP4 is the recorded reason: a round that hits an unreadable page must propagate the error so
+///     CP4 is the recorded reason: a round that hits an unreadable block must propagate the error so
 ///     the handler durably commits the consistent partial index, because a round that returns
 ///     success having quietly left the volatile index advanced past the durable one lets the
 ///     independent reclaim path purge a slab the durable index still names.
@@ -816,7 +972,7 @@ pub(super) struct ContainerElementRef<'a> {
 ///
 /// Whatever was already flushed stays flushed and its addresses stay moved -- that IS the consistent
 /// partial the handler commits. The batch under construction when the read failed is dropped
-/// unwritten, so its elements keep their own pages.
+/// unwritten, so its elements keep their own blocks.
 /// `a_container_element_whose_block_cannot_be_read_fails_the_round_rather_than_folding_an_empty_value`
 /// drives it.
 #[allow(clippy::too_many_arguments)]
@@ -825,14 +981,14 @@ pub(super) fn compact_container_blocks_batched<'a>(
     cache: &MultiLayerCache,
     shard_id: ShardId,
     model_id: &str,
-    // THE OBJECT THESE PAGES BELONG TO, and one value for the whole call rather than one per
+    // THE OBJECT THESE BLOCKS BELONG TO, and one value for the whole call rather than one per
     // element -- the shape `compact_feature_block_addresses` already uses, for the same reason: the
     // caller is standing on one object and every element it hands over is an element OF that object.
     // `compact_block_addresses` carries a key per ITEM because its string arm walks a map of many
     // objects; these four arms do not.
     //
     // AND IT IS NOT OPTIONAL, because a [`BlockIdentity`] cannot be built without it. The read below
-    // asks for ONE ELEMENT of a page, and a read handed only a component and no object cannot say
+    // asks for ONE ELEMENT of a block, and a read handed only an element name and no object cannot say
     // which object's element it means.
     object_key: &str,
     routing_bucket: u32,
@@ -840,7 +996,7 @@ pub(super) fn compact_container_blocks_batched<'a>(
     rewrite_stats: &mut CompactionRewriteStats,
 ) -> Result<(), Status> {
     let Some(spelling) = super::container_blocks::ElementKeySpelling::for_kind(model_id) else {
-        // Not a kind whose pages name an element, so there is nothing to batch by. Never reached
+        // Not a kind whose blocks name an element, so there is nothing to batch by. Never reached
         // from the arms below, which are the four container kinds; stated rather than asserted
         // because a fifth kind added to those arms should degrade to doing nothing, not panic.
         return Ok(());
@@ -848,7 +1004,7 @@ pub(super) fn compact_container_blocks_batched<'a>(
     let target_bytes = container_batch_target_bytes();
 
     // One batch under construction: the items, the addresses that will point at it, and whether any
-    // of its pages was cold. Held as owned bytes because the frame is built from all of them at
+    // of its blocks was cold. Held as owned bytes because the frame is built from all of them at
     // once, after the last one is read.
     let mut items: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut destinations: Vec<&mut ElementEntry> = Vec::new();
@@ -858,8 +1014,8 @@ pub(super) fn compact_container_blocks_batched<'a>(
     let mut blocks_folded = 0usize;
 
     // The object id every element of this object already carries. #2019 made it the OBJECT's rather
-    // than one of its elements, which is what lets one page stand for several elements at all: a
-    // batched page can carry only one object id, and before #2019 that id named one element and
+    // than one of its elements, which is what lets one block stand for several elements at all: a
+    // batched block can carry only one object id, and before #2019 that id named one element and
     // would have been wrong for the rest.
     let mut object_id: Option<u64> = None;
 
@@ -867,33 +1023,31 @@ pub(super) fn compact_container_blocks_batched<'a>(
         if !rewrite_stats.should_relocate(element.address) {
             continue;
         }
-        let component = match super::container_blocks::component_from_element_key(
+        let key = element.key.encode();
+        let element_name = match super::container_blocks::element_name_from_element_key(
             spelling,
-            &element.key,
+            &key,
         ) {
-            Some(component) => component,
-            // A key this spelling cannot render names no component, so no page can be found for it.
+            Some(element_name) => element_name,
+            // A key this spelling cannot render names no element name, so no page can be found for it.
             // Counted by being skipped; the address is left alone.
             None => continue,
         };
-        let value = read_block_bytes_for_container_element(
+        let Some(value) = read_block_bytes_for_container_element(
             cache,
             block_store,
             shard_id,
             element.address,
             // THE TERMS, NOT AN ID. The object comes from the key this call is standing on and the
-            // element from the component just rendered, so the identity is derived here from both
+            // element from the element name just rendered, so the identity is derived here from both
             // halves rather than recovered from the address -- which is what #2024 made the only
-            // way to name a page, precisely so a relocation cannot read a page it cannot name.
-            BlockIdentity::of(shard_id, model_id, object_key, Some(component.as_str())),
+            // way to name a block, precisely so a relocation cannot read a block it cannot name.
+            BlockIdentity::of(shard_id, model_id, object_key, Some(element_name.as_str())),
             routing_bucket,
-        )
-        .ok_or_else(|| {
-            Status::error(
-                "block_compaction_failed",
-                "missing container element page bytes during compaction",
-            )
-        })?;
+        ) else {
+            rewrite_stats.skip_unreadable(element.address);
+            continue;
+        };
         let cold = !block_memory_resident(cache, shard_id, element.address, Some(routing_bucket));
         if object_id.is_none() {
             object_id = Some(stable_block_object_id(shard_id, model_id, object_key));
@@ -902,7 +1056,7 @@ pub(super) fn compact_container_blocks_batched<'a>(
         // Would this element take the batch past either bound? Flush first, so a batch is sealed
         // BEFORE it exceeds the target rather than after -- the same order the timestamped chunker
         // splits in.
-        let item_bytes = element.key.len() + value.len() + 8;
+        let item_bytes = key.len() + value.len() + 8;
         if !items.is_empty()
             && (items.len() >= CONTAINER_BATCH_ELEMENT_CAP
                 || batch_bytes + item_bytes > target_bytes)
@@ -913,6 +1067,7 @@ pub(super) fn compact_container_blocks_batched<'a>(
                 shard_id,
                 model_id,
                 spelling,
+                object_key,
                 routing_bucket,
                 object_id,
                 batches,
@@ -927,7 +1082,7 @@ pub(super) fn compact_container_blocks_batched<'a>(
 
         batch_bytes += item_bytes;
         cold_in_batch |= cold;
-        items.push((element.key, value));
+        items.push((key, value));
         destinations.push(element.address);
     }
 
@@ -938,6 +1093,7 @@ pub(super) fn compact_container_blocks_batched<'a>(
             shard_id,
             model_id,
             spelling,
+            object_key,
             routing_bucket,
             object_id,
             batches,
@@ -953,15 +1109,15 @@ pub(super) fn compact_container_blocks_batched<'a>(
     Ok(())
 }
 
-/// One element's VALUE out of the page its index entry names.
+/// One element's VALUE out of the block its index entry names.
 ///
-/// Through the read funnel WITH THE COMPONENT NAMED IN THE IDENTITY, which is the one thing that
+/// Through the read funnel WITH THE ELEMENT NAME NAMED IN THE IDENTITY, which is the one thing that
 /// makes this different from `read_block_bytes_for_compaction`: that one builds its identity with
-/// `None` for the component and so gets the whole payload, because until `container_blocks` there was
-/// no renderer to turn a model-map key into a component. There is one now, so this asks for the
-/// element and gets its value whether the stored page is framed or is a bare value from before the
+/// `None` for the element name and so gets the whole payload, because until `container_blocks` there was
+/// no renderer to turn a model-map key into an element name. There is one now, so this asks for the
+/// element and gets its value whether the stored block is framed or is a bare value from before the
 /// frame existed -- `select_container_element` answers `NotFramed` for the second and the funnel
-/// hands back the whole page, which for an unframed page IS the element.
+/// hands back the whole block, which for an unframed block IS the element.
 fn read_block_bytes_for_container_element(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
@@ -979,6 +1135,13 @@ fn read_block_bytes_for_container_element(
             }
             FAIL_BLOCK_READ_AFTER.with(|cell| cell.set(Some(remaining - 1)));
         }
+        let only = FAIL_ONLY_BLOCK_READ_AT.with(|cell| cell.get());
+        if let Some(remaining) = only {
+            FAIL_ONLY_BLOCK_READ_AT.with(|cell| cell.set(remaining.checked_sub(1)));
+            if remaining == 0 {
+                return None;
+            }
+        }
     }
     read_block_bytes(
         cache,
@@ -990,7 +1153,7 @@ fn read_block_bytes_for_container_element(
     )
 }
 
-/// Write one batch and point every contributing address at it. Returns how many pages it folded.
+/// Write one batch and point every contributing address at it. Returns how many blocks it folded.
 #[allow(clippy::too_many_arguments)]
 fn flush_container_batch(
     block_store: &BlockStore,
@@ -998,6 +1161,7 @@ fn flush_container_batch(
     shard_id: ShardId,
     model_id: &str,
     spelling: super::container_blocks::ElementKeySpelling,
+    object_key: &str,
     routing_bucket: u32,
     object_id: Option<u64>,
     batch_ordinal: usize,
@@ -1012,14 +1176,14 @@ fn flush_container_batch(
         .map(|(key, value)| (key.as_slice(), value.as_slice()))
         .collect();
     let bytes = super::container_blocks::encode_container_block(spelling, &borrowed);
-    // WHICH page of its object this is, and it is the BATCH's ordinal rather than any element's.
+    // WHICH block of its object this is, and it is the BATCH's ordinal rather than any element's.
     // #2008 threaded this so the record header and the address are built from ONE value, because
-    // `decode_block_record` refuses a page whose two copies disagree. A batched page has one
+    // `decode_block_record` refuses a block whose two copies disagree. A batched block has one
     // header and one address, so it has one ordinal, and numbering batches is the only numbering
-    // that stays true when the elements inside them move between pages.
+    // that stays true when the elements inside them move between blocks.
     let ordinal = u32::try_from(batch_ordinal).unwrap_or(u32::MAX);
     let new_address = block_store
-        .append_block_of_object(&bytes, object_id, Some(routing_bucket), ordinal)
+        .append_block_of_object_for_shard(shard_id, &bytes, object_id, Some(routing_bucket), ordinal)
         .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
     let _ = cache.put(
         CacheKey::page_with_slot_generation(
@@ -1033,7 +1197,20 @@ fn flush_container_batch(
         bytes,
     );
     let folded = destinations.len();
-    for destination in destinations.drain(..) {
+    for (destination, (key, _)) in destinations.drain(..).zip(items.iter()) {
+        let element_name = super::container_blocks::element_name_from_element_key(spelling, key);
+        if crate::wal_record::is_wal_resident(destination.block_slab_id()) {
+            if let (Some(object_id), Some(element_name)) = (object_id, element_name.clone()) {
+                rewrite_stats.retired_container_wal_blocks.push((object_id, element_name));
+            }
+        }
+        rewrite_stats.moved.push(MovedBlock {
+            model_id: model_id.to_string(),
+            object_key: object_key.to_string(),
+            element_name,
+            old: destination.clone(),
+            new: new_address.clone(),
+        });
         *destination = new_address.clone();
         rewrite_stats.record(model_id, *cold_in_batch);
     }
@@ -1043,9 +1220,9 @@ fn flush_container_batch(
     Ok(folded)
 }
 
-/// Batches written and pages folded into them, so a guard can assert a round actually batched.
+/// Batches written and blocks folded into them, so a guard can assert a round actually batched.
 ///
-/// A COUNTER AND NOT A DERIVED FIGURE. "Pages went down" is measurable from the store, and it is
+/// A COUNTER AND NOT A DERIVED FIGURE. "Blocks went down" is measurable from the store, and it is
 /// also what a round that relocated nothing reports, so a test that only looked at the store could
 /// not tell batching from an idle round. These two say what this code DID.
 static CONTAINER_BATCHES_WRITTEN: std::sync::atomic::AtomicU64 =
@@ -1058,7 +1235,7 @@ fn note_container_batch_round(batches: usize, blocks_folded: usize) {
     CONTAINER_BLOCKS_FOLDED.fetch_add(blocks_folded as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Batches written and element pages folded into them since the last reset.
+/// Batches written and element blocks folded into them since the last reset.
 pub fn container_batch_counts() -> (u64, u64) {
     (
         CONTAINER_BATCHES_WRITTEN.load(std::sync::atomic::Ordering::Relaxed),
@@ -1073,7 +1250,7 @@ pub fn reset_container_batch_counts() {
 }
 
 /// THE BUCKET AND THE KEY COME IN BESIDE EACH ADDRESS, because compaction reads and re-writes
-/// pages and the read is keyed by both.
+/// blocks and the read is keyed by both.
 ///
 /// The bucket used to come off the address and the key was never carried at all. A compaction round
 /// walks a model map and every entry in that map belongs to one object key, so the caller has both
@@ -1086,7 +1263,7 @@ pub fn reset_container_batch_counts() {
 /// from the key it is iterating, so no arm had to find one it did not have.
 ///
 /// A `Cow` AND NOT A `&str`, FOR ONE ARM. Twelve of the thirteen arms iterate a map whose key IS the
-/// object key and can lend it for the length of the walk. The ENTITY arm cannot: a page there is
+/// object key and can lend it for the length of the walk. The ENTITY arm cannot: a block there is
 /// filed under `context_entity_key(..)`, the collection key with the entity hash appended, which is
 /// COMPOSED per entity and so is a temporary no borrow can outlive. `Cow` lets that arm hand over
 /// the string it already builds -- it has always built one, to derive the bucket -- instead of
@@ -1104,32 +1281,37 @@ pub(super) fn compact_block_addresses<'a>(
             continue;
         }
         let cold_block = !block_memory_resident(cache, shard_id, address, Some(routing_bucket));
-        let bytes = read_block_bytes_for_compaction(
+        let Some(bytes) = read_block_bytes_for_compaction(
             cache,
             block_store,
             shard_id,
             address,
             BlockIdentity::of(shard_id, model_id, object_key.as_ref(), None),
             Some(routing_bucket),
-        )
-            .ok_or_else(|| {
-                Status::error(
-                    "block_compaction_failed",
-                    "missing page bytes during compaction",
-                )
-            })?;
+        ) else {
+            rewrite_stats.skip_unreadable(address);
+            continue;
+        };
         // Compaction REWRITES a block that already exists, so it keeps the id that block
         // already has. A block id is an index inside its object: taking a fresh one here would
         // give every block of a multi-block object the same index, and the index entries would
         // collide -- which reads back as a reload losing rows.
         let new_address = block_store
-            .append_block_of_object(
+            .append_block_of_object_for_shard(
+                shard_id,
                 &bytes,
                 Some(stable_block_object_id(shard_id, model_id, &object_key)),
                 Some(routing_bucket),
                 address.block_id().unwrap_or_default() as u32,
             )
             .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+        rewrite_stats.moved.push(MovedBlock {
+            model_id: model_id.to_string(),
+            object_key: object_key.to_string(),
+            element_name: None,
+            old: address.clone(),
+            new: new_address.clone(),
+        });
         *address = new_address.clone();
         let _ = cache.put(
             CacheKey::page_with_slot_generation(
@@ -1153,7 +1335,7 @@ pub(super) fn compact_feature_block_addresses(
     cache: &MultiLayerCache,
     shard_id: ShardId,
     model_id: &str,
-    // The object these series pages belong to. One series is one object, so this is one value for
+    // The object these series blocks belong to. One series is one object, so this is one value for
     // the whole call rather than one per address -- which is why it is a parameter here and a term
     // of the iterator item in `compact_block_addresses`.
     object_key: &str,
@@ -1170,22 +1352,20 @@ pub(super) fn compact_feature_block_addresses(
             continue;
         }
         let cold_block = !block_memory_resident(cache, shard_id, &old_address, Some(routing_bucket));
-        let bytes = read_block_bytes_for_compaction(
+        let Some(bytes) = read_block_bytes_for_compaction(
             cache,
             block_store,
             shard_id,
             &old_address,
             BlockIdentity::of(shard_id, model_id, object_key, None),
             Some(routing_bucket),
-        )
-            .ok_or_else(|| {
-                Status::error(
-                    "block_compaction_failed",
-                    "missing feature page bytes during compaction",
-                )
-            })?;
+        ) else {
+            rewrite_stats.skip_unreadable(&old_address);
+            continue;
+        };
         let new_address = block_store
-            .append_block_of_object(
+            .append_block_of_object_for_shard(
+                shard_id,
                 &bytes,
                 Some(stable_block_object_id(shard_id, model_id, object_key)),
                 Some(routing_bucket),
@@ -1203,10 +1383,22 @@ pub(super) fn compact_feature_block_addresses(
             ),
             bytes,
         );
+        rewrite_stats.moved.push(MovedBlock {
+            model_id: model_id.to_string(),
+            object_key: object_key.to_string(),
+            element_name: None,
+            old: old_address.clone(),
+            new: new_address.clone(),
+        });
         rewritten.insert(old_address, new_address);
         rewrite_stats.record(model_id, cold_block);
     }
+    if rewritten.is_empty() {
+        return Ok(());
+    }
     for (_, address) in series.points_mut() {
+        #[cfg(test)]
+        FEATURE_ADDRESS_REMAP_VISITS.with(|visits| visits.set(visits.get() + 1));
         if let Some(new_address) = rewritten.get(address) {
             *address = new_address.clone();
         }
@@ -1215,7 +1407,7 @@ pub(super) fn compact_feature_block_addresses(
 }
 
 // ---------------------------------------------------------------------------------------------
-// THE RELOCATION HINT: which pages a round would move, and WHY, asked one object at a time.
+// THE RELOCATION HINT: which blocks a round would move, and WHY, asked one object at a time.
 // ---------------------------------------------------------------------------------------------
 
 /// The slabs a relocation round could actually empty.
@@ -1225,40 +1417,103 @@ pub(super) fn compact_feature_block_addresses(
 ///
 ///   - a slab with dead space that objects STILL HOLD BLOCKS ON. Only relocation empties it, so
 ///     it is compaction's job.
-///   - a slab holding nothing but dead space. No object has a page left on it, so there is
+///   - a slab holding nothing but dead space. No object has a block left on it, so there is
 ///     nothing for compaction to relocate; destroying it is the COLLECTOR's job.
 ///
 /// The second is the one a compaction round manufactures FOR ITSELF. A round relocates a slab's
-/// live pages onto a fresh one, and the slab it just emptied stays a reclaim candidate until the
+/// live blocks onto a fresh one, and the slab it just emptied stays a reclaim candidate until the
 /// collector destroys it. `stale_block_pressure` counts candidates without asking which kind they
 /// are, so the round that emptied a slab is the reason the next round runs -- on a shard nobody
 /// is writing to, for ever, each round persisting another index record.
 ///
 /// No threshold here, and no shard-wide question about staleness or density: the three predicates
 /// of that shape were each refused by the suite. This is the drain SET, and what makes a slab a
-/// member of it is that some object still has a page there.
+/// member of it is that some object still has a block there.
+/// WHICH drainable slabs this round should actually point its relocation budget at, in order.
+///
+/// THE BUDGET IS ALREADY BOUNDED -- `COMPACTION_ROUND_BLOCK_REFS` caps how many block refs one
+/// round relocates. What was unbounded is the TARGETING: every candidate carrying a live ref went
+/// into the drain set, so the round's refs were spent in whatever order the live-block walk
+/// happened to reach them, spread thinly across every holed slab.
+///
+/// That matters because of what a relocation is worth. A slab's space comes back only when the
+/// slab is emptied COMPLETELY and its file is unlinked; `compact_block_addresses` copies a block's
+/// bytes verbatim, so a ref moved off a slab that still holds other refs has bought nothing except
+/// to put those bytes somewhere else. Spreading a fixed budget across many slabs can therefore
+/// finish none of them and reclaim nothing, round after round, while the same budget spent on the
+/// cheapest slabs empties several.
+///
+/// SO THE ORDER IS VALUE PER UNIT OF WORK: `stale_physical_bytes` is what emptying a slab actually
+/// returns (its live bytes are rewritten elsewhere, so they are not a saving), and
+/// `live_block_refs` is what emptying it costs. Highest dead-bytes-per-ref first.
+///
+/// AND THE CUT IS A SPENDING BOUND, the same shape as every other per-round bound here: include
+/// while the budget is unspent, so the FIRST candidate is always admitted whatever it costs. That
+/// is what stops a slab holding more refs than one whole round starving -- it is admitted, makes
+/// partial progress, and is admitted again next round, because progress accumulates in the index
+/// rather than being discarded. A refusal ("skip anything that would overshoot") would drop such a
+/// slab for ever, which is the closed-gate shape this tree has produced more than once.
+///
+/// Ties break on fewer refs first, then slab id, so the order is total and a fixture cannot depend
+/// on map iteration order.
+pub(super) fn compaction_selected_drain_candidates(
+    reclaim_candidates: &[StorageReclaimCandidate],
+) -> Vec<&StorageReclaimCandidate> {
+    let mut drainable = reclaim_candidates
+        .iter()
+        .filter(|candidate| candidate.live_block_refs > 0)
+        .collect::<Vec<_>>();
+    // Dead bytes returned per ref relocated. Compared as a cross-product so the ratio is exact
+    // and never divides by a ref count of zero -- the filter above already excludes those, and a
+    // cross-product does not care.
+    drainable.sort_by(|left, right| {
+        let left_value = (left.stale_physical_bytes as u128)
+            .saturating_mul(right.live_block_refs as u128);
+        let right_value = (right.stale_physical_bytes as u128)
+            .saturating_mul(left.live_block_refs as u128);
+        right_value
+            .cmp(&left_value)
+            .then(left.live_block_refs.cmp(&right.live_block_refs))
+            .then(left.block_slab_id.cmp(&right.block_slab_id))
+    });
+    let mut selected = Vec::new();
+    let mut selected_refs = 0_u64;
+    for candidate in drainable {
+        if selected_refs >= COMPACTION_ROUND_BLOCK_REFS as u64 {
+            break;
+        }
+        selected_refs = selected_refs.saturating_add(candidate.live_block_refs);
+        selected.push(candidate);
+    }
+    selected
+}
+
+/// The slabs a round will relocate off, as a set for membership tests.
+///
+/// Reads [`compaction_selected_drain_candidates`], so this and
+/// [`compaction_relocatable_block_refs`] cannot disagree about which slabs the round is about --
+/// they used to carry two independent copies of the same filter.
 pub fn compaction_drain_block_slab_ids(
     reclaim_candidates: &[StorageReclaimCandidate],
 ) -> BTreeSet<u64> {
-    reclaim_candidates
-        .iter()
-        .filter(|candidate| candidate.live_block_refs > 0)
+    compaction_selected_drain_candidates(reclaim_candidates)
+        .into_iter()
         .map(|candidate| candidate.block_slab_id)
         .collect()
 }
 
 /// What a relocation round should move FOR THIS OBJECT, as indexes into `object_blocks`.
 ///
-/// The decision belongs at this granularity and not to the shard. An object's pages are worth
+/// The decision belongs at this granularity and not to the shard. An object's blocks are worth
 /// relocating when they sit on a slab the collector wants emptied, because vacating that slab is
-/// the only thing a relocation achieves for them: `compact_block_addresses` copies a page's bytes
-/// verbatim and appends them elsewhere, so a page that moves off a slab nobody is draining comes
+/// the only thing a relocation achieves for them: `compact_block_addresses` copies a block's bytes
+/// verbatim and appends them elsewhere, so a block that moves off a slab nobody is draining comes
 /// out byte for byte what it went in as, on a slab that is now the one carrying dead space.
 ///
 /// `model_id` is the second half of the question and has no answer to give yet IN THIS TREE, for
-/// the reason just given -- every model's pages are copied verbatim, so no model can improve
-/// itself by being rewritten in place. A model that PACKED several components into one page on
-/// rewrite could, and this is where it says so: it would name its own pages here whether or not
+/// the reason just given -- every model's blocks are copied verbatim, so no model can improve
+/// itself by being rewritten in place. A model that PACKED several element names into one block on
+/// rewrite could, and this is where it says so: it would name its own blocks here whether or not
 /// their slab is being drained. The hint carries a per-model tally so the answer stays
 /// attributable when that arrives.
 pub(super) fn compaction_object_block_hint(
@@ -1275,7 +1530,7 @@ pub(super) fn compaction_object_block_hint(
         .collect()
 }
 
-/// The shard's answer, composed from the per-object ones. Walks the live page set once.
+/// The shard's answer, composed from the per-object ones. Walks the live block set once.
 ///
 /// This is the NORMATIVE definition of the hint. The maintenance round does not call it -- it
 /// takes the same number off the reclaim plan it has already built, which costs no walk at all --
@@ -1325,15 +1580,18 @@ pub(super) fn compaction_relocation_hint_per_object(
 
 /// The same count, off the reclaim plan the maintenance round has already built.
 ///
-/// `live_page_refs` on a candidate is the tally of live page addresses that landed on that slab,
-/// summed over the same live page set `compaction_relocation_hint_per_object` walks -- so summing
+/// `live_page_refs` on a candidate is the tally of live block addresses that landed on that slab,
+/// summed over the same live block set `compaction_relocation_hint_per_object` walks -- so summing
 /// it over the drain set is the per-object answer, aggregated, for no extra walk of the shard.
 /// The round runs eight of those already; a ninth to ask whether it should run is not a trade
 /// worth making on a loop that ticks every thirty seconds per shard.
 pub fn compaction_relocatable_block_refs(reclaim_candidates: &[StorageReclaimCandidate]) -> u64 {
-    reclaim_candidates
-        .iter()
-        .filter(|candidate| candidate.live_block_refs > 0)
+    // OVER THE SELECTED SET, not over every drainable candidate. This count is read as "what a
+    // round will move"; summing slabs the round is not pointed at overstates it, and it used to
+    // carry its own copy of the `live_block_refs > 0` filter, which is exactly how two answers to
+    // one question drift apart.
+    compaction_selected_drain_candidates(reclaim_candidates)
+        .into_iter()
         .map(|candidate| candidate.live_block_refs)
         .fold(0_u64, |total, refs| total.saturating_add(refs))
 }
@@ -1341,6 +1599,47 @@ pub fn compaction_relocatable_block_refs(reclaim_candidates: &[StorageReclaimCan
 #[cfg(test)]
 mod compaction_selection_tests {
     use super::*;
+
+    #[test]
+    fn unchanged_feature_pages_skip_the_mutable_timestamp_remap() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"),
+            root.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAppend {
+                key: "series".into(),
+                points: (0..1024).map(|timestamp_ms| FeaturePoint {
+                    timestamp_ms, value: b"value".to_vec(),
+                }).collect(),
+            },
+        }).status.ok);
+        let writes = engine.block_store.stats().writes;
+        FEATURE_ADDRESS_REMAP_VISITS.with(|visits| visits.set(0));
+        engine.shards.with_state_mut(1, |state| {
+            let state = state.unwrap();
+            let before = serialize_index(state);
+            let (start, end) = state.routing_range();
+            let route = super::super::hashing::block_routing_bucket("series", start, end);
+            let mut stats = CompactionRewriteStats::for_drain_round(
+                u64::MAX, u64::MAX, usize::MAX, BTreeSet::new(),
+            );
+            let series = state.features_mut().get_mut("series").unwrap();
+            assert_eq!(series.len(), 1024);
+            compact_feature_block_addresses(
+                &engine.block_store, &engine.cache, 1, "feature", "series", series, &mut stats, route,
+            ).unwrap();
+            assert!(stats.decisions > 0, "the fixture must contain actual filed pages");
+            assert_eq!(stats.rewritten_block_refs, 0);
+            assert!(stats.moved.is_empty());
+            assert_eq!(serialize_index(state), before);
+        });
+        FEATURE_ADDRESS_REMAP_VISITS.with(|visits| assert_eq!(visits.get(), 0));
+        assert_eq!(engine.block_store.stats().writes, writes);
+    }
 
     fn address_on(block_slab_id: u64, length: u64) -> ElementEntry {
         ElementEntry::from_parts(block_slab_id, 0, length, Some(0), Some(1))
@@ -1352,6 +1651,177 @@ mod compaction_selection_tests {
             live_block_refs,
             ..StorageReclaimCandidate::default()
         }
+    }
+
+    /// A candidate with a dead-bytes-per-ref ratio, which is what the selection sorts on.
+    fn ratio_candidate(
+        block_slab_id: u64,
+        live_block_refs: u64,
+        stale_physical_bytes: u64,
+    ) -> StorageReclaimCandidate {
+        StorageReclaimCandidate {
+            block_slab_id,
+            live_block_refs,
+            stale_physical_bytes,
+            ..StorageReclaimCandidate::default()
+        }
+    }
+
+    /// A COLD, PARTLY DEAD SLAB IS STARVED WHILE HIGHER-RATIO WORK KEEPS ARRIVING.
+    ///
+    /// # THIS PINS A KNOWN HOLE, NOT A BEHAVIOUR ANYONE WANTS
+    ///
+    /// The selection spends a round's refs on the best dead-bytes-per-ref first, which is the
+    /// right objective and is what makes a bounded round return space at all. Nothing ages a
+    /// candidate in, so a slab whose ratio is merely MODEST is skipped for as long as better
+    /// work keeps arriving -- and on a store with steady overwrite traffic, better work keeps
+    /// arriving indefinitely. Such a slab holds its dead bytes for ever.
+    ///
+    /// IT IS NOT A REGRESSION, which is why it is pinned rather than fixed. Before the
+    /// selection was ordered, a round spread its budget across every holed slab and finished
+    /// NONE of them, so nothing was reclaimed at all; this slab is not something that used to
+    /// be collected and now is not. And a WARM slab climbs out on its own: its live refs only
+    /// FALL as its blocks are overwritten onto newer slabs, so its ratio rises until it is
+    /// selected. The uncovered case is specifically the slab that is both cold and partly dead.
+    ///
+    /// WHY AN ARM AND NOT A COMMENT. A comment cannot fail. If ageing is ever added -- forcing
+    /// the longest-waiting candidate in every N rounds, which is the fix if this is ever
+    /// measured -- this assertion goes red and says the hole is closed, instead of leaving a
+    /// note describing a limitation the code no longer has.
+    ///
+    /// NOT a reason to add ageing now: nothing measured says a cold partly-dead slab occurs in
+    /// a real store, and a policy knob added for an unobserved case is a guess with a
+    /// maintenance cost.
+    #[test]
+    fn a_cold_partly_dead_slab_is_starved_while_higher_ratio_work_keeps_arriving() {
+        const COLD: u64 = 99;
+        // Half dead, but finishing it costs many refs, so its dead-bytes-per-ref is modest.
+        let cold = ratio_candidate(COLD, 512, 512 * 64);
+        // Strictly better work, and exactly enough of it to spend the whole round budget.
+        let better: Vec<StorageReclaimCandidate> = (0..8)
+            .map(|index| ratio_candidate(index + 1, 256, 256 * 4_096))
+            .collect();
+        assert_eq!(
+            COMPACTION_ROUND_BLOCK_REFS as u64,
+            better.iter().map(|c| c.live_block_refs).sum::<u64>(),
+            "the competing work must total exactly the round budget, or this arm is about a \
+             budget that was never filled rather than about starvation"
+        );
+
+        let mut candidates = vec![cold.clone()];
+        candidates.extend(better);
+        let selected = compaction_drain_block_slab_ids(&candidates);
+
+        // THE CONTROL COMES FIRST, because without it the assertion below could pass for a
+        // reason that has nothing to do with starvation -- a filter excluding this slab
+        // outright would look identical. With no competition it IS selected.
+        let alone = compaction_drain_block_slab_ids(std::slice::from_ref(&cold));
+        assert!(
+            alone.contains(&COLD),
+            "the cold slab is not selected even with no competition ({alone:?}), so it is \
+             excluded by a filter and this arm measures nothing about starvation"
+        );
+
+        assert!(
+            !selected.contains(&COLD),
+            "the cold slab WAS selected ({selected:?}) although higher-ratio work already \
+             spends the whole {COMPACTION_ROUND_BLOCK_REFS}-ref budget. If that is because \
+             ageing now forces a long-waiting candidate in, the hole this arm pins is CLOSED: \
+             say so and delete it, rather than loosening the assertion."
+        );
+    }
+
+    /// THE ROUND'S RELOCATION BUDGET GOES TO THE SLABS IT CAN FINISH EMPTYING.
+    ///
+    /// A slab returns its space only when it is emptied COMPLETELY and its file is unlinked, and
+    /// `compact_block_addresses` copies bytes verbatim -- so a ref moved off a slab that still
+    /// holds others has bought nothing. Spending a fixed budget thinly across every holed slab can
+    /// finish none of them; spending it on the best-value slabs finishes some.
+    ///
+    /// ORDERED BY DEAD BYTES RETURNED PER REF RELOCATED. `stale_physical_bytes` is the saving (the
+    /// live bytes are rewritten elsewhere, so they are not one) and `live_block_refs` is the cost.
+    ///
+    /// THE BUDGET MUST ACTUALLY BIND HERE, and that is asserted rather than assumed. Every other
+    /// drain test in this tree runs ~1,200 refs against the shipped 2,048, so the bound is
+    /// invisible to all of them and a selection that ignored it would pass every one -- which is
+    /// the state this test exists to end.
+    #[test]
+    fn the_drain_set_spends_the_round_budget_on_the_best_value_slabs_first() {
+        fn valued(
+            block_slab_id: u64,
+            live_block_refs: u64,
+            stale_physical_bytes: u64,
+        ) -> StorageReclaimCandidate {
+            StorageReclaimCandidate {
+                block_slab_id,
+                live_block_refs,
+                stale_physical_bytes,
+                ..StorageReclaimCandidate::default()
+            }
+        }
+
+        let budget = COMPACTION_ROUND_BLOCK_REFS as u64;
+        let refs_each = budget * 3 / 4;
+
+        // Three slabs, each holding three quarters of the whole budget, so at most TWO can be
+        // taken. Dead bytes per ref: slab 2 returns ten, slab 3 five, slab 1 one.
+        let candidates = vec![
+            valued(1, refs_each, refs_each),
+            valued(2, refs_each, refs_each.saturating_mul(10)),
+            valued(3, refs_each, refs_each.saturating_mul(5)),
+        ];
+
+        // DENOMINATOR: without this the assertions below are satisfied by a selection that never
+        // consults the budget at all.
+        let drainable_refs = candidates
+            .iter()
+            .map(|candidate| candidate.live_block_refs)
+            .fold(0_u64, |total, refs| total.saturating_add(refs));
+        assert!(
+            drainable_refs > budget,
+            "the fixture offers {drainable_refs} refs against a budget of {budget}, so the budget \
+             does not bind and this test says nothing about ordering or cutting"
+        );
+
+        let selected = compaction_selected_drain_candidates(&candidates)
+            .into_iter()
+            .map(|candidate| candidate.block_slab_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected,
+            vec![2, 3],
+            "the round must take the best-value slabs first and stop once the budget is spent: \
+             slab 2 returns ten dead bytes per ref and slab 3 five, so slab 1 at one per ref waits \
+             for a later round"
+        );
+
+        // The published count answers "what will THIS round move", so it reads the selected set.
+        // Two independent copies of one filter is how two answers to one question drift apart.
+        let relocatable = compaction_relocatable_block_refs(&candidates);
+        assert_eq!(
+            relocatable,
+            refs_each.saturating_mul(2),
+            "the relocatable count must be summed over the SELECTED slabs, not every drainable one"
+        );
+        assert!(
+            relocatable < drainable_refs,
+            "a bounded round reports less work than the whole drainable set, or the bound is not \
+             reaching the published count"
+        );
+
+        // AND NOTHING STARVES. Slab 1 is last by value and alone exceeds nothing, but the point is
+        // the general one: a spending bound always admits its first candidate, so even a slab
+        // costing more than a whole round is selected rather than refused for ever.
+        let only_expensive = vec![valued(9, budget.saturating_mul(4), 1)];
+        assert_eq!(
+            compaction_selected_drain_candidates(&only_expensive)
+                .into_iter()
+                .map(|candidate| candidate.block_slab_id)
+                .collect::<Vec<_>>(),
+            vec![9],
+            "a slab holding more refs than one whole round must still be admitted, or it is \
+             refused for ever and its space never comes back"
+        );
     }
 
     /// A block left where it is because nobody asked for its slab is NOT work left behind.

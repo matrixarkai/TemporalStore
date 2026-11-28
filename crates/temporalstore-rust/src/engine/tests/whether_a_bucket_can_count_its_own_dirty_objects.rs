@@ -9,43 +9,43 @@
 //! `shard.dirty_objects.bucket_counts()` loop at the foot of `bucket_storage_summaries` -- and that
 //! set is object-keyed and grows with the ingest. The dirty-BUCKET question has already stopped
 //! needing it: `the_block_bit_answers_the_dirty_bucket_question` measures the bucket's own `dirty`
-//! bit and its pages' bits answering it exactly. The obvious next step is to answer the per-bucket
-//! COUNT the same way, from each bucket's own pages, and retire the set.
+//! bit and its blocks' bits answering it exactly. The obvious next step is to answer the per-bucket
+//! COUNT the same way, from each bucket's own blocks, and retire the set.
 //!
 //! This measures whether that is possible, and the answer is different for the two questions the
-//! field is asked. THE COUNT IS NOT DERIVABLE. THE `> 0` IS, but not from the pages -- from the
+//! field is asked. THE COUNT IS NOT DERIVABLE. THE `> 0` IS, but not from the blocks -- from the
 //! `dirty` flag on the bucket's own node, which `mark_object_dirty` sets after CREATING the node
-//! when the key has none. So a key with no page at all still leaves a node reading dirty, and the
+//! when the key has none. So a key with no block at all still leaves a node reading dirty, and the
 //! three consumers that only ask `> 0` can move where the count cannot. Both results are measured
 //! below on one shard.
 //!
-//! A COUNT OF DIRTY PAGES IS NOT A COUNT OF DIRTY OBJECTS, so the derived figure counts DISTINCT
-//! objects having at least one dirty page in the bucket -- identity taken from
-//! `BlockKeysByPosition`, which is how a production derivation would have to take it, because a page
-//! entry holds no identity of its own. The fixture is built so a page count and an object count are
-//! DIFFERENT NUMBERS; otherwise this could not tell a correct derivation from a page tally.
+//! A COUNT OF DIRTY BLOCKS IS NOT A COUNT OF DIRTY OBJECTS, so the derived figure counts DISTINCT
+//! objects having at least one dirty block in the bucket -- identity taken from
+//! `BlockKeysByPosition`, which is how a production derivation would have to take it, because a block
+//! entry holds no identity of its own. The fixture is built so a block count and an object count are
+//! DIFFERENT NUMBERS; otherwise this could not tell a correct derivation from a block tally.
 //!
 //! # WHAT IT MEASURES
 //!
 //!     48 keys on a 16-bucket routing range, dumped clean, then three re-dirtied and two removed
 //!
 //!       buckets with a count, via the SET        8     total via the SET       11
-//!       buckets with a count, via the PAGES      3     total via the PAGES      3
-//!                                                     total dirty PAGES        9
-//!       set members with NO live page at all     8     widest object 3 pages
+//!       buckets with a count, via the BLOCKS      3     total via the BLOCKS      3
+//!                                                     total dirty BLOCKS        9
+//!       set members with NO live block at all     8     widest object 3 blocks
 //!
 //!       bucket        0   2   3   6   7  11  12  15
 //!       set           1   1   1   1   3   2   1   1
 //!       node.dirty()  t   t   t   t   t   t   t   t
 //!       objects       0   0   1   0   1   0   0   1
 //!
-//! The page-derived figure reports 3 of the authority's 11 marks, and FIVE OF THE EIGHT DIRTY
-//! BUCKETS report zero. Bucket 7 shows the shortfall is not confined to the buckets the page walk
+//! The block-derived figure reports 3 of the authority's 11 marks, and FIVE OF THE EIGHT DIRTY
+//! BUCKETS report zero. Bucket 7 shows the shortfall is not confined to the buckets the block walk
 //! cannot see at all: it holds three marks and the walk finds one, so this is not a factor that
 //! could be corrected for.
 //!
 //! THE NODE FLAG, THOUGH, AGREES WITH THE SET ON EVERY ONE OF THE SIXTEEN BUCKETS -- in both
-//! directions, and including the five that hold no page at all. That is asserted here, so the
+//! directions, and including the five that hold no block at all. That is asserted here, so the
 //! three `> 0` consumers rest on a measurement rather than on this paragraph.
 //!
 //! # AND THE FLAG IS AN INDEPENDENT RECORD, NOT A CACHE OF THE SET
@@ -55,7 +55,7 @@
 //! reconstruct ORs in `dirty_objects.contains(key)` -- so the agreement above could have been
 //! circular, with the flag merely echoing the set on the very buckets that carry the result. The
 //! `has_bucket` doc is itself a reason to suspect it: those OR terms exist because the index "is a
-//! strict SUPERSET of what that fold can find", which is this same non-page-backed population.
+//! strict SUPERSET of what that fold can find", which is this same non-block-backed population.
 //!
 //! Six arms, each neutralising maintainers of the flag and re-running this test:
 //!
@@ -63,13 +63,13 @@
 //!     B  the `has_bucket` OR neutralised ..................... PASSES
 //!     C  the `contains` OR neutralised ....................... PASSES
 //!     D  all three at once ................................... FAILS, buckets [0, 11, 12]
-//!     E  BOTH set-derived ORs off, the mark KEPT .............. PASSES, no-page buckets intact
+//!     E  BOTH set-derived ORs off, the mark KEPT .............. PASSES, no-block buckets intact
 //!     F  both ORs off AND the mark off (= D) ................. FAILS, buckets [0, 11, 12]
 //!
 //! A, B and C passing alone says only that the three maintainers are REDUNDANT -- no single
 //! removal can decide which record is authoritative, because the survivors cover. E is the arm that
 //! decides it: with both set-derived terms gone, the agreement still holds on all sixteen buckets
-//! and the five no-page buckets are still reported. So the mark alone maintains the flag, and F
+//! and the five no-block buckets are still reported. So the mark alone maintains the flag, and F
 //! differing from E is what shows E is isolating the mark rather than agreeing with nothing.
 //!
 //! The consequence is the useful part: the node's flag and the set are two records of the same
@@ -79,19 +79,19 @@
 //!
 //! # WHY, AND BOTH REASONS WERE REACHED HERE
 //!
-//!   1. A DIRTY OBJECT NEED NOT HAVE A PAGE. A removal marks a `control_state:cpc:*` record
-//!      alongside the data object, and control state is not page-backed -- so there is no `dirty`
+//!   1. A DIRTY OBJECT NEED NOT HAVE A BLOCK. A removal marks a `control_state:cpc:*` record
+//!      alongside the data object, and control state is not block-backed -- so there is no `dirty`
 //!      bit anywhere that could carry its dirtiness.
 //!      `dirty_objects_versus_the_blocks_own_dirty_flags` measures the same thing from the other
 //!      end, at 80 of 160. Eight of the eleven marks here are of this kind.
 //!   2. THOSE RECORDS ROUTE TO BUCKETS OF THEIR OWN. `DirtyObjectIndex::insert` files a key under
 //!      `block_routing_bucket(key, start, end)`, so a `control_state:cpc:*` record contributes 1 to
-//!      ITS bucket -- which holds no page at all. That is where the five invisible buckets come
+//!      ITS bucket -- which holds no block at all. That is where the five invisible buckets come
 //!      from, and it is why the shortfall is not a uniform factor that could be corrected for.
 //!
-//! # WHY A PAGE-DERIVED COUNT IS A LOSS AND NOT A WOBBLE
+//! # WHY A BLOCK-DERIVED COUNT IS A LOSS AND NOT A WOBBLE
 //!
-//! Dump selection filters on `summary.dirty_object_count > 0`. A bucket a page walk reads as zero
+//! Dump selection filters on `summary.dirty_object_count > 0`. A bucket a block walk reads as zero
 //! is a bucket that STOPS BEING DUMPED while it holds undumped marks, so the five buckets above are
 //! unflushed state that no round would ever pick up. The figure is also a MAGNITUDE downstream --
 //! the per-bucket gauge publishes it, and the summary is SERIALIZED into a dump manifest -- and
@@ -129,16 +129,16 @@ fn authority(shard: &crate::engine::state::ShardState) -> BTreeMap<u32, u64> {
     shard.dirty_objects.bucket_counts().collect()
 }
 
-/// Per-bucket counts derived from the buckets themselves: DISTINCT objects with a dirty page.
+/// Per-bucket counts derived from the buckets themselves: DISTINCT objects with a dirty block.
 ///
-/// Identity comes from the object lookup, which is where a page's identity lives now. A page
+/// Identity comes from the object lookup, which is where a block's identity lives now. A block
 /// entry carries `dirty` but no key, so a per-bucket walk cannot count objects without it.
 fn derived_distinct_objects(shard: &crate::engine::state::ShardState) -> BTreeMap<u32, u64> {
     let mut per_bucket: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
     for (routing_bucket, _handle, object_key, block) in
         super::blocks_with_identity(&shard.bucket_index)
     {
-        if block.dirty {
+        if block.dirty() {
             per_bucket
                 .entry(routing_bucket)
                 .or_default()
@@ -154,9 +154,9 @@ fn derived_distinct_objects(shard: &crate::engine::state::ShardState) -> BTreeMa
 /// Per-bucket PRESENCE and generation, read off the NODE.
 ///
 /// `mark_object_dirty` does four things, and two of them are here: it creates the routing bucket's
-/// node when the key has none -- so even a key with no page at all gets a node -- then sets `dirty`
+/// node when the key has none -- so even a key with no block at all gets a node -- then sets `dirty`
 /// and bumps `dirty_generation`. That makes the node flag a candidate for the three consumers that
-/// only ask `> 0`, which a page walk cannot serve.
+/// only ask `> 0`, which a block walk cannot serve.
 fn node_state(shard: &crate::engine::state::ShardState) -> BTreeMap<u32, (bool, u64)> {
     shard
         .bucket_index
@@ -166,11 +166,11 @@ fn node_state(shard: &crate::engine::state::ShardState) -> BTreeMap<u32, (bool, 
         .collect()
 }
 
-/// Per-bucket counts of dirty PAGES -- the number a careless derivation would produce.
+/// Per-bucket counts of dirty BLOCKS -- the number a careless derivation would produce.
 fn derived_dirty_blocks(shard: &crate::engine::state::ShardState) -> BTreeMap<u32, u64> {
     let mut per_bucket: BTreeMap<u32, u64> = BTreeMap::new();
     for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
-        let dirty = bucket.block_index.values().filter(|block| block.dirty).count() as u64;
+        let dirty = bucket.block_index.values().filter(|block| block.dirty()).count() as u64;
         if dirty > 0 {
             per_bucket.insert(*routing_bucket, dirty);
         }
@@ -180,7 +180,7 @@ fn derived_dirty_blocks(shard: &crate::engine::state::ShardState) -> BTreeMap<u3
 
 #[test]
 fn whether_a_bucket_can_count_its_own_dirty_objects() {
-    // ---- A NARROW ROUTING RANGE, so keys SHARE buckets and an object's pages can land outside
+    // ---- A NARROW ROUTING RANGE, so keys SHARE buckets and an object's blocks can land outside
     // ---- its own routing bucket. On the default whole-keyspace range every key gets a bucket to
     // ---- itself by construction and the case that distinguishes the two methods never arises.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -206,8 +206,8 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
         loaded.status
     );
 
-    // ---- THREE WRITES A KEY, OF THREE KINDS, so an object holds SEVERAL PAGES. A fixture where
-    // ---- every object is single-page makes a page count and an object count the same number, and
+    // ---- THREE WRITES A KEY, OF THREE KINDS, so an object holds SEVERAL BLOCKS. A fixture where
+    // ---- every object is single-block makes a block count and an object count the same number, and
     // ---- then this test cannot tell one from the other.
     for index in 0..KEYS {
         let key = format!("dirty-count-{index:04}");
@@ -234,20 +234,19 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
     });
 
     // ---- THE FIRST OF TWO MEASUREMENT POINTS, and it is the one that tests the NODE FLAG rather
-    // ---- than the page walk. Right after a dump the set is empty, so every node still reading
+    // ---- than the block walk. Right after a dump the set is empty, so every node still reading
     // ---- dirty here is reading dirty about nothing: `clear_published_object_dirty_state`
-    // ---- reassigns `set_dirty(any_block_dirty)` only for the buckets that held a PAGE of the
+    // ---- reassigns `set_dirty(any_block_dirty)` only for the buckets that held a BLOCK of the
     // ---- published object, while dropping the key from the set unconditionally -- so a bucket
-    // ---- whose only dirt was a non-page-backed key is never recomputed.
-    let (after_dump, after_dump_nodes_dirty, after_dump_set_buckets) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1");
+    // ---- whose only dirt was a non-block-backed key is never recomputed.
+    let (after_dump, after_dump_nodes_dirty, after_dump_set_buckets) = engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1");
         (
             shard.dirty_objects.len(),
             shard.bucket_index.bucket_map.values().filter(|node| node.dirty()).count(),
             shard.dirty_objects.bucket_counts().count(),
         )
-    };
+    });
 
     for index in [1usize, 5, 9] {
         let out = engine.execute(ExecuteRequest {
@@ -259,10 +258,10 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
         });
         assert!(out.status.ok, "re-dirtying {index}: {:?}", out.status);
     }
-    // ---- AND TWO REMOVALS, which is what puts a dirty object with NO PAGE in the set. A removal
+    // ---- AND TWO REMOVALS, which is what puts a dirty object with NO BLOCK in the set. A removal
     // ---- marks a `control_state:cpc:*` record alongside the data object, control state is not
-    // ---- page-backed, and that record routes to a bucket of its OWN. Without this the fixture
-    // ---- holds only page-backed dirty objects and cannot see the term that decides the question.
+    // ---- block-backed, and that record routes to a bucket of its OWN. Without this the fixture
+    // ---- holds only block-backed dirty objects and cannot see the term that decides the question.
     for index in [2usize, 6] {
         let out = engine.execute(ExecuteRequest {
             shard_id: 1,
@@ -295,66 +294,70 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
         .load(std::sync::atomic::Ordering::Relaxed)
         .saturating_sub(visits_before);
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1");
+    let (by_set, by_objects, by_blocks, by_node, bucket_total, block_total_in_shard,
+        set_total, object_total, block_total, widest_object, set_members_with_no_block) =
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
+            let by_set = authority(shard);
+            let by_objects = derived_distinct_objects(shard);
+            let by_blocks = derived_dirty_blocks(shard);
+            let by_node = node_state(shard);
 
-    let by_set = authority(shard);
-    let by_objects = derived_distinct_objects(shard);
-    let by_blocks = derived_dirty_blocks(shard);
-    let by_node = node_state(shard);
+            let bucket_total = shard.bucket_index.bucket_map.len();
+            // What a per-bucket block walk would have to look at: a block's own `dirty` bit is the only
+            // thing that marks it, so finding the dirty ones means visiting all of them.
+            let block_total_in_shard: usize = shard
+                .bucket_index
+                .bucket_map
+                .values()
+                .map(|bucket| bucket.block_index.len())
+                .sum();
+            let set_total: u64 = by_set.values().sum();
+            let object_total: u64 = by_objects.values().sum();
+            let block_total: u64 = by_blocks.values().sum();
 
-    let bucket_total = shard.bucket_index.bucket_map.len();
-    // What a per-bucket page walk would have to look at: a page's own `dirty` bit is the only
-    // thing that marks it, so finding the dirty ones means visiting all of them.
-    let block_total_in_shard: usize = shard
-        .bucket_index
-        .bucket_map
-        .values()
-        .map(|bucket| bucket.block_index.len())
-        .sum();
-    let set_total: u64 = by_set.values().sum();
-    let object_total: u64 = by_objects.values().sum();
-    let block_total: u64 = by_blocks.values().sum();
+            // How many blocks the busiest dirty object holds, so "not every object is single-block" is a
+            // measured property of this fixture rather than an expectation about the write path.
+            let mut blocks_per_object: BTreeMap<String, u64> = BTreeMap::new();
+            for (_bucket, _handle, object_key, _block) in super::blocks_with_identity(&shard.bucket_index) {
+                *blocks_per_object.entry(object_key.to_string()).or_default() += 1;
+            }
+            let widest_object = blocks_per_object.values().copied().max().unwrap_or(0);
 
-    // How many pages the busiest dirty object holds, so "not every object is single-page" is a
-    // measured property of this fixture rather than an expectation about the write path.
-    let mut blocks_per_object: BTreeMap<String, u64> = BTreeMap::new();
-    for (_bucket, _handle, object_key, _block) in super::blocks_with_identity(&shard.bucket_index) {
-        *blocks_per_object.entry(object_key.to_string()).or_default() += 1;
-    }
-    let widest_object = blocks_per_object.values().copied().max().unwrap_or(0);
-
-    // How much of the set has no live page anywhere -- the term no page walk can ever reach.
-    let any_block: BTreeSet<String> = super::blocks_with_identity(&shard.bucket_index)
-        .into_iter()
-        .map(|(_, _, object_key, _)| object_key.to_string())
-        .collect();
-    let set_members_with_no_block = shard
-        .dirty_objects
-        .iter()
-        .filter(|key| !any_block.contains(*key))
-        .count();
+            // How much of the set has no live block anywhere -- the term no block walk can ever reach.
+            let any_block: BTreeSet<String> = super::blocks_with_identity(&shard.bucket_index)
+                .into_iter()
+                .map(|(_, _, object_key, _)| object_key.to_string())
+                .collect();
+            let set_members_with_no_block = shard
+                .dirty_objects
+                .iter()
+                .filter(|key| !any_block.contains(*key))
+                .count();
+            (by_set, by_objects, by_blocks, by_node, bucket_total, block_total_in_shard,
+                set_total, object_total, block_total, widest_object, set_members_with_no_block)
+        });
 
     println!();
     println!("  {KEYS} keys on a {}-bucket routing range", END_ROUTING_BUCKET + 1);
     println!();
     println!("    buckets in the map                      {bucket_total:>6}");
     println!("    dirty objects left by the dump          {after_dump:>6}");
-    println!("    pages held by the widest object         {widest_object:>6}");
+    println!("    blocks held by the widest object         {widest_object:>6}");
     println!();
     println!("    buckets with a count, via the SET       {:>6}", by_set.len());
-    println!("    buckets with a count, via the PAGES     {:>6}", by_objects.len());
+    println!("    buckets with a count, via the BLOCKS     {:>6}", by_objects.len());
     println!("    total, via the SET (the authority)      {set_total:>6}");
-    println!("    total, distinct objects via the PAGES   {object_total:>6}");
-    println!("    total, dirty PAGES                      {block_total:>6}");
-    println!("    set members with NO live page at all    {set_members_with_no_block:>6}");
+    println!("    total, distinct objects via the BLOCKS   {object_total:>6}");
+    println!("    total, dirty BLOCKS                      {block_total:>6}");
+    println!("    set members with NO live block at all    {set_members_with_no_block:>6}");
     println!();
     println!("    the producer's loop visited              {producer_visits:>6}  (one per dirty bucket)");
-    println!("    a page walk would have to visit         {block_total_in_shard:>6}  (every page in the shard)");
+    println!("    a block walk would have to visit         {block_total_in_shard:>6}  (every block in the shard)");
     println!();
     println!("    after the dump: {after_dump} dirty object(s) in {after_dump_set_buckets} bucket(s), {after_dump_nodes_dirty} node(s) still reading dirty");
     println!();
-    println!("    bucket   set  set>0  node.dirty  page>0   objects  pages   node.gen  summ.gen");
+    println!("    bucket   set  set>0  node.dirty  block>0   objects  blocks   node.gen  summ.gen");
     // THE UNION OF EVERY BUCKET EITHER SIDE NAMES, so a bucket one method knows and the other
     // does not shows up as a row rather than being absent from the comparison.
     let every_bucket: BTreeSet<u32> = by_set
@@ -420,7 +423,7 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
     );
     println!();
 
-    // The buckets the node reports with no dirty page of their own -- computed here, beside the
+    // The buckets the node reports with no dirty block of their own -- computed here, beside the
     // table it belongs with, and ASSERTED much further down. See the ordering note below.
     let node_carries_what_no_block_does: Vec<u32> = by_set
         .keys()
@@ -431,7 +434,7 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
         })
         .collect();
     println!(
-        "    dirty bucket(s) with NO dirty page that the node still reports: {:?}",
+        "    dirty bucket(s) with NO dirty block that the node still reports: {:?}",
         node_carries_what_no_block_does
     );
     println!();
@@ -452,7 +455,7 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
     //   1. THE FIXTURE REACHED ITS REGIME -- every clause that stops this test passing for the
     //      wrong reason. These come first because a plant that breaks the fixture should say so
     //      rather than failing somewhere downstream.
-    //   2. THE COUNT IS NOT DERIVABLE -- the conclusion about the page walk.
+    //   2. THE COUNT IS NOT DERIVABLE -- the conclusion about the block walk.
     //   3. PRESENCE IS, FROM THE NODE -- the conclusion about the flag.
     //   4. THE PRODUCER IS PINNED -- before the identity, because switching the producer breaks
     //      both and this is the clause that names the re-attempt.
@@ -468,9 +471,9 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
     );
     assert!(
         widest_object > 1,
-        "the widest object holds {widest_object} page(s), so every object is single-page and a \
-         page count and an object count are the same number on this fixture -- which means this \
-         test cannot tell a correct derivation from a page tally. Write more kinds per key"
+        "the widest object holds {widest_object} block(s), so every object is single-block and a \
+         block count and an object count are the same number on this fixture -- which means this \
+         test cannot tell a correct derivation from a block tally. Write more kinds per key"
     );
     assert!(
         set_total > 0,
@@ -485,19 +488,19 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
     );
     assert_ne!(
         object_total, block_total,
-        "distinct dirty objects and dirty pages come to the same total ({object_total}), so this \
-         fixture cannot distinguish an object count from a page count even though some object \
-         holds {widest_object} pages"
+        "distinct dirty objects and dirty blocks come to the same total ({object_total}), so this \
+         fixture cannot distinguish an object count from a block count even though some object \
+         holds {widest_object} blocks"
     );
 
-    // STILL BLOCK 1: the term that makes a page walk unsound at all, and a property of the
+    // STILL BLOCK 1: the term that makes a block walk unsound at all, and a property of the
     // FIXTURE rather than a conclusion -- which is why it belongs here, above the node clause that
     // used to shadow it. Without it the conclusions below would rest on bucket attribution alone,
     // which is a weaker claim than this module states.
     assert!(
         set_members_with_no_block > 0,
-        "every dirty object has a live page on this fixture, so the term that decides the question \
-         did not arise here. The fixture's removals are what put a non-page-backed \
+        "every dirty object has a live block on this fixture, so the term that decides the question \
+         did not arise here. The fixture's removals are what put a non-block-backed \
          `control_state:cpc:*` record in the set -- check that they still do before reading the \
          clauses below as the general case"
     );
@@ -508,7 +511,7 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
     // The shortfall itself.
     assert!(
         object_total < set_total,
-        "a page-derived walk totals {object_total} against the object-keyed set's {set_total}, so \
+        "a block-derived walk totals {object_total} against the object-keyed set's {set_total}, so \
          it is no longer SHORT of the authority. If it has become equal, re-read the two reasons \
          in this module's header: should both have stopped holding, `bucket_storage_summaries` can \
          move to the derivation and this test becomes the equality that licenses it"
@@ -524,12 +527,12 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
         .collect::<Vec<_>>();
     assert!(
         !invisible_buckets.is_empty(),
-        "every bucket the set reports dirty is also found by the page walk, so the \
+        "every bucket the set reports dirty is also found by the block walk, so the \
          stops-being-dumped case did not arise on this fixture and the clause above is the whole \
          of the finding. Say so rather than leaving this assertion asserting nothing"
     );
     println!(
-        "    {} of {} dirty bucket(s) the page walk cannot see at all: {}",
+        "    {} of {} dirty bucket(s) the block walk cannot see at all: {}",
         invisible_buckets.len(),
         by_set.len(),
         invisible_buckets.join(" ")
@@ -549,13 +552,13 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
         .collect::<Vec<_>>();
     assert!(
         !short_but_visible.is_empty(),
-        "every bucket the page walk DOES see, it counts exactly. The shortfall would then be \
-         confined to buckets holding no page at all, which is a narrower finding than this module \
+        "every bucket the block walk DOES see, it counts exactly. The shortfall would then be \
+         confined to buckets holding no block at all, which is a narrower finding than this module \
          states -- a bucket holding several marks and one dirty object is what shows the count \
          itself is wrong, not just its support"
     );
     println!(
-        "    dirty bucket(s) the page walk sees and still under-counts: {}",
+        "    dirty bucket(s) the block walk sees and still under-counts: {}",
         short_but_visible.join(" ")
     );
     println!();
@@ -563,8 +566,8 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
     // ---- 3. PRESENCE IS A DIFFERENT QUESTION FROM THE COUNT, AND THE NODE ANSWERS IT.
     //
     // `mark_object_dirty` creates the routing bucket's node when the key has none and sets `dirty`
-    // on it, so a key with NO PAGE AT ALL still leaves a node reading dirty. That is why the five
-    // buckets a page walk cannot see are nonetheless visible here, and it is the whole reason the
+    // on it, so a key with NO BLOCK AT ALL still leaves a node reading dirty. That is why the five
+    // buckets a block walk cannot see are nonetheless visible here, and it is the whole reason the
     // three `> 0` consumers can move while the count cannot.
     //
     // ASSERTED IN BOTH DIRECTIONS, because one direction holding is not agreement and the two
@@ -590,13 +593,13 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
          reclaim plan. So this clause is what licenses moving the RECLAIM consumers, not just the \
          dump filter"
     );
-    // AND IT AGREES WHERE A PAGE WALK CANNOT, which is the case that makes the agreement worth
-    // something: without it the two columns could be agreeing only on page-backed buckets.
+    // AND IT AGREES WHERE A BLOCK WALK CANNOT, which is the case that makes the agreement worth
+    // something: without it the two columns could be agreeing only on block-backed buckets.
     assert!(
         !node_carries_what_no_block_does.is_empty(),
-        "every dirty bucket here has a dirty page, so the node flag and the page walk cannot be \
+        "every dirty bucket here has a dirty block, so the node flag and the block walk cannot be \
          told apart on this fixture and the agreement above says nothing about the case that \
-         matters. The fixture's removals are what produce a dirty bucket holding no page"
+         matters. The fixture's removals are what produce a dirty bucket holding no block"
     );
 
     // ---- 4. AND THE PRODUCER IS PINNED TO THE AUTHORITY, which is what makes the decline above

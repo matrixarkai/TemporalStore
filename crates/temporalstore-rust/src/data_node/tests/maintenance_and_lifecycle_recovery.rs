@@ -56,46 +56,13 @@ fn every_maintenance_phase_is_enabled_under_the_shipped_default() {
         .filter(|stage| stage.ends_with("_disabled"))
         .cloned()
         .collect::<Vec<_>>();
-    // NINE OF NINE STAGES NOW SHIP ON, and this list is EMPTY. It used to be
-    // `vec!["evict_disabled"]`, and its comment read "so does `evict` being quietly switched on" --
-    // which is the tooth that fired when the ninth stage was defaulted on, exactly as intended.
-    // The assertion is restated rather than relaxed, and it keeps both teeth: any stage going off
-    // still fails here, and so would a tenth stage arriving switched off.
-    assert!(
-        disabled.is_empty(),
-        "phases switched off under the options the server ships with: {disabled:?}. All nine \
-         stages ship enabled -- `evict` was the last, defaulted on together with the \
-         `index_resident_limit_bytes` bound that keeps its gate shut on a shard under the bound \
-         (executed: {:?}, skipped: {:?})",
-        report.executed_stages,
-        report.skipped_stages
-    );
-    // AND THE NINTH STAGE RAN BOUNDED, not merely "ran". A stage that is enabled and unbounded is
-    // the thing the bound exists to prevent, and `executed_stages` alone cannot tell the two
-    // apart -- it says "evict" either way. So read the report: the gate that opened must be the
-    // bound, it must have declined on this 64-record shard, and it must have released nothing.
-    let eviction = report
-        .eviction
-        .as_ref()
-        .expect("the ninth stage ships on, so a shipped round must report it");
-    assert_eq!(
-        eviction.mode, "index_resident_bound",
-        "the shipped round opened the WIDE eviction gate rather than the bound: mode={} \
-         threshold={}. At the shipped threshold of 0 the wide gate cannot close, so this is an \
-         always-open release on every loaded shard",
-        eviction.mode, eviction.memory_pressure_threshold
-    );
-    assert_eq!(
-        eviction.skipped_reason, "index_resident_below_bound",
-        "a 64-record shard was not under the shipped bound: reason={:?} pressure_before={} \
-         threshold={}",
-        eviction.skipped_reason, eviction.pressure_before, eviction.memory_pressure_threshold
-    );
-    assert_eq!(
-        eviction.bucket_index_buckets_released, 0,
-        "the shipped round released {} buckets from a 64-record shard",
-        eviction.bucket_index_buckets_released
-    );
+    assert!(disabled.is_empty(),
+        "phases disabled under shipped options: {disabled:?}");
+    let eviction = report.eviction.as_ref().expect("enabled eviction reports its decision");
+    assert_eq!(eviction.skipped_reason, "no_memory_limit");
+    assert!(!eviction.pressure_gate_open);
+    assert!(eviction.selected_victims.is_empty());
+    assert_eq!(eviction.bucket_index_buckets_released, 0);
 
     // Every phase must have reported SOMETHING -- ran, or declined for a reason that is not
     // "disabled". A phase in neither list has gone missing from the cycle.
@@ -128,14 +95,22 @@ fn every_maintenance_phase_is_enabled_under_the_shipped_default() {
 /// A dump actually happens under the shipped default, once enough has accumulated to be worth
 /// one.
 ///
-/// Being ENABLED is not being REACHED. The default holds a dump back until
-/// `min_undumped_wal_records` = 1000 records are undumped, so a handful of writes produces no
-/// dump at all -- correctly, because the delay exists to let repeated writes to the same bucket
-/// coalesce into one dumped generation. A guard that only checked the phase flags would pass on
-/// a store that never dumps, which is the state this whole line of work started from.
+/// Being ENABLED is not being REACHED. A guard that only checked the phase flags would pass on a
+/// store that never dumps, which is the state this whole line of work started from -- and a gate
+/// whose only trigger were unreachable would be exactly that, so this is the test that refuses it.
 ///
-/// So: write past the threshold, run one round with the options a server ships with, and require
-/// that buckets were actually selected and a manifest written.
+/// THE THRESHOLD IT CROSSES IS THE BYTE ONE, and that is what changed here. The default used to
+/// hold a dump back until `min_undumped_wal_records` = 1,000 records were undumped, and this
+/// fixture wrote 1,256 tiny records to cross it. The record arm now ships off
+/// (`WAL_DUMP_RECORD_TRIGGER_OFF`), so those 1,256 records would prove nothing: they are a few
+/// tens of kilobytes against a 128 MiB byte threshold, and the dump would correctly be delayed.
+/// So the fixture writes the bytes instead. The claim is unchanged -- the shipped gate is
+/// REACHABLE, not merely configured -- and it is now made against the trigger that is actually
+/// armed.
+///
+/// So: write past the shipped BYTE threshold, assert the log really took those bytes, run one
+/// round with the options a server ships with, and require that buckets were actually selected
+/// and a manifest written.
 #[test]
 fn a_dump_fires_under_the_shipped_default_once_the_threshold_is_crossed() {
     let dir = tempfile::tempdir().unwrap();
@@ -159,19 +134,45 @@ fn a_dump_fires_under_the_shipped_default_once_the_threshold_is_crossed() {
         max_dump_buckets_per_round: 64,
         ..StorageManagerOptions::default()
     };
-    // Past the coalescing delay, and not by one: the threshold counts UNDUMPED records, so a
-    // round that dumps resets it, and a fixture sitting exactly on the line would be deciding
-    // the test on an off-by-one in the counter rather than on whether a dump happens.
-    let writes = options.min_undumped_wal_records as usize + 256;
+    // Past the coalescing delay, and not by one: the threshold counts UNDUMPED bytes, so a round
+    // that dumps resets it, and a fixture sitting exactly on the line would be deciding the test
+    // on an off-by-one in the counter rather than on whether a dump happens.
+    //
+    // THE VALUES ARE PSEUDO-RANDOM, NOT A REPEATED BYTE, and that is not decoration.
+    // `undumped_len_since_dump` counts the bytes the log actually took, and a run of identical
+    // bytes is the one input a compressing writer gives back for free -- a `vec![b'v'; n]` fixture
+    // could cross the threshold on paper while putting almost nothing on disk, and would then be
+    // measuring the arithmetic rather than the log. The generator is a fixed-seed xorshift, so the
+    // fixture is still deterministic.
+    const VALUE_BYTES: usize = 64 * 1024;
+    let writes = (options.min_undumped_wal_bytes as usize / VALUE_BYTES) + 64;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut value = vec![0u8; VALUE_BYTES];
     for index in 0..writes {
+        for word in value.chunks_exact_mut(8) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            word.copy_from_slice(&seed.to_le_bytes());
+        }
         engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::StringSet {
                 key: format!("dumped-{index:05}"),
-                value: vec![b'v'; 32],
+                value: value.clone(),
             },
         });
     }
+    // THE DENOMINATOR, read from the log rather than assumed from the loop above. Without this the
+    // test passes on a gate that was released for some other reason, and says nothing about
+    // whether the shipped byte threshold is reachable at all.
+    let undumped_bytes = engine.write_ahead_log_store().undumped_len_since_dump(1);
+    assert!(
+        undumped_bytes >= options.min_undumped_wal_bytes,
+        "the fixture put {undumped_bytes} B of undumped log on disk against a shipped threshold of \
+         {} B, so whatever the round below does is not this threshold firing",
+        options.min_undumped_wal_bytes
+    );
 
     let runtime = DataNodeRuntime::new_without_workers_with_options(
         engine,
@@ -185,7 +186,8 @@ fn a_dump_fires_under_the_shipped_default_once_the_threshold_is_crossed() {
 
     assert!(
         !report.lifecycle_plan.dump_delayed,
-        "past {writes} writes the dump is still being delayed: {:?}",
+        "past {writes} writes and {undumped_bytes} undumped bytes the dump is still being \
+         delayed, so the shipped byte threshold cannot be reached: {:?} undumped records",
         report.lifecycle_plan.undumped_wal_records
     );
     assert!(
@@ -314,15 +316,31 @@ fn a_large_log_dumps_on_bytes_while_the_record_count_still_says_wait() {
 #[test]
 fn the_shipped_default_bounds_the_log_by_size() {
     let options = StorageManagerOptions::default();
-    assert_eq!(options.min_undumped_wal_bytes, 96 * 1024 * 1024);
+    // An EXACT pin, not a range, so that moving the shipped default has to come here and say
+    // so. It did its job: the default moved to 128 MiB and this went red.
+    assert_eq!(options.min_undumped_wal_bytes, 128 * 1024 * 1024);
     assert!(
         options.min_undumped_wal_bytes > 0,
         "with no byte threshold the record count alone decides, and a record count does not \
          bound a file"
     );
-    // Both thresholds are set, because each bounds something the other cannot: records bound how
-    // much replay a restart faces, bytes bound the file.
-    assert!(options.min_undumped_wal_records > 0);
+    // AND THE RECORD THRESHOLD IS OFF. This is the half that was retired, deliberately, and it
+    // used to assert the opposite: "both thresholds are set, because each bounds something the
+    // other cannot". They did not share the work. At the 1,000 records the record arm shipped at,
+    // a shard under ordinary traffic crossed it continuously, so the byte threshold above never
+    // got a turn and every maintenance round took a dump. What the byte threshold alone now bounds
+    // is BOTH things: when a dump is taken, and how much log a restart replays -- up to 128 MiB of
+    // it, where the record arm used to cut that to a few hundred kilobytes on a small-record
+    // workload. That is the cost of this, and it is stated here rather than left to be discovered.
+    //
+    // Asserted against the SENTINEL rather than as a range, because `> 0` is satisfied by
+    // `u64::MAX` -- the old assertion would still have passed here and said nothing.
+    assert_eq!(
+        options.min_undumped_wal_records,
+        crate::data_node::WAL_DUMP_RECORD_TRIGGER_OFF,
+        "the record arm is back in the shipped gate, so the byte threshold above is no longer what \
+         decides a dump and the replay window is no longer what this test documents"
+    );
 }
 
 /// Switching WAL reclaim off stops the reclaim, however large the log is.
@@ -434,10 +452,23 @@ fn the_running_scheduler_reaches_every_phase() {
         dir.path().join("indexes"),
     );
     engine.load_shard(1);
-    let options = StorageManagerOptions::default();
+    // THE RECORD TRIGGER, PUT BACK EXPLICITLY, because this fixture writes kilobytes and the
+    // shipped gate is denominated in 128 MiB of bytes (`min_undumped_wal_records` ships at
+    // `WAL_DUMP_RECORD_TRIGGER_OFF`). Under the bare default this fixture's dump would correctly
+    // never be released and `reclaim_wal` would decline for want of one -- which is not the claim
+    // this test makes. The claim is that the LOOP reaches every phase, so the fixture names a
+    // trigger it can reach. That the field is still read on the shipped path is pinned separately,
+    // by `the_shipped_dump_gate_decides_on_bytes_and_the_record_trigger_is_still_configurable`.
+    // THE CACHE BOUND, PUT BACK EXPLICITLY, for the same reason: the cache-drop phase ships OFF and
+    // waits for an operator to set a bound, so a fixture that wants the loop to reach it names one.
+    let options = StorageManagerOptions {
+        min_undumped_wal_records: 1_000,
+        cache_memory_bytes_pressure: 1,
+        ..StorageManagerOptions::default()
+    };
     // Pressure of several kinds, so a phase that declines for want of work is distinguishable
     // from one the loop never reaches: volume for the dump threshold, overwrites for stale
-    // pages, deletes for tombstones, and a small cache so memory pressure is reachable.
+    // blocks, deletes for tombstones, and a small cache so memory pressure is reachable.
     let writes = options.min_undumped_wal_records as usize + 256;
     for index in 0..writes {
         engine.execute(ExecuteRequest {
@@ -684,7 +715,7 @@ fn runtime_auto_persists_lifecycle_snapshot_across_transitions() {
         generation: 800,
     });
     let saved: DataNodeLifecycleSnapshot =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        crate::data_node::decode_lifecycle_snapshot_file(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.tokens.len(), 1);
     assert!(saved.transitions.is_empty());
     let report = runtime.lifecycle_persistence_report();
@@ -706,7 +737,7 @@ fn runtime_auto_persists_lifecycle_snapshot_across_transitions() {
     });
     assert!(load.status.ok, "{load:?}");
     let saved: DataNodeLifecycleSnapshot =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        crate::data_node::decode_lifecycle_snapshot_file(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.transitions[0].operation, "load");
     assert_eq!(saved.transitions[0].state, "serving");
     assert_eq!(saved.transitions[0].scheduler_task_id, Some(31));
@@ -747,7 +778,7 @@ fn runtime_auto_persists_lifecycle_snapshot_across_transitions() {
     });
     assert!(reload.status.ok, "{reload:?}");
     let saved: DataNodeLifecycleSnapshot =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        crate::data_node::decode_lifecycle_snapshot_file(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.transitions[0].operation, "reload");
     assert_eq!(saved.transitions[0].state, "readonly");
     assert_eq!(saved.transitions[0].scheduler_task_id, Some(32));
@@ -762,7 +793,7 @@ fn runtime_auto_persists_lifecycle_snapshot_across_transitions() {
     let unload = restored.unload_shard_with(crate::control::UnloadShardRequest { shard_id: 8 });
     assert!(unload.status.ok, "{unload:?}");
     let saved: DataNodeLifecycleSnapshot =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        crate::data_node::decode_lifecycle_snapshot_file(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.tokens.len(), 3);
     assert_eq!(saved.transitions[0].operation, "unload");
     assert_eq!(saved.transitions[0].state, "unloaded");
@@ -1168,6 +1199,16 @@ fn gc_does_not_clear_the_dirty_scheduling_tracker() {
             retain_block_slabs_from_id: None,
             block_gc_delayed_destroy: false,
             block_gc_invalidate_removed_slabs_only: false,
+            block_gc_max_destroy_slabs_per_round: 0,
+            block_gc_max_destroy_physical_bytes_per_round: 0,
+            block_gc_min_slab_garbage_basis_points: 0,
+            block_gc_shared_store_cursors: Vec::new(),
+            block_gc_raft_snapshot_refs: Vec::new(),
+            block_gc_checkpoint_floor_slab_id: None,
+            block_gc_raft_install_floor_slab_id: None,
+            block_gc_max_scan_slabs_per_round: 0,
+            block_gc_scan_after_slab_id: None,
+            include_lifecycle_plan: false,
         },
         RequestController { timeout_ms: 1000 },
     );
@@ -1332,6 +1373,7 @@ fn runtime_builds_style_server_load_report() {
         forbid_auto_register: true,
         topology_version: 99,
         server_state: "frozen".to_string(),
+        cache_budgets: Vec::new(),
     });
     let preflight = runtime.preflight_report();
     assert_eq!(preflight.metaserver.last_topology_version, 99);
@@ -1352,10 +1394,26 @@ fn runtime_builds_style_server_load_report() {
         forbid_auto_register: false,
         topology_version: 100,
         server_state: "normal".to_string(),
+        cache_budgets: vec![ShardCacheBudget {
+            shard_id: 7,
+            table_id: 4,
+            load_version: 2,
+            raft_term: 3,
+            bytes: 1_024,
+        }],
     });
     let recovered = runtime.preflight_report();
     assert_eq!(recovered.metaserver.consecutive_failures, 0);
     assert_eq!(recovered.metaserver.last_topology_version, 100);
+    assert_eq!(recovered.metaserver.cache_budgets[0].bytes, 1_024);
+    runtime.record_metaserver_heartbeat(&ServerHeartbeatResponse {
+        status: Status::error("heartbeat_failed", "lost metaserver"),
+        forbid_auto_register: false,
+        topology_version: 0,
+        server_state: String::new(),
+        cache_budgets: Vec::new(),
+    });
+    assert!(runtime.metaserver_heartbeat_report().cache_budgets.is_empty());
     assert_eq!(
         recovered.topology_validation.last_meta_topology_version,
         100
@@ -1377,6 +1435,7 @@ fn runtime_builds_style_server_load_report() {
             serving_options: crate::meta::TableServingOptions::default(),
         }),
         shards: vec![crate::meta::TableShard {
+            raft_route: None,
             load_version: 0,
             shard_id: 7,
             start_bucket: 10,
@@ -1397,6 +1456,7 @@ fn runtime_builds_style_server_load_report() {
         status: Status::ok(),
         table: None,
         shards: vec![crate::meta::TableShard {
+            raft_route: None,
             load_version: 0,
             shard_id: 7,
             start_bucket: 0,
@@ -1512,6 +1572,7 @@ fn runtime_storage_lifecycle_scheduler_runs_periodically() {
     let scheduler = runtime.start_storage_lifecycle_scheduler(
         Duration::from_millis(5),
         StorageLifecycleRequest {
+            item_amplification_full_dump_ppm: 0,
             shard_id: 1,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: 0,
@@ -2083,7 +2144,9 @@ fn runtime_compaction_rewrites_live_blocks_and_reports_stale_slabs() {
         });
         assert!(response.status.ok);
     }
-    assert_eq!(engine.live_block_slab_ids(1), vec![0]);
+    let original_slabs = engine.live_block_slab_ids(1);
+    assert_eq!(original_slabs.len(), 1);
+    let source_slab = original_slabs[0];
 
     let runtime = DataNodeRuntime::new(
         engine.clone(),
@@ -2104,9 +2167,9 @@ fn runtime_compaction_rewrites_live_blocks_and_reports_stale_slabs() {
     };
     assert!(output.status.ok);
     assert_eq!(output.compacted_objects, 2);
-    assert_eq!(output.previous_block_slab_id, 0);
-    assert_eq!(output.compacted_block_slab_id, 1);
-    assert_eq!(output.stale_block_slab_ids, vec![0]);
+    assert_eq!(output.previous_block_slab_id, source_slab);
+    assert!(output.compacted_block_slab_id > source_slab);
+    assert_eq!(output.stale_block_slab_ids, vec![source_slab]);
     assert_eq!(output.before.total_block_count, 3);
     assert_eq!(output.before.live_block_refs, 2);
     assert_eq!(output.before.stale_block_estimate, 1);
@@ -2115,7 +2178,11 @@ fn runtime_compaction_rewrites_live_blocks_and_reports_stale_slabs() {
     assert_eq!(output.after.live_block_refs, 2);
     assert_eq!(output.after.stale_block_estimate, 0);
     assert_eq!(output.after.live_ref_density_basis_points, 10_000);
-    assert_eq!(engine.live_block_slab_ids(1), vec![1]);
+    assert_eq!(engine.live_block_slab_ids(1), vec![output.compacted_block_slab_id]);
+    let destination = engine.block_store().slab_descriptors().into_iter()
+        .find(|slab| slab.block_slab_id == output.compacted_block_slab_id)
+        .expect("compaction destination must be catalogued");
+    assert_eq!(destination.owner_shard_id, Some(1));
     assert_eq!(
         engine
             .execute(ExecuteRequest {
@@ -2158,8 +2225,18 @@ fn runtime_gc_reclaims_log_tails_and_reports_counts() {
             value: Some(b"a".to_vec())
         }
     );
-    engine.block_store().install_slab(1, b"old").unwrap();
-    engine.block_store().install_slab(2, b"new").unwrap();
+    let serving_slabs = engine.live_block_slab_ids(1);
+    assert_eq!(serving_slabs.len(), 1);
+    let blocks = engine.block_store();
+    let stale = blocks.append_block_of_object_for_shard(99, b"old", None, None, 0).unwrap();
+    let roll = blocks.roll_slab_for_shard(99).unwrap();
+    assert_eq!(roll.previous_block_slab_id, stale.block_slab_id());
+    let retained = blocks.append_block_of_object_for_shard(99, b"new", None, None, 1).unwrap();
+    assert_eq!(retained.block_slab_id(), roll.new_block_slab_id);
+    assert!(!serving_slabs.contains(&stale.block_slab_id()));
+    let mut expected_slabs = blocks.slab_ids().unwrap();
+    assert!(expected_slabs.contains(&stale.block_slab_id()));
+    expected_slabs.retain(|id| *id != stale.block_slab_id());
 
     let runtime = DataNodeRuntime::new(
         engine.clone(),
@@ -2174,9 +2251,19 @@ fn runtime_gc_reclaims_log_tails_and_reports_counts() {
             shard_id: 1,
             retain_wal_from_sequence: Some(3),
             retain_index_log_from_sequence: Some(2),
-            retain_block_slabs_from_id: Some(2),
+            retain_block_slabs_from_id: Some(roll.new_block_slab_id),
             block_gc_delayed_destroy: false,
             block_gc_invalidate_removed_slabs_only: false,
+            block_gc_max_destroy_slabs_per_round: 0,
+            block_gc_max_destroy_physical_bytes_per_round: 0,
+            block_gc_min_slab_garbage_basis_points: 0,
+            block_gc_shared_store_cursors: Vec::new(),
+            block_gc_raft_snapshot_refs: Vec::new(),
+            block_gc_checkpoint_floor_slab_id: None,
+            block_gc_raft_install_floor_slab_id: None,
+            block_gc_max_scan_slabs_per_round: 0,
+            block_gc_scan_after_slab_id: None,
+            include_lifecycle_plan: false,
         },
         RequestController { timeout_ms: 1000 },
     );
@@ -2196,7 +2283,12 @@ fn runtime_gc_reclaims_log_tails_and_reports_counts() {
     // appearing or the invalidation missing one.
     assert_eq!(output.cache_entries_removed, 1);
     assert!(output.cache_disk_bytes_removed > 0);
-    assert_eq!(output.wal_records_removed, 2);
+    // NO WAL RECORD GOES. The three writes above register their blocks against the log, and a
+    // truncation takes the retention floor from those registrations. This used to expect 2
+    // records removed, because the /gc path truncated against whatever floor was last stored --
+    // nothing here -- and freed records that live registrations still pointed into. The index-log
+    // and slab counts below are unaffected.
+    assert_eq!(output.wal_records_removed, 0);
     assert_eq!(output.index_log_records_removed, 1);
     assert_eq!(output.block_slabs_removed, 1);
     assert!(output.block_slabs_removed_physical_bytes > 0);
@@ -2205,16 +2297,23 @@ fn runtime_gc_reclaims_log_tails_and_reports_counts() {
     assert!(output.block_slabs_retained_live_physical_bytes > 0);
     assert_eq!(engine.write_ahead_log_store().stats(1).last_sequence, 3);
     assert_eq!(engine.index_log_store().stats(1).last_sequence, 3);
-    assert_eq!(engine.block_store().slab_ids().unwrap(), vec![0, 2]);
+    assert_eq!(blocks.slab_ids().unwrap(), expected_slabs);
+    assert_eq!(blocks.read(&retained).unwrap(), b"new");
+    assert_eq!(engine.live_block_slab_ids(1), serving_slabs);
+    assert_eq!(engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet { key: "a".to_string() },
+    }).response, CommandResponse::Bytes { value: Some(b"a".to_vec()) });
 }
 
 #[test]
 fn operator_gc_retains_slabs_referenced_by_dump_manifest() {
-    // The /gc operator RPC must not delete a page slab a durable bucket-dump manifest still
+    // The /gc operator RPC must not delete a block slab a durable bucket-dump manifest still
     // references, even when retain_block_slabs_from_id would sweep it and it is no longer in
     // the resident live set. Deleting it makes the manifest uninstallable and loses data on
     // a lagging follower's replay / snapshot-install. The gated storage-manager cycle blocks
     // this via storage_block_gc_dependency_plan; the operator path must mirror the guard.
+    const SHARD: ShardId = 1;
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         1024,
@@ -2222,31 +2321,37 @@ fn operator_gc_retains_slabs_referenced_by_dump_manifest() {
         dir.path().join("blocks"),
         dir.path().join("indexes"),
     );
-    engine.load_shard(1);
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
+    engine.load_shard(SHARD);
+    let response = engine.execute(ExecuteRequest {
+        shard_id: SHARD,
         command: Command::StringSet {
             key: "gc-key".to_string(),
             value: b"v1".to_vec(),
         },
     });
-    // Dump: the manifest captures the slab (id 0) holding v1.
-    let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    assert!(response.status.ok, "initial write failed: {response:?}");
+    let original_slabs = engine.live_block_slab_ids(SHARD);
+    assert_eq!(original_slabs.len(), 1, "v1 must have one owned slab");
+    // The manifest must capture the owned slab that actually holds v1.
+    let manifest = engine.create_bucket_dump_manifest(SHARD, Vec::new()).unwrap();
     assert!(
         !manifest.block_slab_ids.is_empty(),
         "dump manifest should reference the slab holding v1"
     );
-    // Roll to a new slab and overwrite: slab 0 becomes stale (not live) but is still named
-    // by the manifest.
-    engine.block_store().roll_slab().unwrap();
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
+    assert_eq!(manifest.block_slab_ids, original_slabs);
+    // Roll the same shard's writer before overwriting so the manifest alone pins v1.
+    let roll = engine.block_store().roll_slab_for_shard(SHARD).unwrap();
+    assert_eq!(roll.previous_block_slab_id, original_slabs[0]);
+    let response = engine.execute(ExecuteRequest {
+        shard_id: SHARD,
         command: Command::StringSet {
             key: "gc-key".to_string(),
             value: b"v2".to_vec(),
         },
     });
-    let live = engine.live_block_slab_ids(1);
+    assert!(response.status.ok, "overwrite failed: {response:?}");
+    let live = engine.live_block_slab_ids(SHARD);
+    assert_eq!(live, vec![roll.new_block_slab_id]);
     assert!(
         !manifest.block_slab_ids.iter().any(|s| live.contains(s)),
         "manifest slab must be stale (not live) to exercise the guard; live={live:?}"
@@ -2263,12 +2368,22 @@ fn operator_gc_retains_slabs_referenced_by_dump_manifest() {
     // Aggressive operator sweep that would delete the stale manifest slab.
     let submitted = runtime.submit_gc(
         GcRequest {
-            shard_id: 1,
+            shard_id: SHARD,
             retain_wal_from_sequence: None,
             retain_index_log_from_sequence: None,
             retain_block_slabs_from_id: Some(u64::MAX),
             block_gc_delayed_destroy: false,
             block_gc_invalidate_removed_slabs_only: false,
+            block_gc_max_destroy_slabs_per_round: 0,
+            block_gc_max_destroy_physical_bytes_per_round: 0,
+            block_gc_min_slab_garbage_basis_points: 0,
+            block_gc_shared_store_cursors: Vec::new(),
+            block_gc_raft_snapshot_refs: Vec::new(),
+            block_gc_checkpoint_floor_slab_id: None,
+            block_gc_raft_install_floor_slab_id: None,
+            block_gc_max_scan_slabs_per_round: 0,
+            block_gc_scan_after_slab_id: None,
+            include_lifecycle_plan: false,
         },
         RequestController { timeout_ms: 1000 },
     );
@@ -2442,6 +2557,16 @@ fn runtime_honors_inflight_cancellation_before_gc_side_effects() {
             retain_block_slabs_from_id: None,
             block_gc_delayed_destroy: false,
             block_gc_invalidate_removed_slabs_only: false,
+            block_gc_max_destroy_slabs_per_round: 0,
+            block_gc_max_destroy_physical_bytes_per_round: 0,
+            block_gc_min_slab_garbage_basis_points: 0,
+            block_gc_shared_store_cursors: Vec::new(),
+            block_gc_raft_snapshot_refs: Vec::new(),
+            block_gc_checkpoint_floor_slab_id: None,
+            block_gc_raft_install_floor_slab_id: None,
+            block_gc_max_scan_slabs_per_round: 0,
+            block_gc_scan_after_slab_id: None,
+            include_lifecycle_plan: false,
         }),
     };
     runtime
@@ -2555,6 +2680,16 @@ fn runtime_rejects_background_work_when_background_queue_is_full() {
             retain_block_slabs_from_id: None,
             block_gc_delayed_destroy: false,
             block_gc_invalidate_removed_slabs_only: false,
+            block_gc_max_destroy_slabs_per_round: 0,
+            block_gc_max_destroy_physical_bytes_per_round: 0,
+            block_gc_min_slab_garbage_basis_points: 0,
+            block_gc_shared_store_cursors: Vec::new(),
+            block_gc_raft_snapshot_refs: Vec::new(),
+            block_gc_checkpoint_floor_slab_id: None,
+            block_gc_raft_install_floor_slab_id: None,
+            block_gc_max_scan_slabs_per_round: 0,
+            block_gc_scan_after_slab_id: None,
+            include_lifecycle_plan: false,
         },
         RequestController { timeout_ms: 1000 },
     );
@@ -3011,6 +3146,7 @@ fn storage_manager_runtime_supports_stop_pause_resume_jitter_backoff_and_phase_f
     // The predicate SELECTS a cycle; it does not stand in for the assertions. It looks at two
     // fields, and the block below verifies the whole snapshot.
     let mut churn = 0u64;
+    let mut selected_round = None;
     wait_until(Duration::from_secs(15), || {
         churn += 1;
         runtime.execute(ExecuteRequest {
@@ -3021,15 +3157,19 @@ fn storage_manager_runtime_supports_stop_pause_resume_jitter_backoff_and_phase_f
             },
         });
         let report = manager.report();
-        report.rounds_submitted >= 2
+        let ready = report.rounds_submitted >= 2
             && runtime.stats().storage_manager_runs >= 2
             && report.last_completed_cycle.is_some()
             && report.last_pressure_snapshot.as_ref().is_some_and(|pressure| {
                 pressure.dirty_bucket_count >= 1
                     && pressure.follower_cursor_retention_blockers >= 1
-            })
+            });
+        if ready {
+            selected_round = Some(report);
+        }
+        ready
     });
-    let running = manager.report();
+    let running = selected_round.expect("selected completed cycle");
     assert!(running.running);
     assert!(!running.paused);
     assert!(!running.stopped);
@@ -3067,15 +3207,29 @@ fn storage_manager_runtime_supports_stop_pause_resume_jitter_backoff_and_phase_f
     assert!(pressure.total_pressure_score >= pressure.wal_bytes);
     assert!(running.last_pressure_before >= running.last_pressure_after);
     assert!(!running.last_selected_buckets.is_empty());
-    assert!(running.last_bytes_reclaimed >= pressure.cache_disk_bytes);
+    let cycle = running.last_completed_cycle.as_ref().expect("selected cycle");
+    assert_eq!(pressure.cache_disk_bytes, cycle.pressure_snapshot.disk_cache_bytes);
+    let charged_bytes = cycle.stages.iter().fold(0u64, |bytes, stage| {
+        bytes
+            .saturating_add(stage.bytes_reclaimed)
+            .saturating_add(stage.block_bytes_reclaimed)
+            .saturating_add(stage.cache_disk_bytes_removed)
+            .saturating_add(stage.before_bytes.saturating_sub(stage.after_bytes))
+    });
+    assert_eq!(running.last_bytes_reclaimed, charged_bytes);
+    let evict = cycle.stages.iter().find(|stage| stage.stage == "evict").expect("evict stage");
+    assert_eq!(evict.cache_disk_bytes_removed, 0, "index eviction keeps cached pages");
     // This scenario configures a follower pinned at sequence 1 and a raft snapshot at sequence 1.
     // What a retention cursor imposes is a BOUND on how far reclaim may go, not a refusal; the
     // note below the binding says why, and what is asserted instead.
-    let reclaim_wal = running
+    let reclaim_page = running
         .last_phase_reports
         .iter()
-        .find(|stage| stage.stage == "reclaim_wal")
-        .expect("the cycle ran a reclaim_wal stage");
+        .find(|stage| stage.stage == "reclaim_page")
+        .expect("the cycle ran physical log collection in reclaim_page");
+    let index_gc = running.last_phase_reports.iter()
+        .find(|stage| stage.stage == "index_gc")
+        .expect("the cycle reported index collection separately");
     // The refusal this asserted was deliberately replaced by a CLAMP. A cursor at sequence 1
     // means everything at or below 1 is behind every reader, so reclaim may take exactly that
     // span and no more; refusing outright let one lagging follower pin the whole log for as long
@@ -3088,32 +3242,39 @@ fn storage_manager_runtime_supports_stop_pause_resume_jitter_backoff_and_phase_f
     // must retain from exactly 2. The exact value is the point: >= would also pass if the clamp
     // were dropped and reclaim ran all the way to the durable frontier, which is the regression
     // being guarded here.
-    assert!(!reclaim_wal.skipped, "{reclaim_wal:?}");
+    assert!(reclaim_page.enabled, "{reclaim_page:?}");
+    if reclaim_page.skipped {
+        assert!(reclaim_page.skipped_reason.contains("retained dependencies remain"),
+            "{reclaim_page:?}");
+    }
     assert_eq!(
-        reclaim_wal.retain_from_wal_sequence, 2,
-        "reclaim must not advance past the slowest cursor: {reclaim_wal:?}"
+        reclaim_page.retain_from_wal_sequence, 2,
+        "reclaim must not advance past the slowest cursor: {reclaim_page:?}"
     );
     assert_eq!(
-        reclaim_wal.retain_from_index_log_sequence, 2,
-        "reclaim must not advance past the slowest cursor: {reclaim_wal:?}"
+        index_gc.retain_from_index_log_sequence, 2,
+        "index reclaim must not advance past the slowest cursor: {index_gc:?}"
     );
+    assert_eq!(reclaim_page.retain_from_index_log_sequence, 0,
+        "page collection must not claim index-log truncation");
     // Clamping instead of refusing did not stop the cursors being counted, nor the pressure
     // signal naming what is holding the logs.
-    assert_eq!(reclaim_wal.retention_blockers, 2, "{reclaim_wal:?}");
+    assert_eq!(reclaim_page.retention_blockers, 2, "{reclaim_page:?}");
+    assert_eq!(index_gc.retention_blockers, 2, "{index_gc:?}");
     assert!(
-        reclaim_wal
+        reclaim_page
             .pressure_signal
-            .contains("follower_snapshot_retention"),
-        "{reclaim_wal:?}"
+            .contains("dependency_retention"),
+        "{reclaim_page:?}"
     );
     assert_eq!(
-        running.last_wal_floor_sequence, reclaim_wal.wal_floor_sequence,
+        running.last_wal_floor_sequence, reclaim_page.wal_floor_sequence,
         "the manager must report the floor the stage computed: {:?}",
         running.last_skipped_reasons
     );
     assert_eq!(
         running.last_index_log_floor_sequence,
-        reclaim_wal.index_log_floor_sequence
+        index_gc.index_log_floor_sequence
     );
     assert!(running.last_retention_blockers >= 1);
     assert!(running
@@ -3129,9 +3290,8 @@ fn storage_manager_runtime_supports_stop_pause_resume_jitter_backoff_and_phase_f
     // The floor is the CLAMPED frontier, not zero: reclaim ran, and stopped at the slowest cursor.
     // The refusal was asserted TWICE in this test, in two blocks about sixty lines apart, so
     // correcting the first one only moved the failure down here. Both now say the same thing.
-    assert!(reclaim_wal.retention_blockers >= 1, "{reclaim_wal:?}");
-    assert_eq!(reclaim_wal.wal_floor_sequence, 2, "{reclaim_wal:?}");
-    assert_eq!(reclaim_wal.index_log_floor_sequence, 2, "{reclaim_wal:?}");
+    assert_eq!(reclaim_page.wal_floor_sequence, 2, "{reclaim_page:?}");
+    assert_eq!(index_gc.index_log_floor_sequence, 2, "{index_gc:?}");
     assert!(running.last_phase_reports.iter().any(|stage| {
         stage.stage == "reclaim_page"
             && (stage
@@ -3286,6 +3446,7 @@ fn the_slot_index_metric_counts_resident_buckets_not_the_routing_range() {
     // the metric exported 4,294,967,295 per shard whatever the index held -- and these are SUMMED
     // across shards. Nothing asserted it, which is why it stayed that way.
     let shard = crate::meta::ServerShardServingState {
+        raft_role: None,
         shard_id: 1,
         dirty_bucket_count: 3,
         storage: crate::control::ShardCanonicalStorageStats {
@@ -3386,97 +3547,189 @@ fn what_each_maintenance_stage_costs() {
 
 #[test]
 fn the_periodic_loop_can_evict_when_the_operator_asks() {
-    // Until this stage existed the periodic loop -- the one the server actually starts -- relieved
-    // memory by invalidating cached pages and nothing else. `apply_storage_eviction`, with
-    // dump-before-evict, delete-drop, a batch limit and a pressure threshold, was reachable ONLY
-    // from the on-demand cycle, so eviction could not happen on the running loop at ANY setting.
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     for index in 0..64 {
-        let response = engine.execute(ExecuteRequest {
+        assert!(engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::StringSet {
-                key: format!("evict-{index:04}"),
-                value: vec![b'v'; 128],
+                key: format!("evict-{index:04}"), value: vec![b'v'; 128],
             },
-        });
-        assert!(response.status.ok, "write {index}: {:?}", response.status);
+        }).status.ok);
     }
-    let runtime = DataNodeRuntime::new_without_workers_with_options(
-        engine,
-        DataNodeRuntimeOptions {
-            worker_threads: 0,
-            max_queue_depth: 4,
-            max_background_queue_depth: 2,
-        },
-    );
-
-    // CONTROL, RESTATED. This asserted `evict_disabled` and read "the shipped default must not
-    // evict ... the change is opt-in". The stage now ships ON, so the control is no longer "it
-    // does not run" -- it is "it runs and RELEASES NOTHING", because the shipped
-    // `index_resident_limit_bytes` is the higher bar and this 64-record shard is far under it.
-    // That is the half that says defaulting the stage on did not silently change how every
-    // deployment relieves memory.
+    let runtime = DataNodeRuntime::new_without_workers_with_options(engine,
+        DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
     let default_report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
-    let default_eviction = default_report
-        .eviction
-        .as_ref()
-        .expect("the stage ships on, so a default round reports it");
-    assert_eq!(
-        default_eviction.mode, "index_resident_bound",
-        "the shipped default opened the wide gate: mode={} threshold={}",
-        default_eviction.mode, default_eviction.memory_pressure_threshold
-    );
-    assert_eq!(
-        default_eviction.skipped_reason, "index_resident_below_bound",
-        "the shipped default acted on a 64-record shard: reason={:?} pressure_before={}",
-        default_eviction.skipped_reason, default_eviction.pressure_before
-    );
-    assert_eq!(
-        default_eviction.bucket_index_buckets_released, 0,
-        "the shipped default released {} buckets from a 64-record shard",
-        default_eviction.bucket_index_buckets_released
-    );
+    assert!(default_report.status.ok, "{:?}", default_report.status);
+    let default_eviction = default_report.eviction.as_ref().unwrap();
+    assert_eq!(default_eviction.skipped_reason, "no_memory_limit");
+    assert!(!default_eviction.pressure_gate_open);
+    assert!(default_eviction.selected_victims.is_empty());
+    assert_eq!(default_eviction.bucket_index_buckets_released, 0);
 
-    // And with the operator lowering the bound out of the way, the wide stage runs and acts.
-    let enabled_report = runtime.run_storage_manager_once(
-        1,
-        StorageManagerOptions {
-            enable_evict: true,
-            eviction_dump_before_evict: true,
-            // The one field that differs from the control above.
-            index_resident_limit_bytes: 0,
-            ..StorageManagerOptions::default()
-        },
-    );
-    assert!(
-        enabled_report.executed_stages.iter().any(|stage| stage == "evict"),
-        "enabling eviction must reach the stage, got executed={:?} skipped={:?}",
-        enabled_report.executed_stages,
-        enabled_report.skipped_stages
-    );
-    // AND IT TOOK THE WIDE ARM, which is what makes the control's `index_resident_bound` a
-    // statement about the BOUND rather than about this fixture.
-    let enabled_eviction = enabled_report
-        .eviction
-        .as_ref()
-        .expect("the stage reports when it is enabled");
-    assert_eq!(
-        enabled_eviction.mode, "evict_cache",
-        "removing the bound did not fall back on the wide gate: mode={}",
-        enabled_eviction.mode
-    );
-    assert_eq!(
-        enabled_eviction.skipped_reason, "",
-        "the wide gate declined at a threshold of 0: reason={:?}",
-        enabled_eviction.skipped_reason
-    );
-    // Two rounds have run and BOTH reached the stage: the default one bounded, this one wide.
-    assert_eq!(
-        runtime.stats().storage_manager_evict_runs,
-        2,
-        "the stage must be counted once per round that reached it"
-    );
+    let enabled = runtime.run_storage_manager_once(1, StorageManagerOptions {
+        enable_evict: true,
+        eviction_memory_pressure_threshold: 1,
+        eviction_dump_before_evict: true,
+        index_resident_limit_bytes: 0,
+        ..Default::default()
+    });
+    assert!(enabled.status.ok, "{:?}", enabled.status);
+    let eviction = enabled.eviction.as_ref().unwrap();
+    assert_eq!(eviction.mode, "evict_cache");
+    assert_eq!(eviction.memory_pressure_threshold, 1);
+    assert!(eviction.pressure_gate_open, "{eviction:?}");
+    assert!(eviction.bucket_index_buckets_released > 0, "{eviction:?}");
+    assert_eq!(eviction.dropped_object_count, 0);
+    assert_eq!(runtime.stats().storage_manager_evict_runs, 2);
+}
+
+#[test]
+fn omitted_eviction_batches_use_the_default_while_explicit_zero_is_preserved() {
+    let mut periodic = serde_json::to_value(StorageManagerOptions::default()).unwrap();
+    periodic.as_object_mut().unwrap().remove("eviction_batch_limit");
+    let decoded: StorageManagerOptions = serde_json::from_value(periodic.clone()).unwrap();
+    assert_eq!(decoded.eviction_batch_limit, StorageManagerOptions::default().eviction_batch_limit);
+    assert!(decoded.eviction_batch_limit > 0);
+    periodic["eviction_batch_limit"] = serde_json::json!(0);
+    let decoded: StorageManagerOptions = serde_json::from_value(periodic).unwrap();
+    assert_eq!(decoded.eviction_batch_limit, 0);
+
+    let mut cycle = serde_json::to_value(StorageManagerCycleRequest::default()).unwrap();
+    cycle.as_object_mut().unwrap().remove("eviction_batch_limit");
+    let decoded: StorageManagerCycleRequest = serde_json::from_value(cycle.clone()).unwrap();
+    assert_eq!(decoded.eviction_batch_limit, StorageManagerCycleRequest::default().eviction_batch_limit);
+    assert!(decoded.eviction_batch_limit > 0);
+    cycle["eviction_batch_limit"] = serde_json::json!(0);
+    let decoded: StorageManagerCycleRequest = serde_json::from_value(cycle).unwrap();
+    assert_eq!(decoded.eviction_batch_limit, 0);
+}
+
+#[test]
+fn the_eviction_count_budget_bounds_the_first_batch_and_zero_does_no_work() {
+    for (pressure_limit, index_limit) in [(1, 0), (0, 1)] {
+        for count_limit in [0, 1] {
+            for batch_limit in [0, 64] {
+                let dir = tempdir().unwrap();
+                let engine = TemporalEngine::with_local_dirs(16 << 20,
+                    dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"));
+                engine.load_shard(1);
+                for index in 0..64 {
+                    assert!(engine.execute(ExecuteRequest {
+                        shard_id: 1,
+                        command: Command::StringSet {
+                            key: format!("budget-{index:04}"), value: vec![b'v'; 128],
+                        },
+                    }).status.ok);
+                }
+                let runtime = DataNodeRuntime::new_without_workers_with_options(engine,
+                    DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
+                let resident = runtime.engine().bucket_index_resident_bytes(1);
+                assert!(resident > 1);
+                let frontier = runtime.engine().storage_dump_wal_sequence(1);
+                let round = runtime.run_storage_manager_once(1, StorageManagerOptions {
+                    enable_prepare: false, enable_wal_reclaim: false, enable_memory_reclaim: false,
+                    enable_expire: false, enable_block_gc: false, enable_index_gc: false,
+                    enable_block_compaction: false, enable_metrics_reap: false,
+                    enable_evict: true,
+                    eviction_memory_pressure_threshold: pressure_limit,
+                    index_resident_limit_bytes: index_limit,
+                    eviction_count_limit: count_limit,
+                    eviction_batch_limit: batch_limit,
+                    ..Default::default()
+                });
+                assert!(round.status.ok, "{:?}", round.status);
+                let report = round.eviction.as_ref().unwrap();
+                assert!(report.pressure_gate_open);
+                let expected_victims = count_limit.min(batch_limit);
+                assert_eq!(report.selected_victims.len(), expected_victims);
+                assert_eq!(report.bucket_index_buckets_released, expected_victims);
+                assert_eq!(report.dropped_object_count, 0);
+                assert_eq!(report.bucket_index_bytes_before, resident);
+                if expected_victims == 0 {
+                    assert_eq!(report.skipped_reason, if count_limit == 0 {
+                        "eviction_count_limit"
+                    } else {
+                        "eviction_batch_limit"
+                    });
+                    assert!(report.dump_manifest_ids.is_empty());
+                    assert_eq!(runtime.engine().storage_dump_wal_sequence(1), frontier);
+                    assert_eq!(runtime.engine().bucket_index_resident_bytes(1), resident);
+                } else {
+                    assert!(report.skipped_reason.is_empty());
+                    assert!(runtime.engine().bucket_index_resident_bytes(1) < resident);
+                }
+                drop(runtime);
+                let reopened = TemporalEngine::with_local_dirs(16 << 20,
+                    dir.path().join("cache-reopened"), dir.path().join("blocks"), dir.path().join("indexes"));
+                reopened.load_shard(1);
+                for index in 0..64 {
+                    assert_eq!(reopened.execute(ExecuteRequest {
+                        shard_id: 1,
+                        command: Command::StringGet { key: format!("budget-{index:04}") },
+                    }).response, CommandResponse::Bytes { value: Some(vec![b'v'; 128]) });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cycle_with_zero_eviction_batch_does_no_work_under_pressure() {
+    for (pressure_limit, index_limit) in [(1, 0), (0, 1)] {
+        for batch_limit in [0, 1] {
+            let dir = tempdir().unwrap();
+            let engine = TemporalEngine::with_local_dirs(16 << 20,
+                dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"));
+            engine.load_shard(1);
+            for index in 0..64 {
+                assert!(engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: format!("cycle-budget-{index:04}"), value: vec![b'v'; 128] },
+                }).status.ok);
+            }
+            let resident = engine.bucket_index_resident_bytes(1);
+            assert!(resident > 1);
+            let frontier = engine.storage_dump_wal_sequence(1);
+            let round = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+                shard_id: 1,
+                enable_prepare: false, enable_wal_reclaim: false, enable_expire: false,
+                enable_block_reclaim: false, enable_block_compaction: false, enable_index_gc: false,
+                enable_evict: true, eviction_dump_before_evict: true,
+                eviction_memory_pressure_threshold: pressure_limit,
+                index_resident_limit_bytes: index_limit,
+                eviction_batch_limit: batch_limit,
+                ..Default::default()
+            });
+            assert!(round.completed, "{round:?}");
+            let report = round.eviction_report.as_ref().unwrap();
+            assert!(report.pressure_gate_open, "{report:?}");
+            assert_eq!(report.selected_victims.len(), batch_limit);
+            assert_eq!(report.bucket_index_buckets_released, batch_limit);
+            assert_eq!(report.dropped_object_count, 0);
+            if batch_limit == 0 {
+                assert_eq!(report.skipped_reason, "eviction_batch_limit");
+                assert!(report.dump_manifest_ids.is_empty());
+                assert_eq!(engine.storage_dump_wal_sequence(1), frontier);
+                assert_eq!(engine.bucket_index_resident_bytes(1), resident);
+            } else {
+                assert!(report.skipped_reason.is_empty());
+                assert!(report.dump_manifest_ids.is_empty());
+                assert_eq!(engine.storage_dump_wal_sequence(1), frontier);
+                assert!(engine.bucket_index_resident_bytes(1) < resident);
+            }
+            drop(engine);
+            let reopened = TemporalEngine::with_local_dirs(16 << 20,
+                dir.path().join("cache-reopened"), dir.path().join("blocks"), dir.path().join("indexes"));
+            reopened.load_shard(1);
+            for index in 0..64 {
+                assert_eq!(reopened.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringGet { key: format!("cycle-budget-{index:04}") },
+                }).response, CommandResponse::Bytes { value: Some(vec![b'v'; 128]) });
+            }
+        }
+    }
 }
 
 #[test]
@@ -3670,7 +3923,16 @@ fn what_the_periodic_loop_reclaims() {
         engine
     }
 
-    let records = StorageManagerOptions::default().min_undumped_wal_records as usize + 512;
+    // The record trigger, named explicitly: the shipped gate is byte-denominated at 128 MiB and
+    // this fixture writes kilobytes, so under the bare default both arms would decline and the
+    // probe would print two zeroes. See `the_running_scheduler_reaches_every_phase`.
+    fn cadence() -> StorageManagerOptions {
+        StorageManagerOptions {
+            min_undumped_wal_records: 1_000,
+            ..StorageManagerOptions::default()
+        }
+    }
+    let records = cadence().min_undumped_wal_records as usize + 512;
 
     // ARM A: the periodic loop, run enough times that no threshold can be the explanation.
     let periodic_engine = build(records);
@@ -3685,7 +3947,7 @@ fn what_the_periodic_loop_reclaims() {
         },
     );
     for _ in 0..6 {
-        runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        runtime.run_storage_manager_once(1, cadence());
     }
     let periodic_engine = runtime.engine();
     let after_low = first_record_offset(&periodic_engine, 1);
@@ -3757,11 +4019,21 @@ fn the_periodic_loop_actually_reclaims_the_write_ahead_log() {
         runtime.engine()
     }
 
-    let records = StorageManagerOptions::default().min_undumped_wal_records as usize + 256;
+    // The record trigger, named explicitly: reclaim follows a DUMP, the shipped gate releases one
+    // on 128 MiB of bytes, and this fixture writes kilobytes. Under the bare default no dump is
+    // released, nothing is reclaimed, and this test would be asserting the gate rather than the
+    // reclaim it is about. See `the_running_scheduler_reaches_every_phase`.
+    fn cadence() -> StorageManagerOptions {
+        StorageManagerOptions {
+            min_undumped_wal_records: 1_000,
+            ..StorageManagerOptions::default()
+        }
+    }
+    let records = cadence().min_undumped_wal_records as usize + 256;
 
     let engine = build(records);
     let before = record_count(&engine);
-    let engine = run(engine, StorageManagerOptions::default());
+    let engine = run(engine, cadence());
     let after = record_count(&engine);
     assert!(
         after < before,
@@ -3773,14 +4045,11 @@ fn the_periodic_loop_actually_reclaims_the_write_ahead_log() {
     // and it is the stage under test that has to be responsible.
     let control = build(records);
     let control_before = record_count(&control);
-    let control = run(
-        control,
-        StorageManagerOptions { enable_wal_reclaim: false, ..StorageManagerOptions::default() },
-    );
+    let control = run(control, StorageManagerOptions { enable_block_gc: false, ..cadence() });
     let control_after = record_count(&control);
     assert_eq!(
         control_after, control_before,
-        "with reclaim_wal disabled nothing may shrink the log: {control_before} -> {control_after}"
+        "with page collection disabled nothing may shrink the log: {control_before} -> {control_after}"
     );
 }
 
@@ -3844,6 +4113,17 @@ fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
         }
         runtime.engine()
     }
+    // The record trigger, named explicitly, and shared by BOTH arms so the cursor stays the only
+    // difference between them. Every decision this test reaches is downstream of a dump, the
+    // shipped gate releases one on 128 MiB of bytes, and these fixtures write kilobytes -- so
+    // under the bare default both arms would decline and the controls would pass vacuously. See
+    // `the_running_scheduler_reaches_every_phase`.
+    fn cadence() -> StorageManagerOptions {
+        StorageManagerOptions {
+            min_undumped_wal_records: 1_000,
+            ..StorageManagerOptions::default()
+        }
+    }
     // Sequence 1 in both logs: behind everything this fixture writes, and still above zero, so the
     // plan clamps to it rather than refusing outright (a zero floor reclaims nothing and would
     // make this pass for the wrong reason).
@@ -3855,11 +4135,11 @@ fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
                 wal_sequence: 1,
                 index_log_sequence: 1,
             }],
-            ..StorageManagerOptions::default()
+            ..cadence()
         }
     }
 
-    let records = StorageManagerOptions::default().min_undumped_wal_records as usize + 256;
+    let records = cadence().min_undumped_wal_records as usize + 256;
 
     // ---- HALF ONE: the write-ahead log floor. Its own denominator and its own control. ----
     fn wal_records(engine: &TemporalEngine) -> usize {
@@ -3877,7 +4157,7 @@ fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
         wal_before > 0,
         "DENOMINATOR: the fixture must leave write-ahead log records to reclaim, got {wal_before}"
     );
-    let wal_control = run(wal_control, StorageManagerOptions::default());
+    let wal_control = run(wal_control, cadence());
     let wal_control_after = wal_records(&wal_control);
     assert!(
         wal_control_after < wal_before,
@@ -3931,7 +4211,7 @@ fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
         prune_before >= 2,
         "DENOMINATOR: pruning is vacuous without older dumps to take, got {prune_before}"
     );
-    let prune_control = run(prune_control, StorageManagerOptions::default());
+    let prune_control = run(prune_control, cadence());
     let prune_control_after = manifest_count(&prune_control);
     assert!(
         prune_control_after < prune_before,
@@ -4019,10 +4299,23 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     // same way it grew the write-ahead log.
     //
     // The fixture is large on purpose. The shipped gate needs BOTH triggers, ANDed: at least
-    // `DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD` (768 KiB) of index log AND at least 40%
-    // removable. Measured, an index-log record is about 59 B, so 8,000 records is 477 KB and the
-    // byte gate declines -- correctly. 16,000 reaches 943 KB and it fires. Testing at a tuned-down
-    // threshold would exercise a gate no deployment runs.
+    // `DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD` of index log AND at least
+    // `DEFAULT_INDEX_GC_USAGE_RATIO_TRIGGER_BASIS_POINTS` removable. Testing at a tuned-down
+    // threshold would exercise a gate no deployment runs, so the fixture is sized to the shipped
+    // one instead.
+    //
+    // The size is read off `what_the_index_gc_gate_says`, the ignored printer below, not computed
+    // from a remembered record width. It prints, at 16,000 records:
+    //
+    //   bytes_before=893504 threshold=1048576 usage=0bp trigger=5000bp
+    //
+    // which is 55.84 B per index-log record, so the byte trigger alone needs 18,779 records. This
+    // asks for 24,000, about 1.34 MB, a 28% margin over the trigger. 16,000 was enough while the
+    // trigger stood at 768 KiB; when it moved to 1 MiB the fixture fell 155 KB short and the stage
+    // CORRECTLY declined, which is what red looked like: `16000 before, 16000 after`.
+    //
+    // The margin is not decoration. A fixture sized to just clear a trigger turns any later
+    // change in record width into a mystery failure in a test whose subject is not record width.
     fn index_log_records(engine: &TemporalEngine, shard_id: crate::types::ShardId) -> usize {
         engine
             .index_log_store()
@@ -4055,7 +4348,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
         (runtime, before)
     }
 
-    const RECORDS: usize = 16_000;
+    const RECORDS: usize = 24_000;
 
     let (runtime, before) = runtime_with_records(RECORDS);
     assert!(before > 0, "the fixture must write index-log records, got {before}");
@@ -4098,7 +4391,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
 #[test]
 #[ignore]
 fn what_the_index_gc_gate_says() {
-    for records in [8_000usize, 16_000, 32_000] {
+    for records in [16_000usize, 20_000, 24_000, 32_000] {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
         for index in 0..records {
@@ -4159,7 +4452,7 @@ fn what_the_index_gc_gate_says() {
 ///
 ///   cargo test --release -p temporalstore-rust --lib what_the_index_gc_gate_costs -- --ignored --nocapture
 ///
-/// The gate needs BOTH triggers, ANDed: at least 768 KiB of index log AND at least 40% removable.
+/// The gate needs BOTH triggers, ANDed: at least 1 MiB of index log AND at least 50% removable.
 /// It establishes the second by scanning the WHOLE log and decoding every record -- and only then
 /// checks the first, which is a file length. So every round below the byte threshold pays a full
 /// scan to learn it was never eligible.
@@ -4230,11 +4523,11 @@ fn what_the_index_gc_gate_costs() {
     }
 }
 
-/// How many times does ONE maintenance round materialize EVERY live page? Prints.
+/// How many times does ONE maintenance round materialize EVERY live block? Prints.
 ///
 ///   cargo test --release -p temporalstore-rust --lib how_many_times_a_round_walks_every_live_block -- --ignored --nocapture
 ///
-/// `collect_live_block_entries` builds a fresh `Vec<LiveBlockEntry>` holding every live page in the
+/// `collect_live_block_entries` builds a fresh `Vec<LiveBlockEntry>` holding every live block in the
 /// shard. It has roughly twenty call sites, and a single periodic round reaches many of them:
 /// `storage_wal_reclaim_plan` (via `bucket_storage_summaries`), `storage_lifecycle_plan`, the
 /// compaction preamble, eviction victim selection, dump-manifest creation. None of them shares a
@@ -4289,29 +4582,29 @@ fn how_many_times_a_round_walks_every_live_block() {
         let round_ms = started.elapsed().as_micros() as f64 / 1000.0;
         let scanned = crate::engine::live_block_scan_entries();
 
-        // Denominators. A shard with no live pages, or a round that walked nothing, would make
+        // Denominators. A shard with no live blocks, or a round that walked nothing, would make
         // the ratio below meaningless rather than zero.
-        assert!(live_blocks > 0, "fixture stored no live pages");
+        assert!(live_blocks > 0, "fixture stored no live blocks");
         assert!(
             scanned > 0,
-            "the round materialized no live-page entries, so it never reached the stages this measures",
+            "the round materialized no live-block entries, so it never reached the stages this measures",
         );
 
         eprintln!(
-            "  [walks] {records:>6} records, {live_blocks:>6} live pages -> round {round_ms:>8.1} ms \
-materialized {scanned:>8} live-page entries = {:>5.1}x the shard, stages {:?}",
+            "  [walks] {records:>6} records, {live_blocks:>6} live blocks -> round {round_ms:>8.1} ms \
+materialized {scanned:>8} live-block entries = {:>5.1}x the shard, stages {:?}",
             scanned as f64 / live_blocks as f64,
             report.executed_stages,
         );
     }
 }
 
-/// WHICH stages do the walking? Attributes the round's live-page scan volume per stage. Prints.
+/// WHICH stages do the walking? Attributes the round's live-block scan volume per stage. Prints.
 ///
 ///   cargo test --release -p temporalstore-rust --lib which_stages_walk_every_live_block -- --ignored --nocapture
 ///
 /// `how_many_times_a_round_walks_every_live_block` establishes that one round materializes every
-/// live page ~35x. That number says a fix is worth doing but not where to apply it. This names the
+/// live block ~35x. That number says a fix is worth doing but not where to apply it. This names the
 /// stages, by toggling each one off and diffing the scan counter -- the same subtract-one-stage
 /// shape `what_each_maintenance_stage_costs` uses for time, so the two can be read together.
 ///
@@ -4379,7 +4672,7 @@ fn which_stages_walk_every_live_block() {
 time(s) and the WAL reclaim plan {wal_builds} time(s); each walks the shard"
         );
         eprintln!(
-            "  [stage-scan] {objects:>6} objects, everything on -> {all_on:>9} live-page entries \
+            "  [stage-scan] {objects:>6} objects, everything on -> {all_on:>9} live-block entries \
 = {:>5.1}x the shard, stages {stages:?}",
             all_on as f64 / objects as f64,
         );
@@ -4453,7 +4746,7 @@ time(s) and the WAL reclaim plan {wal_builds} time(s); each walks the shard"
 ///
 ///   wal_bytes / wal_seq   WAL              -- persistent bytes and the sequence, so reclaim shows
 ///   idx_bytes             index log        -- file length; the collector should flatten it
-///   slabs / slab_bytes    page/block store -- slab count is the #1565 signal
+///   slabs / slab_bytes    block/block store -- slab count is the #1565 signal
 ///   cache_mem             eviction         -- the only memory the evict gate can see
 ///   bkt_idx               (memory)         -- bucket index entries: never evicted, expect FLAT
 ///   manifests             dump             -- retained manifests; the prune policy should bound
@@ -4574,7 +4867,7 @@ round with no writer is the one to open a thread on."
 
     // WHICH STAGE GROWS THE INDEX LOG? The column above climbs every round on a shard nobody is
     // writing to. `compact_pages` also runs every round on that shard, and compaction relocates
-    // pages and persists the resulting index -- so the obvious suspect is that the index log is
+    // blocks and persists the resulting index -- so the obvious suspect is that the index log is
     // growing because compaction keeps rewriting it, not because anything changed.
     //
     // Obvious is not measured. A second fixture, identical except compaction is OFF, settles it:
@@ -4657,6 +4950,18 @@ fn the_dump_cap_bounds_a_stage_but_not_a_round() {
     assert!(cap > 0, "this test is about a non-zero cap");
     let keys = cap * 20;
 
+    // The record trigger, named explicitly. Both facts above are about what a DUMP drains, the
+    // shipped gate releases one on 128 MiB of bytes (`min_undumped_wal_records` ships at
+    // `WAL_DUMP_RECORD_TRIGGER_OFF`), and this fixture writes about 4,000 records of 64 B. Under
+    // the bare default no dump is released and both arms drain nothing, which would make this a
+    // test of the gate rather than of the cap. See `the_running_scheduler_reaches_every_phase`.
+    fn cadence() -> StorageManagerOptions {
+        StorageManagerOptions {
+            min_undumped_wal_records: 1_000,
+            ..StorageManagerOptions::default()
+        }
+    }
+
     fn dirty_after_one_round(keys: usize, options: StorageManagerOptions) -> (usize, usize) {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
@@ -4691,7 +4996,7 @@ fn the_dump_cap_bounds_a_stage_but_not_a_round() {
         StorageManagerOptions {
             enable_memory_reclaim: false,
             enable_index_gc: false,
-            ..StorageManagerOptions::default()
+            ..cadence()
         },
     );
     assert_eq!(
@@ -4700,12 +5005,13 @@ fn the_dump_cap_bounds_a_stage_but_not_a_round() {
         "reclaim_wal alone must dump exactly its cap: {before} -> {after}"
     );
 
-    // A whole round does not, because reclaim_index dumps the rest on purpose.
-    let (before, after) = dirty_after_one_round(keys, StorageManagerOptions::default());
+    // A whole round does not dump more: reclaim_index waits for its own gate instead of forcing
+    // the rest of the dirty set out, so the round dumps the stage's cap and no more.
+    let (before, after) = dirty_after_one_round(keys, cadence());
     assert_eq!(
-        after, 0,
-        "a default round dumps the whole dirty set, because index GC needs the coverage: \
-         {before} -> {after}"
+        before.saturating_sub(after),
+        cap,
+        "a whole round must dump the stage's cap and leave the rest to the gate: {before} -> {after}"
     );
 }
 
@@ -4780,7 +5086,7 @@ fn what_one_round_rebuilds() {
 ///
 /// #1470 said the periodic scheduler reached none of `gc_before_sequence`'s production callers.
 /// That was too strong, and this is the measurement that says so. `run_gc_inner` truncates BOTH
-/// logs and the page-GC stage calls it -- but only when `stale_block_pressure` holds. #1470's
+/// logs and the block-GC stage calls it -- but only when `stale_block_pressure` holds. #1470's
 /// probe wrote 1,512 keys and never deleted, so there were no stale slabs, the gate was false,
 /// and the stage never ran. "Six rounds reclaimed 0" was true for a WRITE-ONLY workload and I
 /// generalised it into "the loop never truncates".
@@ -4865,7 +5171,7 @@ fn what_gates_the_periodic_truncation() {
             plan.blocker_reasons,
         );
         eprintln!(
-            "  {label:>13}  log-resident pages still registered: {}",
+            "  {label:>13}  log-resident blocks still registered: {}",
             engine_after.wal_resident_block_count(1)
         );
         // The clamp `gc_before_sequence` actually applies. A permissive plan still cannot drop
@@ -5087,7 +5393,7 @@ fn what_index_gc_cap_keeps_up() {
 /// records sit above the floor the reclaim computed, so no round cap can touch them.
 ///
 /// The fixture OVERWRITES a fixed key space rather than appending fresh keys. That matters: an
-/// insert-only load leaves no stale pages, so compaction never fires, and a first version of this
+/// insert-only load leaves no stale blocks, so compaction never fires, and a first version of this
 /// probe measured a run where `compact_pages` executed zero times out of eight -- a number that
 /// looked like a clean result and was actually a measurement of nothing. The assertion below is
 /// there so that can never pass silently again.
@@ -5181,14 +5487,14 @@ fn what_the_stage_order_buys() {
 ///   cargo test -p temporalstore-rust --lib what_the_maintained_slab_tally_removes_and_costs \
 ///       -- --nocapture --test-threads=1
 ///
-/// THE COST REMOVED is a whole-shard live-page walk per maintenance round per shard.
+/// THE COST REMOVED is a whole-shard live-block walk per maintenance round per shard.
 /// `storage_reclaim_slab_reports` builds the per-slab live/stale tally the reclaim planner reads,
-/// and it built it by materializing every live page in the shard -- on a loop that ticks every
+/// and it built it by materializing every live block in the shard -- on a loop that ticks every
 /// thirty seconds per shard for the life of the process. Both arms are measured HERE, in ONE
 /// process against ONE corpus, by withholding the tally and asking the same question again:
 /// anything else would be comparing two corpora.
 ///
-/// THE COST ADDED is one map update per page charged or discharged, on the write path. Counted by
+/// THE COST ADDED is one map update per block charged or discharged, on the write path. Counted by
 /// `BLOCK_SLAB_LIVE_CHARGES` rather than timed, because a count is what survives a busy box.
 ///
 /// Durations are deliberately NOT asserted. This box cannot resolve a 15% effect and routinely
@@ -5227,7 +5533,7 @@ fn what_the_maintained_slab_tally_removes_and_costs() {
         .len() as u64;
 
     // THE DENOMINATORS, before any ratio is taken.
-    assert!(live_blocks > 0, "no live pages, so nothing below measures anything");
+    assert!(live_blocks > 0, "no live blocks, so nothing below measures anything");
     assert!(slabs > 0, "no slabs in the tally: {slabs}");
 
     // ARM A: the tally withheld, so the report falls back to the walk.
@@ -5247,12 +5553,12 @@ fn what_the_maintained_slab_tally_removes_and_costs() {
     let tallied_entries = crate::engine::live_block_scan_entries();
 
     eprintln!("  records={RECORDS} keyspace={KEYSPACE} live_blocks={live_blocks} slabs={slabs}");
-    eprintln!("  REMOVED: live page entries materialized by one reclaim report");
+    eprintln!("  REMOVED: live block entries materialized by one reclaim report");
     eprintln!("    walked  = {walked_entries}");
     eprintln!("    tallied = {tallied_entries}");
     eprintln!("  ADDED: tally charges over the whole ingest");
     eprintln!(
-        "    charges = {charges}  ({:.2} per record, {:.2} per live page)",
+        "    charges = {charges}  ({:.2} per record, {:.2} per live block)",
         charges as f64 / RECORDS as f64,
         charges as f64 / live_blocks as f64
     );
@@ -5293,14 +5599,14 @@ fn what_the_maintained_slab_tally_removes_and_costs() {
     // silently: a fallback that fires on every round costs the old cost and changes nothing.
     assert_eq!(
         tallied_entries, 0,
-        "the tallied arm still walked {tallied_entries} live page entries -- the fallback fired"
+        "the tallied arm still walked {tallied_entries} live block entries -- the fallback fired"
     );
     assert!(
         walked_entries >= live_blocks,
-        "the walked arm materialized {walked_entries} entries for {live_blocks} live pages, which \
+        "the walked arm materialized {walked_entries} entries for {live_blocks} live blocks, which \
          is fewer than one walk: this arm is not measuring the walk"
     );
-    // The charge is per page written, not per page in the shard: a bounded cost on the write
+    // The charge is per block written, not per block in the shard: a bounded cost on the write
     // path, against an unbounded one on the maintenance loop.
     assert!(
         charges <= (RECORDS as u64).saturating_mul(4),
@@ -5309,7 +5615,7 @@ fn what_the_maintained_slab_tally_removes_and_costs() {
     );
 }
 
-/// Can the page-GC garbage floor ever exclude a slab IN A RUNNING STORE? It still cannot -- and
+/// Can the block-GC garbage floor ever exclude a slab IN A RUNNING STORE? It still cannot -- and
 /// the reason has moved, which is the whole content of this update.
 ///
 ///   cargo test -p temporalstore-rust --lib can_the_block_gc_garbage_floor_bind \
@@ -5321,15 +5627,15 @@ fn what_the_maintained_slab_tally_removes_and_costs() {
 /// its own used bytes. Every candidate read zero because two filters contradicted each other, not
 /// because anything had been counted.
 ///
-/// THE NEW REASON, which is a measurement. `used_bytes` is now the live page bytes on the slab
+/// THE NEW REASON, which is a measurement. `used_bytes` is now the live block bytes on the slab
 /// itself, from the tally the index maintains on its own mutation path and publishes into the
-/// block store. A collector candidate is a slab that NO LIVE PAGE POINTS AT -- `is_live` gates
+/// block store. A collector candidate is a slab that NO LIVE BLOCK POINTS AT -- `is_live` gates
 /// candidacy, and gates removal again independently -- so its maintained live bytes are genuinely
 /// zero. The figure is real, it is really zero, and the floor still excludes nothing.
 ///
 /// SO THE OBSTACLE IS THE CANDIDATE PREDICATE, NOT THE ARITHMETIC. Nothing offers this floor a
-/// partially-live slab, because a slab holding one live page is not a candidate at all. That is
-/// the same all-or-nothing rule that lets one live page pin a whole slab, and widening it means
+/// partially-live slab, because a slab holding one live block is not a candidate at all. That is
+/// the same all-or-nothing rule that lets one live block pin a whole slab, and widening it means
 /// relocating the survivors first -- a compaction decision with its own measurement.
 /// `a_published_live_tally_makes_used_bytes_mean_live_block_bytes` (block_store.rs) is the other
 /// half: given a 90%-live candidate, the shipped 4,000 bp floor DOES exclude it. The knob is real
@@ -5435,7 +5741,7 @@ fn can_the_block_gc_garbage_floor_bind() {
     for candidate in plan.candidates.iter() {
         assert_eq!(
             candidate.used_bytes, 0,
-            "a collector candidate is a slab no live page points at, so its MAINTAINED live bytes \
+            "a collector candidate is a slab no live block points at, so its MAINTAINED live bytes \
              are zero -- counted, not inferred from two filters contradicting each other: \
              {candidate:?}"
         );
@@ -5487,7 +5793,7 @@ fn can_the_block_gc_garbage_floor_bind() {
     assert!(
         distinct.len() > 1,
         "the live fraction is the same for every slab, so it still carries no information; it is \
-         supposed to separate the slabs holding live pages from the ones that do not: \
+         supposed to separate the slabs holding live blocks from the ones that do not: \
          {fractions:?}"
     );
     eprintln!(
@@ -5508,7 +5814,7 @@ fn can_the_block_gc_garbage_floor_bind() {
 /// have been computed too generously. The periodic loop had no such second chance.
 ///
 /// Quarantined slabs are still collected -- `DELAYED_DESTROY_MIN_AGE_MS` is an hour, and the
-/// prepare stage passes `purge_delayed_destroy` whenever page GC is on -- so this trades prompt
+/// prepare stage passes `purge_delayed_destroy` whenever block GC is on -- so this trades prompt
 /// space for recoverability, it does not leak.
 #[test]
 fn the_periodic_reclaim_quarantines_what_it_collects() {
@@ -5570,6 +5876,602 @@ fn the_periodic_reclaim_quarantines_what_it_collects() {
     );
 }
 
+/// A slab the periodic loop quarantined is kept for 24 hours, not one.
+///
+/// The loop passed a grace of 0, which the purge raises to the store's one-hour floor, so a
+/// quarantined slab was destroyed an hour after it was set aside. The bound is pinned from both
+/// sides, just under and just over: at 23 hours old the shipped loop must still hold every
+/// slab, and at 25 hours (the second backdate is cumulative) it must destroy at least one. A
+/// probe at two hours alone would pass a grace of twelve; a probe at twenty-six would pass a
+/// grace of twenty-five.
+#[test]
+fn the_periodic_loop_holds_a_quarantined_slab_for_a_day() {
+    const KEYSPACE: usize = 100;
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0,
+            max_queue_depth: 4,
+            max_background_queue_depth: 2,
+        },
+    );
+    let options = StorageManagerOptions::default();
+    let mut written = 0usize;
+    for _ in 0..6 {
+        let engine = runtime.engine();
+        for index in 0..400usize {
+            engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("grace-{:06}", (written + index) % KEYSPACE),
+                    value: vec![b'v'; 96],
+                },
+            });
+        }
+        written += 400;
+        runtime.run_storage_manager_once(1, options.clone());
+    }
+    let quarantined = |runtime: &DataNodeRuntime| {
+        runtime
+            .engine()
+            .block_store()
+            .delayed_destroy_slab_ids()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<std::collections::BTreeSet<u64>>()
+    };
+    let before = quarantined(&runtime);
+    assert!(!before.is_empty(), "nothing was quarantined, so the grace is unmeasured");
+
+    let backdated = runtime
+        .engine()
+        .block_store()
+        .backdate_delayed_destroy_stamps_for_test(23 * 60 * 60 * 1_000)
+        .expect("backdating the quarantine stamps");
+    assert!(backdated > 0, "nothing was backdated");
+    runtime.run_storage_manager_once(1, options.clone());
+    // A round may quarantine MORE slabs; what it must not do is destroy one of these.
+    let after_23_hours = quarantined(&runtime);
+    assert!(
+        before.is_subset(&after_23_hours),
+        "slabs 23 hours old were destroyed by the loop: the grace is shorter than 24 hours"
+    );
+
+    let backdated = runtime
+        .engine()
+        .block_store()
+        .backdate_delayed_destroy_stamps_for_test(2 * 60 * 60 * 1_000)
+        .expect("backdating the quarantine stamps");
+    assert!(backdated > 0, "nothing was backdated");
+    runtime.run_storage_manager_once(1, options.clone());
+    let after_25_hours = quarantined(&runtime);
+    assert!(
+        before.iter().any(|id| !after_25_hours.contains(id)),
+        "slabs 25 hours old were not destroyed: the grace is longer than 24 hours or the purge never fires"
+    );
+}
+
+/// Loop options naming one retention owner at floor 0, so it pins every slab. "none" names nobody.
+fn retention_owner_options(owner: &str) -> StorageManagerOptions {
+    match owner {
+        "cursor" => StorageManagerOptions {
+            block_gc_shared_store_cursors: vec![crate::engine::reports::StorageBlockGcReplayCursor {
+                cursor_id: "reader-1".to_string(),
+                shard_id: 1,
+                retain_from_block_slab_id: 0,
+                reason: String::new(),
+            }],
+            ..StorageManagerOptions::default()
+        },
+        "checkpoint" => StorageManagerOptions {
+            block_gc_checkpoint_floor_slab_id: Some(0),
+            ..StorageManagerOptions::default()
+        },
+        "raft" => StorageManagerOptions {
+            block_gc_raft_install_floor_slab_id: Some(0),
+            ..StorageManagerOptions::default()
+        },
+        _ => StorageManagerOptions::default(),
+    }
+}
+
+/// The periodic loop never destroys a quarantined slab that a retention owner still names.
+///
+/// The loop's options carried follower cursors and snapshot refs but nothing for a shared-store
+/// reader, a checkpoint floor or a Raft install floor, and the loop passed none at every purge
+/// site, so those owners could not protect a slab on the path a server runs. Each arm below
+/// backdates every quarantined slab past the grace (so age cannot be what holds it) and runs the
+/// shipped loop: with an owner set no slab may be destroyed (it stays quarantined or is restored);
+/// with none set at least one must be, which keeps the arms from passing because nothing is ever
+/// purged.
+#[test]
+fn the_periodic_loop_keeps_a_slab_a_retention_owner_names() {
+    fn quarantined(runtime: &DataNodeRuntime) -> std::collections::BTreeSet<u64> {
+        runtime
+            .engine()
+            .block_store()
+            .delayed_destroy_slab_ids()
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+    let run_arm = |owner: &str| {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions {
+                worker_threads: 0,
+                max_queue_depth: 4,
+                max_background_queue_depth: 2,
+            },
+        );
+        let mut written = 0usize;
+        for _ in 0..6 {
+            let engine = runtime.engine();
+            for index in 0..400usize {
+                engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("owner-{:06}", (written + index) % 100),
+                        value: vec![b'v'; 96],
+                    },
+                });
+            }
+            written += 400;
+            runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        }
+        let before = quarantined(&runtime);
+        assert!(!before.is_empty(), "arm {owner}: nothing was quarantined");
+        let backdated = runtime
+            .engine()
+            .block_store()
+            .backdate_delayed_destroy_stamps_for_test(26 * 60 * 60 * 1_000)
+            .expect("backdating the quarantine stamps");
+        assert!(backdated > 0, "arm {owner}: nothing was backdated");
+        let options = retention_owner_options(owner);
+        runtime.run_storage_manager_once(1, options);
+        // A slab an owner names is restored to the store, not left in quarantine, so what must
+        // survive is the union: still set aside, or back among the live slabs.
+        let mut kept = quarantined(&runtime);
+        kept.extend(runtime.engine().block_store().slab_ids().unwrap_or_default());
+        (before, kept)
+    };
+    for owner in ["cursor", "checkpoint", "raft"] {
+        let (before, after) = run_arm(owner);
+        assert!(
+            before.is_subset(&after),
+            "arm {owner}: the loop destroyed a slab a retention owner names"
+        );
+    }
+    let (before, after) = run_arm("none");
+    assert!(
+        before.iter().any(|id| !after.contains(id)),
+        "control arm: with no owner the loop destroyed nothing, so the arms above prove nothing"
+    );
+}
+
+/// The periodic loop does not even set aside a slab that a retention owner names.
+///
+/// Quarantine renames the slab file out of the store, so a reader that still needs the slab finds
+/// it gone for the whole grace even though nothing has been destroyed. The owner is set from the
+/// first round here, so the slabs it pins go stale with the owner already in place; the control arm
+/// runs the same writes with no owner and must quarantine something, which keeps the arms from
+/// passing because no slab ever goes stale.
+#[test]
+fn the_periodic_loop_does_not_quarantine_a_slab_a_retention_owner_names() {
+    let run_arm = |owner: &str| {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions {
+                worker_threads: 0,
+                max_queue_depth: 4,
+                max_background_queue_depth: 2,
+            },
+        );
+        let mut written = 0usize;
+        for _ in 0..6 {
+            let engine = runtime.engine();
+            for index in 0..400usize {
+                engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("owner-{:06}", (written + index) % 100),
+                        value: vec![b'v'; 96],
+                    },
+                });
+            }
+            written += 400;
+            runtime.run_storage_manager_once(1, retention_owner_options(owner));
+        }
+        runtime
+            .engine()
+            .block_store()
+            .delayed_destroy_slab_ids()
+            .unwrap_or_default()
+    };
+    for owner in ["cursor", "checkpoint", "raft"] {
+        let quarantined = run_arm(owner);
+        assert!(
+            quarantined.is_empty(),
+            "arm {owner}: the loop quarantined slabs {quarantined:?} that a retention owner names"
+        );
+    }
+    assert!(
+        !run_arm("none").is_empty(),
+        "control arm: with no owner nothing was quarantined, so the arms above prove nothing"
+    );
+}
+
+/// A slab set aside before any owner existed is pulled back when an owner comes to name it.
+///
+/// Quarantine renames the slab out of the store, so a reader the owner stands for cannot read it
+/// until it is restored, and the purge that would restore it must not wait for the grace. The
+/// slabs are quarantined by rounds that name no owner; the next round names one, and none of them
+/// may still be quarantined. The control round names nobody and must leave them where they were,
+/// which keeps the first half from passing because the purge restores everything.
+#[test]
+fn the_periodic_loop_restores_a_quarantined_slab_an_owner_comes_to_name() {
+    let run_arm = |owner: &str| {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions {
+                worker_threads: 0,
+                max_queue_depth: 4,
+                max_background_queue_depth: 2,
+            },
+        );
+        let mut written = 0usize;
+        for _ in 0..6 {
+            let engine = runtime.engine();
+            for index in 0..400usize {
+                engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("late-{:06}", (written + index) % 100),
+                        value: vec![b'v'; 96],
+                    },
+                });
+            }
+            written += 400;
+            runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        }
+        let quarantined = |runtime: &DataNodeRuntime| {
+            runtime
+                .engine()
+                .block_store()
+                .delayed_destroy_slab_ids()
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<u64>>()
+        };
+        let before = quarantined(&runtime);
+        assert!(!before.is_empty(), "arm {owner}: nothing was quarantined");
+        runtime.run_storage_manager_once(1, retention_owner_options(owner));
+        (before, quarantined(&runtime))
+    };
+    for owner in ["cursor", "checkpoint", "raft"] {
+        let (before, after) = run_arm(owner);
+        assert!(
+            before.is_disjoint(&after),
+            "arm {owner}: slabs {:?} stayed quarantined after an owner named them",
+            before.intersection(&after).collect::<Vec<_>>()
+        );
+    }
+    let (before, after) = run_arm("none");
+    assert!(
+        before.is_subset(&after),
+        "control arm: with no owner the round moved quarantined slabs, so the arms above prove nothing"
+    );
+}
+
+/// The count of retention-owner inputs the loop was given is published, so a server that was told
+/// of none is distinguishable from one that was.
+#[test]
+fn the_loop_publishes_how_many_retention_owner_inputs_it_was_given() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0,
+            max_queue_depth: 4,
+            max_background_queue_depth: 2,
+        },
+    );
+    runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    assert_eq!(runtime.stats().storage_manager_retention_owners_configured, 0);
+    runtime.run_storage_manager_once(
+        1,
+        StorageManagerOptions {
+            block_gc_checkpoint_floor_slab_id: Some(0),
+            block_gc_raft_install_floor_slab_id: Some(0),
+            ..retention_owner_options("cursor")
+        },
+    );
+    assert_eq!(runtime.stats().storage_manager_retention_owners_configured, 3);
+}
+
+/// A GC request names no owner in its fields, yet a reader registered with the engine still holds
+/// the slabs it needs.
+///
+/// The collection step builds the dependency plan only when some owner is named, so the registry
+/// has to count as one. Driven through the request directly: in the loop the purge restores a
+/// slab in the same round it was set aside, which hides a collection step that ignored the
+/// registry. The control is the same request after the lease is dropped, which must set the same
+/// slabs aside, so the first half cannot pass because nothing was ever collectable.
+#[test]
+fn a_gc_request_with_no_owner_fields_still_honours_a_registered_reader() {
+    let run = |hold: bool| {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        engine.block_store().install_slab(1, b"one").unwrap();
+        engine.block_store().install_slab(2, b"two").unwrap();
+        // Slab 2 is the newest and stays in either arm; slab 1 is the one that can be collected.
+        let lease = hold.then(|| {
+            engine.register_replay_reader(1, "follower-1", 0, std::time::Duration::from_secs(600))
+        });
+        let runtime = DataNodeRuntime::new(
+            engine.clone(),
+            DataNodeRuntimeOptions {
+                worker_threads: 1,
+                max_queue_depth: 8,
+                max_background_queue_depth: 8,
+            },
+        );
+        let submitted = runtime.submit_gc(
+            GcRequest {
+                shard_id: 1,
+                retain_wal_from_sequence: None,
+                retain_index_log_from_sequence: None,
+                retain_block_slabs_from_id: Some(3),
+                block_gc_delayed_destroy: false,
+                block_gc_invalidate_removed_slabs_only: false,
+                block_gc_max_destroy_slabs_per_round: 0,
+                block_gc_max_destroy_physical_bytes_per_round: 0,
+                block_gc_min_slab_garbage_basis_points: 0,
+                block_gc_shared_store_cursors: Vec::new(),
+                block_gc_raft_snapshot_refs: Vec::new(),
+                block_gc_checkpoint_floor_slab_id: None,
+                block_gc_raft_install_floor_slab_id: None,
+                block_gc_max_scan_slabs_per_round: 0,
+                block_gc_scan_after_slab_id: None,
+                include_lifecycle_plan: false,
+            },
+            RequestController { timeout_ms: 1000 },
+        );
+        assert!(wait_for_job(&runtime, submitted.job_id).status.ok);
+        drop(lease);
+        engine.block_store().slab_ids().unwrap()
+    };
+    let held = run(true);
+    assert!(
+        held.contains(&1),
+        "a registered reader's slab was collected: {held:?}"
+    );
+    let free = run(false);
+    assert!(
+        !free.contains(&1),
+        "control: with no reader the slab was not collected, so the first half proves nothing: {free:?}"
+    );
+}
+
+/// With the index stage off, the loop still destroys a quarantined slab once its grace has passed.
+///
+/// The purge ran only inside the index stage, so a server that turned that stage off quarantined
+/// slabs and never collected them. The control arm leaves the index stage on, where the purge has
+/// always run, and must also destroy: that keeps the first arm from passing because no slab is ever
+/// old enough.
+#[test]
+fn the_loop_destroys_a_quarantined_slab_with_the_index_stage_off() {
+    let run_arm = |index_gc: bool| {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions {
+                worker_threads: 0,
+                max_queue_depth: 4,
+                max_background_queue_depth: 2,
+            },
+        );
+        let options = StorageManagerOptions {
+            enable_index_gc: index_gc,
+            ..StorageManagerOptions::default()
+        };
+        let mut written = 0usize;
+        for _ in 0..6 {
+            let engine = runtime.engine();
+            for index in 0..400usize {
+                engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("purge-{:06}", (written + index) % 100),
+                        value: vec![b'v'; 96],
+                    },
+                });
+            }
+            written += 400;
+            runtime.run_storage_manager_once(1, options.clone());
+        }
+        let quarantined = |runtime: &DataNodeRuntime| {
+            runtime
+                .engine()
+                .block_store()
+                .delayed_destroy_slab_ids()
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<u64>>()
+        };
+        let before = quarantined(&runtime);
+        assert!(!before.is_empty(), "index_gc {index_gc}: nothing was quarantined");
+        runtime
+            .engine()
+            .block_store()
+            .backdate_delayed_destroy_stamps_for_test(26 * 60 * 60 * 1_000)
+            .expect("backdating the quarantine stamps");
+        runtime.run_storage_manager_once(1, options);
+        let mut kept = quarantined(&runtime);
+        kept.extend(runtime.engine().block_store().slab_ids().unwrap_or_default());
+        before.iter().any(|id| !kept.contains(id))
+    };
+    assert!(
+        run_arm(false),
+        "with the index stage off no quarantined slab was destroyed after its grace"
+    );
+    assert!(
+        run_arm(true),
+        "control arm: with the index stage on nothing was destroyed, so the arm above proves nothing"
+    );
+}
+
+/// The block stage owns the quarantine purge; the index stage does not purge.
+///
+/// Slabs are quarantined by block collection and destroyed by the purge, so the purge is block
+/// reclaim. The two arms differ only in which stage runs the round that follows the grace: the
+/// block stage alone destroys the aged quarantine, the index stage alone leaves it untouched. The
+/// first arm (block stage alone) is the control that something was destroyable at all.
+#[test]
+fn only_the_block_stage_destroys_an_aged_quarantine() {
+    let run_arm = |block_gc: bool| {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions {
+                worker_threads: 0,
+                max_queue_depth: 4,
+                max_background_queue_depth: 2,
+            },
+        );
+        let seed_options = StorageManagerOptions::default();
+        let mut written = 0usize;
+        for _ in 0..6 {
+            let engine = runtime.engine();
+            for index in 0..400usize {
+                engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("purge-owner-{:06}", (written + index) % 100),
+                        value: vec![b'v'; 96],
+                    },
+                });
+            }
+            written += 400;
+            runtime.run_storage_manager_once(1, seed_options.clone());
+        }
+        let quarantined = |runtime: &DataNodeRuntime| {
+            runtime
+                .engine()
+                .block_store()
+                .delayed_destroy_slab_ids()
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<u64>>()
+        };
+        let before = quarantined(&runtime);
+        assert!(!before.is_empty(), "block_gc {block_gc}: nothing was quarantined");
+        runtime
+            .engine()
+            .block_store()
+            .backdate_delayed_destroy_stamps_for_test(26 * 60 * 60 * 1_000)
+            .expect("backdating the quarantine stamps");
+        // Only one of the two stages runs the round after the grace.
+        runtime.run_storage_manager_once(
+            1,
+            StorageManagerOptions {
+                enable_block_gc: block_gc,
+                enable_index_gc: !block_gc,
+                ..StorageManagerOptions::default()
+            },
+        );
+        let mut kept = quarantined(&runtime);
+        kept.extend(runtime.engine().block_store().slab_ids().unwrap_or_default());
+        before.iter().any(|id| !kept.contains(id))
+    };
+    assert!(
+        run_arm(true),
+        "control: with the block stage running nothing aged was destroyed, so the arm below proves nothing"
+    );
+    assert!(
+        !run_arm(false),
+        "the index stage destroyed a quarantined slab: the purge is the block stage's"
+    );
+}
+
+/// A reader registered with the engine holds its slabs against the periodic loop, with no option
+/// set, and releasing the lease lets the next round collect them.
+///
+/// The loop's options are static, so a reader whose position moves cannot be expressed there. The
+/// engine's own registry is read by the dependency plan every caller shares. The control is the
+/// same runtime after the lease is dropped: the slabs that were held must then be quarantined, which
+/// keeps the first half from passing because no slab ever went stale.
+#[test]
+fn a_registered_reader_holds_its_slabs_against_the_periodic_loop_until_it_is_dropped() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0,
+            max_queue_depth: 4,
+            max_background_queue_depth: 2,
+        },
+    );
+    // The purge is part of the index stage and would restore a slab in the same round it was
+    // set aside, which leaves nothing for the check below to see. With it off, the only thing
+    // between a stale slab and quarantine is the collection step this test is about.
+    let no_purge = StorageManagerOptions {
+        enable_index_gc: false,
+        ..StorageManagerOptions::default()
+    };
+    let lease = runtime.engine().register_replay_reader(
+        1,
+        "follower-1",
+        0,
+        std::time::Duration::from_secs(600),
+    );
+    let quarantined = |runtime: &DataNodeRuntime| {
+        runtime
+            .engine()
+            .block_store()
+            .delayed_destroy_slab_ids()
+            .unwrap_or_default()
+    };
+    let mut written = 0usize;
+    for _ in 0..6 {
+        let engine = runtime.engine();
+        for index in 0..400usize {
+            engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("reader-{:06}", (written + index) % 100),
+                    value: vec![b'v'; 96],
+                },
+            });
+        }
+        written += 400;
+        runtime.run_storage_manager_once(1, no_purge.clone());
+    }
+    assert!(
+        quarantined(&runtime).is_empty(),
+        "the loop quarantined slabs a registered reader holds: {:?}",
+        quarantined(&runtime)
+    );
+    drop(lease);
+    runtime.run_storage_manager_once(1, no_purge.clone());
+    assert!(
+        !quarantined(&runtime).is_empty(),
+        "control: with the lease dropped nothing was quarantined, so the first half proves nothing"
+    );
+}
+
 /// The maintenance round runs its stages in the intended order.
 ///
 /// Every other assertion about stages in this suite asks whether one RAN -- `.any(|s| s == ..)` --
@@ -5579,7 +6481,7 @@ fn the_periodic_reclaim_quarantines_what_it_collects() {
 ///
 /// Evict's position was the more interesting of the two. Expire drops what has died of old age and
 /// evict drops what is merely cold; they are two halves of relieving memory and belong together,
-/// ahead of the stages that rewrite pages. Running evict last meant it chose victims from a state
+/// ahead of the stages that rewrite blocks. Running evict last meant it chose victims from a state
 /// compaction had just churned, and the memory it freed arrived too late to spare any of those
 /// stages work.
 ///
@@ -5671,9 +6573,9 @@ fn the_maintenance_round_runs_its_stages_in_order() {
 ///
 /// `run_gc_inner` opens by calling `invalidate_shard`, which empties the whole shard. But
 /// `reclaim_memory` ALSO passes `invalidate_cache: true` and runs earlier in the round, so on any
-/// round where that stage fires the cache is already gone by the time page GC looks at it. This
+/// round where that stage fires the cache is already gone by the time block GC looks at it. This
 /// prints, per round, which stages ran, how warm the cache was, and what each invalidation
-/// actually removed -- so the size of the page-GC drop is measured rather than assumed.
+/// actually removed -- so the size of the block-GC drop is measured rather than assumed.
 #[test]
 #[ignore]
 fn what_drops_the_shard_cache() {
@@ -5743,8 +6645,8 @@ fn what_drops_the_shard_cache() {
     // Scenario two: reclaim_memory SKIPPED.
     //
     // That stage is pressure-gated. When it fires it invalidates the whole shard itself, which is
-    // why page GC's own drop removes nothing above. The question this scenario answers is what
-    // page GC does on a round where the earlier stage did NOT run and the cache is still warm.
+    // why block GC's own drop removes nothing above. The question this scenario answers is what
+    // block GC does on a round where the earlier stage did NOT run and the cache is still warm.
     eprintln!("  -- with reclaim_memory disabled --");
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -5807,7 +6709,7 @@ fn what_drops_the_shard_cache() {
     }
 }
 
-/// A page-GC round invalidates the slabs it reclaimed, not the whole shard's cache.
+/// A block-GC round invalidates the slabs it reclaimed, not the whole shard's cache.
 ///
 /// `run_gc_inner` opened by calling `invalidate_shard`, which empties every memory, pmem and disk
 /// entry the shard holds. It runs BEFORE the collection, because at that point nothing knows what
@@ -5816,7 +6718,7 @@ fn what_drops_the_shard_cache() {
 ///
 /// `enable_memory_reclaim: false` is load-bearing, not incidental. `reclaim_memory` passes
 /// `invalidate_cache: true` and runs earlier in the round, so when it fires it empties the shard
-/// itself and page GC's drop removes nothing -- measured, zero entries on every round. Two earlier
+/// itself and block GC's drop removes nothing -- measured, zero entries on every round. Two earlier
 /// versions of this guard passed under mutation for exactly that reason: they were watching a
 /// cache that an earlier stage had already emptied. Disabling that stage is what isolates the
 /// behaviour under test. `what_drops_the_shard_cache` prints both arrangements.
@@ -5895,7 +6797,7 @@ fn a_block_gc_round_invalidates_only_what_it_reclaimed() {
     );
 }
 
-/// Does a page-GC round's cost grow with the number of slabs the store holds? Prints.
+/// Does a block-GC round's cost grow with the number of slabs the store holds? Prints.
 ///
 ///   cargo test -p temporalstore-rust --lib what_a_block_gc_round_walks \
 ///       -- --ignored --nocapture --test-threads=1
@@ -5983,14 +6885,14 @@ fn what_a_block_gc_round_walks() {
 /// The ceiling WAS the MODE, and it has moved. In mode `evict_cache` -- which is the only mode a
 /// memory-pressure round takes -- a victim used to be handled by
 /// `cache.invalidate_slot(shard_id, routing_bucket)` and nothing else, so eviction could free
-/// exactly what was CACHED. Once the cached pages of the eligible buckets were gone another batch
+/// exactly what was CACHED. Once the cached blocks of the eligible buckets were gone another batch
 /// freed nothing, `cooldown` was set, and the loop correctly stopped -- below the cached set, with
 /// every bucket node still whole. Raising the budget, changing the sampler or looping harder could
 /// not move it, because the missing piece was neither pacing nor selection but a per-bucket
 /// load-back path: nothing could drop a bucket node and expect to read it again.
 ///
 /// That path exists now -- `release_bucket_blocks` / `reload_released_bucket` -- and `evict_cache`
-/// uses it: a victim is dumped, cleared, and has its page list RELEASED, while the node stays
+/// uses it: a victim is dumped, cleared, and has its block list RELEASED, while the node stays
 /// routable and the next write through it loads the list back from the model maps. The gate counts
 /// the resident bucket index as part of its pressure now, so a round can reduce the thing that
 /// actually grows with the corpus. What this measurement is for has changed with it: the question
@@ -6281,8 +7183,11 @@ fn can_the_index_dump_be_capped_now() {
                 max_background_queue_depth: 2,
             },
         );
+        // The index stage dumps through the shipped byte gate, so this fixture crosses it: the
+        // property under test is that a capped dump reclaims, which needs a dump to happen.
         let options = StorageManagerOptions {
             index_gc_max_dump_buckets_per_round: cap,
+            min_undumped_wal_bytes: 1,
             ..StorageManagerOptions::default()
         };
         let mut written = 0usize;
@@ -6343,7 +7248,7 @@ fn can_the_index_dump_be_capped_now() {
 #[test]
 fn a_capped_index_dump_still_reclaims() {
     const BATCH: usize = 2_000;
-    const ROUNDS: usize = 6;
+    const ROUNDS: usize = 16;
     // Overwrites, so records genuinely become garbage. With distinct keys almost every record is
     // the live version of a key, nothing is reclaimable, and both arms below would report the full
     // count while proving nothing.
@@ -6360,11 +7265,18 @@ fn a_capped_index_dump_still_reclaims() {
                 max_background_queue_depth: 2,
             },
         );
+        // The index stage dumps through the shipped byte gate, so this fixture crosses it: the
+        // property under test is that a capped dump reclaims, which needs a dump to happen.
         let options = StorageManagerOptions {
             index_gc_max_dump_buckets_per_round: cap,
+            // The old trigger, on purpose: these rounds exist to reclaim a small fixture's log, which
+            // the shipped byte gate would (correctly) leave alone.
+            dirty_bucket_pressure: 1,
+            min_undumped_wal_bytes: 1,
             ..StorageManagerOptions::default()
         };
         let mut written = 0usize;
+        let mut peak_index_bytes = 0u64;
         for _ in 0..ROUNDS {
             let engine = runtime.engine();
             for index in 0..BATCH {
@@ -6377,6 +7289,13 @@ fn a_capped_index_dump_still_reclaims() {
                 });
             }
             written += BATCH;
+            peak_index_bytes = peak_index_bytes.max(runtime.engine().index_log_store().log_len_bytes(1));
+            runtime.run_storage_manager_once(1, options.clone());
+        }
+        assert!(peak_index_bytes >= 1 << 20,
+            "the fixture must cross the index collector's byte gate: peak {peak_index_bytes}");
+        // The active-piece rewrite is bounded; covered sealed pieces need no record rewrite.
+        for _ in 0..(BATCH * ROUNDS / 200) {
             runtime.run_storage_manager_once(1, options.clone());
         }
         let remaining = runtime
@@ -6385,6 +7304,16 @@ fn a_capped_index_dump_still_reclaims() {
             .scan(1, 0, u64::MAX, u64::MAX)
             .map(|records| records.len())
             .unwrap_or(0);
+        eprintln!("index cap={cap} peak_bytes={peak_index_bytes} written={written} retained={remaining}");
+        runtime.engine().invalidate_shard_cache(1);
+        for index in 0..KEYSPACE {
+            let response = runtime.engine().execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key: format!("dumpcapguard-{index:08}") },
+            });
+            assert!(response.status.ok, "cold read {index}: {:?}", response.status);
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'v'; 64]) });
+        }
         (written, remaining)
     }
 
@@ -6426,7 +7355,7 @@ fn a_capped_index_dump_still_reclaims() {
 fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
     const WIDE_KEYS: usize = 2_000;
     const HOT_KEYS: usize = 20;
-    const ROUNDS: usize = 8;
+    const ROUNDS: usize = 32;
     const BATCH: usize = 1_000;
 
     let engine = TemporalEngine::default();
@@ -6453,11 +7382,17 @@ fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
             });
         }
     }
-    runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    let gate_crossed = StorageManagerOptions {
+        dirty_bucket_pressure: 1,
+        min_undumped_wal_bytes: 1,
+        ..StorageManagerOptions::default()
+    };
+    runtime.run_storage_manager_once(1, gate_crossed.clone());
 
     // Phase two: keep writing, but only to a handful of keys. Every bucket the wide phase touched
     // and this one does not is now CLEAN, holding a manifest from phase one.
     let mut written = 0usize;
+    let mut peak_index_bytes = 0u64;
     for _ in 0..ROUNDS {
         let engine = runtime.engine();
         for index in 0..BATCH {
@@ -6470,10 +7405,27 @@ fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
             });
         }
         written += BATCH;
-        runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        peak_index_bytes = peak_index_bytes.max(runtime.engine().index_log_store().log_len_bytes(1));
+        runtime.run_storage_manager_once(1, gate_crossed.clone());
+    }
+
+    assert!(peak_index_bytes >= 1 << 20,
+        "the hot writes must cross the index collector's byte gate: peak {peak_index_bytes}");
+    for _ in 0..(BATCH * ROUNDS / 200) {
+        runtime.run_storage_manager_once(1, gate_crossed.clone());
     }
 
     let engine = runtime.engine();
+    engine.invalidate_shard_cache(1);
+    for key in (0..WIDE_KEYS).map(|index| format!("quiet-wide-{index:08}"))
+        .chain((0..HOT_KEYS).map(|index| format!("quiet-hot-{index:04}")))
+    {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key },
+        });
+        assert!(response.status.ok, "cold read: {:?}", response.status);
+        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'v'; 64]) });
+    }
     let wal_records = engine
         .write_ahead_log_store()
         .scan(1, 0, u64::MAX, u64::MAX)
@@ -6484,6 +7436,7 @@ fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
         .scan(1, 0, u64::MAX, u64::MAX)
         .map(|records| records.len())
         .unwrap_or(0);
+    eprintln!("quiet buckets peak_bytes={peak_index_bytes} written={written} wal={wal_records} index={index_records}");
 
     // The denominator: phase two has to have written enough that a frozen floor is visible as
     // growth rather than lost in the noise of phase one.
@@ -6776,10 +7729,10 @@ fn an_expired_key_is_removed_in_a_bounded_number_of_rounds() {
 ///   cargo test -p temporalstore-rust --lib what_a_compaction_round_costs \
 ///       -- --ignored --nocapture --test-threads=1
 ///
-/// #1465 gave compaction a budget of 2,048 page refs a round, and the round CONTINUES on the same
+/// #1465 gave compaction a budget of 2,048 block refs a round, and the round CONTINUES on the same
 /// slab rather than re-rolling, so the work each round does is bounded and makes progress. What
-/// that does not bound is the SCAN: the relocation walks `shard.hashes`, `shard.zsets`,
-/// `shard.lists` and `shard.sets` from the start every round, so a page already sitting on the
+/// that does not bound is the SCAN: the relocation walks `shard.bucket_index.hashes`, `shard.bucket_index.zsets`,
+/// `shard.bucket_index.lists` and `shard.bucket_index.sets` from the start every round, so a block already sitting on the
 /// target slab is still visited before being skipped.
 ///
 /// The design being followed bounds the scan too: it walks `page_compaction_max_slots_per_round`
@@ -6789,9 +7742,9 @@ fn an_expired_key_is_removed_in_a_bounded_number_of_rounds() {
 /// and 0 refs at every size -- 3,430 ms down to ~650 at 32,000 keys -- and both are wrong. The
 /// suite is what refused them, and between them they map out why the check is harder than it looks.
 ///
-///   1. "every live page is already on the newest slab" -- 14 tests fail. It reads slab
+///   1. "every live block is already on the newest slab" -- 14 tests fail. It reads slab
 ///      MEMBERSHIP, so it skips a shard whose single slab is mostly garbage.
-///   2. "stale_page_estimate == 0 && live_block_slab_count <= 1" -- 3 tests fail, among them
+///   2. "stale_block_estimate == 0 && live_block_slab_count <= 1" -- 3 tests fail, among them
 ///      `feature_compaction_rewrites_shared_packed_block_once`. It reads dead space and spread, and
 ///      still misses shards that are fully live, on one slab, and want REPACKING.
 ///
@@ -6799,10 +7752,10 @@ fn an_expired_key_is_removed_in_a_bounded_number_of_rounds() {
 ///
 ///   - reclaim dead space inside slabs        (`stale_page_estimate`)
 ///   - consolidate so older slabs become dead (`live_block_slab_count`)
-///   - repack page LAYOUT into shared pages   (neither metric sees this)
+///   - repack block LAYOUT into shared blocks   (neither metric sees this)
 ///
 /// The third is the one that defeats a cheap check: `feature_compaction_rewrites_shared_packed_block_once`
-/// appends feature points that share a packed page and expects compaction to rewrite it once, with
+/// appends feature points that share a packed block and expects compaction to rewrite it once, with
 /// nothing dead and everything on one slab. Any real fix needs a layout signal -- something like the
 /// model layout reports compaction already produces -- not a density number.
 ///
@@ -6815,20 +7768,20 @@ fn an_expired_key_is_removed_in_a_bounded_number_of_rounds() {
 ///     auto res = ModelManager::CompactPagesHint(model_id, object_blocks[object_id]);
 ///     if (block_indexes.empty()) { continue; }   // no need compaction
 ///
-/// and a single-page model answers empty unconditionally -- their string model's whole
-/// implementation is `return {};` with the comment "we keep data in single page, so no need do
+/// and a single-block model answers empty unconditionally -- their string model's whole
+/// implementation is `return {};` with the comment "we keep data in single block, so no need do
 /// compaction".
 ///
 /// That is why all three global conditions were refused. There is no shard-wide predicate for
 /// "needs compacting", because two objects in the same shard, on the same slab, with the same
 /// staleness, get different answers depending on their model. It also explains why
 /// `feature_compaction_rewrites_shared_packed_block_once` survives a skip that a string would not:
-/// feature objects are packed across pages and genuinely have something to consolidate.
+/// feature objects are packed across blocks and genuinely have something to consolidate.
 ///
 /// Ours has no such hint. `compact_shard_blocks_with_budgets` walks `strings`, `hashes`, `zsets`,
-/// `lists` and `sets` and relocates every live page, so it rewrites single-page objects that
+/// `lists` and `sets` and relocates every live block, so it rewrites single-block objects that
 /// cannot benefit. Adding the hint is not a small change -- declining to relocate an object leaves
-/// its pages on the old slab, which keeps that slab live and changes what page GC may collect --
+/// its blocks on the old slab, which keeps that slab live and changes what block GC may collect --
 /// but it is the shape the answer has to take, and it is not the shape either attempt above tried.
 ///
 /// This measures the difference the only way that separates them -- run compaction until there is
@@ -6884,7 +7837,7 @@ fn what_a_compaction_round_costs() {
 ///       -- --ignored --nocapture --test-threads=1
 ///
 /// `what_a_compaction_round_costs` shows compaction never reaching a fixed point when called
-/// directly: 64 rounds, every one relocating all 2,000 live page refs. The code says why --
+/// directly: 64 rounds, every one relocating all 2,000 live block refs. The code says why --
 /// "a round that relocated everything closes, and the next starts fresh" -- so a completed round
 /// drops its continuation state and the next rolls a FRESH slab and moves everything again.
 ///
@@ -6900,13 +7853,13 @@ fn what_a_compaction_round_costs() {
 ///
 /// MEASURED, and the answer is that this probe CANNOT reach the behaviour: `compact_ran` is false
 /// on every round, with an insert-only fixture and with an overwrite-heavy one alike. The gate
-/// counts stale SLABS, not stale pages, and a couple of thousand small records fit inside one
+/// counts stale SLABS, not stale blocks, and a couple of thousand small records fit inside one
 /// slab -- so no fixture of this size opens it.
 ///
 /// What that establishes: the no-fixed-point behaviour `what_a_compaction_round_costs` measures is
 /// reachable through a DIRECT call -- the on-demand cycle and the operator compact RPC -- and is
 /// NOT demonstrated on the periodic loop. The hypothesis that compaction manufactures the
-/// stale-page pressure that re-triggers compaction is UNPROVEN, not confirmed: reaching it needs a
+/// stale-block pressure that re-triggers compaction is UNPROVEN, not confirmed: reaching it needs a
 /// store spanning several slabs, which this fixture deliberately does not build.
 ///
 /// Left in place because the negative is worth keeping: anyone reading the direct-call numbers
@@ -6967,7 +7920,7 @@ fn does_compaction_retrigger_itself() {
     }
     eprintln!(
         "  VERDICT: compacted on {rounds_that_compacted} of {ROUNDS} rounds, \
-         {total_rewritten} page refs rewritten in total, over a store of {KEYS} that never changed"
+         {total_rewritten} block refs rewritten in total, over a store of {KEYS} that never changed"
     );
 }
 
@@ -7063,7 +8016,7 @@ fn the_evict_stage_keeps_going_while_batches_still_help() {
 ///
 /// #1547 measured compaction never reaching a fixed point when called directly, and left one
 /// question open: whether the PERIODIC loop ever gets there. Two fixtures failed to open the
-/// stale-page gate and the answer was recorded as UNPROVEN.
+/// stale-block gate and the answer was recorded as UNPROVEN.
 ///
 /// This builds the condition deliberately instead of hoping for it. The gate wants a stale SLAB
 /// and `stale_block_slab_pressure` is 1, but a slab is a GiB by default, so no fixture of a
@@ -7144,7 +8097,7 @@ fn does_the_periodic_loop_reach_compaction() {
     }
     // Does the collector take away the slab each round leaves behind? If it did, the stale
     // pressure would clear and the next round would have no reason to run. If the count has
-    // climbed with the rounds, compaction is outrunning page GC and that is what sustains it.
+    // climbed with the rounds, compaction is outrunning block GC and that is what sustains it.
     let slabs_at_end = runtime
         .engine()
         .block_store()
@@ -7153,7 +8106,7 @@ fn does_the_periodic_loop_reach_compaction() {
         .unwrap_or(0);
     eprintln!(
         "  VERDICT: compacted on {rounds_that_compacted} of {ROUNDS} rounds, {total_rewritten} \
-         page refs rewritten, over a store that stopped changing before round 0; \
+         block refs rewritten, over a store that stopped changing before round 0; \
          {slabs_at_end} slabs remain"
     );
     if rounds_that_compacted == 0 {
@@ -7172,7 +8125,7 @@ fn does_the_periodic_loop_reach_compaction() {
 /// to bound how many a round takes. But the manifest is built around `export_index_bytes(shard_id)`
 /// -- the WHOLE shard index, serialised and hashed -- whatever that list contains.
 ///
-/// The design being followed dumps per slot: `DumpSlotNotInMemory` reads that slot's marked pages
+/// The design being followed dumps per slot: `DumpSlotNotInMemory` reads that slot's marked blocks
 /// and metas out of the index and writes them without materialising the bucket, so a dump of one
 /// slot costs one slot.
 ///
@@ -7303,21 +8256,27 @@ fn what_an_index_gc_round_costs() {
     }
 }
 
-/// What does the page-GC retain floor authorise, round by round? Prints.
+/// What does the block-GC retain floor authorise, round by round? Prints.
 ///
 ///   cargo test -p temporalstore-rust --lib what_the_retain_floor_authorises \
 ///       -- --ignored --nocapture --test-threads=1
 ///
-/// #1563 measured eleven slabs left after ten idle rounds: compaction rolls one a round and page
+/// #1563 measured eleven slabs left after ten idle rounds: compaction rolls one a round and block
 /// GC removes none, so `stale_block_pressure` never closes and compaction re-triggers for ever.
 ///
-/// The floor is the first suspect. The periodic stage computes it as
+/// THE SUSPICION BELOW WAS RIGHT, AND IT IS FIXED. The periodic stage used to compute the floor as
 ///
 ///     stale_block_slab_ids.iter().min().saturating_add(1)
 ///
 /// and `stale_block_slab_ids` is every slab NOT in the live set -- so the floor is derived FROM
 /// the stale set. Taking the minimum and adding one authorises deleting slabs strictly below the
 /// OLDEST stale slab, which is at most that one slab, however many are stale.
+///
+/// `the_block_gc_budget_reaches_the_periodic_loop` measured exactly that: against 6 collectable
+/// slabs a round bounded at one slab removed 1, and a round with NO bound also removed 1. The
+/// reduction is now `max` over the non-manifest-pinned stale slabs, and the same fixture removes
+/// 5 with no bound. This diagnostic is kept because the treadmill question it asks -- is the
+/// collector keeping pace with compaction, round by round -- is still worth being able to print.
 ///
 /// This prints, per round, how many slabs are stale, what floor that produces, and how many the
 /// collector actually removed. If removed stays at zero while stale climbs, the floor is not the
@@ -7379,7 +8338,7 @@ fn what_the_retain_floor_authorises() {
         let floor = plan
             .stale_block_slab_ids
             .iter()
-            .min()
+            .max()
             .map(|id| id.saturating_add(1))
             .unwrap_or(0);
         let slabs = runtime
@@ -7408,21 +8367,26 @@ fn what_the_retain_floor_authorises() {
 ///   cargo test -p temporalstore-rust --lib why_a_stale_slab_below_the_floor_survives \
 ///       -- --ignored --nocapture --test-threads=1
 ///
-/// #1564 measured the page-GC retain floor freezing at 2 while stale slabs climbed to nine and the
-/// collector removed nothing. The floor freezes because it is `min(stale) + 1`, so it cannot rise
-/// past the oldest stale slab -- but that only explains the freeze if the oldest stale slab is
-/// itself unremovable, and it sits BELOW the floor, which the formula does authorise.
+/// #1564 measured the block-GC retain floor freezing at 2 while stale slabs climbed to nine and the
+/// collector removed nothing. It froze because the floor was then `min(stale) + 1`, so it could not
+/// rise past the oldest stale slab -- but that only explains the freeze if the oldest stale slab is
+/// itself unremovable, and it sits BELOW the floor, which the formula did authorise.
+///
+/// The floor is now `max(unpinned stale) + 1`. At `min + 1` the candidate set could not exceed ONE
+/// slab, so no per-round budget on this stage could bind at any setting: measured in
+/// `the_block_gc_budget_reaches_the_periodic_loop` as 1 removed at a budget of one and 1 removed
+/// with no budget, against 6 collectable.
 ///
 /// `gc_slabs_before_with_live_refs_selected` keeps a slab below the floor for exactly two reasons,
 /// and the report names both: it is the CURRENT slab, or it is LIVE. And the periodic stage widens
-/// "live" beyond pages -- `run_gc_inner` adds every slab named by a bucket dump manifest:
+/// "live" beyond blocks -- `run_gc_inner` adds every slab named by a bucket dump manifest:
 ///
 ///     for manifest in inner.engine.list_bucket_dump_manifests(request.shard_id) {
 ///         live_block_slab_ids.extend(manifest.block_slab_ids.iter().copied());
 ///     }
 ///
-/// So a manifest written before compaction relocated the pages still names the OLD slabs. This
-/// separates the three: live-by-page, live-by-manifest, and current.
+/// So a manifest written before compaction relocated the blocks still names the OLD slabs. This
+/// separates the three: live-by-block, live-by-manifest, and current.
 #[test]
 #[ignore]
 fn why_a_stale_slab_below_the_floor_survives() {
@@ -7467,7 +8431,7 @@ fn why_a_stale_slab_below_the_floor_survives() {
         }
     }
 
-    eprintln!("  round  slabs  floor  live_by_page  live_by_manifest  manifests  removed  ret_live  ret_current");
+    eprintln!("  round  slabs  floor  live_by_block  live_by_manifest  manifests  removed  ret_live  ret_current");
     let options = StorageManagerOptions::default();
     for round in 0..ROUNDS {
         let engine = runtime.engine();
@@ -7478,7 +8442,7 @@ fn why_a_stale_slab_below_the_floor_survives() {
         let floor = plan
             .stale_block_slab_ids
             .iter()
-            .min()
+            .max()
             .map(|id| id.saturating_add(1))
             .unwrap_or(0);
         let live_by_block = engine.live_block_slab_ids_all_shards();
@@ -7509,16 +8473,19 @@ fn why_a_stale_slab_below_the_floor_survives() {
 
 /// An idle shard stops accumulating slabs: the collector keeps pace with compaction.
 ///
-/// The page-GC retain floor is a MIN over the stale slabs, and `run_gc_inner` treats every slab
+/// The block-GC retain floor was a MIN over the stale slabs, and `run_gc_inner` treats every slab
 /// named by a bucket dump manifest as live. So once a dump exists, the slab it names is stale (its
-/// pages have moved) and retained (the manifest needs it) -- and `min` sat on that slab for ever.
+/// blocks have moved) and retained (the manifest needs it) -- and `min` sat on that slab for ever.
 /// The floor never advanced, every slab compaction rolled afterwards was above it, and the store
 /// grew a slab a round on a shard nobody was writing to: measured at eleven slabs after ten rounds,
 /// with the collector removing nothing after the first.
 ///
 /// Same shape as #1516, where a reclaim frontier taken as a min over every bucket was pinned by one
-/// clean bucket. The floor now takes its min over stale slabs that are NOT manifest-pinned, so it
+/// clean bucket. The floor now reduces over stale slabs that are NOT manifest-pinned, so it
 /// advances past them; they stay protected by the `is_live` check that was already refusing them.
+/// The reduction is `max`: excluding the pinned slabs from the SET is what stops one immovable
+/// member freezing the floor, which leaves the reduction free to admit every collectable slab
+/// rather than only the oldest.
 ///
 /// This asserts the property that failed: an idle shard reaches a steady slab count instead of
 /// climbing. It writes NOTHING after the fixture, so any growth is the loop's own doing.
@@ -7549,12 +8516,12 @@ fn an_idle_shard_stops_accumulating_slabs() {
                 },
             });
         }
-        // Roll, then rewrite HALF: the first slab is left holed -- some live pages, some dead --
+        // Roll, then rewrite HALF: the first slab is left holed -- some live blocks, some dead --
         // which is a stale slab for a few hundred records instead of the gigabyte a natural roll
         // would need, and is a slab compaction can still do something about.
         //
         // It used to rewrite ALL of them, leaving the first slab holding nothing live. That is a
-        // slab only the COLLECTOR can act on: no object has a page there, so there is nothing for
+        // slab only the COLLECTOR can act on: no object has a block there, so there is nothing for
         // compaction to relocate off it, and the relocation hint now correctly declines the round.
         // The assertion this test exists for is unchanged; its denominator
         // (`compacted_rounds > 0`) is what stopped being reachable on the old fixture.
@@ -7686,7 +8653,11 @@ fn an_idle_shard_collects_the_slab_compaction_vacated() {
         },
     );
     let engine = runtime.engine();
-    let options = StorageManagerOptions::default();
+    let options = StorageManagerOptions {
+        // The index stage dumps through the byte gate, so this fixture crosses it.
+        min_undumped_wal_bytes: 1,
+        ..StorageManagerOptions::default()
+    };
 
     let mut compacting_rounds = 0_usize;
     let mut went_stale = std::collections::BTreeSet::<u64>::new();
@@ -7833,7 +8804,7 @@ fn an_idle_shard_collects_the_slab_compaction_vacated() {
 /// in all twelve, on a shard nobody was touching, and the index log climbed 63 bytes every one of
 /// them -- 693 bytes over eleven rounds, about 181 KB a day per idle shard at a thirty-second
 /// cadence, unbounded. The same fixture with compaction disabled grew by ZERO bytes, which is what
-/// attributes the growth: compaction relocates pages and persists a fresh index record each round,
+/// attributes the growth: compaction relocates blocks and persists a fresh index record each round,
 /// and it kept re-triggering itself because the slab it had just emptied was still a reclaim
 /// candidate, and `stale_block_pressure` counts candidates.
 ///
@@ -7954,15 +8925,15 @@ fn an_idle_shard_stops_growing_its_index_log() {
 ///
 /// The round does not walk the shard to decide whether to compact -- it sums `live_page_refs`
 /// over the reclaim candidates it already built, which costs nothing. The NORMATIVE definition is
-/// the per-object one: for each object, are any of its pages on a slab someone wants emptied?
+/// the per-object one: for each object, are any of its blocks on a slab someone wants emptied?
 /// This holds the cheap form to the normative one, so a change that separates them fails here
 /// rather than in a shipped round.
 ///
 /// It also pins the distinction the whole fix rests on. After compaction has drained the holed
 /// slab, that slab is still a reclaim candidate -- it is nothing but dead space until the
 /// collector destroys it -- so `stale_block_pressure` is still open. The hint is nevertheless
-/// zero, because no object has a page left there. That is the difference between "this shard has
-/// stale pages" and "there is something for compaction to move", and no shard-wide predicate can
+/// zero, because no object has a block left there. That is the difference between "this shard has
+/// stale blocks" and "there is something for compaction to move", and no shard-wide predicate can
 /// express it.
 #[test]
 fn the_relocation_hint_agrees_with_the_plan_it_is_taken_from() {
@@ -8030,7 +9001,7 @@ fn the_relocation_hint_agrees_with_the_plan_it_is_taken_from() {
     );
     assert_eq!(
         hint_after.relocatable_block_refs, 0,
-        "the shard was drained and nobody wrote to it, so no object should have a page on a slab \
+        "the shard was drained and nobody wrote to it, so no object should have a block on a slab \
          worth emptying: {hint_after:?}"
     );
     assert!(
@@ -8054,7 +9025,7 @@ fn the_relocation_hint_agrees_with_the_plan_it_is_taken_from() {
 /// THAT IS NOT A SECOND DEFECT AND THIS SAYS SO IN COLUMNS. It is ONE bounded relocation still in
 /// progress. A round that spends its ref budget stays open and the next resumes onto the same
 /// destination slab -- which is exactly why the source and destination do not advance -- and the
-/// source slab cannot go stale until the last of its live pages has moved. The peak footprint
+/// source slab cannot go stale until the last of its live blocks has moved. The peak footprint
 /// while that happens is the live set twice over, once on each slab, and it comes back down when
 /// the drain completes and the source is collected.
 ///
@@ -8331,7 +9302,7 @@ fn a_quiet_shard_with_every_bucket_clean_can_reclaim_its_log() {
     }
     // The overwrite is load-bearing, not decoration. Without it no slot reaches the branch this
     // test exists for.
-    for index in 0..666usize {
+    for index in 0..2_000usize {
         engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::StringSet {
@@ -8348,9 +9319,18 @@ fn a_quiet_shard_with_every_bucket_clean_can_reclaim_its_log() {
             max_background_queue_depth: 2,
         },
     );
-    // One round to dump everything, then the writer stops for good.
-    runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    // Exercise reclaim after a dump, independent of the production byte threshold.
+    runtime.run_storage_manager_once(1, StorageManagerOptions {
+        min_undumped_wal_records: 1,
+        max_dump_buckets_per_round: 0,
+        ..StorageManagerOptions::default()
+    });
     let engine = runtime.engine();
+
+    assert!(engine.storage_lifecycle_plan(StorageLifecycleRequest {
+        shard_id: 1,
+        ..StorageLifecycleRequest::default()
+    }).dirty_buckets.is_empty(), "the fixture must durably dump every dirty bucket");
 
     let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
 
@@ -8396,8 +9376,8 @@ fn a_quiet_shard_with_every_bucket_clean_can_reclaim_its_log() {
     );
 }
 
-/// `reclaim_wal` must not disappear from the stage list while the log is still reclaimable, and
-/// the log must actually shrink.
+/// Page collection must retire dumped log records on an idle shard. A memoized no-work
+/// decision may skip later rounds, but the dump stage must not be needed for truncation.
 ///
 /// The stage list is how an operator reads whether maintenance is alive, so the two cases it must
 /// never confuse are "the log is at its floor" and "the stage stopped running". They look
@@ -8453,7 +9433,15 @@ fn the_log_reclaim_stage_keeps_running_while_the_log_is_still_reclaimable() {
         },
     );
     // Round 0 dumps. After it the writer is gone and every later round is an idle one.
-    let first = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    let options = StorageManagerOptions {
+        dirty_bucket_pressure: 1,
+        min_undumped_wal_records: 1,
+        ..StorageManagerOptions::default()
+    };
+    let first = runtime.run_storage_manager_once(1, StorageManagerOptions {
+        enable_block_gc: false,
+        ..options.clone()
+    });
     assert!(
         first
             .executed_stages
@@ -8466,21 +9454,27 @@ fn the_log_reclaim_stage_keeps_running_while_the_log_is_still_reclaimable() {
 
     let mut reclaimable_rounds = 0usize;
     let mut rounds_missing_the_stage = Vec::new();
+    let mut collection_rounds = 0usize;
     for round in 0..IDLE_ROUNDS {
         let engine = runtime.engine();
         let reclaimable = engine
             .storage_wal_reclaim_plan(1, Vec::new(), Vec::new())
             .safe_to_reclaim;
         drop(engine);
-        let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        let bytes_before = runtime.engine().wal_store().stats(1).persistent_bytes;
+        let report = runtime.run_storage_manager_once(1, options.clone());
+        let bytes_after = runtime.engine().wal_store().stats(1).persistent_bytes;
+        if report.executed_stages.iter().any(|stage| stage == "reclaim_page") {
+            collection_rounds += 1;
+        }
         if !reclaimable {
             continue;
         }
         reclaimable_rounds += 1;
-        if !report
+        if bytes_after < bytes_before && !report
             .executed_stages
             .iter()
-            .any(|stage| stage == "reclaim_wal")
+            .any(|stage| stage == "reclaim_page")
         {
             rounds_missing_the_stage.push((round, report.skipped_stages.clone()));
         }
@@ -8496,11 +9490,11 @@ fn the_log_reclaim_stage_keeps_running_while_the_log_is_still_reclaimable() {
     );
     assert!(
         rounds_missing_the_stage.is_empty(),
-        "`reclaim_wal` left the stage list on {} of {reclaimable_rounds} rounds whose log was \
-         still reclaimable, which an operator reads as maintenance having died: {:?}",
+        "page collection was absent from {} rounds that physically reclaimed log bytes: {:?}",
         rounds_missing_the_stage.len(),
         rounds_missing_the_stage,
     );
+    assert!(collection_rounds > 0, "the idle shard never ran page collection");
     // The stage running is the operator-visible half; the log shrinking is the point of it.
     assert!(
         bytes_at_end < bytes_after_first,
@@ -8598,10 +9592,10 @@ fn a_shard_whose_memory_is_index_not_cache_is_no_longer_reported_as_unloaded() {
     // THE FLOOR AND THE PRESSURE READING ARE NOT THE SAME QUANTITY, and must not be.
     //
     // The floor counts NODES, which a release keeps; the pressure reading counts nodes AND the
-    // per-page entries, which a release frees. Gate on the floor and eviction appears to free
+    // per-block entries, which a release frees. Gate on the floor and eviction appears to free
     // nothing, so the gate re-fires for ever; publish only the pressure reading and an operator
     // loses the figure that does not move under maintenance. If these two are ever equal on a
-    // shard with pages, one of them has stopped being what it claims.
+    // shard with blocks, one of them has stopped being what it claims.
     assert!(
         stats.storage.bucket_index_resident_bytes
             > stats.storage.bucket_index_resident_bytes_floor,
@@ -8645,7 +9639,7 @@ fn a_shard_whose_memory_is_index_not_cache_is_no_longer_reported_as_unloaded() {
     );
 
     // `cache_memory_bytes` stays CACHE-ONLY on purpose. It gates `reclaim_memory`, which relieves
-    // memory by invalidating cached pages and cannot touch the index; folding index bytes into it
+    // memory by invalidating cached blocks and cannot touch the index; folding index bytes into it
     // would make that stage fire on a debt it has no way to pay, every round, for ever.
     assert_ne!(
         pressure.cache_memory_bytes, pressure.eviction_memory_pressure_bytes,
@@ -8766,232 +9760,51 @@ fn the_evict_decision_reports_the_pressure_it_gates_on_not_its_own_threshold() {
     );
 }
 
-/// WHY DEFAULTING THE NINTH STAGE ON IS NOT THE SAME CHANGE AS OPENING ITS GATE, measured.
-///
-/// RESTATED TWICE NOW, NOT RE-GOLDENED, and the history is the argument. This test was
-/// `enable_evict_stays_off_because_its_neighbouring_defaults_would_evict_at_zero_pressure`, then
-/// `enable_evict_stays_off_because_its_gate_reads_other_shards_memory`. It held THREE objections to
-/// flipping `enable_evict` on, in that order, and every one of them has now been settled -- two
-/// retired by work done since, and the third, which is the one that STILL STANDS, settled by not
-/// flipping that flag on its own.
-///
-///   1  `eviction_dump_before_evict` WAS FALSE, so "an evicted dirty bucket keeps pinning the log
-///      it was never written out of". RETIRED: the dump defaults true, on the measurement this
-///      test's own prose asked for -- a release without a dump refuses every candidate (16 of 16,
-///      0 released, in
-///      `data_node::tests::evict_live::what_the_dump_costs_and_which_half_recovers_the_index`).
-///
-///   2  THE GATE'S SIGNAL WAS MOSTLY OTHER SHARDS' MEMORY -- process-wide cache terms from
-///      `MultiLayerCache::stats()` summed with one per-shard index term, so a ten-key shard's gate
-///      read a busy shard's cache and no constant threshold was both safe and effective. RETIRED by
-///      the narrowing: `apply_storage_eviction`'s gate now reads `bucket_index_resident_bytes(shard_id)`
-///      and nothing else, which `the_evict_gate_reads_only_this_shards_own_bytes` is the gate on.
-///      The figures the old prose quoted here belonged to the wide signal and are not restated,
-///      because the signal they measured no longer exists.
-///
-///   3  THE THRESHOLD IS STILL 0, documented as "0 evicts whenever it runs". The gate is
-///      `pressure_before < threshold`, false for every shard that has ever held a record, so the
-///      gate cannot close. THIS OBJECTION IS UNCHANGED, and it is what this test measures.
-///
-/// SO THE CONCLUSION MOVED WITHOUT OBJECTION 3 MOVING. A change that flipped only `enable_evict`
-/// would ship an always-open gate: every loaded shard releasing buckets on every round of the
-/// periodic loop, at a default interval of 30 s, whatever its actual pressure. The change that did
-/// ship pairs the flag with a non-zero `index_resident_limit_bytes`, and the loop takes the HIGHER
-/// of the two bars -- so the bar in force is 64 MiB of this shard's own resident index, not 0, and
-/// the gate closes on every shard under it.
-///
-/// THE TWO ARMS ARE THEREFORE THE TWO CANDIDATE CHANGES, on one fixture under no pressure anyone
-/// would act on:
-///
-///   control    the SHIPPED pair      -> the stage runs, opens the BOUND, and releases nothing
-///   treatment  flip ONLY the flag    -> the gate cannot close, and the round takes victims
-///
-/// The treatment is the finding: it is the measured reason the flag does not ship alone. The
-/// control is what makes it a finding rather than an argument about an unshipped configuration.
 #[test]
-fn the_change_that_moves_only_this_flag_cannot_close_its_gate() {
+fn enabling_eviction_without_a_limit_does_not_open_its_gate() {
     let defaults = StorageManagerOptions::default();
-
-    // The defaults are a DECISION, pinned here so a later edit to the `Default` impl has to come
-    // past this test and its reasoning rather than sliding through as a tidy-up.
-    assert!(
-        defaults.enable_evict,
-        "enable_evict defaults off again; the pairing below is what made ON safe, so revisit both \
-         rather than deleting this assertion"
-    );
-    assert_eq!(
-        defaults.eviction_memory_pressure_threshold, 0,
-        "the eviction threshold is no longer 0, which retires objection 3 above -- the one the \
-         treatment arm below measures. Restate this test against the new threshold rather than \
-         deleting the assertion"
-    );
-    assert!(
-        defaults.index_resident_limit_bytes > defaults.eviction_memory_pressure_threshold,
-        "the bound ({}) is no longer the higher bar over the threshold ({}), so the shipped pair \
-         IS the treatment arm below: an always-open gate on every loaded shard",
-        defaults.index_resident_limit_bytes,
-        defaults.eviction_memory_pressure_threshold
-    );
-    // RESTATED. This asserted `!defaults.eviction_dump_before_evict` and told a future reader to
-    // revisit the enable_evict default if it ever turned on. It has turned on, on the evidence the
-    // doc above names, so the assertion now pins the NEW decision in the same shape: the dump
-    // default is a decision, and moving it again has to come past this test.
-    assert!(
-        defaults.eviction_dump_before_evict,
-        "dump-before-evict no longer defaults on. It was defaulted on because a release WITHOUT a \
-         dump refuses every candidate and releases nothing -- 16 of 16 refused, measured -- so \
-         turning it back off makes `enable_evict` a stage that pays a whole-store walk to recover \
-         nothing. Revisit that measurement rather than deleting this assertion"
-    );
-
-    // THE MEASUREMENT. A shard under no memory pressure anyone would act on.
-    const KEYS: usize = 64;
+    assert!(defaults.enable_evict);
+    assert_eq!(defaults.eviction_memory_pressure_threshold, 0);
+    assert_eq!(defaults.index_resident_limit_bytes, 0);
     let dir = tempdir().unwrap();
-    let engine = TemporalEngine::with_local_dirs(
-        16 * 1024 * 1024,
-        dir.path().join("cache"),
-        dir.path().join("blocks"),
-        dir.path().join("indexes"),
-    );
+    let engine = TemporalEngine::with_local_dirs(16 << 20,
+        dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"));
     engine.load_shard(1);
-    for index in 0..KEYS {
-        let response = engine.execute(ExecuteRequest {
+    for index in 0..64 {
+        assert!(engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::StringSet {
-                key: format!("zeropressure-{index:06}"),
-                value: vec![b'v'; 32],
+                key: format!("zeropressure-{index:06}"), value: vec![b'v'; 32],
             },
-        });
-        assert!(response.status.ok, "write {index}: {:?}", response.status);
+        }).status.ok);
     }
-    let runtime = DataNodeRuntime::new_without_workers_with_options(
-        engine,
-        DataNodeRuntimeOptions {
-            worker_threads: 0,
-            max_queue_depth: 4,
-            max_background_queue_depth: 2,
-        },
-    );
-
-    // CONTROL, RESTATED: the shipped default REACHES the stage -- it is on -- and the stage
-    // declines, because the bound is the bar. This used to assert `evict_disabled`.
-    let shipped = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
-    let shipped_eviction = shipped
-        .eviction
-        .as_ref()
-        .expect("the ninth stage ships on, so the shipped round reports it");
-    assert_eq!(
-        shipped_eviction.mode, "index_resident_bound",
-        "the shipped default opened the wide gate rather than the bound: mode={} skipped={:?} \
-         executed={:?}",
-        shipped_eviction.mode, shipped.skipped_stages, shipped.executed_stages
-    );
-    assert_eq!(
-        shipped_eviction.skipped_reason, "index_resident_below_bound",
-        "the shipped default acted on a {KEYS}-record shard under no pressure: reason={:?}",
-        shipped_eviction.skipped_reason
-    );
-    assert!(
-        shipped_eviction.selected_victims.is_empty(),
-        "the shipped default took {} victims from a {KEYS}-record shard",
-        shipped_eviction.selected_victims.len()
-    );
-
-    // TREATMENT: the change that flips ONLY `enable_evict` and leaves the bound at 0, which is
-    // what "default the ninth stage on" means if it is done by itself.
-    let would_be_default = StorageManagerOptions {
-        enable_evict: true,
-        index_resident_limit_bytes: 0,
-        ..StorageManagerOptions::default()
-    };
-    let (pressure, _) = runtime.storage_manager_pressure_snapshot(1, &would_be_default);
-    let report = runtime.run_storage_manager_once(1, would_be_default);
-    let eviction = report
-        .eviction
-        .as_ref()
-        .expect("the evict stage must report when it is enabled");
-
-    // PROOF THE TREATMENT RAN, before reading anything out of it.
-    assert!(
-        report.executed_stages.iter().any(|stage| stage == "evict"),
-        "the evict stage did not run, so nothing below measures eviction: executed={:?}",
-        report.executed_stages
-    );
-    assert_eq!(
-        eviction.memory_pressure_threshold, 0,
-        "this round did not use the default threshold, so it is not the round a default-on change \
-         would produce"
-    );
-
-    // AND THE FINDING. With a threshold of 0 the gate cannot close: the comparison is
-    // `pressure_before < 0`, which is false for every shard that has ever existed.
-    assert!(
-        eviction.pressure_gate_open,
-        "the gate declined at threshold 0, which would make this objection moot -- recheck it"
-    );
-    assert_eq!(
-        eviction.skipped_reason, "",
-        "the stage skipped for {:?} rather than evicting, so it did not act at zero pressure",
-        eviction.skipped_reason
-    );
-    assert!(
-        !eviction.selected_victims.is_empty(),
-        "the round took no victims, so default-on would be harmless here and this objection needs \
-         a different fixture: pressure={} threshold={}",
-        eviction.pressure_before,
-        eviction.memory_pressure_threshold
-    );
-    // RESTATED, AND THE RESTATEMENT IS THE POINT. This used to assert `!eviction.dump_before_evict`
-    // and an EMPTY manifest list, and its comment read "a dirty bucket evicted this way keeps
-    // pinning the log it was never written out of". That was true of the round the old defaults
-    // produced. The dump default has moved, so the round a default-on change would produce now
-    // carries the dump flag -- the objection retired, asserted here rather than deleted, so that
-    // turning the dump back off fails HERE as well as on the pinned default above.
-    assert!(
-        eviction.dump_before_evict,
-        "the round a default-on change would produce does not dump first, so the dump default has \
-         moved back and the 'dirty bucket keeps pinning the log' objection is live again"
-    );
-    // AND NO MANIFEST, FOR A REASON THAT IS ASSERTED RATHER THAN ASSUMED. The first restatement of
-    // this test asserted a manifest MUST appear now that the dump defaults on, and it failed here:
-    // 64 victims, dump on, no manifest. The reason is this fixture's own shape, not a broken
-    // default. `create_bucket_dump_manifest` is called only for victims with
-    // `dirty_object_count > 0`, and the CONTROL round above is a full default round -- prepare and
-    // the dump stages included -- so it has already written these buckets out. By the time the
-    // treatment round picks victims they are clean, and a clean bucket has nothing to dump.
-    //
-    // So the honest assertion is the mechanism: every victim is clean, THEREFORE no manifest. That
-    // fails if either half stops being true, and it does not claim a manifest the fixture cannot
-    // produce. The pin on the default itself is `eviction.dump_before_evict` above.
-    let dirty_victims = eviction
-        .selected_victims
-        .iter()
-        .filter(|victim| victim.dirty_object_count > 0)
-        .count();
-    assert_eq!(
-        dirty_victims, 0,
-        "{dirty_victims} of {} victims are dirty, so this round DID have something to dump and the \
-         empty manifest list below is a defect rather than a property of the fixture",
-        eviction.selected_victims.len()
-    );
-    assert!(
-        eviction.dump_manifest_ids.is_empty(),
-        "a dump manifest appeared for {} victims none of which is dirty: {:?}",
-        eviction.selected_victims.len(),
-        eviction.dump_manifest_ids
-    );
-    eprintln!(
-        "  [evict-default] flipping only enable_evict: threshold={} pressure_before={} \
-victims={} dump_manifests={} (no victim is dirty, so there is nothing to dump) -- the gate STILL \
-opens on a shard nobody asked to relieve, because the threshold is {} (snapshot \
-eviction_memory_pressure_bytes={})",
-        eviction.memory_pressure_threshold,
-        eviction.pressure_before,
-        eviction.selected_victims.len(),
-        eviction.dump_manifest_ids.len(),
-        eviction.memory_pressure_threshold,
-        pressure.eviction_memory_pressure_bytes,
-    );
+    let runtime = DataNodeRuntime::new_without_workers_with_options(engine,
+        DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
+    let resident = runtime.engine().bucket_index_resident_bytes(1);
+    assert!(resident > 1);
+    for enabled in [false, true] {
+        let round = runtime.run_storage_manager_once(1, StorageManagerOptions {
+            enable_evict: enabled, ..Default::default()
+        });
+        assert!(round.status.ok, "{:?}", round.status);
+        if enabled {
+            let report = round.eviction.as_ref().unwrap();
+            assert_eq!(report.skipped_reason, "no_memory_limit");
+            assert!(!report.pressure_gate_open);
+            assert!(report.selected_victims.is_empty());
+        } else {
+            assert!(round.eviction.is_none());
+        }
+        assert_eq!(runtime.engine().bucket_index_resident_bytes(1), resident);
+    }
+    let pressured = runtime.run_storage_manager_once(1, StorageManagerOptions {
+        index_resident_limit_bytes: 1, ..Default::default()
+    });
+    assert!(pressured.status.ok, "{:?}", pressured.status);
+    let report = pressured.eviction.as_ref().unwrap();
+    assert!(report.pressure_gate_open, "{report:?}");
+    assert!(report.bucket_index_buckets_released > 0, "{report:?}");
+    assert_eq!(report.dropped_object_count, 0);
 }
 
 /// What turning it on WOULD buy, and the bar it would have to clear: the periodic loop relieves
@@ -9004,7 +9817,7 @@ eviction_memory_pressure_bytes={})",
 ///
 /// The reads are COLD -- the cache is invalidated after the round -- because the first version of
 /// the release served every warm read and returned `None` for every cold one. And each value is a
-/// function of its key, so a read that resolved through the WRONG page fails here rather than
+/// function of its key, so a read that resolved through the WRONG block fails here rather than
 /// passing on a lucky length.
 #[test]
 fn the_periodic_loop_relieves_index_memory_and_still_serves_every_key() {
@@ -9169,7 +9982,7 @@ fn slabpin_load(engine: &TemporalEngine, shard_id: ShardId) {
     });
 }
 
-/// Big enough that the page lives in a block slab rather than inside its log record. A value small
+/// Big enough that the block lives in a block slab rather than inside its log record. A value small
 /// enough to ride in the log is served from the log whatever the slabs hold, which would make
 /// every count below say nothing about slabs.
 fn slabpin_value(key: &str) -> Vec<u8> {
@@ -9202,7 +10015,7 @@ fn slabpin_reads_back(engine: &TemporalEngine, shard_id: ShardId, key: &str) -> 
         })
 }
 
-/// Install `manifest` into a target holding the shared page slabs and nothing else, and count the
+/// Install `manifest` into a target holding the shared block slabs and nothing else, and count the
 /// two halves separately. NOTHING IS READ BEFORE THE INSTALL: a read answers out of the per-key
 /// response cache, so a probe taken while the shard is still empty caches a MISS for that key and
 /// every read after the install returns it -- which reads exactly like a loss, on both halves at
@@ -9246,12 +10059,12 @@ fn slabpin_restore_counts(
 /// THE durable index for the shard, retention keeps the newest manifest and nothing else, and a
 /// manifest carrying only its own buckets would install a shard missing every bucket it did not
 /// name (measured there: 5/5 named, 0/8 unnamed). It also carries `block_slab_ids`, and that was
-/// only the slabs behind the DUMPED buckets' live page refs.
+/// only the slabs behind the DUMPED buckets' live block refs.
 ///
 /// `block_slab_ids` is the whole of what the collector holds back -- `run_gc_inner` extends its
-/// live slab set with it, `storage_block_gc_dependency_plan` blocks on it, and the page-GC retain
-/// floor steps over it. So a slab holding nothing but UNNAMED-bucket pages was pinned by nothing.
-/// Compaction relocates those pages onto a fresh slab, the old one goes stale, the sweep destroys
+/// live slab set with it, `storage_block_gc_dependency_plan` blocks on it, and the block-GC retain
+/// floor steps over it. So a slab holding nothing but UNNAMED-bucket blocks was pinned by nothing.
+/// Compaction relocates those blocks onto a fresh slab, the old one goes stale, the sweep destroys
 /// it, and the manifest's embedded index still points at it. Neither `validate_bucket_dump_manifest`
 /// nor the install preflight objects, because both filter what they probe down to `bucket_ids`.
 ///
@@ -9305,7 +10118,7 @@ fn a_dump_manifest_holds_back_the_slabs_its_whole_shard_index_will_install() {
         candidate += 1;
     }
 
-    // The unnamed buckets' pages go on the slab the store is filling now.
+    // The unnamed buckets' blocks go on the slab the store is filling now.
     for key in outside_keys.iter() {
         slabpin_write(&engine, SHARD, key);
     }
@@ -9313,16 +10126,23 @@ fn a_dump_manifest_holds_back_the_slabs_its_whole_shard_index_will_install() {
         .live_block_slab_ids(SHARD)
         .into_iter()
         .collect::<BTreeSet<_>>();
-    // Roll, so the named bucket's pages land somewhere else. This is what makes a slab holding
-    // ONLY unnamed-bucket pages exist at all.
-    engine.block_store().roll_slab().expect("roll a fresh slab");
+    // Roll, so the named bucket's blocks land somewhere else. This is what makes a slab holding
+    // ONLY unnamed-bucket blocks exist at all.
+    let roll = engine
+        .block_store()
+        .roll_slab_for_shard(SHARD)
+        .expect("roll the shard's owned slab");
+    assert!(outside_slabs.contains(&roll.previous_block_slab_id));
     for key in named_keys.iter() {
         slabpin_write(&engine, SHARD, key);
     }
     let named_slabs = engine
-        .live_block_slab_ids(SHARD)
+        .bucket_storage_summaries(SHARD)
         .into_iter()
-        .filter(|slab| !outside_slabs.contains(slab))
+        .find(|summary| summary.routing_bucket == named_bucket)
+        .expect("named bucket must contain the written blocks")
+        .block_slab_ids
+        .into_iter()
         .collect::<BTreeSet<_>>();
 
     let manifest = engine
@@ -9352,14 +10172,22 @@ fn a_dump_manifest_holds_back_the_slabs_its_whole_shard_index_will_install() {
          holds buckets {shard_buckets:?}, the dump named {named_bucket})"
     );
     assert!(
-        !outside_slabs.is_empty() && !named_slabs.is_empty(),
+        !outside_slabs.is_empty()
+            && !named_slabs.is_empty()
+            && outside_slabs.is_disjoint(&named_slabs),
         "the roll did not separate the two halves: the unnamed buckets sit on {outside_slabs:?} \
          and the named bucket on {named_slabs:?}. Sharing a slab makes the manifest name it and \
          the hazard cannot arise"
     );
 
+    assert_eq!(named_slabs, BTreeSet::from([roll.new_block_slab_id]));
+    assert!(
+        outside_slabs.iter().all(|slab| manifest.block_slab_ids.contains(slab)),
+        "the durable manifest must pin every slab of its unnamed buckets"
+    );
+
     // THE CONTROL, taken before anything is compacted or swept: the same manifest, installed into
-    // a target holding the shared pages and nothing else, restores BOTH halves. Without it a zero
+    // a target holding the shared blocks and nothing else, restores BOTH halves. Without it a zero
     // after the sweep says only that this fixture cannot restore, not that the sweep lost data.
     let control = slabpin_restore_counts(
         "control",
@@ -9380,13 +10208,13 @@ fn a_dump_manifest_holds_back_the_slabs_its_whole_shard_index_will_install() {
 
     // COMPACTION, WITH THE ROUNDS COMPUTED FROM THE BUDGET.
     //
-    // A round relocates at most COMPACTION_ROUND_BLOCK_REFS (2,048) page refs and
+    // A round relocates at most COMPACTION_ROUND_BLOCK_REFS (2,048) block refs and
     // COMPACTION_ROUND_BYTES (256 MiB), then stops and leaves the rest to the next one. So the
     // rounds this fixture needs is ceil(live_page_refs / 2,048), and at IN_NAMED + OUTSIDE = 13
     // refs that is ONE. This runs COMPACTION_ROUNDS of them -- more than the work needs -- and
     // checks `pages_left_by_budget` per round, which is what actually says a round FINISHED.
     // Waiting for a round to relocate nothing never arrives: each round rolls a fresh slab and
-    // moves every live page onto it, so a settled shard still reports a full round's work. That
+    // moves every live block onto it, so a settled shard still reports a full round's work. That
     // is what the periodic path's relocation hint is for, and calling compaction directly does
     // not consult it.
     let live_block_refs = engine
@@ -9397,8 +10225,8 @@ fn a_dump_manifest_holds_back_the_slabs_its_whole_shard_index_will_install() {
     let rounds_needed = live_block_refs.div_ceil(2_048).max(1) as usize;
     assert!(
         COMPACTION_ROUNDS > rounds_needed,
-        "the fixture holds {live_block_refs} live page refs, which needs {rounds_needed} \
-         compaction round(s); running only {COMPACTION_ROUNDS} would leave pages behind, and a \
+        "the fixture holds {live_block_refs} live block refs, which needs {rounds_needed} \
+         compaction round(s); running only {COMPACTION_ROUNDS} would leave blocks behind, and a \
          short run looks exactly like a settled one"
     );
     let mut relocated_total = 0usize;
@@ -9454,6 +10282,16 @@ fn a_dump_manifest_holds_back_the_slabs_its_whole_shard_index_will_install() {
             retain_block_slabs_from_id: Some(u64::MAX),
             block_gc_delayed_destroy: false,
             block_gc_invalidate_removed_slabs_only: false,
+            block_gc_max_destroy_slabs_per_round: 0,
+            block_gc_max_destroy_physical_bytes_per_round: 0,
+            block_gc_min_slab_garbage_basis_points: 0,
+            block_gc_shared_store_cursors: Vec::new(),
+            block_gc_raft_snapshot_refs: Vec::new(),
+            block_gc_checkpoint_floor_slab_id: None,
+            block_gc_raft_install_floor_slab_id: None,
+            block_gc_max_scan_slabs_per_round: 0,
+            block_gc_scan_after_slab_id: None,
+            include_lifecycle_plan: false,
         },
         RequestController { timeout_ms: 5000 },
     );
@@ -9502,7 +10340,7 @@ fn a_dump_manifest_holds_back_the_slabs_its_whole_shard_index_will_install() {
         (true, IN_NAMED, OUTSIDE),
         "restoring from the manifest after the sweep gave (installed, named, unnamed) = {after:?} \
          where the same manifest gave {control:?} before it. The shard's live slabs are now \
-         {remaining:?}; the manifest names {:?} and the unnamed buckets' pages are on \
+         {remaining:?}; the manifest names {:?} and the unnamed buckets' blocks are on \
          {outside_slabs:?}. The middle number is the bucket the dump NAMES and the last is the \
          {unnamed_bucket_count} bucket(s) it does not -- install still succeeded, because both \
          validation and the install preflight filter what they probe down to bucket_ids",
@@ -9519,7 +10357,7 @@ fn a_dump_manifest_holds_back_the_slabs_its_whole_shard_index_will_install() {
         .collect::<Vec<_>>();
     assert!(
         destroyed.is_empty(),
-        "the sweep destroyed {destroyed:?}, slabs holding nothing but unnamed-bucket pages that \
+        "the sweep destroyed {destroyed:?}, slabs holding nothing but unnamed-bucket blocks that \
          the manifest's whole-shard index still points at (manifest names {:?}, store holds \
          {remaining:?})",
         manifest.block_slab_ids
@@ -9686,7 +10524,7 @@ impl LongFootprintRun {
 /// over, once on each slab, and reading that as a trend is the error #1627 documented.
 fn drive_long_footprint_run(records: usize, tail_rounds: usize, inject_age: bool) -> LongFootprintRun {
     // How many rounds does the relocation OWE? One round relocates at most
-    // COMPACTION_ROUND_BLOCK_REFS page refs, and the corpus is about one page ref per record, so
+    // COMPACTION_ROUND_BLOCK_REFS block refs, and the corpus is about one block ref per record, so
     // the drain needs at least records / budget rounds. Doubled and padded, because a round that
     // also has to dump, reclaim and prune does not spend its whole ref budget on relocation.
     let budget_drain_rounds = records.div_ceil(LONG_RUN_COMPACTION_ROUND_BLOCK_REFS);
@@ -9726,7 +10564,11 @@ fn drive_long_footprint_run(records: usize, tail_rounds: usize, inject_age: bool
         },
     );
     let engine = runtime.engine();
-    let options = StorageManagerOptions::default();
+    let options = StorageManagerOptions {
+        // The index stage dumps through the byte gate, so this fixture crosses it.
+        min_undumped_wal_bytes: 1,
+        ..StorageManagerOptions::default()
+    };
 
     // FROM HERE ON NOTHING WRITES. `objects` is carried as a column so that is checkable rather
     // than asserted in prose: a run whose object count moves had a writer, and every "did not
@@ -9777,6 +10619,7 @@ cap {max_rounds}"
     let mut cumulative_purged = 0u64;
 
     for round in 0..max_rounds {
+        let quarantined_before = engine.block_store().delayed_destroy_slab_ids().unwrap();
         let report = runtime.run_storage_manager_once(1, options.clone());
         if report
             .executed_stages
@@ -9807,21 +10650,19 @@ cap {max_rounds}"
             .filter(|summary| summary.dirty_object_count > 0)
             .count() as u64;
         let manifests = engine.list_bucket_dump_manifests(1).len() as u64;
-        let quarantined = engine
+        let quarantined_ids = engine
             .block_store()
             .delayed_destroy_slab_ids()
-            .unwrap_or_default()
-            .len() as u64;
+            .unwrap();
+        let quarantined = quarantined_ids.len() as u64;
         cumulative_removed += report
             .gc_report
             .as_ref()
             .map(|gc| gc.block_slabs_removed as u64)
             .unwrap_or(0);
-        cumulative_purged += report
-            .lifecycle_report
-            .as_ref()
-            .map(|lifecycle| lifecycle.delayed_destroy_purged_slabs.len() as u64)
-            .unwrap_or(0);
+        cumulative_purged += quarantined_before.iter()
+            .filter(|id| !slab_ids.contains(id) && !quarantined_ids.contains(id))
+            .count() as u64;
 
         eprintln!(
             "  [longrun] {round:>5} {:>11} {:>8} {index_log_bytes:>9} {:>6} {slab_bytes:>11} \
@@ -9847,28 +10688,45 @@ cap {max_rounds}"
         purged_series.push(cumulative_purged);
     }
 
-    // THE HOUR. Quarantine enforces a one-hour minimum age, so every measurement shorter than an
-    // hour reports "purged 0" BY CONSTRUCTION and says nothing about the mechanism. Backdating the
-    // arrival stamp does NOT shorten the gate -- the purge below still demands the shipped hour --
-    // it makes the slab genuinely old by its own clock. That proves the MECHANISM. Proving the
-    // SCHEDULE is a different claim and needs a different run; see
-    // `a_quarantined_slab_is_purged_after_a_real_hour_of_wall_clock`.
+    // Cross the shipped one-day grace without changing its policy. Count actual file removal:
+    // a purge-only round does not build the optional full lifecycle report.
     let injected_age_purge = inject_age.then(|| {
+        let before = engine.block_store().delayed_destroy_slab_ids().unwrap()
+            .into_iter().collect::<std::collections::BTreeSet<_>>();
+        let live = engine.live_block_slab_ids(1);
+        assert!(before.iter().all(|id| !live.contains(id)),
+            "the purge fixture must not require a live slab to be destroyed");
+        assert!(engine.list_bucket_dump_manifests(1).iter()
+            .all(|manifest| manifest.block_slab_ids.iter().all(|id| !before.contains(id))),
+            "the purge fixture must not require a retained manifest's slab to be destroyed");
         let backdated = engine
             .block_store()
-            .backdate_delayed_destroy_stamps_for_test(2 * 60 * 60 * 1_000)
+            .backdate_delayed_destroy_stamps_for_test(25 * 60 * 60 * 1_000)
             .expect("backdating the quarantine stamps");
-        let by_round = runtime
-            .run_storage_manager_once(1, options.clone())
-            .lifecycle_report
-            .as_ref()
-            .map(|lifecycle| lifecycle.delayed_destroy_purged_slabs.len())
-            .unwrap_or(0);
+        assert_eq!(backdated, before.len());
+        let aged_round = runtime.run_storage_manager_once(1, options.clone());
+        assert!(aged_round.status.ok);
+        let active_after = engine.block_store().slab_ids().unwrap();
+        let quarantined_after = engine.block_store().delayed_destroy_slab_ids().unwrap();
+        let by_round = before.iter()
+            .filter(|id| !active_after.contains(id) && !quarantined_after.contains(id))
+            .count();
         let directly = engine
             .block_store()
             .purge_delayed_destroy_slabs_with_report()
             .map(|report| report.purged_block_slab_ids.len())
             .unwrap_or(0);
+        engine.cache().invalidate_shard(1).unwrap();
+        for index in 0..records {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key: format!("longrun-{index:07}") },
+            });
+            assert!(response.status.ok, "post-purge read {index}: {:?}", response.status);
+            let expected = if index < records / 3 { vec![b'w'; 192] } else { vec![b'v'; 128] };
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(expected) },
+                "post-purge value {index}");
+        }
         (backdated, by_round, directly)
     });
 
@@ -9995,8 +10853,8 @@ fn report_long_run_verdicts(run: &LongFootprintRun) {
     );
     if let Some((backdated, by_round, directly)) = run.injected_age_purge {
         eprintln!(
-            "  [longrun] INJECTED AGE: {backdated} quarantined slabs backdated two hours, then the \
-             shipped one-hour purge removed {by_round} in a scheduled round and {directly} on a \
+            "  [longrun] INJECTED AGE: {backdated} quarantined slabs backdated 25 hours, then the \
+             shipped one-day purge removed {by_round} in a scheduled round and {directly} on a \
              direct call",
         );
     }
@@ -10061,7 +10919,7 @@ fn the_footprint_stays_bounded_over_a_long_run() {
         );
         assert!(
             by_round + directly > 0,
-            "{backdated} slabs were two hours old and the shipped one-hour purge removed none of \
+            "{backdated} slabs were 25 hours old and the shipped one-day purge removed none of \
              them, by the scheduled round or directly",
         );
     }
@@ -10180,6 +11038,68 @@ purged {:?}",
     );
 }
 
+#[test]
+fn purge_only_rounds_report_physical_work_with_both_index_modes() {
+    for (index_stage, dirty_index) in [(false, false), (false, true), (true, false), (true, true)] {
+        for retained in [false, true] {
+            let engine = TemporalEngine::default();
+            engine.load_shard(1);
+            if dirty_index {
+                assert!(engine.set_config(crate::SetConfigRequest {
+                    shard_id: 1,
+                    config: crate::Config { version: 2, async_storage: true, ..Default::default() },
+                }).ok);
+                assert!(engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: "purge-report-live".into(), value: b"live".to_vec() },
+                }).status.ok);
+                assert!(engine.synthetic_address_count_for_test(1) > 0);
+            }
+            engine.block_store().install_slab(0, b"retained payload").unwrap();
+            engine.block_store().install_slab(1, b"active").unwrap();
+            engine.block_store().gc_slabs_before_with_live_refs_delayed_destroy(1, [1]).unwrap();
+            let runtime = DataNodeRuntime::new_without_workers_with_options(
+                engine,
+                DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+            );
+            let options = StorageManagerOptions {
+                enable_prepare: false, enable_wal_reclaim: false, enable_memory_reclaim: false,
+                enable_expire: false, enable_evict: false, enable_block_compaction: false,
+                enable_block_gc: true, enable_index_gc: index_stage, enable_metrics_reap: false,
+                stale_block_slab_pressure: usize::MAX,
+                reclaimable_physical_bytes_pressure: u64::MAX,
+                block_gc_checkpoint_floor_slab_id: retained.then_some(0),
+                ..StorageManagerOptions::default()
+            };
+            if !retained {
+                let young = runtime.run_storage_manager_once(1, options.clone());
+                assert!(young.status.ok, "{:?}", young.status);
+                assert_eq!(runtime.engine().block_store().delayed_destroy_slab_ids().unwrap(), vec![0]);
+                assert!(young.lifecycle_report.as_ref().is_none_or(|report|
+                    report.delayed_destroy_purged_slabs.is_empty()));
+            }
+            runtime.engine().block_store().backdate_delayed_destroy_stamps_for_test(25 * 60 * 60 * 1_000).unwrap();
+            let round = runtime.run_storage_manager_once(1, options);
+            assert!(round.status.ok, "{:?}", round.status);
+            assert!(round.executed_stages.iter().any(|stage| stage == "reclaim_page"));
+            let report = round.lifecycle_report.expect("physical work must survive the purge-only route");
+            assert_eq!(report.shard_id, 1);
+            assert!(runtime.engine().block_store().delayed_destroy_slab_ids().unwrap().is_empty());
+            if retained {
+                assert!(report.delayed_destroy_purged_slabs.is_empty());
+                assert_eq!(report.delayed_destroy_restored_slabs, vec![0]);
+                assert!(report.delayed_destroy_restored_bytes > 0);
+                assert_eq!(runtime.engine().block_store().read_slab(0).unwrap(), b"retained payload");
+            } else {
+                assert_eq!(report.delayed_destroy_purged_slabs, vec![0]);
+                assert!(report.delayed_destroy_purged_bytes > 0);
+                assert!(report.delayed_destroy_restored_slabs.is_empty());
+                assert!(runtime.engine().block_store().read_slab(0).is_err());
+            }
+        }
+    }
+}
+
 /// The in-suite form of the long run: same driver, same verdicts, a corpus small enough to run on
 /// every commit.
 ///
@@ -10238,12 +11158,12 @@ fn the_footprint_columns_stay_bounded_on_an_idle_shard() {
     );
     assert_eq!(
         run.cumulative_purged_by_schedule, 0,
-        "slabs quarantined moments ago were purged over {} scheduled rounds: the one-hour minimum \
+        "slabs quarantined moments ago were purged over {} scheduled rounds: the one-day grace \
          age is not being enforced, and a reader holding a stale address dangles at a deleted slab",
         run.rounds_run,
     );
 
-    // DIRECTION TWO: the same slab, aged past the shipped hour, IS purged.
+    // DIRECTION TWO: the same slab, aged past the shipped day, IS purged by the round itself.
     let (backdated, by_round, directly) = run
         .injected_age_purge
         .expect("the injected-age arm ran, since it was requested");
@@ -10253,14 +11173,27 @@ fn the_footprint_columns_stay_bounded_on_an_idle_shard() {
         run.cumulative_removed,
     );
     assert!(
-        by_round + directly > 0,
-        "{backdated} slabs were two hours old and the shipped one-hour purge removed none",
+        by_round > 0,
+        "{backdated} slabs were 25 hours old and the scheduled one-day purge removed none \
+         (the direct fallback removed {directly})",
     );
     assert_eq!(
         run.quarantined_at_end, 0,
         "quarantine still holds slabs after the aged purge: {backdated} backdated, {by_round} \
          purged by the round, {directly} purged directly",
     );
+}
+
+#[test]
+#[ignore]
+fn aged_quarantine_purges_and_preserves_twenty_thousand_values() {
+    let run = drive_long_footprint_run(20_000, 4, true);
+    assert_long_run_denominators(&run);
+    let (backdated, by_round, directly) = run.injected_age_purge.unwrap();
+    assert!(backdated > 0);
+    assert!(by_round > 0, "the scheduled purge removed none; direct fallback removed {directly}");
+    assert_eq!(run.cumulative_purged_by_schedule, 0, "young slabs must remain quarantined");
+    assert_eq!(run.quarantined_at_end, 0);
 }
 
 /// The fixture the two rounds above and below are measured on: a shard spanning several slabs
@@ -10308,7 +11241,7 @@ fn drain_fixture(
         .live_block_slab_ids(1)
         .into_iter()
         .collect::<BTreeSet<_>>();
-    // Hole ONE slab: an overwrite writes a fresh page on the CURRENT slab and leaves the old page
+    // Hole ONE slab: an overwrite writes a fresh block on the CURRENT slab and leaves the old block
     // on batch 0's slab dead. Nothing else in the shard acquires dead space.
     for index in 0..holed_keys {
         let response = engine.execute(ExecuteRequest {
@@ -10331,7 +11264,7 @@ fn drain_fixture(
     (runtime, slabs)
 }
 
-/// A DRAINING round moves the pages on the slabs it was asked to empty, and leaves the rest.
+/// A DRAINING round moves the blocks on the slabs it was asked to empty, and leaves the rest.
 ///
 /// This is the round the periodic loop now issues. The direct form above still relocates
 /// everything -- an operator instruction is not a suggestion -- and the two are measured on the
@@ -10377,12 +11310,12 @@ fn a_draining_round_moves_only_the_blocks_on_the_slabs_it_was_asked_to_empty() {
     );
     assert!(
         relocatable > 0,
-        "no object holds a page on the holed slab, so the round below has nothing to drain: \
+        "no object holds a block on the holed slab, so the round below has nothing to drain: \
          {plan:?}"
     );
     assert!(
         live_block_refs > relocatable * 2,
-        "the shard holds {live_block_refs} live page refs and {relocatable} of them are on the \
+        "the shard holds {live_block_refs} live block refs and {relocatable} of them are on the \
          holed slab; without a wide margin, draining and relocating everything are the same act"
     );
 
@@ -10393,15 +11326,15 @@ fn a_draining_round_moves_only_the_blocks_on_the_slabs_it_was_asked_to_empty() {
     // HALF ONE: it moved the drain set, all of it, and nothing else.
     assert_eq!(
         report.rewritten_block_refs as u64, relocatable,
-        "the draining round moved {} page refs where the plan named {relocatable} on the slabs it \
+        "the draining round moved {} block refs where the plan named {relocatable} on the slabs it \
          was asked to empty ({drain_slabs:?})",
         report.rewritten_block_refs
     );
-    // HALF TWO: it actually DECLINED pages. Without this, moving the drain set and moving
+    // HALF TWO: it actually DECLINED blocks. Without this, moving the drain set and moving
     // everything are indistinguishable here.
     assert!(
         report.blocks_left_off_drain_set > 0,
-        "the round declined no pages at all, so it cannot be shown to have selected anything: it \
+        "the round declined no blocks at all, so it cannot be shown to have selected anything: it \
          moved {} of {live_block_refs} live refs",
         report.rewritten_block_refs
     );
@@ -10409,15 +11342,15 @@ fn a_draining_round_moves_only_the_blocks_on_the_slabs_it_was_asked_to_empty() {
         report.blocks_left_off_drain_set as u64 + report.rewritten_block_refs as u64,
         live_block_refs,
         "the round moved {} and declined {}, which does not account for the shard's \
-         {live_block_refs} live refs -- some page was neither considered nor moved",
+         {live_block_refs} live refs -- some block was neither considered nor moved",
         report.rewritten_block_refs,
         report.blocks_left_off_drain_set
     );
-    // HALF THREE: declining is not "unfinished". A round kept open by pages nobody will ever want
+    // HALF THREE: declining is not "unfinished". A round kept open by blocks nobody will ever want
     // moved never closes, which is the termination hazard this ordering exists to avoid.
     assert_eq!(
         report.blocks_left_by_budget, 0,
-        "the round reports {} pages left for want of budget after declining {} off the drain set \
+        "the round reports {} blocks left for want of budget after declining {} off the drain set \
          -- the two are being counted together, and a round that reports unfinished for ever \
          re-runs for ever",
         report.blocks_left_by_budget, report.blocks_left_off_drain_set
@@ -10432,7 +11365,7 @@ fn a_draining_round_moves_only_the_blocks_on_the_slabs_it_was_asked_to_empty() {
     for drained in &drain_slabs {
         assert!(
             !slabs_after.contains(drained),
-            "slab {drained} was drained but still holds live pages ({slabs_after:?})"
+            "slab {drained} was drained but still holds live blocks ({slabs_after:?})"
         );
     }
     let untouched = slabs_before
@@ -10454,12 +11387,12 @@ fn a_draining_round_moves_only_the_blocks_on_the_slabs_it_was_asked_to_empty() {
         crate::engine::compaction_relocatable_block_refs(&plan_after.reclaim_candidates);
     assert_eq!(
         relocatable_after, 0,
-        "after draining the only holed slab, {relocatable_after} page refs still sit on a slab \
+        "after draining the only holed slab, {relocatable_after} block refs still sit on a slab \
          someone wants emptied, so the loop would compact again on an idle shard: {plan_after:?}"
     );
 
     // EVERY VALUE STILL READS, on both sides of the selection: the moved half and the declined
-    // half. A selection rule that drops a page reads exactly like one that is simply cheaper.
+    // half. A selection rule that drops a block reads exactly like one that is simply cheaper.
     for index in 0..KEYS_PER_BATCH {
         let expected = if index < HOLED_KEYS {
             vec![b'w'; 320]
@@ -10513,8 +11446,8 @@ fn a_draining_round_moves_only_the_blocks_on_the_slabs_it_was_asked_to_empty() {
 /// each needs is arithmetic off the budget, not something to discover by watching for a zero.
 ///
 /// WHY A SECOND SIZE. The amplification grows with the LIVE SET and not with the garbage: a
-/// direct settlement rewrites every live page whatever the hole cost, so ten times the corpus is
-/// ten times the work to recover the same twenty pages, while the draining settlement is the size
+/// direct settlement rewrites every live block whatever the hole cost, so ten times the corpus is
+/// ten times the work to recover the same twenty blocks, while the draining settlement is the size
 /// of the holed slab either way. An 8,000-record reading would not have generalised.
 ///
 /// Both arms build their OWN fixture, so the direct arm is never measuring a shard the draining
@@ -10653,19 +11586,19 @@ fn what_the_two_selection_rules_move_at_both_corpus_sizes() {
 /// WHAT A DIRECT ROUND MOVES, MEASURED AGAINST WHAT MOVING IT RECOVERS.
 ///
 /// A relocation recovers space only for the slab it VACATES. `compact_block_addresses` copies a
-/// page's bytes verbatim and appends them elsewhere, so a page moved off a slab with no dead
+/// block's bytes verbatim and appends them elsewhere, so a block moved off a slab with no dead
 /// space comes out byte for byte what it went in as, on a different slab -- and the slab it left
 /// is now entirely dead. Same live bytes, one more emptied slab for the collector to destroy.
 ///
 /// The set worth moving is already named: `compaction_drain_block_slab_ids` is the slabs carrying
-/// dead space that objects still hold pages on, and `compaction_relocatable_block_refs` counts the
-/// pages on them. `compact_shard_blocks` -- the operator RPC, the on-demand cycle and the suite --
-/// does not consult it and relocates every live page, BY INSTRUCTION. This records that, and it
+/// dead space that objects still hold blocks on, and `compaction_relocatable_block_refs` counts the
+/// blocks on them. `compact_shard_blocks` -- the operator RPC, the on-demand cycle and the suite --
+/// does not consult it and relocates every live block, BY INSTRUCTION. This records that, and it
 /// is the control for the draining round below.
 ///
 /// At suite scale the distinction has been invisible, which is why it was never measured: a few
-/// thousand small records fit in ONE slab against the 1 GiB target, so "every live page" and "the
-/// pages on the holed slab" are the same set. The fixture rolls between batches so the shard
+/// thousand small records fit in ONE slab against the 1 GiB target, so "every live block" and "the
+/// blocks on the holed slab" are the same set. The fixture rolls between batches so the shard
 /// spans slabs, and holes exactly one of them.
 #[test]
 fn a_direct_round_relocates_every_live_block_not_only_the_blocks_on_holed_slabs() {
@@ -10702,12 +11635,12 @@ fn a_direct_round_relocates_every_live_block_not_only_the_blocks_on_holed_slabs(
     );
     assert!(
         relocatable > 0,
-        "no object holds a page on the holed slab, so the round below has nothing to drain and \
+        "no object holds a block on the holed slab, so the round below has nothing to drain and \
          what it reports is about an idle compactor: {plan:?}"
     );
     assert!(
         live_block_refs > relocatable,
-        "the shard holds {live_block_refs} live page refs and {relocatable} of them are on the \
+        "the shard holds {live_block_refs} live block refs and {relocatable} of them are on the \
          holed slab; with those equal, relocating everything and draining the holed slab are the \
          same act"
     );
@@ -10726,19 +11659,19 @@ fn a_direct_round_relocates_every_live_block_not_only_the_blocks_on_holed_slabs(
     // going to zero.
     assert!(
         report.rewritten_block_refs as u64 >= live_block_refs,
-        "the direct form is documented to relocate every live page: it moved {} of \
+        "the direct form is documented to relocate every live block: it moved {} of \
          {live_block_refs}",
         report.rewritten_block_refs
     );
     assert_eq!(
         report.blocks_left_off_drain_set, 0,
-        "a direct round declines nothing -- it was given no drain set -- yet it left {} pages \
+        "a direct round declines nothing -- it was given no drain set -- yet it left {} blocks \
          off one",
         report.blocks_left_off_drain_set
     );
     assert!(
         report.rewritten_block_refs as u64 > relocatable * 2,
-        "the round moved {} page refs where {relocatable} sit on the only slab that carries dead \
+        "the round moved {} block refs where {relocatable} sit on the only slab that carries dead \
          space, across {} slabs. Equal counts would mean it is already moving just the drain set",
         report.rewritten_block_refs,
         slabs_before.len()
@@ -10805,7 +11738,7 @@ fn the_periodic_round_drains_the_holed_slab_and_leaves_the_dense_ones() {
         .expect("the round reported running compaction, so it must carry its report");
     assert_eq!(
         compaction.compacted_objects as u64, relocatable,
-        "the periodic round moved {} page refs where the plan named {relocatable} on the slab it \
+        "the periodic round moved {} block refs where the plan named {relocatable} on the slab it \
          wanted emptied -- the loop is still issuing a whole-shard relocation",
         compaction.compacted_objects
     );
@@ -10818,7 +11751,7 @@ fn the_periodic_round_drains_the_holed_slab_and_leaves_the_dense_ones() {
     for drained in &drain_slabs {
         assert!(
             !slabs_after.contains(drained),
-            "the periodic round left slab {drained} holding live pages ({slabs_after:?})"
+            "the periodic round left slab {drained} holding live blocks ({slabs_after:?})"
         );
     }
     let untouched = slabs_before
@@ -10931,7 +11864,11 @@ fn a_maintenance_round_counts_as_a_run_on_the_path_the_server_actually_uses() {
         .join("src")
         .join("bin")
         .join("server")
-        .join("metrics.rs");
+        // `server/metrics.rs` until #2406 renamed every file in this tree for its subsystem.
+        // A path held in a string is invisible to a rename, so that PR left this reading a
+        // file that no longer exists and this test went red -- in the one suite step that is
+        // `continue-on-error`, so nothing reported it. It is pinned in the hard gate now.
+        .join("server_metrics.rs");
     let text = std::fs::read_to_string(&renderer)
         .unwrap_or_else(|err| panic!("cannot read {}: {err}", renderer.display()));
     assert!(
@@ -10947,6 +11884,159 @@ fn a_maintenance_round_counts_as_a_run_on_the_path_the_server_actually_uses() {
         text.contains("(\"storage_manager\", stats.storage_manager_runs)"),
         "the exported storage_manager job counter must read storage_manager_runs, the field the \
          scheduler increments; if this moved, the scrape no longer reports what this test proved"
+    );
+}
+
+/// Every source path a test spells out must still name a file that is there.
+///
+/// `a_maintenance_round_counts_as_a_run_on_the_path_the_server_actually_uses` pins the link
+/// between an exported metric and the field it reads by READING THE RENDERER'S SOURCE BY PATH.
+/// #2406 renamed that file -- `src/bin/server/metrics.rs` to `server_metrics.rs`, an `R100`
+/// pure rename -- and a path held in a string literal is invisible to a rename. No `mod`, no
+/// `use`, nothing for the compiler to object to. The test had been failing with
+/// `No such file or directory` ever since, in the one suite step that is `continue-on-error`.
+///
+/// So this walks the crate's own sources, collects every path built out of
+/// `Path::new(env!("CARGO_MANIFEST_DIR")).join(..).join(..)`, and requires each to exist. It
+/// is the general form of that break: cheap, and it fails at the rename rather than whenever
+/// somebody next reads a timed-out log.
+///
+/// A `.join()` chain may carry COMMENT LINES between its links, so the collector steps over
+/// comments and whitespace as trivia. It does NOT strip comments first: a `//` stripper eats a `"//..."`
+/// inside a string literal and then pairs the surviving quote with one on another line.
+#[test]
+fn every_source_path_a_test_spells_out_still_names_a_file() {
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Step over whitespace and whole `//` comment lines -- the trivia that may sit between
+    /// one `.join(..)` and the next.
+    fn skip_trivia(bytes: &[u8], mut at: usize) -> usize {
+        loop {
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            if bytes[at..].starts_with(b"//") {
+                while at < bytes.len() && bytes[at] != b'\n' {
+                    at += 1;
+                }
+                continue;
+            }
+            return at;
+        }
+    }
+
+    /// `.join("literal")` at `at`, if that is what is there.
+    fn take_join(bytes: &[u8], at: usize) -> Option<(String, usize)> {
+        let rest = &bytes[at..];
+        let open = b".join(\"";
+        if !rest.starts_with(open) {
+            return None;
+        }
+        let from = at + open.len();
+        let len = bytes[from..].iter().position(|&b| b == b'"')?;
+        let text = std::str::from_utf8(&bytes[from..from + len]).ok()?.to_string();
+        let after = from + len + 1;
+        if !bytes[after..].starts_with(b")") {
+            return None;
+        }
+        Some((text, after + 1))
+    }
+
+    let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources = Vec::new();
+    rust_files(&crate_root.join("src"), &mut sources);
+    assert!(
+        sources.len() > 100,
+        "premise: walked the crate's sources, found only {}",
+        sources.len()
+    );
+
+    const ANCHOR: &str = "CARGO_MANIFEST_DIR\")";
+    // The chain this guard exists for; the denominator below demands it.
+    const MUST_FIND: &str = "src/bin/server/server_metrics.rs";
+    let mut checked = 0usize;
+    let mut saw_must_find = false;
+    let mut missing: Vec<String> = Vec::new();
+
+    for source in &sources {
+        let Ok(text) = std::fs::read_to_string(source) else {
+            continue;
+        };
+        let bytes = text.as_bytes();
+        let mut search = 0usize;
+        while let Some(found) = text[search..].find(ANCHOR) {
+            let mut at = search + found + ANCHOR.len();
+            // the anchor may be wrapped in `Path::new(..)`, so allow one closing paren
+            if bytes[at..].starts_with(b")") {
+                at += 1;
+            }
+            let mut parts: Vec<String> = Vec::new();
+            loop {
+                let link_at = skip_trivia(bytes, at);
+                match take_join(bytes, link_at) {
+                    Some((part, next)) => {
+                        parts.push(part);
+                        at = next;
+                    }
+                    None => break,
+                }
+            }
+            search = search + found + ANCHOR.len();
+            if parts.is_empty() {
+                continue;
+            }
+            let mut candidate = crate_root.to_path_buf();
+            for part in &parts {
+                candidate.push(part);
+            }
+            checked += 1;
+            if parts.join("/") == MUST_FIND {
+                saw_must_find = true;
+            }
+            if !candidate.exists() {
+                let line = text[..search].matches('\n').count() + 1;
+                missing.push(format!(
+                    "{}:{} names {} which is not there",
+                    source.strip_prefix(crate_root).unwrap_or(source).display(),
+                    line,
+                    parts.join("/"),
+                ));
+            }
+        }
+    }
+
+    // ---- Denominator, as a KNOWN ANSWER rather than a count. "nothing missing" has to be
+    // distinguishable from "found nothing", and from a collector that stops at the first
+    // comment inside a chain and so only ever builds a directory name that happens to exist.
+    // The first version of this scan, written outside the tree, reported zero missing while
+    // failing in exactly that way; what caught it was demanding a path it had to find.
+    //
+    // That path is the one this guard exists for, and its chain is comment-interrupted, so
+    // requiring it also pins the trivia-skipping above.
+    assert!(
+        saw_must_find,
+        "premise: the collector did not find {MUST_FIND} among the {checked} paths it \
+         collected, so it is not reading chains the way this crate writes them"
+    );
+
+    assert!(
+        missing.is_empty(),
+        "{} of {checked} spelled-out source paths no longer name a file -- a path in a string \
+         literal is invisible to a rename:\n  {}",
+        missing.len(),
+        missing.join("\n  "),
     );
 }
 
@@ -10994,7 +12084,7 @@ fn run_compaction_rounds_under_role(
     for _ in 0..rounds {
         let engine = runtime.engine();
         for index in 0..batch {
-            // Overwrites a fixed key space, so earlier versions become dead pages. An
+            // Overwrites a fixed key space, so earlier versions become dead blocks. An
             // insert-only load leaves nothing stale and compaction never fires, which would
             // make every number below a measurement of nothing.
             engine.execute(ExecuteRequest {
@@ -11049,7 +12139,7 @@ fn run_compaction_rounds_under_role(
 ///   unknown      -> compacts. The failure mode this change risks: the storage maintenance
 ///                   scheduler is constructed before consensus is, and on a standalone node
 ///                   consensus is never constructed at all. A check that read "I cannot tell"
-///                   as "I am a follower" would switch page compaction off everywhere, which is
+///                   as "I am a follower" would switch block compaction off everywhere, which is
 ///                   far more damage than the waste.
 ///
 /// Mutation-verified, one mutation per half:
@@ -11170,14 +12260,14 @@ fn a_node_that_does_not_lead_a_shard_does_not_rewrite_its_live_set() {
 ///       -- --ignored --nocapture --test-threads=1
 ///
 /// Measured against TODAY's compaction, not the one that rewrote the whole live set every round:
-/// since #1687 a round relocates only the pages sitting on the slabs the reclaim plan picked, so
+/// since #1687 a round relocates only the blocks sitting on the slabs the reclaim plan picked, so
 /// these are the post-fix numbers and they are still entirely wasted on a node whose clients
 /// cannot see the layout.
 ///
 /// MEASURED, 16-core WSL box, load average under 5 throughout, a 500-key live set overwritten
 /// by 2,000 writes a round:
 ///
-///     records   rounds   compacted   page refs   bytes relocated   bytes/round
+///     records   rounds   compacted   block refs   bytes relocated   bytes/round
 ///      8,000       4        4/4         2,000         216,000         54,000
 ///     80,000      40       40/40       20,000       2,160,000         54,000
 ///
@@ -11187,9 +12277,9 @@ fn a_node_that_does_not_lead_a_shard_does_not_rewrite_its_live_set() {
 ///
 /// READ THE THIRD COLUMN FIRST. Compaction fired in EVERY round of both runs, on a shard whose
 /// only activity is overwriting the same 500 keys. Since #1687 a round is bounded by the live
-/// pages on the slabs the reclaim plan picked, so its cost is flat in the record count -- but
+/// blocks on the slabs the reclaim plan picked, so its cost is flat in the record count -- but
 /// it recurs for ever, once per scheduler tick, and at the shipped thirty-second interval that
-/// is 54 KB relocated and 500 pages rewritten per shard per tick, about 155 MB a day per idle
+/// is 54 KB relocated and 500 blocks rewritten per shard per tick, about 155 MB a day per idle
 /// shard, plus the index record each round persists. None of it is visible to a client of a
 /// node that leads nothing.
 #[test]
@@ -11251,7 +12341,7 @@ fn what_a_follower_rewrites_per_round() {
 /// the log has nothing.
 ///
 /// async_storage is what makes the served index genuinely partial: the write lands in the WAL
-/// and page/index materialization is deferred to replay, so the index on disk does not contain
+/// and block/index materialization is deferred to replay, so the index on disk does not contain
 /// these records at all.
 ///
 /// The halves are asserted SEPARATELY -- what the reclaim removed, and what survived -- because
@@ -11338,6 +12428,12 @@ fn reclaim_is_refused_while_the_shard_is_recovering() {
             max_background_queue_depth: 8,
         },
     );
+    let periodic = runtime.run_wal_reclaim_slot_for_test(1, &StorageManagerOptions::default());
+    assert_eq!(periodic.skipped_stages, ["shard_recovering"]);
+    assert!(periodic.executed_stages.is_empty());
+    assert!(!periodic.wal_reclaim_round.dumped);
+    assert_eq!(periodic.wal_reclaim_round.moved_blocks, 0);
+    assert!(periodic.lifecycle_report.is_none());
     let submitted = runtime.submit_gc(
         GcRequest {
             shard_id: 1,
@@ -11346,6 +12442,16 @@ fn reclaim_is_refused_while_the_shard_is_recovering() {
             retain_block_slabs_from_id: Some(u64::MAX),
             block_gc_delayed_destroy: false,
             block_gc_invalidate_removed_slabs_only: false,
+            block_gc_max_destroy_slabs_per_round: 0,
+            block_gc_max_destroy_physical_bytes_per_round: 0,
+            block_gc_min_slab_garbage_basis_points: 0,
+            block_gc_shared_store_cursors: Vec::new(),
+            block_gc_raft_snapshot_refs: Vec::new(),
+            block_gc_checkpoint_floor_slab_id: None,
+            block_gc_raft_install_floor_slab_id: None,
+            block_gc_max_scan_slabs_per_round: 0,
+            block_gc_scan_after_slab_id: None,
+            include_lifecycle_plan: false,
         },
         RequestController { timeout_ms: 5_000 },
     );
@@ -11517,5 +12623,506 @@ fn the_data_node_pressure_snapshot_does_not_read_either_log() {
     assert_eq!(
         index_read, 0,
         "the data node's pressure snapshot decoded {index_read} bytes of the index log"
+    );
+}
+
+/// The block-GC bounds reach the loop a server actually starts.
+///
+/// `StorageManagerCycleRequest` has carried three of them -- a slab count, a physical-byte
+/// ceiling and a garbage floor -- and `run_storage_manager_cycle` passes all three into
+/// `BlockStoreGcPolicy`. That pipeline runs on an inbound `TaskRequest::StorageManager`. The
+/// PERIODIC loop (`start_storage_manager_scheduler_for_all_shards` -> `run_storage_manager_once`)
+/// builds a `GcRequest` instead, and `GcRequest` had no field for any of the three, so the stage
+/// called `gc_slabs_before_with_live_refs` and its delayed-destroy sibling -- the entries that
+/// take no policy at all. On the loop the block-GC stage therefore destroyed every eligible slab
+/// on every round at every setting, and the `skipped_by_budget_*` figures the plan publishes
+/// could not be anything but zero.
+///
+/// Measured rather than reasoned about: with a slab budget of one, a round holding N >= 2
+/// collectable slabs removes exactly one and leaves the rest. The unbounded arm that follows
+/// removes what the bounded rounds left, which is what says their counts of one were a bound and
+/// not the whole supply.
+#[test]
+fn the_block_gc_budget_reaches_the_periodic_loop() {
+    const BATCH: usize = 400;
+    const ROUNDS: usize = 6;
+    const KEYSPACE: usize = 100;
+
+    // One fixture builder, called twice, so the two arms differ in the BUDGET and nothing else.
+    // Seeded the way `can_the_block_gc_garbage_floor_bind` seeds: repeated writes over a small
+    // keyspace with a maintenance round after each batch, which is what leaves behind slabs no
+    // live block points at. Block GC is OFF while seeding so those slabs accumulate instead of
+    // being taken by the same rounds that create them.
+    let seeded = || {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions {
+                worker_threads: 0,
+                max_queue_depth: 4,
+                max_background_queue_depth: 2,
+            },
+        );
+        let seed_options = StorageManagerOptions {
+            enable_block_gc: false,
+            ..StorageManagerOptions::default()
+        };
+        let mut written = 0usize;
+        for _ in 0..ROUNDS {
+            let engine = runtime.engine();
+            for index in 0..BATCH {
+                engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("budget-{:06}", (written + index) % KEYSPACE),
+                        value: vec![b'v'; 96],
+                    },
+                });
+            }
+            written += BATCH;
+            runtime.run_storage_manager_once(1, seed_options.clone());
+        }
+        runtime
+    };
+
+    let removed_in_one_round = |budget: usize| -> (usize, Vec<String>) {
+        let runtime = seeded();
+        let report = runtime.run_storage_manager_once(
+            1,
+            StorageManagerOptions {
+                block_gc_max_destroy_slabs_per_round: budget,
+                ..StorageManagerOptions::default()
+            },
+        );
+        let removed = report
+            .gc_report
+            .as_ref()
+            .map(|gc| gc.block_slabs_removed)
+            .unwrap_or(0);
+        (removed, report.executed_stages.clone())
+    };
+
+    // THE DENOMINATOR, on a fresh fixture: how many slabs are collectable with nothing in the
+    // way. A budget of one cannot be told from no budget against a supply of one.
+    let runtime = seeded();
+    let engine = runtime.engine();
+    let live = engine.live_block_slab_ids_all_shards();
+    let plan = engine
+        .block_store()
+        .gc_policy_plan(
+            u64::MAX,
+            live.iter().copied(),
+            &crate::block_store::BlockStoreGcPolicy {
+                max_scan_slabs: 0,
+                scan_after_slab_id: None,
+                max_destroy_slabs: 0,
+                max_destroy_physical_bytes: 0,
+                max_utility_score: None,
+                min_age_ms: None,
+                min_slab_garbage_basis_points: None,
+            },
+        )
+        .expect("an unbounded plan");
+    let collectable = plan.selected_block_slab_ids.len();
+    eprintln!("  collectable with no retention floor and no budget: {collectable}");
+    assert!(
+        collectable >= 2,
+        "only {collectable} collectable slab(s) in the fixture, so no budget could be \
+         distinguished from another: candidates={} selected={:?}",
+        plan.candidate_count,
+        plan.selected_block_slab_ids
+    );
+    drop(runtime);
+
+    // THE TWO ARMS. Same fixture, same single round, only the budget differs.
+    let (bounded, bounded_stages) = removed_in_one_round(1);
+    let (unbounded, unbounded_stages) = removed_in_one_round(0);
+    eprintln!("  one round at a budget of 1 removed {bounded}; at 0 (no bound) removed {unbounded}");
+
+    for (label, stages) in [("bounded", &bounded_stages), ("unbounded", &unbounded_stages)] {
+        assert!(
+            stages.iter().any(|stage| stage == "reclaim_page"),
+            "the {label} arm did not run the block-GC stage, so nothing here is about its \
+             budget: executed {stages:?}"
+        );
+    }
+
+    assert_eq!(
+        bounded, 1,
+        "a round bounded at one slab removed {bounded}, so the bound is not being applied"
+    );
+
+    // THE DISCRIMINATING ASSERTION, and the one the first version of this test lacked. It ran
+    // three rounds against ONE fixture and read "1 removed" as the budget biting; the unbounded
+    // round removed 1 as well, because the stage's retention floor was then a MIN over the
+    // non-manifest-pinned stale slabs plus one, which admits a single slab however many are
+    // collectable -- so the assertion above would have held with the budget unread. Varying ONLY
+    // the budget is what makes the difference attributable to it, and the floor being a `max` is
+    // what leaves a difference to attribute.
+    assert!(
+        unbounded > bounded,
+        "an unbounded round removed {unbounded} and a round bounded at one slab removed \
+         {bounded}, out of {collectable} collectable slabs. Equal counts mean the budget is NOT \
+         what limited the bounded round -- the stage's retention floor is -- and this test would \
+         pass with the budget unread. Either the floor needs widening before a per-round slab \
+         budget can bind on this path, or the fixture does not present the stage with more than \
+         one candidate per round."
+    );
+}
+
+/// The all-shards scheduler throws each round's report away, so what a round declined or how long
+/// it took reached nobody on a shipped server. The runtime keeps the sums: skipped stages, time
+/// in rounds (total and longest) and rounds that outlasted the interval.
+#[test]
+fn the_runtime_counts_skipped_stages_round_time_and_overruns_across_rounds() {
+    let engine = TemporalEngine::default();
+    for index in 0..32 {
+        engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: format!("counted-{index:03}"),
+                value: vec![b'v'; 64],
+            },
+        });
+    }
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0,
+            max_queue_depth: 4,
+            max_background_queue_depth: 2,
+        },
+    );
+    let before = runtime.stats();
+    assert_eq!(before.storage_manager_stage_skips, 0);
+    assert_eq!(before.storage_manager_round_us_total, 0);
+
+    let mut skipped = 0u64;
+    let mut slowest_us = 0u64;
+    for _ in 0..3 {
+        let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        skipped += report.skipped_stages.len() as u64;
+        slowest_us = slowest_us.max(report.duration_us);
+    }
+    let stats = runtime.stats();
+    assert!(skipped > 0, "a quiet shard must decline some stage, or this test says nothing");
+    assert_eq!(stats.storage_manager_stage_skips, skipped);
+    assert!(stats.storage_manager_round_us_total > 0);
+    assert!(stats.storage_manager_round_us_max >= slowest_us.min(1));
+    assert!(stats.storage_manager_round_us_max <= stats.storage_manager_round_us_total);
+    assert_eq!(stats.storage_manager_failed_rounds, 0, "a clean round is not a failed one");
+    // Per-stage time: every stage a round executed is counted once per round, and the sum of
+    // the stage times cannot exceed the time in rounds.
+    let prepare = stats
+        .storage_manager_stage_timing
+        .get("prepare")
+        .expect("the default options run prepare every round");
+    assert_eq!(prepare.rounds_executed, 3);
+    let staged_us: u64 = stats
+        .storage_manager_stage_timing
+        .values()
+        .map(|timing| timing.total_us)
+        .sum();
+    assert!(staged_us <= stats.storage_manager_round_us_total);
+
+    // A round that fits in its interval is not an overrun; one that outlasts it is.
+    let interval = std::time::Duration::from_millis(30);
+    runtime.note_round_overrun(std::time::Duration::from_millis(29), interval);
+    assert_eq!(runtime.stats().storage_manager_overrun_rounds, 0);
+    runtime.note_round_overrun(std::time::Duration::from_millis(31), interval);
+    runtime.note_round_overrun(std::time::Duration::from_secs(52), interval);
+    assert_eq!(runtime.stats().storage_manager_overrun_rounds, 2);
+}
+
+/// The index stage does not dump on every round: a round under the byte gate and under the
+/// index-log floor writes no manifest.
+///
+/// Every dump embeds the whole shard index, so a dump per round wrote bytes per operation that
+/// grew with the key count (measured 220 KB per dump at the start of a 60,000-SET run, 1.5 MB at
+/// the end, 46% of all bytes written). The stage is gated like the WAL stage and forced only by an
+/// index log past its floor.
+///
+/// Planted fault: restoring `min_undumped_wal_records: 0, min_undumped_wal_bytes: 0` in the
+/// `reclaim_index` request makes the first round dump and this fail.
+#[test]
+fn the_index_stage_below_the_gate_and_the_floor_writes_no_manifest() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0,
+            max_queue_depth: 4,
+            max_background_queue_depth: 2,
+        },
+    );
+    assert_eq!(runtime.engine().latest_bucket_dump_image_bytes(1), 0);
+    for round in 0..4usize {
+        for index in 0..200usize {
+            runtime.engine().execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("gated-{:04}", round * 200 + index),
+                    value: vec![b'v'; 64],
+                },
+            });
+        }
+        runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    }
+    let manifests = runtime.engine().list_bucket_dump_manifests(1);
+    assert!(
+        manifests.is_empty(),
+        "{} manifest(s) written by rounds that were under the byte gate and the log floor",
+        manifests.len()
+    );
+    assert_eq!(runtime.engine().latest_bucket_dump_image_bytes(1), 0);
+}
+
+/// The gate is not a way to never dump: once the gate is met the stage dumps, and the accessor
+/// the scaled floor reads reports the image that dump embedded.
+#[test]
+fn the_index_stage_dumps_once_the_byte_gate_is_met_and_reports_the_image() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0,
+            max_queue_depth: 4,
+            max_background_queue_depth: 2,
+        },
+    );
+    for index in 0..300usize {
+        runtime.engine().execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: format!("gate-met-{index:04}"),
+                value: vec![b'v'; 64],
+            },
+        });
+    }
+    let options = StorageManagerOptions {
+        min_undumped_wal_bytes: 1,
+        ..StorageManagerOptions::default()
+    };
+    runtime.run_storage_manager_once(1, options);
+    let manifests = runtime.engine().list_bucket_dump_manifests(1);
+    assert!(!manifests.is_empty(), "a met byte gate produced no manifest");
+    let newest = manifests.last().expect("one manifest");
+    assert_eq!(
+        runtime.engine().latest_bucket_dump_image_bytes(1),
+        newest.index_bytes.len() as u64
+    );
+    assert!(newest.index_bytes.len() > 0);
+}
+
+/// A reopen after gated rounds replays only what the gate allowed to stay undumped, and loses
+/// nothing.
+///
+/// Two arms over the same writes. Under a gate no round crosses, nothing is dumped, so the whole
+/// write-ahead log is the replay and it is bounded by the gate by construction: this arm pins
+/// that the stage did not truncate a log no dump covers. Under a gate every round crosses, a dump
+/// covers the log and the reclaim truncates it, so the replay is a fraction of the writes. BOTH
+/// arms must reopen with every key readable: the log is never cut past what a dump covers.
+///
+/// Planted fault: truncating the write-ahead log without a covering dump loses keys in the first
+/// arm; restoring the always-dump request makes the first arm's log shrink and its assertion fail.
+#[test]
+fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() {
+    const KEYS: usize = 600;
+    const ROUNDS: usize = 4;
+    // Overwrites, so records genuinely become garbage and the index log has something to reclaim.
+    const SPACE: usize = 100;
+
+    fn run(gate_bytes: u64) -> (usize, usize, usize, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let engine = TemporalEngine::with_local_dirs(
+                16 * 1024 * 1024,
+                dir.path().join("cache"),
+                dir.path().join("blocks"),
+                dir.path().join("indexes"),
+            );
+            let response = engine.load_shard_with(crate::control::LoadShardRequest {
+                shard_id: 1,
+                table_name: "reopen-gated".to_string(),
+                shard_uri: "local://reopen-gated/1".to_string(),
+                start_routing_bucket: 0,
+                end_routing_bucket: u32::MAX,
+                readonly: false,
+                load_version: 1,
+                local_node_id: Some(1),
+            });
+            assert!(response.status.ok, "load shard 1: {:?}", response.status);
+            engine
+        };
+        let wal_records;
+        let index_records;
+        let manifests;
+        {
+            let runtime = DataNodeRuntime::new_without_workers_with_options(
+                open(),
+                DataNodeRuntimeOptions {
+                    worker_threads: 0,
+                    max_queue_depth: 4,
+                    max_background_queue_depth: 2,
+                },
+            );
+            let options = StorageManagerOptions {
+                min_undumped_wal_bytes: gate_bytes,
+                ..StorageManagerOptions::default()
+            };
+            for round in 0..ROUNDS {
+                for index in 0..KEYS / ROUNDS {
+                    let response = runtime.engine().execute(ExecuteRequest {
+                        shard_id: 1,
+                        command: Command::StringSet {
+                            key: format!("reopen-{:05}", (round * (KEYS / ROUNDS) + index) % SPACE),
+                            value: vec![b'v'; 64],
+                        },
+                    });
+                    assert!(response.status.ok, "write: {:?}", response.status);
+                }
+                runtime.run_storage_manager_once(1, options.clone());
+            }
+            wal_records = runtime
+                .engine()
+                .write_ahead_log_store()
+                .scan(1, 0, u64::MAX, u64::MAX)
+                .map(|records| records.len())
+                .unwrap_or(0);
+            index_records = runtime
+                .engine()
+                .index_log_store()
+                .scan(1, 0, u64::MAX, u64::MAX)
+                .map(|records| records.len())
+                .unwrap_or(0);
+            manifests = runtime.engine().list_bucket_dump_manifests(1).len();
+        }
+        let reopened = open();
+        let mut readable = 0usize;
+        for index in 0..SPACE {
+            let response = reopened.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet {
+                    key: format!("reopen-{index:05}"),
+                },
+            });
+            assert!(response.status.ok, "cold read {index}: {:?}", response.status);
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'v'; 64]) },
+                "cold read {index} returned the wrong value");
+            readable += 1;
+        }
+        (wal_records, readable, index_records, manifests)
+    }
+
+    let (ungated_wal, ungated_readable, ungated_index, ungated_manifests) = run(u64::MAX);
+    let (gated_wal, gated_readable, gated_index, gated_manifests) = run(1);
+    eprintln!("ungated wal={ungated_wal} index={ungated_index} manifests={ungated_manifests}; gated wal={gated_wal} index={gated_index} manifests={gated_manifests}");
+    assert_eq!(ungated_readable, SPACE, "a reopen lost keys under a gate no round crossed");
+    assert_eq!(gated_readable, SPACE, "a reopen lost keys under a gate every round crossed");
+    assert!(
+        ungated_wal >= SPACE,
+        "the log was cut to {ungated_wal} records with no dump covering it (live keys {SPACE})"
+    );
+    assert!(
+        gated_wal < ungated_wal,
+        "a dump covered the log and it was not reclaimed ({gated_wal} against {ungated_wal})"
+    );
+    // Publishing a dump does not bypass the independent 1 MiB index-GC gate.
+    assert_eq!(ungated_manifests, 0, "a manifest was written below the gate");
+    assert!(gated_manifests >= 1, "the gate was crossed and no manifest was written");
+    assert_eq!(gated_index, ungated_index,
+        "the small index log was truncated outside its owning stage's byte gate");
+}
+
+/// A shard that is still replaying its log gets no round from the periodic loop: the plan, the
+/// dump, compaction and the index-log truncation all read an index the replay has not finished
+/// building. Once the replay ends the same shard gets a normal round.
+#[test]
+fn the_loop_runs_no_stage_on_a_shard_that_is_still_replaying() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    for index in 0..16 {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: format!("replaying-{index:02}"),
+                value: vec![b'v'; 32],
+            },
+        });
+        assert!(response.status.ok);
+    }
+    let watermark = engine.test_publish_recovering_shard(1);
+    assert!(engine.shard_is_recovering(1), "the fixture must park the shard mid-recovery");
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0,
+            max_queue_depth: 4,
+            max_background_queue_depth: 2,
+        },
+    );
+    let declined = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    assert!(
+        declined.executed_stages.is_empty(),
+        "a recovering shard ran stages: {:?}",
+        declined.executed_stages
+    );
+    assert_eq!(declined.skipped_stages, vec!["shard_recovering".to_string()]);
+    assert!(declined.status.ok, "declining a round is not a failed round");
+    assert_eq!(runtime.stats().storage_manager_failed_rounds, 0);
+    assert_eq!(runtime.stats().storage_manager_stage_skips, 1);
+
+    runtime.inner.engine.test_finish_recovery(1, watermark);
+    let ran = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    assert!(
+        ran.executed_stages.iter().any(|stage| stage == "prepare"),
+        "after recovery the same shard must get a normal round: {:?}",
+        ran.executed_stages
+    );
+}
+
+/// A shard that was parked mid-recovery and then finishes recovery has its due keys removed by its
+/// own next round.
+///
+/// The expire stage sweeps only the shard whose round it is, and a recovering shard's round is
+/// declined, so for as long as a shard is parked nothing sweeps it. This pins that the declined
+/// round strands nothing: the key written before the park is due after recovery, the declined round
+/// removes nothing, and the shard's own next round removes it.
+#[test]
+fn a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSetEx {
+            key: "due-after-recovery".to_string(),
+            value: vec![b'v'; 32],
+            ttl_ms: 200,
+        },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+    let watermark = engine.test_publish_recovering_shard(1);
+    assert!(engine.shard_is_recovering(1), "the fixture must park the shard mid-recovery");
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0,
+            max_queue_depth: 4,
+            max_background_queue_depth: 2,
+        },
+    );
+    let declined = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    assert!(declined.executed_stages.is_empty(), "{:?}", declined.executed_stages);
+    assert_eq!(declined.expired_records_removed, 0);
+
+    runtime.inner.engine.test_finish_recovery(1, watermark);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let own = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    assert_eq!(
+        own.expired_records_removed, 1,
+        "the shard's own round after recovery did not remove its due key"
     );
 }

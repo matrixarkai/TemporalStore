@@ -21,10 +21,10 @@ use crate::engine::object_record::{ObjectRecord, ObjectSlot, OwnedElementTenancy
 use crate::engine::state::ShardState;
 use crate::engine::storage_bucket_internals::StoredModelKind;
 
-/// A slot pointing at a page, built the way production builds one -- through `set_address` rather
+/// A slot pointing at a block, built the way production builds one -- through `set_address` rather
 /// than by hand, so a fixture cannot be the one place the narrow door is bypassed.
 fn slot_at(slab: u64, offset: u64, length: u64) -> ObjectSlot {
-    // ORDINAL PRESENT AND ZERO, which is what a single-page object carries by construction --
+    // ORDINAL PRESENT AND ZERO, which is what a single-block object carries by construction --
     // and what the record's inline arm can hold. The inline arm keeps the ordinal's PRESENCE
     // and not its value, so a fixture passing a nonzero ordinal would not round-trip and the
     // test would be measuring that rather than the pair.
@@ -109,13 +109,13 @@ fn the_control_state_mutators_keep_the_consolidated_map_right_through_removals()
 
     // WHAT THE INLINE ARM DOES WITH A NONZERO ORDINAL, PINNED HERE BECAUSE THE TWO PATHS
     // DISAGREE. The record's inline arm holds the ordinal's PRESENCE and not its value -- correct,
-    // and measured: a single-page object has page zero by construction, and 400 of 400 live
+    // and measured: a single-block object has block zero by construction, and 400 of 400 live
     // addresses carried ordinal 0. The CONVERSION path refuses a nonzero one by name
     // (`NonZeroBlockOrdinalDoesNotFitInline`). `set_address` does not refuse it; it writes the
     // presence bit and drops the value.
     //
-    // That asymmetry is correct today only because the maps holding records are single-page. It
-    // is asserted rather than trusted, so that the day a multi-page object reaches this door the
+    // That asymmetry is correct today only because the maps holding records are single-block. It
+    // is asserted rather than trusted, so that the day a multi-block object reaches this door the
     // behaviour is a stated fact with a test on it rather than a surprise -- and the owned element
     // array is where such an object belongs.
     let nonzero_ordinal =
@@ -125,7 +125,7 @@ fn the_control_state_mutators_keep_the_consolidated_map_right_through_removals()
     assert_eq!(
         probe.address().block_id(),
         Some(0),
-        "the inline arm now round-trips a nonzero page ordinal. If that is deliberate, this          assertion and the note above are stale; if it is not, a page ordinal is being silently          zeroed on the compactor write-back path"
+        "the inline arm now round-trips a nonzero block ordinal. If that is deliberate, this assertion and the note above are stale; if it is not, a block ordinal is being silently zeroed on the compactor write-back path"
     );
 
     // Mutating a key that is not there must change nothing and say so.
@@ -187,13 +187,13 @@ fn the_consolidated_outer_map_iterates_in_one_order_whatever_the_insertion_order
     let build = |kinds: &[StoredModelKind]| {
         let mut shard = ShardState::default();
         for (n, kind) in kinds.iter().enumerate() {
-            shard
+            shard.bucket_index
                 .objects
                 .entry(*kind)
                 .or_default()
                 .insert(std::sync::Arc::from(format!("k{n}").as_str()), slot.clone());
         }
-        shard.objects.keys().copied().collect::<Vec<_>>()
+        shard.bucket_index.objects.keys().copied().collect::<Vec<_>>()
     };
 
     let one = build(&forward);
@@ -471,10 +471,12 @@ fn the_owned_element_array_reaches_the_stored_image() {
         "an element-free slot stored an `e` key ({bare_text}), so `skip_serializing_if` is not \
          taking and every slot in the shard pays for an empty array"
     );
+    // THE SLOT IS WRITTEN BY POSITION: `[record]`, the record itself an array, so a record-only slot
+    // opens with two brackets. A bare record would open with one, which is what claim (c) refuses.
     assert!(
-        bare_text.contains("\"r\""),
-        "the slot's image carries no `r` ({bare_text}), so it is not the new shape and claim (c) \
-         below would be comparing the old shape with itself"
+        bare_text.starts_with("[["),
+        "the slot's image is not a slot array holding a record array ({bare_text}), so it is not \
+         the new shape and claim (c) below would be comparing the old shape with itself"
     );
 
     // --- (c) THE OLD SHAPE IS REFUSED, NOT MIS-PARSED. This is the stamp move's safety argument.
@@ -486,5 +488,72 @@ fn the_owned_element_array_reaches_the_stored_image() {
          stamp check is one-sided, so an older binary reads a newer image without refusing it; \
          that is only safe while the two shapes cannot be read as each other. If this passes, an \
          upgrade-then-roll-back returns every object with a default address and reports nothing."
+    );
+}
+
+/// A CONTROL-STATE ROW'S BLOCK REFS SURVIVE AN INSTALL OVER THAT ROW.
+///
+/// `insert_control_state_block` was one `HashMap::insert`, which overwrites the row already there.
+/// That was the whole story while a row WAS an address; since the block refs were folded into the
+/// slot, a row also names where this object's blocks are, and the caller composes its slot from a
+/// control-state record with no refs in it. So every install over a live row dropped them.
+///
+/// WHAT THAT COST, so the shape is recognisable if it comes back: the object was left named by
+/// NEITHER home while its block was live -- an index `serialize_block_index` refuses as
+/// unwritable, a cold read answering `None`, and the `debug_assert!` in
+/// `push_object_dirty_onto_its_existing_blocks` firing on the next mark. Nine of the ten failures
+/// in the `control_state` suite were this one defect.
+///
+/// THE DENOMINATOR IS ASSERTED FIRST. A guard that installs over a row holding no refs cannot
+/// fail however the door is written, so the ref is put there and READ BACK before the install
+/// under test -- otherwise this passes on an empty set.
+#[test]
+fn installing_a_control_state_block_keeps_the_rows_block_refs() {
+    let mut shard = ShardState::default();
+    let before = slot_at(1, 0, 32);
+    let installed_over_it = slot_at(2, 128, 16);
+
+    shard.insert_control_state_block("k1".into(), before);
+
+    // THE REF IS FILED THROUGH THE ROW, which is where a kind with slot rows keeps them.
+    let filed = crate::engine::state::BlockLookupRef {
+        routing_bucket: 7,
+        block_ref_key: 99,
+    };
+    let touched = shard.with_control_state_block_mut("k1", |slot| {
+        slot.file_ref(filed.clone());
+    });
+    assert!(
+        touched.is_some(),
+        "the fixture did not reach the row it means to put a ref on"
+    );
+    assert!(
+        shard
+            .control_state_blocks()
+            .get("k1")
+            .and_then(|slot| slot.refs())
+            .is_some(),
+        "denominator: the row holds no refs before the install, so this guard would pass however the door is written"
+    );
+
+    shard.insert_control_state_block("k1".into(), installed_over_it.clone());
+
+    let refs = shard
+        .control_state_blocks()
+        .get("k1")
+        .and_then(|slot| slot.refs())
+        .expect(
+            "the install replaced the row and took its block refs with it, leaving the object's live block named by neither home",
+        );
+    assert!(
+        refs.iter().any(|block_ref| *block_ref == filed),
+        "the row kept refs but not the one that was filed on it"
+    );
+    // AND THE REST OF THE ROW IS STILL THE CALLER'S, which is what makes this a carry-over rather
+    // than a refusal to write: the address installed here is the one that was passed in.
+    assert_eq!(
+        shard.control_state_blocks().get("k1").map(|slot| slot.address()),
+        Some(installed_over_it.address()),
+        "the install was supposed to take the caller's address"
     );
 }

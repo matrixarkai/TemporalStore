@@ -857,7 +857,7 @@ fn write_lane_response<W: Write>(
     let _ = out.flush();
 }
 
-/// Bytes of request and response handled since the allocator was last asked for pages back.
+/// Bytes of request and response handled since the allocator was last asked for blocks back.
 fn trim_ledger() -> &'static std::sync::atomic::AtomicU64 {
     static LEDGER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     &LEDGER
@@ -1418,7 +1418,7 @@ fn render_prometheus_metrics(
          matrixark_backend_command_latency_max_ms{{backend=\"rust\"}} {}\n",
         latency_max_ms, latency_max_ms
     ));
-    // The engine's own series, which include the page-cache counters. Appended rather than
+    // The engine's own series, which include the block-cache counters. Appended rather than
     // re-rendered: see engine_prometheus_metrics.
     output.push_str(&serving_cache_prometheus_metrics());
     output.push_str(&engine_prometheus_metrics());
@@ -1666,7 +1666,7 @@ fn hgetall_snapshot_contains(key: &str) -> bool {
 /// the key, which is the same as discarding a shard's worth of reads because one field went away.
 /// It showed up as `update` being far slower than `add` on the same subject: an update purges the
 /// superseded version, and every index and record snapshot that purge touched had to be rebuilt
-/// cold by the very next scan -- one page read per member. A `HashDelete` names ONE field, so the
+/// cold by the very next scan -- one block read per member. A `HashDelete` names ONE field, so the
 /// exact post-delete snapshot is the snapshot minus that field.
 fn remove_hgetall_snapshot_fields(key: &str, fields: &[String]) {
     if let Ok(mut cache) = hgetall_snapshot_cache().lock() {
@@ -1703,7 +1703,7 @@ fn update_hgetall_snapshot_fields(key: &str, entries: &[(String, Vec<u8>)]) {
 /// Fetch the payload values at `locations` ("{shard:06}:{field}") through the shard hash
 /// snapshots, in append order (lexical location order = shard, then zero-padded field).
 ///
-/// Reads whole shard hashes via hgetall_map on purpose: HashMultiGet re-reads each field's page
+/// Reads whole shard hashes via hgetall_map on purpose: HashMultiGet re-reads each field's block
 /// uncached on every call (measured ~0.5 ms/field, never warming), while the snapshot is read
 /// once and then kept current by the write runtimes -- the same coherence the shard walk has
 /// always relied on. A location whose field is missing or empty is a stale index entry: the
@@ -1898,7 +1898,7 @@ fn hgetall_shared(
             // An empty read must stay a question, not become an answer: caching it would pin
             // "no data" for a key no write may ever touch again (observed once as a pinned
             // get_all stuck at 0 rows after a cold start until restart). An actually-empty hash
-            // re-reads at map-miss cost, no page reads.
+            // re-reads at map-miss cost, no block reads.
             let decoded = Arc::new(decoded);
             if !decoded.is_empty() {
                 if let Ok(mut cache) = hgetall_snapshot_cache().lock() {
@@ -2223,7 +2223,7 @@ fn type_index_ready_key(record_hash_key: &str) -> String {
 ///
 /// The long shape spells the whole thing out -- `{"key":"<base>:000003","field":"000...014"}` --
 /// and the compact shape is `"3:14"`, shard and offset in decimal. Measured over 300 ingests, the
-/// long shape was 87% of every byte written to a page, because the base is one deployment-wide
+/// long shape was 87% of every byte written to a block, because the base is one deployment-wide
 /// string repeated in every entry and the offset is a twenty-digit rendering of a small number.
 ///
 /// A compact entry is always relative to the reader's own record log, which is the same thing the
@@ -2415,8 +2415,8 @@ fn scope_index_ready_key(record_hash_key: &str) -> String {
 }
 
 /// Bumped when the bucket layout changes; a store whose marker holds an older value re-walks
-/// once and rebuilds. Version 2 = the type-partitioned scopeless bucket.
-const SCOPE_INDEX_LAYOUT_VERSION: &str = "2";
+/// once and rebuilds. Version 3 adds session buckets beside the user buckets.
+const SCOPE_INDEX_LAYOUT_VERSION: &str = "3";
 
 /// The scope buckets a record files its field under, from its OWN scope_key -- the same source
 /// the scope matcher reads.
@@ -2428,53 +2428,62 @@ const SCOPE_INDEX_LAYOUT_VERSION: &str = "2";
 /// "none" (for untyped queries) AND "none:{record_type}" (so a typed query only drags in
 /// scopeless records of the types it asked for). "partial" = a scope_key lacking a tenant or
 /// user part: the matcher rejects those against any pinned query, so nothing fetches the bucket.
-fn record_scope_buckets(record: &Value) -> Vec<String> {
-    let scope_key = candidate_scope_key(record);
+fn scope_buckets(scope_key: &str, record_type: &str) -> Vec<String> {
     if scope_key.is_empty() {
-        let record_type = record
-            .get("record_type")
-            .and_then(Value::as_str)
-            .unwrap_or("");
         return vec!["none".to_string(), format!("none:{record_type}")];
     }
-    let parts = parse_scope_key(&scope_key);
+    let parts = parse_scope_key(scope_key);
     match (parts.get("t"), parts.get("u")) {
         (Some(tenant), Some(user)) if *tenant != 0 && *user != 0 => {
-            vec![format!("t={tenant}|u={user}")]
+            let mut buckets = vec![format!("t={tenant}|u={user}")];
+            if let Some(session) = parts.get("s").filter(|session| **session != 0) {
+                buckets.push(format!("t={tenant}|u={user}|s={session}"));
+            }
+            buckets
         }
         _ => vec!["partial".to_string()],
     }
+}
+
+fn record_scope_buckets(record: &Value) -> Vec<String> {
+    let scope_key = candidate_scope_key(record);
+    let record_type = record
+        .get("record_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    scope_buckets(&scope_key, record_type)
 }
 
 /// `record_scope_buckets` over the borrowed parse. Must agree with it bucket-for-bucket, since
 /// the two run against the same store: a record filed under a different bucket by one path than
 /// the other is a record an index-served scan cannot find.
 fn facts_scope_buckets(fact: &IndexFacts<'_>) -> Vec<String> {
-    let scope_key = fact.scope_key();
-    if scope_key.is_empty() {
-        let record_type = fact.record_type.unwrap_or("");
-        return vec!["none".to_string(), format!("none:{record_type}")];
-    }
-    let parts = parse_scope_key(scope_key);
-    match (parts.get("t"), parts.get("u")) {
-        (Some(tenant), Some(user)) if *tenant != 0 && *user != 0 => {
-            vec![format!("t={tenant}|u={user}")]
-        }
-        _ => vec!["partial".to_string()],
-    }
+    scope_buckets(fact.scope_key(), fact.record_type.unwrap_or(""))
 }
 
 /// The bucket a query pins, or None when the query is not pinned enough for the scope index.
 ///
-/// Pinned = non-zero tenant and user hashes with the user marked explicit. A tenant-wide query
-/// would need every user's bucket, and a session-mode refinement is applied by the shared filter
-/// loop after the fetch -- the index only has to be a superset.
+/// Pinned = non-zero tenant and user hashes with the user marked explicit. A strict session query
+/// selects its own narrower bucket; ordinary and cross-session queries retain the user bucket.
+/// A tenant-wide query would need every user's bucket and therefore takes the walk.
 fn query_scope_bucket(query_scope: Option<&Value>) -> Option<String> {
     let query = query_scope.filter(|value| value.is_object())?;
-    let tenant = query.get("tenant_hash").and_then(Value::as_u64).unwrap_or(0);
+    let tenant = query
+        .get("tenant_hash")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let user = query.get("user_hash").and_then(Value::as_u64).unwrap_or(0);
     if tenant == 0 || user == 0 || !scope_key_explicit(query, "user_id") {
         return None;
+    }
+    if scope_key_explicit(query, "session_id") && session_scope_mode(query) == "only" {
+        let session = query
+            .get("session_hash")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if session != 0 {
+            return Some(format!("t={tenant}|u={user}|s={session}"));
+        }
     }
     Some(format!("t={tenant}|u={user}"))
 }
@@ -3966,7 +3975,16 @@ fn execute_record_log_request(
                 shard_id: DEFAULT_SHARD_ID,
                 command: Command::ContextResourceBlobPut {
                     tenant_hash,
-                    payload_base64: request.value.clone(),
+                    // The RPC still carries base64 in a string field, so the decode moved HERE,
+                    // to the edge, instead of living inside the durable command. That is the
+                    // point of the change: the wire's encoding stops being the record's type.
+                    payload: {
+                        use base64::engine::general_purpose::STANDARD;
+                        use base64::Engine as _;
+                        STANDARD
+                            .decode(request.value.as_bytes())
+                            .map_err(|err| format!("blob put needs a base64 value: {err}"))?
+                    },
                 },
             });
             if !response.status.ok {
@@ -4061,7 +4079,7 @@ fn execute_record_log_request(
             // call (see `VISIBILITY_PUBLISH_INDEX_FLUSH_INTERVAL_DEFAULT`), so a deferred call
             // reports zero index bytes -- and so does a call that found nothing log-resident.
             // Reading "published nothing" out of a zero would be wrong in both cases, because the
-            // pages are republished before the call returns either way; this names what the zero
+            // blocks are republished before the call returns either way; this names what the zero
             // is about.
             output.extra.insert(
                 "matrixark_visibility_index_checkpointed".to_string(),
@@ -4707,7 +4725,7 @@ fn hash_entries_output(
     root: PathBuf,
     inline_json: bool,
 ) -> Result<RecordLogOutput, String> {
-    // Read through the hash snapshot: a raw HashGetAll re-reads every field's page uncached on
+    // Read through the hash snapshot: a raw HashGetAll re-reads every field's block uncached on
     // each call (measured 14.6 ms warm for a 27-field hash), while the snapshot is read once and
     // kept current by the write runtimes -- the same coherence every internal hgetall relies on.
     {
@@ -4856,7 +4874,7 @@ fn engine_cache() -> &'static Mutex<BTreeMap<PathBuf, RecordStore>> {
 
 /// The engine's own Prometheus text, for the engine this process holds open.
 ///
-/// `TemporalEngine::prometheus_metrics` already renders the page-cache counters and the engine
+/// `TemporalEngine::prometheus_metrics` already renders the block-cache counters and the engine
 /// binary serves them on its own `/metrics`. A onebox does not run that binary -- it runs this
 /// proxy -- so those counters existed and nothing published them here. Appending what the engine
 /// already renders keeps ONE set of names across both surfaces: a dashboard or alert written
@@ -4911,7 +4929,7 @@ fn engine_prometheus_metrics() -> String {
     };
     let mut local = cache.values().filter_map(|store| match store {
         RecordStore::Local(engine) => Some(engine),
-        // A remote table keeps no local page cache, so it has nothing to report.
+        // A remote table keeps no local block cache, so it has nothing to report.
         RecordStore::Remote(_) => None,
     });
     let engine = match (local.next(), local.next()) {
@@ -4931,7 +4949,7 @@ fn clear_engine_cache() {
     }
 }
 
-/// Page-cache capacity already handed out across every engine this process has opened.
+/// Block-cache capacity already handed out across every engine this process has opened.
 static ENGINE_CACHE_GRANTED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// MemTotal in bytes, or None where /proc is not available.
@@ -4948,10 +4966,10 @@ fn system_memory_bytes() -> Option<usize> {
     None
 }
 
-/// Page-cache capacity for a newly opened engine.
+/// Block-cache capacity for a newly opened engine.
 ///
 /// The old fixed 128 MiB default is smaller than the working set of any store past a few hundred
-/// megabytes, and every page read that misses it pays a second-layer read AND a cache fill. That
+/// megabytes, and every block read that misses it pays a second-layer read AND a cache fill. That
 /// is what made writes look linear in corpus size. Measured on one 260 MB store, the same ingest
 /// took 3 291 ms at 128 MiB, 1 157 ms at 384 MiB and 902 ms at 1 GiB, while that ingest against a
 /// 20 MB store took 173 ms -- so the "linear growth" was mostly the working set crossing a fixed
@@ -5019,7 +5037,7 @@ fn open_engine(request: &RecordLogRequest) -> Result<RecordStore, String> {
         .filter(|value| *value > 0)
         .unwrap_or_else(default_engine_cache_bytes);
     eprintln!(
-        "engine page cache: {} MiB for {} ({})",
+        "engine block cache: {} MiB for {} ({})",
         cache_bytes / (1024 * 1024),
         root.display(),
         if env::var("MATRIXARK_RUST_PROXY_CACHE_BYTES").is_ok() {
@@ -5036,7 +5054,7 @@ fn open_engine(request: &RecordLogRequest) -> Result<RecordStore, String> {
         matrixark_proxy_block_store_options(),
     );
     // Hook-mode startup must publish serving state quickly after a normal local
-    // restart. Rebuild decoded serving maps during load, then warm the page cache
+    // restart. Rebuild decoded serving maps during load, then warm the block cache
     // in the background so first requests can read through storage instead of
     // waiting for a full synchronous cache promotion pass.
     if env::var("MATRIXARK_EAGER_CACHE_WARM_ON_LOAD").is_err() {
@@ -5059,7 +5077,7 @@ fn open_engine(request: &RecordLogRequest) -> Result<RecordStore, String> {
         //
         // These were the two named defaults as literals, for the reason `drive_reassignments` in
         // the metaserver states: two sites that default the range differently file the same key's
-        // pages in two different bucket groups. That reason is about the DEFAULT and the comment
+        // blocks in two different bucket groups. That reason is about the DEFAULT and the comment
         // went on to claim "an existing store is honoured on the range it was built on either
         // way", which is not what happens. `engine::routing_range_stamp::decide_routing_range`
         // REFUSES a store whose stamp names a range the request does not, and its message tells
@@ -5092,7 +5110,7 @@ fn open_engine(request: &RecordLogRequest) -> Result<RecordStore, String> {
             load.status.message
         ));
     }
-    // Warm the page cache on a background thread. `MATRIXARK_RUST_PROXY_ASYNC_CACHE_WARM_ON_LOAD`
+    // Warm the block cache on a background thread. `MATRIXARK_RUST_PROXY_ASYNC_CACHE_WARM_ON_LOAD`
     // could stop this and defaulted on; nothing set it, so every proxy that loaded a record-log
     // root warmed, and this is simply what loading one does.
     {
@@ -5155,7 +5173,7 @@ fn open_engine(request: &RecordLogRequest) -> Result<RecordStore, String> {
             if let Some(report) = reclaim_engine.maybe_dump_and_reclaim_index_logs(DEFAULT_SHARD_ID)
             {
                 eprintln!(
-                    "matrixark_rust_proxy_log_reclaim root={} wal_anchor={} index_log_bytes={}->{} ({} records removed) wal_bytes={}->{} ({} records removed) floor={:?}",
+                    "matrixark_rust_proxy_log_reclaim root={} wal_anchor={} index_log_bytes={}->{} ({} records removed) wal_bytes={}->{} ({} records removed) wal_segments_dropped={} wal_segment_bytes_dropped={} wal_bytes_copied={} wal_rewrite_skipped={} wal_sweep_failed={} floor={:?}",
                     reclaim_root.display(),
                     report.wal_anchor,
                     report.index_log_bytes_before,
@@ -5164,6 +5182,11 @@ fn open_engine(request: &RecordLogRequest) -> Result<RecordStore, String> {
                     report.wal_bytes_before,
                     report.wal_bytes_after,
                     report.wal_records_removed,
+                    report.wal_segments_dropped,
+                    report.wal_segment_bytes_dropped,
+                    report.wal_bytes_copied,
+                    report.wal_rewrite_skipped,
+                    report.wal_sweep_failed,
                     report.wal_retention_floor,
                 );
             }
@@ -5268,8 +5291,6 @@ fn matrixark_proxy_block_store_options() -> BlockStoreOptions {
             &[
                 "MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_ENABLED",
                 "TS_BLOCK_STORE_COMPRESSION_ENABLED",
-                "MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_ENABLED",
-                "TS_PAGE_STORE_COMPRESSION_ENABLED",
             ],
             defaults.compression_enabled,
         ),
@@ -5277,8 +5298,6 @@ fn matrixark_proxy_block_store_options() -> BlockStoreOptions {
             &[
                 "MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_MIN_BYTES",
                 "TS_BLOCK_STORE_COMPRESSION_MIN_BYTES",
-                "MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_MIN_BYTES",
-                "TS_PAGE_STORE_COMPRESSION_MIN_BYTES",
             ],
             // Was 4096, and every index write an add makes is smaller than that: the postings, the
             // placement rows, the locator entries. Those are also the most repetitive bytes in the
@@ -5295,8 +5314,6 @@ fn matrixark_proxy_block_store_options() -> BlockStoreOptions {
             &[
                 "MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_LEVEL",
                 "TS_BLOCK_STORE_COMPRESSION_LEVEL",
-                "MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_LEVEL",
-                "TS_PAGE_STORE_COMPRESSION_LEVEL",
             ],
             defaults.compression_level,
         ),
@@ -5379,7 +5396,8 @@ fn execute_empty(engine: &RecordStore, command: Command) -> Result<(), String> {
         ));
     }
     match response.response {
-        CommandResponse::Empty => {
+        // A field delete answers the 0/1 count of fields it removed (#3050).
+        CommandResponse::Empty | CommandResponse::Integer { .. } => {
             if let Some((key, value)) = record_count_update {
                 update_record_count_cache(&key, &value);
             }
@@ -5495,7 +5513,12 @@ fn execute_empty_batch_runtime(
         if !item.status.ok {
             return Err(format!("{}: {}", item.status.code, item.status.message));
         }
-        if !matches!(item.response, CommandResponse::Empty) {
+        // A field delete answers the 0/1 count of fields it removed (#3050); every
+        // other write in the batch answers Empty.
+        if !matches!(
+            item.response,
+            CommandResponse::Empty | CommandResponse::Integer { .. }
+        ) {
             return Err(format!(
                 "unexpected response for batch write: {:?}",
                 item.response
@@ -9889,12 +9912,12 @@ mod tests {
     #[test]
     fn matrixark_proxy_block_store_options_default_to_throughput_threshold() {
         let _guard = env_guard();
-        env::remove_var("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_ENABLED");
-        env::remove_var("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_MIN_BYTES");
-        env::remove_var("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_LEVEL");
-        env::remove_var("TS_PAGE_STORE_COMPRESSION_ENABLED");
-        env::remove_var("TS_PAGE_STORE_COMPRESSION_MIN_BYTES");
-        env::remove_var("TS_PAGE_STORE_COMPRESSION_LEVEL");
+        env::remove_var("MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_ENABLED");
+        env::remove_var("MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_MIN_BYTES");
+        env::remove_var("MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_LEVEL");
+        env::remove_var("TS_BLOCK_STORE_COMPRESSION_ENABLED");
+        env::remove_var("TS_BLOCK_STORE_COMPRESSION_MIN_BYTES");
+        env::remove_var("TS_BLOCK_STORE_COMPRESSION_LEVEL");
 
         let options = matrixark_proxy_block_store_options();
         assert!(options.compression_enabled);
@@ -9911,20 +9934,40 @@ mod tests {
             BlockStoreOptions::default().compression_level
         );
 
-        env::set_var("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_ENABLED", "false");
-        env::set_var("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_MIN_BYTES", "8192");
-        env::set_var("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_LEVEL", "3");
+        env::set_var("MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_ENABLED", "false");
+        env::set_var("MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_MIN_BYTES", "8192");
+        env::set_var("MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_LEVEL", "3");
         let overridden = matrixark_proxy_block_store_options();
         assert!(!overridden.compression_enabled);
         assert_eq!(overridden.compression_min_bytes, 8192);
         assert_eq!(overridden.compression_level, 3);
 
-        env::remove_var("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_ENABLED");
-        env::remove_var("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_MIN_BYTES");
-        env::remove_var("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_LEVEL");
-        env::remove_var("TS_PAGE_STORE_COMPRESSION_ENABLED");
-        env::remove_var("TS_PAGE_STORE_COMPRESSION_MIN_BYTES");
-        env::remove_var("TS_PAGE_STORE_COMPRESSION_LEVEL");
+        env::remove_var("MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_ENABLED");
+        env::remove_var("MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_MIN_BYTES");
+        env::remove_var("MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_LEVEL");
+        env::remove_var("TS_BLOCK_STORE_COMPRESSION_ENABLED");
+        env::remove_var("TS_BLOCK_STORE_COMPRESSION_MIN_BYTES");
+        env::remove_var("TS_BLOCK_STORE_COMPRESSION_LEVEL");
+
+        // The older spellings are retired: setting them changes nothing, and the values here
+        // differ from the defaults so that "ignored" cannot pass as "read and equal".
+        let retired = [
+            ("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_ENABLED", "false"),
+            ("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_MIN_BYTES", "8192"),
+            ("MATRIXARK_RUST_PROXY_PAGE_COMPRESSION_LEVEL", "3"),
+            ("TS_PAGE_STORE_COMPRESSION_ENABLED", "false"),
+            ("TS_PAGE_STORE_COMPRESSION_MIN_BYTES", "8192"),
+            ("TS_PAGE_STORE_COMPRESSION_LEVEL", "3"),
+        ];
+        for (name, value) in retired {
+            env::set_var(name, value);
+        }
+        let ignored = matrixark_proxy_block_store_options();
+        assert!(ignored.compression_enabled, "a retired spelling turned compression off");
+        assert_eq!(ignored.compression_min_bytes, 256);
+        for (name, _) in retired {
+            env::remove_var(name);
+        }
     }
 
     // shared-corpus: codex_mcp_temporalstore_rust_record_log_backend
@@ -10221,7 +10264,7 @@ mod tests {
                 .expect("publish selected visibility");
         assert!(
             publish_output.count.unwrap_or_default() > 0,
-            "first targeted publish should persist selected hot pages"
+            "first targeted publish should persist selected hot blocks"
         );
         assert_eq!(
             publish_output.extra.get("matrixark_visibility_key_count"),
@@ -11007,7 +11050,7 @@ mod tests {
         assert_eq!(
             LINEAGE_ONLY_FIELDS.len(),
             22,
-            "the lineage list changed size; if a field was deliberately dropped, say so and              update this number, because dropping one is how a served ref starts carrying it"
+            "the lineage list changed size; if a field was deliberately dropped, say so and update this number, because dropping one is how a served ref starts carrying it"
         );
         assert_eq!(SCORE_ONLY_FIELDS.len(), 4, "the score list changed size");
         for field in LINEAGE_ONLY_FIELDS.iter().chain(SCORE_ONLY_FIELDS.iter()) {
@@ -12132,7 +12175,7 @@ mod tests {
             engine.unload_shard(DEFAULT_SHARD_ID);
         }
 
-        // Phase 2: a fresh engine on the SAME pages/index dirs replays the WAL from scratch. The
+        // Phase 2: a fresh engine on the SAME blocks/index dirs replays the WAL from scratch. The
         // forget tombstones must NOT resurrect alice, and bob must remain.
         clear_native_caches();
         let reopened = forget_engine(dir.path(), "recover");

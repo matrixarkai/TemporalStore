@@ -46,7 +46,7 @@
 //!
 //! One fixture, built by [`build_fixture`]:
 //!
-//!   1. `StringSet` on the key, giving it a live page;
+//!   1. `StringSet` on the key, giving it a live block;
 //!   2. a `context_nodes` entry planted under the SAME key, as a clone of that live string entry
 //!      -- `ElementEntry` has no public constructor, and an address no slab holds would be
 //!      dropped on load for a reason that is not the door;
@@ -54,7 +54,7 @@
 //!      two halves `delta_key_state_change` fires on, so `capture_key_states` runs and writes a
 //!      blob for the key -- and the blob carries `context_nodes`, because the map holds it. It is
 //!      `CommonExpire` and not `StringSetEx` on purpose: a value-replacing write would relocate
-//!      the string's page and leave the planted entry naming a superseded address, which is a
+//!      the string's block and leave the planted entry naming a superseded address, which is a
 //!      second variable.
 //!
 //! The controls:
@@ -69,7 +69,7 @@
 //!     moment of the load.
 //!
 //! CONTROL 3 IS A FILE CHECK AND NOT A COUNTER CHECK, DELIBERATELY. `index_load_path_counts` is
-//! process-global, so a second test loading a shard on another thread lands in the same four
+//! process-global, so a second test loading a shard on another thread lands in the same three
 //! numbers and nothing can attribute them back. The absence of the file IS the door, it is local
 //! to this test, and no other test can perturb it. The counters are printed as a diagnostic and
 //! asserted on only in the direction that cannot be faked by someone else's load.
@@ -140,16 +140,15 @@ fn build_fixture(dir: &std::path::Path, flush_base: bool) {
     assert!(wrote.status.ok, "the setup write failed: {}", wrote.status.message);
 
     // THE PLANT. A clone of the live string entry, under the same key.
-    {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&7).expect("shard 7 is loaded");
+    engine.shards.with_state_mut(7, |shard_state| {
+        let shard = shard_state.expect("shard 7 is loaded");
         let live = shard
             .strings()
             .get(KEY)
             .expect("the written string is resident")
             .clone();
         shard.context_nodes_mut().insert(KEY.into(), live.address());
-    }
+    });
 
     // ARM A DEADLINE, so the capture fires with the planted entry in place.
     let expired = engine.execute(ExecuteRequest {
@@ -173,10 +172,10 @@ fn build_fixture(dir: &std::path::Path, flush_base: bool) {
 
 /// Is the planted entry in shard 7's `context_nodes` map, as this engine now holds it?
 fn planted_arrived(engine: &TemporalEngine) -> bool {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    shards
-        .get(&7)
-        .map_or(false, |shard| shard.context_nodes().contains_key(KEY))
+    engine.shards.with_state(7, |shard_state| {
+        shard_state
+            .map_or(false, |shard| shard.context_nodes().contains_key(KEY))
+    })
 }
 
 #[test]
@@ -239,15 +238,14 @@ fn no_context_node_entry_arrives_through_a_load_with_no_base_index() {
     // Diagnostic, and the one assertion that another thread's load cannot fake: a process-global
     // counter can only be pushed UP by someone else, so "absent was counted at least once" is
     // safe to assert while "accepted was counted zero times" is not.
-    let (accepted_n, stale_n, absent_n, decode_n) =
-        crate::engine::persistence::index_load_path_counts();
+    let (accepted_n, absent_n, decode_n) = crate::engine::persistence::index_load_path_counts();
     println!(
-        "  no base index -> absent {absent_n}, stale {stale_n}, decode {decode_n}, accepted {accepted_n}"
+        "  no base index -> absent {absent_n}, decode {decode_n}, accepted {accepted_n}"
     );
     assert!(
         absent_n > 0,
-        "a load with no base index file must count as ABSENT; got absent {absent_n} stale \
-         {stale_n} decode {decode_n} accepted {accepted_n}"
+        "a load with no base index file must count as ABSENT; got absent {absent_n} decode \
+         {decode_n} accepted {accepted_n}"
     );
 
     // WHICH HALF OF THE BLOB CAME BACK, printed before the verdict.
@@ -261,18 +259,17 @@ fn no_context_node_entry_arrives_through_a_load_with_no_base_index() {
     //
     // Printed rather than asserted, for exactly that reason: nothing about this map can be
     // concluded from it.
-    let (deadline_arrived, string_arrived, anchor) = {
-        let shards = reloaded.shards.read().expect("engine lock poisoned");
-        shards.get(&7).map_or((false, false, None), |shard| {
+    let (deadline_arrived, string_arrived, anchor) = reloaded.shards.with_state(7, |shard_state| {
+        shard_state.map_or((false, false, None), |shard| {
             (
                 shard.expires_at_ms().contains_key(KEY),
                 shard.strings().contains_key(KEY),
                 shard.applied_wal_sequence,
             )
         })
-    };
+    });
     println!(
-        "  from the same blob: deadline arrived {deadline_arrived}, string arrived          {string_arrived}, anchor {anchor:?}"
+        "  from the same blob: deadline arrived {deadline_arrived}, string arrived {string_arrived}, anchor {anchor:?}"
     );
 
     let arrived = planted_arrived(&reloaded);
@@ -317,9 +314,8 @@ fn with_no_index_log_either_the_deadline_shows_which_source_delivered_it() {
 
     let reloaded = engine_at(dir.path());
     reloaded.load_shard(7);
-    let (deadline, string, planted, anchor) = {
-        let shards = reloaded.shards.read().expect("engine lock poisoned");
-        shards.get(&7).map_or((false, false, false, None), |shard| {
+    let (deadline, string, planted, anchor) = reloaded.shards.with_state(7, |shard_state| {
+        shard_state.map_or((false, false, false, None), |shard| {
             (
                 shard.expires_at_ms().contains_key(KEY),
                 shard.strings().contains_key(KEY),
@@ -327,9 +323,9 @@ fn with_no_index_log_either_the_deadline_shows_which_source_delivered_it() {
                 shard.applied_wal_sequence,
             )
         })
-    };
+    });
     println!(
-        "  no base index AND no index log -> deadline {deadline}, string {string}, planted          {planted}, anchor {anchor:?}"
+        "  no base index AND no index log -> deadline {deadline}, string {string}, planted {planted}, anchor {anchor:?}"
     );
 
     // The one thing that is a finding either way, and the reason this arm is safe to assert on:
@@ -337,6 +333,6 @@ fn with_no_index_log_either_the_deadline_shows_which_source_delivered_it() {
     // no command writes this map.
     assert!(
         !planted,
-        "with no base index and no index log, the entry still arrived -- so something other than          those two is writing this map, and the door census is incomplete"
+        "with no base index and no index log, the entry still arrived -- so something other than those two is writing this map, and the door census is incomplete"
     );
 }

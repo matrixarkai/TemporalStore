@@ -121,7 +121,6 @@ pub const DEFAULT_INDEX_GC_MIN_RECLAIMABLE_BYTES: u64 = 768 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageTuningConfig {
     pub context_block_target_bytes: usize,
-    #[serde(alias = "block_segment_target_bytes")]
     pub block_slab_target_bytes: u64,
     pub stream_max_blob_size: u64,
     pub compaction_watermark_bytes: u64,
@@ -273,7 +272,75 @@ pub fn context_block_target_bytes() -> usize {
 }
 
 pub fn effective_block_slab_target_bytes() -> u64 {
-    StorageTuningConfig::from_env().effective_slab_target_bytes()
+    try_scoped_slab_target_from_getter(|name| std::env::var(name).ok())
+        .unwrap_or_else(|message| panic!("{message}"))
+}
+
+thread_local! {
+    static SCOPED_SLAB_TARGET: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static SLAB_TARGET_CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Lazily capture the validated slab target for one synchronous operation.
+/// Nested operations capture independently and restore their caller's value on exit.
+pub(crate) struct SlabTargetScope {
+    previous: Option<Option<u64>>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl SlabTargetScope {
+    pub(crate) fn new() -> Self {
+        Self {
+            previous: SCOPED_SLAB_TARGET.with(|slot| slot.replace(Some(None))),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for SlabTargetScope {
+    fn drop(&mut self) {
+        SCOPED_SLAB_TARGET.with(|slot| slot.set(self.previous));
+    }
+}
+
+fn try_scoped_slab_target_from_getter(get: impl Fn(&str) -> Option<String>) -> Result<u64, String> {
+    SCOPED_SLAB_TARGET.with(|slot| {
+        let scope = slot.get();
+        if let Some(Some(target)) = scope {
+            return Ok(target);
+        }
+        let target = try_slab_target_from_getter(get)?;
+        if scope.is_some() {
+            slot.set(Some(Some(target)));
+            #[cfg(test)]
+            SLAB_TARGET_CAPTURES.with(|count| count.set(count.get() + 1));
+        }
+        Ok(target)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn slab_target_scope_for_test(target: u64) -> SlabTargetScope {
+    assert!((1024..=MAX_BLOCK_SLAB_TARGET_BYTES).contains(&target));
+    let scope = SlabTargetScope::new();
+    SCOPED_SLAB_TARGET.with(|slot| slot.set(Some(Some(target))));
+    scope
+}
+
+#[cfg(test)]
+#[path = "storage_slab_target_scope_tests.rs"]
+mod slab_target_scope_tests;
+
+fn try_slab_target_from_getter(get: impl Fn(&str) -> Option<String>) -> Result<u64, String> {
+    // Keep live reads, alias precedence and address validation without unrelated lookups.
+    StorageTuningConfig::try_from_getter(|name| match name {
+        TS_BLOCK_SLAB_TARGET_BYTES
+        | TS_BLOCK_SLAB_TARGET_BYTES_PREVIOUS_NAME
+        | TS_STREAM_MAX_BLOB_SIZE => get(name),
+        _ => None,
+    })
+    .map(StorageTuningConfig::effective_slab_target_bytes)
 }
 
 /// Undumped index-log threshold (bytes) that triggers a background catalog/index dump under
@@ -325,6 +392,10 @@ fn parse_bool(value: Option<String>, default: bool) -> bool {
         .and_then(crate::env_flag::parse_bool)
         .unwrap_or(default)
 }
+
+#[cfg(test)]
+#[path = "storage_config_slab_tests.rs"]
+mod slab_target_tests;
 
 #[cfg(test)]
 mod tests {
@@ -563,7 +634,7 @@ mod tests {
 
     #[test]
     fn the_blob_ceiling_moves_the_slab_target_with_it() {
-        // The other direction, and the reason neither page entry could be written without naming
+        // The other direction, and the reason neither block entry could be written without naming
         // the other: TS_STREAM_MAX_BLOB_SIZE calls itself a ceiling on a payload, and is also a
         // floor on the reclaim unit.
         let config = StorageTuningConfig::from_getter(|name| {
@@ -653,7 +724,7 @@ mod tests {
         "block_index_cache_bytes",
         "TS_PAGE_INDEX_CACHE_BYTES",
         "TS_BLOCK_INDEX_CACHE_BYTES",
-        "DEFAULT_PAGE_INDEX_CACHE_BYTES",
+        "DEFAULT_BLOCK_INDEX_CACHE_BYTES",
         "DEFAULT_BLOCK_INDEX_CACHE_BYTES",
     ];
 

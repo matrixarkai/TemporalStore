@@ -37,6 +37,7 @@ pub mod snapshot_probe;
 #[global_allocator]
 static COUNTING_ALLOCATOR: alloc_probe::CountingAllocator = alloc_probe::CountingAllocator;
 
+pub mod binary_safe_name;
 pub mod bytes_serde;
 pub mod block_store;
 pub mod checksum;
@@ -45,6 +46,8 @@ pub mod client;
 pub mod context_workflow;
 pub mod control;
 pub mod data_node;
+pub mod metaserver_files;
+pub mod metaserver_files_proto;
 pub mod e2e;
 pub mod durability_metrics;
 pub mod flush_gate;
@@ -54,9 +57,11 @@ pub mod env_flag;
 pub mod http;
 pub mod index_log;
 pub mod ingestion;
+pub mod llm_context;
 pub(crate) mod log_framing;
-#[cfg(feature = "matrixobject")]
-pub mod matrixobject_store;
+pub mod matrixobject_direct;
+#[cfg(test)]
+pub(crate) mod matrixobject_test_plane;
 pub mod meta;
 pub mod partition_id;
 pub mod proxy;
@@ -89,14 +94,22 @@ mod wal_scale;
 /// What one log RECORD costs to build and to decode -- tests only.
 mod record_cost;
 mod wal_proto;
+mod wal_outcome_kind;
 pub mod record_framing;
 pub mod index_log_record;
+pub mod index_log_wire;
+pub mod stream_format;
+pub mod block_image;
 pub mod wal_record;
+/// The streams the design we studied writes for data, read and reproduced from captured files -- tests only.
+mod real_capture_tests;
 /// NO FOREIGN TYPE NAMES IN RUST SOURCE -- a repo-wide scan, tests only. The vendor-vocabulary
 /// scrub covers product and company names; this covers another implementation's IDENTIFIERS,
 /// which is a different failure and had no gate at all until this module.
 #[cfg(test)]
 mod foreign_type_name_guard;
+#[cfg(test)]
+pub(crate) mod wire_check;
 
 pub use block_store::{
     ElementEntry, BlockStoreSlabDescriptor, BlockStoreSlabState, BlockStoreSlabSummary,
@@ -109,12 +122,12 @@ pub use client::{
 };
 pub use context_workflow::{
     context_backfill_embeddings, context_embedding_ref_hash, context_pipeline_manage_report,
-    context_provider_from_env,
+    context_provider_from_env, context_scope_all_nodes, context_scope_nodes, context_scopes,
     context_pipeline_parity_evidence,
     context_skill_registry_from_parsed,
     context_workflow_state_report, default_context_model_providers, extract_context,
-    ingest_extract_context, ingest_extract_context_with_l1_gate, ingest_resource_skill_context,
-    inject_context,
+    ingest_context_without_inference, ingest_extract_context, ingest_extract_context_with_l1_gate, ingest_resource_skill_context,
+    inject_context, remember_context_scope, remember_context_scope_node,
     reference_open_source_model_profiles, parse_context_resource, parse_context_skill_markdown,
     retrieve_context, run_context_pipeline_benchmark, run_context_pipeline_benchmark_sweep,
     select_context_skills_for_retrieval, update_context_resource_lifecycle,
@@ -139,7 +152,7 @@ pub use context_workflow::{
     ContextSkillParseReport, ContextSkillPrecedence, ContextSkillRegistryEntry,
     ContextSkillRegistryReport, ContextSkillRegistryUpdate, ContextSkillSelectionCandidate,
     ContextSkillSelectionReport, ContextSkillSelectionRequest, ContextSourceKind, ContextTier,
-    ContextTreeTraversalDebug, ContextWorkflowStateReport,
+    ContextTreeTraversalDebug, ContextWorkflowStateReport, CONTEXT_SCOPE_NODE_CANDIDATE_LIMIT,
 };
 pub use control::{
     CheckedBatchExecuteRequest, CheckedBatchExecuteResponse, CheckedExecuteRequest,
@@ -165,6 +178,7 @@ pub use engine::reports::{
     GoldenCaseReport, GoldenCorpusReport, RustStorageObservation, ShardCompactionReport,
     ShardCompactionUtilityReport, ShardExpirySweepReport, BucketDumpFaultMatrixReport,
     BucketDumpFaultScenarioReport, BucketDumpFollowerReplayCursor, BucketDumpFollowerRetentionBlock,
+    BucketGauge, BucketGaugeSweep,
     BucketDumpInstallMarker, BucketDumpInstallPreflightReport, BucketDumpInstallRollForwardReport,
     BucketDumpManifest, BucketDumpManifestChainIssue, BucketDumpManifestPrunePlan,
     BucketDumpManifestPruneReport, BucketDumpRaftSnapshotRef, BucketDumpRaftSnapshotRetentionBlock,
@@ -186,7 +200,7 @@ pub const DEFAULT_START_ROUTING_BUCKET: u32 = 0;
 
 /// THE LAST ROUTING BUCKET A SHARD OWNS BY DEFAULT -- 1,024 buckets, CHOSEN BY MEASUREMENT.
 ///
-/// A page's routing bucket is `start + FNV-1a-64(object_key) % (end - start + 1)`, so this value
+/// A block's routing bucket is `start + FNV-1a-64(object_key) % (end - start + 1)`, so this value
 /// sets the MODULUS. The previous default was `u32::MAX`: 4.29 billion buckets among a few thousand
 /// keys, where every key lands alone in its own bucket by construction. That was never a
 /// configuration anyone ran -- `docs/runtime_tuning.md` told an operator to set 1,024 buckets before
@@ -199,11 +213,11 @@ pub const DEFAULT_START_ROUTING_BUCKET: u32 = 0;
 ///
 /// ```text
 ///   end      40,000 records          4,000 records        dump/release unit   read path
-///   255      114.1 B/rec  -59.2%     132.6 B/rec -52.8%   168 pages           6.42 entries
-///   1023     120.2 B/rec  -57.0%     191.9 B/rec -31.6%    50 pages           4.54 entries
-///   4095     144.1 B/rec  -48.4%     256.2 B/rec  -8.7%    21 pages           2.91 entries
-///   65535    252.7 B/rec   -9.5%     257.9 B/rec  -8.1%     6 pages           0.83 entries
-///   u32::MAX 279.3 B/rec    ---      280.7 B/rec   ---      1 page            0.00 entries
+///   255      114.1 B/rec  -59.2%     132.6 B/rec -52.8%   168 blocks           6.42 entries
+///   1023     120.2 B/rec  -57.0%     191.9 B/rec -31.6%    50 blocks           4.54 entries
+///   4095     144.1 B/rec  -48.4%     256.2 B/rec  -8.7%    21 blocks           2.91 entries
+///   65535    252.7 B/rec   -9.5%     257.9 B/rec  -8.1%     6 blocks           0.83 entries
+///   u32::MAX 279.3 B/rec    ---      280.7 B/rec   ---      1 block            0.00 entries
 /// ```
 ///
 /// The byte saving SATURATES -- 1,023 is within 5% of the floor 255 reaches -- while the dump and
@@ -213,7 +227,7 @@ pub const DEFAULT_START_ROUTING_BUCKET: u32 = 0;
 ///
 /// ONLY NEW STORES GET IT. See `engine/routing_range_stamp.rs`: a store records the range it was
 /// built under, an existing store is honoured on THAT range, and a store whose stamp disagrees with
-/// the configured range is REFUSED rather than loaded with every page filed out of range.
+/// the configured range is REFUSED rather than loaded with every block filed out of range.
 ///
 /// A STORE CARRYING NO STAMP AT ALL IS ALSO REFUSED, with `routing_range_unstamped`. It used to be
 /// adopted onto the whole keyspace on the reasoning that this was the only range it could have been
@@ -330,11 +344,9 @@ pub use rebalance::{
 };
 pub use redis::{execute_redis_command, read_command, serve_redis_proxy, RespValue};
 pub use matrixcache::{CacheEntryInfo, CacheGcReport, CacheKey, CacheStats, MultiLayerCache};
-#[cfg(feature = "matrixobject")]
-pub use matrixobject_store::MatrixObjectObjectStore;
 pub use shared_store::{
     ReplayReport, SharedStoreCheckpointManifest, SharedStoreFlushReport, SharedStoreGcReport,
-    SharedStoreWalEntry, SharedStoreWalObject, SharedStoreBlockSlab, SharedStoreReplayCursor,
+    SharedStoreWalEntry, SharedStoreBlockSlab, SharedStoreReplayCursor,
     SharedStoreCollectionReport, SharedStoreCursorAbandonPolicy, SharedStoreAbandonedCursor,
     MatrixObjectSlabSource, SharedPathSlabSource, SharedStoreReplicationError, SharedStoreReplicator,
     SharedStoreRetryPolicy, SharedStoreWalAppendMode,
@@ -344,7 +356,11 @@ pub use storage_backend::{
     matrixobject_feature_compiled, StorageBackend, StorageBackendConfig,
 };
 pub use types::{
-    BatchExecuteRequest, BatchExecuteResponse, Command, CommandResponse, ContextAuditModel,
+    BatchConditionalWriteResponse, BatchExecuteRequest, BatchExecuteResponse,
+    BatchHashMultiSetRequest, BatchHashMultiSetRow, BatchHashMultiSetValue,
+    BatchHashTimestampSetRequest, BatchHashTimestampSetRow, BatchWriteError, BatchWriteResponse,
+    Command, CommandResponse,
+    ContextAuditModel,
     ContextAuditRef, ContextChildModel, ContextChildRef, ContextCompressionEvent,
     ContextCompressionModel,
     ContextEntity, ContextEvent, ContextEventModel, ContextExtractedEventIndexes,
@@ -360,7 +376,7 @@ pub use wal::{
 };
 pub use wal::{
     LocalWriteAheadLogStore, WriteAheadLogAppendReport, WriteAheadLogError,
-    WriteAheadLogFlushReport, WriteAheadLogGcReport, WriteAheadLogInfo, WriteAheadLogItemKind,
-    WriteAheadLogItemMetadata, WriteAheadLogModel, WriteAheadLogRecord,
+    WriteAheadLogFlushReport, WriteAheadLogGcReport, WriteAheadLogInfo,
+    WriteAheadLogRecord,
     WriteAheadLogRecordMetadata, WriteAheadLogStats, WRITE_AHEAD_LOG_FORMAT_VERSION,
 };

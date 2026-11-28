@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! A GATED REMOVAL STAYS REMOVED, THOUGH THE PAGE STILL STATES THE MEMBER.
+//! A GATED REMOVAL STAYS REMOVED, THOUGH THE BLOCK STILL STATES THE MEMBER.
 //!
 //! # WHY THIS IS DRIVEN RATHER THAN BUILT
 //!
 //! Deletion as a property of the element in the payload is already implemented:
 //! `CONTAINER_BLOCK_MAGIC_V2` writes a `TAG_REMOVED` item per removed element, and
 //! `ContainerBlockItem::deleted` carries it. The module says why in the place a reader would look --
-//! "a removal has to be a WRITTEN ITEM rather than an absence, because a page is never rewritten by
-//! the removal path" -- and records the failure it closed: twelve members folded onto one page, one
-//! removed, the index naming eleven and the page holding twelve, so a membership derived from pages
+//! "a removal has to be a WRITTEN ITEM rather than an absence, because a block is never rewritten by
+//! the removal path" -- and records the failure it closed: twelve members folded onto one block, one
+//! removed, the index naming eleven and the block holding twelve, so a membership derived from blocks
 //! resurrected the removed member.
 //!
-//! So the page format needs nothing, the payload carries its own version in its magic rather than in
+//! So the block format needs nothing, the payload carries its own version in its magic rather than in
 //! `SHARD_INDEX_FORMAT_VERSION`, and no stamp moves. What reading CANNOT answer is whether a removal
 //! survives when the index entry no longer names elements, and that is this test.
 //!
 //! # THE TRAP THIS IS AIMED AT
 //!
-//! `mark_bucket_index_block_deleted` finds the entry to tombstone BY COMPONENT. Under one entry per
-//! page the entry carries none, so the match cannot select it -- the same selection-versus-meaning
+//! `mark_bucket_index_block_deleted` finds the entry to tombstone BY ELEMENT NAME. Under one entry per
+//! block the entry carries none, so the match cannot select it -- the same selection-versus-meaning
 //! shape that produced an orphan at step two and five entries at step five-a. A removal that cannot
-//! find its entry, over a page that still states the member as live, is exactly the arrangement a
+//! find its entry, over a block that still states the member as live, is exactly the arrangement a
 //! resurrection comes out of.
 //!
 //! # PRESENCE AND ABSENCE ARE TWO PROPERTIES
@@ -32,7 +32,7 @@
 //! a removed member. So the arm is three-part and the middle part is the one that matters:
 //!
 //!   1. remove through the REAL surface, not by reaching into the index;
-//!   2. **prove the page still states the member**, so the two sources demonstrably disagree before
+//!   2. **prove the block still states the member**, so the two sources demonstrably disagree before
 //!      the reader is consulted -- otherwise this is an agreement test and can discriminate nothing;
 //!   3. assert the reader sides with the AUTHORITATIVE source.
 //!
@@ -80,82 +80,85 @@ fn write_to(engine: &TemporalEngine, command: Command) {
 
 /// THE AUTHORITATIVE SOURCE: the members the durable map holds for this object.
 fn resident_members(engine: &TemporalEngine, object_key: &str) -> std::collections::BTreeSet<Vec<u8>> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 loaded");
-    shard
-        .sets
-        .get(object_key)
-        .map(|members| members.iter().map(|(member, _)| member.clone()).collect())
-        .unwrap_or_default()
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 loaded");
+        shard
+            .bucket_index.sets
+            .get(object_key)
+            .map(|members| members.iter().map(|(member, _)| member.clone()).collect())
+            .unwrap_or_default()
+    })
 }
 
-/// THE OTHER SOURCE: every element key a live page of this object still states as PRESENT.
+/// THE OTHER SOURCE: every element key a live block of this object still states as PRESENT.
 ///
 /// Read off the bytes, so the disagreement below is observed rather than assumed.
-fn components_the_blocks_state(
+fn element_names_the_blocks_state(
     engine: &TemporalEngine,
     object_key: &str,
 ) -> std::collections::BTreeSet<String> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut stated = std::collections::BTreeSet::new();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.model_id.as_str() != "set"
-                || &**named.at(bucket.routing_bucket, *handle) != object_key
-            {
-                continue;
-            }
-            let Ok(bytes) = engine.block_store.read(&block.address) else {
-                continue;
-            };
-            if let crate::engine::container_blocks::ContainerBlockDecode::Framed {
-                spelling,
-                items,
-                ..
-            } = crate::engine::container_blocks::decode_container_block(&bytes)
-            {
-                for item in items {
-                    if item.deleted {
-                        continue;
-                    }
-                    if let Some(component) =
-                        crate::engine::container_blocks::component_from_element_key(
-                            spelling, &item.key,
-                        )
-                    {
-                        stated.insert(component);
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut stated = std::collections::BTreeSet::new();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.model_id().as_str() != "set"
+                    || &**named.at(bucket.routing_bucket, *handle) != object_key
+                {
+                    continue;
+                }
+                let Ok(bytes) = engine.block_store.read(&block.address) else {
+                    continue;
+                };
+                if let crate::engine::container_blocks::ContainerBlockDecode::Framed {
+                    spelling,
+                    items,
+                    ..
+                } = crate::engine::container_blocks::decode_container_block(&bytes)
+                {
+                    for item in items {
+                        if item.deleted {
+                            continue;
+                        }
+                        if let Some(element_name) =
+                            crate::engine::container_blocks::element_name_from_element_key(
+                                spelling, &item.key,
+                            )
+                        {
+                            stated.insert(element_name);
+                        }
                     }
                 }
             }
         }
-    }
-    stated
+        stated
+    })
 }
 
 /// Live and tombstoned set entries for this object.
 fn entry_counts(engine: &TemporalEngine, object_key: &str) -> (usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut live = 0usize;
-    let mut tombstoned = 0usize;
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.model_id.as_str() != "set"
-                || &**named.at(bucket.routing_bucket, *handle) != object_key
-            {
-                continue;
-            }
-            if block.deleted {
-                tombstoned += 1;
-            } else {
-                live += 1;
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut live = 0usize;
+        let mut tombstoned = 0usize;
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.model_id().as_str() != "set"
+                    || &**named.at(bucket.routing_bucket, *handle) != object_key
+                {
+                    continue;
+                }
+                if block.deleted() {
+                    tombstoned += 1;
+                } else {
+                    live += 1;
+                }
             }
         }
-    }
-    (live, tombstoned)
+        (live, tombstoned)
+    })
 }
 
 #[test]
@@ -164,7 +167,7 @@ fn a_gated_removal_stays_removed_across_a_reload() {
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
     let victim = member_bytes(2);
-    let victim_component = hex::encode(&victim);
+    let victim_element_name = hex::encode(&victim);
 
     {
         let engine = TemporalEngine::with_local_dirs(
@@ -186,7 +189,7 @@ fn a_gated_removal_stays_removed_across_a_reload() {
         }
 
         // THE FOLD IS WHAT MAKES THE SOURCES ABLE TO DISAGREE. Before it each member owns its own
-        // page, so removing one takes its whole page with it and no page is left stating it.
+        // block, so removing one takes its whole block with it and no block is left stating it.
         crate::engine::reset_container_batch_counts();
         engine
             .compact_shard_blocks(1)
@@ -194,8 +197,8 @@ fn a_gated_removal_stays_removed_across_a_reload() {
         let (batches, folded) = crate::engine::container_batch_counts();
         assert!(
             batches > 0 && folded > 0,
-            "the fixture folded nothing: {batches} batch(es), {folded} page(s). Without a shared \
-             page the removal cannot leave a page stating the member, and the middle arm below \
+            "the fixture folded nothing: {batches} batch(es), {folded} block(s). Without a shared \
+             block the removal cannot leave a block stating the member, and the middle arm below \
              would be vacuous"
         );
 
@@ -213,17 +216,17 @@ fn a_gated_removal_stays_removed_across_a_reload() {
             "\n=== a gated removal ===\n  after remove: {live} live entr(ies), {tombstoned} tombstoned"
         );
 
-        // ---- PART 2: THE PAGE STILL STATES THE MEMBER, so the sources disagree. ----
-        let stated = components_the_blocks_state(&engine, "removal/set");
+        // ---- PART 2: THE BLOCK STILL STATES THE MEMBER, so the sources disagree. ----
+        let stated = element_names_the_blocks_state(&engine, "removal/set");
         assert!(
-            stated.contains(&victim_component),
-            "no live page states the removed member any more, so the payload and the durable map \
+            stated.contains(&victim_element_name),
+            "no live block states the removed member any more, so the payload and the durable map \
              AGREE and this test cannot tell a reader that honours the removal from one that \
-             enumerates the page. A page is never rewritten by the removal path, so after a fold \
-             the folded page is supposed to still carry it"
+             enumerates the block. A block is never rewritten by the removal path, so after a fold \
+             the folded block is supposed to still carry it"
         );
         println!(
-            "  the pages still state {} member(s), including the removed one",
+            "  the blocks still state {} member(s), including the removed one",
             stated.len()
         );
 
@@ -246,7 +249,7 @@ fn a_gated_removal_stays_removed_across_a_reload() {
 
     // ---- AND IT SURVIVES A RELOAD, which is the durable question. ----
     //
-    // Its own cache directory, so nothing is answered out of a page the first engine left warm.
+    // Its own cache directory, so nothing is answered out of a block the first engine left warm.
     let reloaded = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
         dir.path().join("cache-reloaded"),
@@ -256,9 +259,9 @@ fn a_gated_removal_stays_removed_across_a_reload() {
     load_on(&reloaded);
 
     let resident = resident_members(&reloaded, "removal/set");
-    let stated = components_the_blocks_state(&reloaded, "removal/set");
+    let stated = element_names_the_blocks_state(&reloaded, "removal/set");
     println!(
-        "  after reload: durable holds {} member(s); pages state {}",
+        "  after reload: durable holds {} member(s); blocks state {}",
         resident.len(),
         stated.len()
     );
@@ -273,9 +276,9 @@ fn a_gated_removal_stays_removed_across_a_reload() {
     );
     assert!(
         !resident.contains(&victim),
-        "THE REMOVED MEMBER CAME BACK ACROSS A RELOAD. Its page still states it as live and the \
-         index entry names a page rather than an element, so a load that rebuilt membership from \
-         pages would resurrect it -- which is the failure this whole arrangement is arranged \
+        "THE REMOVED MEMBER CAME BACK ACROSS A RELOAD. Its block still states it as live and the \
+         index entry names a block rather than an element, so a load that rebuilt membership from \
+         blocks would resurrect it -- which is the failure this whole arrangement is arranged \
          against"
     );
     assert_eq!(

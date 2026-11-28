@@ -18,7 +18,7 @@
 //!     by position.
 //!   * THE REBUILD. `update_bucket_layout` assigned `bucket.object_index = live_object_ids.into()`
 //!     from a `BTreeSet`, so every call re-handed every slot in ascending id order -- and it has
-//!     eleven production callers, so a write touching any page in a bucket renumbered every object
+//!     eleven production callers, so a write touching any block in a bucket renumbered every object
 //!     in it. It reconciles now, and what it reconciles is counted rather than overwritten.
 //!
 //! # WHY EACH TEST HERE CARRIES A CONTROL THAT WOULD FAIL UNDER THE OLD BEHAVIOUR
@@ -90,7 +90,7 @@ fn a_slot_names_the_same_object_after_a_round_trip_of_the_stored_index() {
             Some(*slot),
             loaded.slot_of(id),
             "object {id} was in slot {slot} and came back in {:?}; a slot that moves across a round \
-             trip cannot be stored on a page entry, which is the only reason this change exists",
+             trip cannot be stored on a block entry, which is the only reason this change exists",
             loaded.slot_of(id)
         );
         assert_eq!(
@@ -298,7 +298,7 @@ fn a_stored_array_that_names_one_object_twice_keeps_the_first_slot_and_counts_th
 
 /// THE DIVERGENCE COUNTER MOVES ON A PLANTED DISAGREEMENT, and this exists before any zero is read.
 ///
-/// The maintenance scan used to ASSIGN the object list from the pages, so a list that disagreed was
+/// The maintenance scan used to ASSIGN the object list from the blocks, so a list that disagreed was
 /// overwritten and the disagreement left no trace. "8,679 rebuilds, 0 divergences" was therefore a
 /// statement about a comparison nobody made. The scan reconciles now and counts what it reconciles
 /// -- and a counter that has never moved cannot be told from one that is not wired up, which is why
@@ -359,47 +359,49 @@ fn the_divergence_counter_moves_on_a_planted_disagreement_and_not_on_a_clean_reb
     // only a delta taken inside this body is. Every assertion below is therefore a subtraction
     // between two readings taken around one action.
 
-    // --- ARM 1, THE POSITIVE CONTROL: plant an id no live page names, then rebuild that bucket. ---
+    // --- ARM 1, THE POSITIVE CONTROL: plant an id no live block names, then rebuild that bucket. ---
     const PLANTED: u64 = 0xD15A_6E_ED_BEEF_0001u64;
     let (routing_bucket, slots_before) = {
-        let mut shards = engine.shards.write().expect("shards lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard 1 loaded");
-        let routing_bucket = *shard
-            .bucket_index
-            .bucket_map
-            .iter()
-            .find(|(_, bucket)| !bucket.block_index.is_empty())
-            .expect("the workload filed at least one page")
-            .0;
-        let bucket = shard
-            .bucket_index
-            .bucket_map
-            .get_mut(&routing_bucket)
-            .expect("the bucket just found");
-        let before: Vec<Option<u64>> = (0..bucket.object_index.slot_count())
-            .map(|slot| bucket.object_index.id_at(slot))
-            .collect();
-        assert!(
-            bucket.object_index.insert(PLANTED),
-            "the planted id was already held, so this arm plants nothing"
-        );
-        (routing_bucket, before)
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard 1 loaded");
+            let routing_bucket = *shard
+                .bucket_index
+                .bucket_map
+                .iter()
+                .find(|(_, bucket)| !bucket.block_index.is_empty())
+                .expect("the workload filed at least one block")
+                .0;
+            let mut bucket = shard
+                .bucket_index
+                .bucket_map
+                .get_mut(&routing_bucket)
+                .expect("the bucket just found");
+            let before: Vec<Option<u64>> = (0..bucket.object_index.slot_count())
+                .map(|slot| bucket.object_index.id_at(slot))
+                .collect();
+            assert!(
+                bucket.object_index.insert(PLANTED),
+                "the planted id was already held, so this arm plants nothing"
+            );
+            (routing_bucket, before)
+        })
     };
 
     let before_rebuild = engine.object_index_divergence_report();
     {
-        let mut shards = engine.shards.write().expect("shards lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard 1 loaded");
-        // SPLIT BY NAMING THE FIELDS, the same way every production sweep does it: the rebuild
-        // reads the object lookup and this arm holds the bucket map mutably.
-        let index = &mut shard.bucket_index;
-        let block_keys =
-            crate::engine::state::BlockKeysByPosition::from_lookup(&index.object_block_lookup);
-        let bucket = index
-            .bucket_map
-            .get_mut(&routing_bucket)
-            .expect("the planted bucket");
-        crate::engine::storage_bucket_internals::update_bucket_layout(1, bucket, &block_keys);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard 1 loaded");
+            // SPLIT BY NAMING THE FIELDS, the same way every production sweep does it: the rebuild
+            // reads the object lookup and this arm holds the bucket map mutably.
+            let index = &mut shard.bucket_index;
+            let block_keys =
+                crate::engine::state::BlockKeysByPosition::from_parts(&index.objects, &index.object_block_lookup);
+            let mut bucket = index
+                .bucket_map
+                .get_mut(&routing_bucket)
+                .expect("the planted bucket");
+            crate::engine::storage_bucket_internals::update_bucket_layout(1, &mut bucket, &block_keys);
+        })
     }
     let after_plant = engine.object_index_divergence_report();
     println!("  after the planted rebuild: {after_plant:?}");
@@ -429,43 +431,45 @@ fn the_divergence_counter_moves_on_a_planted_disagreement_and_not_on_a_clean_reb
 
     // AND THE PLANTED ID IS GONE WITHOUT MOVING WHAT STAYED -- the reconcile, not an assignment.
     {
-        let shards = engine.shards.read().expect("shards lock poisoned");
-        let shard = shards.get(&1).expect("shard 1 loaded");
-        let bucket = shard
-            .bucket_index
-            .bucket_map
-            .get(&routing_bucket)
-            .expect("the planted bucket");
-        assert_eq!(
-            None,
-            bucket.object_index.slot_of(&PLANTED),
-            "the planted id survived the reconcile"
-        );
-        let after: Vec<Option<u64>> = (0..bucket.object_index.slot_count())
-            .map(|slot| bucket.object_index.id_at(slot))
-            .collect();
-        assert_eq!(
-            slots_before, after,
-            "the reconcile left the bucket at {after:?} where it was {slots_before:?}. Removing an \
-             id it should never have held moved the ids that belonged there"
-        );
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1 loaded");
+            let bucket = shard
+                .bucket_index
+                .bucket_map
+                .get(&routing_bucket)
+                .expect("the planted bucket");
+            assert_eq!(
+                None,
+                bucket.object_index.slot_of(&PLANTED),
+                "the planted id survived the reconcile"
+            );
+            let after: Vec<Option<u64>> = (0..bucket.object_index.slot_count())
+                .map(|slot| bucket.object_index.id_at(slot))
+                .collect();
+            assert_eq!(
+                slots_before, after,
+                "the reconcile left the bucket at {after:?} where it was {slots_before:?}. Removing an \
+                 id it should never have held moved the ids that belonged there"
+            );
+        })
     }
 
     // --- ARM 2, THE NEGATIVE CONTROL: the same rebuild with nothing planted moves nothing. ---
     let before_clean = engine.object_index_divergence_report();
     {
-        let mut shards = engine.shards.write().expect("shards lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard 1 loaded");
-        // SPLIT BY NAMING THE FIELDS, the same way every production sweep does it: the rebuild
-        // reads the object lookup and this arm holds the bucket map mutably.
-        let index = &mut shard.bucket_index;
-        let block_keys =
-            crate::engine::state::BlockKeysByPosition::from_lookup(&index.object_block_lookup);
-        let bucket = index
-            .bucket_map
-            .get_mut(&routing_bucket)
-            .expect("the planted bucket");
-        crate::engine::storage_bucket_internals::update_bucket_layout(1, bucket, &block_keys);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard 1 loaded");
+            // SPLIT BY NAMING THE FIELDS, the same way every production sweep does it: the rebuild
+            // reads the object lookup and this arm holds the bucket map mutably.
+            let index = &mut shard.bucket_index;
+            let block_keys =
+                crate::engine::state::BlockKeysByPosition::from_parts(&index.objects, &index.object_block_lookup);
+            let mut bucket = index
+                .bucket_map
+                .get_mut(&routing_bucket)
+                .expect("the planted bucket");
+            crate::engine::storage_bucket_internals::update_bucket_layout(1, &mut bucket, &block_keys);
+        })
     }
     let after_clean = engine.object_index_divergence_report();
     println!("  after a clean rebuild of the same bucket: {after_clean:?}");
@@ -482,11 +486,79 @@ fn the_divergence_counter_moves_on_a_planted_disagreement_and_not_on_a_clean_reb
     assert_eq!(
         before_clean.blocks_named_an_object_the_list_lacked,
         after_clean.blocks_named_an_object_the_list_lacked,
-        "a rebuild with nothing planted found a page naming an object its list lacked"
+        "a rebuild with nothing planted found a block naming an object its list lacked"
     );
     println!(
         "\n  VERDICT: the counter moved on the plant and not on the clean rebuild, over \
          {} rebuilds",
         after_clean.rebuilds
     );
+}
+
+#[test]
+fn deleting_one_packed_row_keeps_its_neighbor_without_reporting_divergence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = TemporalEngine::with_local_dirs(
+        1024 * 1024,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1,
+        table_name: "packed-delete".to_string(),
+        shard_uri: "local://packed-delete/1".to_string(),
+        start_routing_bucket: 0,
+        end_routing_bucket: 63,
+        readonly: false,
+        load_version: 1,
+        local_node_id: Some(1),
+    }).status.ok);
+
+    let mut first_by_bucket = std::collections::HashMap::new();
+    let (bucket_id, removed_key, surviving_key) = (0..256)
+        .find_map(|index| {
+            let key = format!("entity-{index}");
+            let bucket = crate::engine::hashing::block_routing_bucket(&key, 0, 63);
+            first_by_bucket
+                .insert(bucket, key.clone())
+                .map(|first| (bucket, first, key))
+        })
+        .expect("256 keys must include two in one of 64 buckets");
+
+    for key in [&removed_key, &surviving_key] {
+        let written = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashMultiSet {
+                key: key.clone(),
+                entries: vec![
+                    ("score".to_string(), b"42".to_vec()),
+                    ("payload".to_string(), vec![b'x'; 8 * 1024]),
+                ],
+            },
+        });
+        assert!(written.status.ok, "{written:?}");
+    }
+    let before = engine.object_index_divergence_report();
+    let deleted = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::CommonDelete { key: removed_key.clone() },
+    });
+    assert!(deleted.status.ok, "{deleted:?}");
+    let after = engine.object_index_divergence_report();
+    assert_eq!(
+        after.list_held_an_object_no_block_names,
+        before.list_held_an_object_no_block_names,
+        "a normal delete was reported as an index disagreement"
+    );
+
+    let removed_id = crate::engine::hashing::stable_block_object_id(1, "hash", &removed_key);
+    let surviving_id = crate::engine::hashing::stable_block_object_id(1, "hash", &surviving_key);
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let bucket = shard.bucket_index.bucket_map.get(&bucket_id).expect("bucket exists");
+        assert!(!bucket.object_index.contains(&removed_id));
+        assert!(bucket.object_index.contains(&surviving_id));
+        assert!(bucket.deleted_object_index.contains(&removed_id));
+    })
 }

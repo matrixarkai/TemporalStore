@@ -4,7 +4,7 @@
 //! WHAT A BLOCK ADDRESS COSTS A RECORD, IN BOTH BYTE COLUMNS AND AT BOTH ROUTING RANGES.
 //!
 //! An address exists twice per stored record -- once in the model map a read resolves through,
-//! once inside the page-index entry -- and both live for the life of the shard. So its width
+//! once inside the block-index entry -- and both live for the life of the shard. So its width
 //! multiplies by the record count, and the question "is eight bytes off it worth anything" is
 //! answered by a count, not by arithmetic on one struct.
 //!
@@ -24,11 +24,11 @@
 //!     known direction, so both are reported and the chunk column is the one that decides
 //!     whether a width change survives to the heap.
 //!   * BOTH ROUTING RANGES. At the default range (`0..=u32::MAX`) every key lands in a bucket of
-//!     its own BY CONSTRUCTION, which makes "one page per bucket" an artefact of the fixture
+//!     its own BY CONSTRUCTION, which makes "one block per bucket" an artefact of the fixture
 //!     rather than a fact about the workload. `docs/runtime_tuning.md` tells an operator to set
 //!     `TS_SHARD_END_ROUTING_BUCKET=1023` before the first ingest, and that is the range whose
 //!     numbers describe a store. Both are run and the operator's is named.
-//!   * A HISTOGRAM, NEVER A MEAN. A mean of 1.98 pages a bucket in this tree once contained zero
+//!   * A HISTOGRAM, NEVER A MEAN. A mean of 1.98 blocks a bucket in this tree once contained zero
 //!     buckets holding exactly two. Percentiles, the maximum and the per-bucket counts are
 //!     printed, with the denominator asserted on every row.
 //!   * THE STORE PATH LENGTH HELD CONSTANT. Allocation counts in this engine move at about six
@@ -152,7 +152,7 @@ fn report_histogram(label: &str, samples: &[usize]) {
         sorted[sorted.len() - 1],
         total as f64 / sorted.len() as f64,
     );
-    print!("    pages/bucket histogram:");
+    print!("    blocks/bucket histogram:");
     for (value, count) in counts.iter().take(8) {
         let share = *count as f64 * 100.0 / sorted.len() as f64;
         print!("  {value}x{count} ({share:.2}%)");
@@ -196,77 +196,78 @@ fn what_a_block_address_costs_per_record_at_two_ranges_and_two_corpus_sizes() {
             #[cfg(feature = "alloc-probe")]
             let counts = probe.stop();
 
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
-            let addresses = count_addresses(shard);
+            engine.shards.with_state(1, |state| {
+                let shard = state.expect("shard is loaded");
+                let addresses = count_addresses(shard);
 
-            // --- Denominators, asserted before anything divides by them. ---
-            assert_eq!(
-                addresses.model_map, records,
-                "denominator: the shard must hold every record seeded"
-            );
-            assert!(
-                addresses.buckets > 0,
-                "denominator: no routing buckets, so every per-bucket figure is meaningless"
-            );
-            assert!(
-                addresses.block_entries > 0,
-                "denominator: no page-index entries, so there are no addresses to measure"
-            );
-
-            println!("\n--- {range_label}, {records} records ---");
-            println!(
-                "  buckets={} page entries={} model-map addresses={} addresses total={}",
-                addresses.buckets,
-                addresses.block_entries,
-                addresses.model_map,
-                addresses.total()
-            );
-            report_histogram("pages per bucket", &addresses.blocks_per_bucket);
-
-            let address_bytes = width * addresses.total();
-            let per_record = address_bytes as f64 / records as f64;
-            println!(
-                "  addresses: {address_bytes} B resident, {per_record:.2} B/record at \
-                 {width} B each"
-            );
-            #[cfg(feature = "alloc-probe")]
-            {
-                println!(
-                    "  seed allocations: {} calls, REQUEST {} B ({:.2} B/record), CHUNK {} B \
-                     ({:.2} B/record), chunk/request {:.4}",
-                    counts.allocs,
-                    counts.alloc_bytes,
-                    counts.alloc_bytes as f64 / records as f64,
-                    counts.chunk_bytes,
-                    counts.chunk_bytes as f64 / records as f64,
-                    counts.chunk_bytes as f64 / counts.alloc_bytes.max(1) as f64,
+                // --- Denominators, asserted before anything divides by them. ---
+                assert_eq!(
+                    addresses.model_map, records,
+                    "denominator: the shard must hold every record seeded"
                 );
                 assert!(
-                    counts.chunk_bytes >= counts.alloc_bytes,
-                    "the chunk column read BELOW the request column, which cannot happen if it \
-                     is reading malloc_usable_size -- the instrument is not what it says"
+                    addresses.buckets > 0,
+                    "denominator: no routing buckets, so every per-bucket figure is meaningless"
                 );
-            }
+                assert!(
+                    addresses.block_entries > 0,
+                    "denominator: no block-index entries, so there are no addresses to measure"
+                );
 
-            rows.push((
-                format!("{range_label} / {records}"),
-                addresses.total(),
-                address_bytes,
-                per_record,
-            ));
+                println!("\n--- {range_label}, {records} records ---");
+                println!(
+                    "  buckets={} block entries={} model-map addresses={} addresses total={}",
+                    addresses.buckets,
+                    addresses.block_entries,
+                    addresses.model_map,
+                    addresses.total()
+                );
+                report_histogram("blocks per bucket", &addresses.blocks_per_bucket);
 
-            // THE CONTROL ON THE EXPLANATION. The mechanism is "this structure is numerous, so
-            // its width multiplies by the record count". Where it does NOT apply, the effect
-            // must be absent: the slab descriptor is 168 bytes and there is ONE of it for a
-            // whole store, so its resident cost per record FALLS as the corpus grows while the
-            // address's stays flat. A change to the address width that moved this number would
-            // be measuring something other than the address.
-            let descriptors = shard.bucket_index.bucket_map.len().min(1);
-            assert!(
-                descriptors <= 1,
-                "the control is supposed to be a structure there is at most one of"
-            );
+                let address_bytes = width * addresses.total();
+                let per_record = address_bytes as f64 / records as f64;
+                println!(
+                    "  addresses: {address_bytes} B resident, {per_record:.2} B/record at \
+                     {width} B each"
+                );
+                #[cfg(feature = "alloc-probe")]
+                {
+                    println!(
+                        "  seed allocations: {} calls, REQUEST {} B ({:.2} B/record), CHUNK {} B \
+                         ({:.2} B/record), chunk/request {:.4}",
+                        counts.allocs,
+                        counts.alloc_bytes,
+                        counts.alloc_bytes as f64 / records as f64,
+                        counts.chunk_bytes,
+                        counts.chunk_bytes as f64 / records as f64,
+                        counts.chunk_bytes as f64 / counts.alloc_bytes.max(1) as f64,
+                    );
+                    assert!(
+                        counts.chunk_bytes >= counts.alloc_bytes,
+                        "the chunk column read BELOW the request column, which cannot happen if it \
+                         is reading malloc_usable_size -- the instrument is not what it says"
+                    );
+                }
+
+                rows.push((
+                    format!("{range_label} / {records}"),
+                    addresses.total(),
+                    address_bytes,
+                    per_record,
+                ));
+
+                // THE CONTROL ON THE EXPLANATION. The mechanism is "this structure is numerous, so
+                // its width multiplies by the record count". Where it does NOT apply, the effect
+                // must be absent: the slab descriptor is 168 bytes and there is ONE of it for a
+                // whole store, so its resident cost per record FALLS as the corpus grows while the
+                // address's stays flat. A change to the address width that moved this number would
+                // be measuring something other than the address.
+                let descriptors = shard.bucket_index.bucket_map.len().min(1);
+                assert!(
+                    descriptors <= 1,
+                    "the control is supposed to be a structure there is at most one of"
+                );
+            })
         }
     }
 

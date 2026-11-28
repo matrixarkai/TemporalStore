@@ -9,15 +9,17 @@ use crate::block_store::ElementEntry;
 use crate::types::{
     ContextAuditRef, ContextChildRef, ContextCompressionEvent, ContextEntity,
     ContextEvent, ContextExtractedEventIndexes, ContextIndexLookup, ContextIndexRef, ContextNode,
-    ContextPackAudit, ContextSummary, ContextTraversedNode, ContextWire,
-    FeaturePoint, InternalContextIndex, ShardId, Status,
+    ContextNodeVectorProjection, ContextPackAudit, ContextSummary, ContextTraversedNode, ContextWire,
+    InternalContextIndex, ShardId, Status,
 };
 use matrixcache::MultiLayerCache;
 
-use super::packed_blocks::{read_feature_point, read_feature_point_cached, read_feature_point_cold};
+use super::packed_blocks::{
+    read_feature_point, read_feature_point_cached, read_feature_point_cold, CachedFeatureBlock,
+};
 use super::hashing::BlockIdentity;
 use super::timestamped_series::TimestampedSeries;
-use super::{read_block_bytes, stable_object_hash, ShardState};
+use super::{read_blocks_shared, stable_object_hash, SharedBlockRead, ShardState};
 /// `prefix` then two decimal parts, joined by colons, in one allocation.
 ///
 /// `format!` would take two: the String it returns, plus one inside the formatting machinery.
@@ -119,7 +121,7 @@ pub(super) fn context_entity_key(tenant_hash: u64, node_hash: u64, entity_hash: 
 
 /// Split a persisted per-entity key back into (collection key, entity hash).
 ///
-/// The index stores entities grouped by node, but the PERSISTED page entry still carries the
+/// The index stores entities grouped by node, but the PERSISTED block entry still carries the
 /// per-entity key `ctx:entity:{tenant}:{node}:{entity_hash}` -- that is what keeps the on-disk
 /// shape identical across this fold in both directions. Load calls this to rebuild the grouping.
 /// Returns None for a key that does not carry a numeric entity hash, so a malformed or
@@ -383,10 +385,10 @@ pub(super) fn context_from_bytes<T: ContextWire>(bytes: &[u8]) -> Option<T> {
     T::decode_context_value(bytes)
 }
 
-/// The bucket a page's own key routes to, on the range this shard is stamped with.
+/// The bucket a block's own key routes to, on the range this shard is stamped with.
 ///
 /// THE ONE SPELLING, so that a reader and the write path that produced the page cannot disagree
-/// about which bucket the page cache is keyed by. Every context loader here reaches it through this
+/// about which bucket the block cache is keyed by. Every context loader here reaches it through this
 /// rather than composing `routing_range()` and `block_routing_bucket` for itself.
 pub(super) fn shard_block_routing_bucket(shard: &ShardState, object_key: &str) -> Option<u32> {
     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
@@ -403,7 +405,7 @@ pub(super) fn read_context_value<T: ContextWire>(
     shard_id: ShardId,
     timeline_key: u64,
     address: &ElementEntry,
-    // Which page, stated by the caller: the timeline series this record sits in. The kind differs
+    // Which block, stated by the caller: the timeline series this record sits in. The kind differs
     // per caller -- a child ref, a summary and a compression event are three kinds over three maps
     // -- and neither the address nor the timeline key names it.
     identity: BlockIdentity<'_>,
@@ -438,7 +440,7 @@ pub(super) fn read_context_value_cached<T: ContextWire>(
     address: &ElementEntry,
     // As `read_context_value` above.
     identity: BlockIdentity<'_>,
-    packed_block_cache: &mut HashMap<ElementEntry, Option<Vec<FeaturePoint>>>,
+    packed_block_cache: &mut HashMap<ElementEntry, Option<CachedFeatureBlock>>,
     routing_bucket: Option<u32>,
 ) -> Option<T> {
     let point = read_feature_point_cached(
@@ -925,7 +927,7 @@ pub(super) fn load_context_node_vector(
     // identity cannot be built without a kind, so the two arms had to separate -- see
     // `execute_on_shard::load_context_node` for what the single spelling cost on the in-log path.
     shard
-        .hashes
+        .bucket_index.hashes
         .get(&object_key)
         .and_then(|fields| fields.get(CONTEXT_NODE_FIELD))
         .map(|address| {
@@ -953,6 +955,72 @@ pub(super) fn load_context_node_vector(
         })
 }
 
+pub(super) fn load_context_node_vector_projections(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    shard: &ShardState,
+    tenant_hash: u64,
+    node_hashes: &[u64],
+) -> Vec<ContextNodeVectorProjection> {
+    let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
+    let mut resolved_hashes = Vec::with_capacity(node_hashes.len());
+    let mut reads = Vec::with_capacity(node_hashes.len());
+
+    for node_hash in node_hashes.iter().copied() {
+        let object_key = context_node_key(tenant_hash, node_hash);
+        let routing_bucket = Some(crate::engine::hashing::block_routing_bucket(
+            &object_key,
+            start_routing_bucket,
+            end_routing_bucket,
+        ));
+        let resolved = shard
+            .bucket_index
+            .hashes
+            .get(&object_key)
+            .and_then(|fields| fields.get(CONTEXT_NODE_FIELD))
+            .map(|address| {
+                (
+                    address,
+                    BlockIdentity::of(
+                        shard_id,
+                        "hash",
+                        &object_key,
+                        Some(super::constants::CONTEXT_NODE_FIELD),
+                    ),
+                )
+            })
+            .or_else(|| {
+                shard.context_nodes().get(object_key.as_str()).map(|address| {
+                    (
+                        address,
+                        BlockIdentity::of(shard_id, "context_node", &object_key, None),
+                    )
+                })
+            });
+        let Some((address, identity)) = resolved else {
+            continue;
+        };
+        resolved_hashes.push(node_hash);
+        reads.push(SharedBlockRead {
+            address,
+            identity,
+            routing_bucket,
+        });
+    }
+
+    resolved_hashes
+        .into_iter()
+        .zip(read_blocks_shared(cache, block_store, shard_id, &reads))
+        .filter_map(|(node_hash, bytes)| {
+            let mut projection =
+                crate::types::decode_context_node_vector_projection(&bytes?)?;
+            projection.node_hash = node_hash;
+            Some(projection)
+        })
+        .collect()
+}
+
 pub(super) fn load_context_node(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
@@ -973,7 +1041,7 @@ pub(super) fn load_context_node(
     ));
     // Each arm names its own object, as in `load_context_node_vector` above.
     shard
-        .hashes
+        .bucket_index.hashes
         .get(&object_key)
         .and_then(|fields| fields.get(CONTEXT_NODE_FIELD))
         .map(|address| {
@@ -990,7 +1058,7 @@ pub(super) fn load_context_node(
         })
         .and_then(|(address, identity)| {
             // Shared, not copied: the bytes are parsed here and dropped, so owning them costs a
-            // page-sized memcpy and an allocation for nothing.
+            // block-sized memcpy and an allocation for nothing.
             super::read_block_shared(
                 cache,
                 block_store,
@@ -1225,8 +1293,8 @@ pub(super) fn traverse_context_tree(
             // first to disappear. That is the opposite of what a store keyed on time should do.
             //
             // This does NOT make the selection relevance-based, and it is worth being plain
-            // about that: scoring a child costs a page read (`load_context_node_vector` reads
-            // the node's page and decodes its vector), so scoring every child of a very wide
+            // about that: scoring a child costs a block read (`load_context_node_vector` reads
+            // the node's block and decodes its vector), so scoring every child of a very wide
             // parent is not affordable, and a cap has to stay. Recency is a better proxy than
             // age, not a substitute for relevance. A parent wide enough for this cut to bind
             // still hides children, which is what the node hierarchy in the issue addresses.

@@ -137,7 +137,7 @@
 //!
 //! So the block store's own index IS bounded, by store bytes over slab target, and it is bounded
 //! well below anything that matters. WHAT THIS MEASUREMENT CANNOT SEE is the other index: the
-//! engine holds a `BlockAddress` per live page, which IS per record, and it is a different
+//! engine holds a `BlockAddress` per live block, which IS per record, and it is a different
 //! structure in a different module. `engine/tests/index_bytes_per_key.rs` measures that one at
 //! 8,000 and 80,000 records and is where that half of the split lives. Nothing here contradicts
 //! it and nothing here covers it.
@@ -249,9 +249,9 @@ impl StoreBuildCost {
 ///
 /// A `Clone` allocates exactly the structure's own heap -- every B-tree node, once -- and nothing
 /// else, so the alloc bytes across one clone IS the structure's resident footprint as a count.
-/// Exact for a `BTreeMap<u64, BlockStoreSlabDescriptor>`, whose value type holds no `Vec`, no
-/// `Arc` and, on this path, no `Some(String)`: nothing in it can be shared or over-reserved, which
-/// is the only way this technique under-reports.
+/// SlabCatalog's alloc-probe-only Clone allocates fresh map nodes AND Arc/record
+/// allocations instead of sharing the serving records. These fixtures carry no
+/// error Strings with spare capacity, so the probe counts the actual representation.
 #[cfg(feature = "alloc-probe")]
 fn deep_heap_bytes<T: Clone>(value: &T) -> u64 {
     let probe = Probe::start();
@@ -552,12 +552,11 @@ fn what_a_large_store_costs_at_two_slab_counts() {
         large.slabs_asked
     );
     assert_eq!(
-        small.manifest_writes, small.slabs_asked,
-        "one whole-manifest write per roll and not one per record -- the manifest persist is \
-         deferred on the append path"
+        small.manifest_writes, 2 * small.slabs_asked + 2,
+        "two publications per physical birth, plus the initial format and descriptor publications"
     );
     assert_eq!(
-        large.manifest_writes, large.slabs_asked,
+        large.manifest_writes, 2 * large.slabs_asked + 2,
         "and the same at ten times the slabs"
     );
     assert_eq!(
@@ -566,14 +565,13 @@ fn what_a_large_store_costs_at_two_slab_counts() {
          `rolled_store_fixture` says about the append path"
     );
     assert_eq!(0, large.descriptors_summarised, "and the same at ten times the slabs");
-    // Per ROLL and not per slab, and asserted as an exact integer rather than a ratio: a store of
-    // S slabs rolls S-1 times, each roll fsyncs the store root twice -- once for the new slab file
-    // and once for the manifest rename -- and the OPEN fsyncs it once more for the manifest
-    // persist its reconcile does. So 2(S-1)+1 exactly, at both sizes.
+    // Four directory barriers per physical birth (including the first append):
+    // intent, anchor, installed alias, completion. Initial format publication
+    // and descriptor setup contribute four more, independent of slab count.
     // `a_roll_costs_the_same_directory_fsyncs_at_any_slab_count` already pins that a roll's
     // barrier count does not move with the store; this reads the same property at a thousand and
     // ten thousand slabs, where an accidental per-slab fsync inside the roll would be unmissable.
-    let expected_fsyncs = |slabs: u64| 2 * (slabs - 1) + 1;
+    let expected_fsyncs = |slabs: u64| 4 * slabs + 4;
     assert_eq!(
         expected_fsyncs(small.slabs_asked),
         small.directory_fsyncs,

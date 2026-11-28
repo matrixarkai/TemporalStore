@@ -1,17 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod background_flush;
+mod catalog_prefix_gc;
+pub(crate) use catalog_prefix_gc::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
+#[cfg(test)]
+pub(crate) use catalog_prefix_gc::{take_prefix_work_for_test, BEFORE_PREFIX_SCAN};
+
 use crate::block_store::ElementEntry;
 use crate::types::ShardId;
+
+#[path = "index_log_compression_policy.rs"]
+mod compression_policy;
 
 /// Counters for the scale probes, tests only.
 ///
@@ -81,7 +91,7 @@ pub(crate) mod probe {
     /// would be measured along with it.
     pub(crate) static SWEEP_REMOVED_ARMED: AtomicBool = AtomicBool::new(false);
     pub(crate) static SWEEP_REMOVED: Mutex<Vec<(ShardId, u64)>> = Mutex::new(Vec::new());
-    /// Appends that COMPLETED, counted beside `inner.stats.writes` at all three append sites --
+    /// Appends that COMPLETED, counted beside the stream's write counter at all three append sites --
     /// so it is incremented while the appender holds the very lock a sweep takes.
     pub(crate) static APPENDS_COMPLETED: AtomicU64 = AtomicU64::new(0);
     /// [`APPENDS_COMPLETED`] as a sweep read it at the moment it took the lock, and again at the
@@ -144,7 +154,7 @@ pub(crate) mod probe {
     pub(crate) static FOLD_DECISIONS: Mutex<Vec<(ShardId, u64, bool)>> = Mutex::new(Vec::new());
     /// The records the fold actually APPLIED, in order, as (shard, sequence).
     ///
-    /// Recorded where the WORK LANDS -- after the page items are re-attached and the key-states
+    /// Recorded where the WORK LANDS -- after the block items are re-attached and the key-states
     /// are applied -- and not where the decision is taken. The two are separate on purpose: a
     /// change that asks the predicate and then ignores the answer leaves [`FOLD_DECISIONS`]
     /// exactly as it was, and is visible only here.
@@ -319,13 +329,11 @@ pub(crate) mod probe {
 pub enum IndexLogError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
     /// A committed, newline-terminated served-index-log record failed its per-record
     /// integrity envelope (framing length / SHA-256 digest) or violated delta
     /// sequence-continuity. Surfaced as data loss so the load aborts instead of silently
     /// skipping a delta (an eviction/removal recorded ONLY in the delta -- not the WAL --
-    /// would otherwise be lost, resurrecting the removed point or dangling its page ref).
+    /// would otherwise be lost, resurrecting the removed point or dangling its block ref).
     #[error("index-log record integrity error: {0}")]
     Corruption(String),
     /// A binary-container record could not be decoded: an unknown codec id (written by a
@@ -369,6 +377,10 @@ pub(crate) const INDEX_LOG_CODEC_MSGPACK: u8 = 1;
 /// what it recognised. Rows carry no names, and a map is not proof of shape either -- a whole-index
 /// record embeds a `serde_json::Value`, which is a map whatever the rows around it are. So the
 /// container says which it holds instead of the reader guessing.
+///
+/// WHOLE is RETIRED: nothing writes it and no reader of the log skips it. The byte stays reserved so
+/// the value 0 is never given another meaning, and tests that need a payload under an unassigned
+/// shape still name it.
 pub(crate) const INDEX_LOG_SHAPE_WHOLE: u8 = 0;
 pub(crate) const INDEX_LOG_SHAPE_DELTA: u8 = 1;
 
@@ -404,23 +416,61 @@ pub struct IndexAnchorRecord {
 /// Measured on a one-box log of 14.4 MB: 24.8% of the bytes were long decimal ids and the
 /// six most repeated key strings were another 20%, and the whole file compressed 11.1x.
 ///
-/// A reader always understands this codec; a writer only emits it when asked, so a store
-/// can be rolled forward and back without a format migration. An older binary refuses it
-/// as an unknown codec rather than misreading it, which is what the codec byte is for.
+/// Reading this codec is unconditional. The writer is opt-in and
+/// can be disabled explicitly. A binary without codec support refuses it as unknown rather
+/// than misreading it; disabling future compression does not rewrite existing records.
 pub(crate) const INDEX_LOG_CODEC_MSGPACK_ZSTD: u8 = 2;
+
+/// Payload codec: the protobuf schema of the design being followed, in its superset form
+/// ([`crate::index_log_wire`]), for the DELTA shape only.
+///
+/// READER FIRST, AS EVERY CODEC HERE HAS BEEN. Reading it is unconditional; WRITING it is gated by
+/// [`index_log_protobuf_enabled`], off by default -- the same shape codec 2 uses, and for the same
+/// reason. A store can therefore be rolled forward to a build that reads it before any build is
+/// asked to emit it, and a build older than this one refuses the id as an unknown codec rather than
+/// misreading it, which is what the container byte is for.
+///
+/// (This said "nothing in this build writes it" after the writer had landed.
+/// `encode_delta_protobuf_into` is reached from the delta append whenever that flag is on, so the
+/// sentence described the build it was written for and not this one.)
+///
+/// Decoded by converting to the record and then taking the same msgpack path every other codec
+/// ends in, so a reader of any type that reads a delta record reads this one, and there is exactly
+/// one place the record's meaning is decided.
+pub(crate) const INDEX_LOG_CODEC_PROTOBUF: u8 = 3;
 
 /// The single place an index-log record becomes payload bytes.
 ///
 /// Both append paths go through here so the whole-index record and the delta record cannot
 /// drift into different shapes -- the reader tells them apart by their fields, which only
 /// works while both are encoded the same way.
-/// Whether new index-log payloads are written compressed. Off by default.
+/// Compression remains opt-in; its level and minimum record size are configurable.
 ///
 /// Reading codec 2 is unconditional; only writing it is gated, so a store can be rolled
 /// forward and back without a migration.
-fn index_log_compression_enabled() -> bool {
+fn index_log_compression_policy() -> compression_policy::CompressionPolicy {
+    compression_policy::CompressionPolicy::from_env()
+}
+
+/// Whether new DELTA records are written in the protobuf codec. OFF by default.
+///
+/// Reading codec 3 is unconditional ([`decode_index_payload`]); only writing it is gated, exactly as
+/// compression is, so a store can be rolled forward and back without a migration. Only the delta
+/// append reads this: the whole-index and anchor records stay as they are, and a log may hold a
+/// mixture.
+///
+/// IT COSTS SPACE, so this exists to emit the followed schema and not to save bytes: measured on a
+/// delta record carrying eight block items, this codec is 595 bytes against 550 for the positional
+/// msgpack it replaces -- about 8% more -- because a tag costs a byte per present field and a
+/// position costs nothing. The measurement and that reasoning are recorded at the positional
+/// encoder below. Turning this on is a deliberate size cost, not a tuning knob.
+fn index_log_protobuf_enabled() -> bool {
+    #[cfg(test)]
+    if PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.get()) {
+        return true;
+    }
     matches!(
-        std::env::var("TS_INDEX_LOG_COMPRESSION_ENABLED")
+        std::env::var("TS_INDEX_LOG_PROTOBUF_ENABLED")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -429,15 +479,26 @@ fn index_log_compression_enabled() -> bool {
     )
 }
 
-/// Payloads below this many bytes are stored uncompressed.
-///
-/// zstd on a very small record spends a frame header to save little; the page tier draws
-/// the same line at 256 bytes for the same reason.
-fn index_log_compression_min_bytes() -> usize {
-    std::env::var("TS_INDEX_LOG_COMPRESSION_MIN_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(256)
+/// A test's way to turn the protobuf writer on for ITS OWN THREAD, without touching the process
+/// environment that every other test in the binary shares. `append_delta` runs on the caller's
+/// thread, so a thread-local reaches exactly the appends the test makes.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROTOBUF_WRITER_ON_THIS_THREAD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// One delta record as protobuf payload bytes: the container byte for codec 3, then the message.
+fn encode_delta_protobuf_into<K: serde::Serialize>(
+    record: &IndexDeltaRecord<K>,
+    out: &mut Vec<u8>,
+) -> Result<(), IndexLogError> {
+    out.clear();
+    out.push(index_container_byte(INDEX_LOG_CODEC_PROTOBUF, INDEX_LOG_SHAPE_DELTA));
+    out.extend_from_slice(
+        &crate::index_log_wire::encode_delta_record(record).map_err(IndexLogError::Encoding)?,
+    );
+    Ok(())
 }
 
 /// The same encoding, into a buffer the caller owns and reuses.
@@ -464,30 +525,38 @@ pub(crate) fn encode_index_payload_into<T: serde::Serialize>(
     out.clear();
     out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK, shape));
     let mut serializer = rmp_serde::Serializer::new(&mut *out);
-    if serde::Serialize::serialize(record, &mut serializer).is_ok() {
-        // `out` is the container byte plus the packed record, so the packed length -- the number
-        // the two conditions below are written in terms of -- is one less than it.
-        let packed_len = out.len() - 1;
-        if index_log_compression_enabled() && packed_len >= index_log_compression_min_bytes() {
-            if let Ok(squeezed) = zstd::stream::encode_all(&out[1..], 3) {
-                // Only when it actually helps, and the comparison is between the PACKED forms,
-                // exactly as it was: both shapes carry one container byte, so comparing
-                // `squeezed` against `packed_len` and comparing the two whole payloads are the
-                // same test.
-                if squeezed.len() < packed_len {
-                    out.clear();
-                    out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK_ZSTD, shape));
-                    out.extend_from_slice(&squeezed);
-                }
+    if let Err(error) = serde::Serialize::serialize(record, &mut serializer) {
+        // REFUSED, NOT WRITTEN AS JSON. This used to fall through to `serde_json::to_writer`, on
+        // the stated ground that "an encode failure must not cost the record ... the reader still
+        // takes it". The reader does NOT: `decode_index_payload` reads the first byte as a
+        // container byte, a JSON record starts with `{` (0x7B), which is codec 7, and codec 7 is
+        // refused by name. So the fallback wrote a record this build cannot read back, framed
+        // and checksummed like a good one, and the loss surfaced at the next load rather than at
+        // the append that caused it. An error here is the append failing where it happened.
+        //
+        // The buffer comes back EMPTY, never half a record, so a caller that ignores the error
+        // and reuses the buffer cannot frame a torn payload.
+        out.clear();
+        return Err(IndexLogError::Encoding(format!(
+            "index-log record could not be packed: {error}"
+        )));
+    }
+    // `out` is the container byte plus the packed record, so the packed length -- the number the
+    // two conditions below are written in terms of -- is one less than it.
+    let packed_len = out.len() - 1;
+    let compression = index_log_compression_policy();
+    if compression.should_compress(packed_len) {
+        if let Ok(squeezed) = zstd::stream::encode_all(&out[1..], compression.level()) {
+            // Only when it actually helps, and the comparison is between the PACKED forms,
+            // exactly as it was: both shapes carry one container byte, so comparing `squeezed`
+            // against `packed_len` and comparing the two whole payloads are the same test.
+            if squeezed.len() < packed_len {
+                out.clear();
+                out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK_ZSTD, shape));
+                out.extend_from_slice(&squeezed);
             }
         }
-        return Ok(());
     }
-    // An encode failure must not cost the record: fall through to the bytes that always work,
-    // which the reader still takes. This is the only path that now produces JSON, and it carries
-    // NO container byte -- so the partial msgpack above has to come off first.
-    out.clear();
-    serde_json::to_writer(&mut *out, record)?;
     Ok(())
 }
 
@@ -510,33 +579,36 @@ pub(crate) fn encode_index_payload<T: serde::Serialize>(
     // field means adding it at the END and never reordering what precedes it.
     //
     // It is also why this encoding is SMALLER than the tagged alternative rather than larger.
-    // Measured on a delta record carrying eight page items: 550 bytes here against 595 as
+    // Measured on a delta record carrying eight block items: 550 bytes here against 595 as
     // protobuf, because a tag costs a byte per present field and a position costs nothing.
     let mut packed = Vec::new();
     // Values in field order, for the record as well as for the rows inside it: nothing written
     // here spells a field name.
     let mut serializer = rmp_serde::Serializer::new(&mut packed);
-    if serde::Serialize::serialize(record, &mut serializer).is_ok() {
-        if index_log_compression_enabled() && packed.len() >= index_log_compression_min_bytes() {
-            if let Ok(squeezed) = zstd::stream::encode_all(packed.as_slice(), 3) {
-                // Only when it actually helps: a record that does not compress would
-                // otherwise pay the frame overhead for nothing.
-                if squeezed.len() < packed.len() {
-                    let mut out = Vec::with_capacity(squeezed.len() + 1);
-                    out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK_ZSTD, shape));
-                    out.extend_from_slice(&squeezed);
-                    return Ok(out);
-                }
+    if let Err(error) = serde::Serialize::serialize(record, &mut serializer) {
+        // REFUSED, NOT WRITTEN AS JSON. See `encode_index_payload_into`: the JSON this used to
+        // return carries no container byte, and `decode_index_payload` refuses it as codec 7.
+        return Err(IndexLogError::Encoding(format!(
+            "index-log record could not be packed: {error}"
+        )));
+    }
+    let compression = index_log_compression_policy();
+    if compression.should_compress(packed.len()) {
+        if let Ok(squeezed) = zstd::stream::encode_all(packed.as_slice(), compression.level()) {
+            // Only when it actually helps: a record that does not compress would otherwise pay
+            // the frame overhead for nothing.
+            if squeezed.len() < packed.len() {
+                let mut out = Vec::with_capacity(squeezed.len() + 1);
+                out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK_ZSTD, shape));
+                out.extend_from_slice(&squeezed);
+                return Ok(out);
             }
         }
-        let mut out = Vec::with_capacity(packed.len() + 1);
-        out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK, shape));
-        out.extend_from_slice(&packed);
-        return Ok(out);
     }
-    // An encode failure must not cost the record: fall through to the bytes that always work,
-    // which the reader still takes. This is the only path that now produces JSON.
-    Ok(serde_json::to_vec(record)?)
+    let mut out = Vec::with_capacity(packed.len() + 1);
+    out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK, shape));
+    out.extend_from_slice(&packed);
+    Ok(out)
 }
 
 /// The single place index-log payload bytes become a record, whatever wrote them.
@@ -550,8 +622,22 @@ pub(crate) fn decode_index_payload<T: serde::de::DeserializeOwned>(payload: &[u8
             "index-log record has no container byte".to_string(),
         ));
     };
-    let (codec, _shape) = index_container_parts(*container);
+    let (codec, shape) = index_container_parts(*container);
     match codec {
+        INDEX_LOG_CODEC_PROTOBUF => {
+            if shape != INDEX_LOG_SHAPE_DELTA {
+                return Err(IndexLogError::Encoding(format!(
+                    "the protobuf codec carries delta records only, not shape {shape}"
+                )));
+            }
+            let record = crate::index_log_wire::decode_delta_record(body)
+                .map_err(IndexLogError::Encoding)?;
+            let mut packed = Vec::new();
+            serde::Serialize::serialize(&record, &mut rmp_serde::Serializer::new(&mut packed))
+                .map_err(|error| IndexLogError::Encoding(error.to_string()))?;
+            rmp_serde::from_slice(&packed)
+                .map_err(|error| IndexLogError::Encoding(error.to_string()))
+        }
         INDEX_LOG_CODEC_MSGPACK => rmp_serde::from_slice(body)
             .map_err(|error| IndexLogError::Encoding(error.to_string())),
         INDEX_LOG_CODEC_MSGPACK_ZSTD => {
@@ -574,9 +660,9 @@ impl From<crate::log_framing::FramingError> for IndexLogError {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct IndexLogRecord {
-    #[serde(rename = "s", alias = "shard_id")]
+    #[serde(rename = "s")]
     pub shard_id: ShardId,
-    #[serde(rename = "q", alias = "sequence")]
+    #[serde(rename = "q")]
     pub sequence: u64,
     // Default so a delta-record line (which carries `items`/`meta` but no `index`) still
     // parses as an IndexLogRecord for the sequence-tail scan (`last_sequence_at`), which
@@ -586,13 +672,13 @@ pub struct IndexLogRecord {
 }
 
 /// Kind of a single delta item in the append-only served-index log. A write emits a
-/// bounded set of these (the pages/objects it touched), so the log grows by O(delta)
+/// bounded set of these (the blocks/objects it touched), so the log grows by O(delta)
 /// per write instead of O(store). Follows the on-disk item taxonomy: a block item is a
-/// concrete page-index entry change, an OBJECT item is an object-level change (e.g. a
+/// concrete block-index entry change, an OBJECT item is an object-level change (e.g. a
 /// TTL-only or whole-object tombstone), and a META item carries the compaction anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexItemKind {
-    #[serde(rename = "block", alias = "page")]
+    #[serde(rename = "block")]
     Block,
     #[serde(rename = "object")]
     Object,
@@ -609,7 +695,7 @@ impl Default for IndexItemKind {
 /// One delta item: the smallest change to the served index a write can produce. The
 /// field set is the native Rust page-index projection -- `routing_bucket`/`page_ref_key`
 /// locate the entry in the bucket map, and `address`/`size`/`in_log`/`deleted`/`model_id`/
-/// `object_id`/`page_id` mirror the durable page metadata so replay reconstructs the same
+/// `object_id`/`page_id` mirror the durable block metadata so replay reconstructs the same
 /// `BlockIndex` the whole-index serialization would have produced. `deleted` is a
 /// tombstone: replaying it removes the entry.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -617,15 +703,14 @@ impl Default for IndexItemKind {
 pub struct IndexItem {
     #[serde(
         rename = "k",
-        alias = "kind",
         default,
         serialize_with = "item_kind_as_number",
         deserialize_with = "item_kind_either_shape"
     )]
     pub kind: IndexItemKind,
-    #[serde(rename = "rb", alias = "routing_bucket", alias = "routing_slot", default)]
+    #[serde(rename = "rb", default)]
     pub routing_bucket: u32,
-    /// The page handle. A `String` in this struct, a NUMBER on the wire whenever it holds one.
+    /// The block handle. A `String` in this struct, a NUMBER on the wire whenever it holds one.
     ///
     /// It is a `u64` everywhere else -- `BlockLookupRef::page_ref_key` is one, and the write path
     /// stringifies it on the way in. As decimal text it was 20 bytes of a 161-byte item, 12.4%;
@@ -644,25 +729,23 @@ pub struct IndexItem {
     /// file's encoder comment claimed struct-as-map while calling the array form.)
     #[serde(
         rename = "pk",
-        alias = "page_ref_key",
         default,
         deserialize_with = "block_ref_key_either_shape",
-        serialize_with = "block_ref_key_as_number_when_it_is_one"
+        serialize_with = "block_ref_key_as_number_when_it_is_one",
     )]
     pub block_ref_key: String,
     /// SHARED WITH THE RESIDENT ENTRY, which holds this same text as an `Arc<str>`. A
     /// `String` spends a capacity word on a value that is never grown in place.
-    #[serde(rename = "ok", alias = "object_key", default)]
+    #[serde(rename = "ok", default)]
     pub object_key: std::sync::Arc<str>,
     #[serde(
         rename = "mi",
-        alias = "model_id",
         default,
         serialize_with = "model_id_as_number_when_it_is_known",
         deserialize_with = "model_id_either_shape"
     )]
     pub model_id: String,
-    #[serde(rename = "oi", alias = "object_id", default)]
+    #[serde(rename = "oi", default)]
     pub object_id: u64,
     /// WHERE THE ELEMENT LIVES -- the SHARED payload, the same struct the resident model map
     /// holds as its level-2 value.
@@ -725,7 +808,7 @@ pub struct IndexItem {
     /// correction's own conclusion is restated above rather than deleted, for the same reason.
     #[serde(skip)]
     pub entry: Option<ElementEntry>,
-    #[serde(rename = "d", alias = "deleted", default)]
+    #[serde(rename = "d", default)]
     pub deleted: bool,
 }
 
@@ -761,40 +844,37 @@ pub struct IndexItem {
 struct IndexItemWire {
     #[serde(
         rename = "k",
-        alias = "kind",
         default,
         deserialize_with = "item_kind_either_shape"
     )]
     kind: IndexItemKind,
-    #[serde(rename = "rb", alias = "routing_bucket", alias = "routing_slot", default)]
+    #[serde(rename = "rb", default)]
     routing_bucket: u32,
     #[serde(
         rename = "pk",
-        alias = "page_ref_key",
         default,
-        deserialize_with = "block_ref_key_either_shape"
+        deserialize_with = "block_ref_key_either_shape",
     )]
     block_ref_key: String,
-    #[serde(rename = "ok", alias = "object_key", default)]
+    #[serde(rename = "ok", default)]
     object_key: std::sync::Arc<str>,
     #[serde(
         rename = "mi",
-        alias = "model_id",
         default,
         deserialize_with = "model_id_either_shape"
     )]
     model_id: String,
-    #[serde(rename = "oi", alias = "object_id", default)]
+    #[serde(rename = "oi", default)]
     object_id: u64,
-    #[serde(rename = "pi", alias = "page_id", default)]
+    #[serde(rename = "pi", default)]
     block_id: u64,
-    #[serde(rename = "a", alias = "address", default)]
+    #[serde(rename = "a", default)]
     address: Option<ElementEntry>,
-    #[serde(rename = "sz", alias = "size", default)]
+    #[serde(rename = "sz", default)]
     size: u64,
-    #[serde(rename = "il", alias = "in_log", default)]
+    #[serde(rename = "il", default)]
     in_log: bool,
-    #[serde(rename = "d", alias = "deleted", default)]
+    #[serde(rename = "d", default)]
     deleted: bool,
 }
 
@@ -1034,8 +1114,8 @@ impl From<IndexItemWire> for IndexItem {
     }
 }
 
-/// One per changed page per write, and transient -- it lives for the length of an append.
-/// Pinned because it is the widest thing built per page anywhere in the engine.
+/// One per changed block per write, and transient -- it lives for the length of an append.
+/// Pinned because it is the widest thing built per block anywhere in the engine.
 ///
 /// WHAT THIS NUMBER IS MADE OF IS RECONSTRUCTED RATHER THAN RESTATED, by
 /// `tests::what_every_byte_of_an_index_item_is_spent_on`: the eight-aligned fields come to 96
@@ -1069,7 +1149,7 @@ impl From<IndexItemWire> for IndexItem {
 /// 160, not 168, since the `BlockAddress` it carries shed its `routing_bucket` and narrowed its
 /// `block_id` to sixteen bits. The address is inside an `Option` here and the item is 8-aligned, so
 /// the six bytes of payload that left round to one whole word -- the same step, and the same reason,
-/// as in the page entry. 168, not 176, since that address merged its slab id and its offset into one
+/// as in the block entry. 168, not 176, since that address merged its slab id and its offset into one
 /// word; 176, not 184, since it shed its derived `generation` before that.
 ///
 /// (THE CHAIN USED TO START AT 160 WHILE THE ASSERTION BELOW SAID 152. The step the address took
@@ -1099,11 +1179,11 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
-/// Accept a page handle written either as text or as a number.
+/// Accept a block handle written either as text or as a number.
 ///
 /// The handle is a `u64`; it has been carried as decimal text. This lets a reader consume a log
 /// whose writer has moved to the number, so the writer can move whenever every reader has this.
-/// Write the page-ref key as a NUMBER when it is one, and as text when it is not.
+/// Write the block-ref key as a NUMBER when it is one, and as text when it is not.
 ///
 /// This is the second half of the two-step change the reader half landed for. The key is a `u64`
 /// everywhere else and the write path stringifies it on the way in; as decimal text it was 20
@@ -1119,7 +1199,7 @@ impl IndexItem {
     /// Drop the composite key when the record already carries every part of it.
     ///
     /// `page_ref_key` is `block_ref_key_from_parts` of this item's own model, object key,
-    /// component and address -- measured at 43 bytes of a 176-byte record, the largest single
+    /// element name and address -- measured at 43 bytes of a 176-byte record, the largest single
     /// field in the index log, and every byte of it is spelled out again in the fields beside it.
     /// A reader rebuilds it with the same function, so the log carries the parts and not the
     /// concatenation.
@@ -1143,33 +1223,33 @@ impl IndexItem {
     ///
     /// THE PRECONDITION THAT WAS MISSING, AND IT IS THE WHOLE POINT. That only bites WHEN SOMETHING
     /// DOWNSTREAM READS THE RECONSTRUCTION. Here nothing does. `fold_delta_block_items` is the only
-    /// thing that turns index-log items into pages, and it never mentions `block_ref_key`: it builds a
+    /// thing that turns index-log items into blocks, and it never mentions `block_ref_key`: it builds a
     /// `BlockIndex` from the item's own fields and hands it to `BlockIndexMap::insert`, which
     /// ALLOCATES the handle the map is keyed by. `persistence.rs` does not mention the field at all.
     /// Driven: a record whose handle was OMITTED, and a record carrying a handle that is no derivation
     /// of anything, BOTH load and serve -- filed, WAL-resident, slab, offset and length intact.
     ///
-    /// SO THE CLAIM THIS COMMENT USED TO MAKE IS FALSE: that removing `component` would make every
+    /// SO THE CLAIM THIS COMMENT USED TO MAKE IS FALSE: that removing `element_name` would make every
     /// already-stripped record rebuild a different key and resolve a durably acknowledged write to
     /// MISSING, needing a migration no stamp could buy. It reasoned from "the field is an input to a
     /// derivation whose output is stored" to "changing it corrupts stored data", and never asked
     /// whether anything reads the output. Every step was true; the conclusion was not.
     ///
-    /// `component` WAS BLOCKED FOR A SECOND AND STRONGER REASON, AND THE BLOCK IS DISCHARGED --
+    /// `element_name` WAS BLOCKED FOR A SECOND AND STRONGER REASON, AND THE BLOCK IS DISCHARGED --
     /// recorded rather than deleted, because the condition it named is exactly what lifted it. The
     /// paragraph read: unlike `block_ref_key` the element name is carried into memory and
     /// participates in MATCHING, because `fold_delta_block_items` set it on the `BlockIndex` and the
-    /// upsert `retain` compared `page.component.as_deref() == item.component.as_deref()`; it was the
-    /// only discriminator between two elements of ONE folded page, which share model id, object key
+    /// upsert `retain` compared `block.element_name.as_deref() == item.element_name.as_deref()`; it was the
+    /// only discriminator between two elements of ONE folded block, which share model id, object key
     /// AND address; and it "cannot go until the entry stops being per-element".
     ///
-    /// THE ENTRY HAS STOPPED BEING PER-ELEMENT. `BlockIndex::component` came off when the page entry
+    /// THE ENTRY HAS STOPPED BEING PER-ELEMENT. `BlockIndex::element_name` came off when the block entry
     /// went 56 bytes to 40, so the fold has no field to set, and that comparison is deleted as a
     /// tautology with the reason at its own site -- both sides were already `None` for every kind.
-    /// What discriminates two elements of one page now is the page's own payload, which names every
+    /// What discriminates two elements of one block now is the block's own payload, which names every
     /// element on it, and the four durable maps, which are keyed by the element.
     ///
-    /// So `IndexItem::component` is gone too and slot 5 carries a constant nil. The rule below is
+    /// So `IndexItem::element_name` is gone too and slot 5 carries a constant nil. The rule below is
     /// what settled it, asked in the right order: nothing reads the reconstruction. The compiler
     /// enumerated the readers -- 39 diagnostics across 10 files -- and the only ones were this
     /// function, its inverse, and the positional encoder.
@@ -1237,7 +1317,7 @@ impl IndexItem {
 
     /// Drop the size when the address already states it.
     ///
-    /// `size` and `address.length` are the same number on a page item, written twice.
+    /// `size` and `address.length` are the same number on a block item, written twice.
     /// ABSORBED INTO THE CODEC, and kept as a no-op only so the call sites that walk a record
     /// still read as one list of per-item steps.
     ///
@@ -1256,14 +1336,19 @@ impl IndexItem {
     /// carries the last two, with the record carrying the shard. So the nine bytes it takes are
     /// nine bytes restating a hash of fields sitting beside it.
     ///
-    /// The component used to be a term of that hash and is not one now. It does not matter here:
+    /// The element name used to be a term of that hash and is not one now. It does not matter here:
     /// the row still carries it as its own field, and what this strips is a REPEAT of the
     /// derivation, which is recomputed from the same terms on the way back in.
     ///
     /// Stripped only when the derivation AGREES with what is stored. A row whose id came from
     /// somewhere else keeps it, so a disagreement costs bytes rather than correctness.
     fn strip_object_id_repeat(&mut self, shard_id: ShardId) {
-        if self.object_id == self.derived_object_id(shard_id) {
+        let derived = self.derived_object_id(shard_id);
+        self.strip_object_id_repeat_with_derived(derived);
+    }
+
+    fn strip_object_id_repeat_with_derived(&mut self, derived: u64) {
+        if self.object_id == derived {
             self.object_id = 0;
         }
     }
@@ -1271,7 +1356,14 @@ impl IndexItem {
     /// Put the object id back by deriving it again.
     fn restore_object_id_repeat(&mut self, shard_id: ShardId) {
         if self.object_id == 0 {
-            self.object_id = self.derived_object_id(shard_id);
+            let derived = self.derived_object_id(shard_id);
+            self.restore_object_id_repeat_with_derived(derived);
+        }
+    }
+
+    fn restore_object_id_repeat_with_derived(&mut self, derived: u64) {
+        if self.object_id == 0 {
+            self.object_id = derived;
         }
     }
 
@@ -1285,9 +1377,9 @@ impl IndexItem {
 
     /// NOTHING LEFT TO STRIP, AND THE FUNCTION STAYS AS THE PLACE THAT RECORDS WHY.
     ///
-    /// It stripped the object-id repeat that an item and its address both carried: for a page
+    /// It stripped the object-id repeat that an item and its address both carried: for a block
     /// belonging to one object those were the same value, and the WAL side strips the same pair on
-    /// its way to protobuf -- `item_to_proto` calls it "a full varint on every item whose page
+    /// its way to protobuf -- `item_to_proto` calls it "a full varint on every item whose block
     /// belongs to one object". MEASURED WHILE IT EXISTED, the pair was 18 bytes of a 142-byte item,
     /// 12.7%. That figure is kept rather than deleted with the behaviour, because it is the reason
     /// there was something to strip and therefore the reason there is now nothing.
@@ -1319,7 +1411,7 @@ impl IndexItem {
 /// The model names this log writes as a number instead of as themselves.
 ///
 /// A page header in this design spells the model as an integer; ours spelled it as its name, on
-/// every item -- "string" and "hash" written out again for every page a shard has ever indexed,
+/// every item -- "string" and "hash" written out again for every block a shard has ever indexed,
 /// measured at 7 bytes of a 176-byte item.
 ///
 /// APPEND ONLY, and never reordered. The position IS what goes on disk, so moving a name changes
@@ -1361,14 +1453,10 @@ where
 
         fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<IndexItemKind, E> {
             match value {
-                // BOTH SPELLINGS, AND THIS IS A SECOND DECODER FOR THE SAME TOKEN. The enum's own
-                // serde `rename`/`alias` does not reach this visitor: the row writes the kind
-                // through `item_kind_as_number` and reads it back here, so widening the enum left
-                // this arm single-form. A log written before the number encoding spells the kind
-                // `page`, and anything that serializes the enum directly now spells it `block`;
-                // both have to land on the same variant or an index-log replay refuses a row it
-                // wrote itself.
-                "block" | "page" => Ok(IndexItemKind::Block),
+                // THE ONLY SPELLING of the block kind. The enum's own serde `rename` does not reach
+                // this visitor: the row writes the kind through `item_kind_as_number` and reads it
+                // back here. The retired `page` spelling is not accepted by either decoder.
+                "block" => Ok(IndexItemKind::Block),
                 "object" => Ok(IndexItemKind::Object),
                 "meta" => Ok(IndexItemKind::Meta),
                 other => Err(E::custom(format!("unknown item kind {other}"))),
@@ -1385,7 +1473,7 @@ where
                 1 => Ok(IndexItemKind::Object),
                 2 => Ok(IndexItemKind::Meta),
                 // Refused rather than defaulted: a kind this cannot name would otherwise arrive as
-                // a page item, and a page item names an address that an object or meta item does
+                // a block item, and a block item names an address that an object or meta item does
                 // not have.
                 other => Err(E::custom(format!("unknown item kind number {other}"))),
             }
@@ -1402,6 +1490,17 @@ where
     deserializer.deserialize_any(EitherShape)
 }
 
+/// Does this payload SAY it is a record the delta fold has nothing to do with?
+///
+/// One shape qualifies: the ANCHOR, which every engine caller of `append_index_bytes` writes. An
+/// anchor is a four-slot row and an `IndexDeltaRecord` wants eleven, so a reader that took it for a
+/// delta could not fold, roll or sweep the log it sits in. The whole-index record this used to name
+/// as well has no writer left, so a payload that carries its shape byte is not skipped here: it goes
+/// to the decoder and is refused, which is the right answer for bytes nothing in this build wrote.
+pub(crate) fn payload_says_it_is_not_a_delta(payload: &[u8]) -> bool {
+    index_payload_shape(payload) == Some(INDEX_LOG_SHAPE_ANCHOR)
+}
+
 /// Which shape a payload says it holds, if it says.
 ///
 /// A payload with no container magic is the JSON fallback, which only the whole-index path ever
@@ -1409,8 +1508,8 @@ where
 pub(crate) fn index_payload_shape(payload: &[u8]) -> Option<u8> {
     match payload.first() {
         Some(container) => Some(index_container_parts(*container).1),
-        // No container: written before there was one. Nothing writes that shape now -- even
-        // `append_json` wraps its record -- so a payload without a container says nothing about
+        // No container: written before there was one. Nothing writes that shape now -- every
+        // append wraps its record -- so a payload without a container says nothing about
         // which record it holds, and answering None hands it to the decoder. That serves both
         // cases it can be: a record from an older writer decodes, and a well-framed payload of
         // garbage is REPORTED rather than skipped, because a sweep that quietly skips what it
@@ -1722,7 +1821,7 @@ where
 
         fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<String, E> {
             // A number this table cannot name is refused rather than guessed. Answering the wrong
-            // model would file a page under a model that did not write it, which reads as missing
+            // model would file a block under a model that did not write it, which reads as missing
             // data for one model and foreign data for another.
             MODEL_ID_NUMBERS
                 .get(value as usize)
@@ -1772,7 +1871,7 @@ where
         type Value = String;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a page handle, as a string or an unsigned integer")
+            formatter.write_str("a block handle, as a string or an unsigned integer")
         }
 
         fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
@@ -1811,18 +1910,15 @@ pub enum SlabCatalogState {
 
 /// One slab catalog entry folded into the index-log MetaItem, mirroring this design
 /// the durable slab catalog in the index-log anchor. Carries the DURABLE catalog fields the
-/// slab descriptor tracks -- lifecycle state, byte counts, timestamps, page-id range, version.
+/// slab descriptor tracks -- lifecycle state, byte counts, timestamps, block-id range, version.
 /// The slab descriptor's DIAGNOSTIC fields (readable_prefix_physical_bytes / has_corruption /
 /// first_error*) are intentionally ABSENT: they are recomputed on load by scanning the slab
 /// (`inspect_slab`, driven by `rebuild_slab_manifest_at` / reconcile-on-open), exactly as the
 /// are not persisted. So this is the lossless durable projection of a slab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlabCatalogEntry {
-    #[serde(alias = "zone_id")]
-    #[serde(alias = "page_slab_id")]
     pub block_slab_id: u64,
     pub state: SlabCatalogState,
-    #[serde(alias = "total_bytes")]
     pub physical_bytes: u64,
     #[serde(default)]
     pub logical_bytes: u64,
@@ -1830,15 +1926,15 @@ pub struct SlabCatalogEntry {
     pub created_unix_ms: Option<u64>,
     #[serde(default)]
     pub updated_unix_ms: Option<u64>,
-    #[serde(rename = "first_block_id", alias = "first_page_id", default)]
+    #[serde(rename = "first_block_id", default)]
     pub first_block_id: Option<u64>,
-    #[serde(rename = "last_block_id", alias = "last_page_id", default)]
+    #[serde(rename = "last_block_id", default)]
     pub last_block_id: Option<u64>,
     #[serde(default)]
     pub version: u64,
 }
 
-/// One per SLAB, not per item: a slab is a gigabyte of pages by default, so this is here to be
+/// One per SLAB, not per item: a slab is a gigabyte of blocks by default, so this is here to be
 /// ranked last rather than to be narrowed.
 const _: () = assert!(std::mem::size_of::<SlabCatalogEntry>() == 104);
 
@@ -1864,19 +1960,128 @@ pub struct MetaItem {
     pub timestamp_ms: u64,
     #[serde(rename = "zones", default)]
     pub slabs: Vec<SlabCatalogEntry>,
-    #[serde(alias = "zone_version", default)]
+    #[serde(default)]
     pub slab_version: u64,
 }
 
-/// One appended delta record: either a batch of page/object item deltas (PAGE/OBJECT) or
+/// A per-key state blob on its way to the log.
+///
+/// `Json` is the blob as a `serde_json::Value`, which is what every reader gets back. `Captured`
+/// is a blob whose `features` series is held as the points themselves and written straight to the
+/// encoder, because turning a series into a `Value` first built a map, five keys and a node per
+/// point on every write that trimmed one -- 7 allocations a point, 95.7% of what an append at its
+/// cap allocated. Both serialize to the SAME bytes in every encoder: a `Captured` writes the keys
+/// of `rest` and `features` merged in sorted order, as a `Value` object keeps them, with the
+/// series keys in the order of their decimal spelling (a `Value` object sorts its keys as text).
+#[derive(Debug, Clone)]
+pub enum KeyState {
+    Json(serde_json::Value),
+    Captured {
+        /// Every field but `features`, including `key`.
+        rest: serde_json::Map<String, serde_json::Value>,
+        /// The series, ordered by the decimal spelling of the instant.
+        features: Vec<(u64, crate::block_store::ElementEntry)>,
+    },
+}
+
+impl From<serde_json::Value> for KeyState {
+    fn from(value: serde_json::Value) -> Self {
+        KeyState::Json(value)
+    }
+}
+
+impl KeyState {
+    /// The blob as the `Value` a reader would decode.
+    pub fn to_value(&self) -> serde_json::Value {
+        match self {
+            KeyState::Json(value) => value.clone(),
+            captured => serde_json::to_value(captured).expect("a key state serializes"),
+        }
+    }
+}
+
+impl PartialEq for KeyState {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_value() == other.to_value()
+    }
+}
+
+/// The decimal digits of `n`, in a caller's buffer: the spelling a `Value` object key has.
+fn decimal_digits(n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut at = buf.len();
+    let mut rest = n;
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[at..]).expect("digits are ascii")
+}
+
+/// Order instants as the text their `Value` object keys would sort by.
+pub fn compare_instants_as_text(left: u64, right: u64) -> std::cmp::Ordering {
+    let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
+    decimal_digits(left, &mut a).cmp(decimal_digits(right, &mut b))
+}
+
+struct CapturedSeries<'a>(&'a [(u64, crate::block_store::ElementEntry)]);
+
+struct StoredAddress<'a>(&'a crate::block_store::ElementEntry);
+
+impl serde::Serialize for StoredAddress<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_as_sorted_map(serializer)
+    }
+}
+
+impl serde::Serialize for CapturedSeries<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        let mut buf = [0u8; 20];
+        for (instant, address) in self.0 {
+            map.serialize_entry(decimal_digits(*instant, &mut buf), &StoredAddress(address))?;
+        }
+        map.end()
+    }
+}
+
+impl serde::Serialize for KeyState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            KeyState::Json(value) => value.serialize(serializer),
+            KeyState::Captured { rest, features } => {
+                let mut map = serializer.serialize_map(Some(rest.len() + 1))?;
+                let mut written = false;
+                for (name, value) in rest {
+                    if !written && name.as_str() > "features" {
+                        map.serialize_entry("features", &CapturedSeries(features))?;
+                        written = true;
+                    }
+                    map.serialize_entry(name, value)?;
+                }
+                if !written {
+                    map.serialize_entry("features", &CapturedSeries(features))?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+/// One appended delta record: either a batch of block/object item deltas (BLOCK/OBJECT) or
 /// a compaction anchor (META). Written one JSON line per record to the same append-only
 /// log file as `IndexLogRecord`; the two are distinguished on read by the presence of the
 /// `items`/`meta` fields, so legacy whole-index records replay untouched.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IndexDeltaRecord {
-    #[serde(rename = "s", alias = "shard_id")]
+pub struct IndexDeltaRecord<K = serde_json::Value> {
+    #[serde(rename = "s")]
     pub shard_id: ShardId,
-    #[serde(rename = "q", alias = "sequence")]
+    #[serde(rename = "q")]
     pub sequence: u64,
     #[serde(default)]
     pub items: Vec<IndexItem>,
@@ -1886,31 +2091,31 @@ pub struct IndexDeltaRecord {
     /// load, deltas with a sequence at or below the base snapshot's anchor are already
     /// folded into the base and are skipped; folding the rest advances the reconstructed
     /// anchor so WAL replay re-executes only the uncaptured tail (never relocating the
-    /// pages the deltas already pin at their original addresses).
-    #[serde(rename = "aw", alias = "applied_wal_sequence", default)]
+    /// blocks the deltas already pin at their original addresses).
+    #[serde(rename = "aw", default)]
     pub applied_wal_sequence: Option<u64>,
-    /// When true, this record's items are the exact pages the write produced: replay replaces
-    /// each item's (kind, object, component) predecessor and inserts, WITHOUT the covered-key
+    /// When true, this record's items are the exact blocks the write produced: replay replaces
+    /// each item's (kind, object, element name) predecessor and inserts, WITHOUT the covered-key
     /// wipe -- mirroring the write path's upsert_bucket_index_block. When false (the default,
     /// and every record written before this field existed), the record snapshots each covered
-    /// object's whole page set and replay wipes-then-restores. The snapshot shape is what made
+    /// object's whole block set and replay wipes-then-restores. The snapshot shape is what made
     /// every append O(store): a batch touching the grow-with-the-store index hashes logged
-    /// every page of each of them, every time.
-    #[serde(rename = "u", alias = "upsert", default)]
+    /// every block of each of them, every time.
+    #[serde(rename = "u", default)]
     pub upsert: bool,
     /// Opaque per-touched-key state blobs (one JSON object per key) carrying the
     /// authoritative post-write value of the maps that are NOT reconstructable from a
-    /// single page-index entry -- packed timestamped series (feature membership survives
-    /// eviction) and the non-page maps (TTL, control-state change/selection, context
+    /// single block-index entry -- packed timestamped series (feature membership survives
+    /// eviction) and the non-block maps (TTL, control-state change/selection, context
     /// nodes). Opaque here so the index-log layer stays decoupled from `ShardState`; the
     /// engine builds and applies them. Replaying these on load pins the exact membership a
-    /// write produced, so reconstruction from physical pages cannot resurrect evicted data.
-    #[serde(rename = "ks", alias = "key_states", default)]
-    pub key_states: Vec<serde_json::Value>,
-    /// The one object key every item carries, when they all carry the same one.
+    /// write produced, so reconstruction from physical blocks cannot resurrect evicted data.
+    #[serde(rename = "ks", default)]
+    pub key_states: Vec<K>,
+    /// The one object key every item carries, when at least two items carry the same one.
     ///
     /// A timestamped write stages ONE ITEM PER REF -- all for the same object, differing only in
-    /// their component -- so a feature append of thirty-two points wrote that key thirty-two
+    /// their element name -- so a feature append of thirty-two points wrote that key thirty-two
     /// times. Measured on a record of that shape: 21 bytes per item, 24-31% of the record.
     ///
     /// Set only when every item agrees, and then each item's own `object_key` is written empty
@@ -1948,18 +2153,50 @@ pub struct IndexDeltaRecord {
     /// here. So the rule is a property of the field, not of the version: HOIST ONLY WHEN THE
     /// SENTINEL IS OUTSIDE THE FIELD'S LEGAL DOMAIN, and when it is not, the field stays on the
     /// item however much it repeats.
-    #[serde(rename = "sk", alias = "shared_object_key", default)]
+    #[serde(rename = "sk", default)]
     pub shared_object_key: Option<String>,
+    /// A RELOCATION RECORD: where each of `items` WAS. `relocated_from[i]` is the same block as
+    /// `items[i]` (same kind, object, routing bucket) carrying its OLD address; `items[i]` carries the
+    /// new one. Empty for every other record. A compaction moves blocks without writing the WAL, so
+    /// nothing else can say where a block went, and the recovery that loads only the base image (the
+    /// default) cannot fold ordinary deltas, because their fsync is deferred.
+    ///
+    /// THE FOLD OF THESE IS CONDITIONAL, and the condition is the whole safety of it: an item is
+    /// applied only when the base state still names that block at exactly the old address.
+    /// Otherwise the key was written again after the base, the WAL tail re-executes that write, and
+    /// applying the relocation too would apply the write twice. The old address is the identity: a
+    /// block is append-only, so (slab, offset, length) names immutable content and no digest is
+    /// needed.
+    ///
+    /// Appended at the END, the only safe place to add to a positional record; `default` makes every
+    /// record written before it read as "not a relocation".
+    #[serde(rename = "rf", default)]
+    pub relocated_from: Vec<IndexItem>,
+    /// The container ELEMENT each relocated block belongs to, one per `relocated_from`, in the same
+    /// order: the hash field, the set or zset member's element name, the list position's element name;
+    /// empty for a string. An index entry names a BLOCK, not an element, and the container maps that
+    /// recovery reads back are keyed by element, so the fold cannot find the element whose address
+    /// moved without it. Empty for every record that is not a relocation.
+    #[serde(rename = "re", default)]
+    pub relocated_elements: Vec<String>,
 }
 
-/// The key a page is written under, from its parts.
+/// What a relocation record adds to an ordinary delta record: where each block was, and which
+/// container element it carries. Empty for every other record.
+#[derive(Default)]
+struct Relocation {
+    from: Vec<IndexItem>,
+    elements: Vec<String>,
+}
+
+/// The key a block is written under, from its parts.
 ///
-/// One definition, called from the page index's serialization and from the replay log, so the two
+/// One definition, called from the block index's serialization and from the replay log, so the two
 /// cannot drift into different spellings of the same page.
 pub fn block_ref_key_from_parts(
     kind: &str,
     object_key: &str,
-    component: Option<&str>,
+    element_name: Option<&str>,
     block_slab_id: u64,
     offset: u64,
     length: u64,
@@ -1967,17 +2204,17 @@ pub fn block_ref_key_from_parts(
     generation: u64,
 ) -> String {
     // Built into one buffer rather than with `format!`, which allocates its own and then
-    // allocates again to hand back a String. This runs once per page on every dump of the index,
+    // allocates again to hand back a String. This runs once per block on every dump of the index,
     // where it was the largest single source of allocations.
     use std::fmt::Write as _;
-    let component = component.unwrap_or("");
+    let element_name = element_name.unwrap_or("");
     // Five u64 at their widest, plus the seven separators.
-    let mut key = String::with_capacity(kind.len() + object_key.len() + component.len() + 7 + 100);
+    let mut key = String::with_capacity(kind.len() + object_key.len() + element_name.len() + 7 + 100);
     key.push_str(kind);
     key.push(':');
     key.push_str(object_key);
     key.push(':');
-    key.push_str(component);
+    key.push_str(element_name);
     // `write!` into a String appends in place; it does not allocate.
     let _ = write!(
         key,
@@ -1988,7 +2225,7 @@ pub fn block_ref_key_from_parts(
 
 /// The eight slots [`block_ref_key_from_parts`] composed, read back out of the key it built.
 ///
-/// BORROWED, NOT OWNED. The text slots are slices of the key, so reading a page's identity back
+/// BORROWED, NOT OWNED. The text slots are slices of the key, so reading a block's identity back
 /// out of the name it is filed under allocates nothing until a caller asks for an owned copy. The
 /// served index's decode asks for exactly one -- the object key, as the `Arc<str>` the entry used
 /// to carry -- so the parse costs what the removed field cost and no more.
@@ -1996,7 +2233,7 @@ pub fn block_ref_key_from_parts(
 pub struct BlockRefKeyParts<'a> {
     pub kind: &'a str,
     pub object_key: &'a str,
-    pub component: &'a str,
+    pub element_name: &'a str,
     pub block_slab_id: u64,
     pub offset: u64,
     pub length: u64,
@@ -2020,10 +2257,10 @@ impl std::fmt::Display for BlockRefKeyUnparsable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the stored page key {:?} is not a block-ref key: {}. A page's identity is read back \
+            "the stored block key {:?} is not a block-ref key: {}. A block's identity is read back \
              out of the name it is filed under, so a key this cannot invert is an index that \
              names no object -- refused here so the caller replays its log rather than serving a \
-             page filed under a guess",
+             block filed under a guess",
             self.key, self.because
         )
     }
@@ -2034,7 +2271,7 @@ impl std::fmt::Display for BlockRefKeyUnparsable {
 /// `u64::from_str` takes a leading `+` and takes leading zeros, and both of those re-render as
 /// something else -- so accepting them would make the parse something other than the renderer's
 /// inverse, on keys that round-trip to a DIFFERENT string. Rejecting them is what lets the
-/// recomposition be exact by construction rather than by a rebuilt string compared per page.
+/// recomposition be exact by construction rather than by a rebuilt string compared per block.
 fn canonical_decimal(text: &str) -> Option<u64> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -2059,20 +2296,20 @@ fn canonical_decimal(text: &str) -> Option<u64> {
 ///
 /// # WHERE IT IS NOT EXACT, AND WHY NOTHING THIS TREE WRITES CAN REACH THERE
 ///
-/// A NON-EMPTY COMPONENT CONTAINING A COLON MAKES THE COMPONENT/OBJECT-KEY BOUNDARY
+/// A NON-EMPTY ELEMENT NAME CONTAINING A COLON MAKES THE ELEMENT NAME/OBJECT-KEY BOUNDARY
 /// UNRECOVERABLE, and that is a property of the format rather than of this parse:
 /// `block_ref_key_from_parts("string", "a:b", None, ..)` and
 /// `block_ref_key_from_parts("string", "a", Some("b:"), ..)` compose the IDENTICAL key.
 /// `what_the_core_index_puts_on_the_wire::the_stored_page_key_is_not_self_delimiting_so_no_parser_can_invert_it`
 /// is the proof and it still stands. This parse resolves the ambiguity one way -- positionally,
-/// reading that key as the object `a:b` with no component.
+/// reading that key as the object `a:b` with no element name.
 ///
-/// NO PAGE KEY THIS TREE WRITES CAN BE AMBIGUOUS, and that is structural rather than measured:
-/// [`crate::engine::state::block_index_written_key`] takes no component parameter and passes a
-/// literal `None`, so the slot is always empty. It is also MEASURED, on 8,000 pages of two key
+/// NO BLOCK KEY THIS TREE WRITES CAN BE AMBIGUOUS, and that is structural rather than measured:
+/// [`crate::engine::state::block_index_written_key`] takes no element name parameter and passes a
+/// literal `None`, so the slot is always empty. It is also MEASURED, on 8,000 blocks of two key
 /// shapes, by
 /// `the_key_a_page_is_filed_under_inverts_exactly::the_renderer_and_the_parse_are_inverse_on_every_page_of_the_shipped_corpus`,
-/// which asserts the component slot empty page by page. An index carrying the ambiguous shape
+/// which asserts the element name slot empty block by block. An index carrying the ambiguous shape
 /// predates `SHARD_INDEX_FORMAT_VERSION` 27 and is refused by `persistence`'s `<` comparison at
 /// every one of `decode_index_bytes`'s production callers before anything acts on it.
 ///
@@ -2081,14 +2318,14 @@ fn canonical_decimal(text: &str) -> Option<u64> {
 /// The eight slots are SLICES of the key taken at the separator offsets, so concatenating them
 /// with the seven separators reproduces the input byte for byte without anything having to check
 /// it -- provided each decimal slot is in the one spelling the renderer writes, which
-/// [`canonical_decimal`] is what enforces. A verification string built per page would cost an
-/// allocation per page on every load to re-establish what the index arithmetic already gives.
+/// [`canonical_decimal`] is what enforces. A verification string built per block would cost an
+/// allocation per block on every load to re-establish what the index arithmetic already gives.
 /// `the_renderer_and_the_parse_are_inverse_on_every_page_of_the_shipped_corpus` drives the
-/// property on 8,000 real pages and
+/// property on 8,000 real blocks and
 /// `a_key_that_does_not_round_trip_is_refused_rather_than_guessed` drives the refusals.
 pub fn block_ref_key_parts(key: &str) -> Result<BlockRefKeyParts<'_>, BlockRefKeyUnparsable> {
     let refuse = |because: &'static str| BlockRefKeyUnparsable { key: key.to_string(), because };
-    // Six fields from the right -- the five numbers and the component slot -- so six separators.
+    // Six fields from the right -- the five numbers and the element name slot -- so six separators.
     let mut cut = key.len();
     let mut at = [0usize; 6];
     for slot in 0..6 {
@@ -2100,7 +2337,7 @@ pub fn block_ref_key_parts(key: &str) -> Result<BlockRefKeyParts<'_>, BlockRefKe
             None => {
                 return Err(refuse(
                     "it holds fewer than seven separators, so it cannot be the eight-slot \
-                     composite the page index is keyed by",
+                     composite the block index is keyed by",
                 ))
             }
         }
@@ -2118,7 +2355,7 @@ pub fn block_ref_key_parts(key: &str) -> Result<BlockRefKeyParts<'_>, BlockRefKe
     Ok(BlockRefKeyParts {
         kind,
         object_key,
-        component: &key[at[5] + 1..at[4]],
+        element_name: &key[at[5] + 1..at[4]],
         block_slab_id: numeric(
             &key[at[4] + 1..at[3]],
             "its slab id slot is not a decimal in the spelling the renderer writes",
@@ -2358,6 +2595,12 @@ pub struct IndexLogGateSummary {
     pub records: usize,
     /// How many of them sit below the floor.
     pub removable_records: usize,
+    /// The on-disk bytes those records occupy. For a sealed piece this is its length scaled by
+    /// the share of its records below the floor, which is exact for a piece wholly below the
+    /// floor and for one wholly above it, and an even-spread estimate for the one the floor
+    /// falls inside. For the piece being written it is the sum of the frames actually decoded.
+    #[serde(default)]
+    pub removable_bytes: u64,
     /// Files the log is in, the one being written included. This is what the gate now costs.
     pub pieces: usize,
     /// How many of those were answered from the NAME alone -- every sealed one.
@@ -2411,17 +2654,80 @@ pub struct IndexLogGcReport {
 
 #[derive(Debug, Clone)]
 pub struct LocalIndexLogStore {
-    inner: Arc<Mutex<IndexLogInner>>,
-    /// One barrier gate per shard log, so appends that arrive while an fsync is in flight ride it
-    /// instead of queueing to take an identical one.
-    flush_gates: Arc<crate::flush_gate::FlushRegistry>,
+    background_flush: Arc<background_flush::BackgroundFlush>,
+    streams: Arc<IndexStreams>,
+    root: Arc<IndexLogRoot>,
+}
+
+#[derive(Debug, Default)]
+struct IndexStreams {
+    // Handles are stable. Release the registry guard before using a writer.
+    handles: std::sync::RwLock<BTreeMap<ShardId, IndexStreamHandle>>,
+}
+
+#[derive(Debug)]
+struct IndexStreamHandle {
+    writer: Arc<Mutex<IndexLogInner>>,
+    counters: Arc<IndexStreamCounters>,
+    flush: Arc<std::sync::OnceLock<Arc<background_flush::StreamFlush>>>,
+}
+
+#[derive(Debug)]
+struct IndexLogRoot {
+    path: PathBuf,
+    created: AtomicBool,
+    create_lock: Mutex<()>,
+    // Streams keep the scratch directory alive through any final flush.
+    _scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
+    pending_records: AtomicUsize,
+    #[cfg(test)]
+    pending_limit: usize,
+}
+
+// Keep the existing store-wide diagnostic totals without sharing a writer lock.
+#[derive(Debug, Default)]
+struct IndexStreamCounters {
+    writes: AtomicU64,
+    reads: AtomicU64,
+    scans: AtomicU64,
+    bytes_written: AtomicU64,
+    bytes_read: AtomicU64,
+    records_read: AtomicU64,
+}
+
+/// One sealed piece as the gate's ledger remembers it: what the piece's NAME says it holds and what
+/// its file measured when it was sealed. `span` is `None` for a file under a sealed name that does
+/// not parse, which the gate counts by size and never by records, exactly as a directory walk does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SealedPieceFact {
+    path: PathBuf,
+    span: Option<IndexSegmentSpan>,
+    bytes: u64,
 }
 
 #[derive(Debug)]
 struct IndexLogInner {
+    shard_id: ShardId,
     root: PathBuf,
-    stats: IndexLogStats,
+    shared_root: Arc<IndexLogRoot>,
+    counters: Arc<IndexStreamCounters>,
+    flush: Arc<std::sync::OnceLock<Arc<background_flush::StreamFlush>>>,
+    file_durability: Option<Arc<IndexFileDurability>>,
+    failed_append: Option<FailedIndexAppend>,
     last_sequence_by_shard: HashMap<ShardId, u64>,
+    // Valid only while the active file still has the path and length recorded below.
+    active_span_by_shard: HashMap<ShardId, ActiveIndexSegment>,
+    // Append-maintained sequence/frame ends, never record payloads.
+    active_gate_records_by_shard: HashMap<ShardId, ActiveIndexGateRecords>,
+    /// Every SEALED piece of each shard, in log order, so the index-GC gate is arithmetic over
+    /// memory instead of a directory listing and a `stat` per piece. Built by one listing the first
+    /// time a shard's gate is asked and updated at the seal and unlink boundaries. A successful
+    /// sweep retains the remaining facts after verifying the inventory and syncing the directory.
+    /// Absent means unknown. One writer store per log directory makes the facts reusable.
+    sealed_ledger_by_shard: HashMap<ShardId, VecDeque<SealedPieceFact>>,
+    catalog_prefix_cursor: Option<catalog_prefix_gc::PrefixCursor>,
+    sealed_catalog_inventory_verified: bool,
+    verified_sealed_bytes: u64,
     /// MANIFEST-CONFORMANCE FOLD: the index-log byte length recorded at the last catalog dump, per
     /// shard. `undumped_len_since_dump` subtracts this from the current on-disk length to get the
     /// undumped gap that drives the threshold-dump cadence. Reset to 0
@@ -2436,22 +2742,6 @@ struct IndexLogInner {
     /// steps forward would release it early. A shard never dumped in this process has no entry,
     /// and no entry means no floor: the first dump after a restart is never delayed.
     last_dumped_at_by_shard: HashMap<ShardId, std::time::Instant>,
-    // Set only by Default: the store owns its minted scratch directory, and the last
-    // clone's drop removes it. Never set for a caller-supplied root.
-    scratch: Option<std::sync::Arc<crate::scratch::ScratchDirGuard>>,
-    /// Whether the log directory is known to exist, so an append need not ask again.
-    ///
-    /// `new` creates it. This records whether that SUCCEEDED, so the one case the per-append
-    /// `create_dir_all` genuinely covered -- a root `new` could not make, whose creation the
-    /// constructor discards because it cannot return an error -- is still retried, once, by the
-    /// first append instead of by every append.
-    ///
-    /// It is never set back to false, and that is deliberate. An append whose directory has
-    /// gone must FAIL, not re-create it: re-creating it turns "someone removed the log
-    /// directory" into "the log quietly began again, empty", which is lost durable state
-    /// wearing the costume of resilience. `an_append_fails_loudly_when_the_log_directory_is_
-    /// removed_underneath_it` is that behaviour, asserted.
-    root_created: bool,
     /// The buffer a delta append encodes its payload into, kept between appends.
     ///
     /// The encode used to start from an empty vector every time and grow it by doubling to the
@@ -2466,6 +2756,14 @@ struct IndexLogInner {
     /// Separate from the one above because the frame is built from the payload, so the two are
     /// alive at the same moment.
     frame_scratch: Vec<u8>,
+    /// This stream's numbered delta records awaiting write, in the order
+    /// they were accepted. Written as one batch per shard by the loop flusher, or by whichever
+    /// call needs the log to be complete first.
+    queued: Vec<PendingDelta>,
+    queued_pending: PendingIndexRecords,
+    /// Batches whose write failed, already encoded, in order. They are written again, whole and
+    /// before anything newer, so a transient error costs a delay and never a hole.
+    stuck: Vec<StuckBatch>,
 }
 
 /// The largest scratch buffer worth keeping between appends.
@@ -2476,6 +2774,79 @@ struct IndexLogInner {
 const MAX_INDEX_ENCODE_SCRATCH_BYTES: usize = 1024 * 1024;
 
 impl IndexLogInner {
+    /// The piece being written was just sealed under `span` at `bytes`: add it to the shard's
+    /// sealed ledger if one is kept. A shard with no ledger yet needs nothing, because the first
+    /// ledger it is given is read from the directory, sealed piece included.
+    ///
+    /// A new piece always has the highest sequence, so appending keeps the ledger in log order.
+    fn note_sealed_piece(&mut self, shard_id: ShardId, span: IndexSegmentSpan, bytes: u64) {
+        if let Some(ledger) = self.sealed_ledger_by_shard.get_mut(&shard_id) {
+            ledger.push_back(SealedPieceFact {
+                path: sealed_index_log_path(&self.root, shard_id, span),
+                span: Some(span),
+                bytes,
+            });
+            if self.sealed_catalog_inventory_verified {
+                self.verified_sealed_bytes = self.verified_sealed_bytes.saturating_add(bytes);
+            }
+        }
+    }
+
+    /// The sealed ledger of a shard, built by one listing if it is not kept yet.
+    fn ensure_sealed_ledger(&mut self, shard_id: ShardId) {
+        if self.sealed_ledger_by_shard.contains_key(&shard_id) {
+            return;
+        }
+        self.sealed_catalog_inventory_verified = false;
+        let active = index_log_path(&self.root, shard_id);
+        let mut facts = VecDeque::new();
+        for path in index_log_segment_paths(&self.root, shard_id) {
+            if path == active {
+                continue;
+            }
+            // A piece unlinked out from under the listing is simply not counted, as in the walk.
+            let Ok(metadata) = path.metadata() else {
+                continue;
+            };
+            facts.push_back(SealedPieceFact {
+                span: sealed_index_log_span(&path, shard_id),
+                path,
+                bytes: metadata.len(),
+            });
+        }
+        self.sealed_ledger_by_shard.insert(shard_id, facts);
+    }
+
+    fn reclaim_sealed_prefix(
+        &mut self,
+        inventory: &IndexGcInventory,
+        covered: impl FnMut(&Path, IndexSegmentSpan) -> bool,
+    ) -> Result<IndexGcRemovedPrefix, IndexLogError> {
+        let shard_id = self.shard_id;
+        let result = inventory.unlink_prefix(covered, |path| fs::remove_file(path), sync_index_gc_parent);
+        if let Some(ledger) = self.sealed_ledger_by_shard.get_mut(&shard_id) {
+            match &result {
+                Ok(removed) if removed.directory_synced
+                    && ledger.len() == inventory.sealed.len()
+                    && ledger.iter().zip(&inventory.sealed).all(|(fact, piece)| {
+                        piece.regular && piece.bytes.is_some_and(|bytes| {
+                            fact.path == piece.path && fact.span == Some(piece.span) && fact.bytes == bytes
+                        })
+                    }) =>
+                {
+                    drop(ledger.drain(..removed.segments));
+                    if self.sealed_catalog_inventory_verified {
+                        self.verified_sealed_bytes = self.verified_sealed_bytes.saturating_sub(removed.bytes);
+                    }
+                }
+                _ => {
+                    self.sealed_ledger_by_shard.remove(&shard_id);
+                }
+            }
+        }
+        result
+    }
+
     /// Make the log directory if `new` could not, and then never ask again.
     ///
     /// `new` already created it, and NOTHING IN THIS TREE REMOVES IT UNDER A LIVE STORE: the
@@ -2487,23 +2858,183 @@ impl IndexLogInner {
     /// `EEXIST` mkdirs in 10,002 at the measured size.
     ///
     /// If the directory IS gone, this no longer puts it back: the append's own `open` fails
-    /// with the directory named in the error. That is the intended direction. See the note on
-    /// `root_created`.
-    fn ensure_root(&mut self) -> Result<(), IndexLogError> {
-        if self.root_created {
+    /// with the directory named in the error. The creation flag is shared by every stream.
+    fn ensure_root(&self) -> Result<(), IndexLogError> {
+        if self.shared_root.created.load(AtomicOrdering::Acquire) {
+            return Ok(());
+        }
+        let _creating = self.shared_root.create_lock.lock().expect("index log root lock poisoned");
+        if self.shared_root.created.load(AtomicOrdering::Relaxed) {
             return Ok(());
         }
         #[cfg(test)]
-        probe::APPEND_ROOT_CREATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        probe::APPEND_ROOT_CREATES.fetch_add(1, AtomicOrdering::Relaxed);
         fs::create_dir_all(&self.root)?;
-        self.root_created = true;
+        self.shared_root.created.store(true, AtomicOrdering::Release);
         Ok(())
     }
 }
 
+#[derive(Debug)]
+struct IndexFileDurability {
+    path: PathBuf,
+    gate: crate::flush_gate::FlushGate,
+    directory_synced: AtomicBool,
+}
+
+impl IndexFileDurability {
+    fn sync_directory(&self) -> std::io::Result<()> {
+        if !self.directory_synced.load(AtomicOrdering::Acquire) {
+            #[cfg(unix)]
+            {
+                let parent = self.path.parent().expect("Index file has a parent directory");
+                let directory = fs::File::open(parent)?;
+                crate::durability_metrics::record_barrier("engine_index_log_append_directory");
+                directory.sync_all()?;
+            }
+            #[cfg(not(unix))]
+            sync_parent_dir(&self.path)?;
+            self.directory_synced.store(true, AtomicOrdering::Release);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct FailedIndexAppend {
+    path: PathBuf,
+    file: fs::File,
+    prefix_end: u64,
+    attempted_end: u64,
+}
+
+impl FailedIndexAppend {
+    fn check_target(&self, max_len: u64) -> std::io::Result<()> {
+        let held = self.file.metadata()?;
+        let named = fs::metadata(&self.path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if held.dev() != named.dev() || held.ino() != named.ino() {
+                return Err(std::io::Error::other("Index rollback file identity changed"));
+            }
+        }
+        if held.len() != named.len() || held.len() < self.prefix_end || held.len() > max_len {
+            return Err(std::io::Error::other("Index rollback length changed"));
+        }
+        Ok(())
+    }
+
+    fn rollback(&self) -> std::io::Result<()> {
+        self.check_target(self.attempted_end)?;
+        #[cfg(test)]
+        if FAIL_INDEX_TAIL_TRUNCATE.with(|fault| fault.replace(false)) {
+            return Err(std::io::Error::other("injected Index tail truncation failure"));
+        }
+        self.file.set_len(self.prefix_end)?;
+        crate::durability_metrics::record_barrier("engine_index_log_tail_rollback");
+        self.file.sync_data()?;
+        self.check_target(self.prefix_end)
+    }
+}
+
+impl IndexLogInner {
+    fn active_durability(&mut self, path: &Path) -> Arc<IndexFileDurability> {
+        if self.file_durability.as_ref().is_some_and(|active| active.path.as_path() != path) {
+            self.file_durability = None;
+        }
+        Arc::clone(self.file_durability.get_or_insert_with(|| Arc::new(IndexFileDurability {
+            path: path.to_path_buf(), gate: Default::default(), directory_synced: AtomicBool::new(false),
+        })))
+    }
+
+    fn invalidate_active_piece(&mut self) {
+        self.file_durability = None;
+        self.active_span_by_shard.remove(&self.shard_id);
+        self.active_gate_records_by_shard.remove(&self.shard_id);
+    }
+
+    fn roll_active_piece(
+        &mut self, path: &Path, length: u64, span: Option<IndexSegmentSpan>,
+    ) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
+        self.check_append_fence()?;
+        let result = roll_index_log_segment_at(&self.root, self.shard_id, path, length, span);
+        if !matches!(&result, Ok(None)) {
+            // A failed parent sync can follow a successful rename. Invalidate
+            // before releasing the writer, including on the error path.
+            self.invalidate_active_piece();
+        }
+        if result.is_err() {
+            self.sealed_ledger_by_shard.remove(&self.shard_id);
+        }
+        result
+    }
+
+    fn check_append_fence(&self) -> Result<(), IndexLogError> {
+        if self.failed_append.is_some() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted,
+                "Index append has an unresolved tail").into());
+        }
+        Ok(())
+    }
+
+    fn repair_failed_append(&mut self) -> Result<(), IndexLogError> {
+        if let Some(failed) = &self.failed_append {
+            #[cfg(unix)]
+            {
+                failed.rollback()?;
+                self.failed_append = None;
+            }
+            #[cfg(not(unix))]
+            {
+                // Immediate rollback is serialized with the original write.
+                // Deferred repair requires verifying the retained file identity.
+                let _ = failed;
+                return self.check_append_fence();
+            }
+        }
+        Ok(())
+    }
+
+    fn write_active_frames(
+        &mut self, path: &Path, base_len: u64, bytes: &[u8], sync_inline: bool,
+    ) -> Result<fs::File, IndexLogError> {
+        self.check_append_fence()?;
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let written = (|| -> std::io::Result<()> {
+            #[cfg(test)]
+            if let Some(cut) = FAIL_PARTIAL_FRAME_WRITE.with(|cell| cell.take()) {
+                file.write_all(&bytes[..cut.min(bytes.len())])?;
+                return Err(std::io::Error::other("injected: the write stopped part-way"));
+            }
+            file.write_all(bytes)?;
+            file.flush()?;
+            if sync_inline {
+                file.sync_data()?;
+                self.active_durability(path).sync_directory()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = written {
+            let failed = FailedIndexAppend {
+                path: path.to_path_buf(), file, prefix_end: base_len,
+                attempted_end: base_len.saturating_add(bytes.len() as u64),
+            };
+            if let Err(rollback) = failed.rollback() {
+                self.failed_append = Some(failed);
+                return Err(std::io::Error::new(rollback.kind(),
+                    format!("Index write failed: {error}; rollback failed: {rollback}")).into());
+            }
+            return Err(error.into());
+        }
+        Ok(file)
+    }
+}
+
+
 fn indexlog_enabled() -> bool {
     // The index-log is the delta served-index's durable per-write delta stream: the
-    // load-time fold reconstructs the served index (at the original page addresses) from
+    // load-time fold reconstructs the served index (at the original block addresses) from
     // these records, so it must be written in ALL builds, not just tests. It is kept
     // bounded by GC-at-compaction, which truncates every delta already folded into the
     // durably-rewritten base snapshot (retain-from-anchor). Always on.
@@ -2525,7 +3056,7 @@ fn indexlog_wal_only_sync() -> bool {
 
 /// MANIFEST-CONFORMANCE FOLD, always on: the slab catalog is folded into the index-log
 /// anchor at a threshold dump, and the per-write slab-manifest file is no longer the catalog's
-/// source of truth (it is reconstructed on load from the durable pages plus the folded anchor).
+/// source of truth (it is reconstructed on load from the durable blocks plus the folded anchor).
 /// `TS_INDEX_CATALOG_FOLD` used to be able to skip all of it. It shipped dark (the flip once
 /// broke proxy tests), then defaulted on once the upsert-delta and single-barrier work landed,
 /// and nothing ever selected the off position again -- the five tests that exercise the fold
@@ -2671,12 +3202,30 @@ impl LocalIndexLogStore {
     /// length" signal for the threshold-dump cadence: the growth of this file since the last
     /// dumped watermark is the undumped-length signal.
     pub fn log_len_bytes(&self, shard_id: ShardId) -> u64 {
-        let inner = self.inner.lock().expect("index log lock poisoned");
+        let stream = self.stream(shard_id);
+        let mut inner = lock_stream_flushed(&stream);
+        if inner.failed_append.is_some() {
+            return 0;
+        }
         // Every piece, not just the one being written. After a roll the active piece is the
         // NEWEST and smallest part of the log, so reporting its length as the log's length makes
         // a log SHRINK as it grows -- and the dump cadence that reads this would stop firing
         // exactly when there is most to dump.
-        index_log_total_bytes(&inner.root, shard_id)
+        //
+        // The sealed pieces come from the ledger (no directory listing, no `stat` per piece once
+        // the shard's ledger is kept) and the piece being written costs one `stat`. Equal to
+        // `index_log_total_bytes`, which the test over the ledger compares it against.
+        inner.ensure_sealed_ledger(shard_id);
+        let sealed = inner
+            .sealed_ledger_by_shard
+            .get(&shard_id)
+            .map(|ledger| ledger.iter().map(|fact| fact.bytes).sum::<u64>())
+            .unwrap_or(0);
+        let active = index_log_path(&inner.root, shard_id)
+            .metadata()
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        sealed.saturating_add(active)
     }
 
     /// Undumped index-log length for a shard: the on-disk byte growth since the last catalog
@@ -2687,7 +3236,8 @@ impl LocalIndexLogStore {
     /// Milliseconds since this shard's last catalog dump, or `None` if it has not dumped in
     /// this process. Feeds `should_dump_index_catalog_now`'s interval check.
     pub fn ms_since_catalog_dump(&self, shard_id: ShardId) -> Option<u64> {
-        let inner = self.inner.lock().expect("index log lock poisoned");
+        let stream = self.stream(shard_id);
+        let inner = lock_stream_flushed(&stream);
         inner
             .last_dumped_at_by_shard
             .get(&shard_id)
@@ -2695,7 +3245,11 @@ impl LocalIndexLogStore {
     }
 
     pub fn undumped_len_since_dump(&self, shard_id: ShardId) -> u64 {
-        let inner = self.inner.lock().expect("index log lock poisoned");
+        let stream = self.stream(shard_id);
+        let inner = lock_stream_flushed(&stream);
+        if inner.failed_append.is_some() {
+            return 0;
+        }
         let current = index_log_total_bytes(&inner.root, shard_id);
         let dumped = inner
             .last_dumped_len_by_shard
@@ -2710,7 +3264,11 @@ impl LocalIndexLogStore {
     /// index + folded anchor are durably written, so the watermark never advances past
     /// non-durable state (restart-during-dump re-dumps rather than skipping).
     pub fn mark_catalog_dumped(&self, shard_id: ShardId) {
-        let mut inner = self.inner.lock().expect("index log lock poisoned");
+        let stream = self.stream(shard_id);
+        let mut inner = lock_stream_flushed(&stream);
+        if inner.failed_append.is_some() {
+            return;
+        }
         let current = index_log_total_bytes(&inner.root, shard_id);
         inner.last_dumped_len_by_shard.insert(shard_id, current);
         // Stamped in the same call as the length, so the two halves of the cadence -- how much
@@ -2739,109 +3297,76 @@ impl LocalIndexLogStore {
     }
 
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        let root = root.into();
-        // The RESULT, not `let _`. This is the store's one directory creation; every append
-        // then trusts it rather than repeating it. Keeping the answer is what lets an append
-        // skip the `mkdir` + `statx` pair while still retrying the one case that mattered.
-        let root_created = fs::create_dir_all(&root).is_ok();
+        Self::with_root(root.into(), None)
+    }
+
+    fn with_root(path: PathBuf, scratch: Option<Arc<crate::scratch::ScratchDirGuard>>) -> Self {
+        let created = fs::create_dir_all(&path).is_ok();
+        let streams = Arc::new(IndexStreams::default());
         Self {
-            inner: Arc::new(Mutex::new(IndexLogInner {
-                root,
-                stats: IndexLogStats::default(),
-                last_sequence_by_shard: HashMap::new(),
-                last_dumped_len_by_shard: HashMap::new(),
-                last_dumped_at_by_shard: HashMap::new(),
-                scratch: None,
-                root_created,
-                encode_scratch: Vec::new(),
-                frame_scratch: Vec::new(),
-            })),
-            flush_gates: Arc::new(crate::flush_gate::FlushRegistry::default()),
+            background_flush: Arc::new(background_flush::BackgroundFlush::new(Arc::clone(&streams))),
+            streams,
+            root: Arc::new(IndexLogRoot {
+                path, created: AtomicBool::new(created), create_lock: Mutex::new(()),
+                _scratch: scratch,
+                pending_records: AtomicUsize::new(0),
+                #[cfg(test)]
+                pending_limit: MAX_PENDING_DELTAS,
+            }),
         }
     }
 
-    /// Append an index record, PARSING the bytes into a value first.
-    ///
-    /// Prefer [`append_index_bytes`](Self::append_index_bytes), which splices the already
-    /// serialized bytes into the record instead. This one parses the whole index into a
-    /// `serde_json::Value` and then re-encodes it, so a multi-megabyte index is walked twice
-    /// more per append -- measured at 2.31 MB for a 2,000-key shard. It remains for callers
-    /// that genuinely need the parsed record back; every engine caller writes an index it has
-    /// just serialized and discards the result, so they all take the splicing path.
-    pub fn append_json(
-        &self,
-        shard_id: ShardId,
-        index_bytes: &[u8],
-    ) -> Result<IndexLogRecord, IndexLogError> {
-        // Bulk backfill: skip the replay-log append entirely (deferred to a
-        // single flush of the served index). Removes the per-record fsync bomb.
-        if bulk_ingest_mode() || !indexlog_enabled() {
-            return Ok(IndexLogRecord {
+    fn stream(&self, shard_id: ShardId) -> Arc<Mutex<IndexLogInner>> {
+        if let Some(writer) = self.streams.handles.read().expect("index stream registry poisoned")
+            .get(&shard_id).map(|handle| Arc::clone(&handle.writer))
+        {
+            return writer;
+        }
+        let mut handles = self.streams.handles.write().expect("index stream registry poisoned");
+        let handle = handles.entry(shard_id).or_insert_with(|| {
+            let counters = Arc::new(IndexStreamCounters::default());
+            let flush = Arc::new(std::sync::OnceLock::new());
+            let writer = Arc::new(Mutex::new(IndexLogInner {
                 shard_id,
-                sequence: 0,
-                index: serde_json::Value::Null,
-            });
+                root: self.root.path.clone(),
+                shared_root: Arc::clone(&self.root),
+                counters: Arc::clone(&counters),
+                flush: Arc::clone(&flush),
+                file_durability: None,
+                failed_append: None,
+                last_sequence_by_shard: HashMap::new(),
+                active_span_by_shard: HashMap::new(),
+                active_gate_records_by_shard: HashMap::new(),
+                sealed_ledger_by_shard: HashMap::new(),
+                catalog_prefix_cursor: None,
+                sealed_catalog_inventory_verified: false,
+                verified_sealed_bytes: 0,
+                last_dumped_len_by_shard: HashMap::new(),
+                last_dumped_at_by_shard: HashMap::new(),
+                encode_scratch: Vec::new(),
+                frame_scratch: Vec::new(),
+                queued: Vec::new(),
+                queued_pending: PendingIndexRecords { root: Arc::clone(&self.root), count: 0 },
+                stuck: Vec::new(),
+            }));
+            IndexStreamHandle { writer, counters, flush }
+        });
+        Arc::clone(&handle.writer)
+    }
+
+    fn aggregate_stats(&self) -> IndexLogStats {
+        let handles: Vec<_> = self.streams.handles.read().expect("index stream registry poisoned")
+            .values().map(|handle| Arc::clone(&handle.counters)).collect();
+        let mut stats = IndexLogStats::default();
+        for counters in handles {
+            stats.writes += counters.writes.load(AtomicOrdering::Relaxed);
+            stats.reads += counters.reads.load(AtomicOrdering::Relaxed);
+            stats.scans += counters.scans.load(AtomicOrdering::Relaxed);
+            stats.bytes_written += counters.bytes_written.load(AtomicOrdering::Relaxed);
+            stats.bytes_read += counters.bytes_read.load(AtomicOrdering::Relaxed);
+            stats.records_read += counters.records_read.load(AtomicOrdering::Relaxed);
         }
-        let mut inner = self.inner.lock().expect("index log lock poisoned");
-        inner.ensure_root()?;
-        let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
-            Some(sequence) => sequence,
-            None => {
-                let sequence = last_sequence_at(&inner.root, shard_id)?;
-                inner.last_sequence_by_shard.insert(shard_id, sequence);
-                sequence
-            }
-        };
-        // Seal the piece being written if this record would take it past the rolling threshold,
-        // so reclaim has whole pieces to unlink instead of a file to rewrite. The check is a
-        // stat; the piece is walked once per ROLL, never once per append -- re-reading the file
-        // to answer "is this piece full" on every write is the cost the write-ahead log had to
-        // take back out.
-        //
-        // AFTER the sequence probe above, not before it. That probe is what trims a tail a crash
-        // left half-written, and only the piece being written is ever trimmed -- so rolling first
-        // would seal the torn bytes into a piece nothing trims again, and the piece's recorded
-        // end would be taken from the last record before them.
-        // ONE probe, for both questions. This resolves which file the shard's log is being
-        // written to and how long it is; the roll needs the length, the open needs the name,
-        // and asking separately is what made the append probe the same path twice per record.
-        let (mut active, active_len) = active_index_log(&inner.root, shard_id);
-        if roll_index_log_segment_at(&inner.root, shard_id, &active, active_len)? {
-            // Re-resolve ONLY here. The seal RENAMES the piece away, and that rename is the one
-            // event that can change which name the next record belongs under -- so the answer is
-            // taken again exactly when it has been invalidated, and never cached past it. A roll
-            // is 1 append in 1,000 at the rolling default, so this costs nothing per record.
-            active = active_index_log(&inner.root, shard_id).0;
-        }
-        let next_sequence = last_sequence.saturating_add(1);
-        let record = IndexLogRecord {
-            shard_id,
-            sequence: next_sequence,
-            index: serde_json::from_slice(index_bytes)?,
-        };
-        // Frame the record with a length + SHA-256 digest (crate::log_framing) so a later
-        // value-preserving bit-flip in this committed line is detected on read.
-        let bytes =
-            crate::log_framing::encode_record(&encode_index_payload(&record, INDEX_LOG_SHAPE_WHOLE)?);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&active)?;
-        file.write_all(&bytes)?;
-        file.flush()?;
-        // Ack-path index-log append. Under the single-barrier default defer this fsync (bytes
-        // still written): the WAL is the durable recovery source and replay rebuilds the
-        // served index, so the replay-log checkpoint need not be crash-durable per write.
-        if !indexlog_wal_only_sync() {
-            file.sync_data()?;
-        }
-        inner.stats.writes += 1;
-        #[cfg(test)]
-        probe::APPENDS_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        inner.stats.bytes_written += bytes.len() as u64;
-        inner.stats.last_sequence = next_sequence;
-        inner.last_sequence_by_shard.insert(shard_id, next_sequence);
-        Ok(record)
+        stats
     }
 
     pub fn append_index_bytes(
@@ -2862,7 +3387,9 @@ impl LocalIndexLogStore {
             "index-log anchor was handed {} bytes that are not a served index in any known format",
             index_bytes.len()
         );
-        let mut inner = self.inner.lock().expect("index log lock poisoned");
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        flush_queued_locked(&mut inner)?;
         inner.ensure_root()?;
         let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
             Some(sequence) => sequence,
@@ -2874,9 +3401,8 @@ impl LocalIndexLogStore {
         };
         // Seal the piece being written if this record would take it past the rolling threshold,
         // so reclaim has whole pieces to unlink instead of a file to rewrite. The check is a
-        // stat; the piece is walked once per ROLL, never once per append -- re-reading the file
-        // to answer "is this piece full" on every write is the cost the write-ahead log had to
-        // take back out.
+        // stat; the piece is walked only when the in-memory span is unavailable, never to
+        // answer "is this piece full" on every write.
         //
         // AFTER the sequence probe above, not before it. That probe is what trims a tail a crash
         // left half-written, and only the piece being written is ever trimmed -- so rolling first
@@ -2886,7 +3412,12 @@ impl LocalIndexLogStore {
         // written to and how long it is; the roll needs the length, the open needs the name,
         // and asking separately is what made the append probe the same path twice per record.
         let (mut active, active_len) = active_index_log(&inner.root, shard_id);
-        if roll_index_log_segment_at(&inner.root, shard_id, &active, active_len)? {
+        let cached_span = active_span_at(&inner, shard_id, &active, active_len);
+        let sealed =
+            inner.roll_active_piece(&active, active_len, cached_span)?;
+        let rolled = sealed.is_some();
+        if let Some(span) = sealed {
+            inner.note_sealed_piece(shard_id, span, active_len);
             // Re-resolve ONLY here. The seal RENAMES the piece away, and that rename is the one
             // event that can change which name the next record belongs under -- so the answer is
             // taken again exactly when it has been invalidated, and never cached past it. A roll
@@ -2905,8 +3436,7 @@ impl LocalIndexLogStore {
         // anchor suites changed nothing -- 77 tests, all still green.
         //
         // The digest keeps what the copy was actually good for: an anchor can still be checked
-        // against the index file it claims to describe. `append_json` still embeds the whole
-        // index for any caller that wants the record to carry it.
+        // against the index file it claims to describe.
         let digest = {
             use sha2::{Digest, Sha256};
             let mut hasher = Sha256::new();
@@ -2924,30 +3454,32 @@ impl LocalIndexLogStore {
             &anchor,
             INDEX_LOG_SHAPE_ANCHOR,
         )?);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&active)?;
-        file.write_all(&bytes)?;
-        file.flush()?;
-        // Ack-path index-log append. Under the single-barrier default defer this fsync (bytes
-        // still written): the WAL is the durable recovery source and replay rebuilds the
-        // served index, so the replay-log checkpoint need not be crash-durable per write.
-        if !indexlog_wal_only_sync() {
-            file.sync_data()?;
-        }
-        inner.stats.writes += 1;
+        // Under the single-barrier default the WAL covers this checkpoint's
+        // deferred sync. The legacy mode waits before publishing the anchor.
+        inner.write_active_frames(
+            &active, if rolled { 0 } else { active_len }, &bytes, !indexlog_wal_only_sync(),
+        )?;
+        inner.counters.writes.fetch_add(1, AtomicOrdering::Relaxed);
         #[cfg(test)]
         probe::APPENDS_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        inner.stats.bytes_written += bytes.len() as u64;
-        inner.stats.last_sequence = next_sequence;
+        inner.counters.bytes_written.fetch_add(bytes.len() as u64, AtomicOrdering::Relaxed);
         inner.last_sequence_by_shard.insert(shard_id, next_sequence);
+        note_active_append(
+            &mut inner,
+            shard_id,
+            &active,
+            if rolled { 0 } else { active_len },
+            bytes.len() as u64,
+            next_sequence,
+            None,
+            false,
+        );
         Ok(next_sequence)
     }
 
-    /// Append one O(delta) served-index record: the page/object items a single write
-    /// touched, optionally carrying a compaction anchor. Unlike `append_json`, this never
-    /// serializes the whole index -- the appended bytes are proportional to the change,
+    /// Append one O(delta) served-index record: the block/object items a single write
+    /// touched, optionally carrying a compaction anchor. Unlike an anchor, this
+    /// does not name the whole index -- the appended bytes are proportional to the change,
     /// which is what turns the per-write served-index persist cost from O(store) into
     /// O(delta). Returns the assigned monotonic sequence.
     ///
@@ -2958,15 +3490,15 @@ impl LocalIndexLogStore {
     /// |---|---|---|
     /// | `engine.rs` single-command ack | `!raft_applying() && !wal_single_barrier()` | **false** |
     /// | `engine/recovery_sweep_compact.rs` expiry flush | `!raft_applying() && !wal_single_barrier()` | **false** |
-    /// | `engine/stream_batch_methods.rs` batch ack | `!raft_applying()` | **true** |
+    /// | `engine/stream_batch_methods.rs` batch ack | `!raft_applying() && !wal_single_barrier()` | **false** |
     /// | `engine/engine_persistence.rs` threshold catalog dump | `true` | **true** |
     ///
     /// `wal_single_barrier()` is `!wal_legacy_recovery()`, which reads `TS_WAL_LEGACY_RECOVERY`,
-    /// off by default -- so the two expressions carrying that term evaluate false, and the raft
+    /// off by default -- so the three expressions carrying that term evaluate false, and the raft
     /// term is what defers them on the apply path instead. The single-command ack therefore
-    /// defers, because the WAL barrier has already committed before this is reached. The BATCH
-    /// ack does not: its expression never had the `wal_single_barrier()` term, so on every
-    /// single-node batch write it takes the barrier. And the dump passes a literal `true`, which
+    /// defers, because recovery uses the WAL rather than this delta. Batch
+    /// acknowledgment now uses the same gate; shared-row batches still await their pending
+    /// WAL commit barrier before returning. The dump passes a literal `true`, which
     /// is the point of a dump -- step 4 of `dump_index_catalog` advances the dumped watermark on
     /// the strength of this record being durable.
     ///
@@ -2978,7 +3510,7 @@ impl LocalIndexLogStore {
     /// reader who checks it finds a literal `true` at the second call site down.
     ///
     /// Two separate errors produced it. "Both callers" was a count taken from a grep: there are
-    /// four, and only two compute the expression quoted. And "no caller passes `true`" read the
+    /// four, and at that time only two computed the expression quoted. And "no caller passes `true`" read the
     /// term `!wal_single_barrier()` as though every call site carried it.
     ///
     /// The caller count here is the COMPILER's, not a grep's. `append_delta`'s `durable`
@@ -2999,7 +3531,7 @@ impl LocalIndexLogStore {
         &self,
         shard_id: ShardId,
         items: Vec<IndexItem>,
-        key_states: Vec<serde_json::Value>,
+        key_states: Vec<KeyState>,
         applied_wal_sequence: Option<u64>,
         meta: Option<MetaItem>,
         upsert: bool,
@@ -3019,6 +3551,93 @@ impl LocalIndexLogStore {
                 meta,
                 upsert,
                 durable,
+                Relocation::default(),
+                None,
+                None,
+            )
+        })
+    }
+
+    /// The catalog is the recovery metadata restatement for a published checkpoint.
+    /// Return a reclaim capability only after this exact append's file barrier.
+    pub(crate) fn append_catalog_for_gc(
+        &self,
+        shard_id: ShardId,
+        meta: MetaItem,
+        captured_through: u64,
+    ) -> Result<(u64, Option<CatalogIndexGc>), IndexLogError> {
+        let anchor = meta.start_wal_sequence;
+        let mut authority = None;
+        let capture = (anchor > 0 && !meta.slabs.is_empty()).then_some((captured_through, &mut authority));
+        let sequence = self.append_delta_inner(
+            shard_id, Vec::new(), Vec::new(), Some(anchor), Some(meta), false, true,
+            Relocation::default(), None, capture,
+        )?;
+        Ok((sequence, authority))
+    }
+
+    /// A detached expiry delta is valid only at its current accepted WAL cut.
+    pub(crate) fn append_expiry_delta(
+        &self, shard_id: ShardId, items: Vec<IndexItem>, key_states: Vec<KeyState>,
+        cut: u64, durable: bool, wal: Option<&crate::wal::LocalWriteAheadLogStore>,
+    ) -> Result<u64, IndexLogError> {
+        crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::IndexLogDelta, || {
+            self.append_delta_inner(
+                shard_id,
+                items,
+                key_states,
+                Some(cut),
+                None,
+                false,
+                durable,
+                Relocation::default(),
+                wal,
+                None,
+            )
+        })
+    }
+
+    /// Append ONE durable relocation record: `to[i]` is where block `from[i]` now lives.
+    ///
+    /// The record carries NO WAL anchor, on purpose. The load fold skips a record whose anchor is at
+    /// or below the base image's as already folded, and a relocation moves blocks without advancing
+    /// any WAL sequence, so an anchored record would be skipped while the base still names the old
+    /// slab. An anchor-less record with content is "reflected by nothing": its piece is sealed under
+    /// the UNREFLECTED name. A checkpoint must fold it before the post-dump sweep can unlink it;
+    /// the replay anchor does not move.
+    ///
+    /// Always `durable` (fsynced before this returns) and always an upsert. The caller must have
+    /// fsynced the blocks `to` names BEFORE calling, so no durable record names bytes that are not on
+    /// disk. Returns the record's sequence, or 0 when nothing was written (bulk ingest or a disabled
+    /// log): a caller must treat 0 as "not durable".
+    pub fn append_relocation(
+        &self,
+        shard_id: ShardId,
+        from: Vec<IndexItem>,
+        to: Vec<IndexItem>,
+        elements: Vec<String>,
+    ) -> Result<u64, IndexLogError> {
+        if from.len() != to.len() || from.len() != elements.len() {
+            return Err(IndexLogError::Encoding(format!(
+                "a relocation record needs one old placement and one element name per new \
+                 placement, got {}, {} and {}",
+                from.len(),
+                to.len(),
+                elements.len()
+            )));
+        }
+        crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::IndexLogDelta, || {
+            self.append_delta_inner(
+                shard_id,
+                to,
+                Vec::new(),
+                None,
+                None,
+                true,
+                true,
+                Relocation { from, elements },
+                None,
+                None,
             )
         })
     }
@@ -3028,16 +3647,30 @@ impl LocalIndexLogStore {
         &self,
         shard_id: ShardId,
         items: Vec<IndexItem>,
-        key_states: Vec<serde_json::Value>,
+        key_states: Vec<KeyState>,
         applied_wal_sequence: Option<u64>,
         meta: Option<MetaItem>,
         upsert: bool,
         durable: bool,
+        relocation: Relocation,
+        expiry_wal: Option<&crate::wal::LocalWriteAheadLogStore>,
+        catalog_gc: Option<(u64, &mut Option<CatalogIndexGc>)>,
     ) -> Result<u64, IndexLogError> {
         if bulk_ingest_mode() || !indexlog_enabled() {
             return Ok(0);
         }
-        let mut inner = self.inner.lock().expect("index log lock poisoned");
+        // NOT `lock_flushed`: this is the writer, and what is already queued stays queued.
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        if let Some(wal) = expiry_wal {
+            // O(1) raw cache probe; ordinary writers reserve WAL order before
+            // taking this Index gate. No WAL mutex is held over Index I/O.
+            if applied_wal_sequence != Some(wal.cached_last_sequence(shard_id)) {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted,
+                    "expiry delta WAL cut changed before Index admission").into());
+            }
+        }
+        inner.repair_failed_append()?;
         inner.ensure_root()?;
         let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
             Some(sequence) => sequence,
@@ -3047,11 +3680,30 @@ impl LocalIndexLogStore {
                 sequence
             }
         };
+        // A record nothing waits on is QUEUED, not written: it is numbered here, under the caller's
+        // locks, and the encode, the frame, the digest and the write happen once for the whole batch
+        // away from them. See `enqueue_delta`.
+        if !durable && index_log_group_write_enabled() {
+            return self.enqueue_delta(
+                &stream,
+                inner,
+                shard_id,
+                last_sequence.saturating_add(1),
+                items,
+                key_states,
+                applied_wal_sequence,
+                meta,
+                upsert,
+                expiry_wal.is_some(),
+            );
+        }
+        // This record is written now, so whatever is still queued goes first and the log stays in
+        // sequence order.
+        flush_queued_locked(&mut inner)?;
         // Seal the piece being written if this record would take it past the rolling threshold,
         // so reclaim has whole pieces to unlink instead of a file to rewrite. The check is a
-        // stat; the piece is walked once per ROLL, never once per append -- re-reading the file
-        // to answer "is this piece full" on every write is the cost the write-ahead log had to
-        // take back out.
+        // stat; the piece is walked only when the in-memory span is unavailable, never to
+        // answer "is this piece full" on every write.
         //
         // AFTER the sequence probe above, not before it. That probe is what trims a tail a crash
         // left half-written, and only the piece being written is ever trimmed -- so rolling first
@@ -3061,7 +3713,12 @@ impl LocalIndexLogStore {
         // written to and how long it is; the roll needs the length, the open needs the name,
         // and asking separately is what made the append probe the same path twice per record.
         let (mut active, active_len) = active_index_log(&inner.root, shard_id);
-        if roll_index_log_segment_at(&inner.root, shard_id, &active, active_len)? {
+        let cached_span = active_span_at(&inner, shard_id, &active, active_len);
+        let sealed =
+            inner.roll_active_piece(&active, active_len, cached_span)?;
+        let rolled = sealed.is_some();
+        if let Some(span) = sealed {
+            inner.note_sealed_piece(shard_id, span, active_len);
             // Re-resolve ONLY here. The seal RENAMES the piece away, and that rename is the one
             // event that can change which name the next record belongs under -- so the answer is
             // taken again exactly when it has been invalidated, and never cached past it. A roll
@@ -3069,47 +3726,19 @@ impl LocalIndexLogStore {
             active = active_index_log(&inner.root, shard_id).0;
         }
         let next_sequence = last_sequence.saturating_add(1);
-        // Do not write what the item already says. Each item carries `object_id` and
-        // `routing_bucket`, and the address it points at repeats both -- 18 bytes of a 142-byte
-        // item. `restore_address_repeats` at the decode site puts them back.
-        let mut items = items;
-        for item in items.iter_mut() {
-            item.strip_block_ref_key_repeat();
-            item.strip_size_repeat();
-            // The address first, because it is stripped against the item's id, and the item's
-            // id is what goes next.
-            item.strip_address_repeats();
-            item.strip_object_id_repeat(shard_id);
-        }
-        // Hoist the object key when every item names the same one, and blank the copies.
-        //
-        // LAST, after the strips above. `strip_block_ref_key_repeat` DERIVES the page handle from
-        // the item's own fields and `object_key` is one of them, so blanking the key first would
-        // derive a different handle and the strip would decline -- costing more than this saves.
-        let shared_object_key = match items.split_first() {
-            Some((first, rest)) if rest.iter().all(|item| item.object_key == first.object_key) => {
-                Some(first.object_key.to_string())
-            }
-            _ => None,
-        };
-        if shared_object_key.is_some() {
-            let blank = empty_object_key();
-            for item in items.iter_mut() {
-                item.object_key = blank.clone();
-            }
-        }
-        let record = IndexDeltaRecord {
+        let mut record = prepare_delta_record(
             shard_id,
-            sequence: next_sequence,
+            next_sequence,
             items,
-            meta,
-            applied_wal_sequence,
             key_states,
+            applied_wal_sequence,
+            meta,
             upsert,
-            shared_object_key,
-        };
+        );
+        record.relocated_from = relocation.from;
+        record.relocated_elements = relocation.elements;
         // Frame the delta record with a length + SHA-256 digest (crate::log_framing) so a
-        // value-preserving bit-flip (e.g. a flipped `deleted` flag or page address) in this
+        // value-preserving bit-flip (e.g. a flipped `deleted` flag or block address) in this
         // committed line is detected on read rather than replayed as truth on recovery.
         // Both buffers are taken off `inner` and put back below, because the framing borrows one
         // while the other is still being read and `inner` is needed either side.
@@ -3126,12 +3755,13 @@ impl LocalIndexLogStore {
         // allocate from nothing: not a correctness bug, but exactly the cost this removes,
         // reappearing after the first transient write error and never going away.
         let written = (|payload: &mut Vec<u8>, bytes: &mut Vec<u8>| -> Result<std::fs::File, IndexLogError> {
-            encode_index_payload_into(&record, INDEX_LOG_SHAPE_DELTA, payload)?;
+            if index_log_protobuf_enabled() {
+                encode_delta_protobuf_into(&record, payload)?;
+            } else {
+                encode_index_payload_into(&record, INDEX_LOG_SHAPE_DELTA, payload)?;
+            }
             crate::log_framing::encode_record_into(payload, bytes);
-            let mut file = OpenOptions::new().create(true).append(true).open(&active)?;
-            file.write_all(bytes)?;
-            file.flush()?;
-            Ok(file)
+            inner.write_active_frames(&active, if rolled { 0 } else { active_len }, bytes, false)
         })(&mut payload, &mut bytes);
         let written_len = bytes.len() as u64;
         // A buffer that grew to hold one enormous record does not keep that capacity for the life
@@ -3144,28 +3774,56 @@ impl LocalIndexLogStore {
         }
         inner.encode_scratch = payload;
         inner.frame_scratch = bytes;
-        let mut file = written?;
-        inner.stats.writes += 1;
+        let file = written?;
+        inner.counters.writes.fetch_add(1, AtomicOrdering::Relaxed);
         #[cfg(test)]
         probe::APPENDS_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        inner.stats.bytes_written += written_len;
-        inner.stats.last_sequence = next_sequence;
+        inner.counters.bytes_written.fetch_add(written_len, AtomicOrdering::Relaxed);
         inner.last_sequence_by_shard.insert(shard_id, next_sequence);
+        note_active_append(
+            &mut inner,
+            shard_id,
+            &active,
+            if rolled { 0 } else { active_len },
+            written_len,
+            next_sequence,
+            record.applied_wal_sequence,
+            delta_record_carries_content_of(&record),
+        );
         // The bytes are in the file and the bookkeeping is done, so claim a barrier and then let
         // the lock go before taking it. Holding the lock across the fsync meant writers could
         // never reach the barrier together, so each paid for one that would have covered all of
         // them.
         let barrier = durable.then(|| {
-            let gate = self.flush_gates.gate((shard_id as u64, 0));
-            let ticket = gate.register_write();
-            (gate, ticket)
+            let active = inner.active_durability(&active);
+            let ticket = active.gate.register_write();
+            (active, ticket)
+        });
+        let catalog_origin = catalog_gc.as_ref().and_then(|(captured_through, _)| {
+            CatalogIndexGc::capture(
+                &self.streams, shard_id, &file, record.applied_wal_sequence?,
+                next_sequence, *captured_through,
+            )
         });
         drop(inner);
-        if let Some((gate, ticket)) = barrier {
-            gate.await_durable(ticket, || {
+        if let Some((active, ticket)) = barrier {
+            #[cfg(test)]
+            if let Some((arrived, resume)) = BEFORE_INDEX_APPEND_BARRIER.with(|slot| slot.borrow_mut().take()) {
+                let _ = arrived.send(());
+                let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+            }
+            active.gate.await_durable(ticket, || {
+                #[cfg(test)]
+                if FAIL_INDEX_APPEND_BARRIER.with(|fault| fault.replace(false)) {
+                    return Err(std::io::Error::other("injected Index append barrier failure"));
+                }
                 crate::durability_metrics::record_barrier("engine_index_log_append");
-                file.sync_data()
+                file.sync_data()?;
+                active.sync_directory()
             })?;
+            if let Some((_, output)) = catalog_gc {
+                *output = catalog_origin;
+            }
         }
         Ok(next_sequence)
     }
@@ -3266,16 +3924,87 @@ impl LocalIndexLogStore {
     /// not read. The watermark is still carried across it from its name, so a hole ON a piece
     /// boundary is still refused; a hole INSIDE a declined piece is not. That is a strictly
     /// smaller concession than the one this project has already made: the post-dump sweep
-    /// UNLINKS a piece on the same predicate ([`drop_reflected_index_segments`]), so a piece
+    /// UNLINKS a piece on the same predicate (the reflected sweep), so a piece
     /// this fold declines to read is a piece reclaim would delete unread.
     pub fn for_each_delta_record_above_anchor(
         &self,
         shard_id: ShardId,
         retain_after_sequence: u64,
         base_anchor: u64,
-        mut take: impl FnMut(IndexDeltaRecord),
+        take: impl FnMut(IndexDeltaRecord),
     ) -> Result<(), IndexLogError> {
-        let inner = self.inner.lock().expect("index log lock poisoned");
+        self.walk_delta_records(shard_id, retain_after_sequence, base_anchor, IndexReadMode::Locked, take)
+            .map(|_| ())
+    }
+
+    pub(crate) fn capture_checkpoint_relocations(
+        &self,
+        shard_id: ShardId,
+        base_anchor: u64,
+        mut take: impl FnMut(IndexDeltaRecord),
+    ) -> Result<CapturedRelocations, IndexLogError> {
+        self.walk_delta_records(shard_id, 0, base_anchor, IndexReadMode::CheckpointCapture, |record| {
+            if is_relocation_record(&record) {
+                take(record);
+            }
+        })
+    }
+
+    pub(crate) fn recover_delta_records(
+        &self,
+        shard_id: ShardId,
+        mut take: impl FnMut(&IndexDeltaRecord),
+    ) -> Result<Option<MetaItem>, IndexLogError> {
+        let mut latest = None;
+        // Catalog metadata can precede the base anchor, so read the retained prefix once.
+        self.walk_delta_records(shard_id, 0, 0, IndexReadMode::CapturedPrefix, |record| {
+            take(&record);
+            if let Some(meta) = record.meta {
+                if !meta.slabs.is_empty() {
+                    latest = Some(meta);
+                }
+            }
+        })?;
+        Ok(latest)
+    }
+
+    fn walk_delta_records(
+        &self,
+        shard_id: ShardId,
+        retain_after_sequence: u64,
+        base_anchor: u64,
+        mode: IndexReadMode,
+        mut take: impl FnMut(IndexDeltaRecord),
+    ) -> Result<CapturedRelocations, IndexLogError> {
+        let capture_relocations = mode != IndexReadMode::Locked;
+        let stream = self.stream(shard_id);
+        let mut inner = if capture_relocations {
+            let mut inner = stream.lock().expect("index log lock poisoned");
+            flush_queued_locked(&mut inner)?;
+            inner
+        } else {
+            let inner = lock_stream_flushed(&stream);
+            inner.check_append_fence()?;
+            inner
+        };
+        let through_sequence = if mode == IndexReadMode::CheckpointCapture {
+            match inner.last_sequence_by_shard.get(&shard_id) {
+                Some(sequence) => *sequence,
+                None => last_sequence_at(&inner.root, shard_id)?,
+            }
+        } else if mode == IndexReadMode::CapturedPrefix {
+            // Restore owns the byte prefix, not a GC certificate. Discovering the last
+            // sequence here would read a cold active piece twice before replay can begin.
+            u64::MAX
+        } else {
+            0
+        };
+        let mut captured = CapturedRelocations {
+            store: std::sync::Arc::as_ptr(&self.streams) as usize,
+            shard_id,
+            through_sequence,
+            pieces: Vec::new(),
+        };
         // Every piece of the log, oldest first. A log that has never rolled is one file, and this
         // is then the single path this fold has always read.
         //
@@ -3283,10 +4012,18 @@ impl LocalIndexLogStore {
         // below is what refuses a holed delta stream, and per-piece it would stop seeing a hole
         // that falls on a boundary -- which is the only new place a hole can appear.
         let mut last_sequence = 0_u64;
-        // ONE tally for the whole fold, borrowed by each piece's handle in turn and published
-        // when the fold returns. This is the reader #1936 named and did not fix.
+        let paths = index_log_segment_paths(&inner.root, shard_id);
+        // Retain the mutable piece before yielding. Sealed pieces can be opened one at a time;
+        // a missing sealed piece aborts capture instead of certifying an incomplete prefix.
         let mut tally = IndexLogReadTally::start();
-        for path in index_log_segment_paths(&inner.root, shard_id) {
+        let mut active_tally = IndexLogReadTally::start();
+        let active_path = if capture_relocations { paths.last().cloned() } else { None };
+        let mut active_capture = if let Some(path) = active_path.as_ref().filter(|path| path.exists()) {
+            let file = open_index_log_read(path, &mut active_tally)?;
+            let identity = CapturedPieceIdentity::of(&file.metadata()?)?;
+            Some((file, identity))
+        } else { None };
+        for path in paths {
             // From the NAME, before the `exists` probe and before the open, so a declined piece
             // costs neither. `sealed_index_log_span` parses the path string and touches no
             // filesystem, and the enumeration handed the path over already.
@@ -3307,16 +4044,27 @@ impl LocalIndexLogStore {
                     continue;
                 }
             }
-            if !path.exists() {
-                continue;
-            }
-            let mut reader = BufReader::new(open_index_log_read(&path, &mut tally)?);
+            let (file, identity) = if active_path.as_ref() == Some(&path) {
+                let Some((file, identity)) = active_capture.take() else { continue };
+                (file, Some(identity))
+            } else {
+                if !capture_relocations && !path.exists() { continue; }
+                let file = open_index_log_read(&path, &mut tally)?;
+                let identity = if capture_relocations {
+                    Some(CapturedPieceIdentity::of(&file.metadata()?)?)
+                } else { None };
+                (file, identity)
+            };
+            let prefix_bytes = identity.as_ref().map_or(u64::MAX, |identity| identity.len);
+            let mut reader = BufReader::new(file.take(prefix_bytes));
+            let mut reflection = PieceReflection::default();
+            // The open handle owns a fixed prefix. Decode and model folding need no append lock.
+            let held_log = if capture_relocations { drop(inner); None } else { Some(inner) };
             // Read by FRAME, not by line. A record's payload may be binary, and a binary payload
             // may contain 0x0A -- a reader splitting on newlines would cut such a record in half
             // and, being `lines()`, would also demand it be valid UTF-8. `read_frame` takes the
             // length the frame declares instead, and reads text-framed and legacy unframed
-            // records unchanged, so one loop reads every shape the log has ever held. Streaming
-            // rather than reading the file whole keeps memory bounded by the largest record.
+            // records unchanged. Streaming keeps memory bounded by the largest record.
             while let Some((_, payload)) = crate::log_framing::read_frame(&mut reader)? {
                 // Before the `continue` below, not after it: a frame this walk passes over is
                 // still a frame this walk read off the disk, and that is what the probe counts.
@@ -3336,10 +4084,20 @@ impl LocalIndexLogStore {
                 // unrecognised shape, a truncated container -- goes to the decoder and is
                 // reported, because a sweep that quietly skips what it cannot read is how
                 // committed corruption becomes silent data loss.
-                if index_payload_shape(payload) == Some(INDEX_LOG_SHAPE_WHOLE) {
+                if payload_says_it_is_not_a_delta(payload) {
                     continue;
                 }
                 let mut record: IndexDeltaRecord = decode_index_payload(payload)?;
+                if capture_relocations {
+                    if record.sequence > through_sequence {
+                        return Err(IndexLogError::Corruption(
+                            "index-log record exceeds the checkpoint capture sequence".into(),
+                        ));
+                    }
+                    if mode == IndexReadMode::CheckpointCapture {
+                        reflection.observe(&record);
+                    }
+                }
                 // Put back what the writer left out because the item already stated it. A record
                 // written before that stripping carries both already, and this leaves those
                 // alone. The hoisted key FIRST: everything below derives from the item's own
@@ -3352,9 +4110,25 @@ impl LocalIndexLogStore {
                         item.object_key = shared.clone();
                     }
                 }
+                let mut previous_object_id: Option<(String, std::sync::Arc<str>, u64)> = None;
                 for item in record.items.iter_mut() {
                     // The item's id first: the address is restored FROM it.
-                    item.restore_object_id_repeat(record.shard_id);
+                    let derived = match previous_object_id.as_ref() {
+                        Some((model_id, object_key, object_id))
+                            if model_id == &item.model_id && object_key == &item.object_key => {
+                                *object_id
+                            }
+                        _ => {
+                            let object_id = item.derived_object_id(record.shard_id);
+                            previous_object_id = Some((
+                                item.model_id.clone(),
+                                item.object_key.clone(),
+                                object_id,
+                            ));
+                            object_id
+                        }
+                    };
+                    item.restore_object_id_repeat_with_derived(derived);
                     item.restore_address_repeats();
                     item.restore_block_ref_key_repeat();
                     item.restore_size_repeat();
@@ -3388,8 +4162,32 @@ impl LocalIndexLogStore {
                     take(record);
                 }
             }
+            if let Some(identity) = identity {
+                let after = CapturedPieceIdentity::of(&reader.get_ref().get_ref().metadata()?)?;
+                let span = sealed_index_log_span(&path, shard_id);
+                let unchanged = if span.is_some() { identity == after }
+                    else { identity.permits_append(&after) };
+                if !unchanged {
+                    return Err(IndexLogError::Corruption(
+                        "index-log piece changed during checkpoint capture".into(),
+                    ));
+                }
+                if let Some(span) = span.filter(|_| mode == IndexReadMode::CheckpointCapture) {
+                    captured.pieces.push(CapturedRelocationPiece {
+                        path,
+                        span,
+                        identity,
+                        reflection,
+                    });
+                }
+            }
+            inner = match held_log {
+                Some(inner) => inner,
+                None => stream.lock().expect("index log lock poisoned"),
+            };
         }
-        Ok(())
+        drop(inner);
+        Ok(captured)
     }
 
     /// Raw bytes of the log at `offset`.
@@ -3403,7 +4201,9 @@ impl LocalIndexLogStore {
         offset: u64,
         size: u64,
     ) -> Result<Vec<u8>, IndexLogError> {
-        let mut inner = self.inner.lock().expect("index log lock poisoned");
+        let stream = self.stream(shard_id);
+        let inner = lock_stream_flushed(&stream);
+        inner.check_append_fence()?;
         let mut bytes: Vec<u8> = Vec::new();
         let mut at = 0_u64;
         let mut tally = IndexLogReadTally::start();
@@ -3428,8 +4228,8 @@ impl LocalIndexLogStore {
             file.take(want).read_to_end(&mut bytes)?;
             at = at.saturating_add(length);
         }
-        inner.stats.reads += 1;
-        inner.stats.bytes_read += bytes.len() as u64;
+        inner.counters.reads.fetch_add(1, AtomicOrdering::Relaxed);
+        inner.counters.bytes_read.fetch_add(bytes.len() as u64, AtomicOrdering::Relaxed);
         Ok(bytes)
     }
 
@@ -3488,13 +4288,15 @@ impl LocalIndexLogStore {
         max_bytes: u64,
         mut take: impl FnMut(u64, Vec<u8>) -> T,
     ) -> Result<(Vec<T>, bool), IndexLogError> {
-        let mut inner = self.inner.lock().expect("index log lock poisoned");
+        let stream = self.stream(shard_id);
+        let inner = lock_stream_flushed(&stream);
+        inner.check_append_fence()?;
         let segments = index_log_segment_paths(&inner.root, shard_id)
             .into_iter()
             .filter(|path| path.exists())
             .collect::<Vec<_>>();
         if segments.is_empty() {
-            inner.stats.scans += 1;
+            inner.counters.scans.fetch_add(1, AtomicOrdering::Relaxed);
             return Ok((Vec::new(), false));
         }
         let _ = last_sequence_at(&inner.root, shard_id)?;
@@ -3541,9 +4343,9 @@ impl LocalIndexLogStore {
                 total += read;
             }
         }
-        inner.stats.scans += 1;
-        inner.stats.bytes_read += total;
-        inner.stats.records_read += records.len() as u64;
+        inner.counters.scans.fetch_add(1, AtomicOrdering::Relaxed);
+        inner.counters.bytes_read.fetch_add(total, AtomicOrdering::Relaxed);
+        inner.counters.records_read.fetch_add(records.len() as u64, AtomicOrdering::Relaxed);
         Ok((records, truncated))
     }
 
@@ -3551,7 +4353,7 @@ impl LocalIndexLogStore {
     ///
     /// The gate wants three numbers -- the log's size, how many records it holds, and how many of
     /// them sit below a retain floor -- and used to get the last two by scanning the whole log and
-    /// decoding every record. That is the cost `drop_covered_index_segments` stopped paying: a
+    /// decoding every record. That is the cost sealed prefix reclaim stopped paying: a
     /// sealed piece's name already carries `start`, `end` and its highest WAL anchor, so
     ///
     /// - the piece holds `end - start` records, because sequences are assigned `last + 1` with no
@@ -3581,7 +4383,131 @@ impl LocalIndexLogStore {
         shard_id: ShardId,
         retain_from_sequence: u64,
     ) -> IndexLogGateSummary {
-        let mut inner = self.inner.lock().expect("index log lock poisoned");
+        let stream = self.stream(shard_id);
+        let mut inner = lock_stream_flushed(&stream);
+        if inner.failed_append.is_some() {
+            return IndexLogGateSummary { shard_id, retain_from_sequence, ..Default::default() };
+        }
+        let active = index_log_path(&inner.root, shard_id);
+        inner.ensure_sealed_ledger(shard_id);
+        let mut summary = IndexLogGateSummary {
+            shard_id,
+            retain_from_sequence,
+            ..IndexLogGateSummary::default()
+        };
+        // The sealed pieces from the ledger: no directory listing and no `stat` per piece once the
+        // shard's ledger is kept. The arithmetic is the walk's own (`add_sealed_piece`).
+        if let Some(ledger) = inner.sealed_ledger_by_shard.get(&shard_id) {
+            for fact in ledger {
+                summary.pieces += 1;
+                summary.bytes = summary.bytes.saturating_add(fact.bytes);
+                if let Some(span) = fact.span {
+                    add_sealed_piece(&mut summary, span, fact.bytes, retain_from_sequence);
+                }
+            }
+        }
+        // The piece being written: one `stat`, then the append-maintained record boundaries when they
+        // still describe the file, or one walk of the piece (at most the rolling threshold).
+        if let Ok(metadata) = active.metadata() {
+            summary.pieces += 1;
+            summary.bytes = summary.bytes.saturating_add(metadata.len());
+            let mut tally = IndexLogReadTally::start();
+            let cached = inner
+                .active_gate_records_by_shard
+                .get(&shard_id)
+                .filter(|cached| cached.path == active && cached.len == metadata.len())
+                .map(|cached| {
+                    let removable = cached
+                        .records
+                        .partition_point(|(sequence, _)| *sequence < retain_from_sequence);
+                    let removable_bytes = if removable > 0 {
+                        cached.records[removable - 1].1
+                    } else {
+                        0
+                    };
+                    (cached.records.len(), removable, removable_bytes)
+                });
+            if let Some((held, removable, removable_bytes)) = cached {
+                summary.records = summary.records.saturating_add(held);
+                summary.removable_records = summary.removable_records.saturating_add(removable);
+                summary.removable_bytes = summary.removable_bytes.saturating_add(removable_bytes);
+            } else {
+                inner.active_gate_records_by_shard.remove(&shard_id);
+                if let Ok(file) = open_index_log_read(&active, &mut tally) {
+                    let mut reader = BufReader::new(file);
+                    let mut gate_records = Vec::new();
+                    let mut cacheable = true;
+                    let mut consumed = 0_u64;
+                    loop {
+                        let (frame_bytes, payload) = match crate::log_framing::read_frame(&mut reader) {
+                            Ok(Some(frame)) => frame,
+                            Ok(None) => break,
+                            Err(_) => {
+                                cacheable = false;
+                                break;
+                            }
+                        };
+                        consumed = consumed.saturating_add(frame_bytes as u64);
+                        summary.bytes_decoded = summary.bytes_decoded.saturating_add(frame_bytes as u64);
+                        if payload.iter().all(|byte| byte.is_ascii_whitespace()) {
+                            cacheable = false;
+                            continue;
+                        }
+                        summary.records_decoded += 1;
+                        summary.records += 1;
+                        // Only the HEAD of the record: two shapes share this log and both carry a
+                        // sequence. A record that will not decode is COUNTED but not called
+                        // removable, so it can only ever decline a round, never fire one.
+                        if let Ok(head) = decode_index_payload::<IndexRecordHead>(&payload) {
+                            if head.sequence < retain_from_sequence {
+                                summary.removable_records += 1;
+                                summary.removable_bytes =
+                                    summary.removable_bytes.saturating_add(frame_bytes as u64);
+                            }
+                            if cacheable {
+                                if gate_records.len() < MAX_ACTIVE_GATE_RECORDS
+                                    && gate_records.last().is_none_or(|(sequence, _)| *sequence < head.sequence)
+                                {
+                                    gate_records.push((head.sequence, consumed));
+                                } else {
+                                    cacheable = false;
+                                    gate_records.clear();
+                                }
+                            }
+                        } else {
+                            cacheable = false;
+                            gate_records.clear();
+                        }
+                    }
+                    if cacheable && consumed == metadata.len() {
+                        inner.active_gate_records_by_shard.insert(shard_id, ActiveIndexGateRecords {
+                            path: active.clone(),
+                            len: consumed,
+                            records: gate_records,
+                        });
+                    }
+                }
+            }
+        }
+        inner.counters.scans.fetch_add(1, AtomicOrdering::Relaxed);
+        inner.counters.bytes_read.fetch_add(summary.bytes_decoded, AtomicOrdering::Relaxed);
+        inner.counters.records_read.fetch_add(summary.records_decoded as u64, AtomicOrdering::Relaxed);
+        summary
+    }
+
+    /// The walking gate this one replaced: a directory listing and a `stat` per piece. Kept for the
+    /// test that compares the ledger-backed answer against it through every change to the log.
+    #[cfg(test)]
+    pub fn gate_summary_walked(
+        &self,
+        shard_id: ShardId,
+        retain_from_sequence: u64,
+    ) -> IndexLogGateSummary {
+        let stream = self.stream(shard_id);
+        let mut inner = lock_stream_flushed(&stream);
+        if inner.failed_append.is_some() {
+            return IndexLogGateSummary { shard_id, retain_from_sequence, ..Default::default() };
+        }
         let root = inner.root.clone();
         let active = index_log_path(&root, shard_id);
         let mut summary = IndexLogGateSummary {
@@ -3610,18 +4536,52 @@ impl LocalIndexLogStore {
                 summary.removable_records = summary
                     .removable_records
                     .saturating_add(removable as usize);
+                if held > 0 {
+                    let share = (metadata.len() as u128).saturating_mul(removable as u128)
+                        / held as u128;
+                    summary.removable_bytes = summary
+                        .removable_bytes
+                        .saturating_add(u64::try_from(share).unwrap_or(u64::MAX));
+                }
                 continue;
             }
+            if let Some(cached) = inner.active_gate_records_by_shard.get(&shard_id)
+                .filter(|cached| cached.path == path && cached.len == metadata.len())
+            {
+                let removable = cached.records.partition_point(|(sequence, _)| {
+                    *sequence < retain_from_sequence
+                });
+                summary.records = summary.records.saturating_add(cached.records.len());
+                summary.removable_records = summary.removable_records.saturating_add(removable);
+                if removable > 0 {
+                    summary.removable_bytes = summary.removable_bytes
+                        .saturating_add(cached.records[removable - 1].1);
+                }
+                continue;
+            }
+            inner.active_gate_records_by_shard.remove(&shard_id);
             let Ok(file) = open_index_log_read(&path, &mut tally) else {
                 continue;
             };
             let mut reader = BufReader::new(file);
+            let mut gate_records = Vec::new();
+            let mut cacheable = true;
+            let mut consumed = 0_u64;
             // By FRAME, not by newline, for the reason every other walk of this log gives: a
             // binary payload may contain the delimiter a newline scan would stop at.
-            while let Ok(Some((frame_bytes, payload))) = crate::log_framing::read_frame(&mut reader)
-            {
+            loop {
+                let (frame_bytes, payload) = match crate::log_framing::read_frame(&mut reader) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(_) => {
+                        cacheable = false;
+                        break;
+                    }
+                };
+                consumed = consumed.saturating_add(frame_bytes as u64);
                 summary.bytes_decoded = summary.bytes_decoded.saturating_add(frame_bytes as u64);
                 if payload.iter().all(|byte| byte.is_ascii_whitespace()) {
+                    cacheable = false;
                     continue;
                 }
                 summary.records_decoded += 1;
@@ -3633,19 +4593,42 @@ impl LocalIndexLogStore {
                 if let Ok(head) = decode_index_payload::<IndexRecordHead>(&payload) {
                     if head.sequence < retain_from_sequence {
                         summary.removable_records += 1;
+                        summary.removable_bytes =
+                            summary.removable_bytes.saturating_add(frame_bytes as u64);
                     }
+                    if cacheable {
+                        if gate_records.len() < MAX_ACTIVE_GATE_RECORDS
+                            && gate_records.last().is_none_or(|(sequence, _)| *sequence < head.sequence)
+                        {
+                            gate_records.push((head.sequence, consumed));
+                        } else {
+                            cacheable = false;
+                            gate_records.clear();
+                        }
+                    }
+                } else {
+                    cacheable = false;
+                    gate_records.clear();
                 }
             }
+            if cacheable && consumed == metadata.len() {
+                inner.active_gate_records_by_shard.insert(shard_id, ActiveIndexGateRecords {
+                    path,
+                    len: consumed,
+                    records: gate_records,
+                });
+            }
         }
-        inner.stats.scans += 1;
-        inner.stats.bytes_read += summary.bytes_decoded;
-        inner.stats.records_read += summary.records_decoded as u64;
+        inner.counters.scans.fetch_add(1, AtomicOrdering::Relaxed);
+        inner.counters.bytes_read.fetch_add(summary.bytes_decoded, AtomicOrdering::Relaxed);
+        inner.counters.records_read.fetch_add(summary.records_decoded as u64, AtomicOrdering::Relaxed);
         summary
     }
 
     /// How many files this shard's log is in, the one being written included.
     pub fn piece_count(&self, shard_id: ShardId) -> usize {
-        let inner = self.inner.lock().expect("index log lock poisoned");
+        let stream = self.stream(shard_id);
+        let inner = lock_stream_flushed(&stream);
         index_log_segment_paths(&inner.root, shard_id)
             .into_iter()
             .filter(|path| path.exists())
@@ -3678,38 +4661,37 @@ impl LocalIndexLogStore {
         #[cfg(test)]
         probe::SWEEP_ENTRIES_BUDGETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Taken here and held to the end of the function -- past the walk, past the rewrite,
-        // past the barrier and the rename. It is the same lock `append_json` takes, so for as
+        // past the barrier and the rename. It is the same lock `append_index_bytes` takes, so for as
         // long as a sweep runs the shard's index log accepts no record. What bounds that hold is
         // therefore what bounds the sweep, and `max_entries_per_round` is not it: see the note
         // on the parameter above.
-        let inner = self.inner.lock().expect("index log lock poisoned");
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        flush_queued_locked(&mut inner)?;
         // AFTER the guard, so it drops BEFORE it: the release reading is taken while the lock is
         // still held. `a_sweep_holds_the_lock_every_append_needs` reads the two.
         #[cfg(test)]
         let _lock_span = probe::SweepLockSpan::new();
         fs::create_dir_all(&inner.root)?;
         let root = inner.root.clone();
-        let path = index_log_path(&root, shard_id);
-        if !index_log_segment_paths(&root, shard_id)
-            .iter()
-            .any(|piece| piece.exists())
-        {
+        // Capture sealed names and sizes once under the stream writer. Use the same
+        // inventory for unlink and reporting. Only the active file can change below.
+        let inventory = IndexGcInventory::capture(&root, shard_id);
+        let Some(bytes_before) = inventory.bytes_before() else {
+            inner.sealed_ledger_by_shard.remove(&shard_id);
             return Ok(IndexLogGcReport {
                 shard_id,
                 retain_from_sequence,
                 max_entries_per_round,
                 ..IndexLogGcReport::default()
             });
-        }
+        };
+        let path = &inventory.active;
+        let IndexGcRemovedPrefix {
+            segments: dropped_segments, bytes: dropped_segment_bytes, records: dropped_records, ..
+        } = inner.reclaim_sealed_prefix(&inventory, |_, span| span.end <= retain_from_sequence)?;
 
-        let bytes_before = index_log_total_bytes(&root, shard_id);
-        // Whole earlier pieces first. A piece whose sequences all sit below the floor is unlinked
-        // without being opened, so what it HELD costs nothing -- which is the point: this round
-        // used to pay for every record it kept.
-        let (dropped_segments, dropped_segment_bytes, dropped_records) =
-            drop_covered_index_segments(&root, shard_id, retain_from_sequence)?;
-
-        let _ = last_sequence_at(&root, shard_id)?;
+        repair_index_gc_active_tail(&inner, shard_id, path)?;
         let mut records_before = 0usize;
         let mut removed_this_round = 0usize;
         let mut removable_records_before_budget = 0usize;
@@ -3718,7 +4700,7 @@ impl LocalIndexLogStore {
         if path.exists() {
             let mut tally = IndexLogReadTally::start();
             // By frame, not by line: see the fold path above.
-            let mut reader = BufReader::new(open_index_log_read(&path, &mut tally)?);
+            let mut reader = BufReader::new(open_index_log_read(path, &mut tally)?);
             while let Some((frame_bytes, payload)) = crate::log_framing::read_frame(&mut reader)? {
                 if payload.iter().all(|byte| byte.is_ascii_whitespace()) {
                     continue;
@@ -3770,10 +4752,11 @@ impl LocalIndexLogStore {
                 crate::durability_metrics::record_barrier("engine_index_log_gc");
                 temp.sync_all()?;
             }
-            fs::rename(&temp_path, &path)?;
-            sync_parent_dir(&path)?;
+            fs::rename(&temp_path, path)?;
+            inner.invalidate_active_piece();
+            sync_parent_dir(path)?;
         }
-        let bytes_after = index_log_total_bytes(&root, shard_id);
+        let bytes_after = inventory.bytes_after(dropped_segment_bytes);
         let removed_from_active = records_before.saturating_sub(retained.len());
         Ok(IndexLogGcReport {
             shard_id,
@@ -3836,36 +4819,73 @@ impl LocalIndexLogStore {
         meta_sequence: u64,
         min_reclaimable_bytes: u64,
     ) -> Result<IndexLogGcReport, IndexLogError> {
+        self.gc_reflected_checkpoint(shard_id, wal_anchor, meta_sequence, min_reclaimable_bytes, None)
+    }
+
+    pub(crate) fn gc_reflected_after_relocations(
+        &self,
+        shard_id: ShardId,
+        wal_anchor: u64,
+        meta_sequence: u64,
+        min_reclaimable_bytes: u64,
+        captured: &CapturedRelocations,
+    ) -> Result<IndexLogGcReport, IndexLogError> {
+        if captured.shard_id != shard_id
+            || captured.store != std::sync::Arc::as_ptr(&self.streams) as usize
+        {
+            return Err(IndexLogError::Encoding("relocation capture belongs to another log".into()));
+        }
+        self.gc_reflected_checkpoint(
+            shard_id, wal_anchor, meta_sequence, min_reclaimable_bytes, Some(captured),
+        )
+    }
+
+    fn gc_reflected_checkpoint(
+        &self,
+        shard_id: ShardId,
+        wal_anchor: u64,
+        meta_sequence: u64,
+        min_reclaimable_bytes: u64,
+        relocations: Option<&CapturedRelocations>,
+    ) -> Result<IndexLogGcReport, IndexLogError> {
+        let reclaim_before = relocations.map_or(meta_sequence, |capture| {
+            meta_sequence.min(capture.through_sequence.saturating_add(1))
+        });
         #[cfg(test)]
         probe::SWEEP_ENTRIES_POST_DUMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Held to the end of the function, exactly as the budgeted sweep holds it, and for the
-        // same reason: this is the lock `append_json` takes.
-        let inner = self.inner.lock().expect("index log lock poisoned");
+        // same reason: this is the lock `append_index_bytes` takes.
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        flush_queued_locked(&mut inner)?;
         #[cfg(test)]
         let _lock_span = probe::SweepLockSpan::new();
         fs::create_dir_all(&inner.root)?;
         let root = inner.root.clone();
-        let path = index_log_path(&root, shard_id);
-        if !index_log_segment_paths(&root, shard_id)
-            .iter()
-            .any(|piece| piece.exists())
-        {
+        // Capture sealed names and sizes once under the stream writer. Use the same
+        // inventory for unlink and reporting. Only the active file can change below.
+        let inventory = IndexGcInventory::capture(&root, shard_id);
+        let Some(bytes_before) = inventory.bytes_before() else {
+            inner.sealed_ledger_by_shard.remove(&shard_id);
             return Ok(IndexLogGcReport {
                 shard_id,
                 retain_from_sequence: meta_sequence,
                 ..IndexLogGcReport::default()
             });
-        }
+        };
+        let path = &inventory.active;
+        // A sealed piece can go below the position bound only if the checkpoint or
+        // its captured relocations also cover the records it holds.
+        let IndexGcRemovedPrefix {
+            segments: dropped_segments, bytes: dropped_segment_bytes, records: dropped_records, ..
+        } = inner.reclaim_sealed_prefix(&inventory, |piece, span| {
+            span.end <= reclaim_before && (
+                (span.max_applied_wal != INDEX_SEGMENT_UNREFLECTED && span.max_applied_wal <= wal_anchor)
+                    || relocations.is_some_and(|capture| capture.reflects_piece(piece, span, wal_anchor))
+            )
+        })?;
 
-        let bytes_before = index_log_total_bytes(&root, shard_id);
-        // Whole earlier pieces first, and unconditionally: the threshold below exists to decline
-        // a REWRITE that copies almost everything to reclaim almost nothing, and an unlink copies
-        // nothing at all. A piece only goes when its name says every record in it is both below
-        // the position bound and reflected by the base the dump wrote.
-        let (dropped_segments, dropped_segment_bytes, dropped_records) =
-            drop_reflected_index_segments(&root, shard_id, wal_anchor, meta_sequence)?;
-
-        let _ = last_sequence_at(&root, shard_id)?;
+        repair_index_gc_active_tail(&inner, shard_id, path)?;
         let mut records_before = 0usize;
         let mut retained = Vec::new();
         // `read_frame` hands back how many bytes the record OCCUPIED, which this loop used to
@@ -3875,7 +4895,7 @@ impl LocalIndexLogStore {
         if path.exists() {
             let mut tally = IndexLogReadTally::start();
             // By frame, not by line: see the fold path above.
-            let mut reader = BufReader::new(open_index_log_read(&path, &mut tally)?);
+            let mut reader = BufReader::new(open_index_log_read(path, &mut tally)?);
             while let Some((frame_bytes, payload)) = crate::log_framing::read_frame(&mut reader)? {
                 if payload.iter().all(|byte| byte.is_ascii_whitespace()) {
                     continue;
@@ -3902,9 +4922,17 @@ impl LocalIndexLogStore {
                 // second decode only for an anchor-less record, which is the rare one.
                 let reflected = match probe.applied_wal_sequence {
                     Some(anchor) => anchor <= wal_anchor,
-                    None => !delta_record_carries_content(&payload)?,
+                    None if payload_says_it_is_not_a_delta(&payload) => true,
+                    None => {
+                        let record: IndexDeltaRecord = decode_index_payload(&payload)?;
+                        !delta_record_carries_content_of(&record)
+                            || relocations.is_some_and(|capture| {
+                                record.sequence <= capture.through_sequence
+                                    && is_relocation_record(&record)
+                            })
+                    }
                 };
-                if probe.sequence >= meta_sequence || !reflected {
+                if probe.sequence >= reclaim_before || !reflected {
                     retained.push(payload);
                 } else {
                     reclaimable_bytes = reclaimable_bytes.saturating_add(frame_bytes as u64);
@@ -3920,7 +4948,7 @@ impl LocalIndexLogStore {
         // read, a full write and an fsync, and the post-dump sweep runs on every dump.
         let removable = records_before.saturating_sub(retained.len());
         if removable == 0 || reclaimable_bytes < min_reclaimable_bytes {
-            let bytes_after = index_log_total_bytes(&root, shard_id);
+            let bytes_after = inventory.bytes_after(dropped_segment_bytes);
             return Ok(IndexLogGcReport {
                 shard_id,
                 retain_from_sequence: meta_sequence,
@@ -3956,9 +4984,10 @@ impl LocalIndexLogStore {
             crate::durability_metrics::record_barrier("engine_index_log_gc");
             temp.sync_all()?;
         }
-        fs::rename(&temp_path, &path)?;
-        sync_parent_dir(&path)?;
-        let bytes_after = index_log_total_bytes(&root, shard_id);
+        fs::rename(&temp_path, path)?;
+        inner.invalidate_active_piece();
+        sync_parent_dir(path)?;
+        let bytes_after = inventory.bytes_after(dropped_segment_bytes);
         Ok(IndexLogGcReport {
             shard_id,
             retain_from_sequence: meta_sequence,
@@ -3981,24 +5010,589 @@ impl LocalIndexLogStore {
     }
 
     pub fn stats(&self, shard_id: ShardId) -> IndexLogStats {
-        let inner = self.inner.lock().expect("index log lock poisoned");
-        IndexLogStats {
-            last_sequence: last_sequence_at(&inner.root, shard_id).unwrap_or_default(),
-            ..inner.stats
+        let stream = self.stream(shard_id);
+        let inner = lock_stream_flushed(&stream);
+        let last_sequence = if inner.failed_append.is_some() {
+            0
+        } else {
+            TAIL_SCANS.with(|cell| cell.set(cell.get().saturating_add(1)));
+            last_sequence_at(&inner.root, shard_id).unwrap_or_default()
+        };
+        drop(inner);
+        IndexLogStats { last_sequence, ..self.aggregate_stats() }
+    }
+
+    /// `stats`, WITHOUT reading the active piece back to learn its last sequence.
+    ///
+    /// `stats` answers `last_sequence` with `last_sequence_at`, which opens the piece being written
+    /// and decodes the head of EVERY record in it -- work proportional to the piece, and bounded
+    /// only by the rolling threshold. A maintenance round asks three or four times, and the plans
+    /// that ask are on a timer.
+    ///
+    /// THE CACHED SEQUENCE IS ALREADY THE ONE EVERY APPEND TRUSTS. The three append paths read
+    /// `last_sequence_by_shard` and scan only on a miss, then write the sequence they assigned back,
+    /// so a value good enough to number the next record is good enough to report. A store that has
+    /// neither appended nor scanned for this shard has no cached value, and answering 0 there would
+    /// under-report after a cold load, so a miss scans -- and keeps what it found, once per shard
+    /// per process instead of once per read. A scan that FAILS is not kept: the failure is the
+    /// answer `stats` gives (0), and remembering it would make a damaged log read as empty for good.
+    ///
+    /// The scan also trims a torn tail. That repair still happens on the first read of a shard and
+    /// on the first append, which is where a tail can have been torn; nothing tears it afterwards
+    /// without a restart, and a restart starts with an empty cache.
+    pub fn stats_without_rescan(&self, shard_id: ShardId) -> IndexLogStats {
+        let stream = self.stream(shard_id);
+        let mut inner = lock_stream_flushed(&stream);
+        if inner.failed_append.is_some() {
+            drop(inner);
+            return self.aggregate_stats();
+        }
+        let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
+            Some(sequence) => sequence,
+            None => {
+                TAIL_SCANS.with(|cell| cell.set(cell.get().saturating_add(1)));
+                match last_sequence_at(&inner.root, shard_id) {
+                    Ok(sequence) => {
+                        inner.last_sequence_by_shard.insert(shard_id, sequence);
+                        sequence
+                    }
+                    Err(_) => 0,
+                }
+            }
+        };
+        drop(inner);
+        IndexLogStats { last_sequence, ..self.aggregate_stats() }
+    }
+}
+
+/// The record a delta append writes: the items stripped of what the log can derive, the shared
+/// object key hoisted, and the sequence stamped. Built the same way whether the record is written
+/// at once or after it has been queued.
+#[allow(clippy::too_many_arguments)]
+fn prepare_delta_record(
+    shard_id: ShardId,
+    next_sequence: u64,
+    items: Vec<IndexItem>,
+    key_states: Vec<KeyState>,
+    applied_wal_sequence: Option<u64>,
+    meta: Option<MetaItem>,
+    upsert: bool,
+) -> IndexDeltaRecord<KeyState> {
+    // Do not write what the item already says. Each item carries `object_id` and
+    // `routing_bucket`, and the address it points at repeats both -- 18 bytes of a 142-byte
+    // item. `restore_address_repeats` at the decode site puts them back.
+    let mut items = items;
+    let mut previous_object_id: Option<(String, std::sync::Arc<str>, u64)> = None;
+    for item in items.iter_mut() {
+        item.strip_block_ref_key_repeat();
+        item.strip_size_repeat();
+        // The address first, because it is stripped against the item's id, and the item's
+        // id is what goes next.
+        item.strip_address_repeats();
+        let derived = match previous_object_id.as_ref() {
+            Some((model_id, object_key, object_id))
+                if model_id == &item.model_id && object_key == &item.object_key => *object_id,
+            _ => {
+                let object_id = item.derived_object_id(shard_id);
+                previous_object_id = Some((
+                    item.model_id.clone(),
+                    item.object_key.clone(),
+                    object_id,
+                ));
+                object_id
+            }
+        };
+        item.strip_object_id_repeat_with_derived(derived);
+    }
+    // Hoist the object key when at least two items name the same one, and blank the copies.
+    // A one-item record has no repeated key to remove: moving its key to the record writes the
+    // same number of bytes while allocating a String here and rebuilding an Arc on replay.
+    //
+    // LAST, after the strips above. `strip_block_ref_key_repeat` DERIVES the block handle from
+    // the item's own fields and `object_key` is one of them, so blanking the key first would
+    // derive a different handle and the strip would decline -- costing more than this saves.
+    let shared_object_key = match items.split_first() {
+        Some((first, rest))
+            if !rest.is_empty()
+                && rest.iter().all(|item| item.object_key == first.object_key) =>
+        {
+            Some(first.object_key.to_string())
+        }
+        _ => None,
+    };
+    if shared_object_key.is_some() {
+        let blank = empty_object_key();
+        for item in items.iter_mut() {
+            item.object_key = blank.clone();
         }
     }
+    IndexDeltaRecord {
+        shard_id,
+        sequence: next_sequence,
+        items,
+        meta,
+        applied_wal_sequence,
+        key_states,
+        upsert,
+        shared_object_key,
+        relocated_from: Vec::new(),
+        relocated_elements: Vec::new(),
+    }
+}
+
+// =================================================================================================
+// GROUP WRITE: the delta records of concurrent writers reach the log as ONE WRITE PER BATCH
+// =================================================================================================
+//
+// Every set used to run, under the engine's write guard, an `open`, a probe of the active piece, an
+// encode, a framing with a SHA-256 digest, a `write` and a `close` of this log -- for a record
+// nothing waits on: under the single-barrier default the ack is the WAL barrier, and a delta tail
+// lost in a crash is rebuilt by WAL replay (the note on `append_delta` says so for every caller that
+// does not ask for `durable`).
+//
+// Now such a record is NUMBERED and QUEUED under the caller's locks, which costs a move into a
+// vector, and a loop flusher (or whichever call needs the log complete first) writes everything
+// that has queued for a shard as one frame buffer in one `write`. Order is the order of the
+// numbers. A caller that does ask for `durable` writes at once, after the queue, as before.
+
+/// How often the loop flusher writes what has queued, in milliseconds.
+const INDEX_LOG_FLUSH_INTERVAL_MS: u64 = 2;
+/// Idle ticks (about two seconds) after which the flusher thread exits. The next queued record
+/// starts one again.
+const INDEX_LOG_FLUSHER_IDLE_TICKS: u32 = 1000;
+/// The most records held back at once. A log that cannot be written must not grow the queue without
+/// bound, and past this an append FAILS, exactly as one whose write failed always did: nothing was
+/// numbered, so no sequence is promised that the log will not keep.
+const MAX_PENDING_DELTAS: usize = 50_000;
+
+/// A delta record accepted and numbered, waiting for its write.
+struct QueuedDelta {
+    shard_id: ShardId,
+    sequence: u64,
+    items: Vec<IndexItem>,
+    key_states: Vec<KeyState>,
+    applied_wal_sequence: Option<u64>,
+    meta: Option<MetaItem>,
+    upsert: bool,
+}
+
+impl std::fmt::Debug for QueuedDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedDelta")
+            .field("shard_id", &self.shard_id)
+            .field("sequence", &self.sequence)
+            .field("items", &self.items.len())
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+enum PendingDelta {
+    Deferred(QueuedDelta),
+    /// An expiry deletion must have a retryable frame before later anchors can pass it.
+    Framed { bytes: Vec<u8>, meta: FrameMeta },
+}
+
+impl QueuedDelta {
+    fn prepare(self) -> IndexDeltaRecord<KeyState> {
+        prepare_delta_record(
+            self.shard_id, self.sequence, self.items, self.key_states,
+            self.applied_wal_sequence, self.meta, self.upsert,
+        )
+    }
+}
+
+/// What the bookkeeping after a write needs to know about one framed record in the batch.
+#[derive(Debug, Clone, Copy)]
+struct FrameMeta {
+    sequence: u64,
+    applied_wal_sequence: Option<u64>,
+    carries_content: bool,
+    len: u64,
+}
+
+/// A batch whose write failed: its bytes, as framed, and what each record in it was.
+#[derive(Debug)]
+struct StuckBatch {
+    shard_id: ShardId,
+    bytes: Vec<u8>,
+    frames: Vec<FrameMeta>,
+    _pending: PendingIndexRecords,
+}
+
+// The stream transfers its fresh queue's claim into this batch before encoding.
+// A write error keeps the claim with the encoded retry.
+#[derive(Debug)]
+struct PendingIndexRecords {
+    root: Arc<IndexLogRoot>,
+    count: usize,
+}
+
+impl PendingIndexRecords {
+    fn try_add(&mut self) -> bool {
+        if !self.root.reserve_pending() {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+
+    fn take(&mut self) -> Self {
+        Self { root: Arc::clone(&self.root), count: std::mem::take(&mut self.count) }
+    }
+
+    fn discard(&mut self, count: usize) {
+        self.count -= count;
+        self.root.release_pending(count);
+    }
+}
+
+impl Drop for PendingIndexRecords {
+    fn drop(&mut self) {
+        self.root.release_pending(self.count);
+    }
+}
+
+impl IndexLogRoot {
+    fn reserve_pending(&self) -> bool {
+        #[cfg(test)]
+        let limit = self.pending_limit;
+        #[cfg(not(test))]
+        let limit = MAX_PENDING_DELTAS;
+        self.pending_records.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
+            |count| (count < limit).then_some(count + 1)).is_ok()
+    }
+
+    fn release_pending(&self, count: usize) {
+        if count != 0 {
+            let previous = self.pending_records.fetch_sub(count, AtomicOrdering::Relaxed);
+            debug_assert!(previous >= count);
+        }
+    }
+}
+
+/// Whether delta records that nothing waits on are queued and written as a batch.
+///
+/// ON by default. `TS_INDEX_LOG_GROUP_WRITE=0` writes each record at once, as before.
+fn index_log_group_write_enabled() -> bool {
+    #[cfg(test)]
+    let default_on = GROUP_WRITE_IN_TEST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let default_on = true;
+    crate::env_flag::env_bool("TS_INDEX_LOG_GROUP_WRITE", default_on)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test builds default the switch OFF on the thread, so the many tests written against the
+    /// write-at-once behaviour (they read the file the moment an append returns) keep meaning what
+    /// they say. The tests of the batch turn it on.
+    static GROUP_WRITE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a test wants the loop flusher thread. Off by default, so a test decides when the
+    /// queue is written.
+    static FLUSHER_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fail the next batch write, once, before any byte is written.
+    static FAIL_NEXT_FRAME_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Make the next batch write stop after this many bytes and then fail, once.
+    static FAIL_PARTIAL_FRAME_WRITE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FAIL_PENDING_INDEX_ENCODE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static FAIL_EXPIRY_DELTA_PREPARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_INDEX_TAIL_TRUNCATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_INDEX_APPEND_BARRIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_INDEX_APPEND_BARRIER: std::cell::RefCell<Option<IndexTestPause>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_PENDING_INDEX_ENCODE: std::cell::RefCell<Option<IndexTestPause>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+type IndexTestPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+/// Turn the batched write on or off for this thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn group_write_in_test(on: bool) -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GROUP_WRITE_IN_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    Restore(GROUP_WRITE_IN_TEST.with(|cell| cell.replace(on)))
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_expiry_delta_prepare_for_test() {
+    FAIL_EXPIRY_DELTA_PREPARE.with(|fault| fault.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_pending_index_write_for_test() {
+    FAIL_NEXT_FRAME_WRITE.with(|fault| fault.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn flusher_in_test(on: bool) -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FLUSHER_IN_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    Restore(FLUSHER_IN_TEST.with(|cell| cell.replace(on)))
+}
+
+/// Flush the selected stream before observing its log.
+fn lock_stream_flushed(stream: &Mutex<IndexLogInner>) -> std::sync::MutexGuard<'_, IndexLogInner> {
+    let mut inner = stream.lock().expect("index log lock poisoned");
+    if let Err(error) = flush_queued_locked(&mut inner) {
+        tracing::error!(shard_id = inner.shard_id, %error, "index log batch write failed");
+    }
+    inner
+}
+
+impl LocalIndexLogStore {
+    /// Number a record and queue it. Returns the sequence it will be written under.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_delta(
+        &self,
+        stream: &Arc<Mutex<IndexLogInner>>,
+        mut inner: std::sync::MutexGuard<'_, IndexLogInner>,
+        shard_id: ShardId,
+        next_sequence: u64,
+        items: Vec<IndexItem>,
+        key_states: Vec<KeyState>,
+        applied_wal_sequence: Option<u64>,
+        meta: Option<MetaItem>,
+        upsert: bool,
+        prepare_expiry: bool,
+    ) -> Result<u64, IndexLogError> {
+        if !inner.queued_pending.try_add() {
+            flush_queued_locked(&mut inner)?;
+            if !inner.queued_pending.try_add() {
+                return Err(IndexLogError::Io(std::io::Error::other("the index log queue is full")));
+            }
+        }
+        let queued = QueuedDelta {
+            shard_id,
+            sequence: next_sequence,
+            items,
+            key_states,
+            applied_wal_sequence,
+            meta,
+            upsert,
+        };
+        let pending = if prepare_expiry {
+            match frame_expiry_delta(queued.prepare()) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    inner.queued_pending.discard(1);
+                    return Err(error);
+                }
+            }
+        } else {
+            PendingDelta::Deferred(queued)
+        };
+        inner.queued.push(pending);
+        inner.last_sequence_by_shard.insert(shard_id, next_sequence);
+        self.ensure_flusher(shard_id, stream, inner);
+        Ok(next_sequence)
+    }
+
+    /// Get the control from the admitted writer, then release it before dispatch.
+    fn ensure_flusher(
+        &self,
+        shard: ShardId,
+        stream: &Arc<Mutex<IndexLogInner>>,
+        inner: std::sync::MutexGuard<'_, IndexLogInner>,
+    ) {
+        #[cfg(test)]
+        if !FLUSHER_IN_TEST.with(std::cell::Cell::get) {
+            return;
+        }
+        let control = Arc::clone(inner.flush.get_or_init(Arc::default));
+        drop(inner);
+        self.background_flush.request(shard, stream, &control);
+    }
+}
+
+impl Drop for IndexLogInner {
+    /// The last handle going away writes the tail. A crash loses it and replay rebuilds it; an
+    /// orderly stop has no reason to.
+    fn drop(&mut self) {
+        if self.failed_append.is_some() || !self.queued.is_empty() || !self.stuck.is_empty() {
+            let _ = flush_queued_locked(self);
+        }
+    }
+}
+
+fn frame_expiry_delta(record: IndexDeltaRecord<KeyState>) -> Result<PendingDelta, IndexLogError> {
+    #[cfg(test)]
+    if FAIL_EXPIRY_DELTA_PREPARE.with(|fault| fault.replace(false)) {
+        return Err(IndexLogError::Encoding("injected expiry delta preparation error".into()));
+    }
+    let mut payload = Vec::new();
+    encode_pending_delta(&record, &mut payload)?;
+    let bytes = crate::log_framing::encode_record(&payload);
+    let meta = FrameMeta {
+        sequence: record.sequence,
+        applied_wal_sequence: record.applied_wal_sequence,
+        carries_content: delta_record_carries_content_of(&record),
+        len: bytes.len() as u64,
+    };
+    Ok(PendingDelta::Framed { bytes, meta })
+}
+
+fn encode_pending_delta(record: &IndexDeltaRecord<KeyState>, payload: &mut Vec<u8>) -> Result<(), IndexLogError> {
+    if index_log_protobuf_enabled() {
+        encode_delta_protobuf_into(record, payload)
+    } else {
+        encode_index_payload_into(record, INDEX_LOG_SHAPE_DELTA, payload)
+    }
+}
+
+/// Retry older frames before writing this stream's newly admitted records.
+fn flush_queued_locked(inner: &mut IndexLogInner) -> Result<(), IndexLogError> {
+    inner.repair_failed_append()?;
+    while !inner.stuck.is_empty() {
+        let batch = inner.stuck.remove(0);
+        if let Err(err) = write_frames_locked(inner, batch.shard_id, &batch.bytes, &batch.frames) {
+            inner.stuck.insert(0, batch);
+            return Err(err);
+        }
+    }
+    if inner.queued.is_empty() {
+        return Ok(());
+    }
+    let records = std::mem::take(&mut inner.queued);
+    let mut pending = inner.queued_pending.take();
+    debug_assert_eq!(records.len(), pending.count);
+    #[cfg(test)]
+    if let Some((arrived, resume)) = BEFORE_PENDING_INDEX_ENCODE.with(|slot| slot.borrow_mut().take()) {
+        let _ = arrived.send(());
+        let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+    }
+    let shard_id = inner.shard_id;
+    let mut first_error: Option<IndexLogError> = None;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut frames: Vec<FrameMeta> = Vec::with_capacity(records.len());
+    let mut payload = std::mem::take(&mut inner.encode_scratch);
+    let mut frame = std::mem::take(&mut inner.frame_scratch);
+    for queued in records {
+        let record = match queued {
+            PendingDelta::Deferred(queued) => queued.prepare(),
+            PendingDelta::Framed { bytes: framed, meta } => {
+                bytes.extend_from_slice(&framed);
+                frames.push(meta);
+                continue;
+            }
+        };
+        let encoded = encode_pending_delta(&record, &mut payload);
+        #[cfg(test)]
+        let encoded = if FAIL_PENDING_INDEX_ENCODE.with(|fault| fault.get()) == Some(record.sequence) {
+            FAIL_PENDING_INDEX_ENCODE.with(|fault| fault.set(None));
+            Err(IndexLogError::Encoding("injected pending Index record encoding error".into()))
+        } else {
+            encoded
+        };
+        match encoded {
+            Ok(()) => {
+                crate::log_framing::encode_record_into(&payload, &mut frame);
+                frames.push(FrameMeta {
+                    sequence: record.sequence,
+                    applied_wal_sequence: record.applied_wal_sequence,
+                    carries_content: delta_record_carries_content_of(&record),
+                    len: frame.len() as u64,
+                });
+                bytes.extend_from_slice(&frame);
+            }
+            Err(err) => {
+                // A record that cannot be encoded cannot be written by any retry. It is
+                // reported and left out; the WAL holds the write it describes.
+                tracing::error!(shard_id, sequence = record.sequence, error = %err, "an index log record could not be encoded and was dropped");
+                pending.discard(1);
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    if payload.capacity() > MAX_INDEX_ENCODE_SCRATCH_BYTES {
+        payload = Vec::new();
+    }
+    if frame.capacity() > MAX_INDEX_ENCODE_SCRATCH_BYTES {
+        frame = Vec::new();
+    }
+    inner.encode_scratch = payload;
+    inner.frame_scratch = frame;
+    if frames.is_empty() {
+        return first_error.map_or(Ok(()), Err);
+    }
+    if let Err(err) = write_frames_locked(inner, shard_id, &bytes, &frames) {
+        inner.stuck.push(StuckBatch {
+            shard_id,
+            bytes,
+            frames,
+            _pending: pending,
+        });
+        first_error.get_or_insert(err);
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// One write of a batch of framed records onto the end of a shard's active piece.
+///
+/// The piece is resolved and rolled ONCE for the batch, as it was once per record. A failed write
+/// cuts the piece back to where it started before returning, so the retry writes the same bytes
+/// over the same place and never leaves a torn record in front of a whole one.
+fn write_frames_locked(
+    inner: &mut IndexLogInner,
+    shard_id: ShardId,
+    bytes: &[u8],
+    frames: &[FrameMeta],
+) -> Result<(), IndexLogError> {
+    #[cfg(test)]
+    if FAIL_NEXT_FRAME_WRITE.with(|cell| cell.replace(false)) {
+        return Err(IndexLogError::Io(std::io::Error::other(
+            "injected: the batch write failed",
+        )));
+    }
+    inner.ensure_root()?;
+    let (mut active, active_len) = active_index_log(&inner.root, shard_id);
+    let cached_span = active_span_at(inner, shard_id, &active, active_len);
+    let sealed = inner.roll_active_piece(&active, active_len, cached_span)?;
+    let rolled = sealed.is_some();
+    if let Some(span) = sealed {
+        // The seal is a piece the gate's ledger must hold, here as at the two single-record writers.
+        inner.note_sealed_piece(shard_id, span, active_len);
+    }
+    if rolled {
+        active = active_index_log(&inner.root, shard_id).0;
+    }
+    let base_len = if rolled { 0 } else { active_len };
+    inner.write_active_frames(&active, base_len, bytes, false)?;
+    let mut previous_len = base_len;
+    for frame in frames {
+        note_active_append(
+            inner,
+            shard_id,
+            &active,
+            previous_len,
+            frame.len,
+            frame.sequence,
+            frame.applied_wal_sequence,
+            frame.carries_content,
+        );
+        previous_len = previous_len.saturating_add(frame.len);
+    }
+    inner.counters.writes.fetch_add(1, AtomicOrdering::Relaxed);
+    inner.counters.bytes_written.fetch_add(bytes.len() as u64, AtomicOrdering::Relaxed);
+    #[cfg(test)]
+    probe::APPENDS_COMPLETED.fetch_add(frames.len() as u64, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 impl Default for LocalIndexLogStore {
     fn default() -> Self {
         let scratch = crate::scratch::owned_scratch_dir("index-logs");
-        let store = Self::new(scratch.path());
-        store
-            .inner
-            .lock()
-            .expect("index log lock poisoned")
-            .scratch = Some(scratch);
-        store
+        Self::with_root(scratch.path().to_path_buf(), Some(scratch))
     }
 }
 
@@ -4059,6 +5653,17 @@ fn active_index_log(root: &Path, shard_id: ShardId) -> (PathBuf, u64) {
         return (legacy, metadata.len());
     }
     (renamed, 0)
+}
+
+thread_local! {
+    /// Times THIS THREAD asked `stats` or `stats_without_rescan` to read a piece back for its last
+    /// sequence. Per thread, so a probe counts its own reads and not a neighbouring test's.
+    static TAIL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has had a stats read decode the active index-log piece.
+pub fn index_log_tail_scans() -> u64 {
+    TAIL_SCANS.with(std::cell::Cell::get)
 }
 
 fn last_sequence_at(root: &Path, shard_id: ShardId) -> Result<u64, IndexLogError> {
@@ -4187,7 +5792,7 @@ pub const DEFAULT_INDEX_LOG_SEGMENT_BYTES: u64 = 64 * 1024;
 /// record is pushed onto `retained` and the loop CONTINUES, so the budget:
 ///
 /// - does not bound what the round READS -- both loops read the piece being written to its end;
-/// - does not bound how long the round holds `inner`, which is the lock `append_json` takes;
+/// - does not bound how long the round holds `inner`, which is the lock `append_index_bytes` takes;
 /// - bounds what the round REMOVES, and so makes the rewrite copy MORE, not less.
 ///
 /// Measured in counts in `index_log_sweep_bound::an_entry_budget_copies_more_and_reads_exactly_as_much`:
@@ -4250,11 +5855,236 @@ struct IndexSegmentSpan {
     max_applied_wal: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexReadMode {
+    Locked,
+    CapturedPrefix,
+    CheckpointCapture,
+}
+
+/// Only the checkpoint that consumed this capture may use it after durable publication.
+/// The sequence is not a load cursor and is never sufficient on its own to reclaim a piece.
+pub(crate) struct CapturedRelocations {
+    store: usize,
+    shard_id: ShardId,
+    through_sequence: u64,
+    pieces: Vec<CapturedRelocationPiece>,
+}
+
+impl CapturedRelocations {
+    pub(crate) fn through_sequence(&self) -> u64 {
+        self.through_sequence
+    }
+
+    fn reflects_piece(&self, path: &Path, span: IndexSegmentSpan, wal_anchor: u64) -> bool {
+        self.pieces.binary_search_by_key(&span.start, |piece| piece.span.start)
+            .ok().and_then(|index| self.pieces.get(index)).is_some_and(|piece| {
+            piece.path == path && piece.span == span
+                && span.end <= self.through_sequence.saturating_add(1)
+                && !piece.reflection.unanchored_content
+                && piece.reflection.max_wal <= wal_anchor
+                && path.metadata().ok()
+                    .and_then(|metadata| CapturedPieceIdentity::of(&metadata).ok())
+                    .is_some_and(|identity| identity == piece.identity)
+        })
+    }
+}
+
+struct CapturedRelocationPiece {
+    path: PathBuf,
+    span: IndexSegmentSpan,
+    identity: CapturedPieceIdentity,
+    reflection: PieceReflection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CapturedPieceIdentity {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl CapturedPieceIdentity {
+    fn permits_append(&self, after: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.device == after.device && self.inode == after.inode && after.len >= self.len
+        }
+        #[cfg(not(unix))]
+        {
+            after.len >= self.len
+        }
+    }
+
+    fn of(metadata: &std::fs::Metadata) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct PieceReflection {
+    max_wal: u64,
+    unanchored_content: bool,
+}
+
+impl PieceReflection {
+    fn observe(&mut self, record: &IndexDeltaRecord) {
+        match record.applied_wal_sequence {
+            Some(anchor) => self.max_wal = self.max_wal.max(anchor),
+            None => {
+                self.unanchored_content |= delta_record_carries_content_of(record)
+                    && !is_relocation_record(record);
+            }
+        }
+    }
+}
+
+fn is_relocation_record(record: &IndexDeltaRecord) -> bool {
+    !record.relocated_from.is_empty()
+        && record.applied_wal_sequence.is_none()
+        && record.relocated_from.len() == record.items.len()
+        && record.relocated_from.len() == record.relocated_elements.len()
+        && record.key_states.is_empty()
+        && record.meta.is_none()
+        && record.upsert
+}
+
+#[derive(Debug)]
+struct ActiveIndexSegment {
+    path: PathBuf,
+    len: u64,
+    span: IndexSegmentSpan,
+}
+
+// At most 64 KiB of sequence/frame-end metadata per active shard log. Larger or
+// irregular pieces keep the scanning path rather than growing an unbounded side index.
+const MAX_ACTIVE_GATE_RECORDS: usize = 4096;
+
+#[derive(Debug)]
+struct ActiveIndexGateRecords {
+    path: PathBuf,
+    len: u64,
+    records: Vec<(u64, u64)>,
+}
+
+fn note_active_gate_append(
+    inner: &mut IndexLogInner,
+    shard_id: ShardId,
+    path: &Path,
+    previous_len: u64,
+    written_len: u64,
+    sequence: u64,
+) {
+    let len = previous_len.saturating_add(written_len);
+    if previous_len == 0 {
+        inner.active_gate_records_by_shard.insert(shard_id, ActiveIndexGateRecords {
+            path: path.to_path_buf(),
+            len,
+            records: vec![(sequence, len)],
+        });
+    } else if let Some(cached) = inner.active_gate_records_by_shard.get_mut(&shard_id) {
+        if cached.path == path && cached.len == previous_len
+            && cached.records.len() < MAX_ACTIVE_GATE_RECORDS
+            && cached.records.last().is_some_and(|(last, _)| *last < sequence)
+        {
+            cached.records.push((sequence, len));
+            cached.len = len;
+        } else {
+            inner.active_gate_records_by_shard.remove(&shard_id);
+        }
+    }
+}
+
+fn active_span_at(
+    inner: &IndexLogInner,
+    shard_id: ShardId,
+    path: &Path,
+    len: u64,
+) -> Option<IndexSegmentSpan> {
+    inner
+        .active_span_by_shard
+        .get(&shard_id)
+        .filter(|cached| cached.path == path && cached.len == len)
+        .map(|cached| cached.span)
+}
+
+fn repair_index_gc_active_tail(
+    inner: &IndexLogInner,
+    shard_id: ShardId,
+    path: &Path,
+) -> Result<(), IndexLogError> {
+    // Completed appends and fully decoded gate scans already establish the tail.
+    // Unknown or changed pieces still need repair; collection always validates payloads.
+    let complete_tail = path.metadata().ok().is_some_and(|metadata| {
+        active_span_at(inner, shard_id, path, metadata.len()).is_some()
+            || inner
+                .active_gate_records_by_shard
+                .get(&shard_id)
+                .is_some_and(|cached| cached.path == path && cached.len == metadata.len())
+    });
+    if !complete_tail {
+        let _ = last_sequence_at(&inner.root, shard_id)?;
+    }
+    Ok(())
+}
+
+fn note_active_append(
+    inner: &mut IndexLogInner,
+    shard_id: ShardId,
+    path: &Path,
+    previous_len: u64,
+    written_len: u64,
+    sequence: u64,
+    applied_wal_sequence: Option<u64>,
+    carries_content: bool,
+) {
+    note_active_gate_append(inner, shard_id, path, previous_len, written_len, sequence);
+    let anchor = if applied_wal_sequence.is_none() && carries_content {
+        INDEX_SEGMENT_UNREFLECTED
+    } else {
+        applied_wal_sequence.unwrap_or(0)
+    };
+    if previous_len == 0 {
+        inner.active_span_by_shard.insert(
+            shard_id,
+            ActiveIndexSegment {
+                path: path.to_path_buf(),
+                len: written_len,
+                span: IndexSegmentSpan {
+                    start: sequence,
+                    end: sequence.saturating_add(1),
+                    max_applied_wal: anchor,
+                },
+            },
+        );
+    } else if let Some(cached) = inner.active_span_by_shard.get_mut(&shard_id) {
+        if cached.path != path || cached.len != previous_len {
+            inner.active_span_by_shard.remove(&shard_id);
+            return;
+        }
+        cached.len = previous_len.saturating_add(written_len);
+        cached.span.end = cached.span.end.max(sequence.saturating_add(1));
+        cached.span.max_applied_wal = cached.span.max_applied_wal.max(anchor);
+    }
+}
+
 /// The anchor a piece names when nothing can prove the dumped base reflects it.
 ///
 /// A SATURATED anchor rather than a fourth field in the name, and the difference is a
 /// compatibility window. `max_applied_wal` has exactly one consumer -- the `>` in
-/// [`drop_reflected_index_segments`] -- and `u64::MAX` is 20 digits, which is what `{:020}`
+/// the reflected sweep -- and `u64::MAX` is 20 digits, which is what `{:020}`
 /// already writes, so the name keeps its shape, its length and its three-field parse. A binary
 /// that predates this reads the name, finds the piece, folds it, and asks the SAME comparison,
 /// so it declines to unlink it too. A fourth field would instead make the piece fail
@@ -4270,6 +6100,28 @@ fn sealed_index_log_path(root: &Path, shard_id: ShardId, span: IndexSegmentSpan)
         "shard-{shard_id}.indexlog.{:020}-{:020}-{:020}.{INDEX_LOG_SUFFIX}",
         span.start, span.end, span.max_applied_wal
     ))
+}
+
+/// Add one sealed piece's share to a gate summary: the records its name says it holds, how many of
+/// them sit below the floor, and the bytes those occupy (the piece's length scaled by the removable
+/// share, exact for a piece wholly below or wholly above the floor).
+fn add_sealed_piece(
+    summary: &mut IndexLogGateSummary,
+    span: IndexSegmentSpan,
+    bytes: u64,
+    retain_from_sequence: u64,
+) {
+    summary.pieces_named += 1;
+    let held = span.end.saturating_sub(span.start);
+    let removable = span.end.min(retain_from_sequence).saturating_sub(span.start);
+    summary.records = summary.records.saturating_add(held as usize);
+    summary.removable_records = summary.removable_records.saturating_add(removable as usize);
+    if held > 0 {
+        let share = (bytes as u128).saturating_mul(removable as u128) / held as u128;
+        summary.removable_bytes = summary
+            .removable_bytes
+            .saturating_add(u64::try_from(share).unwrap_or(u64::MAX));
+    }
 }
 
 /// Whether this file is a sealed piece of the given shard's index log, and what it holds.
@@ -4303,7 +6155,7 @@ fn sealed_index_log_span(path: &Path, shard_id: ShardId) -> Option<IndexSegmentS
 /// of the code has always used, which is what makes a store written before pieces still load.
 /// Whether a base at `base_anchor` already reflects every record in this sealed piece.
 ///
-/// The same comparison [`drop_reflected_index_segments`] makes before it UNLINKS a piece, minus
+/// The same comparison the reflected sweep makes before it UNLINKS a piece, minus
 /// that sweep's position bound, which is about where reclaim may cut the log rather than about
 /// what a base holds. A base at anchor 0 is no base at all -- an absent or empty dump -- and
 /// reflects nothing, which is why the whole predicate is off there rather than comparing
@@ -4387,10 +6239,8 @@ fn index_log_total_bytes(root: &Path, shard_id: ShardId) -> u64 {
 
 /// What the piece being written holds, by walking it.
 ///
-/// Called once per ROLL -- the piece is at most the rolling threshold, and this runs once in the
-/// thousands of appends that fill it. Deliberately NOT called per append: the write-ahead log
-/// opened its file and read its header on every write to answer a question of the same shape,
-/// which was 8,240 bytes and an open per record before it was taken back out.
+/// Used when no cached span is available, normally after restart or an active-file rewrite.
+/// The steady append path supplies its span without reopening and decoding the piece.
 ///
 /// `None` when the piece holds no record at all, which is nothing to seal.
 fn index_log_segment_span_of(path: &Path) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
@@ -4445,7 +6295,7 @@ fn index_log_segment_span_of(path: &Path) -> Result<Option<IndexSegmentSpan>, In
 /// piece rather than growing the one just sealed.
 fn roll_index_log_segment_if_due(root: &Path, shard_id: ShardId) -> Result<bool, IndexLogError> {
     let (path, length) = active_index_log(root, shard_id);
-    roll_index_log_segment_at(root, shard_id, &path, length)
+    roll_index_log_segment_at(root, shard_id, &path, length, None).map(|sealed| sealed.is_some())
 }
 
 /// The roll, given a piece the caller has ALREADY resolved and measured.
@@ -4453,22 +6303,28 @@ fn roll_index_log_segment_if_due(root: &Path, shard_id: ShardId) -> Result<bool,
 /// The append resolves the piece anyway -- it is about to open it -- so handing the answer in
 /// removes the probe this function used to make for itself. Neither the name nor the length is
 /// remembered across appends: each append resolves once, under the lock, and uses that answer
-/// for both the roll decision and the open.
+/// for both the roll decision and the open. The span is cached only while the measured length
+/// and path still match.
 fn roll_index_log_segment_at(
     root: &Path,
     shard_id: ShardId,
     path: &Path,
     length: u64,
-) -> Result<bool, IndexLogError> {
+    cached_span: Option<IndexSegmentSpan>,
+) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
     let threshold = index_log_segment_bytes();
     if threshold == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     if length < threshold {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(span) = index_log_segment_span_of(path)? else {
-        return Ok(false);
+    let span = match cached_span {
+        Some(span) => Some(span),
+        None => index_log_segment_span_of(path)?,
+    };
+    let Some(span) = span else {
+        return Ok(None);
     };
 
     // Make the piece durable BEFORE sealing it. Index-log appends defer their fsync under the
@@ -4487,107 +6343,108 @@ fn roll_index_log_segment_at(
     let sealed = sealed_index_log_path(root, shard_id, span);
     fs::rename(path, &sealed)?;
     sync_parent_dir(&sealed)?;
-    Ok(true)
+    Ok(Some(span))
 }
 
-/// Drop whole pieces that hold nothing at or above the retain floor.
-///
-/// A piece's name says the sequence one past its last record, so a piece is below the floor when
-/// that number is at or below it -- decided without opening the file. Stops at the first piece
-/// that still holds something: the pieces are in order, so everything after it does too.
-///
-/// Returns how many pieces went, what they held on disk, and an UPPER BOUND on how many records
-/// they held. The bound, not the count: see the note on the `records` line below.
-fn drop_covered_index_segments(
-    root: &Path,
-    shard_id: ShardId,
-    retain_from_sequence: u64,
-) -> Result<(usize, u64, usize), IndexLogError> {
-    let active = index_log_path(root, shard_id);
-    let mut dropped = 0usize;
-    let mut freed = 0u64;
-    let mut records = 0usize;
-    for path in index_log_segment_paths(root, shard_id) {
-        if path == active {
-            continue;
-        }
-        let Some(span) = sealed_index_log_span(&path, shard_id) else {
-            continue;
-        };
-        if span.end > retain_from_sequence {
-            break;
-        }
-        freed = freed.saturating_add(path.metadata().map(|meta| meta.len()).unwrap_or(0));
-        // AN UPPER BOUND, NOT THE COUNT, and the difference reaches Prometheus.
-        //
-        // Sequences are assigned with no holes, so the span WAS the record count. #1832 put holes
-        // in: the post-dump sweep rewrites the piece being written and keeps an interior subset
-        // of it, by design, so a piece sealed after such a rewrite spans more sequences than it
-        // holds records. This number therefore never understates what went and can overstate it,
-        // and it surfaces as the `index_log_records_removed` reclaim metric -- which is told the
-        // same thing at its own call site rather than being left to imply exactness.
-        //
-        // Counting exactly means opening every piece being unlinked. Measured over 14 pieces
-        // holding 917,718 bytes -- 64 KiB each, the rolling default -- a framing walk that counts
-        // records without parsing any of them took 17.033 ms against 0.014 ms for the names: a
-        // reclaim round would pay roughly a thousand times its present cost to make a reported
-        // number exact, on the path whose whole point is that a piece goes by `stat` and
-        // `unlink`. So the number stays a bound and says so.
-        records = records.saturating_add(span.end.saturating_sub(span.start) as usize);
-        fs::remove_file(&path)?;
-        dropped += 1;
-    }
-    // Once after the loop, not once per file. The write-ahead log's reclaim does the same.
-    if dropped > 0 {
-        sync_parent_dir(&active)?;
-    }
-    Ok((dropped, freed, records))
+struct IndexGcSealedPiece {
+    path: PathBuf,
+    span: IndexSegmentSpan,
+    bytes: Option<u64>,
+    regular: bool,
 }
 
-/// Drop whole pieces a completed catalog dump has made redundant.
-///
-/// Two conditions, and a piece's name carries both: every sequence in it is below the sweep's
-/// position bound, and the anchor it names is one the dumped base already reflects.
-/// Anything unclear leaves the piece alone -- unlinking a piece that still holds the only record
-/// of an eviction cannot be undone.
-///
-/// The named anchor is [`INDEX_SEGMENT_UNREFLECTED`] when the piece holds a record no dump can
-/// reflect, which no `wal_anchor` is above, so such a piece is never unlinked here. That is the
-/// whole of this function's part in it: the name is made to carry the answer at SEAL time, where
-/// the piece is being read anyway, rather than read again here per round.
-///
-/// The record count returned is the same UPPER BOUND `drop_covered_index_segments` returns, for
-/// the same reason and at the same measured cost -- the note there is the long form.
-fn drop_reflected_index_segments(
-    root: &Path,
-    shard_id: ShardId,
-    wal_anchor: u64,
-    meta_sequence: u64,
-) -> Result<(usize, u64, usize), IndexLogError> {
-    let active = index_log_path(root, shard_id);
-    let mut dropped = 0usize;
-    let mut freed = 0u64;
-    let mut records = 0usize;
-    for path in index_log_segment_paths(root, shard_id) {
-        if path == active {
-            continue;
-        }
-        let Some(span) = sealed_index_log_span(&path, shard_id) else {
-            continue;
-        };
-        if span.end > meta_sequence || span.max_applied_wal > wal_anchor {
-            break;
-        }
-        freed = freed.saturating_add(path.metadata().map(|meta| meta.len()).unwrap_or(0));
-        // The upper bound, not the count. See `drop_covered_index_segments`.
-        records = records.saturating_add(span.end.saturating_sub(span.start) as usize);
-        fs::remove_file(&path)?;
-        dropped += 1;
+struct IndexGcInventory {
+    active: PathBuf,
+    active_bytes: Option<u64>,
+    sealed: Vec<IndexGcSealedPiece>,
+    sealed_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct IndexGcRemovedPrefix {
+    segments: usize,
+    bytes: u64,
+    /// A sequence-span upper bound. Interior holes can survive an earlier rewrite.
+    records: usize,
+    directory_synced: bool,
+}
+
+impl IndexGcInventory {
+    fn capture(root: &Path, shard_id: ShardId) -> Self {
+        let mut paths = index_log_segment_paths(root, shard_id);
+        let active = paths.pop().expect("the inventory always includes the active path");
+        let active_bytes = active.metadata().ok().map(|metadata| metadata.len());
+        let mut sealed_bytes = 0u64;
+        let sealed = paths.into_iter().filter_map(|path| {
+            let span = sealed_index_log_span(&path, shard_id)?;
+            let metadata = path.metadata().ok();
+            let bytes = metadata.as_ref().map(|metadata| metadata.len());
+            let regular = metadata.is_some_and(|metadata| metadata.is_file());
+            sealed_bytes = sealed_bytes.saturating_add(bytes.unwrap_or(0));
+            Some(IndexGcSealedPiece { path, span, bytes, regular })
+        }).collect();
+        Self { active, active_bytes, sealed, sealed_bytes }
     }
-    if dropped > 0 {
-        sync_parent_dir(&active)?;
+
+    fn bytes_before(&self) -> Option<u64> {
+        if self.active_bytes.is_none() && !self.sealed.iter().any(|piece| piece.bytes.is_some()) {
+            return None;
+        }
+        Some(self.sealed_bytes.saturating_add(self.active_bytes.unwrap_or(0)))
     }
-    Ok((dropped, freed, records))
+
+    fn bytes_after(&self, dropped_bytes: u64) -> u64 {
+        let active = self.active.metadata().ok().map_or(0, |metadata| metadata.len());
+        self.sealed_bytes.saturating_sub(dropped_bytes).saturating_add(active)
+    }
+
+    fn unlink_prefix(
+        &self,
+        mut covered: impl FnMut(&Path, IndexSegmentSpan) -> bool,
+        mut unlink: impl FnMut(&Path) -> std::io::Result<()>,
+        sync_parent: impl FnOnce(&Path) -> std::io::Result<bool>,
+    ) -> Result<IndexGcRemovedPrefix, IndexLogError> {
+        let mut removed = IndexGcRemovedPrefix { directory_synced: true, ..Default::default() };
+        for piece in &self.sealed {
+            if !covered(&piece.path, piece.span) {
+                break;
+            }
+            if let Err(error) = unlink(&piece.path) {
+                // Preserve the first unlink error, and complete the earlier changes.
+                if removed.segments > 0 {
+                    if let Err(sync_error) = sync_parent(&self.active) {
+                        tracing::warn!(%sync_error, "index prefix sync after unlink failure");
+                    }
+                }
+                return Err(error.into());
+            }
+            removed.bytes = removed.bytes.saturating_add(piece.bytes.unwrap_or(0));
+            removed.records = removed.records
+                .saturating_add(piece.span.end.saturating_sub(piece.span.start) as usize);
+            removed.segments += 1;
+        }
+        if removed.segments > 0 {
+            removed.directory_synced = sync_parent(&self.active)?;
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_INDEX_GC_PREFIX_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn sync_index_gc_parent(path: &Path) -> std::io::Result<bool> {
+    #[cfg(test)]
+    {
+        let hook = BEFORE_INDEX_GC_PREFIX_SYNC.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    sync_parent_dir_observed(path)
 }
 
 /// Whether this payload holds anything [`LocalIndexLogStore::for_each_delta_record`] would fold.
@@ -4597,10 +6454,10 @@ fn drop_reflected_index_segments(
 /// sequence` is deliberately NOT one of the terms here: the only caller asks this question of a
 /// record that has none, so testing it would be a clause that can never fire.
 ///
-/// A payload that SAYS it is a whole-index record is answered without decoding it -- no load path
-/// reads one, which is the whole reason the sweep may remove it.
+/// A payload that SAYS it is a whole-index record or an anchor is answered without decoding it --
+/// no load path reads either as a delta, which is the whole reason the sweep may remove it.
 fn delta_record_carries_content(payload: &[u8]) -> Result<bool, IndexLogError> {
-    if index_payload_shape(payload) == Some(INDEX_LOG_SHAPE_WHOLE) {
+    if payload_says_it_is_not_a_delta(payload) {
         return Ok(false);
     }
     // A legacy whole-index line carries no container to say so, and decodes here into an
@@ -4614,20 +6471,25 @@ fn delta_record_carries_content(payload: &[u8]) -> Result<bool, IndexLogError> {
 /// meets it. Split out of [`delta_record_carries_content`] rather than written twice: the sweep
 /// reads raw payloads and the fold reads records, and "what the fold would apply" has to mean
 /// the same thing to both or the two drift about which records matter.
-pub(crate) fn delta_record_carries_content_of(record: &IndexDeltaRecord) -> bool {
+pub(crate) fn delta_record_carries_content_of<K>(record: &IndexDeltaRecord<K>) -> bool {
     !record.items.is_empty() || record.meta.is_some() || !record.key_states.is_empty()
 }
 
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    sync_parent_dir_observed(path).map(|_| ())
+}
+
+fn sync_parent_dir_observed(path: &Path) -> std::io::Result<bool> {
     if let Some(parent) = path.parent() {
         // A DIRECTORY handle, opened only to `fsync` it: no byte is ever read through it, so
         // it takes no tally. Spelled in full for the same reason the two creates above are.
         if let Ok(dir) = std::fs::File::open(parent) {
             crate::durability_metrics::record_barrier("engine_index_log_dir");
             dir.sync_all()?;
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -4643,22 +6505,33 @@ mod index_log_sweep_bound;
 mod index_log_read_bytes;
 
 #[cfg(test)]
+#[path = "index_log_gate_records_tests.rs"]
+mod gate_records_tests;
+
+#[cfg(test)]
+#[path = "index_log_group_write_tests.rs"]
+mod index_log_group_write_tests;
+
+#[cfg(test)]
 mod tests {
+    /// Bytes that LOOK like a served index to the anchor appender, which only digests and measures
+    /// them. `tag` makes two records differ so a log of them is not a log of one record repeated.
+    fn fixture_index(tag: impl std::fmt::Display) -> Vec<u8> {
+        format!("TSIDX\x01\x02{tag}").into_bytes()
+    }
+
     /// The splicing appender and the parsing one must produce the SAME record bytes.
     ///
     /// The engine's index-log appends were routed to the splicing path to stop re-parsing and
     /// re-encoding a multi-megabyte index on every append. That is only safe while the two
     /// produce identical bytes, which holds because `IndexLogRecord` declares its fields in
     /// exactly the order the splice writes them. This test fails if either side drifts.
-    /// The two appenders now differ ON PURPOSE: `append_index_bytes` writes a constant-size
-    /// anchor, `append_json` embeds the whole index for callers that want the record to carry
-    /// it. This pins that difference, so neither silently becomes the other.
+    /// An anchor is constant-size and the whole-index record it replaced embedded the index. This
+    /// pins that difference against a whole-index record built here, since nothing writes one now.
     #[test]
     fn the_anchor_appender_writes_far_less_than_the_embedding_one() {
         let anchor_dir = tempfile::tempdir().unwrap();
-        let embed_dir = tempfile::tempdir().unwrap();
         let anchoring = LocalIndexLogStore::new(anchor_dir.path());
-        let embedding = LocalIndexLogStore::new(embed_dir.path());
         // An index big enough that copying it is obviously different from naming it.
         let mut index = br#"{"index_format_version":3,"strings":{"#.to_vec();
         for i in 0..500 {
@@ -4669,11 +6542,22 @@ mod tests {
         }
         index.extend_from_slice(b"}}");
 
-        anchoring.append_index_bytes(11, &index).unwrap();
-        embedding.append_json(11, &index).unwrap();
+        let mut served_index = fixture_index("large");
+        served_index.resize(index.len(), 0);
+        anchoring.append_index_bytes(11, &served_index).unwrap();
+        // The whole-index record, built here: nothing in the store writes one any more, but the
+        // comparison this test pins is the size of an anchor against the size of the record it
+        // replaced.
+        let whole_index_record = IndexLogRecord {
+            shard_id: 11,
+            sequence: 1,
+            index: serde_json::from_slice(&index).unwrap(),
+        };
+        let embed_bytes = crate::log_framing::encode_record(
+            &encode_index_payload(&whole_index_record, INDEX_LOG_SHAPE_WHOLE).unwrap(),
+        );
 
         let anchor_bytes = std::fs::read(index_log_path(anchor_dir.path(), 11)).unwrap();
-        let embed_bytes = std::fs::read(index_log_path(embed_dir.path(), 11)).unwrap();
         assert!(
             anchor_bytes.len() < 250,
             "the anchor record should be constant-size (got {})",
@@ -4706,6 +6590,71 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cached_active_span_matches_disk_and_is_cleared_by_rewrite() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store
+            .append_delta(
+                9,
+                vec![block_item(1, "first", false)],
+                Vec::new(),
+                Some(1),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        store
+            .append_delta(
+                9,
+                Vec::new(),
+                vec![serde_json::json!({"key": "second"}).into()],
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        store.append_index_bytes(9, &fixture_index(9)).unwrap();
+
+        let (path, len) = active_index_log(dir.path(), 9);
+        let scanned = index_log_segment_span_of(&path).unwrap().unwrap();
+        let stream = store.stream(9);
+        let inner = stream.lock().unwrap();
+        assert_eq!(active_span_at(&inner, 9, &path, len), Some(scanned));
+        assert_eq!(scanned.max_applied_wal, INDEX_SEGMENT_UNREFLECTED);
+        drop(inner);
+
+        store.gc_before_sequence(9, 2).unwrap();
+        assert!(stream
+            .lock()
+            .unwrap()
+            .active_span_by_shard
+            .get(&9)
+            .is_none());
+        let (path, len) = active_index_log(dir.path(), 9);
+        set_index_log_segment_bytes_for_test(Some(len));
+        let expected = index_log_segment_span_of(&path).unwrap().unwrap();
+        store
+            .append_delta(
+                9,
+                vec![block_item(1, "third", false)],
+                Vec::new(),
+                Some(3),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        let sealed = index_log_segment_paths(dir.path(), 9)
+            .into_iter()
+            .find_map(|piece| sealed_index_log_span(&piece, 9))
+            .unwrap();
+        assert_eq!(sealed, expected);
+    }
 
     /// A removed log directory must STOP an append, not be quietly rebuilt under it.
     ///
@@ -4785,7 +6734,7 @@ mod tests {
 
         probe::reset();
         store
-            .append_json(4, b"{\"a\":1}")
+            .append_index_bytes(4, &fixture_index("a1"))
             .expect("the first append must make the root that `new` could not");
         // Half one: it made it, and said so.
         assert_eq!(
@@ -4798,7 +6747,7 @@ mod tests {
 
         // Half two, ORDERED after it: the second append does NOT ask again. This is the whole
         // per-append cost the change removes, asserted on the one path that still pays it once.
-        store.append_json(4, b"{\"a\":2}").expect("the second append must land");
+        store.append_index_bytes(4, &fixture_index("a2")).expect("the second append must land");
         assert_eq!(
             probe::append_root_creates(),
             1,
@@ -4836,7 +6785,7 @@ mod tests {
             .join(format!("shard-{shard}.indexlog.{LEGACY_INDEX_LOG_SUFFIX}"));
 
         store
-            .append_json(shard, b"{\"a\":1}")
+            .append_index_bytes(shard, &fixture_index("a1"))
             .expect("seed the log under the current name");
         std::fs::rename(&current, &legacy).expect("give the log the name an older store carries");
         // THE DENOMINATOR: from here the active piece really is the legacy-named one, and it
@@ -4852,7 +6801,7 @@ mod tests {
         set_index_log_segment_bytes_for_test(Some(legacy_len));
         let _threshold = Threshold;
         store
-            .append_json(shard, b"{\"a\":2}")
+            .append_index_bytes(shard, &fixture_index("a2"))
             .expect("the append that rolls must still land");
 
         // Half one: the record went onto the current name.
@@ -4872,7 +6821,7 @@ mod tests {
     #[test]
     fn default_store_scratch_dir_dies_with_the_last_clone() {
         let store = LocalIndexLogStore::default();
-        let root = store.inner.lock().unwrap().root.clone();
+        let root = store.root.path.clone();
         assert!(root.exists(), "Default must create its scratch dir");
         let clone = store.clone();
         drop(store);
@@ -4887,7 +6836,7 @@ mod tests {
         let store = LocalIndexLogStore::new(dir.path());
         for value in [1, 2, 3] {
             store
-                .append_json(5, format!("{{\"value\":{value}}}").as_bytes())
+                .append_index_bytes(5, &fixture_index(value))
                 .unwrap();
         }
 
@@ -4899,7 +6848,7 @@ mod tests {
         let reopened = LocalIndexLogStore::new(dir.path());
         assert_eq!(reopened.stats(5).last_sequence, 3);
         assert_eq!(reopened.scan(5, 0, u64::MAX, u64::MAX).unwrap().len(), 2);
-        store.append_json(5, b"{\"value\":4}").unwrap();
+        store.append_index_bytes(5, &fixture_index("value4")).unwrap();
         assert_eq!(store.stats(5).last_sequence, 4);
     }
 
@@ -4908,7 +6857,7 @@ mod tests {
     fn append_index_bytes_writes_an_anchor_that_identifies_the_index_without_embedding_it() {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalIndexLogStore::new(dir.path());
-        let index = b"{\"value\":1}";
+        let index = &fixture_index("value1");
         let sequence = store.append_index_bytes(5, index).unwrap();
         assert_eq!(sequence, 1);
         let rows = store.scan(5, 0, u64::MAX, u64::MAX).unwrap();
@@ -4949,8 +6898,8 @@ mod tests {
     fn corrupt_tail_is_truncated_and_append_resumes_after_last_valid_index_log_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalIndexLogStore::new(dir.path());
-        store.append_json(5, b"{\"value\":1}").unwrap();
-        store.append_json(5, b"{\"value\":2}").unwrap();
+        store.append_index_bytes(5, &fixture_index("value1")).unwrap();
+        store.append_index_bytes(5, &fixture_index("value2")).unwrap();
         {
             let mut file = OpenOptions::new()
                 .append(true)
@@ -4963,8 +6912,8 @@ mod tests {
         let reopened = LocalIndexLogStore::new(dir.path());
         assert_eq!(reopened.stats(5).last_sequence, 2);
         assert_eq!(reopened.scan(5, 0, u64::MAX, u64::MAX).unwrap().len(), 2);
-        let record = reopened.append_json(5, b"{\"value\":3}").unwrap();
-        assert_eq!(record.sequence, 3);
+        let sequence = reopened.append_index_bytes(5, &fixture_index("value3")).unwrap();
+        assert_eq!(sequence, 3);
         assert_eq!(reopened.scan(5, 0, u64::MAX, u64::MAX).unwrap().len(), 3);
     }
 
@@ -5051,7 +7000,7 @@ mod tests {
             ("an anchor BELOW the base is in the base", Some(4), true, false, false, 5, true),
             ("an anchor AT the base is in the base", Some(5), true, false, false, 5, true),
             ("an anchor ABOVE the base is not", Some(6), true, false, false, 5, false),
-            ("no anchor, page items: no base reflects it", None, true, false, false, 5, false),
+            ("no anchor, block items: no base reflects it", None, true, false, false, 5, false),
             ("no anchor, a folded catalog: no base reflects it", None, false, true, false, 5, false),
             ("no anchor, key-states: no base reflects it", None, false, false, true, 5, false),
             ("no anchor and nothing at all: the legacy whole-index shape", None, false, false, false, 5, true),
@@ -5084,6 +7033,8 @@ mod tests {
                     Vec::new()
                 },
                 shared_object_key: None,
+                relocated_from: Vec::new(),
+                relocated_elements: Vec::new(),
             };
             let answer = super::delta_record_is_reflected_by(&record, *base_anchor);
             if answer != *reflected {
@@ -5107,7 +7058,7 @@ mod tests {
     /// last two while the record carries the shard. Nine bytes restating a hash of fields sitting
     /// beside it.
     ///
-    /// The COMPONENT was a term of that hash until #2019 and is not one now. The row still carries
+    /// The ELEMENT NAME was a term of that hash until #2019 and is not one now. The row still carries
     /// it as its own field; what it no longer does is contribute to this id.
     #[test]
     fn a_row_does_not_write_the_object_id_it_can_derive() {
@@ -5140,33 +7091,54 @@ mod tests {
         );
     }
 
+    /// A delta record written with a long field name is not read as the same record.
+    ///
+    /// The record-level names are short, and the long spellings (`shard_id`, `sequence`,
+    /// `applied_wal_sequence`, `upsert`, `key_states`) are not accepted: the first release carries
+    /// no installed base. `items` and `meta` are NOT short names; whole-index and delta records are
+    /// told apart on read by the presence of those two keys. Each long name is swapped in alone for
+    /// its short name against the control that the unmodified document loads, so one alias coming
+    /// back is caught and not only all of them.
     #[test]
-    fn a_delta_record_written_with_the_old_field_names_still_loads() {
-        // The record-level names are short now. `items` and `meta` are NOT among them: whole-index
-        // and delta records are told apart on read by the PRESENCE of those two keys, so renaming
-        // them breaks record-type detection rather than just the labels.
-        let legacy = serde_json::json!({
-            "shard_id": 7,
-            "sequence": 3,
-            "items": [],
-            "applied_wal_sequence": 11,
-            "upsert": true,
-            "key_states": [{"key": "m:0"}]
-        });
-        let record: IndexDeltaRecord =
-            serde_json::from_value(legacy).expect("a legacy delta record must load");
-        assert_eq!(record.shard_id, 7);
-        assert_eq!(record.sequence, 3);
-        assert_eq!(record.applied_wal_sequence, Some(11));
-        assert!(record.upsert);
-        assert_eq!(record.key_states.len(), 1);
+    fn a_delta_record_with_a_long_field_name_is_not_read_as_the_same_record() {
+        let current = r#"{"s":7,"q":3,"items":[],"aw":11,"u":true,"ks":[{"key":"m:0"}]}"#;
+        let original: IndexDeltaRecord =
+            serde_json::from_str(current).expect("the control, in the written names, must load");
+        assert_eq!(original.shard_id, 7);
+        assert_eq!(original.sequence, 3);
+        assert_eq!(original.applied_wal_sequence, Some(11));
+        assert!(original.upsert);
+        assert_eq!(original.key_states.len(), 1);
+        for (short, long) in [
+            ("s", "shard_id"),
+            ("q", "sequence"),
+            ("aw", "applied_wal_sequence"),
+            ("u", "upsert"),
+            ("ks", "key_states"),
+        ] {
+            let swapped = current.replacen(&format!("\"{short}\":"), &format!("\"{long}\":"), 1);
+            assert_ne!(swapped, current, "the swap of `{short}` did not take");
+            let loaded = serde_json::from_str::<IndexDeltaRecord>(&swapped);
+            assert!(
+                loaded.as_ref().map_or(true, |record| {
+                    (
+                        record.shard_id,
+                        record.sequence,
+                        record.applied_wal_sequence,
+                        record.upsert,
+                        record.key_states.len(),
+                    ) != (7, 3, Some(11), true, 1)
+                }),
+                "a delta record with `{short}` spelled `{long}` loaded as the same record: the alias is back"
+            );
+        }
     }
 
     #[test]
     fn a_delta_record_still_announces_itself_by_its_items_key() {
         // The property the discriminator depends on: a written delta record carries a literal
         // `items` key, which is how a reader tells it from a whole-index line.
-        let record = IndexDeltaRecord {
+        let record: IndexDeltaRecord = IndexDeltaRecord {
             shard_id: 7,
             sequence: 1,
             items: vec![block_item(1, "a", false)],
@@ -5175,6 +7147,8 @@ mod tests {
             upsert: true,
             key_states: Vec::new(),
             shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
         };
         let encoded = serde_json::to_string(&record).unwrap();
         assert!(encoded.contains("\"items\""), "the discriminator must survive: {encoded}");
@@ -5287,12 +7261,122 @@ mod tests {
         );
     }
 
+    /// A log that holds a REAL anchor -- the record every engine caller of `append_index_bytes`
+    /// writes -- can still be folded, rolled into pieces and swept.
+    ///
+    /// The tests that were meant to cover this built their anchor with a writer of the whole-index
+    /// record, so the one record the engine actually puts between deltas was never in
+    /// any of them. Read as a delta, an anchor failed the fold, the seal that names a piece and the
+    /// sweep, each with an Encoding error.
+    /// THE WHOLE-INDEX RECORD HAS NO WRITER AND NO READER LEFT, and the code that says so is read
+    /// rather than driven: a function that was deleted cannot fail a test by being absent, and a
+    /// shape nobody writes cannot be produced to be refused.
+    ///
+    /// Reads the part of this file that is not tests, comments removed, and asserts that
+    /// `append_json` is not declared, that the shape constant is named once (its declaration), and
+    /// that the predicate the fold and the content test share names the anchor and not the retired
+    /// shape. The CONTROL is the text this replaced, verbatim: the scan is shown able to see all
+    /// three of those things, so a clean result is not the scan being blind.
+    #[test]
+    fn the_whole_index_record_has_no_writer_and_no_reader_in_the_index_log() {
+        fn uncommented(text: &str) -> String {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let whole_file = include_str!("index_log.rs");
+        let production = &whole_file[..whole_file
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("the tests module is declared in this file")];
+        let code = uncommented(production);
+        assert!(code.len() > 10_000, "the scan found almost nothing: {} bytes", code.len());
+
+        assert!(
+            !code.contains("fn append_json"),
+            "the whole-index appender is declared again"
+        );
+        assert_eq!(
+            code.matches("INDEX_LOG_SHAPE_WHOLE").count(),
+            1,
+            "the retired shape is named somewhere other than its declaration: a writer or a reader \
+             of it is back"
+        );
+        let predicate_at = code
+            .find("pub(crate) fn payload_says_it_is_not_a_delta(")
+            .expect("the shared predicate is declared");
+        let predicate = &code[predicate_at..predicate_at + 200];
+        assert!(
+            predicate.contains("INDEX_LOG_SHAPE_ANCHOR") && !predicate.contains("INDEX_LOG_SHAPE_WHOLE"),
+            "the shared predicate no longer names the anchor alone: {predicate}"
+        );
+
+        // THE CONTROL: what was here before, verbatim.
+        let before = uncommented(
+            "pub(crate) const INDEX_LOG_SHAPE_WHOLE: u8 = 0;\npub fn append_json(\n    &self,\n) {\n    encode_index_payload(&record, INDEX_LOG_SHAPE_WHOLE)?;\n}\nmatches!(index_payload_shape(payload), Some(INDEX_LOG_SHAPE_WHOLE) | Some(INDEX_LOG_SHAPE_ANCHOR))\n",
+        );
+        assert!(
+            before.contains("fn append_json") && before.matches("INDEX_LOG_SHAPE_WHOLE").count() > 1,
+            "the control no longer shows the scan the old text"
+        );
+    }
+
+    #[test]
+    fn a_log_holding_a_real_anchor_still_folds_rolls_and_sweeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store
+            .append_delta(9, vec![block_item(1, "a", false)], Vec::new(), Some(1), None, false, true)
+            .unwrap();
+        // A real anchor: digest and length of an index, in the shape the engine writes.
+        let anchor_seq = store.append_index_bytes(9, b"TSIDX\x01\x02anchor").unwrap();
+        store
+            .append_delta(9, vec![block_item(1, "b", false)], Vec::new(), Some(2), None, false, true)
+            .unwrap();
+        // DENOMINATOR: the log really holds the anchor, between the two deltas.
+        let mut reader = std::io::BufReader::new(
+            std::fs::File::open(index_log_path(dir.path(), 9)).unwrap(),
+        );
+        let mut shapes = Vec::new();
+        while let Some((_, payload)) = crate::log_framing::read_frame(&mut reader).unwrap() {
+            shapes.push(index_payload_shape(&payload));
+        }
+        assert_eq!(
+            shapes,
+            vec![
+                Some(INDEX_LOG_SHAPE_DELTA),
+                Some(INDEX_LOG_SHAPE_ANCHOR),
+                Some(INDEX_LOG_SHAPE_DELTA)
+            ],
+            "the fixture must put an anchor between two deltas"
+        );
+        assert_eq!(anchor_seq, 2);
+
+        // The fold reads the two deltas and passes over the anchor.
+        let folded = store.read_delta_records(9, 0).unwrap();
+        assert_eq!(folded.len(), 2, "the anchor must be skipped, not refused: {folded:?}");
+
+        // A roll must read the piece to name it, anchor included.
+        let _rolling = roll_at(1);
+        store
+            .append_delta(9, vec![block_item(1, "c", false)], Vec::new(), Some(3), None, false, true)
+            .expect("the append that rolls a piece holding an anchor must land");
+        assert!(store.piece_count(9) >= 2, "denominator: the piece must have rolled");
+        assert_eq!(store.read_delta_records(9, 0).unwrap().len(), 3);
+
+        // The sweep walks the same records.
+        let report = store
+            .gc_reflected_before_anchor(9, 3, 4, 0)
+            .expect("a sweep over a log holding an anchor must not refuse it");
+        assert!(report.records_before >= 3, "denominator: {report:?}");
+    }
+
     #[test]
     fn read_delta_records_skips_anchor_and_ignores_whole_index_lines() {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalIndexLogStore::new(dir.path());
         // A legacy whole-index record and a delta record share the log file.
-        store.append_json(9, b"{\"value\":1}").unwrap();
+        store.append_index_bytes(9, &fixture_index("value1")).unwrap();
         let anchor_seq = store
             .append_delta(9, vec![block_item(1, "a", false)], Vec::new(), None, None, false, true)
             .unwrap();
@@ -5421,7 +7505,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalIndexLogStore::new(dir.path());
         // seq 1: legacy whole-index line (no anchor; read by no load path -> reflected).
-        store.append_json(7, b"{\"value\":1}").unwrap();
+        store.append_index_bytes(7, &fixture_index("value1")).unwrap();
         // seq 2: delta reflected by the dump (WAL anchor 2 <= dump anchor 2).
         store
             .append_delta(7, vec![block_item(1, "covered", false)], Vec::new(), Some(2), None, false, true)
@@ -5463,6 +7547,591 @@ mod tests {
         assert_eq!(next, meta_sequence + 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn catalog_prefix_gc_scans_two_hundred_physical_frames_and_resumes_after_roll() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let log = LocalIndexLogStore::new(dir.path());
+        for value in 1..=205u64 {
+            let sequence = log.append_delta(
+                7, vec![], vec![], Some(value), Some(restore_catalog(value)), false, true,
+            ).unwrap();
+            assert_eq!(sequence, value);
+        }
+        set_index_log_segment_bytes_for_test(Some(1));
+        let (catalog_sequence, proof) = log.append_catalog_for_gc(7, restore_catalog(205), 205).unwrap();
+        let proof = proof.expect("committed catalog");
+        assert_eq!(catalog_sequence, 206);
+        let PreparedCatalogPrefix::Scan(first) = log.prepare_catalog_prefix_gc(&proof, 200).unwrap()
+        else { panic!("sealed prefix was not offered") };
+        assert_eq!(first.frames_read, 200);
+        assert!(matches!(log.adopt_catalog_prefix_gc(&proof, first).unwrap(), CatalogPrefixStep::Pending));
+        assert_eq!(log.record_count(7).unwrap(), 206);
+
+        let later = log.append_delta(
+            7, vec![block_item(1, "late", false)], vec![], Some(206), None, false, true,
+        ).unwrap();
+        let PreparedCatalogPrefix::Scan(last) = log.prepare_catalog_prefix_gc(&proof, 200).unwrap()
+        else { panic!("rolled catalog lost its retained identity") };
+        assert_eq!(last.frames_read, 5);
+        let CatalogPrefixStep::Removed(report) = log.adopt_catalog_prefix_gc(&proof, last).unwrap()
+        else { panic!("verified piece was not retired") };
+        assert_eq!(report.records_removed, 205);
+        assert_eq!(report.dropped_segments, 1);
+        assert_eq!(report.bytes_copied, 0);
+        assert!(report.bytes_after < report.bytes_before);
+        drop(proof);
+        drop(log);
+
+        let reopened = LocalIndexLogStore::new(dir.path());
+        let records = reopened.read_delta_records(7, 0).unwrap();
+        assert_eq!(records.iter().map(|record| record.sequence).collect::<Vec<_>>(), vec![206, later]);
+        assert_eq!(reopened.latest_slab_catalog(7).unwrap(), Some(restore_catalog(205)));
+        assert_eq!(records[1].items[0].block_ref_key, "late");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_prefix_gc_requires_successful_catalog_barrier_and_keeps_anchorless_updates() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let log = LocalIndexLogStore::new(dir.path());
+        let original = log.append_delta(
+            7, vec![block_item(1, "anchorless", true)], vec![], None, None, false, true,
+        ).unwrap();
+        set_index_log_segment_bytes_for_test(Some(1));
+        FAIL_INDEX_APPEND_BARRIER.with(|fault| fault.set(true));
+        assert!(log.append_catalog_for_gc(7, restore_catalog(10), original).is_err());
+        let original_file = index_log_segment_paths(dir.path(), 7)[0].clone();
+        let before = fs::read(&original_file).unwrap();
+        let (_, proof) = log.append_catalog_for_gc(7, restore_catalog(10), original).unwrap();
+        assert!(matches!(
+            log.prepare_catalog_prefix_gc(&proof.unwrap(), 200).unwrap(),
+            PreparedCatalogPrefix::Blocked
+        ));
+        assert_eq!(fs::read(&original_file).unwrap(), before);
+        drop(log);
+
+        let reopened = LocalIndexLogStore::new(dir.path());
+        let records = reopened.read_delta_records(7, 0).unwrap();
+        assert_eq!(records[0].sequence, original);
+        assert!(records[0].items[0].deleted);
+        assert_eq!(records[0].items[0].block_ref_key, "anchorless");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_prefix_gc_releases_writer_during_decode_and_keeps_late_records() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _rolling = roll_at(1);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        let prior = store.append_delta(
+            7, vec![block_item(1, "old", false)], vec![], Some(1), None, false, true,
+        ).unwrap();
+        let (catalog, authority) = store.append_catalog_for_gc(7, restore_catalog(1), prior).unwrap();
+        let authority = Arc::new(authority.unwrap());
+
+        let (parked_tx, parked_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let collector_store = store.clone();
+        let scan_authority = Arc::clone(&authority);
+        let scanner = std::thread::spawn(move || {
+            catalog_prefix_gc::BEFORE_PREFIX_SCAN.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    parked_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                })));
+            });
+            collector_store.prepare_catalog_prefix_gc(&scan_authority, 200).unwrap()
+        });
+        parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            let _rolling = roll_at(1);
+            let late = writer_store.append_delta(
+                7, vec![block_item(1, "late-after-cut", false)], vec![], Some(2), None, false, true,
+            ).unwrap();
+            let peer = writer_store.append_delta(
+                8, vec![block_item(1, "peer", false)], vec![], Some(1), None, false, true,
+            ).unwrap();
+            done_tx.send((late, peer)).unwrap();
+        });
+        let completed = done_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        let PreparedCatalogPrefix::Scan(round) = scanner.join().unwrap()
+        else { panic!("GC did not scan the pinned prefix") };
+        writer.join().unwrap();
+        let (late, peer) = completed.expect("accepted write did not finish while GC was parked");
+        let CatalogPrefixStep::Removed(report) = store.adopt_catalog_prefix_gc(&authority, round).unwrap()
+        else { panic!("rolled, still-retained catalog should authorize the original cut") };
+        assert_eq!(report.records_removed, 1);
+        assert_eq!(report.bytes_copied, 0);
+        drop(store);
+
+        let reopened = LocalIndexLogStore::new(dir.path());
+        let kept = reopened.read_delta_records(7, 0).unwrap();
+        assert_eq!(kept.iter().map(|record| record.sequence).collect::<Vec<_>>(), vec![catalog, late]);
+        assert_eq!(kept[1].items[0].block_ref_key, "late-after-cut");
+        let peers = reopened.read_delta_records(8, 0).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].sequence, peer);
+        assert_eq!(peers[0].items[0].block_ref_key, "peer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_prefix_gc_refuses_prepared_round_after_catalog_file_replacement() {
+        let _rolling = roll_at(1);
+        let dir = tempfile::tempdir().unwrap();
+        let log = LocalIndexLogStore::new(dir.path());
+        let prior = log.append_delta(
+            7, vec![block_item(1, "keep-until-adopt", false)], vec![], Some(1), None, false, true,
+        ).unwrap();
+        let (_, authority) = log.append_catalog_for_gc(7, restore_catalog(1), prior).unwrap();
+        let authority = authority.unwrap();
+        let PreparedCatalogPrefix::Scan(round) = log.prepare_catalog_prefix_gc(&authority, 200).unwrap()
+        else { panic!("sealed prefix was not offered") };
+        let path = index_log_path(dir.path(), 7);
+        let replacement = path.with_extension("fixture-replacement");
+        fs::copy(&path, &replacement).unwrap();
+        fs::rename(&replacement, path).unwrap();
+        assert!(matches!(log.adopt_catalog_prefix_gc(&authority, round).unwrap(), CatalogPrefixStep::Stale));
+        assert_eq!(log.read_delta_records(7, 0).unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reclaim_reuses_the_verified_sealed_inventory_after_roll_and_reopens() {
+        let _rolling = roll_at(1);
+        for reflect in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LocalIndexLogStore::new(dir.path());
+            let append = |key, anchor| {
+                store.append_delta(
+                    7, vec![block_item(1, key, false)], Vec::new(), Some(anchor), None, false, true,
+                ).unwrap()
+            };
+            let first = append("covered", 2);
+            // Capture the cutoff before a newer WAL generation lands in a later piece.
+            let cutoff = append("retained-before-roll", 5);
+            let newer = append("newer-generation", 9);
+            let active = index_log_path(dir.path(), 7);
+            let active_before = fs::read(&active).unwrap();
+            let first_gate = store.gate_summary(7, cutoff);
+            assert_eq!(first_gate.removable_records, 1);
+            let listings = probe::dir_listings();
+
+            let report = if reflect {
+                store.gc_reflected_before_anchor(7, 2, cutoff, 0)
+            } else {
+                store.gc_before_sequence_limited(7, cutoff, 1)
+            }.unwrap();
+
+            assert_eq!(report.dropped_segments, 1);
+            assert_eq!(report.records_removed, 1);
+            assert!(report.bytes_before > report.bytes_after);
+            assert_eq!(report.bytes_after, report.bytes_before - report.dropped_segment_bytes);
+            assert_eq!(report.bytes_copied, 0);
+            assert_eq!(probe::dir_listings(), listings + 1);
+            assert_eq!(fs::read(&active).unwrap(), active_before);
+            for _ in 0..2 {
+                let gate = store.gate_summary(7, cutoff);
+                assert_eq!(gate.removable_records, 0);
+                assert_eq!(gate.bytes, report.bytes_after);
+            }
+            assert_eq!(probe::dir_listings(), listings + 1);
+
+            let last = append("after-reclaim-roll", 10);
+            assert!(first < cutoff && newer + 1 == last);
+            let before_gate = probe::dir_listings();
+            assert_eq!(store.gate_summary(7, cutoff).records, 3);
+            assert_eq!(probe::dir_listings(), before_gate);
+
+            drop(store);
+            let reopened = LocalIndexLogStore::new(dir.path());
+            let rows = reopened.read_delta_records(7, 0).unwrap().into_iter()
+                .map(|record| (record.sequence, record.items[0].block_ref_key.clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(rows, vec![
+                (cutoff, "retained-before-roll".into()),
+                (newer, "newer-generation".into()),
+                (last, "after-reclaim-roll".into()),
+            ]);
+        }
+    }
+
+    #[test]
+    fn reclaim_durable_sealed_prefix_on_one_stream_allows_peer_progress() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let _rolling = roll_at(1);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        let first = store.append_delta(
+            7, vec![block_item(1, "covered", false)], Vec::new(), Some(2), None, false, true,
+        ).unwrap();
+        let cutoff = store.append_delta(
+            7, vec![block_item(1, "retained", false)], Vec::new(), Some(3), None, false, true,
+        ).unwrap();
+        let (parked_tx, parked_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let collector_store = store.clone();
+        let gc = std::thread::spawn(move || {
+            BEFORE_INDEX_GC_PREFIX_SYNC.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    parked_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                })));
+            });
+            collector_store.gc_before_sequence_limited(7, cutoff, 1).unwrap()
+        });
+        parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let peer_store = store.clone();
+        let peer = std::thread::spawn(move || {
+            let sequence = peer_store.append_delta(
+                8, vec![block_item(1, "peer", false)], Vec::new(), Some(1), None, false, true,
+            ).unwrap();
+            done_tx.send(sequence).unwrap();
+        });
+        let peer_sequence = done_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        let report = gc.join().unwrap();
+        peer.join().unwrap();
+        assert_eq!(peer_sequence.unwrap(), 1, "peer did not finish while reclaim was parked");
+        assert_eq!(report.dropped_segments, 1);
+        assert_eq!(report.records_removed, 1);
+        assert_eq!(cutoff, first + 1);
+        drop(store);
+
+        let reopened = LocalIndexLogStore::new(dir.path());
+        for (shard, expected_sequence, key) in [(7, cutoff, "retained"), (8, 1, "peer")] {
+            let records = reopened.read_delta_records(shard, 0).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].sequence, expected_sequence);
+            assert_eq!(records[0].items[0].block_ref_key, key);
+        }
+    }
+
+    #[test]
+    fn reclaim_repeats_the_active_removal_cap_to_exact_retained_suffix() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        for row in 1..=13 {
+            let sequence = store.append_delta(
+                7, vec![block_item(1, &format!("key-{row}"), false)], Vec::new(),
+                Some(row), None, false, true,
+            ).unwrap();
+            assert_eq!(sequence, row);
+        }
+        let expected_suffix = store.read_delta_records(7, 0).unwrap().split_off(10);
+
+        for (removed, exhausted) in [(4, true), (4, true), (2, false)] {
+            let report = store.gc_before_sequence_limited(7, 11, 4).unwrap();
+            assert_eq!(report.records_removed, removed);
+            assert_eq!(report.budget_exhausted, exhausted);
+            assert_eq!(report.dropped_segments, 0);
+            assert!(report.bytes_before > report.bytes_after);
+        }
+        let idle = store.gc_before_sequence_limited(7, 11, 4).unwrap();
+        assert_eq!((idle.records_removed, idle.bytes_copied), (0, 0));
+        assert!(idle.rewrite_skipped);
+        drop(store);
+
+        let reopened = LocalIndexLogStore::new(dir.path());
+        assert_eq!(reopened.read_delta_records(7, 0).unwrap(), expected_suffix);
+    }
+
+    #[test]
+    fn reflected_sealed_prefix_syncs_completed_unlinks_and_retries_only_the_suffix() {
+        let _rolling = roll_at(1);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        let append = |name, anchor| {
+            store.append_delta(
+                7, vec![block_item(1, name, false)], Vec::new(), Some(anchor),
+                None, false, true,
+            ).unwrap()
+        };
+        let first = append("first", 2);
+        let second = append("second", 2);
+        let pinned = append("pinned", 2);
+        let active = append("active", 3);
+        let active_path = index_log_path(dir.path(), 7);
+        let active_before = fs::read(&active_path).unwrap();
+        let mut attempts = 0;
+        let mut synced = false;
+        let inventory = IndexGcInventory::capture(dir.path(), 7);
+        let result = inventory.unlink_prefix(
+            |_, span| span.end <= pinned && span.max_applied_wal <= 2,
+            |path| {
+                attempts += 1;
+                if attempts == 2 {
+                    return Err(std::io::Error::other("injected second unlink failure"));
+                }
+                fs::remove_file(path)
+            },
+            |path| {
+                synced = true;
+                sync_parent_dir_observed(path)
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("injected second unlink failure"));
+        assert_eq!(attempts, 2);
+        assert!(synced);
+        assert_eq!(fs::read(&active_path).unwrap(), active_before);
+        drop(store);
+        let reopened = LocalIndexLogStore::new(dir.path());
+        let sequences = || reopened.read_delta_records(7, 0).unwrap()
+            .into_iter().map(|record| record.sequence).collect::<Vec<_>>();
+        assert_eq!(sequences(), vec![second, pinned, active]);
+        assert!(first < second);
+        assert_eq!(reopened.gc_reflected_before_anchor(7, 2, pinned, 0).unwrap().dropped_segments, 1);
+        assert_eq!(sequences(), vec![pinned, active]);
+        assert_eq!(fs::read(&active_path).unwrap(), active_before);
+    }
+
+    #[test]
+    fn relocation_capture_reclaims_only_the_captured_prefix() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        let append_move = |key: &str| {
+            store.append_relocation(
+                7,
+                vec![block_item(1, key, false)],
+                vec![block_item(2, key, false)],
+                vec![String::new()],
+            ).unwrap()
+        };
+        let captured_sequence = append_move("captured");
+        let mut folded = Vec::new();
+        let capture = store.capture_checkpoint_relocations(7, 2, |record| {
+            folded.push(record.sequence);
+        }).unwrap();
+        assert_eq!(folded, vec![captured_sequence]);
+        assert_eq!(capture.through_sequence(), captured_sequence);
+        let late_sequence = append_move("late");
+        let meta_sequence = store.append_delta(
+            7, Vec::new(), Vec::new(), Some(2), Some(MetaItem::default()), false, true,
+        ).unwrap();
+        let report = store.gc_reflected_after_relocations(
+            7, 2, meta_sequence, 0, &capture,
+        ).unwrap();
+        assert_eq!(report.records_removed, 1, "{report:?}");
+        let survivors = store.read_delta_records(7, 0).unwrap();
+        assert_eq!(survivors.iter().map(|record| record.sequence).collect::<Vec<_>>(),
+            vec![late_sequence, meta_sequence]);
+    }
+
+    #[test]
+    fn relocation_capture_unlinks_sealed_moves() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store.append_relocation(
+            7, vec![block_item(1, "moved", false)],
+            vec![block_item(2, "moved", false)], vec![String::new()],
+        ).unwrap();
+        let active_len = index_log_path(dir.path(), 7).metadata().unwrap().len();
+        set_index_log_segment_bytes_for_test(Some(active_len));
+        store.append_delta(7, Vec::new(), Vec::new(), Some(2), None, false, true).unwrap();
+        let capture = store.capture_checkpoint_relocations(7, 2, |_| {}).unwrap();
+        assert_eq!(capture.pieces.len(), 1);
+        assert_eq!(capture.pieces[0].span.max_applied_wal, INDEX_SEGMENT_UNREFLECTED);
+        let meta_sequence = store.append_delta(
+            7, Vec::new(), Vec::new(), Some(2), Some(MetaItem::default()), false, true,
+        ).unwrap();
+        let report = store.gc_reflected_after_relocations(
+            7, 2, meta_sequence, 0, &capture,
+        ).unwrap();
+        assert!(report.records_removed >= 1, "{report:?}");
+        assert!(report.dropped_segments >= 1, "{report:?}");
+        assert!(!capture.pieces[0].path.exists());
+        assert!(store.read_delta_records(7, 0).unwrap().iter()
+            .all(|record| record.relocated_from.is_empty()));
+    }
+
+    #[test]
+    fn relocation_capture_preserves_unknown_content_and_later_wal() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store.append_relocation(
+            7, vec![block_item(1, "moved", false)],
+            vec![block_item(2, "moved", false)], vec![String::new()],
+        ).unwrap();
+        let unknown = store.append_delta(
+            7, Vec::new(), vec![serde_json::json!({"key": "expired"}).into()],
+            None, None, false, true,
+        ).unwrap();
+        let later_wal = store.append_delta(
+            7, vec![block_item(1, "newer", false)], Vec::new(), Some(9), None, false, true,
+        ).unwrap();
+        let active_len = index_log_path(dir.path(), 7).metadata().unwrap().len();
+        set_index_log_segment_bytes_for_test(Some(active_len));
+        store.append_delta(7, Vec::new(), Vec::new(), Some(2), None, false, true).unwrap();
+        let capture = store.capture_checkpoint_relocations(7, 2, |_| {}).unwrap();
+        assert_eq!(capture.pieces.len(), 1);
+        let meta_sequence = store.append_delta(
+            7, Vec::new(), Vec::new(), Some(2), Some(MetaItem::default()), false, true,
+        ).unwrap();
+        let report = store.gc_reflected_after_relocations(
+            7, 2, meta_sequence, 0, &capture,
+        ).unwrap();
+        assert_eq!(report.dropped_segments, 0, "{report:?}");
+        let survivors = store.read_delta_records(7, 0).unwrap();
+        assert!(survivors.iter().any(|record| record.sequence == unknown));
+        assert!(survivors.iter().any(|record| record.sequence == later_wal));
+    }
+
+    #[test]
+    fn relocation_capture_rejects_other_store_and_replaced_piece() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store.append_relocation(
+            7, vec![block_item(1, "moved", false)],
+            vec![block_item(2, "moved", false)], vec![String::new()],
+        ).unwrap();
+        let active_len = index_log_path(dir.path(), 7).metadata().unwrap().len();
+        set_index_log_segment_bytes_for_test(Some(active_len));
+        store.append_delta(7, Vec::new(), Vec::new(), Some(2), None, false, true).unwrap();
+        let capture = store.capture_checkpoint_relocations(7, 2, |_| {}).unwrap();
+        let piece = &capture.pieces[0];
+        assert!(capture.reflects_piece(&piece.path, piece.span, 2));
+        let replacement = piece.path.with_extension("replacement");
+        std::fs::copy(&piece.path, &replacement).unwrap();
+        std::fs::rename(&replacement, &piece.path).unwrap();
+        assert!(!capture.reflects_piece(&piece.path, piece.span, 2));
+        let other = LocalIndexLogStore::new(dir.path());
+        assert!(other.gc_reflected_after_relocations(7, 2, 100, 0, &capture).is_err());
+        assert!(store.gc_reflected_after_relocations(8, 2, 100, 0, &capture).is_err());
+    }
+
+    #[test]
+    fn relocation_capture_yields_to_appends_and_excludes_the_late_tail() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for (rotate, sealed_first) in [(false, false), (true, false), (false, true), (true, true)] {
+            let _rolling = roll_at(0);
+            let dir = tempfile::tempdir().unwrap();
+            let store = LocalIndexLogStore::new(dir.path());
+            let key = "captured".repeat(16 * 1024);
+            let first = store.append_relocation(
+                7, vec![block_item(1, &key, false)], vec![block_item(2, &key, false)],
+                vec![String::new()],
+            ).unwrap();
+            assert!(index_log_path(dir.path(), 7).metadata().unwrap().len()
+                > 64 * 1024);
+            let cutoff = if sealed_first {
+                set_index_log_segment_bytes_for_test(Some(1));
+                let sequence = store.append_relocation(
+                    7, vec![block_item(1, "initial-active", false)],
+                    vec![block_item(2, "initial-active", false)], vec![String::new()],
+                ).unwrap();
+                set_index_log_segment_bytes_for_test(Some(0));
+                sequence
+            } else { first };
+            let (started_tx, started_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let capturing = store.clone();
+            let worker = std::thread::spawn(move || {
+                let mut folded = Vec::new();
+                let mut started = Some(started_tx);
+                let result = capturing.capture_checkpoint_relocations(7, 2, |record| {
+                    folded.push(record.sequence);
+                    if let Some(sender) = started.take() {
+                        sender.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                    }
+                });
+                result.map(|capture| (capture, folded))
+            });
+            started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let (appended_tx, appended_rx) = mpsc::sync_channel(1);
+            let appending = store.clone();
+            let writer = std::thread::spawn(move || {
+                let _rolling = roll_at(if rotate { 1 } else { 0 });
+                let sequence = appending.append_relocation(
+                    7, vec![block_item(1, "late", false)],
+                    vec![block_item(2, "late", false)], vec![String::new()],
+                ).unwrap();
+                appended_tx.send(sequence).unwrap();
+                sequence
+            });
+            let completed_before_release = appended_rx.recv_timeout(Duration::from_secs(5));
+            release_tx.send(()).unwrap();
+            let (capture, folded) = worker.join().unwrap().unwrap();
+            let late = writer.join().unwrap();
+            assert!(completed_before_release.is_ok(),
+                "append waited for model folding; rotate={rotate}, sealed_first={sealed_first}");
+            assert_eq!(folded, if sealed_first { vec![first, cutoff] } else { vec![first] });
+            assert_eq!(capture.through_sequence(), cutoff);
+            assert!(late > capture.through_sequence());
+            let meta = store.append_delta(
+                7, Vec::new(), Vec::new(), Some(2), Some(MetaItem::default()), false, true,
+            ).unwrap();
+            store.gc_reflected_after_relocations(7, 2, meta, 0, &capture).unwrap();
+            assert!(store.read_delta_records(7, 0).unwrap().iter()
+                .any(|record| record.sequence == late));
+        }
+    }
+
+    #[test]
+    fn relocation_capture_propagates_a_failed_queued_write_before_folding() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store.append_relocation(
+            7, vec![block_item(1, "moved", false)],
+            vec![block_item(2, "moved", false)], vec![String::new()],
+        ).unwrap();
+        let _queued = group_write_in_test(true);
+        let _inactive = flusher_in_test(false);
+        assert_eq!(store.append_delta(
+            7, vec![block_item(1, "queued", false)], Vec::new(), Some(5), None, true, false,
+        ).unwrap(), 2);
+        FAIL_NEXT_FRAME_WRITE.with(|fault| fault.set(true));
+        let mut folded = 0;
+        assert!(store.capture_checkpoint_relocations(7, 2, |_| folded += 1).is_err());
+        assert_eq!(folded, 0, "an incomplete flush cannot establish a capture cutoff");
+        let capture = store.capture_checkpoint_relocations(7, 2, |_| folded += 1).unwrap();
+        assert_eq!(folded, 1);
+        assert_eq!(capture.through_sequence(), 2);
+        assert_eq!(store.read_delta_records(7, 0).unwrap().iter()
+            .map(|record| record.sequence).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn relocation_capture_rejects_a_sealed_piece_beyond_its_cutoff() {
+        let _rolling = roll_at(1);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        for key in ["first", "second"] {
+            store.append_relocation(
+                7, vec![block_item(1, key, false)], vec![block_item(2, key, false)],
+                vec![String::new()],
+            ).unwrap();
+        }
+        store.append_delta(
+            7, Vec::new(), Vec::new(), Some(2), Some(MetaItem::default()), false, true,
+        ).unwrap();
+        assert_eq!(index_log_segment_paths(dir.path(), 7).iter()
+            .filter_map(|path| sealed_index_log_span(path, 7)).count(), 2);
+        store.stream(7).lock().unwrap().last_sequence_by_shard.insert(7, 1);
+        assert!(matches!(store.capture_checkpoint_relocations(7, 2, |_| {}),
+            Err(IndexLogError::Corruption(_))));
+    }
+
     /// An anchor-less delta that still carries content must SURVIVE the post-dump sweep.
     ///
     /// The sweep read a missing anchor as anchor 0 and 0 is at or below every anchor, so a delta
@@ -5482,7 +8151,7 @@ mod tests {
         store
             .append_delta(3, vec![block_item(1, "covered", false)], Vec::new(), Some(2), None, false, true)
             .unwrap();
-        // seq 2: no anchor at all, and it carries page items. Must STAY.
+        // seq 2: no anchor at all, and it carries block items. Must STAY.
         store
             .append_delta(3, vec![block_item(1, "anchorless", false)], Vec::new(), None, None, false, true)
             .unwrap();
@@ -5492,7 +8161,7 @@ mod tests {
             .append_delta(
                 3,
                 Vec::new(),
-                vec![serde_json::json!({"key": "expired"})],
+                vec![serde_json::json!({"key": "expired"}).into()],
                 None,
                 None,
                 false,
@@ -5546,7 +8215,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalIndexLogStore::new(dir.path());
         // seq 1: a whole-index line, which is anchor-less by construction.
-        store.append_json(8, b"{\"value\":1}").unwrap();
+        store.append_index_bytes(8, &fixture_index("value1")).unwrap();
         // seq 2: a delta record with no anchor and no content.
         store
             .append_delta(8, Vec::new(), Vec::new(), None, None, false, true)
@@ -5589,7 +8258,7 @@ mod tests {
                 .append_delta(
                     3,
                     Vec::new(),
-                    vec![serde_json::json!({ "key": format!("expired-{round:03}") })],
+                    vec![serde_json::json!({ "key": format!("expired-{round:03}") }).into()],
                     None,
                     None,
                     false,
@@ -5739,7 +8408,7 @@ mod tests {
             .append_delta(
                 6,
                 Vec::new(),
-                vec![serde_json::json!({ "key": "hidden-tombstone" })],
+                vec![serde_json::json!({ "key": "hidden-tombstone" }).into()],
                 None,
                 None,
                 false,
@@ -5810,7 +8479,7 @@ mod tests {
             .append_delta(
                 2,
                 Vec::new(),
-                vec![serde_json::json!({ "key": "tombstone" })],
+                vec![serde_json::json!({ "key": "tombstone" }).into()],
                 None,
                 None,
                 false,
@@ -5884,7 +8553,7 @@ mod tests {
                         .unwrap();
                 } else {
                     store
-                        .append_json(5, format!("{{\"value\":{value}}}").as_bytes())
+                        .append_index_bytes(5, &fixture_index(value))
                         .unwrap();
                 }
             }
@@ -6032,7 +8701,7 @@ mod tests {
             .append_delta(
                 7,
                 Vec::new(),
-                vec![serde_json::json!({ "key": "first" })],
+                vec![serde_json::json!({ "key": "first" }).into()],
                 None,
                 None,
                 false,
@@ -6056,7 +8725,7 @@ mod tests {
             .append_delta(
                 7,
                 Vec::new(),
-                vec![serde_json::json!({ "key": "last" })],
+                vec![serde_json::json!({ "key": "last" }).into()],
                 None,
                 None,
                 false,
@@ -6134,7 +8803,7 @@ mod tests {
         let store = LocalIndexLogStore::new(dir.path());
         for i in 1..=4 {
             store
-                .append_json(5, format!("{{\"value\":{i}}}").as_bytes())
+                .append_index_bytes(5, &fixture_index(i))
                 .unwrap();
         }
         drop(store);
@@ -6221,81 +8890,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_index_item_written_with_the_old_field_names_still_loads() {
-        // The names are short now because they repeat once per ITEM for the life of the log.
-        // Every record already on disk spells them out, so each short name keeps its old
-        // spelling as an alias -- including `routing_slot`, which was itself a rename.
-        let legacy = serde_json::json!({
-            "kind": "page",
-            "routing_slot": 545210715_u32,
-            "page_ref_key": "string:m:0::0:0:126:0:0",
-            "object_key": "m:0",
-            "model_id": "string",
-            "object_id": 122110326161599232_u64,
-            "page_id": 0,
-            "size": 126,
-            "in_log": false,
-            "deleted": false
-        });
-        // THE SLOT, read where it now lives. `size` is not a field any more -- it is derived
-        // from the address -- so the alias this test exists for is asserted on the wire struct
-        // the conversion reads. That observes the stored value directly, where the old form
-        // could have been satisfied by a derivation that happened to agree.
-        let wire: IndexItemWire =
-            serde_json::from_value(legacy.clone()).expect("a legacy item must load as a wire row");
-        assert_eq!(wire.size, 126, "the legacy `size` key must still reach the wire row");
-
-        let item: IndexItem = serde_json::from_value(legacy).expect("a legacy item must load");
-        assert_eq!(item.routing_bucket, 545210715);
-        assert_eq!(item.object_key.as_ref(), "m:0");
-        assert_eq!(item.object_id, 122110326161599232);
-        // The row carries no address, so there is no payload to derive a size from -- which is
-        // the state this legacy row describes rather than a loss.
-        assert!(item.entry.is_none(), "a legacy row with no address has no payload");
-        assert!(!item.deleted);
-    }
-
-    /// The old `page_id` key must still land in the renamed `block_id` field.
+    /// AN INDEX ITEM SPELLED WITH A RETIRED NAME IS NOT READ AS THE SAME ITEM.
     ///
-    /// The guard above spells `page_id` in its fixture, but it writes 0 there and never reads
-    /// the field back -- and every field here carries `serde(default)`, so it fills in the same
-    /// 0 whether the alias survives or not. Dropping `alias = "page_id"` leaves that guard
-    /// passing. This one asserts a value that is NOT the default, so the alias is what makes it
-    /// pass, which is the property the rename to `block_id` now rests on.
+    /// The first release carries no installed base, so the long names an older log used
+    /// (`routing_slot`, `page_ref_key`) and the retired kind token `page` are not accepted. Each
+    /// is swapped in alone for the short name the writer produces, against a control that the
+    /// unmodified item loads with those values populated.
     #[test]
-    fn the_old_page_id_key_still_loads_into_the_renamed_block_id_field() {
-        let legacy = serde_json::json!({
-            "kind": "page",
-            "routing_slot": 545210715_u32,
-            "page_ref_key": "string:m:0::0:0:126:0:0",
-            "object_key": "m:0",
-            "model_id": "string",
-            "object_id": 122110326161599232_u64,
-            "page_id": 4242,
-            "size": 126,
-            "in_log": false,
-            "deleted": false
-        });
-        assert_ne!(
-            4242, u64::default(),
-            "the fixture value must not be the serde default, or this cannot fail"
-        );
-        // READ AT THE WIRE, because the renamed field is no longer a field: `block_id` is
-        // derived from the address now. The subject of this test is the KEY MAPPING, and the
-        // wire row is where that mapping lands, so this asserts it without a conversion in
-        // between.
-        let wire: IndexItemWire =
-            serde_json::from_value(legacy.clone()).expect("a legacy item must load as a wire row");
-        assert_eq!(
-            wire.block_id, 4242,
-            "the old `page_id` key must still reach the renamed `block_id` slot"
-        );
-        // And the conversion still accepts the row.
-        let item: IndexItem = serde_json::from_value(legacy).expect("a legacy item must load");
+    fn an_index_item_spelled_with_a_retired_name_is_not_read_as_the_same_item() {
+        const CURRENT: &str = r#"{"k":"block","rb":545210715,"pk":"string:m:0::0:0:126:0:0","ok":"m:0","mi":"string","oi":122110326161599232,"pi":4242,"sz":126,"il":false,"d":false}"#;
+        let original: IndexItem = serde_json::from_str(CURRENT).expect("the control loads");
+        assert_eq!(original.routing_bucket, 545210715);
+        assert_eq!(original.block_ref_key, "string:m:0::0:0:126:0:0");
+        assert_eq!(original.kind, IndexItemKind::Block);
+
+        let by_slot = CURRENT.replace("\"rb\":", "\"routing_slot\":");
+        assert_ne!(by_slot, CURRENT, "the swap of `rb` did not take");
+        let loaded = serde_json::from_str::<IndexItem>(&by_slot);
         assert!(
-            item.entry.is_none(),
-            "this legacy row carries no address, so it has no payload"
+            loaded.as_ref().map_or(true, |item| item.routing_bucket != 545210715),
+            "`routing_slot` was read as the routing bucket: the retired name is accepted"
+        );
+
+        let by_page_key = CURRENT.replace("\"pk\":", "\"page_ref_key\":");
+        assert_ne!(by_page_key, CURRENT, "the swap of `pk` did not take");
+        let loaded = serde_json::from_str::<IndexItem>(&by_page_key);
+        assert!(
+            loaded.as_ref().map_or(true, |item| item.block_ref_key != original.block_ref_key),
+            "`page_ref_key` was read as the block ref key: the retired name is accepted"
+        );
+
+        let by_page_kind = CURRENT.replace("\"k\":\"block\"", "\"k\":\"page\"");
+        assert_ne!(by_page_kind, CURRENT, "the swap of the kind token did not take");
+        assert!(
+            serde_json::from_str::<IndexItem>(&by_page_kind).is_err(),
+            "the retired kind token `page` was read: the retired name is accepted"
         );
     }
 
@@ -6470,6 +9099,109 @@ mod tests {
         assert_eq!(store.latest_slab_catalog(6).unwrap().unwrap(), newer);
     }
 
+    fn restore_catalog(version: u64) -> MetaItem {
+        MetaItem {
+            version, start_wal_sequence: version, timestamp_ms: version, slab_version: version,
+            slabs: vec![SlabCatalogEntry {
+                block_slab_id: 0, state: SlabCatalogState::Active,
+                physical_bytes: version, logical_bytes: version,
+                created_unix_ms: None, updated_unix_ms: None,
+                first_block_id: None, last_block_id: None, version,
+            }],
+        }
+    }
+
+    #[test]
+    fn restore_prefix_folds_records_and_catalog_once() {
+        let _rolling = roll_at(1);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        let catalog = restore_catalog(1);
+        store.append_delta(7, vec![], vec![], Some(1), Some(catalog.clone()), false, true).unwrap();
+        store.append_delta(7, vec![block_item(1, "data", false)], vec![], Some(9), None, true, true).unwrap();
+        store.append_delta(7, vec![], vec![], Some(10), Some(MetaItem::default()), false, true).unwrap();
+        drop(store);
+        let store = LocalIndexLogStore::new(dir.path());
+        let bytes: u64 = index_log_segment_paths(dir.path(), 7).iter()
+            .map(|path| path.metadata().unwrap().len()).sum();
+        let (before, reads_before) = index_log_piece_read_counts_on_this_thread();
+        let mut sequences = Vec::new();
+        let recovered = store.recover_delta_records(7, |record| sequences.push(record.sequence)).unwrap();
+        let (after, reads_after) = index_log_piece_read_counts_on_this_thread();
+        assert_eq!(sequences, vec![1, 2, 3]);
+        assert_eq!(recovered, Some(catalog), "empty metadata must not hide the sealed catalog");
+        assert_eq!(after - before, bytes, "each retained byte must be read only once");
+        assert_eq!(reads_after - reads_before, 3);
+    }
+
+    #[test]
+    fn restore_prefix_rejects_corruption_after_a_valid_catalog() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store.append_delta(7, vec![], vec![], Some(1), Some(restore_catalog(1)), false, true).unwrap();
+        let mut file = std::fs::OpenOptions::new().append(true).open(index_log_path(dir.path(), 7)).unwrap();
+        use std::io::Write;
+        file.write_all(&crate::log_framing::encode_record(b"not an index record")).unwrap();
+        file.sync_all().unwrap();
+        let mut seen = 0;
+        assert!(store.recover_delta_records(7, |_| seen += 1).is_err());
+        assert_eq!(seen, 1, "the valid prefix must be encountered before corruption");
+    }
+
+    #[test]
+    fn restore_prefix_recovers_the_protobuf_catalog() {
+        struct WriterReset(bool);
+        impl Drop for WriterReset {
+            fn drop(&mut self) { PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.set(self.0)); }
+        }
+        let previous = PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.replace(true));
+        let _reset = WriterReset(previous);
+        restore_prefix_folds_records_and_catalog_once();
+    }
+
+    #[test]
+    fn restore_prefix_yields_to_append_and_excludes_rotated_tail() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        for rotate in [false, true] {
+            let _rolling = roll_at(0);
+            let dir = tempfile::tempdir().unwrap();
+            let store = LocalIndexLogStore::new(dir.path());
+            store.append_delta(7, vec![], vec![], Some(1), Some(restore_catalog(1)), false, true).unwrap();
+            let (started_tx, started_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let reader = store.clone();
+            let reading = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut started = Some(started_tx);
+                let catalog = reader.recover_delta_records(7, |record| {
+                    seen.push(record.sequence);
+                    if let Some(sender) = started.take() {
+                        sender.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                    }
+                }).unwrap();
+                (seen, catalog)
+            });
+            started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let writer = store.clone();
+            let (done_tx, done_rx) = mpsc::sync_channel(1);
+            let writing = std::thread::spawn(move || {
+                let _rolling = roll_at(if rotate { 1 } else { 0 });
+                writer.append_delta(7, vec![], vec![], Some(2), Some(restore_catalog(2)), false, true).unwrap();
+                done_tx.send(()).unwrap();
+            });
+            let completed = done_rx.recv_timeout(Duration::from_secs(5));
+            release_tx.send(()).unwrap();
+            let (seen, catalog) = reading.join().unwrap();
+            writing.join().unwrap();
+            assert!(completed.is_ok(), "restore decoding held the append mutex");
+            assert_eq!(seen, vec![1]);
+            assert_eq!(catalog, Some(restore_catalog(1)), "late metadata escaped the captured prefix");
+        }
+    }
+
     /// The interval holds a second dump off, and a shard that has never dumped is not held.
     ///
     /// Both halves matter and neither alone is enough. A rule that only checked the gap would
@@ -6516,7 +9248,7 @@ mod tests {
         // restored the key too late would still pass -- which is what the first version of this
         // test did.
         // THE PARAMETER THAT VARIED THE FIXTURE IS NOW AN OFFSET, NOT AN ELEMENT NAME. These
-        // items were distinguished only by their component, and nothing can carry one: with the
+        // items were distinguished only by their element name, and nothing can carry one: with the
         // name gone the four cases below would have built runs of IDENTICAL rows, and a fixture
         // parameter that varies nothing is how a case list stops testing what it names. The
         // offset is in the handle derivation, so it varies the thing the round trip is about.
@@ -6577,16 +9309,61 @@ mod tests {
             // it would have produced a handle derived against an empty key.
             let handles: Vec<String> =
                 read[0].items.iter().map(|item| item.block_ref_key.clone()).collect();
-            assert_eq!(handles, expected_handles, "{label}: page handles did not round-trip");
+            assert_eq!(handles, expected_handles, "{label}: block handles did not round-trip");
 
             let distinct = expected.iter().collect::<std::collections::BTreeSet<_>>().len();
             let hoisted = read[0].shared_object_key.is_some();
             assert_eq!(
                 hoisted,
-                distinct == 1,
-                "{label}: hoisted={hoisted} with {distinct} distinct key(s)"
+                items.len() > 1 && distinct == 1,
+                "{label}: hoisted={hoisted} with {} item(s) and {distinct} distinct key(s)",
+                items.len(),
             );
         }
+    }
+
+    #[test]
+    fn a_single_item_keeps_its_key_without_growing_the_record() {
+        let item = block_item(1, "ctx:event:41", false);
+        let mut blanked = item.clone();
+        blanked.object_key = empty_object_key();
+
+        let record = |item, shared_object_key| IndexDeltaRecord::<serde_json::Value> {
+            shard_id: 11,
+            sequence: 1,
+            items: vec![item],
+            meta: None,
+            applied_wal_sequence: Some(1),
+            upsert: true,
+            key_states: Vec::new(),
+            shared_object_key,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
+        };
+        let inline = encode_index_payload(&record(item.clone(), None), INDEX_LOG_SHAPE_DELTA).unwrap();
+        let moved = encode_index_payload(
+            &record(blanked, Some(item.object_key.to_string())),
+            INDEX_LOG_SHAPE_DELTA,
+        )
+        .unwrap();
+        assert_eq!(
+            inline.len(),
+            moved.len(),
+            "moving a lone key must not be described as byte compression",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store
+            .append_delta(11, vec![item], Vec::new(), Some(1), None, false, true)
+            .unwrap();
+        let records = store.read_delta_records(11, 0).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(
+            records[0].shared_object_key.is_none(),
+            "a lone item must keep its existing shared key allocation",
+        );
+        assert_eq!(records[0].items[0].object_key.as_ref(), "ctx:event:41");
     }
 
     /// What hoisting the key is worth, on a record shaped like a timestamped write.
@@ -6602,7 +9379,7 @@ mod tests {
                 object_key: "ctx:event:41:tenant-7".into(),
                 model_id: "feature".to_string(),
                 // THE ROWS ARE IDENTICAL NOW, AND THAT IS HONEST FOR THIS FIXTURE. They were
-                // distinguished only by a component, which no row can carry. This arm measures a
+                // distinguished only by an element name, which no row can carry. This arm measures a
                 // per-row FLOOR -- address-less, handle-less, by design -- so a run of identical
                 // rows is the floor it is about rather than a weakened case.
                 object_id: 0,
@@ -6621,7 +9398,7 @@ mod tests {
             item.object_key = empty_object_key();
         }
         let before = encode_index_payload(
-            &IndexDeltaRecord {
+            &IndexDeltaRecord::<serde_json::Value> {
                 shard_id: 11,
                 sequence: 1,
                 items,
@@ -6630,13 +9407,15 @@ mod tests {
                 upsert: true,
                 key_states: Vec::new(),
                 shared_object_key: None,
+                relocated_from: Vec::new(),
+                relocated_elements: Vec::new(),
             },
             INDEX_LOG_SHAPE_DELTA,
         )
         .unwrap()
         .len();
         let after = encode_index_payload(
-            &IndexDeltaRecord {
+            &IndexDeltaRecord::<serde_json::Value> {
                 shard_id: 11,
                 sequence: 1,
                 items: hoisted,
@@ -6645,6 +9424,8 @@ mod tests {
                 upsert: true,
                 key_states: Vec::new(),
                 shared_object_key: Some(shared.to_string()),
+                relocated_from: Vec::new(),
+                relocated_elements: Vec::new(),
             },
             INDEX_LOG_SHAPE_DELTA,
         )
@@ -6686,6 +9467,185 @@ mod tests {
         RollingThreshold
     }
 
+    /// Measurement harness, not a gate: what one index-GC gate call costs on a DEEP log, ledger against
+    /// walk. `--ignored --nocapture`, one test thread, `LOG_PIECES=<n>` (default 2000) pieces of the
+    /// shipped 64 KiB (about 128 MiB of log). Prints microseconds per call for the ledger-backed gate,
+    /// the walked gate, the ledger length and the walked length, and the directory listings each made.
+    #[test]
+    #[ignore]
+    fn what_the_index_gate_costs_on_a_deep_log() {
+        let pieces: usize = std::env::var("LOG_PIECES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2000);
+        let _rolling = roll_at(64 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        let mut value = 0usize;
+        while store.piece_count(7) < pieces {
+            for _ in 0..2000 {
+                store.append_index_bytes(7, &fixture_index(value)).unwrap();
+                value += 1;
+            }
+        }
+        let floor = last_sequence_at(dir.path(), 7).unwrap() / 2;
+        let calls = 200u32;
+        let time = |name: &str, f: &dyn Fn()| {
+            f();
+            let listings = probe::dir_listings();
+            let started = std::time::Instant::now();
+            for _ in 0..calls {
+                f();
+            }
+            let per_call = started.elapsed().as_micros() as f64 / f64::from(calls);
+            eprintln!(
+                "G {name:<22} {per_call:>10.1} us/call  dir listings in {calls} calls: {}",
+                probe::dir_listings() - listings
+            );
+        };
+        eprintln!("G log: {} pieces, {} records, {} bytes", store.piece_count(7), value, index_log_total_bytes(dir.path(), 7));
+        time("gate_summary (ledger)", &|| {
+            store.gate_summary(7, floor);
+        });
+        time("gate_summary_walked", &|| {
+            store.gate_summary_walked(7, floor);
+        });
+        time("log_len_bytes (ledger)", &|| {
+            store.log_len_bytes(7);
+        });
+        time("index_log_total_bytes", &|| {
+            index_log_total_bytes(dir.path(), 7);
+        });
+    }
+
+    /// THE GATE THAT ANSWERS FROM MEMORY AGREES WITH THE ONE THAT WALKS THE DIRECTORY, through every
+    /// way the log changes, and it stops listing the directory once it is warm.
+    ///
+    /// `gate_summary_walked` lists the directory and `stat`s every piece on each call; `gate_summary`
+    /// keeps the sealed pieces in a ledger and the piece being written in the append-maintained record
+    /// boundaries. A ledger is only as good as the places that keep it in step, so this drives each of
+    /// them -- appends that seal pieces, both collectors that unlink them, a rewrite of the piece being
+    /// written, and a second store opened over the same directory -- and compares ALL the gate's counts
+    /// after each, at floors below, inside and above the log.
+    ///
+    /// Planted faults: dropping the push in `note_sealed_piece` leaves the ledger a piece short after
+    /// the first seal; keeping the ledger after the budgeted collector unlinked pieces leaves it with
+    /// pieces that no longer exist. Both fail the comparison right after the change.
+    #[test]
+    fn the_ledger_gate_agrees_with_the_walked_gate_through_every_change_to_the_log() {
+        let _rolling = roll_at(2 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        let mut compared = 0usize;
+        let compare = |store: &LocalIndexLogStore, what: &str, compared: &mut usize| {
+            let last = last_sequence_at(dir.path(), 7).unwrap_or(0);
+            for floor in [0, 1, last / 3, last / 2, last.saturating_sub(1), last + 1, u64::MAX / 2] {
+                let walked = store.gate_summary_walked(7, floor);
+                let ledger = store.gate_summary(7, floor);
+                assert_eq!(
+                    (
+                        ledger.records,
+                        ledger.removable_records,
+                        ledger.removable_bytes,
+                        ledger.bytes,
+                        ledger.pieces,
+                        ledger.pieces_named
+                    ),
+                    (
+                        walked.records,
+                        walked.removable_records,
+                        walked.removable_bytes,
+                        walked.bytes,
+                        walked.pieces,
+                        walked.pieces_named
+                    ),
+                    "{what}: the ledger gate disagrees with the walked one at floor {floor} \
+                     (ledger {ledger:?}, walked {walked:?})"
+                );
+                *compared += 1;
+            }
+            assert_eq!(
+                store.log_len_bytes(7),
+                index_log_total_bytes(dir.path(), 7),
+                "{what}: the ledger length disagrees with the walked one"
+            );
+        };
+
+        // Asked BEFORE the first append, so the ledger exists and every seal that follows has to be
+        // pushed onto it rather than found by a listing.
+        compare(&store, "empty log", &mut compared);
+        for value in 0..500usize {
+            if value % 2 == 0 {
+                store.append_index_bytes(7, &fixture_index(value)).unwrap();
+            } else {
+                store
+                    .append_delta(
+                        7,
+                        vec![block_item(1, &format!("k{value}"), false)],
+                        Vec::new(),
+                        Some(value as u64 / 4),
+                        None,
+                        false,
+                        true,
+                    )
+                    .unwrap();
+            }
+            if value % 23 == 0 {
+                compare(&store, &format!("after append {value}"), &mut compared);
+            }
+        }
+        assert!(
+            store.piece_count(7) >= 8,
+            "the fixture must seal several pieces or the ledger is untested: {}",
+            store.piece_count(7)
+        );
+        compare(&store, "after the appends", &mut compared);
+
+        // Warm, the ledger gate lists no directory and the walked one lists it every call.
+        let before = probe::dir_listings();
+        for _ in 0..20 {
+            store.gate_summary(7, 100);
+        }
+        assert_eq!(
+            probe::dir_listings(),
+            before,
+            "a warm ledger gate must not list the log directory"
+        );
+        let before = probe::dir_listings();
+        store.gate_summary_walked(7, 100);
+        assert!(probe::dir_listings() > before, "the walked gate lists it: that is the cost");
+
+        // A second store over the same directory sees the same log.
+        let peer = LocalIndexLogStore::new(dir.path());
+        compare(&peer, "a second store over the same directory", &mut compared);
+
+        // The collector updates the ledger after confirmed unlinks; the walked gate must agree.
+        let last = last_sequence_at(dir.path(), 7).unwrap();
+        let report = store.gc_before_sequence_limited(7, last / 2, 0).unwrap();
+        assert!(report.dropped_segments > 0, "fixture: pieces must go: {report:?}");
+        compare(&store, "after the budgeted sweep unlinked pieces", &mut compared);
+
+        // A rewrite of the piece being written changes its length, so its boundaries are rebuilt.
+        let _ = store.gc_before_sequence_limited(7, last - 2, 5).unwrap();
+        compare(&store, "after a rewrite of the piece being written", &mut compared);
+
+        // The post-dump collector, then more appends over the rebuilt ledger.
+        let meta_sequence = store
+            .append_delta(7, Vec::new(), Vec::new(), Some(50), Some(MetaItem::default()), false, true)
+            .unwrap();
+        compare(&store, "after a meta record", &mut compared);
+        let _ = store.gc_reflected_before_anchor(7, 50, meta_sequence, 0).unwrap();
+        compare(&store, "after the post-dump collector", &mut compared);
+        for value in 0..200usize {
+            store.append_index_bytes(7, &fixture_index(value + 1000)).unwrap();
+            if value % 29 == 0 {
+                compare(&store, &format!("after append {} on the rebuilt ledger", value + 1000), &mut compared);
+            }
+        }
+        compare(&store, "at the end", &mut compared);
+        assert!(compared >= 60, "the comparison must run many times: {compared}");
+    }
+
     /// Reclaim costs what it REMOVES, not what it KEEPS.
     ///
     /// This log used to be one file per shard, and the collector reclaimed it by reading the file
@@ -6719,7 +9679,7 @@ mod tests {
             let store = LocalIndexLogStore::new(dir.path());
             for value in 0..records {
                 store
-                    .append_json(5, format!("{{\"value\":{value}}}").as_bytes())
+                    .append_index_bytes(5, &fixture_index(value))
                     .unwrap();
             }
             let written = store.log_len_bytes(5);
@@ -6883,9 +9843,9 @@ mod tests {
             let store = LocalIndexLogStore::new(dir.path());
             for value in 0..records {
                 store
-                    .append_json(
+                    .append_index_bytes(
                         7,
-                        format!("{{\"value\":{value},\"pad\":\"{}\"}}", "v".repeat(48)).as_bytes(),
+                        &fixture_index(value),
                     )
                     .unwrap();
             }
@@ -6943,6 +9903,36 @@ mod tests {
                 "the gate's byte count must be the log's on-disk length ({written} B) and must \
                  not be under what the records themselves occupy ({scanned_bytes} B), got {}",
                 gate.bytes
+            );
+
+            // THE BYTES THE REMOVABLE RECORDS OCCUPY, which is what the index-GC byte threshold
+            // is compared against. Checked against the same records read one by one: the names
+            // scale a sealed piece's length by its removable share, so the answer may differ
+            // from the true sum by how unevenly record sizes fall across the one piece the
+            // floor lands in, and by per-record framing -- both small against the whole.
+            let scanned_removable_bytes = store
+                .scan(7, 0, u64::MAX, u64::MAX)
+                .unwrap()
+                .iter()
+                .filter(|(_, raw)| {
+                    crate::log_framing::decode_line(raw)
+                        .ok()
+                        .and_then(|payload| decode_index_payload::<IndexRecordHead>(payload).ok())
+                        .is_some_and(|head| head.sequence < floor)
+                })
+                .map(|(_, raw)| raw.len() as u64)
+                .sum::<u64>();
+            assert!(
+                gate.removable_bytes > 0 && gate.removable_bytes < gate.bytes,
+                "a floor at 60% must leave some bytes removable and some not: {} of {} B",
+                gate.removable_bytes,
+                gate.bytes
+            );
+            let tolerance = piece + scanned_removable_bytes / 20;
+            assert!(
+                gate.removable_bytes.abs_diff(scanned_removable_bytes) <= tolerance,
+                "removable bytes from the names ({}) must agree with the records read one by one ({scanned_removable_bytes}) to within {tolerance} B",
+                gate.removable_bytes
             );
 
             // COST. What it decoded is the piece being written, and nothing else.
@@ -7022,7 +10012,7 @@ mod tests {
                 let store = LocalIndexLogStore::new(dir.path());
                 for value in 0..records {
                     store
-                        .append_json(5, format!("{{\"value\":{value}}}").as_bytes())
+                        .append_index_bytes(5, &fixture_index(value))
                         .unwrap();
                 }
                 let pieces = index_log_segment_paths(dir.path(), 5).len();
@@ -7056,7 +10046,7 @@ mod tests {
             let store = LocalIndexLogStore::new(dir.path());
             for value in 0..records {
                 store
-                    .append_json(5, format!("{{\"value\":{value}}}").as_bytes())
+                    .append_index_bytes(5, &fixture_index(value))
                     .unwrap();
             }
             assert_eq!(
@@ -7096,7 +10086,7 @@ mod tests {
             if index % 25 == 24 {
                 // A whole-index record shares this log and is not a delta.
                 store
-                    .append_json(6, format!("{{\"value\":{index}}}").as_bytes())
+                    .append_index_bytes(6, &fixture_index(index))
                     .unwrap();
             } else {
                 let sequence = store
@@ -7278,8 +10268,8 @@ mod tests {
     /// is left is the JSON itself -- quotes, braces, commas, and integers spelled in decimal.
     #[test]
     fn what_is_left_to_gain_from_a_binary_index_record() {
-        // One page item plus a key-state blob: the common delta the ingest path appends.
-        let line = r#"{"s":1,"q":1,"items":[{"k":"page","rb":545210715,
+        // One block item plus a key-state blob: the common delta the ingest path appends.
+        let line = r#"{"s":1,"q":1,"items":[{"k":"block","rb":545210715,
             "pk":"string:m:0::0:0:126:0:0","ok":"m:0","mi":"string",
             "oi":122110326161599232,"pi":0,
             "a":{"a":0,"l":126,"pi":0,"oi":122110326161599232,
@@ -7324,9 +10314,9 @@ mod tests {
         // because GC retains raw payloads and never re-encodes them.
         #[derive(serde::Deserialize)]
         struct AnchorProbe {
-            #[serde(rename = "q", alias = "sequence")]
+            #[serde(rename = "q")]
             sequence: u64,
-            #[serde(rename = "aw", alias = "applied_wal_sequence", default)]
+            #[serde(rename = "aw", default)]
             applied_wal_sequence: Option<u64>,
         }
         let probe: AnchorProbe = rmp_serde::from_slice(&packed).unwrap();
@@ -7349,7 +10339,7 @@ mod tests {
     /// sniff were wrong this is where it would show.
     #[test]
     fn one_log_file_can_hold_both_shapes() {
-        let json_record = IndexDeltaRecord {
+        let json_record: IndexDeltaRecord = IndexDeltaRecord {
             shard_id: 1,
             sequence: 1,
             items: vec![block_item(1, "a", false)],
@@ -7358,6 +10348,8 @@ mod tests {
             upsert: false,
             key_states: Vec::new(),
             shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
         };
         let binary_record = IndexDeltaRecord {
             sequence: 2,
@@ -7399,13 +10391,13 @@ mod tests {
     fn the_anchor_probe_reads_a_binary_record_without_decoding_the_rest() {
         #[derive(serde::Deserialize)]
         struct AnchorProbe {
-            #[serde(rename = "q", alias = "sequence")]
+            #[serde(rename = "q")]
             sequence: u64,
-            #[serde(rename = "aw", alias = "applied_wal_sequence", default)]
+            #[serde(rename = "aw", default)]
             applied_wal_sequence: Option<u64>,
         }
 
-        let record = IndexDeltaRecord {
+        let record: IndexDeltaRecord = IndexDeltaRecord {
             shard_id: 4,
             sequence: 77,
             items: vec![block_item(5, "c", false)],
@@ -7414,6 +10406,8 @@ mod tests {
             upsert: true,
             key_states: Vec::new(),
             shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
         };
         let mut packed = Vec::new();
         let mut ser = rmp_serde::Serializer::new(&mut packed).with_struct_map();
@@ -7450,6 +10444,135 @@ mod tests {
         // An empty payload has no container byte at all, and is refused the same way.
         let result: Result<IndexDeltaRecord, _> = decode_index_payload(&[]);
         assert!(matches!(result, Err(IndexLogError::Encoding(_))));
+    }
+
+    /// A RECORD THE BINARY ENCODER CANNOT PACK IS AN ERROR, NOT A JSON RECORD NO READER TAKES.
+    ///
+    /// Both encoders used to fall through to JSON when msgpack refused a record, on the stated
+    /// ground that the reader still takes it. This pins that it does not: a bare JSON record
+    /// starts with `{`, which `decode_index_payload` reads as codec 7, and refuses by name. A
+    /// record written that way was framed and checksummed like any other and only failed at the
+    /// next load.
+    ///
+    /// No record type in this tree fails to pack (they all derive `Serialize`), so the failure is
+    /// MADE: `Refuses` serialises fine to a human-readable format and errors on a binary one, which
+    /// is exactly the shape of failure the fallback existed for. It is the only way to drive the
+    /// arm, and the control is the same value through a human-readable serializer succeeding.
+    #[test]
+    fn a_record_the_binary_encoder_cannot_pack_is_refused_not_written_as_unreadable_json() {
+        struct Refuses;
+        impl serde::Serialize for Refuses {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                if serializer.is_human_readable() {
+                    serializer.serialize_str("fine as text")
+                } else {
+                    Err(serde::ser::Error::custom("refused by a binary serializer"))
+                }
+            }
+        }
+
+        // CONTROL: the value is serialisable, so the refusals below are the BINARY encoder's.
+        assert!(serde_json::to_vec(&Refuses).is_ok());
+
+        // ---- the buffer-reusing encoder: an error, and the buffer left EMPTY.
+        let mut out = vec![0xAA; 16];
+        let err = encode_index_payload_into(&Refuses, INDEX_LOG_SHAPE_DELTA, &mut out)
+            .expect_err("a record msgpack refuses was written anyway");
+        assert!(matches!(err, IndexLogError::Encoding(_)), "{err:?}");
+        assert!(out.is_empty(), "a half-written payload was left in the buffer: {out:?}");
+
+        // ---- the allocating encoder.
+        let err = encode_index_payload(&Refuses, INDEX_LOG_SHAPE_DELTA)
+            .expect_err("a record msgpack refuses was written anyway");
+        assert!(matches!(err, IndexLogError::Encoding(_)), "{err:?}");
+
+        // ---- WHY an error beats the fallback: JSON of a record is not readable by this build.
+        let a_record = IndexLogRecord {
+            shard_id: 1,
+            sequence: 2,
+            index: serde_json::Value::Null,
+        };
+        let bare_record = serde_json::to_vec(&a_record).unwrap();
+        assert_eq!(
+            bare_record[0], b'{',
+            "a JSON record starts with the byte the container reads as codec 7"
+        );
+        let refused: Result<IndexLogRecord, _> = decode_index_payload(&bare_record);
+        match refused {
+            Err(IndexLogError::Encoding(message)) => assert!(
+                message.contains('7'),
+                "the reader should refuse a bare JSON record as codec 7: {message}"
+            ),
+            other => panic!("a bare JSON record was read back, so the fallback was safe: {other:?}"),
+        }
+
+        // ---- CONTROL: a record that packs still encodes, in both encoders, with a container byte.
+        let ok = a_record;
+        let mut buffer = Vec::new();
+        encode_index_payload_into(&ok, INDEX_LOG_SHAPE_DELTA, &mut buffer).unwrap();
+        assert_eq!(index_container_parts(buffer[0]), (INDEX_LOG_CODEC_MSGPACK, INDEX_LOG_SHAPE_DELTA));
+        let allocated = encode_index_payload(&ok, INDEX_LOG_SHAPE_DELTA).unwrap();
+        assert_eq!(buffer, allocated);
+    }
+
+    /// NO JSON ENCODE ARM IS LEFT IN THE TWO INDEX-LOG PAYLOAD ENCODERS.
+    ///
+    /// The test above drives the failure; this sees an arm nobody reaches YET. It reads each
+    /// function's own code with comment lines removed, anchored on its declaration up to the next
+    /// function, and its POSITIVE CONTROL is the log's own record reader of legacy lines in this
+    /// file, which calls `serde_json`: a scan that could not see a `serde_json` call at all would
+    /// pass over any encoder.
+    #[test]
+    fn no_json_encode_arm_is_left_in_the_index_log_payload_encoders() {
+        let source = include_str!("index_log.rs");
+        fn body(source: &'static str, from: &str, to: &str) -> String {
+            let start = source
+                .find(from)
+                .unwrap_or_else(|| panic!("no declaration {from}"));
+            let rest = &source[start..];
+            let end = rest[from.len()..]
+                .find(to)
+                .unwrap_or_else(|| panic!("no declaration {to} after {from}"))
+                + from.len();
+            rest[..end]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let into = body(
+            source,
+            "pub(crate) fn encode_index_payload_into<",
+            "pub(crate) fn encode_index_payload<",
+        );
+        let alloc = body(
+            source,
+            "pub(crate) fn encode_index_payload<",
+            "pub(crate) fn decode_index_payload<",
+        );
+        for (name, code) in [("encode_index_payload_into", &into), ("encode_index_payload", &alloc)] {
+            assert!(code.len() > 300, "{name}: the scan found almost nothing");
+            assert!(
+                code.contains("rmp_serde::Serializer"),
+                "{name} is not the msgpack encoder this scan thinks it is"
+            );
+            assert!(
+                !code.contains("serde_json"),
+                "{name} still reaches for serde_json: a JSON encode arm survives, and the reader \
+                 refuses what it writes"
+            );
+        }
+        // The control: this file's struct definitions name `serde_json::Value`, so the scan's
+        // notion of "contains serde_json" is demonstrably able to fire on code in this file.
+        let record_def = body(
+            source,
+            "pub struct IndexLogRecord {",
+            "pub enum IndexItemKind {",
+        );
+        assert!(
+            record_def.contains("serde_json::Value"),
+            "the control no longer sees a serde_json use, so this scan could pass over an encoder"
+        );
     }
 
     /// An item that omits its default-valued fields still decodes, with those defaults.
@@ -7559,7 +10682,7 @@ mod tests {
         assert!(round_tripped.deleted, "a true deleted must still be written");
     }
 
-    /// A page handle reads whether it was written as a number or as text.
+    /// A block handle reads whether it was written as a number or as text.
     ///
     /// The handle is a `u64` everywhere but the log, where it is stringified -- 20 bytes of a
     /// 161-byte item. Moving the writer to the number cannot come first: msgpack refuses a type it
@@ -8024,13 +11147,7 @@ mod tests {
         // `serialize_seq(Some(INDEX_ITEM_SLOTS))`, so it ignores `with_struct_map()` -- an item encoded
         // "as a map" still comes out a sequence. The row is therefore only ever WRITTEN
         // positionally, and the named shape exists only on the READ side, for rows an older
-        // binary wrote through a derived `Serialize`.
-        //
-        // That read side is covered by name elsewhere in this module:
-        // `an_index_item_written_with_the_old_field_names_still_loads` and
-        // `the_old_page_id_key_still_loads_into_the_renamed_block_id_field` address the slots by
-        // their STORED NAMES, so a rename breaks them. Which is the division of labour: a
-        // rename is caught there, and order and arity -- which no named test can see -- here.
+        // binary wrote through a derived `Serialize`. Order and arity are what this test holds.
         let as_map = encode_as_map(&item, INDEX_LOG_SHAPE_DELTA);
         let still_a_sequence: Result<std::collections::BTreeMap<String, serde_json::Value>, _> =
             decode_index_payload(&as_map);
@@ -8187,14 +11304,14 @@ mod tests {
             #[serde(rename = "mi")]
             model_id: String,
             #[serde(rename = "c", skip_serializing_if = "Option::is_none")]
-            component: Option<std::sync::Arc<str>>,
+            element_name: Option<std::sync::Arc<str>>,
         }
         let plant = |named: Option<&str>| {
             encode_as_map(
                 &PlantedRow {
                     object_key: "tenant/1/object/9".into(),
                     model_id: "feature".to_string(),
-                    component: named.map(std::sync::Arc::from),
+                    element_name: named.map(std::sync::Arc::from),
                 },
                 INDEX_LOG_SHAPE_DELTA,
             )
@@ -8268,7 +11385,7 @@ mod tests {
         let store = LocalIndexLogStore::new(dir.path());
         for value in 1..=10u64 {
             store
-                .append_json(5, format!("{{\"value\":{value}}}").as_bytes())
+                .append_index_bytes(5, &fixture_index(value))
                 .unwrap();
         }
 
@@ -8298,7 +11415,7 @@ not exhausted -- reporting otherwise schedules another round to find an empty lo
         let store = LocalIndexLogStore::new(dir.path());
         for value in 1..=10u64 {
             store
-                .append_json(5, format!("{{\"value\":{value}}}").as_bytes())
+                .append_index_bytes(5, &fixture_index(value))
                 .unwrap();
         }
         let capped = store.gc_before_sequence_limited(5, 6, REMOVABLE - 1).unwrap();
@@ -8313,7 +11430,7 @@ flag exists to say",
     /// What the address repeats costs, per index item.
     ///
     /// `BlockAddress` carries `object_id` and `routing_bucket`, and the item carries both again as
-    /// its own fields. For a page belonging to one object they hold the same value, so the pair is
+    /// its own fields. For a block belonging to one object they hold the same value, so the pair is
     /// written twice per item. The WAL side already strips that on its way to protobuf --
     /// `item_to_proto` drops the address's object id when it repeats the item's, and says why --
     /// and this measures whether the index log is paying what the WAL stopped paying.
@@ -8806,7 +11923,7 @@ flag exists to say",
                     item
                 })
                 .collect();
-            let record = IndexDeltaRecord {
+            let record: IndexDeltaRecord = IndexDeltaRecord {
                 shard_id: shard,
                 sequence: 1,
                 items,
@@ -8815,6 +11932,8 @@ flag exists to say",
                 upsert: true,
                 key_states: Vec::new(),
                 shared_object_key: None,
+                relocated_from: Vec::new(),
+                relocated_elements: Vec::new(),
             };
             // The payload WITHOUT compression, so the figure is the record's own shape rather
             // than zstd's opinion of this fixture's repetitiveness.
@@ -9115,7 +12234,7 @@ flag exists to say",
         );
     }
 
-    /// THE HOISTED COMPONENTLESS ROW IS THIRTY BYTES, AND THE KIND SPELLING IS NOT A CONFOUND.
+    /// THE HOISTED ELEMENT_NAMELESS ROW IS THIRTY BYTES, AND THE KIND SPELLING IS NOT A CONFOUND.
     ///
     /// # WHAT THIS ARM MEASURED, AND WHY THAT HALF IS DELETED RATHER THAN LEFT RED
     ///
@@ -9128,7 +12247,7 @@ flag exists to say",
     /// reviewer nothing to read. What the three verdicts claimed was: a name is not free on any
     /// arm; it is paid PER ROW at its own length plus a header, so between `length` and
     /// `length + 2`; and at 64 characters the name alone outweighed the entire 30-byte
-    /// componentless row. The post-change measurement is that a 1-character name left the row at
+    /// nameless row. The post-change measurement is that a 1-character name left the row at
     /// 30 B against a 30 B control -- a delta of ZERO, which is what reddened the first verdict.
     ///
     /// AND THE 30 IS 29 NOW, WHICH IS A SECOND STEP AND NOT A RE-GOLDENING. The slot that held the
@@ -9147,26 +12266,26 @@ flag exists to say",
     ///
     /// Zero per ROW is not zero. A container element's name is carried once per touched element in
     /// the delta record's own `key_states` blobs, under `engine::CARRIED_CONTAINER_FIELDS`, beside
-    /// the address. So the charge moved from one copy per PAGE ENTRY to one copy per TOUCHED
+    /// the address. So the charge moved from one copy per BLOCK ENTRY to one copy per TOUCHED
     /// ELEMENT per record, and anyone pricing it has to price it there. This arm does not measure
     /// that, and says so rather than leaving a zero to be read as a saving.
     ///
     /// # WHAT SURVIVES, AND IT IS THE TWO CONTROLS
     ///
     /// The 30-byte pin and the kind-spelling control are unaffected by the removal -- both rows
-    /// were already componentless -- and both catch a real failure: a fixture that stopped
+    /// were already nameless -- and both catch a real failure: a fixture that stopped
     /// hoisting, or a strip that stopped firing, moves them. They are kept and the arm is renamed
     /// to what it now does.
     ///
-    /// EVERY ROW FIGURE THIS CAMPAIGN PUBLISHED WAS MEASURED ON A ROW WITH `component: None`.
+    /// EVERY ROW FIGURE THIS CAMPAIGN PUBLISHED WAS MEASURED ON A ROW WITH `element_name: None`.
     /// 119 B unstripped and 55 B stripped come from `what_every_byte_of_an_index_item_is_spent_on`;
     /// the hoisted common row comes from `what_the_remaining_index_item_mechanisms_are_worth`
     /// directly above. All three fixtures build a `string` record, and a string record's block
     /// names no element inside its object because there is no element -- those rows are
-    /// COMPONENTLESS.
+    /// ELEMENT_NAMELESS.
     ///
     /// A CONTAINER ROW IS NOT. A hash field, a set member and a zset member each carry the
-    /// element's own name in the `component` slot, at the length of that name, ONCE PER ROW. So
+    /// element's own name in the `element_name` slot, at the length of that name, ONCE PER ROW. So
     /// the conclusion that was drawn from those figures -- that the identity still on a row is
     /// down to a couple of bytes, so sharing it would buy nothing -- is a true statement about
     /// the rows that were measured and says nothing at all about the rows that carry an element
@@ -9174,13 +12293,13 @@ flag exists to say",
     ///
     /// WHY THE CONTROL IS ASSERTED AND NOT MERELY PRINTED. A fixture that quietly stopped
     /// hoisting, or a strip that stopped firing, moves every arm here in the same direction, and
-    /// three deltas against a moved baseline still read as plausible. So the componentless row is
+    /// three deltas against a moved baseline still read as plausible. So the nameless row is
     /// built on this same fixture and asserted equal to the figure the campaign's own rows were
     /// taken against, and the three arms are reported as deltas FROM it.
     ///
     /// AND THE KIND NAME IS ELIMINATED AS A CONFOUND IN THE SAME BREATH. The campaign's rows say
     /// `string` in the model slot and a container row says `hash`, which is a different number of
-    /// characters -- so a second control re-measures the componentless row under `hash` and
+    /// characters -- so a second control re-measures the nameless row under `hash` and
     /// asserts the two agree. They do, because both spellings go through
     /// `model_id_as_number_when_it_is_known` and both are known; without this arm the element
     /// deltas below would silently carry the model slot's difference as well.
@@ -9191,7 +12310,7 @@ flag exists to say",
 
         // The eight-blocks-of-one-object fixture of the mechanism pricing above, verbatim apart
         // from the two things being varied: the model spelling and the element name.
-        // THE ELEMENT-NAME PARAMETER IS GONE, NOT RENAMED TO `_component`. It could no longer
+        // THE ELEMENT-NAME PARAMETER IS GONE, NOT RENAMED TO `_element_name`. It could no longer
         // reach the row, so keeping it would have made the three arms below encode the SAME row
         // three times and compare it with itself -- a fixture parameter that varies nothing, which
         // is how an arm reads as a tree fact while asserting only its own setup. A caller that
@@ -9236,8 +12355,8 @@ flag exists to say",
                         deleted: false,
                     };
                     // The writer's order. The handle strip DERIVES from `object_key` AND from
-                    // `component`, so it fires for an element row exactly as it does for a
-                    // componentless one -- which is the only reason these arms are comparable.
+                    // `element_name`, so it fires for an element row exactly as it does for a
+                    // nameless one -- which is the only reason these arms are comparable.
                     item.strip_block_ref_key_repeat();
                     item.strip_size_repeat();
                     item.strip_address_repeats();
@@ -9276,14 +12395,14 @@ flag exists to say",
             rmp_serde::to_vec(&items[0]).expect("encode a row").len()
         };
 
-        // THE CONTROL: the componentless hoisted row every published figure in this campaign was
+        // THE CONTROL: the nameless hoisted row every published figure in this campaign was
         // measured against. 29, NOT 30, SINCE THE ELEMENT-NAME SLOT CAME OFF -- one byte of
         // msgpack nil, written on every row of every kind, and now not written at all.
         const CONTROL_ROW_BYTES: usize = 29;
         let control = row_of("string");
         assert_eq!(
             CONTROL_ROW_BYTES, control,
-            "the componentless hoisted row measured {control} B, not the {CONTROL_ROW_BYTES} B \
+            "the nameless hoisted row measured {control} B, not the {CONTROL_ROW_BYTES} B \
              the campaign's row figures were taken against. The fixture, the strips or the \
              encoding has moved, and every delta below would be against the wrong baseline",
         );
@@ -9292,12 +12411,12 @@ flag exists to say",
         let control_hash = row_of("hash");
         assert_eq!(
             control, control_hash,
-            "a componentless row costs {control} B under `string` and {control_hash} B under \
+            "a nameless row costs {control} B under `string` and {control_hash} B under \
              `hash`, so the model slot differs between the campaign's fixture and a container's \
              and the element deltas below would carry that difference too",
         );
 
-        println!("=== the hoisted componentless row ===");
+        println!("=== the hoisted nameless row ===");
         println!("  string  {control} B");
         println!("  hash    {control_hash} B");
         println!(
@@ -9352,6 +12471,8 @@ flag exists to say",
             upsert: true,
             key_states: Vec::new(),
             shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
         };
         let path = append_binary_framed(dir.path(), &record);
         let on_disk = std::fs::read(&path).unwrap();
@@ -9366,6 +12487,154 @@ flag exists to say",
         assert_eq!(records[1].sequence, 10);
         assert_eq!(records[1].items[0].block_ref_key, "second");
         assert_eq!(records[1].applied_wal_sequence, Some(2));
+    }
+
+    /// A delta record in the protobuf codec, framed like any other, is read by the live read path
+    /// and by the tail scan, between two records in the codec this build writes.
+    ///
+    /// Nothing in this build writes that codec, so the record is made by hand: container byte for
+    /// codec 3 and the delta shape, then the protobuf bytes, framed with the same frame.
+    #[test]
+    fn a_protobuf_coded_delta_record_is_read_by_the_live_read_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store
+            .append_delta(3, vec![block_item(1, "first", false)], Vec::new(), Some(1), None, true, true)
+            .unwrap();
+        drop(store);
+
+        let record = IndexDeltaRecord {
+            shard_id: 3,
+            sequence: 2,
+            items: vec![block_item(2, "second", false)],
+            meta: None,
+            applied_wal_sequence: Some(2),
+            upsert: true,
+            key_states: vec![serde_json::json!({"k": 1})],
+            shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
+        };
+        let mut payload =
+            vec![index_container_byte(INDEX_LOG_CODEC_PROTOBUF, INDEX_LOG_SHAPE_DELTA)];
+        payload.extend_from_slice(&crate::index_log_wire::encode_delta_record(&record).unwrap());
+        let path = index_log_path(dir.path(), 3);
+        let mut file = OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        file.write_all(&crate::log_framing::encode_frame(&payload)).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        // The whole read path, from a fresh store.
+        let reopened = LocalIndexLogStore::new(dir.path());
+        let records = reopened.read_delta_records(3, 0).unwrap();
+        assert_eq!(records.len(), 2, "both records must be read: {records:?}");
+        assert_eq!(records[1].sequence, 2);
+        assert_eq!(records[1].items[0].object_key.as_ref(), "second");
+        assert_eq!(records[1].applied_wal_sequence, Some(2));
+        assert_eq!(records[1].key_states, record.key_states);
+
+        // And a write AFTER it continues the sequence: the tail scan read the protobuf record's
+        // sequence through the same decode, which is what `append_delta` depends on.
+        let next = reopened
+            .append_delta(3, vec![block_item(3, "third", false)], Vec::new(), Some(3), None, true, true)
+            .unwrap();
+        assert_eq!(next, 3);
+    }
+
+    /// THE WRITER, WHEN ASKED: the same appends in the two codecs read back as the same records.
+    ///
+    /// Two stores get identical `append_delta` calls, one with the protobuf writer on for this
+    /// thread. The control is the file itself: every delta in the first store carries codec 3 and
+    /// none in the second does, so a pass cannot be two stores that both took the same path.
+    #[test]
+    fn the_protobuf_writer_reads_back_as_the_same_records_as_the_default_writer() {
+        let calls = |dir: &std::path::Path| {
+            let store = LocalIndexLogStore::new(dir);
+            for (position, key) in ["alpha", "beta", "gamma", "delta"].into_iter().enumerate() {
+                store
+                    .append_delta(
+                        9,
+                        vec![block_item(position as u32 + 1, key, position % 2 == 1)],
+                        vec![serde_json::json!({"n": position}).into()],
+                        Some(position as u64 + 10),
+                        None,
+                        position % 2 == 0,
+                        true,
+                    )
+                    .unwrap();
+            }
+            // A multi-item record that shares one object key, so the hoist is exercised.
+            store
+                .append_delta(
+                    9,
+                    vec![block_item(7, "shared", false), block_item(8, "shared", false)],
+                    Vec::new(),
+                    Some(99),
+                    None,
+                    true,
+                    true,
+                )
+                .unwrap();
+            store.read_delta_records(9, 0).unwrap()
+        };
+        let default_dir = tempfile::tempdir().unwrap();
+        let default_records = calls(default_dir.path());
+
+        let proto_dir = tempfile::tempdir().unwrap();
+        PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.set(true));
+        let proto_records = calls(proto_dir.path());
+        PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.set(false));
+
+        assert_eq!(default_records.len(), 5);
+        assert_eq!(proto_records, default_records);
+
+        let codecs = |dir: &std::path::Path| {
+            let bytes = std::fs::read(index_log_path(dir, 9)).unwrap();
+            let mut reader = std::io::BufReader::new(bytes.as_slice());
+            let mut seen = Vec::new();
+            while let Some((_, payload)) = crate::log_framing::read_frame(&mut reader).unwrap() {
+                seen.push(index_container_parts(payload[0]).0);
+            }
+            seen
+        };
+        assert_eq!(codecs(proto_dir.path()), vec![INDEX_LOG_CODEC_PROTOBUF; 5]);
+        assert!(codecs(default_dir.path()).iter().all(|codec| *codec != INDEX_LOG_CODEC_PROTOBUF));
+        // A fresh store on the protobuf log appends the next sequence: the tail scan reads it.
+        let reopened = LocalIndexLogStore::new(proto_dir.path());
+        let next = reopened
+            .append_delta(9, vec![block_item(1, "after", false)], Vec::new(), Some(100), None, true, true)
+            .unwrap();
+        assert_eq!(next, 6);
+    }
+
+    /// The protobuf codec is for deltas: any other shape is refused rather than guessed at.
+    #[test]
+    fn the_protobuf_codec_refuses_a_shape_it_does_not_carry() {
+        let record: IndexDeltaRecord = IndexDeltaRecord {
+            shard_id: 1,
+            sequence: 1,
+            items: Vec::new(),
+            meta: None,
+            applied_wal_sequence: None,
+            upsert: false,
+            key_states: Vec::new(),
+            shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
+        };
+        let body = crate::index_log_wire::encode_delta_record(&record).unwrap();
+        for shape in [INDEX_LOG_SHAPE_WHOLE, INDEX_LOG_SHAPE_ANCHOR] {
+            let mut payload = vec![index_container_byte(INDEX_LOG_CODEC_PROTOBUF, shape)];
+            payload.extend_from_slice(&body);
+            assert!(decode_index_payload::<IndexDeltaRecord>(&payload).is_err());
+        }
+        // The control: the same bytes under the delta shape decode.
+        let mut delta = vec![index_container_byte(INDEX_LOG_CODEC_PROTOBUF, INDEX_LOG_SHAPE_DELTA)];
+        delta.extend_from_slice(&body);
+        assert_eq!(decode_index_payload::<IndexDeltaRecord>(&delta).unwrap().sequence, 1);
+        // And garbage under the codec is an error, not a panic.
+        let garbage = vec![index_container_byte(INDEX_LOG_CODEC_PROTOBUF, INDEX_LOG_SHAPE_DELTA), 0xFF, 0xFF, 0xFF];
+        assert!(decode_index_payload::<IndexDeltaRecord>(&garbage).is_err());
     }
 
     /// The tail scan trims the file back to its last whole record. Given a record it cannot
@@ -9388,6 +12657,8 @@ flag exists to say",
             upsert: true,
             key_states: Vec::new(),
             shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
         };
         let path = append_binary_framed(dir.path(), &record);
         let before = std::fs::metadata(&path).unwrap().len();
@@ -9422,6 +12693,8 @@ flag exists to say",
             upsert: true,
             key_states: Vec::new(),
             shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
         };
         append_binary_framed(dir.path(), &record);
 
@@ -9460,6 +12733,8 @@ flag exists to say",
             upsert: true,
             key_states: Vec::new(),
             shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
         };
         let path = append_binary_framed(dir.path(), &record);
         let whole = std::fs::metadata(&path).unwrap().len();
@@ -9747,7 +13022,7 @@ flag exists to say",
                 .append_delta(
                     12,
                     Vec::new(),
-                    vec![serde_json::json!({ "key": format!("expired-{round:03}") })],
+                    vec![serde_json::json!({ "key": format!("expired-{round:03}") }).into()],
                     None,
                     None,
                     false,
@@ -9925,8 +13200,8 @@ flag exists to say",
     /// caller, including the two that pass no anchor at all and are supposed to read the log
     /// whole.
     ///
-    /// The fixture is the one that can express it: a log built from `append_json`, which writes
-    /// whole-index records that carry no anchor by construction. A fixture of anchored deltas
+    /// The fixture is the one that can express it: a log of anchors, which carry no WAL anchor by
+    /// construction. A fixture of anchored deltas
     /// names nothing 0 and cannot tell the guard from a constant.
     #[test]
     fn a_log_whose_pieces_name_anchor_zero_is_never_declined() {
@@ -9936,7 +13211,7 @@ flag exists to say",
         const RECORDS: usize = 3_000;
         for value in 0..RECORDS {
             store
-                .append_json(15, format!("{{\"value\":\"{value:08}\"}}").as_bytes())
+                .append_index_bytes(15, &fixture_index(format!("{value:08}")))
                 .unwrap();
         }
 
@@ -10380,7 +13655,7 @@ flag exists to say",
         // THE TOLERANT PATH, UNTOUCHED. The NAMED shape is deliberately missing-key tolerant and
         // the compatibility arms in this file depend on it. A map has no tail to be short at.
         let named = serde_json::json!({
-            "k": "page",
+            "k": "block",
             "rb": 8539,
             "ok": "ungated/hash",
             "mi": "hash",
@@ -10438,7 +13713,7 @@ flag exists to say",
         let mut short_row = vec![0x90 | (INDEX_ITEM_SLOTS - 1) as u8];
         short_row.extend_from_slice(&row[1..row.len() - 1]);
 
-        let record = IndexDeltaRecord {
+        let record: IndexDeltaRecord = IndexDeltaRecord {
             shard_id: shard,
             sequence: 1,
             items: vec![item],
@@ -10447,6 +13722,8 @@ flag exists to say",
             upsert: true,
             key_states: Vec::new(),
             shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
         };
         let payload = encode_index_payload(&record, INDEX_LOG_SHAPE_DELTA).expect("encode");
 

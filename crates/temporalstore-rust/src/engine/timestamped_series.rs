@@ -6,7 +6,7 @@
 //!
 //! # WHY THIS EXISTS
 //!
-//! Eight resident maps hold `object key -> (timestamp -> page address)`. Four helpers walked and
+//! Eight resident maps hold `object key -> (timestamp -> block address)`. Four helpers walked and
 //! reconciled them, and all four spelled the series out concretely as
 //! `BTreeMap<u64, ElementEntry>`. One of them, the apply path's kind dispatch, handed that single
 //! type out for six different kinds.
@@ -51,7 +51,7 @@ use crate::block_store::ElementEntry;
 use std::borrow::Borrow as _;
 use std::collections::BTreeMap;
 
-/// One object's timestamped page addresses, whatever holds them.
+/// One object's timestamped block addresses, whatever holds them.
 pub(super) trait TimestampedSeries {
     /// How many points this series holds.
     fn len(&self) -> usize;
@@ -289,6 +289,31 @@ where
 /// spell the allocation would say the same thing six times. Kept as its own door so that a map which CAN
 /// share does not reach the allocating path by accident -- which is exactly how the generic helper
 /// came to defeat sharing in the first place.
+/// The instants of one object's series at or BELOW a boundary, ascending.
+///
+/// For applying a trim that stated its boundary instead of every point it dropped: the record
+/// names the newest instant that went, and this resolves it back to the set. `take_while` is sound
+/// only because [`TimestampedSeries::points`] promises ascending order -- which is the invariant
+/// that makes a boundary equivalent to the enumeration in the first place.
+pub(super) fn instants_through<K, S>(
+    map: &std::collections::HashMap<K, S>,
+    object_key: &str,
+    through: u64,
+) -> Vec<u64>
+where
+    K: std::hash::Hash + Eq + std::borrow::Borrow<str>,
+    S: TimestampedSeries,
+{
+    let Some(series) = map.get(object_key) else {
+        return Vec::new();
+    };
+    series
+        .points()
+        .map(|(at, _)| at)
+        .take_while(|at| *at <= through)
+        .collect()
+}
+
 pub(super) fn set_point_for_owned_key<K, S>(
     map: &mut std::collections::HashMap<K, S>,
     object_key: &str,
@@ -302,11 +327,31 @@ where
     set_point_and_collect_live(map, K::from(object_key), at, address)
 }
 
+pub(super) fn insert_point_if_absent<K, S>(
+    map: &mut std::collections::HashMap<K, S>,
+    object_key: &str,
+    at: u64,
+    address: &ElementEntry,
+) -> bool
+where
+    K: std::hash::Hash + Eq + std::borrow::Borrow<str> + Clone + for<'a> From<&'a str>,
+    S: TimestampedSeriesWrite,
+{
+    if map
+        .get(object_key)
+        .is_some_and(|series| series.get(at).is_some())
+    {
+        return false;
+    }
+    set_point(map, K::from(object_key), at, Some(address.clone()));
+    true
+}
+
 // =================================================================================================
 // THE OWNED SORTED ARRAY, AND WHY A SECOND REPRESENTATION EARNS ITS PLACE
 // =================================================================================================
 
-/// One object's timestamped page addresses, held as ONE OWNED SORTED ARRAY instead of a B-tree.
+/// One object's timestamped block addresses, held as ONE OWNED SORTED ARRAY instead of a B-tree.
 ///
 /// # WHAT IT REPLACES, AND WHAT THAT COSTS TODAY
 ///
@@ -315,7 +360,7 @@ where
 /// in this tree at one element: **312 B in 4 allocations for the B-tree against 48 B in 2 for this
 /// array** (`Vec` header 24 B, buffer 24 B for one 24-byte pair), and the owning field itself is a
 /// thin pointer at eight bytes rather than a 24-byte `BTreeMap` header. Those are two different
-/// components and are reported as two numbers, never one standing in for the other.
+/// element names and are reported as two numbers, never one standing in for the other.
 ///
 /// The access pattern is what makes the array the right shape and not a compromise: these series
 /// are append-mostly, read by one instant or walked whole. An array appends in amortised O(1),
@@ -740,7 +785,7 @@ mod a_short_series_does_not_hold_a_buffer_it_is_not_using {
         }
         assert_eq!(
             worst, 0,
-            "the saving should reach zero somewhere below the threshold -- where length meets a              doubling boundary the two shapes agree, and a non-zero worst case here would mean              this comparison is not modelling `Vec`'s growth"
+            "the saving should reach zero somewhere below the threshold -- where length meets a doubling boundary the two shapes agree, and a non-zero worst case here would mean this comparison is not modelling `Vec`'s growth"
         );
     }
 

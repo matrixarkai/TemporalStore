@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! TWO ENTRIES AT ONE ADDRESS DO SHARE A HANDLE, AND THAT IS WHY ONE ENTRY A PAGE IS REQUIRED.
+//! TWO ENTRIES AT ONE ADDRESS DO SHARE A HANDLE, AND THAT IS WHY ONE ENTRY A BLOCK IS REQUIRED.
 //!
 //! # THE MODULE'S PREMISE WAS DISCHARGED, SO ITS CLAIM IS INVERTED RATHER THAN DELETED
 //!
-//! This module used to assert the opposite: "TWO ELEMENTS OF ONE COMPACTED PAGE MUST NOT SHARE A
-//! HANDLE". `block_index_handle` hashed model id, object key, **component** and five address
-//! terms, and siblings on a batched page agree on everything except the component -- so the
-//! component was the only discriminator, and dropping it collapsed forty hash fields on one page
+//! This module used to assert the opposite: "TWO ELEMENTS OF ONE COMPACTED BLOCK MUST NOT SHARE A
+//! HANDLE". `block_index_handle` hashed model id, object key, **element name** and five address
+//! terms, and siblings on a batched block agree on everything except the element name -- so the
+//! element name was the only discriminator, and dropping it collapsed forty hash fields on one block
 //! onto one entry with thirty-nine lost. Its own header quoted `index_log.rs` on the condition:
-//! the component *"cannot go until the entry stops being per-element."*
+//! the element name *"cannot go until the entry stops being per-element."*
 //!
 //! THE ENTRY HAS STOPPED BEING PER-ELEMENT. `index_entry_names_a_block` answers true for all four
-//! container kinds, so the projection emits ONE entry per distinct physical page, and
-//! `BlockIndex` no longer has a `component` field at all. The state this module pinned against --
+//! container kinds, so the projection emits ONE entry per distinct physical block, and
+//! `BlockIndex` no longer has an `element_name` field at all. The state this module pinned against --
 //! two entries of one object at one address -- is not something the index can hold any more.
 //!
 //! # SO WHAT IS ASSERTED NOW, AND WHY IT IS NOT THE SAME TEST WITH A FLIPPED SIGN
@@ -25,10 +25,10 @@
 //!
 //!   1. THE COLLISION IS REAL. Two entries of one object at one address hash to ONE handle, so a
 //!      second insert takes the first one's slot. That is asserted directly, because it is the
-//!      reason one entry a page is a correctness requirement and not a matter of footprint --
+//!      reason one entry a block is a correctness requirement and not a matter of footprint --
 //!      and because an assertion that it does NOT collide is what this module would have to
 //!      become if the handle ever gained a discriminator again.
-//!   2. NOTHING FILES THE COLLIDING STATE. Every container kind converges on the page, asked of
+//!   2. NOTHING FILES THE COLLIDING STATE. Every container kind converges on the block, asked of
 //!      `index_entry_names_a_block` itself rather than of a comment, so no path files two entries
 //!      of one object at one address for the collision to be reached through.
 //!
@@ -37,8 +37,8 @@
 //!
 //! # THE MIRROR IS GONE WITH THE TERM IT ISOLATED
 //!
-//! A mirror of `block_index_handle` stood here with an `include_component` switch, proved faithful
-//! against the real function and then re-run with the component dropped, to show that term was the
+//! A mirror of `block_index_handle` stood here with an `include_element_name` switch, proved faithful
+//! against the real function and then re-run with the element name dropped, to show that term was the
 //! only discriminator. There is no such term to drop: `block_index_handle` hashes the constant
 //! `None::<&str>` in that position -- which is what keeps every handle bit-for-bit what it was --
 //! and a constant cannot be isolated by omitting it. The real function is used directly below.
@@ -49,7 +49,7 @@ use crate::block_store::ElementEntry;
 use crate::engine::state::{block_index_handle, BlockIndex};
 use crate::engine::storage_bucket_internals::StoredModelKind;
 
-/// One batched page: every element of the object shares this address.
+/// One batched block: every element of the object shares this address.
 fn batched_block_address() -> ElementEntry {
     ElementEntry::from_parts(42, 1_048_576, 4096, Some(7), None)
 }
@@ -59,12 +59,7 @@ fn batched_block_address() -> ElementEntry {
 fn entry_at(object_key: &str, address: ElementEntry) -> (std::sync::Arc<str>, BlockIndex) {
     (
         std::sync::Arc::from(object_key),
-        BlockIndex {
-            model_id: StoredModelKind::Hash,
-            address,
-            dirty: false,
-            deleted: false,
-        },
+        BlockIndex::new(StoredModelKind::Hash, address, false, false),
     )
 }
 
@@ -80,7 +75,7 @@ fn two_entries_of_one_object_at_one_address_share_a_handle() {
         .collect();
 
     // THE SHAPE IS THE SUBJECT, so it is asserted rather than assumed: every entry must share one
-    // address and one object key, or the collision below is not about a batched page.
+    // address and one object key, or the collision below is not about a batched block.
     let addresses: std::collections::BTreeSet<String> = at_one_block
         .iter()
         .map(|(_, block)| format!("{:?}", block.address))
@@ -88,7 +83,7 @@ fn two_entries_of_one_object_at_one_address_share_a_handle() {
     assert_eq!(
         1,
         addresses.len(),
-        "the {ENTRIES} entries must share ONE address to stand for a batched page; they span {}",
+        "the {ENTRIES} entries must share ONE address to stand for a batched block; they span {}",
         addresses.len(),
     );
     let keys: std::collections::BTreeSet<&str> =
@@ -107,7 +102,7 @@ fn two_entries_of_one_object_at_one_address_share_a_handle() {
     // ONE HANDLE, AND THAT IS THE POINT RATHER THAN A DEFECT.
     //
     // This assertion used to be `ENTRIES == handles.len()`, and it held because the entries
-    // differed in their component. They have nothing left to differ in, so they hash alike and
+    // differed in their element name. They have nothing left to differ in, so they hash alike and
     // `block_index` would hold one of them -- which is exactly the forty-fields collapse the old
     // assertion was written to catch, and the reason the next test pins that nothing files this
     // state.
@@ -117,7 +112,7 @@ fn two_entries_of_one_object_at_one_address_share_a_handle() {
         "{} distinct handles for {ENTRIES} entries of one object at one address. If these are \
          separable then the handle has gained a discriminator the entry's field set does not \
          show, and THIS MODULE IS THE WRONG WAY ROUND: the collision is what makes one entry a \
-         page a correctness requirement, so whoever adds a discriminator has to come past this \
+         block a correctness requirement, so whoever adds a discriminator has to come past this \
          line and restate the requirement rather than inherit it.",
         handles.len(),
     );
@@ -145,23 +140,23 @@ fn every_container_kind_converges_on_the_block_so_no_object_files_two_entries_at
     for kind in container_kinds {
         assert!(
             index_entry_names_a_block(kind.as_str()),
-            "{} does not converge on the page, so it files one entry per ELEMENT -- and with no \
-             element name on the entry its elements on a shared page collide onto one handle, \
+            "{} does not converge on the block, so it files one entry per ELEMENT -- and with no \
+             element name on the entry its elements on a shared block collide onto one handle, \
              which is the loss the test above measures",
             kind.as_str()
         );
     }
 
     // AND THE CONTROL, so this is not satisfied by a predicate that answers true for everything.
-    // `string` converges on the OBJECT KEY instead: it holds one page per object, so there is no
-    // shared page for two of its entries to sit on.
+    // `string` converges on the OBJECT KEY instead: it holds one block per object, so there is no
+    // shared block for two of its entries to sit on.
     assert!(
         !index_entry_names_a_block(crate::engine::ModelKind::String.as_str()),
-        "`string` answered page-named. It holds one page per object and converges on the object \
+        "`string` answered block-named. It holds one block per object and converges on the object \
          key, so if it answers true this predicate is not distinguishing anything and the \
          assertions above are satisfied by a function that always says yes"
     );
     println!(
-        "[sibling-handles] all four container kinds converge on the page; `string` does not"
+        "[sibling-handles] all four container kinds converge on the block; `string` does not"
     );
 }

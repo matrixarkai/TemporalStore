@@ -174,6 +174,9 @@ pub struct ProxyContextRetrieveRequest {
     pub node_hashes: Vec<u64>,
     #[serde(default)]
     pub provider: Option<Value>,
+    /// Forward retrieval diagnostics only when the caller explicitly requests them.
+    #[serde(default)]
+    pub include_debug: bool,
 }
 
 /// Scope hash used for context tenancy. Matches the Python control-plane
@@ -193,7 +196,7 @@ pub(super) fn context_tenant_hash(scope: &ProxyContextScope) -> u64 {
     stable_scope_hash(&format!("{account_id}:{tenant_id}"))
 }
 
-fn stable_scope_hash(value: &str) -> u64 {
+pub(super) fn stable_scope_hash(value: &str) -> u64 {
     let digest = Sha256::digest(value.as_bytes());
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
@@ -225,6 +228,8 @@ fn scope_session(scope: &ProxyContextScope) -> &str {
 #[derive(serde::Serialize)]
 struct RetrievePayload<'a> {
     end_time_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_debug: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_events: Option<usize>,
     node_hashes: &'a [u64],
@@ -449,12 +454,16 @@ impl ProxyService {
     }
 
     fn context_forward_to(&self, server_addr: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        self.context_forward_encoded(server_addr, path, body, "application/json")
+    }
+
+    fn context_forward_encoded(&self, server_addr: &str, path: &str, body: &[u8], content_type: &str) -> (u16, Vec<u8>) {
         match request_bytes_with_options(
             server_addr,
             "POST",
             path,
             body,
-            "application/json",
+            content_type,
             self.context_http_options(),
         ) {
             Ok(raw) => (200, raw),
@@ -480,10 +489,43 @@ impl ProxyService {
         }
     }
 
-    /// FAST path: buffer the messages as lightweight `raw_event` records in ONE
-    /// routed `/execute` `HashMultiSet` (a single raw write, NO extraction, no
-    /// embeddings/summaries). Reuses the proxy's cached-route execute path, so it
-    /// is one datanode write regardless of message count.
+    /// Persist explicit memories through the protobuf encoder-only endpoint.
+    pub(super) fn context_store_explicit(
+        &self,
+        scope: &ProxyContextScope,
+        request: crate::context_workflow::ContextIngestExtractRequest,
+    ) -> Result<(), (u16, Vec<u8>)> {
+        let _admitted = self.admit_context(scope, true)?;
+        self.inner.context_ingest_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let server_addr = self.context_shard_addr(request.shard_id)?;
+        let expected = request.sources.len();
+        let body = crate::context_workflow::ingest_wire::encode_request(request)
+            .map_err(|status| crate::http::json_response(400, &status))?;
+        let response = self.context_forward_encoded(
+            &server_addr, "/context/ingest_explicit", &body, "application/x-protobuf",
+        );
+        if response.0 != 200 { return Err(response); }
+        crate::context_workflow::ingest_wire::validate_response(&response.1, expected)
+            .map_err(|status| crate::http::json_response(502, &status))
+    }
+
+    /// Extract inferred memories with a protobuf source request and compact fact receipt.
+    pub(super) fn context_extract_facts(
+        &self, scope: &ProxyContextScope,
+        request: crate::context_workflow::ContextIngestExtractRequest,
+    ) -> Result<Vec<u8>, (u16, Vec<u8>)> {
+        let _admitted = self.admit_context(scope, true)?;
+        self.inner.context_extract_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let server_addr = self.context_shard_addr(request.shard_id)?;
+        let body = crate::context_workflow::ingest_wire::encode_request(request)
+            .map_err(|status| crate::http::json_response(400, &status))?;
+        let response = self.context_forward_encoded(
+            &server_addr, "/context/ingest_facts", &body, "application/x-protobuf");
+        if response.0 != 200 { return Err(response); }
+        Ok(response.1)
+    }
+
+    /// FAST path: buffer messages as raw events in one write, without model calls.
     pub(super) fn context_ingest(&self, request: ProxyContextIngestRequest<'_>) -> (u16, Vec<u8>) {
         self.inner
             .context_ingest_requests
@@ -520,7 +562,7 @@ impl ProxyService {
                 _ => std::borrow::Cow::Borrowed("message"),
             };
             // Orders raw events by (timestamp, call, index within the call), all
-            // fixed-width so lexicographic order is arrival order. The call component is
+            // fixed-width so lexicographic order is arrival order. The call element name is
             // what stops two ingests in the same millisecond writing the same field and
             // one silently overwriting the other; `{idx}` alone restarts at zero per call.
             // 20 + 1 + 8 + 1 + 6 -- every part is fixed width, so the length is known and the
@@ -670,6 +712,21 @@ impl ProxyService {
 
     /// Forward a `ContextRetrieveRequest` to the owning datanode.
     pub(super) fn context_retrieve(&self, request: ProxyContextRetrieveRequest) -> (u16, Vec<u8>) {
+        self.context_retrieve_candidates(request, false)
+    }
+
+    pub(super) fn context_retrieve_from_nodes(
+        &self,
+        request: ProxyContextRetrieveRequest,
+    ) -> (u16, Vec<u8>) {
+        self.context_retrieve_candidates(request, true)
+    }
+
+    fn context_retrieve_candidates(
+        &self,
+        request: ProxyContextRetrieveRequest,
+        restrict_nodes: bool,
+    ) -> (u16, Vec<u8>) {
         self.inner
             .context_retrieve_requests
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -691,6 +748,7 @@ impl ProxyService {
         // the live hook calls on every retrieve.
         let payload = RetrievePayload {
             end_time_ms,
+            include_debug: request.include_debug.then_some(true),
             max_events: request.max_events,
             node_hashes: &request.node_hashes,
             provider: request.provider.as_ref(),
@@ -704,7 +762,12 @@ impl ProxyService {
             Ok(addr) => addr,
             Err(resp) => return resp,
         };
-        self.context_forward_to(&server_addr, "/context/retrieve", &body)
+        let path = if restrict_nodes {
+            "/context/retrieve/nodes"
+        } else {
+            "/context/retrieve"
+        };
+        self.context_forward_to(&server_addr, path, &body)
     }
 
     /// Read the buffered `raw_event` records (HGETALL) back into extract sources.
@@ -849,7 +912,7 @@ mod ingest_key_tests {
     /// The hand-built keys are byte-identical to the `format!` they replaced.
     ///
     /// Both are ordering contracts, not cosmetics: raw events are read back in lexicographic
-    /// order and that is only arrival order while every component stays fixed width. A key that
+    /// order and that is only arrival order while every element name stays fixed width. A key that
     /// merely looks right would reorder history.
     /// An absent session reads as "default", and a present one is used as given.
     ///
@@ -901,6 +964,7 @@ mod ingest_key_tests {
 
             let borrowed = serde_json::to_vec(&RetrievePayload {
                 end_time_ms,
+                include_debug: None,
                 max_events,
                 node_hashes,
                 provider: prov,

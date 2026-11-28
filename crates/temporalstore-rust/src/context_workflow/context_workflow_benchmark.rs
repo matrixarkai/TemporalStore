@@ -97,6 +97,7 @@ pub fn run_context_pipeline_benchmark(
             prefer_current_agent: false,
             current_agent_scope_key: default_current_agent_scope_key(),
             provider: ContextModelProviderConfig::default(),
+            include_debug: false,
         };
         let retrieve_start = Instant::now();
         let retrieve = retrieve_context(engine, retrieve_request.clone());
@@ -537,7 +538,11 @@ pub(crate) fn benchmark_source_kind(index: usize) -> ContextSourceKind {
     }
 }
 
-pub(crate) fn benchmark_context_body(index: usize, topic_index: usize, topic_sequence: usize) -> String {
+pub(crate) fn benchmark_context_body(
+    index: usize,
+    topic_index: usize,
+    topic_sequence: usize,
+) -> String {
     let is_latest_update = topic_sequence > 1;
     let update_marker = if is_latest_update {
         "latest memory update"

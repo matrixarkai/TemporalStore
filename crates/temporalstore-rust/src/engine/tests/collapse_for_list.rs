@@ -9,20 +9,20 @@
 //! converted exactly one of the three, and the two refusals are the useful half -- both were
 //! refused ON MEASUREMENT rather than on sequencing, and each for its own reason:
 //!
-//!   * `zset` REFUSED, 12 tests across 5 modules. A zset's component is not a name for the
+//!   * `zset` REFUSED, 12 tests across 5 modules. A zset's element name is not a name for the
 //!     element, it IS THE SCORE: `{biased_score:016x}{hex(member)}`. Dropping it deletes the
 //!     index's only copy of the score, so a member whose durable entry the fold has not delivered
-//!     cannot be rebuilt from its page at all -- `durable_outranks_derived::an_empty_zset_member_
-//!     is_a_whole_component_and_survives_the_fold_shape` came back `None` where `Some(3.0)` was
+//!     cannot be rebuilt from its block at all -- `durable_outranks_derived::an_empty_zset_member_
+//!     is_a_whole_element_name_and_survives_the_fold_shape` came back `None` where `Some(3.0)` was
 //!     written. And a RESCORE is an in-place rewrite from the index's side: the old element key is
 //!     tombstoned while its live entry is not superseded, leaving TWO live entries for one member
 //!     at one score, which is precisely the shape `index_entry_names_a_block` warns an
 //!     address-keyed predicate mishandles.
-//!   * `hash` REFUSED on its readers. Four of them resolve through the page index BY COMPONENT
+//!   * `hash` REFUSED on its readers. Four of them resolve through the block index BY ELEMENT NAME
 //!     with no resident-map fallback, so a nameless hash entry makes a present field unreachable
 //!     rather than merely unnamed.
 //!
-//! `list` is the one that converts, and it converts because its component carries no data the
+//! `list` is the one that converts, and it converts because its element name carries no data the
 //! engine reads back: the sequence that orders a list lives in `shard.lists`, which is keyed BY
 //! that sequence, and every list reader (`ListLen`, `ListRange`) reads the resident map. `list`
 //! also has no `LSET`, `LINSERT` or `LREM`, so it never rewrites an element in place and the
@@ -39,8 +39,8 @@
 //!
 //! # THE FOLD IS NOT OPTIONAL AND ITS ABSENCE WOULD MAKE EVERY ARM VACUOUS
 //!
-//! One entry per PAGE is one entry per ELEMENT until elements SHARE a page. Without
-//! `compact_shard_blocks` every element is its own page, the collapsed count equals the
+//! One entry per BLOCK is one entry per ELEMENT until elements SHARE a block. Without
+//! `compact_shard_blocks` every element is its own block, the collapsed count equals the
 //! per-element count, and every assertion below would pass over a gate that changed nothing. The
 //! fold runs in every arm and the entry floor (`live < ELEMENTS`) is what proves it did.
 //!
@@ -159,22 +159,23 @@ fn list_len(engine: &TemporalEngine) -> i64 {
 /// THE SECOND TERM IS GONE. It counted entries that NAME an element, and `BlockIndex` has no field
 /// for a name -- so the count could only read zero and the assertions on it could only pass.
 fn live_entries(engine: &TemporalEngine, model_id: &str, object_key: &str) -> usize {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut live = 0usize;
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.deleted
-                || block.model_id.as_str() != model_id
-                || &**named.at(bucket.routing_bucket, *handle) != object_key
-            {
-                continue;
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut live = 0usize;
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.deleted()
+                    || block.model_id().as_str() != model_id
+                    || &**named.at(bucket.routing_bucket, *handle) != object_key
+                {
+                    continue;
+                }
+                live += 1;
             }
-            live += 1;
         }
-    }
-    live
+        live
+    })
 }
 
 /// (live entries, tombstoned entries) for one kind and object.
@@ -183,26 +184,27 @@ fn live_and_tombstoned(
     model_id: &str,
     object_key: &str,
 ) -> (usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut live = 0usize;
-    let mut tombstoned = 0usize;
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.model_id.as_str() != model_id
-                || &**named.at(bucket.routing_bucket, *handle) != object_key
-            {
-                continue;
-            }
-            if block.deleted {
-                tombstoned += 1;
-            } else {
-                live += 1;
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut live = 0usize;
+        let mut tombstoned = 0usize;
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.model_id().as_str() != model_id
+                    || &**named.at(bucket.routing_bucket, *handle) != object_key
+                {
+                    continue;
+                }
+                if block.deleted() {
+                    tombstoned += 1;
+                } else {
+                    live += 1;
+                }
             }
         }
-    }
-    (live, tombstoned)
+        (live, tombstoned)
+    })
 }
 
 fn write_list(engine: &TemporalEngine) {
@@ -255,7 +257,7 @@ fn fold(engine: &TemporalEngine) {
 /// THE SECOND HALF OF THIS FLOOR IS GONE. It also asserted that not one entry named an element,
 /// and `BlockIndex` has no field for a name -- so that half could only pass. What is left is the
 /// half that can still fail, and it is the sharper one: fewer live entries than elements means the
-/// elements actually folded onto a shared page.
+/// elements actually folded onto a shared block.
 fn assert_collapsed(engine: &TemporalEngine, model_id: &str, object_key: &str) {
     let live = live_entries(engine, model_id, object_key);
     println!(
@@ -264,7 +266,7 @@ fn assert_collapsed(engine: &TemporalEngine, model_id: &str, object_key: &str) {
     assert!(
         live < ELEMENTS,
         "{model_id} filed {live} live entries for {ELEMENTS} elements, so nothing folded onto a \
-         shared page and every assertion in this arm is about a gate that changed nothing"
+         shared block and every assertion in this arm is about a gate that changed nothing"
     );
 }
 /// A PRESENT LIST ELEMENT IS STILL SERVED UNDER THE COLLAPSE, AND A POPPED ONE IS STILL GONE.
@@ -301,13 +303,13 @@ fn a_list_keeps_its_present_elements_and_loses_its_popped_one_under_the_collapse
             "element {index} is missing from a collapsed list range"
         );
     }
-    // AND IN ORDER. A list's component is its sequence, which is the ORDER -- so this is the
+    // AND IN ORDER. A list's element name is its sequence, which is the ORDER -- so this is the
     // property that would be lost if the order lived in the entry rather than in `shard.lists`.
     let expected: Vec<Vec<u8>> = (0..ELEMENTS).map(element_bytes).collect();
     assert_eq!(
         expected, listed,
         "a collapsed list served its elements OUT OF ORDER. The sequence that orders a list is \
-         the component this change drops from the entry, so order is the property at risk"
+         the element name this change drops from the entry, so order is the property at risk"
     );
 
     // ---- REMOVED. `list` has no LSET/LINSERT/LREM, so a pop off the right end is its removal. ----
@@ -372,7 +374,7 @@ fn a_popped_list_element_does_not_come_back_when_the_index_is_re_derived() {
         drop(engine);
     }
     // ITS OWN CACHE, so every byte served comes off disk through the index just decoded rather
-    // than out of pages the writer left warm.
+    // than out of blocks the writer left warm.
     let reloaded = engine_on(&dir.path().join("cache-reloaded"), &blocks, &indexes);
     load_on(&reloaded);
 
@@ -398,22 +400,21 @@ fn a_popped_list_element_does_not_come_back_when_the_index_is_re_derived() {
     }
 }
 
-/// A GATED LIST COMES BACK THROUGH **WAL REPLAY**, WHICH HARD-REQUIRES THE COMPONENT.
+/// A GATED LIST COMES BACK THROUGH **WAL REPLAY**, WHICH HARD-REQUIRES THE ELEMENT NAME.
 ///
 /// # THE INVARIANT, WRITTEN DOWN AND DRIVEN
 ///
-/// `lifecycle::apply_outcome_item`'s list arm destructures a `(Some(address), Some(component))`
+/// `lifecycle::apply_outcome_item`'s list arm destructures a `(Some(address), Some(element_name))`
 /// and `return false` otherwise -- and a `false` there is not a wrong answer, it **REFUSES THE
-/// WHOLE SHARD LOAD**. It then DECODES the component as `u64::from_str_radix(component, 16)` to
-/// recover the sequence. So the component is not merely required to be present, it has to still be
+/// WHOLE SHARD LOAD**. It then DECODES the element name as `u64::from_str_radix(element_name, 16)` to
+/// recover the sequence. So the element name is not merely required to be present, it has to still be
 /// the ELEMENT's sequence, spelled the way the write path spells it.
 ///
 /// WHY COLLAPSING THE INDEX ENTRY DOES NOT REACH IT, which is the thing being pinned: that
-/// component comes from the WAL outcome item, which `stage_outcome` fills from the
-/// `ElementComponent` -- taken BEFORE the `FiledComponent` collapse, and a separate newtype
-/// precisely so transposing the two fails to compile rather than silently filing the page's name
-/// where the element's belongs. The index entry and the outcome record are different things that
-/// share a field name. The existing module that drives this (`replay_under_the_gate`) is SET-ONLY,
+/// element name comes from the WAL outcome item, which `stage_outcome` fills from the element's own
+/// name, passed in by the caller -- the index entry is filed under its block and never held a name
+/// to take instead. The index entry and the outcome record are different things that share a field
+/// name. The existing module that drives this (`replay_under_the_gate`) is SET-ONLY,
 /// so for `list` the reading was unpinned until here.
 ///
 /// # WHY THERE IS NO UNLOAD
@@ -445,18 +446,16 @@ fn a_gated_list_comes_back_through_wal_replay() {
     crate::engine::persistence::reset_index_load_path_counts();
     let reloaded = engine_on(&dir.path().join("cache-reloaded"), &blocks, &indexes);
     let response = reloaded.load_shard_with(load_request());
-    let (accepted, refused_stale, absent, undecodable) =
-        crate::engine::persistence::index_load_path_counts();
+    let (accepted, absent, undecodable) = crate::engine::persistence::index_load_path_counts();
     println!(
-        "    load_ok={} accepted={accepted} refused_stale={refused_stale} absent={absent} \
-         undecodable={undecodable}",
+        "    load_ok={} accepted={accepted} absent={absent} undecodable={undecodable}",
         response.status.ok
     );
 
     assert!(
         response.status.ok,
         "a gated list store REFUSED TO LOAD through replay: {:?}. The list replay arm answers \
-         `false` when it cannot rebuild an element from the outcome's component, and the caller \
+         `false` when it cannot rebuild an element from the outcome's element name, and the caller \
          turns that into a failed load -- so this is the shape where collapsing the index entry \
          would take the shard down rather than shorten an answer",
         response.status
@@ -476,7 +475,7 @@ fn a_gated_list_comes_back_through_wal_replay() {
     let expected: Vec<Vec<u8>> = (0..ELEMENTS).map(element_bytes).collect();
     assert_eq!(
         expected, ranged,
-        "WAL replay rebuilt the list OUT OF ORDER, so the sequence the component carries was not \
+        "WAL replay rebuilt the list OUT OF ORDER, so the sequence the element name carries was not \
          recovered the way the write path spelled it"
     );
 }
@@ -487,12 +486,12 @@ fn a_gated_list_comes_back_through_wal_replay() {
 ///
 /// `element_ordinal_reuse::every_per_element_delete_leaves_one_tombstone_and_the_whole_object_
 /// delete_leaves_none` branched on `kind == "set"`: the collapsed kind took an arm asserting a
-/// TOMBSTONE APPEARS, and every other kind took an arm asserting the LIVE PAGE COUNT FALLS. With
+/// TOMBSTONE APPEARS, and every other kind took an arm asserting the LIVE BLOCK COUNT FALLS. With
 /// `list` collapsed it falls into the second arm, and that arm is false for it.
 ///
 /// This records the measurement that makes it so, rather than leaving it as a reading of the other
 /// module's source: under the collapse a per-element removal does NOT reduce the live entry count,
-/// because the one entry names a PAGE that still holds the object's other elements. What moves
+/// because the one entry names a BLOCK that still holds the object's other elements. What moves
 /// instead is the tombstone count.
 #[test]
 fn a_gated_removal_keeps_the_live_entry_and_adds_a_tombstone_instead_of_reducing_the_count() {
@@ -544,7 +543,7 @@ fn a_gated_removal_keeps_the_live_entry_and_adds_a_tombstone_instead_of_reducing
     assert!(
         after.1 > before.1,
         "a gated removal filed no tombstone ({} -> {}), so it recorded the removal nowhere and a \
-         membership derived from the pages would put the element back",
+         membership derived from the blocks would put the element back",
         before.1,
         after.1
     );
@@ -590,17 +589,17 @@ fn the_projection_collapses_every_container_kind() {
     // ALL THREE, THROUGH ONE HELPER -- three independent measurements, not a restatement of one.
     //
     // AND THE PARAGRAPH THAT STOOD HERE IS REFUTED BY ITS OWN SUBJECT. It read: "THE SECOND HALF
-    // IS WHAT KEEPS THIS FROM BECOMING VACUOUS. `entries_named` counts `component.is_some()`, and
+    // IS WHAT KEEPS THIS FROM BECOMING VACUOUS. `entries_named` counts `element_name.is_some()`, and
     // with every container kind collapsed that count is zero for all of them, which could be read
     // as an assertion that can no longer fail. It can: a regression that files a container per
     // element makes it non-zero."
     //
-    // IT CANNOT, ANY MORE. `BlockIndex` has no component field, so no regression in this crate can
+    // IT CANNOT, ANY MORE. `BlockIndex` has no element name field, so no regression in this crate can
     // make that count non-zero -- the only way back is to re-add the field, which fails
     // `engine_storage_state.rs`'s width pin at const-evaluation before any test runs. The half the paragraph
     // dismissed as the one that "would not notice" is now the only one with a subject, and the
     // fold floor is what stops it being vacuous: `live < ELEMENTS` is satisfied trivially when
-    // elements share no page, which is why `assert_collapsed` is only ever called after `fold`.
+    // elements share no block, which is why `assert_collapsed` is only ever called after `fold`.
     assert_collapsed(&engine, "list", LIST_KEY);
     assert_collapsed(&engine, "hash", HASH_KEY);
     assert_collapsed(&engine, "zset", ZSET_KEY);
@@ -615,7 +614,7 @@ fn the_projection_collapses_every_container_kind() {
 ///
 /// This was `the_shared_predicate_names_set_and_list_but_not_hash_or_zset` and its two `!` arms
 /// carried the reasons hash and zset were held out. Both reasons were discharged -- hash's four
-/// index-by-component readers now answer from `shard.hashes`, and a zset component is the member
+/// index-by-element-name readers now answer from `shard.hashes`, and a zset element name is the member
 /// in hex with the score on the outcome's `value` slot -- so the assertions are turned over rather
 /// than deleted, and the kinds that are STILL out are asserted positively below so the set cannot
 /// be widened past the containers by accident. The old name itself asserted the false claim, which
@@ -627,14 +626,14 @@ fn the_shared_predicate_names_every_container_kind_and_nothing_else() {
         for kind in ["set", "list", "hash", "zset"] {
             assert!(
                 index_entry_names_a_block(kind),
-                "{kind} must be page-named when the gate is on: all four container kinds are in \
+                "{kind} must be block-named when the gate is on: all four container kinds are in \
                  the collapsed set now. See `index_entry_names_a_block` for what discharged the \
                  hash and zset refusals"
             );
         }
         // AND THE OTHER SIDE, WHICH IS THE HALF THAT STAYS FALSE. These kinds file no element
-        // name and hold exactly one page per object, so the convergence they need is the
-        // object-wide one and NOT the page-keyed one: an address-keyed predicate here would leave
+        // name and hold exactly one block per object, so the convergence they need is the
+        // object-wide one and NOT the block-keyed one: an address-keyed predicate here would leave
         // a stale live entry on every string write in the engine. Asserted per kind over the
         // whole registry rather than by naming two, so a kind added later is covered by this
         // test instead of by whoever remembers it.
@@ -645,49 +644,49 @@ fn the_shared_predicate_names_every_container_kind_and_nothing_else() {
             }
             assert!(
                 !index_entry_names_a_block(name),
-                "{name} answered page-named, but it is not a container kind: it files no element \
-                 name and has one page per object, so the page-keyed term would leave its \
-                 relocated pages behind as stale live entries"
+                "{name} answered block-named, but it is not a container kind: it files no element \
+                 name and has one block per object, so the block-keyed term would leave its \
+                 relocated blocks behind as stale live entries"
             );
         }
     }
     // AND THERE IS NO SECOND POSITION TO CHECK, WHICH IS WHY THIS ARM IS INVERTED RATHER THAN
     // DELETED.
     //
-    // This held the gate explicitly OFF and asserted that NO kind answered page-named -- the
+    // This held the gate explicitly OFF and asserted that NO kind answered block-named -- the
     // escape hatch's own behaviour. The gate is retired, so that arm was left asserting something
     // FALSE the moment its holder was deleted: a line removed from a guard can leave the
     // assertion beside it reading the opposite of the truth, which is worse than deleting both.
     //
-    // Restated as the claim that replaces it: the four container kinds answer page-named with NO
+    // Restated as the claim that replaces it: the four container kinds answer block-named with NO
     // variable set anywhere, because there is no variable. Asserted over the same list, so the
     // non-container kinds are still checked in the same breath.
     for kind in ["set", "zset", "list", "hash"] {
         assert!(
             index_entry_names_a_block(kind),
-            "{kind} is a container kind and did not answer page-named. There is no gate left to \
+            "{kind} is a container kind and did not answer block-named. There is no gate left to \
              turn off, so the only way this can be false is the predicate's own kind list"
         );
     }
     for kind in ["string", "feature"] {
         assert!(
             !index_entry_names_a_block(kind),
-            "{kind} answered page-named, and it holds ONE page per object: the page-keyed term \
-             would leave its relocated pages behind as stale live entries"
+            "{kind} answered block-named, and it holds ONE block per object: the block-keyed term \
+             would leave its relocated blocks behind as stale live entries"
         );
     }
 }
 
 /// THE OTHER SIDE OF THE PREDICATE, DRIVEN RATHER THAN ASSERTED: a collapsed kind supersedes
-/// exactly the page it replaces and leaves every sibling page of the object alone.
+/// exactly the block it replaces and leaves every sibling block of the object alone.
 ///
 /// # WHY THIS IS NOT COVERED BY THE ARMS ABOVE
 ///
 /// Those measure what the projection emits from the model maps -- a DERIVED index, rebuilt whole.
-/// This one writes one more element into an object whose pages are already folded, which is the
-/// path where a slot-keyed removal took every other page of the object with it: measured, on a
-/// five-member set folded onto one page and written to once, as a listing serving ONE member.
-/// Under one entry a page every entry of an object shares one slot keyed `None`, so the page key
+/// This one writes one more element into an object whose blocks are already folded, which is the
+/// path where a slot-keyed removal took every other block of the object with it: measured, on a
+/// five-member set folded onto one block and written to once, as a listing serving ONE member.
+/// Under one entry a block every entry of an object shares one slot keyed `None`, so the block key
 /// derived from the address is the only thing telling the object's own entries apart -- and HASH
 /// and ZSET reach this path for the first time with this change, which is what makes driving it
 /// per kind worth the engine starts.
@@ -713,12 +712,12 @@ fn a_write_after_a_fold_supersedes_one_block_and_not_the_objects_siblings() {
         assert!(
             folded_live >= 1 && folded_live < ELEMENTS,
             "{model_id} holds {folded_live} live entries for {ELEMENTS} elements after the fold, \
-             so nothing folded onto a shared page and the write below cannot exercise the \
-             page-keyed term at all"
+             so nothing folded onto a shared block and the write below cannot exercise the \
+             block-keyed term at all"
         );
 
         // ONE MORE ELEMENT, under a name the fold has never seen, so the entry it files is a NEW
-        // page rather than a rewrite of one already folded.
+        // block rather than a rewrite of one already folded.
         let fresh = ELEMENTS + 1;
         match model_id {
             "list" => write(
@@ -752,19 +751,19 @@ fn a_write_after_a_fold_supersedes_one_block_and_not_the_objects_siblings() {
         // THE SIBLINGS SURVIVED, AS AN EXACT COUNT AND NOT A FLOOR.
         //
         // A FLOOR IS THE WRONG SHAPE HERE AND THE FIRST DRAFT OF THIS USED ONE. It asserted
-        // `after_live >= folded_live`, and all forty elements fold onto ONE page -- so the broken
-        // behaviour this arm is about, a slot-wide removal that takes the folded page with it,
+        // `after_live >= folded_live`, and all forty elements fold onto ONE block -- so the broken
+        // behaviour this arm is about, a slot-wide removal that takes the folded block with it,
         // leaves exactly one entry too, and `1 >= 1` passes. Measured: the mutation below was
-        // green against that draft. The folded page's entry and the new page's entry are two
+        // green against that draft. The folded block's entry and the new block's entry are two
         // distinct entries, so the count after the write is the count before it PLUS ONE, and
         // that is the only reading the slot-wide behaviour cannot satisfy.
         assert_eq!(
             folded_live + 1,
             after_live,
             "{model_id} held {folded_live} live entries before one more element was written and \
-             {after_live} after. One more page means one more entry; anything else means filing \
-             the new page took the object's already-folded page with it, which is what the \
-             page-keyed supersede term exists to prevent"
+             {after_live} after. One more block means one more entry; anything else means filing \
+             the new block took the object's already-folded block with it, which is what the \
+             block-keyed supersede term exists to prevent"
         );
         // THE `after_named == 0` ARM IS GONE: an entry has no element name to count, so it could
         // only pass. What it was watching for -- the write path filing through a different arm
@@ -807,15 +806,15 @@ fn a_write_after_a_fold_supersedes_one_block_and_not_the_objects_siblings() {
 ///
 /// This was written while hash was held out, to record a measured "before" for the step that moves
 /// those readers rather than a claim about one. The step has landed: they answer from
-/// `shard.hashes` instead of resolving through the index by component, and hash is in the
+/// `shard.hashes` instead of resolving through the index by element name, and hash is in the
 /// collapsed set -- so the SAME assertions now say something stronger than they were written to
 /// say. They are what shows a hash field is still reachable when its entry carries no element
 /// name, which is the one thing the collapse could have broken for this kind.
 ///
 /// `HashLen` is the sharpest of the four and the reason this arm is worth the engine start: it was
-/// `bucket_index_component_block_addresses(..).len()`, so it counted ENTRIES, and over a collapsed
-/// index it would report the PAGE count with no union to rescue it. It answers the full element
-/// count here with the fields on folded pages, which is only possible because it stopped counting
+/// `bucket_index_element_name_block_addresses(..).len()`, so it counted ENTRIES, and over a collapsed
+/// index it would report the BLOCK count with no union to rescue it. It answers the full element
+/// count here with the fields on folded blocks, which is only possible because it stopped counting
 /// entries.
 #[test]
 fn hashs_index_readers_still_answer_per_field_over_a_collapsed_hash() {
@@ -841,7 +840,7 @@ fn hashs_index_readers_still_answer_per_field_over_a_collapsed_hash() {
         ELEMENTS as i64,
         length,
         "HashLen answered {length} for {ELEMENTS} fields. It counts index ENTRIES, so this is the \
-         reader that reports a page count the moment hash is collapsed"
+         reader that reports a block count the moment hash is collapsed"
     );
     for index in 0..ELEMENTS {
         let value = bytes(
@@ -855,7 +854,7 @@ fn hashs_index_readers_still_answer_per_field_over_a_collapsed_hash() {
             Some(element_bytes(index)),
             value,
             "HashGet lost field {index} over a COLLAPSED hash. It used to resolve through \
-             `bucket_index_block_address`, which required `page.component == Some(field)` on \
+             `bucket_index_block_address`, which required `block.element_name == Some(field)` on \
              every branch; it answers from `shard.hashes` now, and this is what shows a present \
              field is still reachable when its entry carries no element name"
         );
@@ -866,7 +865,7 @@ fn hashs_index_readers_still_answer_per_field_over_a_collapsed_hash() {
 ///
 /// # WHAT THIS ARM USED TO SAY, AND WHY IT IS WORTH KEEPING INVERTED
 ///
-/// It said a zset entry's name IS the score: a component was `{biased_score:016x}{hex(member)}`,
+/// It said a zset entry's name IS the score: an element name was `{biased_score:016x}{hex(member)}`,
 /// so the index's name for an element was the only copy of its score outside `shard.zsets`, which
 /// made dropping it a data deletion rather than a renaming. That was the refusal that held zset
 /// out of the collapsed set, and it was discharged by moving the score onto the WAL outcome's
@@ -874,9 +873,9 @@ fn hashs_index_readers_still_answer_per_field_over_a_collapsed_hash() {
 ///
 /// Inverted it is a TRIPWIRE ON A DATA LOSS, which is a stronger thing to own than a baseline. If
 /// a zset entry ever carries sixteen leading hex characters again, either the score has crept back
-/// onto the component -- in which case the collapse that drops the component is deleting it -- or
+/// onto the element name -- in which case the collapse that drops the element name is deleting it -- or
 /// a member's own hex is being mistaken for one. Deleting this arm when its premise flipped would
-/// have left nothing watching that, since every other assertion about zset components checks what
+/// have left nothing watching that, since every other assertion about zset element names checks what
 /// they DO hold.
 ///
 /// Asserted over the entries in the index rather than over the predicate, so it reads the shape
@@ -901,17 +900,17 @@ fn no_zset_entry_spells_a_score_now_that_the_collapse_drops_the_name() {
     // at all, and how many of those spelled sixteen leading hex characters that decode as a biased
     // score. Its own comment explained why both were taken -- "no entry carries a score" is
     // satisfied vacuously by "no entry carries a name", and the named count is what tells those
-    // apart. `BlockIndex` has no component field now, so BOTH counts are structurally zero and
+    // apart. `BlockIndex` has no element name field now, so BOTH counts are structurally zero and
     // neither can tell anything apart: the arm it was built to be, a tripwire on a data loss,
     // cannot be served by counting entries any more.
     //
     // WHAT CAN STILL REGRESS IS THE RENDERER, and that is what this now asserts.
-    // `container_blocks::component_from_element_key` is the function that turns a page's item key
-    // back into a component string, and its `ScoreThenMember` arm is the one that used to spell
+    // `container_blocks::element_name_from_element_key` is the function that turns a block's item key
+    // back into an element name string, and its `ScoreThenMember` arm is the one that used to spell
     // the score: it returns `hex::encode(key[8..])`, the member alone, deliberately skipping the
     // eight score bytes. A change that dropped the `8..` would put the score straight back into
     // every derived name -- which is the data-deletion risk the old arm was watching -- and it
-    // would do it without any entry carrying a component at all. So the key is built WITH a known
+    // would do it without any entry carrying an element name at all. So the key is built WITH a known
     // score in its first eight bytes and the render is asserted not to contain it.
     //
     // AND THE ROUND TRIP IS ASSERTED IN BOTH DIRECTIONS, because a renderer that returned the
@@ -921,16 +920,16 @@ fn no_zset_entry_spells_a_score_now_that_the_collapse_drops_the_name() {
     let score_bytes: [u8; 8] = 0x0123_4567_89ab_cdefu64.to_be_bytes();
     let mut block_key = score_bytes.to_vec();
     block_key.extend_from_slice(&member);
-    let rendered = crate::engine::container_blocks::component_from_element_key(
+    let rendered = crate::engine::container_blocks::element_name_from_element_key(
         crate::engine::container_blocks::ElementKeySpelling::ScoreThenMember,
         &block_key,
     )
-    .expect("a score-then-member key renders a component");
+    .expect("a score-then-member key renders an element name");
     let score_hex = hex::encode(score_bytes);
-    println!("    key = {} -> component {rendered}", hex::encode(&block_key));
+    println!("    key = {} -> element_name {rendered}", hex::encode(&block_key));
     assert!(
         !rendered.contains(&score_hex),
-        "the zset component renderer spelled the score back into the name: {rendered} contains \
+        "the zset element name renderer spelled the score back into the name: {rendered} contains \
          {score_hex}. The score rides the WAL outcome's `value` slot and `shard.zsets` now, so a \
          score in a rendered name is the data the collapse deletes being put back where it will \
          be dropped"
@@ -938,7 +937,7 @@ fn no_zset_entry_spells_a_score_now_that_the_collapse_drops_the_name() {
     assert_eq!(
         hex::encode(&member),
         rendered,
-        "the zset component renderer must return the MEMBER alone. It returned {rendered}, which \
+        "the zset element name renderer must return the MEMBER alone. It returned {rendered}, which \
          is neither the member nor the member behind a score -- a renderer that lost the member \
          would satisfy the score assertion above while losing more than the score ever was"
     );

@@ -25,13 +25,13 @@
 //!
 //! WHAT THE HISTOGRAM TURNED OUT TO BE, and it is a property of the WRITE PATH rather than of a
 //! fixture. `write_context_node` in `execute_on_shard.rs` is commented "the one producer of a node
-//! page", and it does exactly one thing to the model map:
+//! block", and it does exactly one thing to the model map:
 //!
-//!     shard.hashes.entry(object_key.to_string()).or_default()
+//!     shard.bucket_index.hashes.entry(object_key.to_string()).or_default()
 //!          .insert(CONTEXT_NODE_FIELD.to_string(), address);
 //!
 //! `CONTEXT_NODE_FIELD` is the constant `"meta"` (`constants.rs:36`). Every read of a context node
-//! spells the same constant -- `shard.hashes.get(key).and_then(|f| f.get(CONTEXT_NODE_FIELD))` at
+//! spells the same constant -- `shard.bucket_index.hashes.get(key).and_then(|f| f.get(CONTEXT_NODE_FIELD))` at
 //! nine production sites. So every context node in the store is a hash holding EXACTLY ONE FIELD,
 //! and the only producer of a wider one is the Redis-compatible `HashSet`/`HashMultiSet` surface.
 //! `the_context_node_write_path_produces_exactly_one_field_per_hash` asserts the site count and
@@ -119,7 +119,21 @@ const INSTANCES: usize = 2_000;
 fn no_nested_model_map_is_a_hashed_table_and_hashes_carries_the_named_container() {
     let nested_hashed: Vec<&str> = STATE_DECLARATIONS
         .lines()
-        .filter(|line| line.contains("pub(super)") && line.contains("HashMap<String, HashMap<"))
+        .filter(|line| {
+            // ANCHORED ON THE MODEL-KEY TYPE, which is what makes the exclusion below principled
+            // rather than a special case: `ModelKey` is the type model maps are keyed by
+            // (`engine_storage_state.rs`: `type ModelKey = Arc<str>`). The key type was `String`
+            // when this was written, and the rename made every literal pattern here match
+            // nothing -- which is why this guard fired. The code did not regress.
+            //
+            // `rollups: HashMap<RollupDomain, HashMap<String, RollupEntry>>` IS a nested hashed
+            // map and is deliberately out of population: its outer key is a bounded enum, not a
+            // per-key model key, so it is not a model map. No version of this pattern has ever
+            // matched it, and widening to catch it would change what this guard is about.
+            line.contains("pub(super)")
+                && !line.contains("fn ")
+                && line.contains("HashMap<ModelKey, HashMap<")
+        })
         .map(|line| line.trim())
         .collect();
     // THE ORDERED MAPS, WHEREVER THEY NOW LIVE -- which after the container work is two places.
@@ -139,17 +153,24 @@ fn no_nested_model_map_is_a_hashed_table_and_hashes_carries_the_named_container(
         .lines()
         .chain(container_declarations.lines())
         .filter(|line| {
-            (line.contains("pub(super)") || line.trim().starts_with("entries:"))
-                && (line.contains("HashMap<String, BTreeMap<")
-                    || line.contains("HashMap<String, K::Elements>"))
+            // FIELD DECLARATIONS ONLY. Under the `ModelKey` spelling the bare type pattern
+            // matches ten lines and most DECLARE NOTHING: `control_state`/`_mut`,
+            // `feature_values`/`_mut`, `from_decoded`, `take_for_test`, `restore_for_test`. This
+            // module already learned that once -- see the exact-line comment at the `inner` scan
+            // below -- so these exclusions keep the count to lines that declare storage.
+            !line.contains("fn ")
+                && !line.contains("&HashMap")
+                && (line.contains("pub(super)") || line.trim_start().starts_with("entries:"))
+                && (line.contains("HashMap<ModelKey, BTreeMap<")
+                    || line.contains("HashMap<ModelKey, K::Elements>"))
         })
         .map(|line| line.trim())
         .collect();
     // AND THE CONTAINER SIDE MUST ACTUALLY CONTRIBUTE, or this is a `engine_storage_state.rs` scan wearing a
     // wider name and the floor would start drifting down again silently.
     assert!(
-        container_declarations.contains("entries: HashMap<String, K::Elements>"),
-        "the set container's inner declaration is not findable, so the ordered count below is          really a `engine_storage_state.rs`-only count and its floor no longer means what it says"
+        container_declarations.contains("entries: HashMap<ModelKey, K::Elements>"),
+        "the container inner declaration is not findable, so the ordered count below is really an engine_storage_state.rs-only count and its floor no longer means what it says"
     );
 
     println!("--- nested HASHED model maps ({}) ---", nested_hashed.len());
@@ -226,12 +247,36 @@ fn no_nested_model_map_is_a_hashed_table_and_hashes_carries_the_named_container(
         "`HashKind` no longer names `HashFieldMap` as its level-two container, so \
          `hashes` no longer carries the named container this module priced: {inner:?}"
     );
+    // THE FLOOR, RE-DERIVED -- the FOURTH retarget of this guard, and the number is measured.
+    //
+    // Seventeen was right while each kind declared its own nested map inline. `hashes`, `sets`,
+    // `zsets` and `lists` then folded into one generic `RecordedMap<K>`, so seventeen inline
+    // declarations collapsed into a single field and the floor became UNMEETABLE BY DESIGN -- it
+    // was not violated by a regression. Measured on this tree, the nested ORDERED model-map FIELD
+    // declarations are exactly two:
+    //
+    //   engine_storage_state.rs  pub(super) context_event_timeline: HashMap<ModelKey, BTreeMap<..>>
+    //   recorded_map.rs          entries: HashMap<ModelKey, K::Elements>
+    //
+    // So the floor is two, and both are ALSO named below. The count catches a declaration
+    // appearing or vanishing; the named checks catch one of these two being renamed out from under
+    // the count, which a bare number cannot.
     assert!(
-        ordered_inner.len() >= 17,
-        "fewer than seventeen nested ORDERED model maps were found. The floor is here so the \
+        ordered_inner.len() >= 2,
+        "fewer than two nested ORDERED model maps were found. The floor is here so the \
          hashed count above cannot reach zero by the declarations vanishing rather than by the \
          container changing -- which would make this whole guard agree vacuously: {ordered_inner:?}"
     );
+
+    for expected in [
+        "pub(super) context_event_timeline: HashMap<ModelKey, BTreeMap<u64, u64>>,",
+        "entries: HashMap<ModelKey, K::Elements>,",
+    ] {
+        assert!(
+            ordered_inner.iter().any(|line| *line == expected),
+            "the nested ordered declaration `{expected}` is gone. Either it was renamed, in which case follow it and say so here, or the storage it declares was removed, in which case the count above is agreeing vacuously: {ordered_inner:?}"
+        );
+    }
     println!(
         "nested containers: 0 hashed, {} ordered, 1 named sorted-vector (`hashes`)",
         ordered_inner.len()
@@ -276,7 +321,7 @@ fn the_context_node_write_path_produces_exactly_one_field_per_hash() {
     // first spelled `.insert(CONTEXT_NODE_FIELD.to_string(), address)` straight into the model map.
     // Then it minted a record and installed a proof, because the map's inner field became private.
     // Now it calls ONE function that does both. Each time, the fact this test pins -- exactly one
-    // producer of a context-node page -- was unchanged, and each time the matcher reported zero
+    // producer of a context-node block -- was unchanged, and each time the matcher reported zero
     // until it was updated. That is the right failure mode: a rename makes this test fail loudly
     // rather than pass while counting nothing, and the assertion below names the number it saw.
     //
@@ -287,7 +332,7 @@ fn the_context_node_write_path_produces_exactly_one_field_per_hash() {
     // RESTATED A FOURTH TIME, and the count of restatements is itself the point: this matcher has
     // tracked an inline `.insert(CONTEXT_NODE_FIELD.to_string(), address)`, then a record mint, then
     // a one-call `install_context_node_element`, and now the ONE generic operation named with the
-    // kind it is for. Each time the FACT it pins -- exactly one producer of a context-node page --
+    // kind it is for. Each time the FACT it pins -- exactly one producer of a context-node block --
     // was unchanged, and each time the matcher reported zero until it was moved. Reporting zero
     // loudly is the right failure mode; being relaxed to accept anything would not be.
     //
@@ -302,7 +347,7 @@ fn the_context_node_write_path_produces_exactly_one_field_per_hash() {
     // then have someone "fix" this test by lowering the expected count to zero.
     assert!(
         execute.contains("install_element_staged_only"),
-        "the context-node install is not findable by name in `execute_on_shard.rs`, so the count          below would be zero for the wrong reason"
+        "the context-node install is not findable by name in `execute_on_shard.rs`, so the count below would be zero for the wrong reason"
     );
 
     println!("context-node inner-map readers spelling the one constant field: {readers}");
@@ -316,7 +361,7 @@ fn the_context_node_write_path_produces_exactly_one_field_per_hash() {
     assert_eq!(
         1, writers,
         "there is no longer exactly one producer inserting the single context-node field, so \
-         `write_context_node`'s own comment -- \"the one producer of a node page\" -- is stale and \
+         `write_context_node`'s own comment -- \"the one producer of a node block\" -- is stale and \
          the occupancy claim has to be re-derived: {writers}"
     );
 
@@ -431,11 +476,12 @@ fn seed_sets(engine: &TemporalEngine, keys: usize, members: usize) {
 
 /// The occupancies of every inner map in the loaded shard, ascending.
 fn fields_per_hash(engine: &TemporalEngine) -> Vec<usize> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut occupancies: Vec<usize> = shard.hashes.values().map(|fields| fields.len()).collect();
-    occupancies.sort_unstable();
-    occupancies
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut occupancies: Vec<usize> = shard.bucket_index.hashes.values().map(|fields| fields.len()).collect();
+        occupancies.sort_unstable();
+        occupancies
+    })
 }
 
 fn percentile(sorted: &[usize], p: f64) -> usize {
@@ -447,7 +493,7 @@ fn percentile(sorted: &[usize], p: f64) -> usize {
 }
 
 /// Print a histogram -- the distinct occupancies with their counts and share -- plus percentiles,
-/// MAX and the denominator. Never a mean standing alone: a mean of 1.98 pages a bucket in this
+/// MAX and the denominator. Never a mean standing alone: a mean of 1.98 blocks a bucket in this
 /// engine covered a population with ZERO buckets holding two.
 fn report_histogram(label: &str, sorted: &[usize]) {
     println!("--- fields per hash: {label} ---");
@@ -709,7 +755,7 @@ fn what_a_hash_field_map_costs_per_instance_and_per_field() {
             drop(built);
         }
 
-        // --- #1964's shape for the page index: one exact-sized sorted vector ---
+        // --- #1964's shape for the block index: one exact-sized sorted vector ---
         {
             let batches = pairs_for(INSTANCES, occupancy);
             let probe = Probe::start();
@@ -987,7 +1033,7 @@ fn what_the_outer_model_maps_cost_per_map_and_per_key() {
 /// THE OBJECT KEY IS STORED TWICE, AND THIS PRICES THE SECOND COPY.
 ///
 /// Every object key is the `String` key of its outer model map AND `object_key: Arc<str>` on every
-/// bucket-index page entry for that object. The index side is an `Arc`, so the question is how
+/// bucket-index block entry for that object. The index side is an `Arc`, so the question is how
 /// many DISTINCT allocations back those entries -- counted here by pointer identity rather than by
 /// multiplying entries by a width, which would report a shared allocation once per sharer.
 ///
@@ -1006,106 +1052,107 @@ fn the_object_key_is_stored_twice_and_this_prices_the_second_copy() {
         load_on(&engine);
         seed_context_nodes(&engine, keys);
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
 
-        // COPY ONE: the outer model map's own owned key text.
-        let model_keys = shard.hashes.len();
-        let model_key_bytes: usize = shard
-            .hashes
-            .keys()
-            .map(|k| k.len() + std::mem::size_of::<String>())
-            .sum();
+            // COPY ONE: the outer model map's own owned key text.
+            let model_keys = shard.bucket_index.hashes.len();
+            let model_key_bytes: usize = shard
+                .bucket_index.hashes
+                .keys()
+                .map(|k| k.len() + std::mem::size_of::<String>())
+                .sum();
 
-        // COPY TWO: the index side. Counted by DISTINCT Arc allocation.
-        //
-        // THE TEXT IS READ THROUGH THE POSITION MAP AND THE PER-ENTRY POINTER IS GONE. A page
-        // entry holds no `Arc<str>`, so there is no per-entry pointer to charge and no copy on
-        // the page to deduplicate; what the index side costs for this object's TEXT is what the
-        // bucket's own lookup holds, which is one allocation per (kind, object). That is reached
-        // here through the same inversion every reader uses, so the pointer set is still a set of
-        // real allocations and `distinct` still answers the question this census asks: how many
-        // allocations of the key text does the index side hold.
-        //
-        // `arc_pointer_bytes` WAS `entries * size_of::<Arc<str>>()` AND IS NOW ZERO. It was the
-        // fat pointer every page carried whether or not it shared the text, and it was a third of
-        // this comparison. It is stated as a zero with the entry width beside it rather than
-        // dropped, because a table that simply lost the row would read as the pointer having been
-        // forgotten rather than retired.
-        let named = super::BlockObjects::of(&shard.bucket_index);
-        let mut distinct: std::collections::HashSet<*const u8> = std::collections::HashSet::new();
-        let mut entries = 0usize;
-        let mut distinct_text_bytes = 0usize;
-        let mut keys_per_bucket: Vec<usize> = Vec::new();
-        for bucket in shard.bucket_index.bucket_map.values() {
-            let mut in_bucket: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for (handle, _block) in bucket.block_index.iter() {
-                entries += 1;
-                let object_key = named.at(bucket.routing_bucket, *handle);
-                in_bucket.insert(object_key);
-                let ptr = object_key.as_ptr();
-                if distinct.insert(ptr) {
-                    distinct_text_bytes += object_key.len();
+            // COPY TWO: the index side. Counted by DISTINCT Arc allocation.
+            //
+            // THE TEXT IS READ THROUGH THE POSITION MAP AND THE PER-ENTRY POINTER IS GONE. A block
+            // entry holds no `Arc<str>`, so there is no per-entry pointer to charge and no copy on
+            // the block to deduplicate; what the index side costs for this object's TEXT is what the
+            // bucket's own lookup holds, which is one allocation per (kind, object). That is reached
+            // here through the same inversion every reader uses, so the pointer set is still a set of
+            // real allocations and `distinct` still answers the question this census asks: how many
+            // allocations of the key text does the index side hold.
+            //
+            // `arc_pointer_bytes` WAS `entries * size_of::<Arc<str>>()` AND IS NOW ZERO. It was the
+            // fat pointer every block carried whether or not it shared the text, and it was a third of
+            // this comparison. It is stated as a zero with the entry width beside it rather than
+            // dropped, because a table that simply lost the row would read as the pointer having been
+            // forgotten rather than retired.
+            let named = super::BlockObjects::of(&shard.bucket_index);
+            let mut distinct: std::collections::HashSet<*const u8> = std::collections::HashSet::new();
+            let mut entries = 0usize;
+            let mut distinct_text_bytes = 0usize;
+            let mut keys_per_bucket: Vec<usize> = Vec::new();
+            for bucket in shard.bucket_index.bucket_map.values() {
+                let mut in_bucket: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                for (handle, _block) in bucket.block_index.iter() {
+                    entries += 1;
+                    let object_key = named.at(bucket.routing_bucket, *handle);
+                    in_bucket.insert(object_key);
+                    let ptr = object_key.as_ptr();
+                    if distinct.insert(ptr) {
+                        distinct_text_bytes += object_key.len();
+                    }
+                }
+                if !in_bucket.is_empty() {
+                    keys_per_bucket.push(in_bucket.len());
                 }
             }
-            if !in_bucket.is_empty() {
-                keys_per_bucket.push(in_bucket.len());
-            }
-        }
-        let arc_pointer_bytes = 0usize;
+            let arc_pointer_bytes = 0usize;
 
-        assert_eq!(
-            keys, model_keys,
-            "the fixture did not reach the population it claims: {model_keys} model keys at {keys} \
-             context nodes"
-        );
-        assert!(
-            entries > 0,
-            "no index page entries were found at {keys} context nodes, so the second copy would \
-             read as zero because nothing was walked"
-        );
+            assert_eq!(
+                keys, model_keys,
+                "the fixture did not reach the population it claims: {model_keys} model keys at {keys} \
+                 context nodes"
+            );
+            assert!(
+                entries > 0,
+                "no index block entries were found at {keys} context nodes, so the second copy would \
+                 read as zero because nothing was walked"
+            );
 
-        println!("--- the object key at {keys} context nodes ---");
-        println!(
-            "  model map : {model_keys:>9} keys  {model_key_bytes:>12} B  ({:>6.1} B a key: \
-             {} B of String plus the text)",
-            model_key_bytes as f64 / model_keys as f64,
-            std::mem::size_of::<String>()
-        );
-        println!(
-            "  index     : {entries:>9} pages  {:>12} B  ({:>6.1} B a page: {} B of Arc pointer \
-             plus {} distinct text allocation(s) totalling {distinct_text_bytes} B)",
-            arc_pointer_bytes + distinct_text_bytes,
-            (arc_pointer_bytes + distinct_text_bytes) as f64 / entries as f64,
-            std::mem::size_of::<Arc<str>>(),
-            distinct.len()
-        );
-        println!(
-            "  a SINGLE-COPY shape would keep the text once and point at it from both sides: \
-             {distinct_text_bytes} B of text plus {} B of pointer, against \
-             {} B spent on the same keys today -- a saving of {:.1}%",
-            (entries + model_keys) * std::mem::size_of::<Arc<str>>(),
-            model_key_bytes + arc_pointer_bytes + distinct_text_bytes,
-            100.0
-                * (1.0
-                    - (distinct_text_bytes + (entries + model_keys) * std::mem::size_of::<Arc<str>>())
-                        as f64
-                        / (model_key_bytes + arc_pointer_bytes + distinct_text_bytes) as f64)
-        );
+            println!("--- the object key at {keys} context nodes ---");
+            println!(
+                "  model map : {model_keys:>9} keys  {model_key_bytes:>12} B  ({:>6.1} B a key: \
+                 {} B of String plus the text)",
+                model_key_bytes as f64 / model_keys as f64,
+                std::mem::size_of::<String>()
+            );
+            println!(
+                "  index     : {entries:>9} blocks  {:>12} B  ({:>6.1} B a block: {} B of Arc pointer \
+                 plus {} distinct text allocation(s) totalling {distinct_text_bytes} B)",
+                arc_pointer_bytes + distinct_text_bytes,
+                (arc_pointer_bytes + distinct_text_bytes) as f64 / entries as f64,
+                std::mem::size_of::<Arc<str>>(),
+                distinct.len()
+            );
+            println!(
+                "  a SINGLE-COPY shape would keep the text once and point at it from both sides: \
+                 {distinct_text_bytes} B of text plus {} B of pointer, against \
+                 {} B spent on the same keys today -- a saving of {:.1}%",
+                (entries + model_keys) * std::mem::size_of::<Arc<str>>(),
+                model_key_bytes + arc_pointer_bytes + distinct_text_bytes,
+                100.0
+                    * (1.0
+                        - (distinct_text_bytes + (entries + model_keys) * std::mem::size_of::<Arc<str>>())
+                            as f64
+                            / (model_key_bytes + arc_pointer_bytes + distinct_text_bytes) as f64)
+            );
 
-        keys_per_bucket.sort_unstable();
-        report_histogram(
-            &format!("distinct object keys per routing bucket at {keys} nodes"),
-            &keys_per_bucket,
-        );
-        println!(
-            "  a FLAT per-bucket vector would scan p50 {} and MAX {} keys, against {} in one \
-             shard-wide vector -- which is why a flat outer shape is a BUCKET-granularity change \
-             and not a container swap.",
-            percentile(&keys_per_bucket, 50.0),
-            keys_per_bucket.last().copied().unwrap_or(0),
-            model_keys
-        );
+            keys_per_bucket.sort_unstable();
+            report_histogram(
+                &format!("distinct object keys per routing bucket at {keys} nodes"),
+                &keys_per_bucket,
+            );
+            println!(
+                "  a FLAT per-bucket vector would scan p50 {} and MAX {} keys, against {} in one \
+                 shard-wide vector -- which is why a flat outer shape is a BUCKET-granularity change \
+                 and not a container swap.",
+                percentile(&keys_per_bucket, 50.0),
+                keys_per_bucket.last().copied().unwrap_or(0),
+                model_keys
+            );
+        })
     }
 
     assert!(
@@ -1295,30 +1342,31 @@ fn what_the_engine_resident_field_maps_cost_against_the_container_they_replaced(
 
         // The real store's own pairs, read out once and cloned per arm OUTSIDE every window.
         let (pairs, set_pairs, fields_total) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
-            let pairs: Vec<Vec<(String, ElementEntry)>> = shard
-                .hashes
-                .values()
-                .map(|fields| {
-                    fields
-                        .iter()
-                        .map(|(name, address)| (name.to_string(), address.clone()))
-                        .collect()
-                })
-                .collect();
-            let set_pairs: Vec<Vec<(Vec<u8>, ElementEntry)>> = shard
-                .sets
-                .values()
-                .map(|members| {
-                    members
-                        .iter()
-                        .map(|(member, address)| (member.clone(), address.clone()))
-                        .collect()
-                })
-                .collect();
-            let fields_total: usize = pairs.iter().map(|p| p.len()).sum();
-            (pairs, set_pairs, fields_total)
+            engine.shards.with_state(1, |state| {
+                let shard = state.expect("shard is loaded");
+                let pairs: Vec<Vec<(String, ElementEntry)>> = shard
+                    .bucket_index.hashes
+                    .values()
+                    .map(|fields| {
+                        fields
+                            .iter()
+                            .map(|(name, address)| (name.to_string(), address.clone()))
+                            .collect()
+                    })
+                    .collect();
+                let set_pairs: Vec<Vec<(Vec<u8>, ElementEntry)>> = shard
+                    .bucket_index.sets
+                    .values()
+                    .map(|members| {
+                        members
+                            .iter()
+                            .map(|(member, address)| (member.clone(), address.clone()))
+                            .collect()
+                    })
+                    .collect();
+                let fields_total: usize = pairs.iter().map(|p| p.len()).sum();
+                (pairs, set_pairs, fields_total)
+            })
         };
 
         assert_eq!(
@@ -1340,7 +1388,7 @@ fn what_the_engine_resident_field_maps_cost_against_the_container_they_replaced(
         // was handed an allocation made outside the probe window and charged nothing for it, while
         // the table could not reuse it and paid in full. Reading a container comparison off that
         // would have been an artefact of the harness. Filling through `insert` also matches
-        // `shard.hashes.entry(key).or_default().insert(field, address)` exactly.
+        // `shard.bucket_index.hashes.entry(key).or_default().insert(field, address)` exactly.
         let before_input = pairs.clone();
         let probe = Probe::start();
         let before: Vec<HashMap<String, ElementEntry>> = before_input
@@ -1504,7 +1552,7 @@ fn what_the_engine_resident_field_maps_cost_against_the_container_they_replaced(
 ///
 /// The histogram is bimodal and 99% of its keys hold one field, which is exactly the shape that
 /// invites an inline arm: keep the one field IN the enum and allocate nothing at all. #1964 found
-/// such an arm held only at 100% single-page buckets and cost 179.1 B a bucket on the wide range,
+/// such an arm held only at 100% single-block buckets and cost 179.1 B a bucket on the wide range,
 /// so it needs its own measurement at the real occupancy rather than an argument -- and the cost it
 /// carries is not in the arm, it is in the OUTER map, whose value slot has to widen to the inline
 /// arm's width for every key including the wide ones.
@@ -1729,7 +1777,7 @@ fn the_hash_field_map_wire_shape_is_still_the_table_shape() {
 /// MEASURED ON THE REAL ENCODER, NOT A PROXY. `serialize_index_stamped` is what the two production
 /// snapshot sites call, and it emits the `TSIDX` container whose payload codec is zstd -- so the
 /// length it returns IS the compressed checkpoint size. The arms differ in one thing: whether
-/// `shard.hashes` is populated when it is called. The "without" arm is byte-for-byte what main
+/// `shard.bucket_index.hashes` is populated when it is called. The "without" arm is byte-for-byte what main
 /// wrote, because main skipped the field.
 ///
 /// THE CORPUS IS THE ONE THIS MODULE ALREADY MEASURES AT: 40,000 one-field hashes plus 40 hashes of
@@ -1749,7 +1797,7 @@ fn what_a_durable_hash_map_costs_the_compressed_checkpoint() {
     let mut shard = ShardState::default();
     // The context-node shape: one field per hash, under one constant name.
     for i in 0..NARROW_HASHES {
-        shard.hashes.insert_element_for_test(
+        shard.bucket_index.hashes.insert_element_for_test(
             &format!("ctx:node:{i}"),
             std::sync::Arc::from("meta"),
             ElementEntry::from_parts(1, (i as u64) * 512, 384, None, None),
@@ -1765,12 +1813,12 @@ fn what_a_durable_hash_map_costs_the_compressed_checkpoint() {
             );
         }
         shard
-            .hashes
+            .bucket_index.hashes
             .insert_elements_for_test(&format!("wide:hash:{h}"), entry);
     }
 
-    let keys = shard.hashes.len();
-    let fields: usize = shard.hashes.values().map(|m| m.len()).sum();
+    let keys = shard.bucket_index.hashes.len();
+    let fields: usize = shard.bucket_index.hashes.values().map(|m| m.len()).sum();
     assert_eq!(
         NARROW_HASHES + WIDE_HASHES,
         keys,
@@ -1784,9 +1832,9 @@ fn what_a_durable_hash_map_costs_the_compressed_checkpoint() {
 
     let with_bytes = serialize_index_stamped(&mut shard).len();
     // What main wrote: the same shard with the field skipped.
-    let held = shard.hashes.take_for_test();
+    let held = shard.bucket_index.hashes.take_for_test();
     let without_bytes = serialize_index_stamped(&mut shard).len();
-    shard.hashes.restore_for_test(held);
+    shard.bucket_index.hashes.restore_for_test(held);
 
     assert!(
         with_bytes > without_bytes,

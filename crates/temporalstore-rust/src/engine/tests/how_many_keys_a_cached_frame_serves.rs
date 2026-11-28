@@ -34,7 +34,7 @@
 //! # ANSWERABLE FROM THE INDEX ALONE
 //!
 //! Two keys share a frame if and only if they share `(slab, offset, length)` — those are the
-//! components of the frame's cache key that come from the block. So grouping the live object rows by
+//! element names of the frame's cache key that come from the block. So grouping the live object rows by
 //! their address triple and counting the keys per group answers it, with no cache internals
 //! involved.
 //!
@@ -101,22 +101,23 @@ fn measure(value: usize) -> (usize, usize, usize, usize, usize) {
         assert!(response.status.ok, "read {index}: {:?}", response.status);
     }
 
-    // GROUP BY THE FRAME'S OWN IDENTITY. `(slab, offset, length)` are the block-derived components
+    // GROUP BY THE FRAME'S OWN IDENTITY. `(slab, offset, length)` are the block-derived element names
     // of `CacheKey::page_with_slot`, so two rows in one group are two keys one frame would serve.
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut groups: BTreeMap<(u64, u64, u64), usize> = BTreeMap::new();
-    let mut rows = 0_usize;
-    for (_, slot) in shard.strings().iter() {
-        let address = slot.address();
-        *groups
-            .entry((address.block_slab_id(), address.offset(), address.length()))
-            .or_default() += 1;
-        rows += 1;
-    }
-    let largest = groups.values().copied().max().unwrap_or(0);
-    let shared = groups.values().filter(|count| **count > 1).count();
-    (value, groups.len(), rows, largest, shared)
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut groups: BTreeMap<(u64, u64, u64), usize> = BTreeMap::new();
+        let mut rows = 0_usize;
+        for (_, slot) in shard.strings().iter() {
+            let address = slot.address();
+            *groups
+                .entry((address.block_slab_id(), address.offset(), address.length()))
+                .or_default() += 1;
+            rows += 1;
+        }
+        let largest = groups.values().copied().max().unwrap_or(0);
+        let shared = groups.values().filter(|count| **count > 1).count();
+        (value, groups.len(), rows, largest, shared)
+    })
 }
 
 #[test]

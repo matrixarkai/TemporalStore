@@ -28,7 +28,16 @@ pub fn parse_context_resource(request: ContextResourceParseRequest) -> ContextRe
     } else {
         context_resource_object_store_uri(&request.raw_uri, payload_size_bytes)
     };
+    let content_hash = stable_hash64_parts(&[
+        "resource_lifecycle:",
+        &request.raw_uri,
+        ":",
+        &request.version,
+        ":",
+        &request.text,
+    ]);
     let units = context_resource_units(&request.text, &resource_type, &request.raw_uri);
+    drop(request.text);
     let mut chunks = Vec::new();
     let mut parser_warnings = Vec::new();
 
@@ -48,7 +57,7 @@ pub fn parse_context_resource(request: ContextResourceParseRequest) -> ContextRe
             .filter(|slug| !slug.is_empty())
             .map(|slug| format!("{}#heading={slug}", request.raw_uri));
         for (split_index, piece) in
-            split_context_resource_text(&text, max_chunk_chars, overlap_chars)
+            split_context_resource_text(text, max_chunk_chars, overlap_chars)
                 .into_iter()
                 .enumerate()
         {
@@ -122,7 +131,8 @@ pub fn parse_context_resource(request: ContextResourceParseRequest) -> ContextRe
             }
             let source_ref = context_resource_source_ref(&request.raw_uri, &unit);
             unit.insert("source_ref".to_string(), source_ref.clone());
-            let content_hash = stable_hash64(&format!("resource_content:{source_ref}:{piece}"));
+            let content_hash =
+                stable_hash64_parts(&["resource_content:", &source_ref, ":", &piece]);
             unit.insert("content_hash".to_string(), content_hash.to_string());
             let linked_refs = extract_markdown_link_refs(&piece);
             if !linked_refs.is_empty() {
@@ -143,11 +153,17 @@ pub fn parse_context_resource(request: ContextResourceParseRequest) -> ContextRe
             let chunk_hash = request
                 .chunk_hash_base
                 .map(|base| base.saturating_add(chunk_index as u64))
-                .unwrap_or_else(|| stable_hash64(&format!("resource_chunk:{source_ref}:{piece}")));
-            let embedding_ref_hash = stable_hash64(&format!(
-                "resource_chunk_embedding:{}:{chunk_hash}:{}",
-                request.raw_uri, "mock-embedding-v1"
-            ));
+                .unwrap_or_else(|| {
+                    stable_hash64_parts(&["resource_chunk:", &source_ref, ":", &piece])
+                });
+            let chunk_hash_text = chunk_hash.to_string();
+            let embedding_ref_hash = stable_hash64_parts(&[
+                "resource_chunk_embedding:",
+                &request.raw_uri,
+                ":",
+                &chunk_hash_text,
+                ":mock-embedding-v1",
+            ]);
             chunks.push(ContextParsedResourceChunk {
                 chunk_hash,
                 content_hash,
@@ -165,10 +181,6 @@ pub fn parse_context_resource(request: ContextResourceParseRequest) -> ContextRe
     let total_tokens = chunks.iter().fold(0_u32, |total, chunk| {
         total.saturating_add(chunk.token_estimate)
     });
-    let content_hash = stable_hash64(&format!(
-        "resource_lifecycle:{}:{}:{}",
-        request.raw_uri, request.version, request.text
-    ));
     let watched = request.watch_interval_minutes > 0
         || matches!(import_kind, ContextResourceImportKind::WatchedResource);
     let version = if request.version.trim().is_empty() {
@@ -208,7 +220,7 @@ pub fn parse_context_resource(request: ContextResourceParseRequest) -> ContextRe
         status: Status::ok(),
         raw_uri: request.raw_uri.clone(),
         resource_type,
-        resource_hash: stable_hash64(&format!("resource:{}", request.raw_uri)),
+        resource_hash: stable_hash64_parts(&["resource:", &request.raw_uri]),
         uri_scheme: context_resource_uri_scheme(&request.raw_uri),
         resource_title: context_resource_title(&request.raw_uri),
         embedding_model: "mock-embedding-v1".to_string(),
@@ -224,6 +236,29 @@ pub fn parse_context_resource(request: ContextResourceParseRequest) -> ContextRe
         inline_payload,
         external_object_uri,
         parser_warnings,
+    }
+}
+
+pub(super) fn set_context_resource_embedding_model(
+    report: &mut ContextResourceParseReport,
+    embedding_model: &str,
+) {
+    let embedding_model = embedding_model.trim();
+    if embedding_model.is_empty() || report.embedding_model == embedding_model {
+        return;
+    }
+    report.embedding_model.clear();
+    report.embedding_model.push_str(embedding_model);
+    for chunk in &mut report.chunks {
+        let chunk_hash = chunk.chunk_hash.to_string();
+        chunk.embedding_ref_hash = stable_hash64_parts(&[
+            "resource_chunk_embedding:",
+            &report.raw_uri,
+            ":",
+            &chunk_hash,
+            ":",
+            embedding_model,
+        ]);
     }
 }
 
@@ -300,7 +335,8 @@ pub(super) fn default_resource_overlap_chars() -> usize {
 }
 
 fn context_resource_object_store_uri(raw_uri: &str, payload_size_bytes: usize) -> String {
-    let resource_hash = stable_hash64(&format!("resource_object:{raw_uri}:{payload_size_bytes}"));
+    let payload_size = payload_size_bytes.to_string();
+    let resource_hash = stable_hash64_parts(&["resource_object:", raw_uri, ":", &payload_size]);
     format!("objectstore://matrixark/resources/{resource_hash:016x}.bin")
 }
 
@@ -451,9 +487,28 @@ fn context_resource_units(
 ) -> Vec<BTreeMap<String, String>> {
     if matches!(resource_type, "md" | "markdown" | "skill") {
         markdown_resource_units(text)
+    } else if resource_type == "pdf" {
+        pdf_resource_units(text)
     } else {
         paragraph_resource_units(text, raw_uri)
     }
+}
+
+fn pdf_resource_units(text: &str) -> Vec<BTreeMap<String, String>> {
+    let mut units = Vec::new();
+    for (page_index, page) in text.split('\u{000c}').enumerate() {
+        for (paragraph_index, paragraph) in split_paragraphs(page).into_iter().enumerate() {
+            let mut unit = BTreeMap::new();
+            let line_count = paragraph.lines().count().max(1);
+            unit.insert("text".to_string(), paragraph);
+            unit.insert("page".to_string(), (page_index + 1).to_string());
+            unit.insert("paragraph_index".to_string(), paragraph_index.to_string());
+            unit.insert("line_start".to_string(), "1".to_string());
+            unit.insert("line_end".to_string(), line_count.to_string());
+            units.push(unit);
+        }
+    }
+    units
 }
 
 fn markdown_resource_units(text: &str) -> Vec<BTreeMap<String, String>> {
@@ -463,7 +518,7 @@ fn markdown_resource_units(text: &str) -> Vec<BTreeMap<String, String>> {
     let mut current_path = vec!["document".to_string()];
     let mut current_heading_slug = "document".to_string();
     let mut parent_heading_slug = String::new();
-    let mut buffer = Vec::new();
+    let mut buffer = String::new();
     let mut start_line = 1_usize;
     let mut heading_stack: Vec<(usize, String, String)> = Vec::new();
     let mut active_code_language: Option<String> = None;
@@ -471,7 +526,7 @@ fn markdown_resource_units(text: &str) -> Vec<BTreeMap<String, String>> {
 
     fn flush(
         units: &mut Vec<BTreeMap<String, String>>,
-        buffer: &mut Vec<String>,
+        buffer: &mut String,
         heading: &str,
         level: usize,
         path: &[String],
@@ -481,11 +536,11 @@ fn markdown_resource_units(text: &str) -> Vec<BTreeMap<String, String>> {
         end_line: usize,
         code_language: Option<&str>,
     ) {
-        let content = buffer.join("\n").trim().to_string();
-        if content.is_empty() {
-            buffer.clear();
+        trim_owned_context_text(buffer);
+        if buffer.is_empty() {
             return;
         }
+        let content = std::mem::take(buffer);
         let mut unit = BTreeMap::new();
         unit.insert("text".to_string(), content);
         unit.insert("heading".to_string(), heading.to_string());
@@ -504,7 +559,13 @@ fn markdown_resource_units(text: &str) -> Vec<BTreeMap<String, String>> {
             unit.insert("code_language".to_string(), language.to_string());
         }
         units.push(unit);
-        buffer.clear();
+    }
+
+    fn push_line(buffer: &mut String, line: &str) {
+        if !buffer.is_empty() {
+            buffer.push('\n');
+        }
+        buffer.push_str(line);
     }
 
     for (line_index, line) in text.lines().enumerate() {
@@ -521,7 +582,8 @@ fn markdown_resource_units(text: &str) -> Vec<BTreeMap<String, String>> {
             }
         }
         let hash_count = trimmed.chars().take_while(|ch| *ch == '#').count();
-        let is_heading = (1..=6).contains(&hash_count)
+        let is_heading = active_code_language.is_none()
+            && (1..=6).contains(&hash_count)
             && trimmed.as_bytes().get(hash_count) == Some(&b' ')
             && trimmed.len() > hash_count + 1;
         if is_heading {
@@ -560,12 +622,12 @@ fn markdown_resource_units(text: &str) -> Vec<BTreeMap<String, String>> {
             start_line = line_number;
             active_code_language = None;
             section_code_language = None;
-            buffer.push(trimmed.to_string());
+            push_line(&mut buffer, trimmed);
         } else {
             if let Some(language) = active_code_language.as_deref() {
                 section_code_language.get_or_insert_with(|| language.to_string());
             }
-            buffer.push(line.trim_end().to_string());
+            push_line(&mut buffer, line.trim_end());
         }
     }
     let end_line = text.lines().count().max(1);
@@ -630,21 +692,42 @@ fn paragraph_resource_units(text: &str, raw_uri: &str) -> Vec<BTreeMap<String, S
 
 pub(super) fn split_paragraphs(text: &str) -> Vec<String> {
     let mut paragraphs = Vec::new();
-    let mut current = Vec::new();
-    for line in text.lines() {
+    let mut paragraph_start = None;
+    let mut paragraph_end = 0usize;
+    let mut offset = 0usize;
+    for segment in text.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.trim().is_empty() {
-            if !current.is_empty() {
-                paragraphs.push(current.join("\n").trim().to_string());
-                current.clear();
+            if let Some(start) = paragraph_start.take() {
+                paragraphs.push(owned_context_paragraph(&text[start..paragraph_end]));
             }
         } else {
-            current.push(line.trim_end().to_string());
+            paragraph_start.get_or_insert(offset);
+            paragraph_end = offset.saturating_add(segment.len());
         }
+        offset = offset.saturating_add(segment.len());
     }
-    if !current.is_empty() {
-        paragraphs.push(current.join("\n").trim().to_string());
+    if let Some(start) = paragraph_start {
+        paragraphs.push(owned_context_paragraph(&text[start..paragraph_end]));
     }
     paragraphs
+}
+
+fn owned_context_paragraph(paragraph: &str) -> String {
+    let trimmed = paragraph.trim();
+    if !trimmed.contains('\r') && trimmed.lines().all(|line| line == line.trim_end()) {
+        return trimmed.to_string();
+    }
+
+    let mut normalized = String::with_capacity(trimmed.len());
+    for line in trimmed.lines() {
+        if !normalized.is_empty() {
+            normalized.push('\n');
+        }
+        normalized.push_str(line.trim_end());
+    }
+    normalized
 }
 
 pub(super) fn extract_markdown_link_refs(text: &str) -> Vec<String> {
@@ -677,22 +760,24 @@ pub(super) fn extract_markdown_link_refs(text: &str) -> Vec<String> {
 }
 
 fn split_context_resource_text(
-    text: &str,
+    text: String,
     max_chunk_chars: usize,
     overlap_chars: usize,
 ) -> Vec<String> {
-    let mut normalized = text.trim().to_string();
-    while normalized.contains("\n\n\n") {
-        normalized = normalized.replace("\n\n\n", "\n\n");
-    }
+    let normalized = normalize_context_resource_text(text);
     if normalized.len() <= max_chunk_chars {
         return vec![normalized];
     }
     let mut pieces = Vec::new();
     let mut start = 0;
     while start < normalized.len() {
-        let mut end =
-            floor_char_boundary(&normalized, (start + max_chunk_chars).min(normalized.len()));
+        let mut end = floor_char_boundary(
+            &normalized,
+            start.saturating_add(max_chunk_chars).min(normalized.len()),
+        );
+        if end == start {
+            end = ceil_char_boundary(&normalized, start.saturating_add(1));
+        }
         if end < normalized.len() {
             let window = &normalized[start..end];
             let paragraph_boundary = window.rfind("\n\n").map(|index| start + index);
@@ -722,6 +807,212 @@ fn split_context_resource_text(
     pieces
 }
 
+fn normalize_context_resource_text(mut text: String) -> String {
+    trim_owned_context_text(&mut text);
+    if !text.contains("\n\n\n") {
+        return text;
+    }
+
+    let mut newline_run = 0usize;
+    text.retain(|ch| {
+        if ch == '\n' {
+            newline_run += 1;
+            newline_run <= 2
+        } else {
+            newline_run = 0;
+            true
+        }
+    });
+    text
+}
+
+fn trim_owned_context_text(text: &mut String) {
+    let start = text.len().saturating_sub(text.trim_start().len());
+    let end = start.saturating_add(text.trim().len());
+    if end < text.len() {
+        text.truncate(end);
+    }
+    if start > 0 {
+        drop(text.drain(..start));
+    }
+}
+
+#[cfg(test)]
+mod resource_chunk_tests {
+    use super::*;
+
+    #[test]
+    fn incremental_resource_hashes_preserve_existing_ids() {
+        let raw_uri = "manual.md";
+        let version = "v3";
+        let text = "# Recovery\n\nRestore the compact embedding index.";
+        let report = parse_context_resource(ContextResourceParseRequest {
+            raw_uri: raw_uri.to_string(),
+            resource_type: Some("md".to_string()),
+            text: text.to_string(),
+            max_chunk_chars: 1_400,
+            overlap_chars: 120,
+            chunk_hash_base: None,
+            owner_scope: "user".to_string(),
+            version: version.to_string(),
+            watch_interval_minutes: 0,
+            parser_name: "test-parser".to_string(),
+        });
+        let chunk = &report.chunks[0];
+
+        assert_eq!(
+            report.resource_hash,
+            stable_hash64(&format!("resource:{raw_uri}"))
+        );
+        assert_eq!(
+            report.lifecycle.content_hash,
+            stable_hash64(&format!("resource_lifecycle:{raw_uri}:{version}:{text}"))
+        );
+        assert_eq!(
+            chunk.content_hash,
+            stable_hash64(&format!(
+                "resource_content:{}:{}",
+                chunk.source_ref, chunk.text
+            ))
+        );
+        assert_eq!(
+            chunk.chunk_hash,
+            stable_hash64(&format!(
+                "resource_chunk:{}:{}",
+                chunk.source_ref, chunk.text
+            ))
+        );
+        assert_eq!(
+            chunk.embedding_ref_hash,
+            stable_hash64(&format!(
+                "resource_chunk_embedding:{raw_uri}:{}:mock-embedding-v1",
+                chunk.chunk_hash
+            ))
+        );
+    }
+
+    #[test]
+    fn resource_text_normalization_collapses_blank_line_runs_once() {
+        let text = "  alpha\n\n\n\nβeta\r\n\r\n\r\ngamma  ";
+        assert_eq!(
+            normalize_context_resource_text(text.to_string()),
+            "alpha\n\nβeta\r\n\r\n\r\ngamma"
+        );
+    }
+
+    #[test]
+    fn resource_text_chunking_preserves_long_utf8_boundaries() {
+        let text = format!("  {}  ", "段落内容。".repeat(1_024));
+        let chunks = split_context_resource_text(text.clone(), 257, 31);
+
+        assert!(chunks.len() > 20);
+        assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 257));
+        assert_eq!(chunks.first().unwrap(), &text.trim()[..255]);
+        assert_eq!(chunks.last().unwrap().chars().last(), Some('。'));
+    }
+
+    #[test]
+    fn paragraph_split_normalizes_line_endings_and_trailing_space() {
+        assert_eq!(
+            split_paragraphs("  alpha  \r\nbeta \r\n\r\n gamma\ndelta  \n"),
+            vec!["alpha\nbeta".to_string(), "gamma\ndelta".to_string()]
+        );
+    }
+
+    #[test]
+    fn resource_tiny_chunks_never_discard_utf8_codepoints() {
+        let text = "é中文🙂tail";
+        for budget in 1..=4 {
+            let chunks = split_context_resource_text(text.to_string(), budget, 0);
+            assert_eq!(chunks.concat(), text, "budget={budget}");
+            assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
+            assert!(chunks.iter().all(|chunk| chunk.len() <= budget.max(4)));
+        }
+    }
+
+    #[test]
+    fn markdown_fenced_code_does_not_create_document_headings() {
+        let units = markdown_resource_units(
+            "# Guide\n\n```rust\n# hidden heading\nfn main() {}\n```\n\n## Usage\n\nRun it.",
+        );
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0]["heading"], "Guide");
+        assert_eq!(units[0]["code_language"], "rust");
+        assert!(units[0]["text"].contains("# hidden heading"));
+        assert!(units[0]["text"].contains("fn main() {}\n```"));
+        assert_eq!(units[1]["heading"], "Usage");
+        assert_eq!(units[1]["heading_path"], "guide/usage");
+    }
+
+    #[test]
+    fn large_markdown_resource_keeps_payload_identity_and_bounded_chunks() {
+        let text = format!("# Attachment\n\n{}", "Large resource text with retrieval facts. ".repeat(32_768));
+        let expected_hash = stable_hash64_parts(&["resource_lifecycle:", "attachment.md", ":", "large", ":", &text]);
+        let payload_size = text.len();
+        let report = parse_context_resource(ContextResourceParseRequest {
+            raw_uri: "attachment.md".to_string(),
+            resource_type: Some("md".to_string()),
+            text,
+            max_chunk_chars: 2_048,
+            overlap_chars: 64,
+            chunk_hash_base: None,
+            owner_scope: "user".to_string(),
+            version: "large".to_string(),
+            watch_interval_minutes: 0,
+            parser_name: "markdown".to_string(),
+        });
+        assert!(report.status.ok);
+        assert_eq!(report.payload_size_bytes, payload_size);
+        assert_eq!(report.lifecycle.content_hash, expected_hash);
+        assert!(report.chunks.len() > 512);
+        assert!(report.chunks.iter().all(|chunk| !chunk.text.is_empty() && chunk.text.len() <= 2_048));
+        assert_eq!(report.chunks[0].metadata["heading"], "Attachment");
+        assert!(report.parser_warnings.is_empty());
+    }
+
+    #[test]
+    fn pdf_text_keeps_page_and_paragraph_chunk_identity() {
+        let mut report = parse_context_resource(ContextResourceParseRequest {
+            raw_uri: "manual.pdf".to_string(),
+            resource_type: Some("pdf".to_string()),
+            text: "Page one first.\n\nPage one second.\u{000c}Page two.".to_string(),
+            max_chunk_chars: 1_400,
+            overlap_chars: 120,
+            chunk_hash_base: None,
+            owner_scope: "user".to_string(),
+            version: "v1".to_string(),
+            watch_interval_minutes: 0,
+            parser_name: "pdf-text".to_string(),
+        });
+
+        assert_eq!(report.chunks.len(), 3);
+        assert_eq!(report.chunks[0].source_ref, "manual.pdf#page=1&paragraph=0");
+        assert_eq!(report.chunks[1].source_ref, "manual.pdf#page=1&paragraph=1");
+        assert_eq!(report.chunks[2].source_ref, "manual.pdf#page=2&paragraph=0");
+        assert_eq!(
+            report.chunks[0].metadata.get("page").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            report.chunks[2].metadata.get("page").map(String::as_str),
+            Some("2")
+        );
+
+        set_context_resource_embedding_model(&mut report, "nomic-embed-text");
+        assert_eq!(report.embedding_model, "nomic-embed-text");
+        for chunk in &report.chunks {
+            assert_eq!(
+                chunk.embedding_ref_hash,
+                stable_hash64(&format!(
+                    "resource_chunk_embedding:manual.pdf:{}:nomic-embed-text",
+                    chunk.chunk_hash
+                ))
+            );
+        }
+    }
+}
+
 fn floor_char_boundary(value: &str, mut index: usize) -> usize {
     index = index.min(value.len());
     while index > 0 && !value.is_char_boundary(index) {
@@ -740,7 +1031,12 @@ fn ceil_char_boundary(value: &str, mut index: usize) -> usize {
 
 fn context_resource_source_ref(raw_uri: &str, metadata: &BTreeMap<String, String>) -> String {
     let mut suffix = if let Some(block) = metadata.get("page") {
-        format!("page={block}")
+        let mut suffix = format!("page={block}");
+        if let Some(paragraph) = metadata.get("paragraph_index") {
+            suffix.push_str("&paragraph=");
+            suffix.push_str(paragraph);
+        }
+        suffix
     } else if let Some(heading_slug) = metadata.get("heading_slug") {
         format!("heading={heading_slug}")
     } else if let Some(paragraph_index) = metadata.get("paragraph_index") {

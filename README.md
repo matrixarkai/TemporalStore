@@ -1,530 +1,553 @@
 # TemporalStore
 
-**A distributed, time-aware serving engine, written in Rust.**
-One durable store for the read paths that sit in front of a model or a request: ranked context,
-long sequences, aggregated features, frequency caps, and control state.
-Apache-2.0 · self-hostable · no vector database · [temporalstore.ai](https://temporalstore.ai)
+**Open-source Rust storage for online features, LLM context, and control state.**
 
-📊 **Benchmarks & docs — [temporalstore.ai/benchmarks.html](https://temporalstore.ai/benchmarks.html)**
+Feature serving and LLM context are equally important, first-class workloads.
+Serve latest values, long histories, high-cardinality aggregates, WindowReduce
+features, frequency caps, and agent memory in one engine. Context ingestion,
+retrieval, ranking, token-budgeted packing, APIs, and SDKs are in TemporalStore.
 
-Keys are time-ordered, writes are append-structured, and every workload below is answered from one
-temporal index rather than from several stores that each keep their own idea of time. It runs
-locally with one Docker command and scales out to a replicated, shared-storage cluster.
+**Apache-2.0, available worldwide for use, modification, commercial deployment,
+and contributions under the license.**
+[Documentation](https://github.com/matrixarkai/TemporalStore/tree/main/docs) |
+[Issues](https://github.com/matrixarkai/TemporalStore/issues)
 
-**Every figure on this page is measured, and carries its denominator and its conditions** — store
-size, routing range, payload size, node count. Each one names what reproduces it, and all of them
-were re-measured on `main` for this document except the one that says it was not. Where a limit is
-real it is stated plainly, and [What this store is bad at](#what-this-store-is-bad-at) is a section
-rather than a footnote.
+## Implementation entry points
 
----
+**On this page:** [Quick start](#quick-start) |
+[Use cases](#use-cases) | [Recorded benchmarks](#recorded-benchmark-highlights) |
+[Durability](#architecture-and-durability) | [Deployment boundaries](#deployment-boundaries) |
+[Contributing](#build-and-contribute).
 
-## Is this the store for your problem?
+| Area | Start reading |
+|---|---|
+| Native Feast provider and supported online-store behavior | [Provider guide](integrations/feast/feast_temporalstore_command/README.md) |
+| Storage engine composition | [Engine module](crates/temporalstore-rust/src/engine.rs) |
+| Write-ahead log implementation | [WAL module](crates/temporalstore-rust/src/wal.rs) |
 
-| You are building | This store | Read on |
+The provider guide separates latest values, optional history, aggregates, and tracked
+teardown. Enabling one path does not establish the throughput or storage cost of the
+others; choose the API and acknowledgement policy before measuring a workload.
+
+## Use cases
+
+| Workload | What you can build | Start here |
 |---|---|---|
-| **Event sequences per entity that grow without bound** — clickstreams, session histories, interaction logs — read as a recent window | Keeps one sorted array per key, so a window read is a binary search plus the points in the window and does **not** grow with the tail. Retains by **count** (10,000 points a series by default), trimmed oldest-first on every write. No per-point age policy. | [§1](#1-long-sequences-per-entity) |
-| **Many millions of distinct entities, each with few values** | **39.4 B of resident index per key** at 20,000 keys in one shard, falling from 86.3 B/key at 2,000 as per-bucket rows amortise. A 64 MiB per-shard resident bound is reached at roughly 1.7 M keys. | [§2](#2-high-cardinality-features) |
-| **Rollups over a window** — counts, sums, min/max/avg | Exact, recomputed from the points on each read; an exact incremental ladder at 1 s / 1 m / 1 h / 1 d is available for sum-family counters. **No decayed scores, no top-k, no percentiles.** | [§3](#3-aggregated-features) |
-| **Plain online feature serving** — point reads at serving latency | Addresses from a DRAM-resident index, bytes from a memory cache tier, disk only on a miss. Reads are cheap and local; writes pay a consensus round trip. Measured 21x apart at p50 on one box. | [§4](#4-online-feature-serving) |
-| **Context for an LLM application** under a token budget | Retrieve, rank, and pack to `max_prompt_tokens`; the prompt is charged first and blocks are taken greedily in ranked order, with what did not fit recorded. Ranking is lexical plan score plus cosine over per-node vectors. **No ANN index** — scoring is linear in the candidate set the caller names. | [§5](#5-context-for-llm-applications) |
-| **Frequency caps, quotas, pacing, blobs, stream ingestion** | Single-key atomic counters with windowed sums, a multipart blob path with range reads, and batch/stream ingestion with a dead-letter export. | [§6](#6-what-else-the-engine-actually-does) |
+| **Feast online serving** | Materialize features and retrieve current entity values through Feast, with explicit timestamp, expiry, and acknowledgement policies | [Feast integration](https://github.com/matrixarkai/TemporalStore/tree/main/integrations/feast) |
+| **Latest features and profiles** | User/item profiles, lookup features, hashes, and online state for recommendation, search, ads, and personalization | [One-cluster architecture](https://github.com/matrixarkai/TemporalStore/blob/main/docs/TEMPORALSTORE_ONE_CLUSTER_TEMPORAL_FEATURES.md) |
+| **Long-sequence features** | Recent clicks, sessions, interactions, and typed behavior histories; timestamp-window reads and count-based retention | [Sequences and aggregates](https://github.com/matrixarkai/TemporalStore/blob/main/docs/blog_feature_sequences_and_aggregates.md) |
+| **High-cardinality features** | Separate user-item, user-category, user-author, device, or campaign histories; exact windowed count, sum, average, min/max, and first/last | [Aggregate example](https://github.com/matrixarkai/TemporalStore/blob/main/docs/feature_aggregate_high_cardinality_example.md) |
+| **WindowReduce Features** | Merge cell samples, reduce member statistics over a time window, and rank candidates by counts, ratios, or weighted scores | [Window Reducer model](#windowreduce-features), [worked example](docs/WINDOW_REDUCE_WORKED_EXAMPLE.md) |
+| **Control state** | Set/get online state, atomic single-key counters, quotas, pacing, suppression, and risk/fraud decisions | [Control-state guide](https://github.com/matrixarkai/TemporalStore/blob/main/docs/blog_control_state_frequency_caps.md) |
+| **Frequency caps** | Per-user, campaign, or placement exposure limits using windowed counters | [Frequency-cap guide](https://github.com/matrixarkai/TemporalStore/blob/main/docs/blog_control_state_frequency_caps.md) |
+| **LLM context and agent memory** | Conversations, resources, entities, reusable memory, retrieval, and token-budgeted context assembly | [Context guide](https://github.com/matrixarkai/TemporalStore/blob/main/docs/context_management_on_temporalstore.md) |
+| **vLLM KV cache** | Reuse prompt KV blocks across requests and worker processes with LMCache | [KV cache setup](#llm-kv-cache-with-lmcache-and-vllm) |
+| **Collections, blobs, and streams** | Membership/deduplication, sorted sets, lists, multipart blobs, range reads, and batch/stream ingestion | [Command surface](https://github.com/matrixarkai/TemporalStore/blob/main/docs/redis_compatibility_matrix.md) |
 
-Underneath all six: an append-structured block store, no GC pauses, crash-safe reload from its own
-persistence, and a format stamp that refuses an image it cannot read rather than guessing.
+### LLM KV cache with LMCache and vLLM
 
----
+TemporalStore provides a shared L2 cache for LMCache and vLLM. vLLM's
+`LMCacheMPConnector` exchanges KV blocks with its local LMCache server.
+LMCache uses the same TemporalStore Python SDK as the Feast integration.
+TemporalStore places each model and parallel layout in a table and stores
+each KV chunk as one binary value. The table owns placement, expiry, and
+replication. Workers using the same model and layout reuse a shared table.
 
-## 1. Long sequences per entity
+1. Install the SDK and adapter from this checkout with
+   `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
+2. Create a namespace and a replicated table for the model layout. Configure
+   each worker's LMCache adapter with the metaserver's `meta_url` and the
+   shared `namespace`. The SDK discovers the owning shard and sends native
+   gRPC requests to its datanode.
+3. Start vLLM with `LMCacheMPConnector`. For a cross-worker smoke test, disable
+   vLLM prefix caching, send a fresh prompt, and wait for the sum of the
+   writer's `stores` and `stores_confirmed_by_read` counters to increase.
+   Clear LMCache L1 on both workers with `POST /cache/clear`. Repeat the
+   prompt on the second worker and check that its L2 `loads` counter increased.
 
-A series is a **sorted owned array per key**, not a per-key tree: a one-point series costs one
-allocation, and both ends of a window are located by binary search, so a read costs
-`O(log n)` plus the points inside the window. The cost of a long tail falls on **memory and
-retention**, not on the read.
+See the [LMCache integration guide](integrations/lmcache/README.md) for
+model-layout naming, adapter configuration, and benchmarking commands.
 
-**Windowing.** Every series read names a window. `FeatureQuery` / `SequenceQuery` take
-`start_ms`, `end_ms` and a `count`; `SequenceBatchQuery` carries several windows in one request;
-`FeatureQueryFiltered` adds `AND`-ed predicates over four fixed row fields.
+### Feast API support
 
-**Retention is by count, and it is enforced on the write path.** `feature_max_size` defaults to
-**10,000 points a series**, trimmed oldest-first on every append, and it is also the default *and
-the maximum* read bound — a `count` above it is clamped, so a long window cannot return more than
-the retained length. One append is hard-capped at 100,000 points. Whole-key TTL
-(`CommonExpire` / `CommonTtl`) is evaluated lazily on read and by a background sweep bounded at
-128 in-memory buckets and 8 on-store buckets a round, so expiry never becomes an unbounded scan.
+The [native Feast provider](integrations/feast/feast_temporalstore_command/README.md)
+is an online store and materialization target, not an offline training store.
 
-**What the tail costs.** The term that grows with the shard is the resident index. Measured on the
-shipped routing range `0..1023`, one shard, single-page records:
+| API or workflow | Support |
+|---|---|
+| `get_online_features` and its async form | Latest-value serving through bounded compact projections; compatible views share entity planning. |
+| `online_write_batch` and its async form | Materialization with timestamp suppression, optional TTL, and bounded requests; atomic timestamp checks apply to the eligible latest-only route. |
+| `query_feature_aggregate` / `query_feature_aggregates` | Provider extensions for retained history; numeric reducers require integer features and the selected history layout. |
+| Precomputed vector read/write | Store and fetch vector-valued features; this does not provide provider vector search. |
+| `update` / `teardown` | Schemaless updates and tracked cleanup; exact teardown requires key tracking before materialization. |
 
-| keys in the shard | resident index | per key |
-|---:|---:|---:|
-| 2,000 | 172,672 B | 86.3 B |
-| 8,000 | 404,992 B | 50.6 B |
-| 20,000 | 788,224 B | 39.4 B |
+Feast async calls change client scheduling, not the node's persistence policy.
+Eligible latest-only materialization uses interleaved atomic row groups by
+default, with a final synchronous durability fence and older-node fallback.
+Set `interleave_materialization: false` to keep the original atomic batch route.
+See [latency, amplification, and allocation choices](integrations/feast/feast_temporalstore_command/README.md#latency-amplification-and-allocations)
+before comparing latest-only serving, history queries, or another backend. Provider
+vector-search hooks and offline point-in-time retrieval are not implemented here.
 
-*`data_node::tests::evict_live::what_a_default_eviction_threshold_has_to_clear`.*
+### Configure Feast
 
-**Limits.** Retention is by count or by whole-key TTL — there is **no per-point age policy** and no
-per-point deadline. Row filters are evaluated *after* decoding each candidate row, so a wide
-filtered window pays for every row in it. The only destructive series verbs are a window
-overwrite (`FeatureReplace`) and a whole-key delete (`FeatureDelete`).
-
-## 2. High-cardinality features
-
-This is the case where per-key overhead decides whether the design is affordable, so the figure is
-given rather than an adjective.
-
-**Resident index per key: 39.4 B at 20,000 keys in one shard** (shipped routing range `0..1023`,
-single-page string records). It *falls* with key count — 86.3 B/key at 2,000, 50.6 at 8,000 —
-because the per-bucket rows are shared by every key that lands in the bucket. Quoting a per-key
-figure without its key count therefore means nothing here.
-
-**The resident bound.** `index_resident_limit_bytes` ships at **64 MiB a shard**. At 39.4 B/key
-that bound is reached at roughly **1.7 M keys in one shard**, which is the scale it is a bound at.
-
-**What the routing range buys.** A block's bucket is `start + hash(object_key) % (end - start + 1)`,
-so the range sets the modulus and therefore how many blocks share a bucket. On the shipped
-`0..1023`, per **routed record**, incompressible values, one shard — two allocator columns, because
-the rounding is exactly what a change of container shape moves:
-
-| routed records | `0..1023` asked / charged | whole keyspace asked / charged | blocks a bucket holds (p50 / max) |
-|---:|---:|---:|---:|
-| 4,000 | 94.8 / 107.0 B/rec | 187.3 / 197.1 B/rec | 4 / 8 |
-| 40,000 | **52.8 / 54.0 B/rec** | 186.5 / 198.1 B/rec | 39 / 50 |
-
-*`engine::tests::routing_range_default::both_byte_columns_and_the_allocations_a_record_at_every_candidate_range`,
-854 s. "Asked" is what the allocator was asked for; "charged" reads `malloc_usable_size`. The
-whole-keyspace column is the arm where every key lands alone in its own bucket by construction.*
-
-**At a matched denominator** — same corpus, same 256 B values, one shard, weighing the whole
-resident shard state rather than the index alone — the shipped range costs **316.3 B/key at 8,000
-keys (marginal 274.5 B/key)** against **472.6 B/key at 2,000 keys (marginal 468.0 B/key)** on the
-whole keyspace. *(`where_the_resident_index_bytes_go_on_both_routing_ranges`.)*
-
-**The per-key figure is a sawtooth, and that is a property of the measurement.** The hash table
-behind a per-key map is a step function of the key count, so dividing by keys gives a sawtooth that
-doubles the moment the table does: the string table measures **46.9 B/key at 1,792 keys and 93.3
-B/key at 1,800** — 1.99x for eight more keys — while the whole resident index steps 414.1 → 460.7
-B/key (1.113x), diluted by the per-bucket rows that do not move.
-*(`the_per_key_index_figure_is_a_sawtooth`.)*
-
-**Limits.** A store records the routing range it was built on and **refuses** to load under a
-different one, and refuses an unstamped store rather than guessing; the range is a decision taken
-before the first ingest, not afterwards. Only new stores take the shipped default.
-
-## 3. Aggregated features
-
-`FeatureAggQuery` takes one aggregator over a window: `sum`, `avg`, `min`, `max`, `first`, `last`,
-`count`. Values are `i64` throughout, so `avg` is an integer division and there are no float
-aggregates. The same shapes exist for control-state counters, where `"at most N in the last H
-hours"` is a single round trip.
-
-**By default an aggregate is recomputed from the points in the window on every read** — the window
-is ranged, each point decoded, and the aggregator folded over the result. Exact, and linear in the
-window.
-
-**Kept current without recomputing: the rollup ladder.** For sum-family counters an optional index
-maintains exact per-bucket sums at **1 s → 1 m → 1 h → 1 d**, folded forward on each counter write,
-so a wide window reads a few coarse cells plus the sub-second edges instead of every raw bucket. A
-fully covered window is **bit-identical** to the raw scan; partial edges fall back to the
-authoritative series; the index is derived, never serialized, rebuilt whenever its recorded length
-disagrees with the series, and dropped on delete, expiry or reconcile.
-
-**Batching amortises only the fixed part of a record, and the fixed part is small.** An index-log
-delta record measures 63.0 B for one item, 55.1 B/item at 8 and 54.3 B/item at 32, with a marginal
-**54.00 B/item over 1..8 and 54.08 B/item over 8..32** — three sizes, because two points fit any
-line. About 9 B a record is shareable; the rest travels with the item.
-*(`index_log::tests::what_an_index_item_costs_per_append_at_three_batch_sizes`.)*
-
-**Limits, and they matter.** The ladder is **off by default**, and on the feature path it serves
-only a literal `sum` with no `count`. There is **no decayed score** anywhere in the engine — no
-time-decay function and no decay aggregator; recency enters retrieval as a tiebreak, not as a
-curve. There is no top-k, percentile, histogram or distinct aggregator on the feature surface, no
-multi-aggregate request, and an **unknown aggregator name returns the point count rather than an
-error**. On the feature path the ladder's first read after an append re-derives its numeric view
-from the whole series, so an alternating append-and-aggregate workload pays a full-series decode
-per aggregate.
-
-## 4. Online feature serving
-
-**The tiers.** A point read resolves its address in the **DRAM-resident index** — in-process, no
-I/O, no cache call — then fetches bytes from the **memory cache tier**, falling through to a local
-**block slab** (or to the log, for a block still resident there) only on a miss. The resident index
-holds addresses, never values. A **disk tier** exists but is only switched on where it spans a real
-distance: with shared storage the durable copy is on another machine, so a local disk tier closes
-milliseconds; with consensus replication the durable copy is this node's own disk, where the tier
-would be a third copy of bytes the operating system already serves from the same device, so it is
-off. The backend is resolved before the engine is built, and publishes the reason it chose what it
-chose. The budget is `TS_CACHE_MEMORY_BYTES` (16 MiB default), and it is the only one: the
-resident index named above takes no cache call, so there is no second cache to bound.
-
-**Blocks are packed**, so one window read of adjacent instants typically decodes one block, and a
-multi-point read memoizes each block for the duration of the query.
-
-**The read/write asymmetry, measured.** A three-node cluster, consensus write path against replica
-reads served from local state, 504 proposals and 44 sampled reads in a 2,018 ms run, one process,
-one box (release build, WSL Ubuntu 22.04):
-
-| | p50 | p95 | p99 | max |
-|---|---:|---:|---:|---:|
-| write, through consensus (504 samples) | **2,652 µs** | 8,144 µs | 12,004 µs | 20,200 µs |
-| read, from a replica's local state (44 samples) | **126 µs** | 537 µs | 1,025 µs | 1,291 µs |
-
-**21x apart at p50**, and the reason is structural rather than tunable: a write is replicated to and
-committed on a majority before it is acknowledged, while a read takes a lock and applies the command
-against the state the node already holds. The same run reported `replication_healthy`, a maximum
-replica lag of **0**, a full error budget, **one failover and two membership changes exercised
-during the workload**, and all three voters converged on commit index 504.
-*(`scale_harness --nodes 3 --string-ops 400 --hash-ops 100 --sequence-keys 4 --sequence-len 100
---read-sample-every 10`.)*
-
-**What one append's envelope costs.** Over incompressible payloads from 0 to 8,192 B under a
-7-byte key, a framed write-ahead record fits
-
-```
-one local WAL record = 1.0004 * payload + 36.4 B      worst residual 3.4 B
-```
-
-so the marginal cost of a payload byte is a payload byte, and the fixed cost is 36.4 B. What that
-means per write depends entirely on the payload:
-
-| payload | user bytes | framed bytes | framed / user |
-|---:|---:|---:|---:|
-| 0 | 7 | 33 | 4.71x |
-| 128 | 135 | 167 | 1.24x |
-| 512 | 519 | 551 | 1.06x |
-| 8,192 | 8,199 | 8,231 | 1.00x |
-
-*(`wal::tests::one_record_envelope_terms::what_one_local_wal_record_costs`. The regime is asserted
-at every point: a control sweep over repeated bytes fits a slope of −0.0021 instead of 1.0004,
-which is the compressor and not the log, so any envelope figure taken on compressible values is
-measuring zstd.)*
-
-**Write amplification by payload size.** Amplification here is dominated by the fixed per-record
-**envelope**, so it dilutes as the payload grows. Measured end to end — every durable byte a write
-causes, over the bytes it carries — 4,000 records a rung, genuinely incompressible payloads, one
-shard:
-
-| value | user bytes | blocks | index | total written |
-|---:|---:|---:|---:|---:|
-| 64 B | 356,000 | 0.85x | 3.39x | **4.25x** |
-| 256 B | 1,124,000 | 0.95x | 1.79x | **2.74x** |
-| 1,024 B | 4,196,000 | 0.99x | 1.17x | **2.16x** |
-| 4,096 B | 16,484,000 | 1.00x | 1.06x | **2.06x** |
-
-The payload itself is written about once at every rung — the block column stays between 0.85x and
-1.00x — so the whole excess is envelope: the record's framing plus the index log that every write
-appends to. It is worst exactly where the payload is smallest. Once maintenance has reclaimed the
-logs the *retained* index settles at roughly 740–780 KB at every rung whatever the payload, which
-is a smaller and more flattering number for the same workload; write amplification conventionally
-means the first.
-*(`engine::tests::part4::what_a_write_costs_across_every_subsystem`.)*
-
-**None of that is replication, and replication is the other cost.** Every amplification figure this
-engine publishes is **per node**: replication is a mode here (consensus or shared storage), not a
-factor, so no replica count appears in any of them. Three voters means three physical copies of
-every committed byte — a deliberate cost that buys durability, and arithmetic rather than a
-measurement. The two are quoted apart so neither is mistaken for the other. On the per-node side,
-the index log costs **1.528x** its own image — log written over index image — at 2,000 keys × 256 B
-in one shard. *(`the_amplification_set_in_the_published_format`.)*
-
-**And a warning about one of this engine's own exported ratios.** Rewriting the same 2,000 keys ×
-256 B five times, the block-granular tally reads **5.000x** write and **5.000x** space
-amplification — one extra copy a rewrite, which is correct — while the `space_amplification` figure
-the engine *publishes* reads **1.000x throughout**, because its denominator is slab-granular and
-cannot see a rewrite that lands inside a slab. Space does not come back quickly either: a compacted
-slab waits out a 60-minute quarantine before release, so space amplification cannot fall within the
-quarantine age of the rewrite that caused it. Do not read a published 1.000x as evidence about a
-rewriting workload. *(`the_amplification_set_under_rewrite`, 22.5 s.)*
-
-**Maintenance is nine stages in a fixed order**, run as one round by a scheduler: `prepare`,
-`reclaim_wal`, `expire`, `evict`, `reclaim_memory`, `reclaim_page`, `reclaim_index`,
-`compact_pages`, `reap_metrics`. The order is load-bearing — a blanket cache invalidation ahead of
-eviction zeroes the number eviction's own gate reads — and a test asserts the stages that ran did
-so in that order. Some are pressure-gated and legitimately skip a round.
-
-By ablation — timing the round, then timing it again with one stage disabled at a time — a whole
-round measured **685 ms on a 5,000-object shard and 2,269 ms on a 20,000-object one** (release
-build, one shard, 96-byte values). Two stages dominate at both sizes: reclaiming the write-ahead
-log (427 ms of the 685, then 1,419 ms of the 2,269) and reclaiming the index log (418 ms, then
-1,208 ms).
-
-Read the per-stage column as an order of magnitude, not a constant. A repeat of the same
-measurement on the same box put the round at 602 ms and 1,863 ms and moved individual stages by up
-to 50%, and in each run at least one stage ablated to a *negative* cost — meaning its own cost sits
-under this instrument's run-to-run noise. The two dominant stages are the same in both runs, and
-that is the part of the table worth planning against. The ablation also covers eight of the nine
-stages: eviction is never switched off, so the round has no per-stage figure for it.
-*(`data_node::tests::part3::what_each_maintenance_stage_costs`, about 290 s a run.)*
-
-The **resident bound** is the other half of maintenance: `index_resident_limit_bytes` caps the
-resident index at **64 MiB a shard**, which at the 39.4 B/key of [§2](#2-high-cardinality-features)
-is reached at roughly 1.7 M keys in one shard. A shard under the bound declines to evict, and that
-is correct — a cap firing at a few percent of its limit would be a thrash rather than a bound.
-
-## 5. Context for LLM applications
-
-This is the workload the project was built around, and it is the one with the most surface.
-
-**Ingest → extract → retrieve → pack.** Retrieval takes a tenant, a time window, a set of candidate
-node hashes and a query, and returns ranked `ContextBlock`s — `{uri, tier, node_hash,
-event_time_ms, text, estimated_tokens, source_ref}` across three tiers (`L0` a short form, `L1` a
-compact pointer, `L2` the event text).
-
-**Packing to a budget.** `max_prompt_tokens` (2,048 by default) is the budget. The caller's own
-prompt is charged against it first; blocks are then taken **greedily in ranked order**, and a block
-that does not fit is recorded in `blocked_blocks` while the fill *continues*, so a small
-lower-ranked block can still land after a large one was rejected. Both lists, with the token counts,
-are written durably as a `ContextPackAudit` — what went in and what was held back is a record, not
-a log line.
-
-**Recency and relevance.** Candidate nodes are scored two ways and merged: a lexical query plan
-(topic phrases, stemmed term groups with synonyms, adjacent bigrams, and intent bonuses for
-"latest"-shaped and timeline-shaped questions) and **cosine similarity over vectors stored inline on
-the node record**, batched 1,000 nodes a command. A lexical match saturates deliberately *below* a
-perfect cosine, so in a mixed store a strong semantic match outranks a purely lexical one while an
-un-embedded node stays rankable instead of collapsing to recency order. The final block order is
-lexical relevance, then tier (`L0` before `L1` before `L2`), then recency, then URI, de-duplicated
-by `source_ref`. Freshness is a tiebreak — again, there is no decay curve.
-
-**Keeping a working set resident.** The nodes a caller names are resolved from the resident index
-and their blocks from the memory cache tier, on the same path as §4; a cold sweep deliberately does
-not fill the cache, so bulk maintenance does not evict a live working set.
-
-**Embedding safety is enforced, not documented.** Vectors of differing width are declined, and
-same-width vectors written by a *different* encoder are declined too, counted separately — two
-widths means a provider outage seeded fallback vectors, two encoders at one width means a model
-swap: same symptom, different cause, different fix. Embeddings are **supplied**, over an
-OpenAI-compatible HTTP endpoint; the built-in alternative is a deterministic 16-dimension hash for
-tests, and `MATRIXARK_REQUIRE_MODEL_EMBEDDINGS` turns using it into a hard error rather than a
-quiet downgrade.
-
-**What it saves, on a recorded run.** On a full local agent corpus of **12,384 events / 97 sessions
-/ 1,698,940 tokens**, a token-budgeted pack of **~1,333 tokens** scored **8.30 against 6.59** for
-replaying the whole local context, on 6 of 6 queries, with `qwen2.5:7b` as both reader and judge
-(2026-08-09). Method, arms and the judge's known failure mode are in
-[docs/benchmarks](docs/benchmarks/README.md); that run needs a local model and was **not** re-run
-for this document.
-
-**Limits.** There is **no ANN index** — scoring is a linear cosine over the candidate nodes the
-caller supplies, and `node_hashes` is mandatory: there is no "search the whole tenant" entry point
-in this engine. The secondary-index commands exist and are queryable, but retrieval does not use
-them to select candidates; entity records are written and queryable but are not packed. Switching
-embedding model means re-embedding the corpus.
-
-## 6. What else the engine actually does
-
-- **Control state** — quotas, pacing, suppression and selection as single-key atomic updates, with
-  windowed sums, UUID-keyed idempotency over a 5-minute dedup window, and an optional bounded
-  distinct sketch (off by default, so distinct stays exact).
-- **A RESP surface** — strings, hashes, sets, sorted sets and lists, plus native verbs for the
-  feature, sequence and control-state models. Unsupported commands return a deterministic error
-  rather than a fake success, `SELECT` accepts database 0 only, and the TTL semantics of every verb
-  are written down. Lists and sorted sets are storage-backed through encoded string values; native
-  list and sorted-set models remain future work.
-- **Blobs and large content** — a multipart upload (begin / append / commit, content-hashed and
-  fsynced before the rename), a single-shot put, **range reads**, and a sweep that collects blobs
-  no record points at. Large raw content offloads to content-addressed storage while metadata stays
-  in the index.
-- **Batch and stream ingestion** — batch requests with per-record results, a dead-letter path with
-  an export report, and offset-ledger and checkpoint-handshake surfaces for streaming sources.
-- **Namespaces → tables → shards**, with per-table and per-tenant read and write QPS limits,
-  per-shard rate and burst limits, a read-only shard mode, and topology-aware placement that spreads
-  replicas widest-first across location labels.
-- **Crash safety you can check** — the shard index carries a format stamp and **refuses** an image
-  older than the one it understands; expiry replay is clock-aware, so a key live at leader time is
-  not silently dropped on recovery; fault-injection hooks and a single-barrier crash harness are in
-  the tree.
-- **Failure detection with guardrails** — an adaptive φ-accrual detector, conviction ratio
-  thresholds, a safe mode, and refusals for orphaning shards or self-clearing a conviction.
-- **A Rust SDK** with both an in-process client and an HTTP client, and a C ABI for non-Rust
-  callers. It lives in `sdk/rust/temporalstore` and is deliberately outside the workspace.
-
-## What this store is bad at
-
-A page that only lists what works is less useful than one that does not.
-
-- **Writes scale sublinearly with concurrency, and the cost comes back as latency.** On the durable
-  shared-storage write path, 400 writes a run on one box: **471 writes/s at 2 concurrent writers,
-  842 at 4, 1,320 at 8** — four times the writers for **2.80x** the throughput — while write p50
-  climbs 3.77 → 4.36 → 4.73 ms and the read p50 behind them climbs 76 → 119 → 247 µs. Concurrency
-  does buy something; it does not buy proportionally, and what it costs is the tail. During each
-  concurrent burst a replica fell as far as 400 entries behind the primary and converged back to
-  **0** after replay. *(`scale_harness --nodes 3 --compare-shared-store true --shared-store-ops 400
-  --shared-store-flush-every 25 --shared-store-concurrency N`, release build, one box; all four
-  points come from the same arm of the same harness.)* A separate single-box report records a
-  throughput plateau beyond eight cores on the HTTP path:
-  [docs/ENTERPRISE_INGESTION_RETRIEVAL_PERF.md](docs/ENTERPRISE_INGESTION_RETRIEVAL_PERF.md).
-- **Small payloads pay a large fixed envelope.** 36.4 B a record before the payload: 4.71x framed
-  over user bytes on an empty value, 1.24x at 128 B, and only at a few kilobytes does it round to
-  1.00x. End to end it is worse, because the index log is per record too: total write amplification
-  is **4.25x at 64-byte values against 2.06x at 4 KiB**. A workload of tiny writes is paying mostly
-  for framing.
-- **The cluster figures here are from three nodes in one process on one box.** That is enough to
-  measure the consensus/local-read asymmetry and to exercise a failover and two membership changes,
-  and it is not a multi-machine result. The multi-process harnesses are in the tree and listed under
-  [Build & test](#build--test-from-source); run them on real nodes before sizing a deployment.
-- **A per-key figure is a sawtooth.** The table behind a per-key map steps at powers of two, so the
-  per-key cost can move 1.99x between two key counts eight apart. Any capacity plan built on a
-  single per-key number is built on a phase.
-- **Aggregates are linear in the window by default.** The incremental ladder that avoids that is off
-  by default and sum-family only, and on the feature path it serves one literal aggregator.
-- **No decay, no top-k, no percentiles, no ANN index.** Ranking recency is a tiebreak; retrieval
-  scoring is linear in the candidate set the caller names.
-- **Retention has no age dimension.** Series retention is by count, TTL is per key, and neither can
-  express "drop points older than a week".
-- **Authentication is thin.** Two shared-secret environment tokens, no users, no roles, no ACLs and
-  no per-key authorization. Consensus transport has TLS; the service edge does not terminate it.
-- **Stored formats can still change.** See below.
-
-## Quick start (single node, Docker)
+Start the data node with the [quick start](#quick-start). From this checkout,
+install Feast and enable the native provider on Python's import path:
 
 ```bash
-docker run --rm -p 6379:6379 -p 8080:8080 \
-  -v temporalstore-data:/var/lib/temporalstore \
-  ghcr.io/matrixarkai/temporalstore:latest
+pip install feast msgpack 'aiohttp>=3.9,<4'
+export PYTHONPATH="$PWD/integrations/feast${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-Then talk to it with any RESP client:
+In your existing Feast repository, keep its project, registry, provider, entity
+definitions, and offline sources. Set its `feature_store.yaml` online-store block:
+
+```yaml
+online_store:
+  type: feast_temporalstore_command.TemporalStoreCommandOnlineStore
+  host: 127.0.0.1
+  port: 17102
+  shard_id: 1
+  max_batch_commands: 512
+  max_write_batch_commands: 4096
+  max_batch_request_bytes: 4194304
+  skip_dedup: false
+  adaptive_timestamp_prefetch: true
+  key_ttl_seconds: null
+  write_feature_history: false
+  track_keys_for_teardown: false
+```
+
+Use the reachable data-node address and assigned shard for your deployment.
+The configuration above selects latest-value serving without history, expiry,
+or teardown tracking. Set a positive `key_ttl_seconds` to enable whole-key expiry;
+enable `track_keys_for_teardown` before writing if exact cleanup is required.
+History and tracking add storage work and can change the write route.
+
+Run Feast's normal workflow from that repository, with the provider import path
+still exported:
 
 ```bash
-# write: key "hello" = bytes for "world"
-redis-cli -p 6379 SET hello world
-
-# read it back
-redis-cli -p 6379 GET hello
+feast apply
+feast materialize-incremental "$(date -u +%Y-%m-%dT%H:%M:%S)"
 ```
 
-The RESP surface, the HTTP routes, and the control verbs are documented under
-[`docs/`](docs/). Deploy manuals: [Windows Docker](docs/windows_docker_install.md) ·
-[Linux](docs/linux_deploy.md) · [macOS](docs/macos_deploy.md).
+Read using `FeatureStore(repo_path=".").get_online_features(...)` with your
+registered feature names and entity rows. TemporalStore serves the materialized
+online values; Feast's configured offline source and materialization engine
+remain responsible for loading them. Async API calls do not relax the node's
+durability policy. See the [provider configuration and API guide](integrations/feast/feast_temporalstore_command/README.md)
+for history, aggregates, async calls, older-node behavior, and cleanup limits.
 
-## Python tooling and agent integrations
+### Read features with Feast
 
-**This repository is the Rust engine only.** The Python context tooling — ingestion, retrieval,
-feedback, the agent hooks and the MCP server — lives in
-**[matrixarkai/matrixark](https://github.com/matrixarkai/matrixark)**, also Apache-2.0.
+After registering and materializing a feature view, use Feast's public APIs.
+Replace `driver_stats:trips` and `driver_id` with a registered feature and its
+entity join key in your repository:
 
-Use this repository when you want the engine: embed the crate, run the binaries, or talk to a node
-over RESP or HTTP. Use `matrixark` when you want the Python client, the extraction and retrieval
-pipeline, or an agent integration.
+```python
+import asyncio
+from feast import FeatureStore
 
-## Deploy: laptop → replicated cluster
+store = FeatureStore(repo_path=".")
+request = {
+    "features": ["driver_stats:trips"],
+    "entity_rows": [{"driver_id": 1001}, {"driver_id": 1002}],
+}
 
-- **Local single node** — one Docker command (above); durable storage in a local volume, no
-  metaserver dependency.
-- **Distributed** — replicate through **MatrixRaft** consensus; the storage backend auto-resolves
-  **object store → shared filesystem → replicated local disk**, and every resolution publishes the
-  reason it chose what it chose.
-- **Serving modes, budgets, startup and recovery, storage resolution** are documented in
-  [docs/benchmarks](docs/benchmarks/README.md) and the deploy manuals above.
+values = store.get_online_features(**request).to_dict()
+print(values)
 
-## Architecture
+async def read_features():
+    response = await store.get_online_features_async(**request)
+    return response.to_dict()
 
-```
-Clients ── RESP · HTTP · proxy · matrixark (Python)
-   │
-Engine ─ TemporalStore: temporal index · serving paths · append-structured block store
-   │
-Foundation ─ MatrixCache (multi-layer cache) · MatrixRaft (Rust Raft consensus)
-   │
-Storage backend (auto) ─ object store → shared filesystem → local + Raft
+async_values = asyncio.run(read_features())
+print(async_values)
 ```
 
-Five Apache-2.0 repositories, all public and open to anyone in the world to use, fork and
-contribute to:
-[TemporalStore](https://github.com/matrixarkai/TemporalStore) (engine) ·
-[MatrixCache](https://github.com/matrixarkai/MatrixCache) (cache) ·
-[MatrixRaft](https://github.com/matrixarkai/MatrixRaft) (consensus) ·
-[MatrixObject](https://github.com/matrixarkai/MatrixObject) (object store) ·
-[matrixark](https://github.com/matrixarkai/matrixark) (Python tooling).
+In an existing async application, await `read_features()` on its running event
+loop instead of calling `asyncio.run`. An entity with no materialized value
+returns a missing feature, not a numeric zero. Both APIs serve the latest online
+values; enabling history does not turn them into point-in-time training queries.
+Async reads reuse loop-owned HTTP pools. Reuse the store during serving and await
+`store._get_provider().online_store.aclose()` once at application shutdown;
+applications managing loops manually must shut down async generators before
+closing those loops. Async writes retain their blocking-worker path.
+See the [provider API coverage](integrations/feast/feast_temporalstore_command/README.md#what-of-feasts-onlinestore-contract-is-covered)
+for supported hooks and the separate history and aggregate extensions.
 
----
+### Choose a Feast materialization path
 
-## Build & test (from source)
+Use the [native provider guide](integrations/feast/feast_temporalstore_command/README.md)
+to configure these independently; enabling latest-value serving does not enable them all.
+
+| Requirement | Configuration and consequence |
+|---|---|
+| Reject stale latest-value updates | Keep `skip_dedup: false`; common latest-only, shared-layout conditional routes compare timestamps and mutate under one server shard guard. |
+| Expire entity state | Set `key_ttl_seconds`; rejected stale rows do not refresh expiry on the conditional TTL route. |
+| Retain feature history | Enable `write_feature_history`; this adds writes and uses a different path from latest-only materialization. |
+| Enumerate keys during teardown | Enable `track_keys_for_teardown` before materializing; without tracking, teardown cannot enumerate existing rows. |
+| Reduce serialization for mostly stale batches | Keep `adaptive_timestamp_prefetch: true`; a per-thread routing hint can add a fresh timestamp pre-read, while eligible survivors still use server-side conditional writes. |
+
+History, tracking, mixed layouts, and older-node fallbacks can use a separate
+timestamp-read and write sequence. That fallback is not an atomic conditional
+update across concurrent writers. `skip_dedup: true` disables stored-timestamp
+suppression; out-of-order materialization can then replace newer values.
+
+The native provider defaults to 4,096 write commands per request, also bounded
+by 4 MiB of encoded data; reads retain the 512-command response bound. A caller
+batch can therefore span several requests, not one atomic transaction. Measure
+the selected history, tracking, TTL, and acknowledgement configuration separately,
+including maintenance and retained WAL bytes, not just accepted rows per second.
+
+Eligible synchronous shared-row writes now leave cold packed payloads out of the
+payload cache until a read requests them. Updates to an already cached frame can
+refresh it eagerly, using one lookup of the first selected field rather than a
+scan of the projection. This reduces write-side copying without increasing the
+cache budget; cold reads can instead fetch and decompress a WAL group.
+
+Set `TS_HASH_WRITE_AROUND=0` before startup to retain eager admission. Async,
+bulk, replay, consensus-apply, and memory-limited paths keep their existing
+behavior. Location registration and durability barriers are unchanged. See
+[indexed WAL reads and cache admission](docs/indexed_wal_reads.md) for eligibility
+and memory costs; compare mixed reads and writes, not write QPS alone.
+
+### WindowReduce Features
+
+The Window Reducer (WindowReduce) is a cell-based model within Feature. It stores
+timestamped samples of members, labels, and numeric lanes. Writes merge lanes with declared reducers.
+`WindowReduceRank` selects a window, filters, reduces per member, scores, returns
+bounded top-k, and projects fields; it can also restrict the members it reads,
+end a trailing window at the newest stored sample, guarantee members in chosen
+lanes, and score by a decayed sum. `WindowReduceFanInRank` ranks the merged cells of
+several keys and `WindowReduceRankBatch` answers several independent reads in one
+request. `WindowReduceRollup` folds old samples into coarser time buckets and can cap
+each label group, so a key written every minute does not keep every sample. A
+retried write carries a token, so sending it twice does not count it twice. Build
+engagement rankings, conversion rates, and multi-signal features alongside
+scalar aggregates, with explicit schema and query bounds.
+
+The vocabulary is small. Nothing in the engine knows what the names mean; a
+deployment declares them once, in the header its first write carries, and every
+later write is checked against that header.
+
+| Term | Meaning |
+|---|---|
+| **Window Reducer** (WindowReduce) | The model: samples of cells under one key, merged by lane reducers on write and reduced over a time window on read. |
+| **Entity** and **dimensions** | An entity (a `u64`, text or bytes) plus up to eight named dimensions become one stored feature key, so a read by those values is one lookup. |
+| **Sample** | The set of cells stored at one timestamp of that key. |
+| **Cell** | A **member** (an id or bytes), up to four named `u64` **labels**, and one to sixteen named `i64` **lanes**. |
+| **Lane reducer** | The verb that merges two values of a lane for one member: `Sum`, `Max`, `Min`, `First`, `Last` or `Count`. |
+
+#### Use cases
+
+Each scenario below is exercised by a test named in the last column.
+
+| Scenario | How the Window Reducer is used | Test |
+|---|---|---|
+| **Per-user engagement counters by channel and content kind** | Entity = user; dimensions = `channel`, `kind`; members = items shown; lanes = `impressions`, `clicks` (both `Sum`). Writes at the same timestamp merge into one sample and the receipt says what was created and what merged. | `a_worked_example_of_window_reduce` |
+| **Per-item rolling ratios** | `WindowReduceRank` over `Last { duration_ms: 60_000 }` reduces each item across the window and scores it by `Ratio` (click rate) or `Wilson` (a lower confidence bound that does not trust a rate seen once). In the example the two scores order the same three items oppositely. | `a_worked_example_of_window_reduce` |
+| **Best items for a placement** | A predicate on a label (`slot < 3`) cuts cells before a member's samples are reduced, then the read ranks the rest. | `a_worked_example_of_window_reduce` |
+| **Rolling history compacted into coarser buckets** | `WindowReduceRollup` with `older_than_ms` and `bucket_ms` folds minute samples into one sample per hour. Each lane folds by its own verb: summed lanes add, a `Max` lane keeps the peak, a `Last` lane keeps the newest value. Rolling an already-rolled bucket again changes nothing. | `a_worked_example_of_a_rollup` |
+| **Bounded member sets per label** | The rollup's optional cap keeps the best `keep` cells of each label group, scored like a ranked read, so a long-lived key does not grow without bound. | `a_worked_example_of_a_rollup` |
+| **Ranking inside a chosen set of members** | A member set on the read: `include` names the members to read and `exclude` those to leave out (exclusion wins), applied before a member's samples are reduced. Used for "rank these candidates" and "rank everything except what was already shown". | `a_member_set_changes_the_answer_exactly_as_an_independent_fold_says` |
+| **A window that follows the data, not the clock** | `anchor: newest` ends a `Last` window at the newest stored sample, so a key whose writes stopped (a paused or replayed feed) reads the same whenever it is read. | `an_anchored_window_reads_the_newest_sample_whatever_the_clock_says` |
+| **Guaranteed minimum per lane** | A quota keeps at least so many members with a non-zero `clicks` value among the top-k, even when the best-ranked members have none. It never returns more than `top_k` rows. | `a_quota_selects_exactly_as_a_fold_of_the_ranking_says` |
+| **Recency-weighted scores** | `Decay { lane, half_life_ms }` scores a member by its stored values, each halved for every half-life of age from the newest sample of the window. No clock is read. | `a_decay_score_answers_its_hand_computed_value_live_and_after_a_restart` |
+| **One question over several keys** | When `channel` is a dimension, "the best items for this user over every channel" spans keys. `WindowReduceFanInRank` merges the cells of up to 64 keys before it scores, so the answer is the one a single key holding all their samples would give. | `a_worked_example_of_a_ranked_read_across_the_channels_of_one_user` |
+| **Several independent reads in one request** | `WindowReduceRankBatch` carries up to 64 reads, each with its own key and spec, and answers them in request order; one failing read fails no other. | `a_batch_of_reads_answers_each_as_the_single_read_would_in_request_order_and_one_failing_read_fails_no_other` |
+| **A write that can be sent twice** | A merge-reduce append may carry a `retry_token`. The same token on the same key answers the first receipt with `replayed` set and writes nothing; a key remembers its last 16 tokens. | `a_repeated_token_answers_the_first_receipt_and_writes_nothing`, `the_ring_holds_sixteen_through_the_engine_and_the_seventeenth_token_evicts_the_first` |
+| **Rolling history in tiers** | The rollup fold accepts an ordered list of tiers, finest first: recent history stays at a fine bucket and older history gets a coarser one, with an optional catch-all that folds everything older into one sample at stamp 0. Today this is the pure function inside the crate; its command is not on `main` yet (see In progress). | `a_tiered_rollup_equals_an_independent_fold_with_a_bucket_per_tier` (unit test, `engine::window_reduce_rollup::tier_tests`) |
+| **Multi-signal features from one key** | One header can declare up to sixteen lanes with different reducers (counts, maxima, latest values), read back together in one ranked read with `Weighted` scores. | `a_window_reduce_rollup_is_a_command`, `a_window_reduce_ranked_read_is_a_command` |
+
+The tests are in `crates/temporalstore-rust/src/engine/tests/`. The write, read
+and rollup walk-throughs, with the numbers each step produces, are in
+[Window Reducer: merged, windowed, ranked statistics](docs/WINDOW_REDUCE_WORKED_EXAMPLE.md).
+
+#### Commands
+
+| Command | What it does |
+|---|---|
+| `FeatureAppendWithPolicy` with `MergeReduce` | Merges the request's cells into the sample stored at each point's timestamp, lane by lane. Answers a receipt: samples written, cells created, cells merged. Mismatch with the stored header is refused naming the differing field. |
+| `WindowReduceRank` | Window (`Between`, `Last`, `Since`, `LastN`, `NewestRows`), named predicates over labels, lanes or `member`, a score (`Lane`, `Ratio`, `Wilson`, `Member`, `Time`, `Weighted`, `Decay`), `top_k`, and optional projected fields. Optional controls, left out of the encoding when unused: a member set (`members`: `include`, `exclude`), an `anchor` (`request` or `newest`), and a `quota`. A name the key does not declare is refused. |
+| `WindowReduceFanInRank` | The same read over up to 64 keys that share one spec. The cells of every key are merged before they are scored; the answer says how many keys held a sample in the window. Keys are read on one shard. |
+| `WindowReduceRankBatch` | Up to 64 independent reads, each with its own key and spec, answered in request order. A read that cannot be served answers with its reason and fails no other. |
+| `WindowReduceRollup` | Folds every sample stamped strictly before `older_than_ms` into `bucket_ms` buckets (cells merge by member, oldest first) and optionally caps each group. Answers samples and cells before and after, and cells dropped. A rollup that would change nothing writes nothing. |
+| `WindowReduceRemove` | Removes cells from one key by time window (stamps, inclusive), member set (include and exclude) and predicates over a label, a lane or `member`, at most 8, ANDed. Answers samples before and after, cells in the window, and cells removed. A sample left with no cell is removed; a request that restricts nothing is refused and one that matches nothing writes nothing. |
+
+The shape of each request, copied from the tests:
+
+```rust
+// Write: merge cells into the sample at a timestamp.
+Command::FeatureAppendWithPolicy {
+    key: key.to_string(),
+    points: vec![FeaturePoint { timestamp_ms, value: encode_value(&header(), cells).unwrap() }],
+    policy: FeatureWritePolicy::MergeReduce,
+    retry_token: None, // Some(token) makes a resend answer the first receipt
+}
+
+// Read: rank the last minute by click rate.
+Command::WindowReduceRank {
+    key: key.to_string(),
+    spec: WindowReduceRankSpec {
+        window: WindowReduceWindow::Last { duration_ms: 60_000 },
+        filters,
+        score: WindowReduceScore::Ratio { numerator: "clicks".to_string(), denominator: "impressions".to_string() },
+        top_k: 10,
+        project: Vec::new(),
+        members: CellMemberFilter::default(),
+        anchor: WindowReduceAnchor::Request,
+        quota: WindowReduceQuota::default(),
+    },
+}
+
+// The same read, narrowed: only these members, none of those, the window ends at the newest
+// stored sample, and at least two members with a click are guaranteed a place.
+let narrowed = WindowReduceRankSpec {
+    members: CellMemberFilter {
+        include: Some(vec![CellMemberId::U64(1), CellMemberId::U64(2), CellMemberId::U64(3)]),
+        exclude: vec![CellMemberId::U64(2)],
+    },
+    anchor: WindowReduceAnchor::Newest,
+    quota: WindowReduceQuota { lanes: vec![WindowReduceLaneQuota { lane: "clicks".to_string(), count: 2 }], others: 0 },
+    ..WindowReduceRankSpec::new(
+        WindowReduceWindow::Last { duration_ms: 60_000 },
+        WindowReduceScore::Lane { lane: "impressions".to_string() },
+        10,
+    )
+};
+
+// Recency-weighted: clicks halved for every 10 minutes of age from the newest sample.
+let decayed = WindowReduceScore::Decay { lane: "clicks".to_string(), half_life_ms: 600_000 };
+
+// One question over every channel of one user: the keys are merged before they are scored.
+Command::WindowReduceFanInRank { keys: vec![email_key.clone(), push_key.clone(), feed_key], spec: narrowed.clone() }
+
+// Independent reads, answered in request order.
+Command::WindowReduceRankBatch {
+    queries: vec![
+        WindowReduceRankBatchItem { key: email_key.clone(), spec: narrowed.clone() },
+        WindowReduceRankBatchItem { key: push_key, spec: narrowed },
+    ],
+}
+
+// Roll old samples into hours, keeping the best item of each slot.
+Command::WindowReduceRollup {
+    key: key.to_string(),
+    spec: WindowReduceRollupSpec {
+        older_than_ms: hour,
+        bucket_ms: hour,
+        cap: Some(WindowReduceCapSpec {
+            group_by: Some("slot".to_string()),
+            score: WindowReduceScore::Ratio { numerator: "clicks".to_string(), denominator: "impressions".to_string() },
+            keep: 1,
+        }),
+    },
+}
+```
+
+#### Limits
+
+A request over a limit is refused, not truncated.
+
+| Limit | Value |
+|---|---|
+| Dimensions per key, labels per cell, lanes per cell | 8, 4, 16 |
+| Member bytes, entity bytes, text dimension bytes | 256 each |
+| Field name bytes | 64 |
+| Cells per point of a write request, cells per sample | 1,024, 4,096 |
+| Cells in all the points of one merge-reduce command | 262,144 |
+| `top_k` | 1,000 |
+| Samples in one ranked window | 512 (a wider window is refused, not truncated) |
+| Predicates per read, lanes in a `Weighted` score | 8, 8 |
+| Members in a read's `include` set, and in its `exclude` set | 1,024 each, as sent |
+| Lanes in a quota, members a quota reserves (lane counts plus `others`) | 16, 1,000 |
+| Half-life of a `Decay` score | 1 ms to ten years |
+| Keys, samples and cells in one fan-in read | 64, 1,024, 262,144 |
+| Reads in one batch | 64 |
+| Retry tokens a key remembers | the last 16 |
+| Samples below one rollup cutoff | 1,024 (roll a longer history in steps by moving the cutoff forward) |
+| Cells kept per group by a rollup cap | 1 to 4,096 |
+
+A rollup bucket whose members would exceed the 4,096 cells of one sample is
+refused; use a smaller bucket. A key has one time-to-live, as every feature key
+does; a time-to-live per group is not provided. The in-process C-string door
+refuses `MergeReduce` because it cannot carry a binary value; use the proxy
+client.
+
+#### Measured write cost
+
+A merge-reduce write spends a fixed number of allocations whatever the cell
+count: 130.9 per write at 50, 150 and 1,000 cells, down from 687.8, 1,699.7 and
+10,211.8 (release build, `alloc-probe` feature, 8-byte key, local measurement).
+Source: the `#[ignore]` measurement `a_merge_write_does_not_allocate_per_cell`
+and pull request #3076. This counts allocations, not latency or throughput.
+
+#### In progress
+
+Open pull request, not yet part of `main`: a typed reducer for feature aggregates
+(#2864). Until it merges, treat it as unavailable. The Window Reducer under its
+`WindowReduce*` names, its rollup command with tiers, the member set, anchor,
+quota, decay score, fan-in and batch reads and the retry ring described above are
+on `main`; the wire messages and the translator that maps them are described in
+[Window Reducer protocol](docs/WINDOW_REDUCE_PROTOCOL.md). The stored key tag
+`cells` and the retry item kind `cell_retry` keep their original spelling because
+they are written to disk.
+
+Feast remains a first-class integration, not a replacement for native clients.
+Use the [Rust SDK](https://github.com/matrixarkai/TemporalStore/tree/main/sdk/rust/temporalstore),
+[Python context SDK](https://github.com/matrixarkai/TemporalStore/tree/main/sdk/python),
+HTTP APIs, or the documented RESP surface for the corresponding workloads.
+
+The Rust memory API uses `infer=false` for explicit messages without a chat-model
+call. With a configured model, `infer=true` creates separate memories from
+extracted facts rather than cataloging raw conversations. Internal inference
+uses protobuf and bounded fact receipts, reusing existing entity vectors.
+See [inferred memory behavior and coordinated rollout](docs/MEMORY_INFERRED_FACTS.md).
+
+## Recorded benchmark highlights
+
+Selected verified results from checked-in reports, not a new benchmark run.
+
+For a service comparison, report both rows/s and requests/s, batch size, read/write
+concurrency, and p50/p95/p99 latency. Keep acknowledgement policy, replication,
+payloads, cache budget, and storage medium explicit. A warm read-only run or an
+asynchronously accepted write is not a substitute for a durable mixed workload.
+Report physical bytes written per accepted logical byte separately from retained
+storage per live logical byte; expiry and reclamation change the latter over time.
+
+| Workload | Recorded result | Scope |
+|---|---|---|
+| Feature-history ingestion | **14,965-15,260 events/s** | Durable commit; 1,024 entities x 64 events; batches of 256; default 16 MiB cache |
+| Batched feature aggregates | **4,207 queries/s**, batch p99 **16.906 ms** | 64 queries/call; repeated runs and exact value checks |
+| Wide feature reads | **12,289 warm rows/s** | Async commit; 4,096 entities; 12,296 bytes/row; batch 10; isolated tmpfs; maintenance disabled |
+| Binary feature transport | **24.99% fewer request bytes; 4.93x faster client encoding** | Same 4,096-command, 12,296-byte-payload probe against JSON; not server throughput |
+| Context quality | **6.466/10 augmented**, 4.879 managed-only, 4.117 local-only | Qwen2.5 7B; four judged turns from a ten-turn experiment |
+
+These are local release-build observations, not distributed capacity or
+maintenance-under-load claims. Operation units and durability differ; context
+quality is model-judged and does not imply universal quality or token savings.
+Conditions, controls, and reproduction commands:
+[feature-serving and Feast report](https://github.com/matrixarkai/TemporalStore/blob/main/docs/feast_online_store_benchmark.md),
+[context results](https://github.com/matrixarkai/TemporalStore/blob/main/docs/benchmarks/local_context_token_quality/multiturn_3arm_multiturn_qwen7b.json),
+[benchmark methodology](https://github.com/matrixarkai/TemporalStore/blob/main/docs/benchmarks/README.md).
+
+## Quick start
+
+Prerequisites: Git, Docker, and Docker Compose.
+
+```bash
+git clone https://github.com/matrixarkai/TemporalStore.git
+cd TemporalStore
+docker compose -f docker-compose.single-node.yml up --build -d
+curl -fsS http://127.0.0.1:17102/health
+```
+
+The Compose setup exposes gRPC on `127.0.0.1:17201` for metadata and
+`127.0.0.1:17202` for commands. HTTP health and compatibility endpoints are
+available on ports `17101` and `17102`.
+A named volume preserves data across container restarts. `/health` checks process
+liveness, not whether every shard can serve requests.
+
+To stop this local deployment while retaining its named data volume:
+
+```bash
+docker compose -f docker-compose.single-node.yml down
+```
+
+Do not add `--volumes` when retaining data. Use the same checkout and Compose
+project name when starting it again so that Compose selects the existing volume.
+
+[Linux](https://github.com/matrixarkai/TemporalStore/blob/main/docs/linux_deploy.md) |
+[Windows Docker](https://github.com/matrixarkai/TemporalStore/blob/main/docs/windows_docker_install.md) |
+[macOS](https://github.com/matrixarkai/TemporalStore/blob/main/docs/macos_deploy.md).
+
+## Architecture and durability
+
+TemporalStore owns temporal indexes, feature/context APIs, packed blocks, caching,
+persistence, and maintenance. Replicated deployments add placement and consensus.
+Asynchronous acceptance and confirmed persistence provide different guarantees;
+choose settings for the required recovery.
+
+Eligible synchronous shared-row batches release the engine mutation guard before
+waiting for their shared WAL commit barrier. Successful writes still wait for a
+barrier covering their sequence; readers can observe an in-flight update before
+the writer receives durable success. Read visibility alone therefore does not
+prove crash durability, and a commit error is not a rollback guarantee. Async,
+replay, Raft-application, and index-persisting paths have their own commit rules.
+See the [batch implementation](crates/temporalstore-rust/src/engine/stream_batch_methods.rs).
+
+Feature-write batches reuse append state and capture the slab target once per
+operation, rather than repeatedly checking the same configuration and directory.
+The next operation can observe an updated target. This reduces repeated work;
+it does not disable sync barriers, change the WAL format, or establish a service
+latency improvement. See the [append path](crates/temporalstore-rust/src/block_store/block_store_append.rs)
+and [storage configuration](crates/temporalstore-rust/src/storage_config.rs).
+
+Feast materialization can split one caller batch into several native requests.
+Do not treat that caller batch as one atomic transaction. Compare accepted rows,
+request counts, durability, and concurrent reader work together when evaluating
+batch limits; smaller requests can improve scheduling while adding WAL records
+and synchronization work. No universal throughput or latency win is implied.
+
+Maintenance spans preparation, checkpoint/dump, expiry, eviction, compaction,
+page/slab, index and WAL reclaim, delayed destruction, and restore. Both workload
+families require tested recovery and replication fences, plus measured per-stage
+CPU, memory, I/O amplification, throughput, and tail latency. This remains
+qualification work, not a blanket production-readiness claim.
+
+[Shared storage](https://github.com/matrixarkai/TemporalStore/blob/main/docs/shared_store_replication.md) |
+[Raft and snapshots](https://github.com/matrixarkai/TemporalStore/blob/main/docs/raft_replication_and_snapshots.md) |
+[Indexed WAL reads](https://github.com/matrixarkai/TemporalStore/blob/main/docs/indexed_wal_reads.md).
+
+## Deployment boundaries
+
+- Series retention is count-based; whole-key TTL is not per-point age retention.
+- General aggregates can scan the requested window; accelerated paths have explicit limits.
+- Bounded embedding scoring is not a graph-based ANN index. The built-in hash embedding is for tests; encoder changes require compatible model identity and re-embedding.
+- Validate authentication, exposure, backups, replication, and acknowledgement settings before deployment.
+- Formats can change before a stable milestone. Pin revisions and test retained-data upgrades.
+
+The engine is Rust-native. Development targets `main`; `rust-main` is retired.
+There is no brpc/thrift compatibility layer. Validate production-readiness claims
+with deployment guides and readiness reports for the chosen configuration.
+
+## Six open-source projects
+
+All six projects are public under **Apache-2.0**, available worldwide for anyone
+to use, fork, modify, test, and contribute to under the license. The storage,
+cache, consensus, and object-store parts are Rust; MatrixArk is Python
+companion tooling. MatrixAdsDemo is a standalone Python demonstration using
+generated data. Context-management code and serving remain in TemporalStore.
+
+| Project | Role |
+|---|---|
+| [TemporalStore](https://github.com/matrixarkai/TemporalStore) | Rust feature, context, and control-state serving engine |
+| [MatrixCache](https://github.com/matrixarkai/matrixcache) | Rust multi-layer cache |
+| [MatrixRaft](https://github.com/matrixarkai/matrixraft) | Rust consensus library |
+| [MatrixObject](https://github.com/matrixarkai/MatrixObject) | Rust distributed object storage |
+| [MatrixArk](https://github.com/matrixarkai/matrixark) | Optional Python ingestion, retrieval, and feedback tooling |
+| [MatrixAdsDemo](https://github.com/matrixarkai/MatrixAdsDemo) | Standalone ads retrieval, prediction, and auction demonstration |
+
+## Build and contribute
 
 ```bash
 cargo check -p temporalstore-rust --all-targets
-cargo test  -p temporalstore-rust --lib --tests -- --test-threads=1
-```
-
-Focused harnesses:
-
-```bash
-cargo run -p temporalstore-rust --bin readiness_gate -- --service-reports
-cargo run -p temporalstore-rust --bin context_workflow_harness
-cargo run -p temporalstore-rust --bin storage_modes_harness
-cargo run -p temporalstore-rust --bin raft_secondary_replication_harness
-```
-
-Reproducing the figures on this page: the byte and allocation measurements need the counting
-allocator, which is a Cargo feature and test-only, and they are `#[ignore]`d because they seed
-stores and weigh them — so they run by name:
-
-```bash
-cargo test --release --features alloc-probe -p temporalstore-rust --lib \
-  <measurement name> -- --include-ignored --nocapture --test-threads=1
-```
-
-Formatting:
-
-```bash
+cargo test -p temporalstore-rust --lib --tests -- --test-threads=1
 cargo fmt --all -- --check
 ```
 
-## Before the first milestone: formats can change
-
-Stored formats and wire shapes may still change between releases. The index carries a format stamp
-and refuses an image it cannot read rather than guessing, so an upgrade fails loudly instead of
-silently mis-reading a store. Pin a version for anything you care about keeping.
-
-## Status & evidence
-
-Apache-2.0. Read the project's production-readiness claims from passing reports rather than from this README:
-
-- [Benchmarks: token & quality against full local replay](docs/benchmarks/README.md)
-- [Context management on TemporalStore](docs/context_management_on_temporalstore.md)
-- Deploy: [Windows Docker](docs/windows_docker_install.md) · [Linux](docs/linux_deploy.md) ·
-  [macOS](docs/macos_deploy.md)
-
-The engine is Rust-native end to end: the temporal index, the serving paths and the block store
-are all Rust, with no foreign-language bridge anywhere in a request. Out of scope unless
-separately re-added: alternate wire-protocol compatibility (**no brpc/thrift** layer, clients
-speak RESP or HTTP), and live external object-store integration.
-
-## Contributing
-
-**Anyone is welcome to contribute, and you do not need to ask first.** If something is wrong,
-unclear or missing, open an [issue](https://github.com/matrixarkai/TemporalStore/issues); if you
-would rather fix it yourself, send a
-[pull request](https://github.com/matrixarkai/TemporalStore/pulls). You need no connection to this
-project and no permission: the licence is Apache-2.0 and the fork button works for everyone.
-
-See [CONTRIBUTING.md](docs/CONTRIBUTING.md) and [SECURITY.md](docs/SECURITY.md). Contributions
-target `main`, this repository's default branch and the branch every change merges to. The
-older `rust-main` name is retired and no branch by that name exists here, so a pull request
-opened against it has nowhere to land.
+Development targets `main`. Anyone may open an
+[issue](https://github.com/matrixarkai/TemporalStore/issues) or
+[pull request](https://github.com/matrixarkai/TemporalStore/pulls).
+[Contribution guide](https://github.com/matrixarkai/TemporalStore/blob/main/CONTRIBUTING.md) |
+[Code of conduct](https://github.com/matrixarkai/TemporalStore/blob/main/CODE_OF_CONDUCT.md) |
+[Security policy](https://github.com/matrixarkai/TemporalStore/blob/main/docs/SECURITY.md).
 
 ## License
 
-Licensed under the Apache License, Version 2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)).
-Third-party dependency licenses and attributions are listed in
-[`THIRD-PARTY-NOTICES.md`](docs/THIRD-PARTY-NOTICES.md). Product and crate names are trademarks
-of MatrixArkAI; see [`TRADEMARKS.md`](docs/TRADEMARKS.md).
-
-### WAL encoding and shared-store append support
-
-New local WAL records use binary protobuf. Outcome recording and binary framing
-are enabled by default; commands remain when needed for safe recovery. Existing
-JSON records remain readable.
-
-`SharedStoreReplicator` also defaults to `ProtobufAppendBlob`, including the
-retry-policy constructor and the MatrixObject server durability path. Synchronous
-and asynchronous writes use the same encoding; acknowledgement timing is separate.
-Readers accept older per-key JSON records alongside the protobuf append log.
-
-A shared-store backend must implement real `append_blob` semantics for this
-default. The base trait returns an unsupported error instead of replacing earlier
-log bytes. Existing put-only integrations can explicitly select
-`SharedStoreWalAppendMode::JsonPerKey` during migration; there is no automatic
-fallback to JSON after an append failure.
+[Apache License 2.0](https://github.com/matrixarkai/TemporalStore/blob/main/LICENSE) |
+[NOTICE](https://github.com/matrixarkai/TemporalStore/blob/main/NOTICE) |
+[Third-party notices](https://github.com/matrixarkai/TemporalStore/blob/main/docs/THIRD-PARTY-NOTICES.md) |
+[Trademarks](https://github.com/matrixarkai/TemporalStore/blob/main/docs/TRADEMARKS.md).

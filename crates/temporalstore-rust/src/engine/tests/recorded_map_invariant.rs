@@ -101,6 +101,7 @@ fn exposed_surface(source: &str) -> Vec<String> {
         .filter(|line| {
             line.starts_with("pub(super) fn ")
                 || line.starts_with("pub(super) struct ")
+                || line.starts_with("pub(super) enum ")
                 || line.starts_with("pub(super) trait ")
         })
         .map(|line| {
@@ -108,6 +109,7 @@ fn exposed_surface(source: &str) -> Vec<String> {
                 .trim_start_matches("pub(super) ")
                 .trim_start_matches("fn ")
                 .trim_start_matches("struct ")
+                .trim_start_matches("enum ")
                 .trim_start_matches("trait ");
             let end = after
                 .find(|c: char| !(c.is_alphanumeric() || c == '_'))
@@ -120,6 +122,7 @@ fn exposed_surface(source: &str) -> Vec<String> {
 /// THE SURFACE IS THE INVARIANT, SO THE SURFACE IS PINNED BY NAME -- ONCE, FOR EVERY KIND.
 #[test]
 fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
+    assert_eq!(exposed_surface("pub(super) enum ReadValue { Empty }"), vec!["ReadValue"]);
     // CONTROLS on the matchers.
     assert!(
         !mutable_borrows_of_the_inner_map(PLANTED_HATCH).is_empty(),
@@ -183,14 +186,26 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "ReplaysInstallsUnrecorded",
         "RepacksAfterDecode",
         "RecordedMap",
+        // Immutable derived values: inline bytes or a parsed comparator, never model entries.
+        "TimestampHintValue",
+        "from_bytes",
+        "parsed",
+        "raw_bytes",
         // The proofs. Generic, each carrying the identity of what was recorded.
         "RecordedElement",
         "RecordedElementRemoval",
         "RecordedObjectRemoval",
         // THE OPERATIONS, written once for every kind.
         "install_element",
+        // Fresh append placement still obtains a filing witness before changing the map.
+        "install_appended_element",
+        "install_element_at_bucket",
+        "install_packed_hash_block_at_bucket",
         "install_element_staged_only",
         "remove_element",
+        // Wraps the existing replay removal and returns its vacated address. The caller has
+        // already recorded the deletion; this adds no new unrecorded mutation capability.
+        "remove_replayed_element",
         "drop_object",
         // What a level-2 container must supply, declared beside the operation that needs it.
         "RemovableElementMap",
@@ -208,6 +223,8 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "adopt_key",
         // Reads, all borrows.
         "get",
+        // A scalar read with a bounded derived cache; it cannot change resident model entries.
+        "highest_block_id",
         // IN SOURCE ORDER, which is what the matcher returns -- so an entry goes where its
         // DECLARATION is, not where it reads best in this list.
         // THE SAME SHAPE ONE LEVEL DOWN, and the same answer. `adopt_element_names` points
@@ -231,7 +248,7 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "iter",
         "entries",
         // A READ, AND IT CANNOT MUTATE A MAP. `block_an_element_vacates` takes `&self` and returns a
-        // CLONE of an address the map already holds -- the page an element is moving off, which the
+        // CLONE of an address the map already holds -- the block an element is moving off, which the
         // filer needs because an index entry no longer names its element. There is no `&mut` on it
         // and nothing it returns can be written through, so it is on the same footing as the reads
         // above rather than on the exception list below.
@@ -242,6 +259,8 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "fold_carried_elements",
         "replay_remove_element",
         "element_values_mut",
+        // Selected compaction has the same value-only lend and cannot change membership.
+        "try_visit_element_values_mut",
         // The two PER-KIND exceptions, each gated by its marker trait.
         "replay_install_element",
         "repack_decoded",
@@ -252,7 +271,7 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "IterableMutElementMap",
         // READ-ONLY BY DECLARATION, both of its methods. `AddressedElementMap` is what lets the
         // generic emitter ask a concrete level-two container which address it holds for one element
-        // and whether any OTHER element sits on a given page. Both take `&self`; neither can insert,
+        // and whether any OTHER element sits on a given block. Both take `&self`; neither can insert,
         // remove or retain, so a kind declaring it gains no way to change what its map holds. It is
         // the fourth of these small traits and the only one that is purely a read.
         "AddressedElementMap",
@@ -266,6 +285,11 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         // The kinds themselves -- ALL FOUR container kinds now, which is the whole point: adding
         // one is a `RecordedKind` impl plus markers, and it appears HERE rather than as a new type.
         "HashKind",
+        // Derived comparator reads and updates only. Neither lends mutable model entries or
+        // changes payloads, serialized state, or ordering records; every hit checks its source.
+        "cached_timestamp",
+        "cached_timestamp_bytes",
+        "remember_timestamp_value",
         "SetKind",
         "ZSetKind",
         "ListKind",
@@ -420,7 +444,7 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
     drain_records();
     let mut shard = shard_for_records();
 
-    // HASH: element is a `String` field name, which IS its component.
+    // HASH: element is a `String` field name, which IS its element name.
     let before = staged();
     install_element::<HashKind>(
         &mut shard,
@@ -438,9 +462,9 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
         "installing one HASH element staged {} records, not 1",
         staged() - before
     );
-    assert_eq!(shard.hashes.get("rec-hash").map(|e| e.len()), Some(1));
+    assert_eq!(shard.bucket_index.hashes.get("rec-hash").map(|e| e.len()), Some(1));
 
-    // SET: element is the member BYTES, and its component is those bytes in hex -- a different
+    // SET: element is the member BYTES, and its element name is those bytes in hex -- a different
     // rendering of one identity, which is why both are passed rather than one derived here.
     let member = b"member-a".to_vec();
     let before = staged();
@@ -460,7 +484,7 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
         "installing one SET element staged {} records, not 1",
         staged() - before
     );
-    assert_eq!(shard.sets.get("rec-set").map(|e| e.len()), Some(1));
+    assert_eq!(shard.bucket_index.sets.get("rec-set").map(|e| e.len()), Some(1));
 
     // ZSET: the element is the member bytes and the VALUE carries the score, which is why this
     // kind needed no composite key and no widened trait.
@@ -482,7 +506,7 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
         "installing one ZSET element staged {} records, not 1",
         staged() - before
     );
-    assert_eq!(shard.zsets.get("rec-zset").map(|e| e.len()), Some(1));
+    assert_eq!(shard.bucket_index.zsets.get("rec-zset").map(|e| e.len()), Some(1));
 
     // LIST: the element is an `i64` sequence, so this kind pays no name at all -- which is why its
     // row cost does not move with an element name the way a hash field's does.
@@ -503,7 +527,7 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
         "installing one LIST element staged {} records, not 1",
         staged() - before
     );
-    assert_eq!(shard.lists.get("rec-list").map(|e| e.len()), Some(1));
+    assert_eq!(shard.bucket_index.lists.get("rec-list").map(|e| e.len()), Some(1));
 
     // THE STAGED-ONLY RECORD, which is a context node: never filed in the bucket index, so its
     // record is the staged outcome alone. One record, counted the same way.
@@ -535,7 +559,7 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
         .map(|b| b.deleted_object_index.object_count())
         .sum();
     let staged_before = staged();
-    let (marked, deletion) = mark_bucket_index_object_deleted_filed(&mut shard, "rec-hash");
+    let (marked, deletion) = mark_bucket_index_object_deleted_filed(&mut shard, "rec-hash", None);
     let deleted_after: usize = shard
         .bucket_index
         .bucket_map
@@ -562,7 +586,7 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
         marked | dropped_hash | dropped_set,
         "the recorded object deletion reported no change at all"
     );
-    assert!(!shard.hashes.contains_key("rec-hash"));
+    assert!(!shard.bucket_index.hashes.contains_key("rec-hash"));
 
     drain_records();
 }
@@ -599,12 +623,12 @@ fn reading_any_kind_hands_back_borrows_and_not_copies() {
 
     // Compile-time: an owned return would fail to coerce to these.
     let hash_point: &crate::engine::hash_field_map::HashFieldMap =
-        shard.hashes.get("borrowed").expect("installed");
+        shard.bucket_index.hashes.get("borrowed").expect("installed");
     let hash_walk: &crate::engine::hash_field_map::HashFieldMap =
-        shard.hashes.values().next().expect("one key");
+        shard.bucket_index.hashes.values().next().expect("one key");
     let set_point: &std::collections::BTreeMap<Vec<u8>, crate::ElementEntry> =
-        shard.sets.get("borrowed").expect("installed");
-    let set_walk = shard.sets.values().next().expect("one key");
+        shard.bucket_index.sets.get("borrowed").expect("installed");
+    let set_walk = shard.bucket_index.sets.values().next().expect("one key");
 
     // Runtime: same resident entry, so nothing copied.
     assert!(
@@ -615,8 +639,8 @@ fn reading_any_kind_hands_back_borrows_and_not_copies() {
         std::ptr::eq(set_point, set_walk),
         "the set point lookup and walk returned different addresses, so one copied the entry"
     );
-    assert_eq!(shard.hashes.len(), 1);
-    assert_eq!(shard.sets.len(), 1);
+    assert_eq!(shard.bucket_index.hashes.len(), 1);
+    assert_eq!(shard.bucket_index.sets.len(), 1);
     drain_records();
 }
 
@@ -637,7 +661,7 @@ fn reading_any_kind_hands_back_borrows_and_not_copies() {
 /// Those three caught it, and they are the right kind of guard to have -- but they caught it
 /// DOWNSTREAM, as a reload that lost data, and the message named neither the codec nor the kind.
 /// This asserts the mechanism directly, per kind, so the next person sees "the set codec does not
-/// round-trip" rather than "a framed page did not read back".
+/// round-trip" rather than "a framed block did not read back".
 #[test]
 fn every_kind_round_trip_uses_the_codec_its_field_always_used() {
     // HASH: a plain map, which is what the field always was.
@@ -743,7 +767,7 @@ fn every_kind_round_trip_uses_the_codec_its_field_always_used() {
 /// # THE DEFECT
 ///
 /// `ListPush` was the only container command that created its map entry BEFORE the append that
-/// justifies it: it called `shard.lists.entry(key).or_default()` purely to read the next sequence
+/// justifies it: it called `shard.bucket_index.lists.entry(key).or_default()` purely to read the next sequence
 /// number. A failed append therefore left an empty `BTreeMap` under the key, and
 /// `record_exists_exact` ORs each model map's `contains_key` into its answer -- so the key reported
 /// EXISTS=1 and TYPE=list with no block behind it, and `CommonExpire`, which gates on the same
@@ -759,7 +783,7 @@ fn every_kind_round_trip_uses_the_codec_its_field_always_used() {
 ///      unused but absent.
 ///
 /// THE TREE-LEVEL DRIVE IS A COMPILE ERROR, WHICH IS THE STRONGEST FORM THIS COULD TAKE. Planting
-/// the literal old shape -- `shard.lists.entry(key.clone()).or_default()` -- does not fail this
+/// the literal old shape -- `shard.bucket_index.lists.entry(key.clone()).or_default()` -- does not fail this
 /// test, it fails the BUILD:
 ///
 /// ```text
@@ -783,19 +807,19 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
     let mut shard = shard_for_records();
 
     // 1. THE READ DOES NOT CREATE. This is the exact shape `ListPush` now uses.
-    assert!(shard.lists.get("never-pushed").is_none());
-    let seq = match shard.lists.get("never-pushed") {
+    assert!(shard.bucket_index.lists.get("never-pushed").is_none());
+    let seq = match shard.bucket_index.lists.get("never-pushed") {
         Some(list) => list.keys().next().copied().map_or(0, |first| first - 1),
         None => 0,
     };
     assert_eq!(seq, 0, "the empty-list sequence is still 0");
     assert!(
-        !shard.lists.contains_key("never-pushed"),
+        !shard.bucket_index.lists.contains_key("never-pushed"),
         "reading the next sequence CREATED the key. `record_exists_exact` ORs this very \
          `contains_key` into its answer, so that is an EXISTS=1 for a list with no block behind it \
          -- which is #2087."
     );
-    assert_eq!(shard.lists.len(), 0, "the map gained an entry from a read");
+    assert_eq!(shard.bucket_index.lists.len(), 0, "the map gained an entry from a read");
 
     // 2. AND THE OLD SHAPE IS ABSENT FROM THE ARM, not merely unused. The matcher is scoped to the
     //    `ListPush` arm rather than the file, because `entry(` against other maps is legitimate.
@@ -815,7 +839,7 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
     );
     // CONTROL: the slice really is that arm.
     assert!(
-        arm.contains("install_element::<super::recorded_map::ListKind>("),
+        arm.contains("install_appended_element::<super::recorded_map::ListKind>("),
         "the slice taken is not the ListPush arm -- it does not install a list element"
     );
     // COMMENT LINES COME OUT FIRST, because the note explaining the fix QUOTES the shape it
@@ -833,10 +857,10 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
     // defect any more, so the matcher has nothing real to find and its silence would otherwise be
     // unearned. These are the two shapes it exists to catch if an `entry`-like accessor ever
     // returns to the container.
-    let planted = "let list = shard.lists.entry(key.clone()).or_default();";
+    let planted = "let list = shard.bucket_index.lists.entry(key.clone()).or_default();";
     assert!(
         planted.contains(".lists.entry(") && planted.contains("or_default()"),
-        "the needles this test asserts the ABSENCE of do not match the shape they were written          for, so their absence from the arm proves nothing"
+        "the needles this test asserts the ABSENCE of do not match the shape they were written for, so their absence from the arm proves nothing"
     );
 
     // CONTROL on the strip: the comment WAS there, so the filter is doing work rather than
@@ -847,7 +871,7 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
     );
     assert!(
         !arm_code.contains(".lists.entry("),
-        "`ListPush` reaches `shard.lists` with `entry(` again. That is how #2087 arose: the entry \
+        "`ListPush` reaches `shard.bucket_index.lists` with `entry(` again. That is how #2087 arose: the entry \
          is created before the append that justifies it, and a failed append leaves a phantom list."
     );
     assert!(
@@ -855,4 +879,108 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
         "`ListPush` has an `or_default()` again, which is the other half of the shape that created \
          an entry a failed append then left behind."
     );
+}
+
+/// THE FOUR KINDS' STORED BYTES, PINNED -- WHICH THE ROUND-TRIP ARM ABOVE CANNOT DO.
+///
+/// `every_kind_round_trip_uses_the_codec_its_field_always_used` proves each kind survives its own
+/// codec. It cannot prove the codec still emits what it emitted BEFORE: a change that altered the
+/// encoding consistently in BOTH directions round-trips perfectly and makes every stored index
+/// unreadable. That is the failure this pins, and the reason it is pinned now rather than after a
+/// refactor is that the bytes have to be captured from the ENCODER AS IT SHIPS.
+///
+/// WHY A GOLDEN STRING IS NOT BRITTLE HERE. The fixture is fixed and tiny, and the pin is on the
+/// kinds' OWN codecs rather than on a whole shard image -- so an unrelated index change cannot move
+/// it. If one of these strings has to change, the change is a stored-format change and owes the
+/// stamp sweep, which is exactly the conversation this arm exists to force.
+///
+/// rust-internal: pins this crate's own stored encoding, no product behaviour
+#[test]
+fn the_four_kind_encodings_are_byte_for_byte_what_they_were() {
+    let mut hash_elements = crate::engine::hash_field_map::HashFieldMap::default();
+    hash_elements.insert(std::sync::Arc::from("field-a"), an_address());
+    let mut hashes = RecordedMap::<HashKind>::default();
+    hashes.insert_elements_for_test("h", hash_elements);
+
+    let mut set_elements = std::collections::BTreeMap::new();
+    set_elements.insert(vec![0u8, 1, 2, 255], an_address());
+    let mut sets = RecordedMap::<SetKind>::default();
+    sets.insert_elements_for_test("s", set_elements);
+
+    let mut z = std::collections::BTreeMap::new();
+    z.insert(vec![0u8, 254, 255], (9u64, an_address()));
+    let mut zsets = RecordedMap::<ZSetKind>::default();
+    zsets.insert_elements_for_test("z", z);
+
+    let mut l = std::collections::BTreeMap::new();
+    l.insert(-5i64, an_address());
+    let mut lists = RecordedMap::<ListKind>::default();
+    lists.insert_elements_for_test("l", l);
+
+    let hash_bytes = serde_json::to_string(&hashes).expect("hash encodes");
+    let set_bytes = serde_json::to_string(&sets).expect("set encodes");
+    let zset_bytes = serde_json::to_string(&zsets).expect("zset encodes");
+    let list_bytes = serde_json::to_string(&lists).expect("list encodes");
+
+    // TODAY'S BYTES, CAPTURED FROM THE ENCODER AS IT SHIPS. Four kinds, two shapes, and the
+    // SHAPES ARE THE POINT: `hash` and `list` encode as a MAP of element maps, while `set` and
+    // `zset` encode each object's elements as a SEQUENCE OF PAIRS, because their element key is
+    // `Vec<u8>` and has no object-key representation. A wrapper that made all four look alike
+    // would round-trip and destroy two of them.
+    const HASH_PIN: &str = r#"{"h":{"field-a":{"a":12884902016,"l":64,"pi":11,"oi":null,"g":11}}}"#;
+    const SET_PIN: &str =
+        r#"{"s":[[[0,1,2,255],{"a":12884902016,"l":64,"pi":11,"oi":null,"g":11}]]}"#;
+    const ZSET_PIN: &str =
+        r#"{"z":[[[0,254,255],[9,{"a":12884902016,"l":64,"pi":11,"oi":null,"g":11}]]]}"#;
+    const LIST_PIN: &str = r#"{"l":{"-5":{"a":12884902016,"l":64,"pi":11,"oi":null,"g":11}}}"#;
+
+    // NON-VACUITY FIRST, so no equality below can pass by comparing emptiness with emptiness.
+    for (kind, bytes) in [
+        ("hash", &hash_bytes),
+        ("set", &set_bytes),
+        ("zset", &zset_bytes),
+        ("list", &list_bytes),
+    ] {
+        assert!(
+            bytes.len() > 10,
+            "the {kind} codec emitted {} bytes, too short to be a populated map",
+            bytes.len()
+        );
+    }
+
+    // THE SHAPE, ASSERTED SEPARATELY FROM THE BYTES. Updating a golden string is a one-line edit
+    // someone can make to silence a failure; these say what the string MEANS, so swapping a
+    // sequence codec for a map one fails by name even if the literals were refreshed to match.
+    assert!(
+        set_bytes.contains("[[["),
+        "the set codec no longer emits a SEQUENCE of (member, address) pairs -- it produced \
+         {set_bytes}. A `Vec<u8>` member has no JSON object-key form, so a map encoding here \
+         loses every member with a non-UTF8 byte."
+    );
+    assert!(
+        zset_bytes.contains("[[["),
+        "the zset codec no longer emits a SEQUENCE of pairs -- it produced {zset_bytes}"
+    );
+    assert!(
+        !hash_bytes.contains("[["),
+        "the hash codec started emitting a sequence -- it produced {hash_bytes}. This kind's \
+         field has always been a plain map and a stored index written as a map cannot be read \
+         back as a sequence."
+    );
+    assert!(
+        !list_bytes.contains("[["),
+        "the list codec started emitting a sequence -- it produced {list_bytes}"
+    );
+
+    // AND THE BYTES THEMSELVES. A change here is a STORED FORMAT change: an index written by the
+    // shipping encoder will not read back, so it owes a `SHARD_INDEX_FORMAT_VERSION` step and the
+    // sweep of every literal pinned against it -- not a refreshed literal.
+    assert_eq!(
+        HASH_PIN, hash_bytes,
+        "the hash kind's stored bytes moved. This is a stored-format change, not a test fixture \
+         drifting: bump the index format stamp and sweep its literal pins."
+    );
+    assert_eq!(SET_PIN, set_bytes, "the set kind's stored bytes moved");
+    assert_eq!(ZSET_PIN, zset_bytes, "the zset kind's stored bytes moved");
+    assert_eq!(LIST_PIN, list_bytes, "the list kind's stored bytes moved");
 }

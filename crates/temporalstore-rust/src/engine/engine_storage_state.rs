@@ -87,11 +87,25 @@ pub(super) struct ContextDirtyEntry {
 
 /// Where a WAL-resident block's bytes are: the log id of the record carrying it, and that
 /// record's sequence (which is what log reclaim reasons about).
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq)]
 pub(super) struct WalResidentBlock {
     pub(super) log_id: u64,
     pub(super) sequence: u64,
 }
+
+impl Serialize for WalResidentBlock {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        // The existing derived reader accepts both named fields and this ordered pair.
+        (self.log_id, self.sequence).serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+#[path = "wal_resident_wire_tests.rs"]
+mod wal_resident_wire_tests;
 
 /// Two log coordinates. One per block whose only durable copy is a log record.
 const _: () = assert!(std::mem::size_of::<WalResidentBlock>() == 16);
@@ -230,7 +244,7 @@ pub(super) struct ShardState {
     ///
     /// `refresh_bucket_runtime_flags` recomputes `in_memory` / `deleted` / `dirty` / `ttl_ms` /
     /// `layout` for EVERY bucket, and the single-write path called it on every write. Each bucket
-    /// costs `O(its pages)`, so the sweep is `O(total pages)` per write and ingestion is quadratic
+    /// costs `O(its blocks)`, so the sweep is `O(total blocks)` per write and ingestion is quadratic
     /// in the corpus. Note that the routing-slot range does not soften this: fewer slots means
     /// fewer, larger buckets and the same total block count.
     ///
@@ -258,6 +272,22 @@ pub(super) struct ShardState {
     /// being read as a whole one.
     #[serde(skip)]
     pub(super) live_objects_with_logical_size: u64,
+    /// HOW MANY ITEM RECORDS THE DURABLE FORM HOLDS, superseded ones included.
+    ///
+    /// The numerator of an amplification figure counted in ITEMS rather than bytes, and the
+    /// reason it exists is that our byte-based `space_amplification_ppm` cannot leave 1.000x:
+    /// its denominator is slab-granular and blind at both ends, so a true 5.0x publishes as
+    /// 1.000x. A count has no such floor -- it does not round to a slab and cannot be blind at
+    /// an end -- so the same question asked of counts gets an answer that moves.
+    ///
+    /// RISES ON EVERY WRITE, INCLUDING AN OVERWRITE, because an overwrite leaves the record it
+    /// superseded in the durable form until a dump rewrites it. A dump re-serializes from the
+    /// live set, so `mark_items_dumped` sets this back to the live count and the ratio returns
+    /// to exactly 1.0 -- which is what makes a fixed bound a TRIGGER rather than a figure that
+    /// climbs with uptime, the same distinction that keeps `lifetime_write_amplification_ppm`
+    /// ungateable while the windowed one is gateable.
+    #[serde(skip)]
+    pub(super) durable_items: u64,
     // THE EXPIRY LEDGER IS A DOMAIN OF `u64_ledgers` NOW, behind `expires_at_ms()` and
     // `expires_at_ms_mut()`. It is a `u64` per object key, which is what the other two
     // domains are, so the merge adds a domain key and no union. The deadline-ORDERED
@@ -286,12 +316,14 @@ pub(super) struct ShardState {
     /// `expires_at_ms` above: the ordering here is the whole point of this map and is untouched,
     /// but the characters it orders are the ones that map already holds.
     pub(super) expiry_by_deadline: BTreeMap<(u64, Arc<str>), ()>,
+    /// Last inspected deadlines for the bounded hot and cold maintenance scans.
+    #[serde(skip)]
+    pub(super) expiry_scan_positions: [Option<(u64, Arc<str>)>; 2],
     // ONE FIELD FOR BOTH ADDRESS MAPS NOW, keyed by `AddressMap`, behind `strings()` /
     // `_mut()` and `context_nodes()` / `_mut()`. `default`, because an index written before
     // this merge carries `strings` and no `address_maps` and must still DECODE -- the stamp
-    // is what refuses it, and a decode error would hide that, which is the defect
-    // `an_ungated_store_is_refused_before_it_is_served` caught when `counter_series` shipped
-    // without one.
+    // is what refuses it, and a decode error would hide that, as it did when `counter_series`
+    // shipped without one.
     // ONE FIELD FOR EVERY DOMAIN-KEYED SIDE TABLE, keyed by `SideTable`, behind the same four
     // doors as before. THE VARIANT WRAPS THE TABLE, NOT THE ENTRY, so no key pays a byte: the tag
     // is paid once per domain, four times in total, and every inner map keeps its exact type.
@@ -305,55 +337,6 @@ pub(super) struct ShardState {
     // instead of split across two.
     #[serde(default, with = "side_table_serde")]
     pub(super) side_tables: HashMap<SideTable, SideTableData>,
-    // DURABLE, AND THIS LINE SAID IT WAS NOT. It read "Rebuildable from the durable bucket/block
-    // index on load; do not duplicate in checkpoints", which was true while this field was
-    // `skip_serializing` and the element name on a page-index entry was the durable spelling of a
-    // hash field. The entry has no element-name field now, so nothing could rebuild this map from
-    // the index: `hashes` carries `#[serde(default)]` below, as `sets`, `zsets` and `lists` do, and
-    // the four resident maps ARE the authority rather than a derived view of one.
-    //
-    // THE INNER CONTAINER IS A SORTED VECTOR, NOT A TABLE AND NOT A B-TREE, and it is the only one
-    // of the eighteen nested model maps that is either. Measured on the counting allocator, a hash
-    // of ONE field -- which is every context node in a store, because `write_context_node` files
-    // its block under the single constant `CONTEXT_NODE_FIELD` -- cost 272 chunk bytes as a table
-    // and 560 as a `BTreeMap`, against 64 as an exact-sized vector. Matching the seventeen ordered
-    // siblings was measured and LOST, by more than 2x at the occupancy that is 100% of the product
-    // write path. See `engine::hash_field_map` for the trade and
-    // `engine::tests::model_map_container_cost` for the numbers.
-    //
-    // The wire shape is unchanged: `HashFieldMap` serializes to and from the same MAP the
-    // `HashMap` did, so an index written before this field became `skip_serializing` still decodes.
-    //
-    // AND THE WRAPPER AROUND IT MOVES NO BYTES EITHER. `RecordedHashContainer` is
-    // `#[serde(transparent)]` over exactly one field, `HashMap<String, HashFieldMap>` -- the type
-    // this field had -- so the derived impls forward verbatim and no snapshot, manifest or
-    // index-log encoding changes by a byte. `SHARD_INDEX_FORMAT_VERSION` does not move for it, and
-    // `engine::tests::recorded_hash_container_invariant` holds the two encodings equal against the
-    // bare map with a control that detects a planted difference.
-    //
-    // WHAT THE WRAPPER IS FOR IS NOT FOOTPRINT. It owns the map together with the durable record of
-    // its mutations: the inner map is private to the container's module, so the only way to change
-    // membership is to pass a value that could not have been constructed without the record already
-    // being emitted. A writer that mutates this map without recording does not compile. The five
-    // paths that legitimately mutate WITHOUT a record -- the reconcile, the delta fold, two replay
-    // arms and the compactor's address rewrite -- are named methods there, each with its reason,
-    // and that set is closed. See `engine::recorded_hash_container`.
-    #[serde(default)]
-    pub(super) hashes: super::recorded_map::RecordedMap<super::recorded_map::HashKind>,
-    // THE WIRE IS UNCHANGED AND THE `with =` MOVED RATHER THAN WENT. `RecordedSetContainer` owns
-    // this map together with the durable record of its mutations -- the inner map is private, so the
-    // only way to change membership is to pass a value that could not exist unless the record was
-    // already emitted, and a writer that mutates without recording does not compile. Its
-    // `Serialize`/`Deserialize` impls CALL `set_index_serde`, the same functions this field named,
-    // so no snapshot, manifest or index-log encoding moves a byte and
-    // `SHARD_INDEX_FORMAT_VERSION` does not change for it.
-    //
-    // The four paths that legitimately mutate WITHOUT a record -- the reconcile, the delta fold,
-    // the replay removal and the compactor's address rewrite -- are named methods there, each with
-    // its reason, and that set is closed. FOUR and not hash's five: recovery's `set` arm re-files
-    // its block, so unlike hash's `context_node` arm it needs no replay-install exception.
-    #[serde(default)]
-    pub(super) sets: super::recorded_map::RecordedMap<super::recorded_map::SetKind>,
     /// Windowed seen-sets backing idempotency keys: member -> when it was last seen, plus
     /// the same entries time-ordered so expiry pops from the front in bounded steps. Like the
     /// buckets, no blocks back this state -- it persists with the shard index snapshot, and a
@@ -369,77 +352,11 @@ pub(super) struct ShardState {
     /// tenants on stale counts.
     #[serde(default)]
     pub(super) buckets: HashMap<ModelKey, (f64, u64)>,
-    /// Sorted sets: member -> (total-order score bits, element block). The score-ordered view
-    /// is derived per query -- V1 accepts the per-range sort; the upgrade path is a second
-    /// in-memory map rebuilt at load, never a second persisted structure (the index component
-    /// already encodes score-then-member, so recovery has the order for free).
-    // THE WIRE IS UNCHANGED AND THE `with =` MOVED RATHER THAN WENT: `ZSetKind` names
-    // `zset_index_serde` as its codec, which is a REQUIRED associated function with no default --
-    // so this kind cannot inherit the wrong encoding, which is the defect a blanket impl produced
-    // for `sets` and which three reload tests caught.
-    #[serde(default)]
-    pub(super) zsets: super::recorded_map::RecordedMap<super::recorded_map::ZSetKind>,
-    /// Redis-style lists: element blocks keyed by a signed sequence -- left pushes walk the
-    /// low end down, right pushes walk the high end up, so both ends are O(log n) and the
-    /// BTree's order IS the list's order.
-    // A PLAIN MAP, STATED RATHER THAN INHERITED. An `i64` key has a string form a JSON object can
-    // carry, so this kind never needed the codec `sets` and `zsets` do -- and `ListKind` says so
-    // explicitly instead of defaulting to it.
-    #[serde(default)]
-    pub(super) lists: super::recorded_map::RecordedMap<super::recorded_map::ListKind>,
-    // THE COUNTER SERIES ARE DOMAINS OF `side_tables` NOW, behind `control_state()` /
-    // `_mut()` and `feature_values()` / `_mut()` exactly as before. Their stored spellings
-    // -- "control_state" and "feature_values" -- are unchanged; only the object they sit
-    // under is.
-    /// Counter-series blocks, one per control-state object key.
-    ///
-    /// THE VALUE IS A RECORD RATHER THAN A BARE ADDRESS, and this is the first map to hold one.
-    /// A live object was costing several key-addressed structures, each paying its own node AND
-    /// its own copy of the key's characters; the record is the single row those collapse into. It
-    /// carries the address this map always held, plus a deadline slot, state bits and a model id
-    /// that are PRESENT AND UNUSED here -- so the width goes live with no behaviour change, and
-    /// the deadline merge that fills them is a separate change with its own evidence.
-    ///
-    /// READ IT THROUGH `address()`, WRITE IT THROUGH `set_address()`. The second matters: writing
-    /// back by building a fresh record drops the unused slots silently, and would not fail while
-    /// they are unused. See `ObjectRecord::set_address`.
-    ///
-    /// A STORED-FORMAT CHANGE, which is why the format stamp moves with it. An index written
-    /// before this carries a bare address here and is refused by the stamp check rather than
-    /// decoded into the wrong shape; the refusal falls back to replay, and the reconcile rebuilds
-    /// this map from the bucket index.
-    /// THE CONSOLIDATED MAP: one durable structure, keyed kind then object key.
-    ///
-    /// Two levels and not a flat `(kind, key)` map, because a key may hold DIFFERENT KINDS AT
-    /// ONCE. That is measured, not assumed: a string and a hash under the same key both answer
-    /// ok and both read back their own bytes, in either write order. A flat map keyed by the
-    /// object key alone would collide them, and the collision is reachable by any client through
-    /// the public surface. Two levels also keep a per-kind walk at exactly today's cost -- one
-    /// lookup, then iterate the kind -- where a flat map would make every such walk scan every
-    /// kind.
-    ///
-    /// A `BTreeMap` OUTSIDE, FOR ITS ORDER AND NOT ITS SPEED. Seventeen entries at most, so the
-    /// container's lookup cost is irrelevant and the temptation is to reach for a `HashMap`. The
-    /// order is the point: the dump manifest feeds its digest from an iteration key by key and
-    /// recomputes it on restore, so an unordered outer map makes that digest depend on hash
-    /// iteration order and silently invalidates every manifest written before the change. See the
-    /// test that pins it, which is the first thing in the tree asserting that digest is
-    /// order-sensitive at all.
-    ///
-    /// ONE RECORD PER KEY, AND THE COMPILER IS WHAT HOLDS THAT -- see #2165. A per-element
-    /// tenant needs `ObjectSlot`'s owned element array, which has no stored form, so the
-    /// only door that fills it demands a tenancy witness whose durable arm is an uninhabited
-    /// type and cannot be spelled: see [`super::object_record::OwnedElementTenancy`], which
-    /// carries the reasoning and the condition for deleting it.
-    #[serde(default)]
-    pub(super) objects: std::collections::BTreeMap<
-        super::storage_bucket_internals::StoredModelKind,
-        HashMap<ModelKey, super::object_record::ObjectSlot>,
-    >,
 
-    /// WHERE A MULTI-PAGE OBJECT'S PAGES LIVE, so they hang off the object's own record.
+
+    /// WHERE A MULTI-BLOCK OBJECT'S BLOCKS LIVE, so they hang off the object's own record.
     ///
-    /// A record keeps ONE address word that is either a page address or a handle
+    /// A record keeps ONE address word that is either a block address or a handle
     /// (`BlockAddress::One` / `BlockAddress::Many`). This is what the handle half points into. Until
     /// it existed, a handle was only a number: every production mention of `BlockAddress::Many`,
     /// `Deadline::PerElement` and `RecordFlags::ADDRESS_IS_POINTER` sat inside `object_record.rs`
@@ -461,18 +378,18 @@ pub(super) struct ShardState {
     ///
     /// THE CONDITION ON THE FIRST WRITER, which is the part that will not be obvious later: the
     /// first path that files a layout here MUST bring a wire form with it, because at that moment
-    /// this field becomes the only copy of where those pages are and a reload would drop them.
+    /// this field becomes the only copy of where those blocks are and a reload would drop them.
     /// That is the same trap `ObjectSlot`'s owned element array is held back by -- see #2165 -- and
     /// the reason it is written here is that the emptiness argument above stops being true the
     /// instant a writer lands, silently.
     // Serialized, not skipped. Its own doc above says this field becomes the only
-    // copy of where a record's pages are and that a reload would drop them, and the
+    // copy of where a record's blocks are and that a reload would drop them, and the
     // scan meant to catch exactly that could not see it: the scan looks for the long
     // form of the skip attribute, and the short form contains none of that text. The
     // inner types already derive Serialize, so carrying it costs only a `default` so
     // that dumps written before this still decode.
     #[serde(default)]
-    #[serde(rename = "object_block_layouts", alias = "object_page_layouts")]
+    #[serde(rename = "object_block_layouts")]
     pub(super) object_block_layouts: super::object_record::BlockLayoutStore,
     /// Per `(key, bucket)` distinct-count state, in whichever representation the bucket holds.
     ///
@@ -522,10 +439,27 @@ pub(super) struct ShardState {
     // control_state_changes/fol sub-stores already do. Serde-skipped; set on every execute.
     #[serde(skip)]
     pub(super) control_coalesce_persist: bool,
+    // Transient per-execute hint: retained points per counter series, from
+    // Config::control_state_max_size(). Serde-skipped and set on EVERY execute, which is what
+    // makes it replay-correct: the WAL replay loop installs the config effective at each
+    // record's frontier before executing it, so a replayed increment trims with the cap that was
+    // in force when it was first written -- no resurrection, no over-trim. 0 means unbounded.
+    #[serde(skip)]
+    pub(super) control_state_max_size: usize,
     // Transient per-execute hint: gate for converting oversized exact distinct sets to HLL
     // sketches on the CHANGE write path. Serde-skipped; set on every execute.
     #[serde(skip)]
     pub(super) control_distinct_sketch: bool,
+    // Transient per-execute hint: gate for answering a set listing from the durable member
+    // map rather than by folding every block of the object. Serde-skipped; set on every
+    // execute.
+    #[serde(skip)]
+    pub(super) set_listing_from_map: bool,
+    // Transient per-execute hint: the age cut for feature series, from
+    // Config::feature_max_age_ms(). Serde-skipped and set on EVERY execute, which is what makes it
+    // replay-correct, as for the retained-points cap above. 0 means no age cut.
+    #[serde(skip)]
+    pub(super) feature_max_age_ms: u64,
     // THE LEGACY COMPATIBILITY FIELD IS GONE, and the condition its own doc set is what
     // retired it: no door can deliver a top-level `context_events` key any more. Pre-stamp
     // images are refused on every one of `decode_index_bytes`'s callers, and images at stamp
@@ -678,6 +612,16 @@ pub(super) struct ShardState {
     /// replay); a missing index file replays the whole retained WAL onto empty state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) applied_wal_sequence: Option<u64>,
+    /// The file-backed source and remote sequence already installed in this local image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) file_restore_frontier: Option<(String, u64)>,
+    /// Relocation prefix folded into this image; not a WAL or load replay cursor.
+    #[serde(default)]
+    pub(super) captured_relocation_sequence: u64,
+    /// Replay must restore a publishable checkpoint boundary. An unapplied WAL
+    /// prefix or a required expiry delta that failed admission can invalidate it.
+    #[serde(skip)]
+    pub(super) wal_apply_discontinuous: bool,
     /// Per-bucket LRU recency: wall-clock ms of the last read/write that touched the
     /// bucket. In-memory and ephemeral (serde-skipped, like context_dirty_index); on
     /// restart every bucket resets to 0 (== never touched == evicted first), which
@@ -687,6 +631,8 @@ pub(super) struct ShardState {
     pub(super) bucket_recency: HashMap<u32, u64>,
     #[serde(skip)]
     pub(super) dirty_objects: DirtyObjectIndex,
+    #[serde(skip)]
+    pub(super) blockless_owners: BTreeMap<u32, BTreeSet<ModelKey>>,
     /// Deleted keys still owed before this shard's next whole-index served checkpoint, counted
     /// DOWN: zero means the next logged-deletion round is DUE.
     ///
@@ -713,7 +659,7 @@ pub(super) struct ShardState {
     /// Published keys still owed before this shard's next whole-index served checkpoint, counted
     /// DOWN: zero means the next visibility publish is DUE.
     ///
-    /// `publish_shard_index_snapshot_for_keys` republished the pages of the keys it was named and
+    /// `publish_shard_index_snapshot_for_keys` republished the blocks of the keys it was named and
     /// then re-encoded and rewrote the whole base index, at a cost set by the size of the STORE
     /// rather than the size of the publish
     /// (`what_one_visibility_publish_writes_grows_with_the_store_not_the_publish`: holding the
@@ -833,11 +779,59 @@ pub(super) struct ShardState {
 }
 
 impl ShardState {
+    /// Copy the state needed to publish a bucket dump under the shard guard.
+    /// The expiry scheduler's deadline tree is rebuilt from the persisted TTL ledger.
+    /// Bucket reconstruction, dump reports and encoding use that ledger.
+    pub(super) fn clone_for_bucket_dump(&self) -> Self {
+        Self {
+            index_format_version: self.index_format_version,
+            wal_resident_blocks: self.wal_resident_blocks.clone(),
+            buckets_pending_flag_refresh: self.buckets_pending_flag_refresh.clone(),
+            live_user_bytes: self.live_user_bytes,
+            live_objects_with_logical_size: self.live_objects_with_logical_size,
+            durable_items: self.durable_items,
+            expiry_by_deadline: BTreeMap::new(),
+            expiry_scan_positions: [None, None],
+            side_tables: self.side_tables.clone(),
+            seen: self.seen.clone(),
+            buckets: self.buckets.clone(),
+            object_block_layouts: self.object_block_layouts.clone(),
+            control_state_changes: self.control_state_changes.clone(),
+            control_state_selection: self.control_state_selection.clone(),
+            rollups: self.rollups.clone(),
+            control_coalesce_persist: self.control_coalesce_persist,
+            control_state_max_size: self.control_state_max_size,
+            control_distinct_sketch: self.control_distinct_sketch,
+            set_listing_from_map: self.set_listing_from_map,
+            feature_max_age_ms: self.feature_max_age_ms,
+            context_event_timeline: self.context_event_timeline.clone(),
+            context_dirty_index: self.context_dirty_index.clone(),
+            bucket_index: self.bucket_index.clone(),
+            applied_wal_sequence: self.applied_wal_sequence,
+            file_restore_frontier: self.file_restore_frontier.clone(),
+            captured_relocation_sequence: self.captured_relocation_sequence,
+            wal_apply_discontinuous: self.wal_apply_discontinuous,
+            bucket_recency: self.bucket_recency.clone(),
+            dirty_objects: self.dirty_objects.clone(),
+            blockless_owners: self.blockless_owners.clone(),
+            index_flush_countdown: self.index_flush_countdown,
+            publish_index_flush_countdown: self.publish_index_flush_countdown,
+            promote_scan_done: self.promote_scan_done,
+            evict_sampler: self.evict_sampler.clone(),
+            routing_range_start: self.routing_range_start,
+            routing_range_end: self.routing_range_end,
+            routing_range_known: self.routing_range_known,
+            shard_id: self.shard_id,
+            shard_id_known: self.shard_id_known,
+        }
+    }
+
     /// Record the range this shard is loaded on. Called once, by `install_shard_state`.
     pub(super) fn set_routing_range(&mut self, start_routing_bucket: u32, end_routing_bucket: u32) {
         self.routing_range_start = start_routing_bucket;
         self.routing_range_end = end_routing_bucket;
         self.routing_range_known = true;
+        super::storage_bucket_internals::rebuild_live_blockless_owners(self);
     }
 
     /// The range to file an unrouted block under.
@@ -876,12 +870,12 @@ impl ShardState {
 
 // BOTH DIRECTIONS ARE HAND-WRITTEN NOW, AND THE DECODER IS WHY THE ATTRIBUTES ARE GONE.
 //
-// The encoder has to be hand-written because the page index needs a SIBLING FIELD of this
+// The encoder has to be hand-written because the block index needs a SIBLING FIELD of this
 // struct in scope -- serde hands a `Serialize` impl no context, so a bucket's encoder can see
 // nothing but the bucket, and the blanket map impl between them is where the chain breaks.
 //
-// THE DECODER NEEDS THE SAME THING IN THE OTHER DIRECTION. A page's identity arrives inside the
-// page index, and `object_block_lookup` -- a sibling field of this struct -- is keyed by it.
+// THE DECODER NEEDS THE SAME THING IN THE OTHER DIRECTION. A block's identity arrives inside the
+// block index, and `object_block_lookup` -- a sibling field of this struct -- is keyed by it.
 // Rebuilding that lookup after the load by walking the decoded entries is what this replaces, and
 // that walk reads the identity off each entry, which is the one place it is about to stop being.
 //
@@ -896,6 +890,83 @@ impl ShardState {
 #[derive(Debug, Clone)]
 pub(super) struct CoreIndex {
     pub(super) bucket_map: BucketMap,
+    /// # IT IS HELD HERE, AND NOT ONE LEVEL UP ON `ShardState`, BECAUSE THE ENCODER MUST REACH IT
+    ///
+    /// Each object's `BlockRefs` live in its `ObjectSlot` now, and
+    /// [`BlockKeysByPosition::from_parts`] composes every live block's WRITTEN KEY from them.
+    /// `serialize_block_index` returns `Err` for a block with no identity beside it, so an encoder
+    /// that cannot reach this map does not write a bad index -- it stops the shard dumping. While
+    /// this sat on `ShardState` it was a SIBLING of `bucket_index`, and `BucketNodeAt` states why
+    /// that cannot be bridged: no derive and no `serialize_with` can pass a sibling down, because
+    /// both see one field at a time. Moving the map is what makes the fold expressible at all.
+    ///
+    /// AND IT FIXES THE MUTATION SURFACE FOR FREE. `fold_delta_block_items` files blocks through a
+    /// bare `&mut CoreIndex` and has no shard to reach for; with the map here, every door that
+    /// files or drops a ref keeps the borrow it already had.
+    ///
+    /// NO KIND GETS A CARRIER ROW HERE, which is the other half of why the fold is not one
+    /// structure. The four kinds with no row of their own keep their refs in
+    /// [`ObjectBlockLookup`]; a row that existed only to hold refs would change what this map
+    /// CONTAINS, and the dump manifest feeds its digest from an iteration of it key by key -- so a
+    /// phantom row silently invalidates every manifest written before it.
+    ///
+    /// ON THE WIRE UNDER `slot_index` AND NO LONGER AT THE TOP LEVEL, WHICH IS WHAT THE STAMP STEP
+    /// PAYS FOR. The key spelling and every byte of the value are unchanged; only the parent map
+    /// differs. An index written before the step carries `objects` at the top level, where this
+    /// decoder cannot see it, and is refused by `persistence`'s `<` comparison rather than decoded
+    /// into a shard holding no objects at all -- the refusal falls back to WAL replay.
+    ///
+    /// THE DOC BELOW IS THE ONE THIS FIELD CARRIED ON `ShardState`, moved with the declaration
+    /// rather than retyped, so the reasoning for the SHAPE cannot drift from the shape.
+    ///
+    // THE COUNTER SERIES ARE DOMAINS OF `side_tables` NOW, behind `control_state()` /
+    // `_mut()` and `feature_values()` / `_mut()` exactly as before. Their stored spellings
+    // -- "control_state" and "feature_values" -- are unchanged; only the object they sit
+    // under is.
+    /// Counter-series blocks, one per control-state object key.
+    ///
+    /// THE VALUE IS A RECORD RATHER THAN A BARE ADDRESS, and this is the first map to hold one.
+    /// A live object was costing several key-addressed structures, each paying its own node AND
+    /// its own copy of the key's characters; the record is the single row those collapse into. It
+    /// carries the address this map always held, plus a deadline slot, state bits and a model id
+    /// that are PRESENT AND UNUSED here -- so the width goes live with no behaviour change, and
+    /// the deadline merge that fills them is a separate change with its own evidence.
+    ///
+    /// READ IT THROUGH `address()`, WRITE IT THROUGH `set_address()`. The second matters: writing
+    /// back by building a fresh record drops the unused slots silently, and would not fail while
+    /// they are unused. See `ObjectRecord::set_address`.
+    ///
+    /// A STORED-FORMAT CHANGE, which is why the format stamp moves with it. An index written
+    /// before this carries a bare address here and is refused by the stamp check rather than
+    /// decoded into the wrong shape; the refusal falls back to replay, and the reconcile rebuilds
+    /// this map from the bucket index.
+    /// THE CONSOLIDATED MAP: one durable structure, keyed kind then object key.
+    ///
+    /// Two levels and not a flat `(kind, key)` map, because a key may hold DIFFERENT KINDS AT
+    /// ONCE. That is measured, not assumed: a string and a hash under the same key both answer
+    /// ok and both read back their own bytes, in either write order. A flat map keyed by the
+    /// object key alone would collide them, and the collision is reachable by any client through
+    /// the public surface. Two levels also keep a per-kind walk at exactly today's cost -- one
+    /// lookup, then iterate the kind -- where a flat map would make every such walk scan every
+    /// kind.
+    ///
+    /// A `BTreeMap` OUTSIDE, FOR ITS ORDER AND NOT ITS SPEED. Seventeen entries at most, so the
+    /// container's lookup cost is irrelevant and the temptation is to reach for a `HashMap`. The
+    /// order is the point: the dump manifest feeds its digest from an iteration key by key and
+    /// recomputes it on restore, so an unordered outer map makes that digest depend on hash
+    /// iteration order and silently invalidates every manifest written before the change. See the
+    /// test that pins it, which is the first thing in the tree asserting that digest is
+    /// order-sensitive at all.
+    ///
+    /// ONE RECORD PER KEY, AND THE COMPILER IS WHAT HOLDS THAT -- see #2165. A per-element
+    /// tenant needs `ObjectSlot`'s owned element array, which has no stored form, so the
+    /// only door that fills it demands a tenancy witness whose durable arm is an uninhabited
+    /// type and cannot be spelled: see [`super::object_record::OwnedElementTenancy`], which
+    /// carries the reasoning and the condition for deleting it.
+    pub(super) objects: BTreeMap<
+        super::storage_bucket_internals::StoredModelKind,
+        HashMap<ModelKey, super::object_record::ObjectSlot>,
+    >,
     /// Per-slab live block refs and live bytes, maintained by every mutation of the map above.
     ///
     /// HERE, and not one level up on `ShardState`, for two reasons. `fold_delta_block_items` files
@@ -918,7 +989,7 @@ pub(super) struct CoreIndex {
     ///
     /// DECODED IF PRESENT AND NEVER WRITTEN, which is what `#[serde(default, skip_serializing)]`
     /// said and what the decoder below still does: it takes a stored value when a store carries
-    /// one, defaults when it does not, and files each decoded page on top of whatever it started
+    /// one, defaults when it does not, and files each decoded block on top of whatever it started
     /// from.
     pub(super) object_block_lookup: ObjectBlockLookup,
     /// One shared copy of each block kind, so a block holds a pointer rather than its own string.
@@ -928,9 +999,9 @@ pub(super) struct CoreIndex {
     /// for those same 2700 blocks, which is why it is not interned here: sharing something that is
     /// nearly unique saves nothing.
     ///
-    /// COMPONENT names share it, and that used to destroy it. The cap exists so that being
+    /// ELEMENT NAMES share it, and that used to destroy it. The cap exists so that being
     /// bounded is a property of this code rather than a promise about every future caller -- but
-    /// components are one per field, member or element of a container, so the FIRST container key
+    /// element names are one per field, member or element of a container, so the FIRST container key
     /// written fills the cap, and after that the pool took nothing new. Including the kinds of
     /// every container written afterwards, which then allocated their own copy of a
     /// four-character string once per block. Measured over a container store of 40,000 blocks in
@@ -939,18 +1010,18 @@ pub(super) struct CoreIndex {
     ///
     /// ONE POOL, TWO CEILINGS, and no second `HashSet`: a set of its own is 48 bytes on a
     /// structure there is one of per shard, and `shard_carried_range` holds `ShardState` at 1,888
-    /// for exactly that reason. Components may fill the pool to `KIND_POOL_CAP`; kinds may use
-    /// `KIND_RESERVE` slots beyond it, which no component can reach. The pool is still bounded,
-    /// by the sum, and a component can no longer crowd out a kind.
+    /// for exactly that reason. Element names may fill the pool to `KIND_POOL_CAP`; kinds may use
+    /// `KIND_RESERVE` slots beyond it, which no element name can reach. The pool is still bounded,
+    /// by the sum, and an element name can no longer crowd out a kind.
     ///
     /// Owned by the index rather than a global, so the write path interns through the `&mut` it
     /// already holds and no lock appears on it. Not serialized -- it is a sharing detail, not part
     /// of the index, and the decoder below names no arm for it.
     pub(super) kind_pool: std::collections::HashSet<Arc<str>>,
-    /// Running total of block refs across `object_component_lookup`, or `None` when not known.
+    /// Running total of block refs across `object_element_name_lookup`, or `None` when not known.
     ///
     /// The stats path reports this number, and computing it as
-    /// `object_component_lookup.values().map(BTreeSet::len).sum()` walks every object in the
+    /// `object_element_name_lookup.values().map(BTreeSet::len).sum()` walks every object in the
     /// shard. That runs on a TIMER -- the server heartbeat, every 3s by default -- while holding
     /// the shard read lock that writers need, so its cost grows with the store and lands on the
     /// write path as lock contention. Measured on a 200k-record ingest in five equal phases: with
@@ -963,10 +1034,10 @@ pub(super) struct CoreIndex {
     /// so a missing value costs time rather than correctness.
     ///
     /// ESTABLISHED BY THE DECODE NOW, where it used to be established by the rebuild that followed
-    /// one. The decoder sets it to zero before it files a single page and lets each filing count,
+    /// one. The decoder sets it to zero before it files a single block and lets each filing count,
     /// which is the same bargain `rebuild_object_block_lookup` makes -- a count that starts at
     /// "unknown" cannot be incremented into a right answer.
-    pub(super) object_component_block_refs: Option<usize>,
+    pub(super) object_element_name_block_refs: Option<usize>,
     /// Buckets whose block list has been released: present in `bucket_map`, `in_memory: false`,
     /// `block_index` empty, reloadable from the model maps on demand.
     ///
@@ -984,11 +1055,94 @@ pub(super) struct CoreIndex {
     ///
     /// Not serialized in either direction; the decoder below names no arm for it.
     pub(super) released_buckets: BTreeSet<u32>,
+    /// Per bucket, the objects that hold a block ref in it. See `bucket_owners`.
+    ///
+    /// Derived and not persisted, built when a shard is installed, kept current by the one door that
+    /// files a ref, and OPTIONAL: while absent every caller names a bucket's blocks by walking the
+    /// shard. It is what makes naming one bucket's blocks cost the bucket and not the shard.
+    pub(super) bucket_owners: super::bucket_owners::OwnersCell,
+    // ---- THE FOUR CONTAINER MODEL MAPS, MOVED IN FROM `ShardState`'s TOP LEVEL. ----
+    //
+    // WHY THEY ARE HERE AND NOT THERE, which is the same reason `objects` moved in: the
+    // index's encoder composes every block's stored key from the block-to-object INVERSION,
+    // and `serialize_block_index` refuses a block it cannot name. `impl Serialize for
+    // CoreIndex` has only `&self`, and no derive or `serialize_with` can pass a sibling
+    // down -- `BucketNodeAt` says so in its own words. So a map that holds any block's refs
+    // MUST be reachable from the index, or the index becomes unwritable the moment a ref
+    // lives only in that map.
+    //
+    // That is what `SHARD_INDEX_FORMAT_VERSION` 31 pays for: same key spellings, same value
+    // bytes, four different parent maps. An index written at 30 carries these at the top
+    // level where this decoder cannot see them, and the stamp refuses it rather than
+    // decoding into a shard holding no containers.
+    // DURABLE, AND THIS LINE SAID IT WAS NOT. It read "Rebuildable from the durable bucket/block
+    // index on load; do not duplicate in checkpoints", which was true while this field was
+    // `skip_serializing` and the element name on a page-index entry was the durable spelling of a
+    // hash field. The entry has no element-name field now, so nothing could rebuild this map from
+    // the index: `hashes` carries `#[serde(default)]` below, as `sets`, `zsets` and `lists` do, and
+    // the four resident maps ARE the authority rather than a derived view of one.
+    //
+    // THE INNER CONTAINER IS A SORTED VECTOR, NOT A TABLE AND NOT A B-TREE, and it is the only one
+    // of the eighteen nested model maps that is either. Measured on the counting allocator, a hash
+    // of ONE field -- which is every context node in a store, because `write_context_node` files
+    // its block under the single constant `CONTEXT_NODE_FIELD` -- cost 272 chunk bytes as a table
+    // and 560 as a `BTreeMap`, against 64 as an exact-sized vector. Matching the seventeen ordered
+    // siblings was measured and LOST, by more than 2x at the occupancy that is 100% of the product
+    // write path. See `engine::hash_field_map` for the trade and
+    // `engine::tests::model_map_container_cost` for the numbers.
+    //
+    // The wire shape is unchanged: `HashFieldMap` serializes to and from the same MAP the
+    // `HashMap` did, so an index written before this field became `skip_serializing` still decodes.
+    //
+    // AND THE WRAPPER AROUND IT MOVES NO BYTES EITHER. `RecordedHashContainer` is
+    // `#[serde(transparent)]` over exactly one field, `HashMap<String, HashFieldMap>` -- the type
+    // this field had -- so the derived impls forward verbatim and no snapshot, manifest or
+    // index-log encoding changes by a byte. `SHARD_INDEX_FORMAT_VERSION` does not move for it, and
+    // `engine::tests::recorded_hash_container_invariant` holds the two encodings equal against the
+    // bare map with a control that detects a planted difference.
+    //
+    // WHAT THE WRAPPER IS FOR IS NOT FOOTPRINT. It owns the map together with the durable record of
+    // its mutations: the inner map is private to the container's module, so the only way to change
+    // membership is to pass a value that could not have been constructed without the record already
+    // being emitted. A writer that mutates this map without recording does not compile. The five
+    // paths that legitimately mutate WITHOUT a record -- the reconcile, the delta fold, two replay
+    // arms and the compactor's address rewrite -- are named methods there, each with its reason,
+    // and that set is closed. See `engine::recorded_hash_container`.
+    pub(super) hashes: super::recorded_map::RecordedMap<super::recorded_map::HashKind>,
+    // THE WIRE IS UNCHANGED AND THE `with =` MOVED RATHER THAN WENT. `RecordedSetContainer` owns
+    // this map together with the durable record of its mutations -- the inner map is private, so the
+    // only way to change membership is to pass a value that could not exist unless the record was
+    // already emitted, and a writer that mutates without recording does not compile. Its
+    // `Serialize`/`Deserialize` impls CALL `set_index_serde`, the same functions this field named,
+    // so no snapshot, manifest or index-log encoding moves a byte and
+    // `SHARD_INDEX_FORMAT_VERSION` does not change for it.
+    //
+    // The four paths that legitimately mutate WITHOUT a record -- the reconcile, the delta fold,
+    // the replay removal and the compactor's address rewrite -- are named methods there, each with
+    // its reason, and that set is closed. FOUR and not hash's five: recovery's `set` arm re-files
+    // its block, so unlike hash's `context_node` arm it needs no replay-install exception.
+    pub(super) sets: super::recorded_map::RecordedMap<super::recorded_map::SetKind>,
+    /// Sorted sets: member -> (total-order score bits, element block). The score-ordered view
+    /// is derived per query -- V1 accepts the per-range sort; the upgrade path is a second
+    /// in-memory map rebuilt at load, never a second persisted structure (the index element name
+    /// already encodes score-then-member, so recovery has the order for free).
+    // THE WIRE IS UNCHANGED AND THE `with =` MOVED RATHER THAN WENT: `ZSetKind` names
+    // `zset_index_serde` as its codec, which is a REQUIRED associated function with no default --
+    // so this kind cannot inherit the wrong encoding, which is the defect a blanket impl produced
+    // for `sets` and which three reload tests caught.
+    pub(super) zsets: super::recorded_map::RecordedMap<super::recorded_map::ZSetKind>,
+    /// Redis-style lists: element blocks keyed by a signed sequence -- left pushes walk the
+    /// low end down, right pushes walk the high end up, so both ends are O(log n) and the
+    /// BTree's order IS the list's order.
+    // A PLAIN MAP, STATED RATHER THAN INHERITED. An `i64` key has a string form a JSON object can
+    // carry, so this kind never needed the codec `sets` and `zsets` do -- and `ListKind` says so
+    // explicitly instead of defaulting to it.
+    pub(super) lists: super::recorded_map::RecordedMap<super::recorded_map::ListKind>,
 }
 
 /// HAND-WRITTEN FOR ONE FIELD, AND BECAUSE A LIST OF CONSTRUCTION SITES COULD NOT BE EXHAUSTIVE.
 ///
-/// `object_component_block_refs` is `Some(0)` from birth rather than `None`. `None` means "nobody
+/// `object_element_name_block_refs` is `Some(0)` from birth rather than `None`. `None` means "nobody
 /// has established this count", and `insert_object_block_lookup` increments only `if let Some`, so
 /// a count left at `None` can never be incremented into a right answer -- it has to START at a
 /// number. The decoder already said exactly that and set zero before its first filing; this makes
@@ -1013,8 +1167,8 @@ pub(super) struct CoreIndex {
 ///
 /// AN EMPTY INDEX'S REF TOTAL IS NOT UNKNOWN, IT IS ZERO, which is the other half of why this is a
 /// correction rather than a convenience. The two production readers test
-/// `object_block_lookup.is_empty() || object_component_block_refs.is_none()` and read either half
-/// as "needs establishing". The FIRST half still answers for an index holding pages its lookup
+/// `object_block_lookup.is_empty() || object_element_name_block_refs.is_none()` and read either half
+/// as "needs establishing". The FIRST half still answers for an index holding blocks its lookup
 /// does not name, so what this removes is only the arm that called a known zero unknown -- and in
 /// exchange, an index that files as it goes now carries a maintained total without a rebuild
 /// having to establish one.
@@ -1027,9 +1181,15 @@ impl Default for CoreIndex {
             bucket_map: BucketMap::default(),
             block_slab_live: BlockSlabLiveIndex::default(),
             object_block_lookup: ObjectBlockLookup::default(),
+            objects: BTreeMap::default(),
+                hashes: super::recorded_map::RecordedMap::default(),
+                sets: super::recorded_map::RecordedMap::default(),
+                zsets: super::recorded_map::RecordedMap::default(),
+                lists: super::recorded_map::RecordedMap::default(),
             kind_pool: std::collections::HashSet::default(),
-            object_component_block_refs: Some(0),
+            object_element_name_block_refs: Some(0),
             released_buckets: BTreeSet::default(),
+            bucket_owners: super::bucket_owners::OwnersCell::default(),
         }
     }
 }
@@ -1043,6 +1203,18 @@ enum CoreIndexField {
     BucketMap,
     /// `object_block_lookup`: decoded if a store carries one, never written.
     ObjectBlockLookup,
+    /// `objects`: the consolidated object map, WRITTEN and read back. It was a top-level key of
+    /// `ShardState` until the refs moved into the slot. An index written before that stamp step
+    /// carries it up there, where this decoder cannot see it, and is refused by the stamp rather
+    /// than decoded into a shard holding no objects.
+    Objects,
+    /// `hashes`, `sets`, `zsets`, `lists`: the four container model maps, which moved in from
+    /// `ShardState`'s top level so the encoder's inversion can be composed from them. Same
+    /// spellings, same value bytes, different parent -- stamp 31.
+    Hashes,
+    Sets,
+    ZSets,
+    Lists,
     /// Everything else, INCLUDING the four fields that are not on the wire at all. Ignored rather
     /// than refused, which is what lets an index written by a newer engine load into an older one.
     Ignore,
@@ -1069,6 +1241,14 @@ impl<'de> Deserialize<'de> for CoreIndexField {
                 Ok(match value {
                     "bucket_map" | "slots" => CoreIndexField::BucketMap,
                     "object_block_lookup" => CoreIndexField::ObjectBlockLookup,
+                    "objects" => CoreIndexField::Objects,
+                    // THE FOUR CONTAINER MODEL MAPS, keyed by the SAME spellings they had at
+                    // `ShardState`'s top level, so the stored bytes of each map are unchanged and
+                    // only their parent moved. That is the whole of what stamp 31 pays for.
+                    "hashes" => CoreIndexField::Hashes,
+                    "sets" => CoreIndexField::Sets,
+                    "zsets" => CoreIndexField::ZSets,
+                    "lists" => CoreIndexField::Lists,
                     _ => CoreIndexField::Ignore,
                 })
             }
@@ -1078,7 +1258,8 @@ impl<'de> Deserialize<'de> for CoreIndexField {
     }
 }
 
-const CORE_INDEX_FIELDS: &[&str] = &["bucket_map", "object_block_lookup"];
+const CORE_INDEX_FIELDS: &[&str] =
+    &["bucket_map", "object_block_lookup", "objects", "hashes", "sets", "zsets", "lists"];
 
 impl<'de> Deserialize<'de> for CoreIndex {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -1102,6 +1283,24 @@ impl<'de> Deserialize<'de> for CoreIndex {
 
                 let mut buckets: Option<BTreeMap<u32, BucketNodeWithBlockKeys>> = None;
                 let mut stored_lookup: Option<ObjectBlockLookup> = None;
+                let mut stored_hashes: Option<
+                    super::recorded_map::RecordedMap<super::recorded_map::HashKind>,
+                > = None;
+                let mut stored_sets: Option<
+                    super::recorded_map::RecordedMap<super::recorded_map::SetKind>,
+                > = None;
+                let mut stored_zsets: Option<
+                    super::recorded_map::RecordedMap<super::recorded_map::ZSetKind>,
+                > = None;
+                let mut stored_lists: Option<
+                    super::recorded_map::RecordedMap<super::recorded_map::ListKind>,
+                > = None;
+                let mut stored_objects: Option<
+                    BTreeMap<
+                        super::storage_bucket_internals::StoredModelKind,
+                        HashMap<ModelKey, super::object_record::ObjectSlot>,
+                    >,
+                > = None;
                 while let Some(key) = map.next_key::<CoreIndexField>()? {
                     match key {
                         CoreIndexField::BucketMap => {
@@ -1119,6 +1318,39 @@ impl<'de> Deserialize<'de> for CoreIndex {
                             }
                             stored_lookup = Some(map.next_value()?);
                         }
+                        CoreIndexField::Objects => {
+                            if stored_objects.is_some() {
+                                return Err(M::Error::duplicate_field("objects"));
+                            }
+                            stored_objects = Some(map.next_value()?);
+                        }
+                        // THE FOUR CONTAINER MAPS. Each refuses a second statement of itself, as every
+                        // other arm here does: a store carrying one key twice is two
+                        // disagreeing statements and must fail loudly rather than pick one.
+                        CoreIndexField::Hashes => {
+                            if stored_hashes.is_some() {
+                                return Err(M::Error::duplicate_field("hashes"));
+                            }
+                            stored_hashes = Some(map.next_value()?);
+                        }
+                        CoreIndexField::Sets => {
+                            if stored_sets.is_some() {
+                                return Err(M::Error::duplicate_field("sets"));
+                            }
+                            stored_sets = Some(map.next_value()?);
+                        }
+                        CoreIndexField::ZSets => {
+                            if stored_zsets.is_some() {
+                                return Err(M::Error::duplicate_field("zsets"));
+                            }
+                            stored_zsets = Some(map.next_value()?);
+                        }
+                        CoreIndexField::Lists => {
+                            if stored_lists.is_some() {
+                                return Err(M::Error::duplicate_field("lists"));
+                            }
+                            stored_lists = Some(map.next_value()?);
+                        }
                         CoreIndexField::Ignore => {
                             map.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -1127,6 +1359,22 @@ impl<'de> Deserialize<'de> for CoreIndex {
 
                 let mut index = CoreIndex {
                     object_block_lookup: stored_lookup.unwrap_or_default(),
+                    // THE SLOTS ARE INSTALLED BEFORE THE BLOCKS ARE FILED, and the order is
+                    // load-bearing rather than tidy: `insert_object_block_lookup` files an
+                    // object's refs INTO its slot for a kind that has rows, and into the lookup
+                    // for a kind that has none. Installed after the filing loop below, every
+                    // decoded block would take the lookup arm and a reload would quietly undo the
+                    // fold -- the figure would regress with every restart and nothing would fail.
+                    objects: stored_objects.unwrap_or_default(),
+                    // THE SAME ORDER ARGUMENT AS `objects` ABOVE, and it is why these four are here
+                    // rather than assigned after the filing loop: `insert_object_block_lookup`
+                    // picks slot-versus-lookup by whether the object HAS A ROW, so a container map
+                    // installed after the loop would leave every decoded container block on the
+                    // lookup arm -- the fold undone by a reload, with nothing failing.
+                    hashes: stored_hashes.unwrap_or_default(),
+                    sets: stored_sets.unwrap_or_default(),
+                    zsets: stored_zsets.unwrap_or_default(),
+                    lists: stored_lists.unwrap_or_default(),
                     ..CoreIndex::default()
                 };
                 // ZERO BEFORE THE FIRST FILING, not after the last. `insert_object_block_lookup`
@@ -1139,12 +1387,12 @@ impl<'de> Deserialize<'de> for CoreIndex {
                 // restatement rather than a second mechanism: both write the same zero, and
                 // `impl Default for CoreIndex` carries the argument for why a site list cannot be
                 // relied on to.
-                index.object_component_block_refs = Some(0);
+                index.object_element_name_block_refs = Some(0);
                 for (routing_bucket, decoded) in buckets.unwrap_or_default() {
                     for (handle, object_key) in &decoded.block_keys {
-                        // THE PAGE IS LOOKED UP BY THE HANDLE IT WAS FILED UNDER rather than
+                        // THE BLOCK IS LOOKED UP BY THE HANDLE IT WAS FILED UNDER rather than
                         // carried beside its key, so the entry the lookup records is the entry the
-                        // map holds. A page whose handle collided with an earlier one is not in
+                        // map holds. A block whose handle collided with an earlier one is not in
                         // the map twice and must not be in the lookup twice either.
                         if let Some(block) = decoded.node.block_index.get(handle) {
                             index.insert_object_block_lookup(
@@ -1165,33 +1413,33 @@ impl<'de> Deserialize<'de> for CoreIndex {
     }
 }
 
-/// WHERE EACH PAGE'S OBJECT IDENTITY LIVES, INDEXED BY THE POSITION THE PAGE IS HELD AT.
+/// WHERE EACH BLOCK'S OBJECT IDENTITY LIVES, INDEXED BY THE POSITION THE BLOCK IS HELD AT.
 ///
-/// The object lookup runs object -> refs. This is that map inverted once per encode, so a page can
+/// The object lookup runs object -> refs. This is that map inverted once per encode, so a block can
 /// be asked for its identity by the `(routing_bucket, handle)` it is filed under, which is the only
-/// thing a page's position actually says about it.
+/// thing a block's position actually says about it.
 ///
 /// BUILT IN EVERY BUILD NOW, AND THAT COSTS ONE PASS PER READER THAT NEEDS IT.
 ///
 /// It was `#[cfg(debug_assertions)]`, because while the identity was still on the entry this was
-/// only a CHECK on the bytes the entry produced. It is a SOURCE now: the readers that group pages
-/// by object have no other way to ask which object a page belongs to, so the inversion has to
+/// only a CHECK on the bytes the entry produced. It is a SOURCE now: the readers that group blocks
+/// by object have no other way to ask which object a block belongs to, so the inversion has to
 /// exist in a release build.
 ///
 /// WHAT THAT COSTS, STATED RATHER THAN GLOSSED. One pass over the lookup per reader that builds
-/// one, which is O(block refs) -- the same order as the walk over pages the reader is already
-/// doing. It is built ONCE per report and queried per page, never built per page, and never built
+/// one, which is O(block refs) -- the same order as the walk over blocks the reader is already
+/// doing. It is built ONCE per report and queried per block, never built per block, and never built
 /// by a point reader: a reader that starts from an object goes through `block_refs_for` in the
 /// forward direction and needs none of this.
 ///
-/// THE DELETED PAGES ARE NOT IN IT, and that is the lookup's rule rather than this type's:
+/// THE DELETED BLOCKS ARE NOT IN IT, and that is the lookup's rule rather than this type's:
 /// `insert_object_block_lookup` returns early on a deleted page. [`page_identity`] is the door
 /// that knows about both sources, and every reader goes through it rather than through `get`.
-/// WHAT A PAGE'S NEIGHBOURS SAY ITS OBJECT IS.
+/// WHAT A BLOCK'S NEIGHBOURS SAY ITS OBJECT IS.
 ///
 /// The object key is handed back as the SHARED POINTER rather than as characters, because every
 /// caller that keeps it keeps a pointer -- the report rows, the filing map and the index-log items
-/// all held `page.object_key.clone()` and must go on costing one pointer rather than a copy of the
+/// all held `block.object_key.clone()` and must go on costing one pointer rather than a copy of the
 /// characters.
 ///
 /// THE KIND TERM IS GONE FROM THIS STRUCT, AND THE COMPILER IS WHAT SAID SO.
@@ -1199,7 +1447,7 @@ impl<'de> Deserialize<'de> for CoreIndex {
 /// It carried `model_id: &'a str` beside the key, "because that is what both sources hold it as:
 /// the lookup keys on the shared name and a tombstone row holds the one-byte spelling, whose
 /// `as_str` is static". Its only readers were the agreement ties that compared the identity beside
-/// a page against the copy ON it -- those ties compared the MODEL term as well as the key, which
+/// a block against the copy ON it -- those ties compared the MODEL term as well as the key, which
 /// is what made a neighbour disagreeing about either half fail. The ties went with the field and
 /// `dead_code` named this immediately.
 ///
@@ -1212,26 +1460,268 @@ pub(super) struct BlockObjectIdentity<'a> {
 }
 
 pub(super) struct BlockKeysByPosition<'a> {
-    by_position: std::collections::HashMap<(u32, u64), (&'a Arc<str>, &'a Arc<str>)>,
+    /// THE KIND AS `&str`, NOT AS `&Arc<str>`, which is what lets both homes fill this.
+    ///
+    /// It was `&'a Arc<str>` while the lookup was the only source, because that is how the lookup
+    /// keys its outer level. A slot's kind is the consolidated map's ONE-BYTE outer key, which has
+    /// no `Arc` to lend -- but `StoredModelKind::as_str` is `&'static str`, and the lookup's own
+    /// `Arc<str>` derefs to `&str`, so the narrower spelling is the one both can supply.
+    ///
+    /// THE TERM IS NOT SPARE. Dropping it compiles everything except
+    /// `collect_bucket_index_live_block_entries`, which derives an object id through
+    /// `hashing::stable_block_object_id(shard_id, model_id, object_key)` -- so the kind is read,
+    /// once, and by the walk whose whole job is to catch a block filed where its key does not
+    /// route.
+    by_position: std::collections::HashMap<(u32, u64), (&'a str, &'a Arc<str>)>,
     /// THE SAME ANSWER WITHOUT THE BUCKET, FOR THE ONE QUESTION POSITION CANNOT ANSWER.
     ///
-    /// `by_position` is the right index for every reader that asks "which object is the page at
-    /// this position", because position is what a page's filing states about it. It cannot answer
-    /// for a page that is filed in the WRONG bucket -- the lookup names it at the position it was
+    /// `by_position` is the right index for every reader that asks "which object is the block at
+    /// this position", because position is what a block's filing states about it. It cannot answer
+    /// for a block that is filed in the WRONG bucket -- the lookup names it at the position it was
     /// filed under, so asking at the position it now sits in finds nothing.
     ///
     /// THAT STATE IS NOT HYPOTHETICAL AND IT IS NOT AN ERROR TO SWALLOW. It is precisely what
     /// `validate_bucket_ownership_index_from_entries` exists to find, and
     /// `bucket_filing_range::the_ownership_report_names_a_block_filed_where_its_key_does_not_route`
     /// drives it: a node moved under a bucket its key does not route to must be NAMED, once per
-    /// page. A walk that dropped those rows would hand the validator an empty set and the report
+    /// block. A walk that dropped those rows would hand the validator an empty set and the report
     /// would say the index is healthy.
     ///
     /// SO THIS IS A SECOND INDEX AND NOT A REPLACEMENT. Only the entry-collecting walk reads it,
     /// through [`Self::identity_anywhere`], and the doc there says why. A handle is hashed from a
-    /// block's identity and its address, so two pages share one only by being the same block --
+    /// block's identity and its address, so two blocks share one only by being the same block --
     /// which is the same assumption `BlockIndexMap` already keys on.
-    by_handle: std::collections::HashMap<u64, (&'a Arc<str>, &'a Arc<str>)>,
+    by_handle: std::collections::HashMap<u64, (&'a str, &'a Arc<str>)>,
+    /// WHETHER THIS NAMES ONLY THE OBJECTS IT WAS ASKED ABOUT ([`Self::from_parts_for_keys`]).
+    ///
+    /// A restricted inversion answers `None` for a live block of any other object, which is the
+    /// right answer for its callers and would be a defect in a whole-shard one -- so the one check
+    /// that reads "nothing is named" as "the lookup is not established" has to know which it holds.
+    restricted: bool,
+}
+
+#[cfg(test)]
+mod bucket_projection_tests {
+    use super::*;
+
+    #[test]
+    fn bucket_dump_clone_retains_blockless_owner_inventory() {
+        let mut state = ShardState::default();
+        state.blockless_owners.entry(3).or_default().insert(Arc::from("deleted"));
+        let captured = state.clone_for_bucket_dump();
+        assert_eq!(captured.blockless_owners, state.blockless_owners);
+        state.blockless_owners.get_mut(&3).unwrap().clear();
+        assert_eq!(captured.blockless_owners[&3].len(), 1);
+        assert!(captured.blockless_owners[&3].contains("deleted"));
+    }
+
+    #[test]
+    fn bucket_projection_matches_full_identity_without_unrelated_allocations() {
+        let objects = BTreeMap::new();
+        let mut lookup = ObjectBlockLookup::default();
+        let kind = Arc::<str>::from("hash");
+        for index in 0..4096u64 {
+            lookup.file(&kind, &Arc::from(format!("key-{index}")), BlockLookupRef {
+                routing_bucket: (index % 64) as u32,
+                block_ref_key: index,
+            });
+        }
+        let full = BlockKeysByPosition::from_parts(&objects, &lookup);
+        assert_eq!(full.by_position.len(), 4096);
+        assert_eq!(full.by_handle.len(), 4096);
+        for bucket in 0..64 {
+            let scoped = BlockKeysByPosition::from_parts_for_bucket(&objects, &lookup, bucket);
+            assert_eq!(scoped.by_position.len(), 64);
+            assert!(scoped.by_handle.is_empty());
+            for (position, identity) in &scoped.by_position {
+                assert_eq!(position.0, bucket);
+                assert_eq!(Some(identity), full.by_position.get(position));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_identity_tests {
+    use super::*;
+    use crate::engine::object_record::ObjectSlot;
+    use crate::engine::storage_bucket_internals::StoredModelKind;
+
+    #[test]
+    fn encoding_names_both_ref_homes_without_building_the_handle_index() {
+        let mut index = CoreIndex::default();
+        let mut handle = 0;
+        for &kind in StoredModelKind::ALL {
+            let model = Arc::<str>::from(kind.as_str());
+            for object in 0..32 {
+                let key = Arc::<str>::from(format!("{model}-{object}"));
+                let slot = index.objects.entry(kind).or_default().entry(key.clone()).or_default();
+                for block in 0..8 {
+                    let position = BlockLookupRef {
+                        routing_bucket: block,
+                        block_ref_key: handle,
+                    };
+                    // Include dual-home objects, not only the normal single-home layout.
+                    if block % 2 == 0 {
+                        slot.file_ref(position);
+                    } else {
+                        index.object_block_lookup.file(&model, &key, position);
+                    }
+                    handle += 1;
+                }
+            }
+        }
+        index.object_block_lookup.file(
+            &Arc::from("unknown-stored-model"), &Arc::from("legacy-object"),
+            BlockLookupRef { routing_bucket: 99, block_ref_key: handle },
+        );
+        let full = index.block_identities();
+        let (encoded, visits) = measure_block_identity_visits_for_test(|| {
+            BlockKeysByPosition::for_encoding(&index)
+        });
+        assert_eq!(encoded.by_position.len(), handle as usize + 1);
+        assert_eq!(encoded.by_position, full.by_position);
+        assert!(!encoded.restricted);
+        assert!(encoded.by_handle.is_empty());
+        assert_eq!(full.by_handle.len(), encoded.by_position.len());
+        assert_eq!(visits, 2 * StoredModelKind::ALL.len() * 32 + 1);
+    }
+
+    fn index_with_live_and_deleted_blocks() -> CoreIndex {
+        let mut index = CoreIndex::default();
+        for (number, &kind) in StoredModelKind::ALL.iter().enumerate() {
+            let key = Arc::<str>::from(format!("key-{number}"));
+            let bucket = (number % 3) as u32;
+            let mut node = index.bucket_map.entry(bucket).or_insert_with(|| BucketNode {
+                routing_bucket: bucket,
+                ..BucketNode::default()
+            });
+            for deleted in [false, true] {
+                let block = BlockIndex::new(
+                    kind,
+                    ElementEntry::from_parts(number as u64, u64::from(deleted) * 128, 64, Some(0), Some(1)),
+                    true, deleted,
+                );
+                let handle = block_index_handle(&key, &block);
+                node.block_index.insert_with_handle(handle, block.clone(), &mut index.block_slab_live);
+                if deleted {
+                    node.record_tombstone_element(&key, kind, "removed-field", &block.address);
+                } else if number % 2 == 0 {
+                    let mut slot = ObjectSlot::default();
+                    slot.file_ref(BlockLookupRef { routing_bucket: bucket, block_ref_key: handle });
+                    index.objects.entry(kind).or_default().insert(key.clone(), slot);
+                } else {
+                    index.object_block_lookup.file(
+                        &Arc::from(kind.as_str()), &key,
+                        BlockLookupRef { routing_bucket: bucket, block_ref_key: handle },
+                    );
+                }
+            }
+        }
+        index.released_buckets.insert(99);
+        index
+    }
+
+    #[test]
+    fn encoding_keeps_bucket_bytes_for_every_stored_model_and_tombstones() {
+        let index = index_with_live_and_deleted_blocks();
+        let full = index.block_identities();
+        let encoding = BlockKeysByPosition::for_encoding(&index);
+        assert_eq!(full.by_position, encoding.by_position);
+        assert!(!full.by_handle.is_empty());
+        assert_eq!(encoding.by_handle.capacity(), 0);
+        let old = BucketMapAt { buckets: &index.bucket_map, keys: &full };
+        let new = BucketMapAt { buckets: &index.bucket_map, keys: &encoding };
+        assert_eq!(serde_json::to_vec(&new).unwrap(), serde_json::to_vec(&old).unwrap());
+        assert_eq!(rmp_serde::to_vec_named(&new).unwrap(), rmp_serde::to_vec_named(&old).unwrap());
+    }
+
+    #[test]
+    fn ttl_identity_selection_keeps_positions_and_deleted_bucket_rows() {
+        let index = index_with_live_and_deleted_blocks();
+        let full = index.block_identities();
+        let names = ["key-0", "key-1"];
+        let selected = BlockKeysByPosition::from_parts_for_keys_by_position(
+            &index.objects,
+            &index.object_block_lookup,
+            names,
+        );
+        assert_eq!(selected.by_position.len(), names.len());
+        assert_eq!(selected.by_handle.capacity(), 0);
+        for bucket in index.bucket_map.values() {
+            for (handle, block) in bucket.block_index.iter() {
+                let expected = full.identity_of(bucket, *handle, block)
+                    .map(|row| &**row.object_key)
+                    .filter(|key| block.deleted() || names.contains(key));
+                let actual = selected.identity_of(bucket, *handle, block)
+                    .map(|row| &**row.object_key);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn encoding_still_refuses_missing_live_and_deleted_identities() {
+        for missing_live in [false, true] {
+            let mut index = index_with_live_and_deleted_blocks();
+            if missing_live {
+                index.objects.clear();
+                index.object_block_lookup = ObjectBlockLookup::default();
+            } else {
+                for node in index.bucket_map.values_mut() {
+                    node.tombstone_elements = TombstoneElements::default();
+                }
+            }
+            assert!(rmp_serde::to_vec_named(&index).is_err());
+            let keys = index.block_identities();
+            assert!(rmp_serde::to_vec_named(&BucketMapAt {
+                buckets: &index.bucket_map, keys: &keys,
+            }).is_err());
+        }
+    }
+}
+
+thread_local! {
+    /// Times THIS THREAD built a block-identity inversion restricted to named keys. Per thread, so
+    /// a probe counts its own writes and not a neighbouring test's.
+    static KEYED_INVERSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many keyed inversions this thread has built.
+pub fn keyed_block_inversions() -> u64 {
+    KEYED_INVERSIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BLOCK_IDENTITY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Objects this thread visited while naming a bucket's blocks, by the owner path or the walk.
+    static BLOCK_IDENTITY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test switch: behave as if the owners were absent, so the walk runs.
+    static BUCKET_OWNERS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The most owner entries the test-only owner check will derive and compare at once.
+#[cfg(test)]
+const OWNER_CHECK_MAX_ENTRIES: usize = 2_000;
+
+#[cfg(test)]
+pub(super) fn measure_block_identity_visits_for_test<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    BLOCK_IDENTITY_VISITS.with(|count| count.set(0));
+    let result = work();
+    (result, BLOCK_IDENTITY_VISITS.with(|count| count.get()))
+}
+
+#[cfg(test)]
+pub(super) fn disable_bucket_owners_for_test(disabled: bool) {
+    BUCKET_OWNERS_DISABLED.with(|flag| flag.set(disabled));
+}
+
+#[cfg(test)]
+pub(super) fn measure_block_identity_builds_for_test<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    BLOCK_IDENTITY_BUILDS.with(|count| count.set(0));
+    let result = work();
+    (result, BLOCK_IDENTITY_BUILDS.with(|count| count.get()))
 }
 
 impl<'a> BlockKeysByPosition<'a> {
@@ -1243,60 +1733,312 @@ impl<'a> BlockKeysByPosition<'a> {
     /// `bucket_map` mutably, and only the caller can split those two borrows apart by naming the
     /// fields. `CoreIndex::block_identities` cannot be used there for exactly that reason -- it
     /// borrows the whole index.
-    pub(super) fn from_lookup(lookup: &'a ObjectBlockLookup) -> Self {
+    /// BOTH HOMES, BY FIELD AND NOT BY INDEX.
+    ///
+    /// It took the lookup alone while the lookup was the only home. The refs are in the object's
+    /// slot now wherever it has a row, so this walks the consolidated map as well -- and it takes
+    /// the two FIELDS rather than a `&CoreIndex` for the reason the old note gave: the bucket
+    /// rebuild in `storage_bucket_internals` holds `bucket_map` mutably while this inversion is
+    /// alive, and only a caller naming the fields can split those borrows apart. Both fields here
+    /// are disjoint from `bucket_map`, so that still works.
+    pub(super) fn from_parts(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+    ) -> Self {
+        Self::from_parts_filtered::<true>(objects, lookup, None)
+    }
+
+    // Encoding names blocks at their filed positions. Only ownership validation needs
+    // the second index that can name a block independently of its routing bucket.
+    fn for_encoding(index: &'a CoreIndex) -> Self {
+        Self::from_parts_by_position(&index.objects, &index.object_block_lookup)
+    }
+
+    /// Encoding and runtime flag refresh only resolve identities by filed position.
+    pub(super) fn from_parts_by_position(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+    ) -> Self {
+        Self::from_parts_filtered::<false>(objects, lookup, None)
+    }
+
+    pub(super) fn from_parts_for_bucket(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        routing_bucket: u32,
+    ) -> Self {
+        Self::from_parts_filtered::<false>(objects, lookup, Some(routing_bucket))
+    }
+
+    fn from_parts_filtered<const WITH_HANDLES: bool>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        routing_bucket: Option<u32>,
+    ) -> Self {
+        #[cfg(test)]
+        BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
         let mut by_position = std::collections::HashMap::new();
         let mut by_handle = std::collections::HashMap::new();
+        let mut file = |model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
+            for block_ref in refs.iter() {
+                if routing_bucket.is_some_and(|bucket| bucket != block_ref.routing_bucket) {
+                    continue;
+                }
+                by_position.insert(
+                    (block_ref.routing_bucket, block_ref.block_ref_key),
+                    (model_id, object_key),
+                );
+                if WITH_HANDLES {
+                    by_handle.insert(block_ref.block_ref_key, (model_id, object_key));
+                }
+            }
+        };
+        // THE SLOT HOME FIRST. `as_str` on the kind is `&'static str`, which outlives `'a`.
+        for (kind, table) in objects {
+            for (object_key, slot) in table {
+                #[cfg(test)]
+                BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
+                if let Some(refs) = slot.refs() {
+                    file(kind.as_str(), object_key, refs);
+                }
+            }
+        }
+        // THEN THE LOOKUP, for the kinds whose objects hold no slot row.
         for (model_id, object_key, refs) in lookup.iter() {
+            #[cfg(test)]
+            BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
+            file(model_id.as_ref(), object_key, refs);
+        }
+        Self {
+            by_position,
+            by_handle,
+            restricted: routing_bucket.is_some(),
+        }
+    }
+
+    /// THE SAME INVERSION AS [`Self::from_parts_for_bucket`], FROM THE BUCKETS' OWN OBJECTS.
+    ///
+    /// `from_parts_for_bucket` visits every object of every kind and keeps the refs that sit in the
+    /// bucket, so naming one bucket's blocks costs the shard. With the per-bucket owners this asks
+    /// each recorded owner of each named bucket for its refs and keeps the ones in those buckets:
+    /// the cost is the buckets' objects, and it is ONE inversion however many buckets are named.
+    /// The answer is the same, and when the owners are absent it IS the walk, so a caller without
+    /// them is still right.
+    pub(super) fn from_owned_buckets(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        owners: Option<&super::bucket_owners::BucketOwners>,
+        buckets: &[u32],
+    ) -> Self {
+        #[cfg(test)]
+        let owners = if BUCKET_OWNERS_DISABLED.with(std::cell::Cell::get) {
+            None
+        } else {
+            owners
+        };
+        let Some(owners) = owners else {
+            return match buckets {
+                [only] => Self::from_parts_for_bucket(objects, lookup, *only),
+                _ => Self::from_parts(objects, lookup),
+            };
+        };
+        #[cfg(test)]
+        BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
+        let mut by_position = std::collections::HashMap::new();
+        let mut file = |model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
+            for block_ref in refs.iter() {
+                if !buckets.contains(&block_ref.routing_bucket) {
+                    continue;
+                }
+                by_position.insert(
+                    (block_ref.routing_bucket, block_ref.block_ref_key),
+                    (model_id, object_key),
+                );
+            }
+        };
+        for &routing_bucket in buckets {
+            let Some(recorded) = owners.owners_of(routing_bucket) else {
+                continue;
+            };
+            for (kind, key) in recorded.iter() {
+                #[cfg(test)]
+                BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
+                // THE SLOT HOME FIRST, then the lookup, as in the whole-shard walk.
+                if let Some((object_key, slot)) = objects
+                    .get(&kind)
+                    .and_then(|table| table.get_key_value(&**key))
+                {
+                    if let Some(refs) = slot.refs() {
+                        file(kind.as_str(), object_key, refs);
+                    }
+                }
+                if let Some((object_key, refs)) = lookup
+                    .by_model
+                    .get(kind.as_str())
+                    .and_then(|table| table.get_key_value(&**key))
+                {
+                    file(kind.as_str(), object_key, refs);
+                }
+            }
+        }
+        Self {
+            by_position,
+            by_handle: std::collections::HashMap::new(),
+            restricted: true,
+        }
+    }
+
+    /// THE SAME INVERSION, FOR THE BLOCKS OF THE NAMED OBJECTS ONLY.
+    ///
+    /// [`Self::from_parts`] walks every ref of every object in the shard, so a caller that wants to
+    /// know which of the blocks in a bucket belong to ONE object (or to the few a command touched)
+    /// paid for the whole shard: two hash maps grown to the shard's block count, built and dropped
+    /// once per write. Measured at 2,000 objects of four elements, a single set removal allocated
+    /// 2.4 MB, against 80 KB at 100 objects, and nothing in the write depended on the other objects.
+    ///
+    /// This asks each stored kind for each named object instead -- a few lookups by key, bounded by
+    /// the kind count and the number of keys, never by the shard. An object found under several
+    /// kinds contributes all of them, exactly as the whole-shard walk would have.
+    ///
+    /// WHAT IT ANSWERS IS THE WHOLE-SHARD ANSWER RESTRICTED TO THE NAMED OBJECTS, and what a caller
+    /// may rely on is exactly that: for a live block of a named object the pair is the same; for a
+    /// live block of any OTHER object there is no answer, so a caller must be one that discards
+    /// blocks of objects it did not name. Every caller of this is: each compares the identity
+    /// beside a block with the key(s) it is acting on and leaves the block alone otherwise.
+    ///
+    /// DELETED BLOCKS ARE UNAFFECTED. They were never in either map -- the lookup holds no deleted
+    /// block -- and are named by the tombstone row the removal filed in the bucket, which
+    /// [`Self::identity_of`] reads from the node. Restricting the inversion cannot change what
+    /// those answer.
+    pub(super) fn from_parts_for_keys<'k>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self {
+        KEYED_INVERSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
+        Self::from_parts_for_keys_impl::<true>(objects, lookup, keys)
+    }
+
+    /// TTL recomputation only needs identities for expiring keys and uses filed positions.
+    pub(super) fn from_parts_for_keys_by_position<'k>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self {
+        #[cfg(test)]
+        BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
+        Self::from_parts_for_keys_impl::<false>(objects, lookup, keys)
+    }
+
+    fn from_parts_for_keys_impl<'k, const WITH_HANDLES: bool>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self {
+        let mut by_position = std::collections::HashMap::new();
+        let mut by_handle = std::collections::HashMap::new();
+        let mut file = |model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
+            #[cfg(test)]
+            if !WITH_HANDLES {
+                BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
+            }
             for block_ref in refs.iter() {
                 by_position.insert(
                     (block_ref.routing_bucket, block_ref.block_ref_key),
                     (model_id, object_key),
                 );
-                by_handle.insert(block_ref.block_ref_key, (model_id, object_key));
+                if WITH_HANDLES {
+                    by_handle.insert(block_ref.block_ref_key, (model_id, object_key));
+                }
+            }
+        };
+        for key in keys {
+            // THE SLOT HOME FIRST, then the lookup, as in the whole-shard walk.
+            for (kind, table) in objects {
+                if let Some((object_key, slot)) = table.get_key_value(key) {
+                    if let Some(refs) = slot.refs() {
+                        file(kind.as_str(), object_key, refs);
+                    }
+                }
+            }
+            for (model_id, objects) in &lookup.by_model {
+                if let Some((object_key, refs)) = objects.get_key_value(key) {
+                    file(model_id.as_ref(), object_key, refs);
+                }
             }
         }
         Self {
             by_position,
             by_handle,
+            restricted: true,
         }
     }
 
-    /// THE IDENTITY OF A LIVE PAGE AT A POSITION, AND ONLY OF A LIVE ONE.
+    /// Filed live identities in this projection. Check that the block still occupies the position.
+    pub(super) fn filed_positions(&self) -> impl Iterator<Item = (u32, u64, &'a str)> + '_ {
+        self.by_position.iter().map(|(&(bucket, handle), &(_, key))| (bucket, handle, key.as_ref()))
+    }
+
+    /// THE IDENTITY OF A LIVE BLOCK AT A POSITION, AND ONLY OF A LIVE ONE.
     ///
     /// Named rather than spelled `get` because it answers for ONE of the two sources: the lookup
-    /// holds no deleted page, so a caller that may be looking at a tombstone wants
+    /// holds no deleted block, so a caller that may be looking at a tombstone wants
     /// [`Self::identity_of`], which knows about both. A caller that has already filtered
-    /// `!page.deleted` wants this, and wants it WITHOUT the node: this borrows the lookup alone,
+    /// `!block.deleted` wants this, and wants it WITHOUT the node: this borrows the lookup alone,
     /// so it can be asked while the node is held mutably. `identity_of` cannot be -- it hands back
     /// a tombstone row and so borrows the node for as long as the answer lives.
     pub(super) fn live_identity(
         &self,
         routing_bucket: u32,
         handle: u64,
-    ) -> Option<(&'a Arc<str>, &'a Arc<str>)> {
+    ) -> Option<(&'a str, &'a Arc<str>)> {
         self.by_position.get(&(routing_bucket, handle)).copied()
     }
 
-    /// THE OBJECT A PAGE BELONGS TO, FROM WHICHEVER STRUCTURE BESIDE THE PAGE STATES IT.
+    /// THE OBJECT A BLOCK BELONGS TO, FROM WHICHEVER STRUCTURE BESIDE THE BLOCK STATES IT.
     ///
-    /// TWO SOURCES AND NOT ONE, because a page has one of two kinds of neighbour. A LIVE page is
+    /// TWO SOURCES AND NOT ONE, because a block has one of two kinds of neighbour. A LIVE block is
     /// named by the object lookup, inverted by the `(routing_bucket, handle)` it is filed under. A
-    /// DELETED page is not in that lookup at all -- `insert_object_block_lookup` returns early on
+    /// DELETED block is not in that lookup at all -- `insert_object_block_lookup` returns early on
     /// one -- and is named instead by the tombstone row the removal filed in the same bucket,
-    /// which is keyed by the page triple and carries both the object key and the kind.
+    /// which is keyed by the block triple and carries both the object key and the kind.
     ///
     /// `None` HAS EXACTLY TWO CAUSES, both named so that a caller's skip is not a shrug. A live
-    /// page is missing from the lookup only between a decode and a rebuild, a window the decoder
-    /// closed by filing as it decodes. A deleted page is missing a row only when the removal that
+    /// block is missing from the lookup only between a decode and a rebuild, a window the decoder
+    /// closed by filing as it decodes. A deleted block is missing a row only when the removal that
     /// made it named no element -- a tombstone with nothing to say about which member went -- and
-    /// that is the one page in this store whose object nothing beside it states.
+    /// that is the one block in this store whose object nothing beside it states.
     pub(super) fn identity_of(
         &self,
         node: &'a BucketNode,
         handle: u64,
         block: &BlockIndex,
     ) -> Option<BlockObjectIdentity<'a>> {
-        if block.deleted {
+        if block.deleted() {
             return node
                 .tombstone_element_at(&block.address)
                 .map(|row| BlockObjectIdentity { object_key: &row.object_key });
@@ -1308,55 +2050,58 @@ impl<'a> BlockKeysByPosition<'a> {
     /// WHETHER THIS NAMES NO POSITION AT ALL, which is what an UNESTABLISHED lookup looks like.
     ///
     /// The lookup is `skip_serializing` and empty between a decode and the rebuild that fills it,
-    /// so an encode taken in that window has no identity beside any page. That is a state with a
+    /// so an encode taken in that window has no identity beside any block. That is a state with a
     /// NAME, and the check below refuses a missing source unless this is true -- which is the
     /// difference between a skip with a reason and a skip that hides the one case that matters.
     pub(super) fn names_no_position(&self) -> bool {
-        self.by_position.is_empty()
+        // A RESTRICTED INVERSION NAMES ONLY SOME OBJECTS, so a live block it cannot name is a
+        // block of another object and not evidence of an unestablished lookup. It therefore never
+        // claims the window, which keeps the skip it licenses from being refused.
+        self.restricted || self.by_position.is_empty()
     }
 
-    /// THE OBJECT A PAGE BELONGS TO, WHEREVER IT IS FILED -- FOR ONE CALLER AND ONE REASON.
+    /// THE OBJECT A BLOCK BELONGS TO, WHEREVER IT IS FILED -- FOR ONE CALLER AND ONE REASON.
     ///
-    /// Every other reader asks by POSITION, because what a page's filing states about it is where
-    /// it sits. This asks by HANDLE alone, which answers for a page the lookup names at a
+    /// Every other reader asks by POSITION, because what a block's filing states about it is where
+    /// it sits. This asks by HANDLE alone, which answers for a block the lookup names at a
     /// different position than the one it is now in.
     ///
     /// # WHY THAT IS NOT A LOOPHOLE
     ///
     /// The one caller is `collect_bucket_index_live_block_entries`, whose rows feed
     /// `validate_bucket_ownership_index_from_entries` -- a check whose entire content is comparing
-    /// where a page IS against where its key ROUTES. A mis-filed page is the subject of that
+    /// where a block IS against where its key ROUTES. A mis-filed block is the subject of that
     /// check, so a walk that could not name one would hand it an empty set and the report would
     /// call a damaged index healthy. Measured: moving one node under a bucket its key does not
-    /// route to must produce one mismatch per page, and does.
+    /// route to must produce one mismatch per block, and does.
     ///
-    /// IT IS STRICTLY WIDER THAN `identity_of` AND NEVER DISAGREES WITH IT. A page the position
+    /// IT IS STRICTLY WIDER THAN `identity_of` AND NEVER DISAGREES WITH IT. A block the position
     /// index names is named here with the same pair, because both are filled from the same refs.
     /// What it adds is an answer where the position index has none.
     ///
-    /// DELETED PAGES ARE STILL NOT IN IT, for the lookup's own reason:
+    /// DELETED BLOCKS ARE STILL NOT IN IT, for the lookup's own reason:
     /// `insert_object_block_lookup` returns early on one. A caller that must answer for a
     /// tombstone wants [`Self::identity_of`], which knows about the bucket's rows as well.
-    pub(super) fn identity_anywhere(&self, handle: u64) -> Option<(&'a Arc<str>, &'a Arc<str>)> {
+    pub(super) fn identity_anywhere(&self, handle: u64) -> Option<(&'a str, &'a Arc<str>)> {
         self.by_handle.get(&handle).copied()
     }
 }
 
-/// THE IDENTITY OF EVERY PAGE IN ONE BUCKET, OWNED, SO A MUTATION CAN HOLD THE BUCKET.
+/// THE IDENTITY OF EVERY BLOCK IN ONE BUCKET, OWNED, SO A MUTATION CAN HOLD THE BUCKET.
 ///
 /// # WHY THIS EXISTS AND IS NOT JUST `identity_of` IN A LOOP
 ///
-/// `BlockIndexMap::retain` borrows the page index MUTABLY, and [`BlockKeysByPosition::identity_of`]
-/// needs the NODE -- because a deleted page's identity lives in the node's tombstone rows and not
-/// in the lookup. So a `retain` closure cannot ask which object the page it is looking at belongs
+/// `BlockIndexMap::retain` borrows the block index MUTABLY, and [`BlockKeysByPosition::identity_of`]
+/// needs the NODE -- because a deleted block's identity lives in the node's tombstone rows and not
+/// in the lookup. So a `retain` closure cannot ask which object the block it is looking at belongs
 /// to: the borrow checker refuses it, and rightly, since the answer is drawn in part from the
 /// structure being mutated.
 ///
 /// Taken once BEFORE the mutation, from the same two sources, keyed by the handle the closure is
-/// handed. A handle the result does not contain is a page NEITHER source names -- the caller
-/// decides what that means, and in every current caller it means "this page is not the one I am
+/// handed. A handle the result does not contain is a block NEITHER source names -- the caller
+/// decides what that means, and in every current caller it means "this block is not the one I am
 /// matching", which is the conservative direction: a predicate cannot match an object key the
-/// page has none of, and widening it would take every sibling page of the bucket with it.
+/// block has none of, and widening it would take every sibling block of the bucket with it.
 ///
 /// ONE PASS OVER ONE BUCKET, not over the shard. The inversion it is given is built once per
 /// caller and shared across that caller's buckets; this is the per-bucket projection of it.
@@ -1375,7 +2120,7 @@ pub(super) fn block_identities_in(
 
 /// THE ONE FIELD OF THIS STRUCT THAT REACHES THE WIRE, and the context the rest of the encode needs.
 ///
-/// Hand-written for the reason stated at the struct: the page index has to be composed where a
+/// Hand-written for the reason stated at the struct: the block index has to be composed where a
 /// SIBLING of the bucket map is in scope, and no derive and no `serialize_with` can offer that,
 /// because both see one field at a time.
 ///
@@ -1390,14 +2135,8 @@ impl Serialize for CoreIndex {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        // BUILT IN EVERY BUILD, BECAUSE IT IS THE SOURCE AND NOT A CHECK.
-        //
-        // It was `#[cfg(debug_assertions)]` here while the written key was composed from the
-        // entry's own copy of the identity and this inversion only CONFIRMED it. The key is
-        // composed from the inversion now, so a release build without one would write no key at
-        // all. The type's own doc prices the pass.
-        let keys = BlockKeysByPosition::from_lookup(&self.object_block_lookup);
-        let mut index = serializer.serialize_struct("CoreIndex", 1)?;
+        let keys = BlockKeysByPosition::for_encoding(self);
+        let mut index = serializer.serialize_struct("CoreIndex", 6)?;
         index.serialize_field(
             "bucket_map",
             &BucketMapAt {
@@ -1405,6 +2144,32 @@ impl Serialize for CoreIndex {
                 keys: &keys,
             },
         )?;
+        // TWO FIELDS NOW, AND THE COUNT IS PART OF THE ENCODING: the served index is msgpack
+        // `with_struct_map`, so `serialize_struct` writes a map header of exactly this length.
+        // `objects` moved in from `ShardState`'s top level so the inversion above can be composed
+        // from it. Same key spelling, same value bytes, different parent map -- which is the whole
+        // of what the `SHARD_INDEX_FORMAT_VERSION` step pays for.
+        index.serialize_field("objects", &self.objects)?;
+        // THE FOUR CONTAINER MAPS, AND LEAVING THEM OUT IS SILENT DATA LOSS.
+        //
+        // They were top-level `ShardState` fields with `#[serde(default)]`, so a derive wrote
+        // them. Inside `CoreIndex` the encoder is HAND-WRITTEN and serialization is opt-in per
+        // field: the move compiled clean with these four absent, and every index write would have
+        // dropped every container object on the floor with nothing failing. That is the shape of
+        // `moving a durable field into a rebuilt struct is silent data loss`, and the compiler
+        // cannot see it. TWO GUARDS DO, both in `what_the_core_index_puts_on_the_wire`:
+        // `every_field_of_the_core_index_declares_whether_it_reaches_the_wire` destructures
+        // `CoreIndex` exhaustively and pins the encoded KEY SET, so a field left out of this
+        // encoder fails by name rather than narrowing the wire in silence, and
+        // `an_encode_then_decode_keeps_every_wire_field_and_drops_every_omitted_one` compares what
+        // came back against what went in, so a field written under the wrong codec fails too.
+        //
+        // SAME SPELLINGS AS AT THE TOP LEVEL, and `RecordedMap`'s own `Serialize` dispatches to
+        // each kind's codec, so each map's bytes are what they were -- only the parent moved.
+        index.serialize_field("hashes", &self.hashes)?;
+        index.serialize_field("sets", &self.sets)?;
+        index.serialize_field("zsets", &self.zsets)?;
+        index.serialize_field("lists", &self.lists)?;
         index.end()
     }
 }
@@ -1439,13 +2204,13 @@ impl Serialize for BucketMapAt<'_> {
     }
 }
 
-/// One node, with the page-key context in scope.
+/// One node, with the block-key context in scope.
 ///
 /// ONE PRODUCTION DOOR NOW, AND THE CONTEXT IS NOT OPTIONAL. `impl Serialize for BucketNode`
 /// stood beside this as the door for a fixture holding a bare node, passing `None` for the
 /// context, and that `None` is the escape hatch this commit closes: a keyless node encode
-/// composes every page key from the entry's own copy of the identity, which with the identity off
-/// the entry is a key naming nothing, once per page, returned as `Ok`.
+/// composes every block key from the entry's own copy of the identity, which with the identity off
+/// the entry is a key naming nothing, once per block, returned as `Ok`.
 ///
 /// So the context arrives by value rather than as an `Option`, and the type system is what says a
 /// node this engine writes cannot be encoded without one.
@@ -1453,7 +2218,7 @@ impl Serialize for BucketMapAt<'_> {
 /// THE FIXTURE DOOR SURVIVES AS A `#[cfg(test)]` SCAFFOLD WITH A NAME THAT SAYS WHAT IT IS, and
 /// it is NOT reachable from production -- `--lib` compiles with no `Serialize for BucketNode` at
 /// all. Twenty of the twenty-six callers of the two fixture doors encode a bare node and six a
-/// bare page map, every one of them a byte-shape or byte-budget assertion over a hand-built
+/// bare block map, every one of them a byte-shape or byte-budget assertion over a hand-built
 /// fixture. They are named by [`PageIndexFromTheEntriesOwnCopies`] and they end when the field
 /// does.
 struct BucketNodeAt<'a> {
@@ -1474,10 +2239,294 @@ impl Serialize for BucketNodeAt<'_> {
     }
 }
 
-pub(super) type BucketMap = BTreeMap<u32, BucketNode>;
+/// How many bucket nodes the dirty-bucket questions have looked at, across every call.
+///
+/// A round's cost in nodes, counted where the looking happens, so it is a measurement and not
+/// arithmetic about a loop. `Relaxed`: it is a tally and nothing orders against it.
+pub(crate) static BUCKET_NODE_SCAN_VISITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn count_bucket_node_scan_visits(nodes: u64) {
+    BUCKET_NODE_SCAN_VISITS.fetch_add(nodes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn bucket_node_scan_visits() -> u64 {
+    BUCKET_NODE_SCAN_VISITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn reset_bucket_node_scan_visits() {
+    BUCKET_NODE_SCAN_VISITS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bucket nodes, and the set of those that are dirty, kept exact by construction.
+///
+/// WHY THIS IS NOT A BARE `BTreeMap`. "Which buckets are dirty" was answered by walking every node
+/// and testing a flag -- three times in a round, on a store that is idle, at a cost of the bucket
+/// count. A list pushed to when a bucket first goes dirty answers it without the walk. The flag is
+/// set from about twenty places, so a list maintained AT those places is a list one forgotten site
+/// makes stale, and a stale list here is a bucket never dumped.
+///
+/// SO THE MAP MAINTAINS IT, NOT THE SITES. No `&mut BucketNode` leaves this type except through
+/// [`BucketMut`], which compares the flag on the way out and moves the bucket in or out of the set
+/// when it changed. The operations that cannot say what they did to the flags -- a sweep with
+/// `values_mut`, a `retain` -- throw the set away instead of guessing, and the next read derives
+/// it again with the walk it used to be. Either the set is exact or it is absent; there is no third
+/// state, and an absent set costs what the old walk cost, once.
+///
+/// NOT SERIALIZED, and not a field of anything that is: it is derived from the flags, which are.
+/// A `OnceLock` so a read through `&self` can fill it and a `&mut self` operation can drop it.
+#[derive(Debug, Default)]
+pub(super) struct BucketMap {
+    nodes: BTreeMap<u32, BucketNode>,
+    dirty: std::sync::OnceLock<BTreeSet<u32>>,
+    // Process-local accounting follows guarded mutations; bulk mutable access invalidates it.
+    resident_block_heap: std::sync::OnceLock<u64>,
+}
+
+impl Clone for BucketMap {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            dirty: self.dirty.clone(),
+            // Cloned vectors may have less capacity than their source buffers.
+            resident_block_heap: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl BucketMap {
+    pub(super) fn get(&self, routing_bucket: &u32) -> Option<&BucketNode> {
+        self.nodes.get(routing_bucket)
+    }
+
+    pub(super) fn contains_key(&self, routing_bucket: &u32) -> bool {
+        self.nodes.contains_key(routing_bucket)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// The buckets after `after`, in routing order, or all of them when `after` is `None`.
+    ///
+    /// What a bounded, resumable sweep walks: it starts where the last one stopped and does not
+    /// visit the buckets before it.
+    pub(super) fn range_after(
+        &self,
+        after: Option<u32>,
+    ) -> std::collections::btree_map::Range<'_, u32, BucketNode> {
+        use std::ops::Bound;
+        match after {
+            Some(bucket) => self.nodes.range((Bound::Excluded(bucket), Bound::Unbounded)),
+            None => self.nodes.range(..),
+        }
+    }
+
+    pub(super) fn iter(&self) -> std::collections::btree_map::Iter<'_, u32, BucketNode> {
+        self.nodes.iter()
+    }
+
+    pub(super) fn keys(&self) -> std::collections::btree_map::Keys<'_, u32, BucketNode> {
+        self.nodes.keys()
+    }
+
+    pub(super) fn values(&self) -> std::collections::btree_map::Values<'_, u32, BucketNode> {
+        self.nodes.values()
+    }
+
+    /// THE DIRTY BUCKETS, in ascending order. The set when it is held; otherwise one walk, kept.
+    pub(super) fn dirty_buckets(&self) -> &BTreeSet<u32> {
+        self.dirty.get_or_init(|| {
+            count_bucket_node_scan_visits(self.nodes.len() as u64);
+            self.nodes
+                .iter()
+                .filter(|(_routing_bucket, bucket)| bucket.dirty())
+                .map(|(routing_bucket, _bucket)| *routing_bucket)
+                .collect()
+        })
+    }
+
+    pub(super) fn get_mut(&mut self, routing_bucket: &u32) -> Option<BucketMut<'_>> {
+        let node = self.nodes.get_mut(routing_bucket)?;
+        let was_block_heap = self.resident_block_heap.get()
+            .map(|_| node.block_index.resident_heap_bytes()).unwrap_or_default();
+        Some(BucketMut {
+            was_dirty: node.dirty(),
+            routing_bucket: *routing_bucket,
+            was_block_heap,
+            node,
+            dirty: &mut self.dirty,
+            resident_block_heap: &mut self.resident_block_heap,
+        })
+    }
+
+    /// Cached heap bytes and the node visits needed to initialize them, if any.
+    pub(super) fn resident_block_heap_bytes(&self) -> (u64, u64) {
+        let mut visits = 0u64;
+        let bytes = *self.resident_block_heap.get_or_init(|| {
+            self.nodes.values().fold(0u64, |bytes, node| {
+                visits = visits.saturating_add(1);
+                bytes.saturating_add(node.block_index.resident_heap_bytes())
+            })
+        });
+        (bytes, visits)
+    }
+
+    pub(super) fn range<R: std::ops::RangeBounds<u32>>(
+        &self,
+        bounds: R,
+    ) -> std::collections::btree_map::Range<'_, u32, BucketNode> {
+        self.nodes.range(bounds)
+    }
+
+    /// The only entry shape the engine uses: find the bucket or file a new one.
+    pub(super) fn entry(&mut self, routing_bucket: u32) -> BucketEntry<'_> {
+        BucketEntry { map: self, routing_bucket }
+    }
+
+    pub(super) fn insert(&mut self, routing_bucket: u32, node: BucketNode) -> Option<BucketNode> {
+        let now_dirty = node.dirty();
+        let block_heap = node.block_index.resident_heap_bytes();
+        let replaced = self.nodes.insert(routing_bucket, node);
+        if let Some(bytes) = self.resident_block_heap.get_mut() {
+            *bytes = bytes.saturating_sub(replaced.as_ref()
+                .map(|node| node.block_index.resident_heap_bytes()).unwrap_or_default())
+                .saturating_add(block_heap);
+        }
+        if let Some(set) = self.dirty.get_mut() {
+            if now_dirty {
+                set.insert(routing_bucket);
+            } else {
+                set.remove(&routing_bucket);
+            }
+        }
+        replaced
+    }
+
+    pub(super) fn remove(&mut self, routing_bucket: &u32) -> Option<BucketNode> {
+        let removed = self.nodes.remove(routing_bucket);
+        if let Some(bytes) = self.resident_block_heap.get_mut() {
+            *bytes = bytes.saturating_sub(removed.as_ref()
+                .map(|node| node.block_index.resident_heap_bytes()).unwrap_or_default());
+        }
+        if let Some(set) = self.dirty.get_mut() {
+            set.remove(routing_bucket);
+        }
+        removed
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.nodes.clear();
+        self.dirty = std::sync::OnceLock::new();
+        self.resident_block_heap = std::sync::OnceLock::from(0);
+    }
+
+    /// Every node mutably, and the dirty set DISCARDED: a sweep can set or clear the flag on any
+    /// node and this type does not see which.
+    pub(super) fn values_mut(
+        &mut self,
+    ) -> std::collections::btree_map::ValuesMut<'_, u32, BucketNode> {
+        self.dirty = std::sync::OnceLock::new();
+        self.resident_block_heap = std::sync::OnceLock::new();
+        self.nodes.values_mut()
+    }
+
+    /// As [`BucketMap::values_mut`], with the keys.
+    pub(super) fn iter_mut(
+        &mut self,
+    ) -> std::collections::btree_map::IterMut<'_, u32, BucketNode> {
+        self.dirty = std::sync::OnceLock::new();
+        self.resident_block_heap = std::sync::OnceLock::new();
+        self.nodes.iter_mut()
+    }
+
+    pub(super) fn retain(&mut self, keep: impl FnMut(&u32, &mut BucketNode) -> bool) {
+        self.dirty = std::sync::OnceLock::new();
+        self.resident_block_heap = std::sync::OnceLock::new();
+        self.nodes.retain(keep);
+    }
+}
+
+pub(super) struct BucketEntry<'a> {
+    map: &'a mut BucketMap,
+    routing_bucket: u32,
+}
+
+impl<'a> BucketEntry<'a> {
+    /// The bucket if it is there, else the one `make` builds, filed first so the dirty set
+    /// already describes it when the borrow starts.
+    pub(super) fn or_insert_with(self, make: impl FnOnce() -> BucketNode) -> BucketMut<'a> {
+        if !self.map.nodes.contains_key(&self.routing_bucket) {
+            self.map.insert(self.routing_bucket, make());
+        }
+        self.map
+            .get_mut(&self.routing_bucket)
+            .expect("the bucket was filed above")
+    }
+}
+
+impl<'a> IntoIterator for &'a BucketMap {
+    type Item = (&'a u32, &'a BucketNode);
+    type IntoIter = std::collections::btree_map::Iter<'a, u32, BucketNode>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.nodes.iter()
+    }
+}
+
+/// A bucket node borrowed for writing, which tells the map what it did to the dirty flag.
+///
+/// The comparison is made when the borrow ends, so it sees the net effect of however many
+/// `set_dirty` calls the holder made, and a holder that sets and clears the flag leaves the set
+/// where it found it.
+pub(super) struct BucketMut<'a> {
+    node: &'a mut BucketNode,
+    dirty: &'a mut std::sync::OnceLock<BTreeSet<u32>>,
+    resident_block_heap: &'a mut std::sync::OnceLock<u64>,
+    was_block_heap: u64,
+    routing_bucket: u32,
+    was_dirty: bool,
+}
+
+impl std::ops::Deref for BucketMut<'_> {
+    type Target = BucketNode;
+    fn deref(&self) -> &BucketNode {
+        self.node
+    }
+}
+
+impl std::ops::DerefMut for BucketMut<'_> {
+    fn deref_mut(&mut self) -> &mut BucketNode {
+        self.node
+    }
+}
+
+impl Drop for BucketMut<'_> {
+    fn drop(&mut self) {
+        if let Some(bytes) = self.resident_block_heap.get_mut() {
+            *bytes = bytes.saturating_sub(self.was_block_heap)
+                .saturating_add(self.node.block_index.resident_heap_bytes());
+        }
+        let now_dirty = self.node.dirty();
+        if now_dirty == self.was_dirty {
+            return;
+        }
+        // An absent set needs no maintenance: it is derived from the flags when it is next read.
+        if let Some(set) = self.dirty.get_mut() {
+            if now_dirty {
+                set.insert(self.routing_bucket);
+            } else {
+                set.remove(&self.routing_bucket);
+            }
+        }
+    }
+}
 /// The object ids a bucket holds.
 ///
-/// Almost always exactly one: keys route one to a bucket, and even an object with many components
+/// Almost always exactly one: keys route one to a bucket, and even an object with many element names
 /// is still one object. A `BTreeSet` holding a single id costs 128 live bytes of node to carry
 /// eight bytes of id, once per bucket and so once per key.
 ///
@@ -1533,7 +2582,7 @@ const _: () = assert!(
 /// made the same position name 1200, a removal made it 1400, and `shrink` collapsing the arm to
 /// `One` retired position 1 outright. Nothing in the store stored such a position, so nothing was
 /// broken -- but nothing could, and that is what closed the route of naming an object by its
-/// position instead of by sixteen bytes of `Arc<str>` on every page entry.
+/// position instead of by sixteen bytes of `Arc<str>` on every block entry.
 ///
 /// WHAT MAKES A SLOT STABLE, and it is three rules rather than one:
 ///
@@ -1847,6 +2896,15 @@ impl ObjectSlots {
         self.filled.truncate_to(self.ids.len().div_ceil(64));
     }
 
+    /// Length and capacity of the slot array, for the same reason as the block list's.
+    ///
+    /// `insert` grows `ids` with `Vec::push`, which DOUBLES, and `drop_trailing_placeholders`
+    /// shortens it with `Vec::pop`, which lowers the length and leaves the capacity.
+    /// `what_a_slot_array_costs_under_churn` bounds the LENGTH and says nothing about the
+    /// buffer holding it.
+    fn ids_len_and_capacity(&self) -> (usize, usize) {
+        (self.ids.len(), self.ids.capacity())
+    }
     fn into_ids(self) -> Vec<u64> {
         let filled = self.filled;
         self.ids
@@ -1858,6 +2916,16 @@ impl ObjectSlots {
     }
 }
 
+impl ObjectIndex {
+    /// Length and capacity of the slot array, for a probe that must see what a clone cannot.
+    pub(super) fn slots_len_and_capacity(&self) -> (usize, usize) {
+        match self {
+            ObjectIndex::Many(slots) => slots.ids_len_and_capacity(),
+            // `One` holds its id inline in the enum and `Empty` holds nothing.
+            _ => (0, 0),
+        }
+    }
+}
 pub(super) enum ObjectIndexIter<'a> {
     Empty,
     One(std::iter::Once<&'a u64>),
@@ -1922,7 +2990,7 @@ impl ObjectIndex {
     /// The slot an id is filed in, stable for as long as the id is in the bucket.
     ///
     /// The observable surface of the whole change: without it the three rules hold but nothing can
-    /// read them, and a test driving them would be asserting about a private field. A page entry
+    /// read them, and a test driving them would be asserting about a private field. A block entry
     /// naming its object by slot -- the step this one is the precondition for -- consumes this and
     /// `id_at` and nothing else.
     pub(super) fn slot_of(&self, id: &u64) -> Option<usize> {
@@ -2214,7 +3282,7 @@ impl Serialize for ObjectIndex {
     /// This wrote `sorted_ids()`: ascending, holes omitted. That kept every byte where a sorted run
     /// had put it and took no format stamp, and it also meant NOTHING PERSISTED A SLOT. A load
     /// re-filed the written ids through `insert`, so positions were handed out afresh on every load
-    /// and a slot was a resident fact. A page entry naming its object by slot cannot be built on
+    /// and a slot was a resident fact. A block entry naming its object by slot cannot be built on
     /// that, and this is the step that makes the slot durable instead.
     ///
     /// WHAT MOVES ON DISK, AND IT IS TWO THINGS. The sequence is no longer ascending -- it is slot
@@ -2417,7 +3485,7 @@ impl Serialize for DeletedObjectIndex {
         // it holds a single id on 97.68% of the buckets that carry one at all.
         //
         // NO LONGER `index.serialize(..)`, AND THAT IS THE POINT. The live side's `Serialize` is
-        // POSITIONAL now -- slot order, with a null for a placeholder -- because a page entry has to
+        // POSITIONAL now -- slot order, with a null for a placeholder -- because a block entry has to
         // be able to name its object by a slot that survives a load. Nothing names a tombstone by
         // slot, so delegating to it would have moved this field's bytes for nothing. The two rules
         // are two bodies with one caller each, rather than one body serving a claim that split.
@@ -2507,7 +3575,7 @@ pub(super) enum BlockIndexMap {
     /// address is not known until the node has been read. Both are measured; dropping the arm would
     /// have paid both too.
     One(u64, Box<BlockIndex>),
-    /// Several blocks -- an object with components, or several keys routed to one bucket -- held
+    /// Several blocks -- an object with element names, or several keys routed to one bucket -- held
     /// as a FLAT LIST SORTED BY HANDLE rather than as a tree.
     ///
     /// WHY A LIST AND NOT A TREE. A `BTreeMap` leaf holds eleven value slots whether or not it
@@ -2620,7 +3688,7 @@ fn note_stored_slots_repeated_an_id(count: u64) {
     STORED_SLOTS_REPEATED_AN_ID.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
     tracing::warn!(
         repeated = count,
-        "a stored object list named the same object in more than one slot; the first slot wins and          the rest are left as placeholders so nothing above them renumbers"
+        "a stored object list named the same object in more than one slot; the first slot wins and the rest are left as placeholders so nothing above them renumbers"
     );
 }
 
@@ -2881,7 +3949,7 @@ impl StaleRange {
 /// because a setting read by nothing is a shape this tree has shipped before: it becomes a dial the
 /// moment a caller wants a different one, and until then its value has to be defensible on its own.
 ///
-/// FOUR KILOBYTES, which is the page the filesystem hands back. A hole smaller than that cannot
+/// FOUR KILOBYTES, which is the block the filesystem hands back. A hole smaller than that cannot
 /// return space to the filesystem however it is punched, so a range below it is space that only a
 /// COMPACTION -- relocating the live remainder of the slab -- can recover. That is exactly the
 /// distinction `compaction_candidate_*` is for, and it is why the threshold is a property of the
@@ -3164,6 +4232,10 @@ pub(super) struct BlockSlabLiveIndex {
     /// zero, and the fallback is the walk -- so a load path that forgets to seed it costs the old
     /// cost rather than reporting a store made entirely of garbage.
     ready: bool,
+    /// The sum of `bytes` over every slab in `by_slab`, kept as it goes so the block-GC gate can
+    /// read the shard's live bytes without walking the map. Charged and discharged in the same
+    /// two functions that move `by_slab`, and rebuilt by the two that replace it.
+    total_live_bytes: u64,
 }
 
 /// Every charge and discharge this process has made against a live tally.
@@ -3197,11 +4269,30 @@ impl BlockSlabLiveIndex {
         self.ready = false;
     }
 
+    /// Drop one slab's entry, so the tally under-reports a slab the index still points at.
+    ///
+    /// The drift a counting bug would cause, made on purpose: the guard for a collection that
+    /// believes the tally needs a tally that is WRONG, and the walk in
+    /// `recompute_block_slab_live` would otherwise correct it before the guard looked.
+    #[cfg(test)]
+    pub(super) fn drop_slab_for_test(&mut self, block_slab_id: u64) {
+        self.by_slab.remove(&block_slab_id);
+    }
+
+    /// The slabs this tally says hold at least one live block, in order.
+    pub(super) fn live_slab_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.by_slab
+            .iter()
+            .filter(|(_, tally)| tally.block_refs > 0)
+            .map(|(block_slab_id, _)| *block_slab_id)
+    }
+
     pub(super) fn add_address(&mut self, address: &ElementEntry) {
         BLOCK_SLAB_LIVE_CHARGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tally = self.by_slab.entry(address.block_slab_id()).or_default();
         tally.block_refs = tally.block_refs.saturating_add(1);
         tally.bytes = tally.bytes.saturating_add(address.length());
+        self.total_live_bytes = self.total_live_bytes.saturating_add(address.length());
     }
 
     /// Discharge a block from the live tally AND record the range it retired.
@@ -3239,8 +4330,11 @@ impl BlockSlabLiveIndex {
         let Some(tally) = self.by_slab.get_mut(&address.block_slab_id()) else {
             return;
         };
+        // The tally gives up at most what it holds, and the total must give up the same.
+        let discharged = tally.bytes.min(address.length());
         tally.block_refs = tally.block_refs.saturating_sub(1);
         tally.bytes = tally.bytes.saturating_sub(address.length());
+        self.total_live_bytes = self.total_live_bytes.saturating_sub(discharged);
         if tally.block_refs == 0 && tally.bytes == 0 {
             // A slab nothing points at any more is ABSENT, not zero. Keeping the entry would grow
             // this map with every slab the store ever rolled, and the caller that wants a zero for
@@ -3379,7 +4473,7 @@ impl BlockSlabLiveIndex {
                     summary.discard_candidate_slabs.saturating_add(1);
             } else if fragmented_ranges > 0 {
                 // STILL PARTLY LIVE AND CARRYING HOLES TOO SMALL TO PUNCH. The collector cannot
-                // drop the slab, and a discard cannot return a sub-page hole, so the live remainder
+                // drop the slab, and a discard cannot return a sub-block hole, so the live remainder
                 // has to be relocated. That is a compaction, and this is its backlog.
                 summary.compaction_candidate_bytes =
                     summary.compaction_candidate_bytes.saturating_add(fragmented_bytes);
@@ -3432,6 +4526,11 @@ impl BlockSlabLiveIndex {
         self.by_slab.len()
     }
 
+    /// Live bytes summed over every slab, in O(1). Meaningful only while [`Self::is_ready`].
+    pub(super) fn total_live_bytes(&self) -> u64 {
+        self.total_live_bytes
+    }
+
     pub(super) fn total_block_refs(&self) -> u64 {
         self.by_slab
             .values()
@@ -3463,6 +4562,7 @@ impl BlockSlabLiveIndex {
     /// would recommend discarding bytes that are live.
     pub(super) fn clear(&mut self) {
         self.by_slab.clear();
+        self.total_live_bytes = 0;
         self.stale.clear();
         self.stale_bytes_by_cause = [0; 3];
         self.stale_slabs_pruned = 0;
@@ -3481,6 +4581,9 @@ impl BlockSlabLiveIndex {
     /// to it would delete true records every time the drift check ran. `clear` is how the retired
     /// set is emptied, and it is called where the index is actually replaced.
     pub(super) fn reset_from(&mut self, tallies: BTreeMap<u64, SlabLiveTally>) {
+        self.total_live_bytes = tallies
+            .values()
+            .fold(0_u64, |sum, tally| sum.saturating_add(tally.bytes));
         self.by_slab = tallies;
         self.ready = true;
     }
@@ -3625,7 +4728,7 @@ impl BlockIndexMap {
     /// The mechanism, with no accounting: the handle it was GIVEN, and the address it displaced.
     ///
     /// THE HANDLE ARRIVES FROM ABOVE, and that is the whole of this change. It was
-    /// `block_index_handle(&page.object_key, &page)` computed right here -- inside the map, from the entry and
+    /// `block_index_handle(&block.object_key, &block)` computed right here -- inside the map, from the entry and
     /// nothing else. A map cannot see the sibling fields of the bucket that owns it, so a term
     /// that leaves the entry for a per-bucket structure becomes unreachable from this line, and
     /// every such term was therefore pinned to the entry by this one call.
@@ -3642,7 +4745,7 @@ impl BlockIndexMap {
                 // THE ONE ALLOCATION THE INLINE ENTRY DID NOT TAKE, and it is taken here. ONE ENTRY
                 // and not a growth step: this is a box, so it is sized for exactly the block it holds.
                 // That is the whole of boxing's advantage over dropping the arm, which would put the
-                // same page in a list whose first block is four entries -- measured at 482.0 B a
+                // same block in a list whose first block is four entries -- measured at 482.0 B a
                 // bucket against 178.3 on the whole-keyspace range.
                 *self = BlockIndexMap::One(handle, Box::new(block));
                 None
@@ -3716,7 +4819,29 @@ impl BlockIndexMap {
                 let (handle, block) = blocks.into_iter().next().expect("length is one");
                 *self = BlockIndexMap::One(handle, Box::new(block));
             }
-            _ => {}
+            // THE STEP POLICY, APPLIED ON THE WAY DOWN TOO.
+            //
+            // `reserve_one_more` holds capacity at `len` rounded up to
+            // `BLOCK_LIST_GROWTH_STEP` while a list GROWS. Nothing held it there while a list
+            // SHRANK: `retain` ends in `Vec::retain_mut`, which moves the survivors down and
+            // leaves the buffer at its high-water capacity, and the two arms above normalise
+            // only lengths zero and one. A list that reached sixty-five entries and retained
+            // two kept sixty-five slots for them, and `resident_heap_bytes` charges
+            // `capacity`, not `len` -- so the slack was resident, charged, and unbounded.
+            //
+            // `shrink_to` and not `shrink_to_fit`: fitting exactly would realloc on EVERY
+            // removal and then realloc again on the next insert. Rounding to the same step
+            // the insert side uses costs a reallocation at most once per four removals, which
+            // is the symmetric price of the growth policy rather than a new one.
+            // `what_a_retain_leaves_in_the_block_lists_capacity` measures both sides.
+            _ => {
+                if let BlockIndexMap::Many(blocks) = self {
+                    let want = len.div_ceil(BLOCK_LIST_GROWTH_STEP) * BLOCK_LIST_GROWTH_STEP;
+                    if blocks.capacity() > want {
+                        blocks.shrink_to(want);
+                    }
+                }
+            }
         }
     }
 
@@ -3753,7 +4878,7 @@ impl BlockIndexMap {
     ///     `BLOCK_LIST_GROWTH_STEP` with `reserve_exact`, so a list of five owns a buffer of eight.
     ///
     /// WHAT THIS DELIBERATELY DOES NOT CHARGE, ON A MEASUREMENT AND NOT AN OVERSIGHT. `BlockIndex`
-    /// holds `object_key: Arc<str>` and `component: Option<Arc<str>>`, whose bytes live off the
+    /// holds `object_key: Arc<str>` and `element_name: Option<Arc<str>>`, whose bytes live off the
     /// entry. They are not added here because this index does not OWN them: over four fixtures --
     /// routed keys and hash fields, at two corpus sizes, at both routing ranges -- every distinct
     /// name allocation had a strong count higher than the number of index entries holding it, and
@@ -3800,6 +4925,18 @@ impl BlockIndexMap {
         }
     }
 
+    /// Length and capacity of the list arm, for a probe that must see what a CLONE cannot.
+    ///
+    /// `Vec::clone` takes exactly `len` capacity, so the clone-based census this crate's
+    /// published amplification arm uses cannot see reserved capacity at all -- while
+    /// `resident_heap_bytes` charges it. Read-only: nothing here changes a buffer.
+    pub(super) fn list_len_and_capacity(&self) -> (usize, usize) {
+        match self {
+            BlockIndexMap::Many(blocks) => (blocks.len(), blocks.capacity()),
+            // Neither other arm owns a growable buffer, so neither can carry slack.
+            _ => (0, 0),
+        }
+    }
     /// Whether this bucket holds no blocks.
     ///
     /// READS THE LENGTH, NOT THE DISCRIMINANT. `Empty` and `Many(vec![])` are both "no blocks", and
@@ -3899,7 +5036,7 @@ impl<'a> IntoIterator for &'a BlockIndexMap {
 ///
 /// The two mutation doors compute the handle at [`BucketNode::insert_block`], where the bucket's own
 /// structures are available. This one cannot: it is how a `BlockIndexMap` arrives from serde, and a
-/// `FromIterator` impl is handed pages and nothing else. The enclosing `BucketNode` is being
+/// `FromIterator` impl is handed blocks and nothing else. The enclosing `BucketNode` is being
 /// deserialized at the time, so its other fields may not have been read yet -- field order on the
 /// wire decides, and the stored form is a map whose keys arrive in whatever order the encoder wrote.
 ///
@@ -3909,7 +5046,7 @@ impl<'a> IntoIterator for &'a BlockIndexMap {
 ///
 /// BUT THIS IS NOT THE SEAM THE LOAD PATH HAS TO USE, AND THAT IS THE IMPORTANT HALF.
 /// `BucketNode`'s own visitor accumulates every field as a SEPARATE LOCAL and builds
-/// `Ok(BucketNode { .. })` at the end, so `object_index` and the page index are both in scope at
+/// `Ok(BucketNode { .. })` at the end, so `object_index` and the block index are both in scope at
 /// that closing construction, order-independently -- which is what a serde map visitor needs, since
 /// it cannot assume one key arrives before another.
 ///
@@ -3918,15 +5055,15 @@ impl<'a> IntoIterator for &'a BlockIndexMap {
 /// the construction was enough. A `u32` is STAMPED ONTO entries that already exist. A handle IS THE
 /// MAP'S KEY: by the time this impl has run, every entry is already filed under one, and there is
 /// nothing left to stamp. So the visitor would hold the STORED form -- a map of rendered key to
-/// entry -- and build the page index at the closing construction, where the sibling it needs is in
+/// entry -- and build the block index at the closing construction, where the sibling it needs is in
 /// hand. This impl then stays as the standalone door, for deserializing a bare map, which is the
 /// same two-doors-one-body shape the install and the written key already have.
-/// COLLECTED FROM (IDENTITY, PAGE) PAIRS, NOT FROM PAGES.
+/// COLLECTED FROM (IDENTITY, BLOCK) PAIRS, NOT FROM BLOCKS.
 ///
-/// The handle is hashed from the identity and the page, and the identity is leaving the page --
+/// The handle is hashed from the identity and the block, and the identity is leaving the block --
 /// so the pair is what this can be built from once it has. Every producer of these pairs has the
 /// key in scope already: the decode has it in the stored map key it is iterating, and the
-/// fixtures have it in the page they just built.
+/// fixtures have it in the block they just built.
 impl FromIterator<(Arc<str>, BlockIndex)> for BlockIndexMap {
     fn from_iter<I: IntoIterator<Item = (Arc<str>, BlockIndex)>>(blocks: I) -> Self {
         // Unaccounted: this is how a ShardState arrives from serde, and the tally is derived
@@ -3941,15 +5078,15 @@ impl FromIterator<(Arc<str>, BlockIndex)> for BlockIndexMap {
     }
 }
 
-/// THE PAGE INDEX A STORED BUCKET DECODES TO, AND BESIDE IT WHAT EACH PAGE'S IDENTITY IS.
+/// THE BLOCK INDEX A STORED BUCKET DECODES TO, AND BESIDE IT WHAT EACH BLOCK'S IDENTITY IS.
 ///
-/// The map is keyed by a HANDLE, and the handle is hashed from the identity and the page -- so a
-/// decode that cannot see an identity cannot even assign the key it files a page under. The
+/// The map is keyed by a HANDLE, and the handle is hashed from the identity and the block -- so a
+/// decode that cannot see an identity cannot even assign the key it files a block under. The
 /// identity is read here from the entry, which still carries one; what matters is that it is read
 /// ONCE, in one place, and handed both to the handle and to the caller.
 ///
 /// WHY THE CALLER NEEDS IT. `object_block_lookup` is keyed by (kind, object key) and valued by the
-/// `(routing_bucket, handle)` of each of that object's pages. It is `skip_serializing` and was
+/// `(routing_bucket, handle)` of each of that object's blocks. It is `skip_serializing` and was
 /// rebuilt after every load by walking the decoded entries and reading the identity off each --
 /// which is a walk that stops being possible the moment the entry has none. Handed up from here
 /// it is filed as the index decodes, from the only pass that ever has both the identity and the
@@ -3967,7 +5104,7 @@ fn block_index_and_identities(
     let mut map = BlockIndexMap::default();
     let mut identities = Vec::with_capacity(flat.len());
     // INTO_ITER AND NOT INTO_VALUES, WHICH IS THE WHOLE CHANGE ON THIS SIDE. The stored map's keys
-    // were thrown away here, which is why #2350 could measure that the characters of a page key
+    // were thrown away here, which is why #2350 could measure that the characters of a block key
     // are not read back: they reached this loop and were dropped. They are the SOURCE now.
     for (key, stored) in flat {
         let (object_key, block) = stored.into_parts_from_key(&key)?;
@@ -3994,7 +5131,7 @@ impl TryFrom<BTreeMap<String, StoredBlockEntry>> for BlockIndexMap {
     }
 }
 
-/// THE PAGE INDEX, SERIALIZED AT THE BUCKET LEVEL.
+/// THE BLOCK INDEX, SERIALIZED AT THE BUCKET LEVEL.
 ///
 /// Holds the whole node rather than just the map, which is the entire reason it exists:
 /// `impl Serialize for BlockIndexMap` could only ever see the map, and serde's
@@ -4031,7 +5168,7 @@ impl Serialize for BlockIndexAt<'_> {
 ///
 /// `object_key` and `model_id` are the key's second and first slots. `block_index_written_key`
 /// renders both into the name this entry is filed under, and #2350 measured that the characters of
-/// the key were NOT READ BACK by the decoder -- every page key in a 2,000-key index was replaced
+/// the key were NOT READ BACK by the decoder -- every block key in a 2,000-key index was replaced
 /// by the decimal of its handle, fed to the production decoder and re-encoded, and the
 /// `slot_index` that came back was byte-identical. So the map held each fact twice and read it
 /// once, from the copy that costs 4.4x more.
@@ -4048,8 +5185,8 @@ impl Serialize for BlockIndexAt<'_> {
 /// Its five values are in the key too, at 12.008 B/object against 53.008 as the named object. They
 /// cannot come back out of it. `block_index_written_key` renders
 /// `block_id().unwrap_or_default()` and `generation().unwrap_or_default()`, and
-/// `ElementEntry::block_id()` is `None` EXACTLY while the block is log-resident -- so a staged page
-/// and the first page of an object in a slab render ONE key and differ in `log_backed()`, which has
+/// `ElementEntry::block_id()` is `None` EXACTLY while the block is log-resident -- so a staged block
+/// and the first block of an object in a slab render ONE key and differ in `log_backed()`, which has
 /// production readers.
 /// `the_key_a_block_is_filed_under_inverts_exactly::the_presence_bits_of_an_address_are_not_in_the_key_it_renders`
 /// builds both and asserts the keys identical. Trimming the address slot-wise instead is blocked
@@ -4065,7 +5202,7 @@ impl Serialize for BlockIndexAt<'_> {
 /// THE KEY SET IS OBSERVED, NOT READ OFF THE ATTRIBUTES.
 /// `block_entry_names::capture_the_stored_spelling_of_a_block_entry` prints a real encode of an
 /// entry and of a whole index, and
-/// `block_entry_names::the_stored_spelling_of_a_block_entry_moved_in_exactly_one_slot` pins the three
+/// `block_entry_names::the_stored_spelling_of_a_block_entry_is_pinned_over_three_shapes` pins the three
 /// written forms byte for byte.
 pub(super) struct BlockEntryAt<'a> {
     pub(super) block: &'a BlockIndex,
@@ -4088,8 +5225,6 @@ pub(super) struct BlockEntryAt<'a> {
 /// AND THE TWO THAT LEFT ARE DELIBERATELY NOT `#[serde(default)]` DECOYS: the derive drops a key it
 /// has no field for, so an index written before this change arrives with its `object_key` and
 /// `model_id` dropped and the reconstruction reads the SAME values out of the key beside them.
-/// `block_entry_names::an_index_written_before_this_change_loads_block_for_block` drives that against
-/// committed bytes, field by field.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct StoredBlockEntry {
     pub(super) address: ElementEntry,
@@ -4098,12 +5233,12 @@ pub(super) struct StoredBlockEntry {
 }
 
 impl StoredBlockEntry {
-    /// The identity read back out of the key this entry was filed under, and the page beside it.
+    /// The identity read back out of the key this entry was filed under, and the block beside it.
     ///
     /// # THE KEY IS THE SOURCE NOW, AND IT IS EXACTLY INVERTIBLE FOR THESE TWO TERMS
     ///
     /// `index_log::block_ref_key_parts` is the inverse of the `block_ref_key_from_parts` that wrote
-    /// the name: the kind is the leftmost field, the five numbers and the component slot are cut
+    /// the name: the kind is the leftmost field, the five numbers and the element name slot are cut
     /// from the RIGHT, and everything between is the object key -- colons included, which is what
     /// makes an object key holding a colon come back whole.
     ///
@@ -4125,10 +5260,10 @@ impl StoredBlockEntry {
                     // the refusal and not about which door raised it, so the phrase they match on
                     // is kept rather than those guards being loosened.
                     format!(
-                        "no stored model kind for model id {:?}, read back out of the stored page \
-                         key {key:?}. The kind is that key's leftmost field and the page's own \
+                        "no stored model kind for model id {:?}, read back out of the stored block \
+                         key {key:?}. The kind is that key's leftmost field and the block's own \
                          copy of it is gone, so there is nothing else to read it from -- and \
-                         mapping it onto a kind it does not have would file the page under the \
+                         mapping it onto a kind it does not have would file the block under the \
                          wrong object. Declare it in `model_kind_registry`: under `live` if an arm \
                          of `visit_model_live_blocks` emits it, under `retired` -- with the reason \
                          an older index can carry it -- if not.",
@@ -4142,7 +5277,7 @@ impl StoredBlockEntry {
             // identities handed up to the decode share, exactly as the stored field's own
             // `Deserialize` produced one.
             Arc::from(parts.object_key),
-            BlockIndex { model_id, address, dirty, deleted },
+            BlockIndex::new(model_id, address, dirty, deleted),
         ))
     }
 }
@@ -4161,28 +5296,28 @@ impl Serialize for BlockEntryAt<'_> {
         // what the stamp step pays for.
         let mut entry = serializer.serialize_struct("BlockIndex", 3)?;
         entry.serialize_field("address", &self.block.address)?;
-        entry.serialize_field("dirty", &self.block.dirty)?;
-        entry.serialize_field("deleted", &self.block.deleted)?;
+        entry.serialize_field("dirty", &self.block.dirty())?;
+        entry.serialize_field("deleted", &self.block.deleted())?;
         entry.end()
     }
 }
 
-/// EVERY PAGE THIS BUCKET WRITES, NAMED BY THE IDENTITY HELD BESIDE IT.
+/// EVERY BLOCK THIS BUCKET WRITES, NAMED BY THE IDENTITY HELD BESIDE IT.
 ///
-/// # THE SOURCE IS BESIDE THE PAGE NOW, AND A MISSING ONE IS REFUSED
+/// # THE SOURCE IS BESIDE THE BLOCK NOW, AND A MISSING ONE IS REFUSED
 ///
 /// This was a CHECK (`check_page_keys_against_their_siblings`) walking the bucket a second time
 /// and comparing the key the entry's own copy composes against the key the neighbour composes. It
 /// is the SOURCE now: the written key below is composed from the neighbour, and the entry's copy
 /// is only still compared because it still exists. One walk rather than two, because a check that
-/// has become a source cannot usefully be a separate pass over the same pages.
+/// has become a source cannot usefully be a separate pass over the same blocks.
 ///
-/// A PAGE WITH NO IDENTITY BESIDE IT IS A REFUSAL, NOT A SKIP, AND THAT IS A BEHAVIOUR CHANGE ON
+/// A BLOCK WITH NO IDENTITY BESIDE IT IS A REFUSAL, NOT A SKIP, AND THAT IS A BEHAVIOUR CHANGE ON
 /// THE DURABILITY PATH. The skip that stood here was excused by `names_no_position()` -- the
-/// decode-then-rebuild window, where a page legitimately has nothing beside it. That hatch excused
+/// decode-then-rebuild window, where a block legitimately has nothing beside it. That hatch excused
 /// two states and not one: the legitimate window, and an encoder handed a lookup that does not
 /// cover the bucket it is writing. With the identity off the entry the second writes a key naming
-/// NOTHING, silently, once per page, and returns `Ok`. A dump therefore goes from "succeeds,
+/// NOTHING, silently, once per block, and returns `Ok`. A dump therefore goes from "succeeds,
 /// having written a key naming nothing" to "refuses", and `names_no_position()` is what the
 /// refusal says to tell the two apart rather than what excuses either.
 ///
@@ -4192,52 +5327,52 @@ impl Serialize for BlockEntryAt<'_> {
 ///
 /// # WHAT MAKES THE REFUSAL UNREACHABLE: THE FILING SITES, NOT AN ARGUMENT
 ///
-/// The lookup is `skip_serializing` and is filed as pages are placed, at every site that places
+/// The lookup is `skip_serializing` and is filed as blocks are placed, at every site that places
 /// one. `insert_object_block_lookup` has ELEVEN production callers -- `engine_storage_state.rs` at the decode
 /// (`CoreIndex`'s visitor, from the `block_keys` the decode hands up), at
 /// `CoreIndex::insert_page_for_bucket` and at two rebuild sites; `storage_bucket_internals.rs` at
 /// six (the publish establish, the batch fold, the two reconstructs, the whole-shard rebuild and
 /// the bucket-first rebuild); and `engine.rs` at one. Between them and the hand-written
 /// `impl Default for CoreIndex` -- which starts the ref total at `Some(0)` rather than `None`, so
-/// a count can be incremented into a right answer -- there is no site at which a page is placed
+/// a count can be incremented into a right answer -- there is no site at which a block is placed
 /// and not filed.
 ///
-/// MEASURED RATHER THAN ARGUED: 630 encodes with pages, ZERO unnamed pages and ZERO empty
+/// MEASURED RATHER THAN ARGUED: 630 encodes with blocks, ZERO unnamed blocks and ZERO empty
 /// inversions, with the instrument proved able to fire -- a planted empty inversion turned twelve
 /// encodes into twelve and eighty-four.
 ///
-/// # THE CHECK THIS REPLACES COMPARED NO DELETED PAGE, AND IT WAS MEASURED DOING SO
+/// # THE CHECK THIS REPLACES COMPARED NO DELETED BLOCK, AND IT WAS MEASURED DOING SO
 ///
 /// It lived inside the encoder, drew only on the object lookup, and `continue`d whenever the
-/// lookup did not name a page. A tombstone is NEVER in that lookup --
-/// `insert_object_block_lookup` returns early on a deleted page -- so the skip was unconditional
+/// lookup did not name a block. A tombstone is NEVER in that lookup --
+/// `insert_object_block_lookup` returns early on a deleted block -- so the skip was unconditional
 /// for the whole deleted class and the comparison could not reach it.
 ///
 /// COUNTED RATHER THAN REASONED. Instrumented over the hundred dump tests, the old check compared
-/// 1,998,922 pages and 0 of them were deleted, while the encoder was reached by deleted pages 7
+/// 1,998,922 blocks and 0 of them were deleted, while the encoder was reached by deleted blocks 7
 /// times under `tombstone` and 3 under `container_tombstone`. The denominator on the class the
 /// swap depends on was zero, so zero disagreements said nothing about it.
 ///
-/// # SO THERE ARE TWO SOURCES BESIDE A PAGE AND NOT ONE
+/// # SO THERE ARE TWO SOURCES BESIDE A BLOCK AND NOT ONE
 ///
-/// A LIVE page has its identity in the object lookup, inverted by position. A DELETED page has
-/// its own in this bucket's tombstone rows, which are keyed by the page triple and carry the
+/// A LIVE block has its identity in the object lookup, inverted by position. A DELETED block has
+/// its own in this bucket's tombstone rows, which are keyed by the block triple and carry the
 /// object key and the kind -- the two terms the stored spelling is composed from. Measured over
-/// `tombstone`, `container_tombstone` and `reload`: 245 deleted pages reached the encoder and all
+/// `tombstone`, `container_tombstone` and `reload`: 245 deleted blocks reached the encoder and all
 /// 245 had an agreeing row, with no disagreement and no row missing.
 ///
 /// # AND A MISSING SOURCE IS NOW REFUSED UNLESS THE LOOKUP IS UNESTABLISHED
 ///
 /// That window is real -- an index decoded and not yet rebuilt has an empty lookup, which is
-/// where the two live pages measured without a source both came from -- and it is the one state
-/// in which a page legitimately has nothing beside it. Naming it is what stops the skip from
+/// where the two live blocks measured without a source both came from -- and it is the one state
+/// in which a block legitimately has nothing beside it. Naming it is what stops the skip from
 /// covering the case the identity's move would break.
 /// THE ONE IMPLEMENTATION, AND THERE IS ONE DOOR ONTO IT.
 ///
 /// It took a bare `&BlockIndexMap` and took the identity off each entry, which is why a second
 /// door -- `#[cfg(test)] impl Serialize for BlockIndexMap` -- could exist at all. It takes the
 /// NODE now, because that is what the two identity sources live beside: the object lookup inverted
-/// by position for a live page, and this bucket's own tombstone rows for a deleted one. The
+/// by position for a live block, and this bucket's own tombstone rows for a deleted one. The
 /// test-only door is gone with it, and it had NO CALLERS either.
 ///
 /// THE SORT IS NOT INCIDENTAL. The map this used to convert into was keyed by the rendered string
@@ -4259,10 +5394,10 @@ where
         // identity comes from.
         let Some(beside) = keys.identity_of(node, *handle, block) else {
             return Err(S::Error::custom(format!(
-                "bucket {} holds a page whose stored key would name no object, so this index is \
+                "bucket {} holds a block whose stored key would name no object, so this index is \
                  not writable: deleted={}, and the inversion {}",
                 node.routing_bucket,
-                block.deleted,
+                block.deleted(),
                 if keys.names_no_position() {
                     "names NO position at all, so this is the decode-then-rebuild window and the \
                      encode was taken inside it"
@@ -4276,22 +5411,20 @@ where
         // IS WHY THIS ENCODER IS TRUSTED.
         //
         // It asserted, character for character, that the key composed from the NEIGHBOUR is the
-        // key the entry's own copy composed -- on every page of every run of this suite while
+        // key the entry's own copy composed -- on every block of every run of this suite while
         // both sources existed. That is the whole of the evidence that moving the identity off
         // the entry did not move the stored bytes, and it is unrepeatable now: there is one
         // source, so anything written here would compare a renderer with itself.
         //
         // IT IS DELETED RATHER THAN POINTED AT THE SURVIVING SOURCE, and the mutation is tempting
-        // and wrong: the left side would become `block_index_written_key(beside.object_key, page)`
+        // and wrong: the left side would become `block_index_written_key(beside.object_key, block)`
         // while the right side already renders `beside.object_key`, so the result is a comparison
         // of two RENDERERS of one input wearing the name of a comparison of two SOURCES. A reader
         // would inherit the stronger claim from the prose.
         //
         // WHERE THE CLAIM LIVES NOW, and it is a golden rather than a tie:
-        // `block_entry_names::the_stored_spelling_of_a_block_entry_moved_in_exactly_one_slot` pins
-        // the four written forms byte for byte, and
-        // `an_index_written_before_this_change_loads_block_for_block` pins that a row written by a
-        // binary that still had the field decodes.
+        // `block_entry_names::the_stored_spelling_of_a_block_entry_is_pinned_over_three_shapes` pins
+        // the three written forms byte for byte.
         entries.push((
             block_index_written_key(beside.object_key, block),
             BlockEntryAt { block },
@@ -4306,12 +5439,12 @@ where
     serialized.end()
 }
 
-/// THE PAGE INDEX KEYED FROM THE ENTRIES' OWN COPIES OF THE IDENTITY -- A SCAFFOLD, AND TESTS ONLY.
+/// THE BLOCK INDEX KEYED FROM THE ENTRIES' OWN COPIES OF THE IDENTITY -- A SCAFFOLD, AND TESTS ONLY.
 ///
 /// # WHY A SECOND IMPLEMENTATION EXISTS AT ALL, WHICH THIS FILE OTHERWISE REFUSES
 ///
 /// Twenty-six test arms encode a bare `BucketNode` or a bare `BlockIndexMap` and assert something
-/// about the BYTES: that two fillings of the same pages agree, that a flag state survives the
+/// about the BYTES: that two fillings of the same blocks agree, that a flag state survives the
 /// wire, that a budget is what it was. None of them has an object lookup, because none of them has
 /// a `CoreIndex`; the identity they can name is the one on the entry.
 ///
@@ -4324,17 +5457,17 @@ where
 ///
 /// It was `PageIndexFromTheEntriesOwnCopies`, and it keyed each page from the entry's own copy of
 /// the identity -- which is the copy that is going. A bare node has no object lookup to invert,
-/// so the only remaining source for a page's object is the FIXTURE, and the fixture is handed in.
+/// so the only remaining source for a block's object is the FIXTURE, and the fixture is handed in.
 ///
-/// WHAT IS HANDED IN IS THE OBJECT KEYS, NOT A HANDLE MAP, and the match is the map's own. A page
-/// is filed under `block_index_handle(object_key, page)`, so for each page exactly one of the
+/// WHAT IS HANDED IN IS THE OBJECT KEYS, NOT A HANDLE MAP, and the match is the map's own. A block
+/// is filed under `block_index_handle(object_key, block)`, so for each block exactly one of the
 /// named objects reproduces the handle it is filed under. The caller writes the string literals
 /// its own fixture wrote -- usually one -- and this recomputes the pairing rather than being told
-/// it. A wrong literal does not quietly key a page under the wrong name: it matches nothing.
+/// it. A wrong literal does not quietly key a block under the wrong name: it matches nothing.
 ///
-/// A PAGE NO NAMED OBJECT ACCOUNTS FOR IS A PANIC, and so is a list with an object that accounts
-/// for no page. The first is the hole this door exists to close -- the keyless encode that wrote
-/// a key naming nothing, once per page, and returned `Ok`. The second is a stale list, which is
+/// A BLOCK NO NAMED OBJECT ACCOUNTS FOR IS A PANIC, and so is a list with an object that accounts
+/// for no block. The first is the hole this door exists to close -- the keyless encode that wrote
+/// a key naming nothing, once per block, and returned `Ok`. The second is a stale list, which is
 /// how this kind of hand-written argument rots: a fixture that stops writing an object and leaves
 /// its name here would otherwise go on passing.
 #[cfg(test)]
@@ -4342,7 +5475,7 @@ pub(super) struct BlockIndexNamedBy<'a>(pub(super) &'a BlockIndexMap, pub(super)
 
 #[cfg(test)]
 impl BlockIndexNamedBy<'_> {
-    /// The object each page is filed under, matched by the handle the map keyed it with.
+    /// The object each block is filed under, matched by the handle the map keyed it with.
     fn pairs(&self) -> Vec<(&str, &BlockIndex)> {
         let mut used = vec![false; self.1.len()];
         let paired: Vec<(&str, &BlockIndex)> = self
@@ -4355,7 +5488,7 @@ impl BlockIndexNamedBy<'_> {
                     .position(|object| block_index_handle(object, block) == *handle)
                     .unwrap_or_else(|| {
                         panic!(
-                            "no object named by this fixture is filed at handle {handle}; the                              named objects are {:?}",
+                            "no object named by this fixture is filed at handle {handle}; the named objects are {:?}",
                             self.1
                         )
                     });
@@ -4365,7 +5498,7 @@ impl BlockIndexNamedBy<'_> {
             .collect();
         if let Some(at) = used.iter().position(|hit| !hit) {
             panic!(
-                "this fixture names the object {:?}, which accounts for none of the {} page(s)                  in the map; a name left behind by a fixture that stopped writing it would go on                  passing",
+                "this fixture names the object {:?}, which accounts for none of the {} block(s) in the map; a name left behind by a fixture that stopped writing it would go on passing",
                 self.1[at],
                 paired.len()
             );
@@ -4431,7 +5564,7 @@ impl Serialize for NodeNamedBy<'_> {
 pub(super) fn block_index_handle(object_key: &str, block: &BlockIndex) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    block.model_id.hash(&mut hasher);
+    block.model_id().hash(&mut hasher);
     // THE IDENTITY ARRIVES AS A PARAMETER. It was read off the entry, which is the one place it
     // is about to stop being. Same bytes into the same hasher in the same order, so the handle
     // is unchanged -- what moves is WHERE the caller gets the key, and every caller has one.
@@ -4440,19 +5573,19 @@ pub(super) fn block_index_handle(object_key: &str, block: &BlockIndex) -> u64 {
     //
     // RESTATED FROM "ONE PRODUCER", which was the set arm alone. Every kind
     // `storage_bucket_internals::index_entry_names_a_block` answers true for -- `set` and `list`
-    // today -- emits entries with no component, so for those this term contributes the hash of
+    // today -- emits entries with no element name, so for those this term contributes the hash of
     // `None` and the handle is decided by the object key and the address alone.
     //
     // That is safe only because all of them go through ONE emitter,
     // `visit_model_live_blocks::emit_one_entry_a_block`, which emits at most one entry per distinct
-    // physical page: two of its entries cannot share an address and therefore cannot share a
+    // physical block: two of its entries cannot share an address and therefore cannot share a
     // handle. It is one function rather than one block per arm precisely so that this property is
     // held in a single place -- there is a note at the dedup saying what it is holding. A collision
-    // here returns a DIFFERENT page rather than failing, which is why the property is written at
+    // here returns a DIFFERENT block rather than failing, which is why the property is written at
     // both ends rather than inferred at either.
     // THE NAME TERM IS HASHED AS THE CONSTANT IT ALREADY WAS, NOT REMOVED.
     //
-    // This hashed `page.component.as_deref()`, and every entry's component was `None` before the
+    // This hashed `block.element_name.as_deref()`, and every entry's element name was `None` before the
     // field was removed -- so the term contributed one fixed discriminant to every handle and
     // distinguished nothing. It is spelled `None::<&str>` rather than deleted because deleting it
     // MOVES EVERY HANDLE VALUE, and the identity this computes is the key `BlockIndexMap` files an
@@ -4470,10 +5603,10 @@ pub(super) fn block_index_handle(object_key: &str, block: &BlockIndex) -> u64 {
 
 pub(super) fn block_index_written_key(object_key: &str, block: &BlockIndex) -> String {
     crate::index_log::block_ref_key_from_parts(
-        block.model_id.as_str(),
+        block.model_id().as_str(),
         object_key,
-        // `None`, WHICH IS WHAT THIS ALREADY PASSED. The STORED spelling of a page's key is built
-        // here, so the value must not move: every entry's component was `None` before the field was
+        // `None`, WHICH IS WHAT THIS ALREADY PASSED. The STORED spelling of a block's key is built
+        // here, so the value must not move: every entry's element name was `None` before the field was
         // removed, and passing the constant keeps every written key character-for-character what it
         // was. That is why removing the field costs no `SHARD_INDEX_FORMAT_VERSION` step -- the
         // slot it filled was already absent from the bytes.
@@ -4488,22 +5621,22 @@ pub(super) fn block_index_written_key(object_key: &str, block: &BlockIndex) -> S
 /// One entry per OBJECT, holding that object's block refs directly.
 ///
 /// This replaced two maps keyed by overlapping composites -- (model, object) and
-/// (model, object, component) -- where the shorter key was a byte-for-byte prefix of the longer
+/// (model, object, element name) -- where the shorter key was a byte-for-byte prefix of the longer
 /// one, so every record stored the (model, object) head twice: once as a whole key and once as the
 /// head of a longer one. Measured across both maps at 4000 records: 223588 B of keys held, 110780
 /// nested, a saving of 50.5%. The entry count halves too, because the second map is gone rather
 /// than nested.
 ///
 /// It also makes `len()` the count of distinct OBJECTS, which is the number the stats path
-/// reports. That question is precisely why the per-component map could not simply be dropped in
-/// favour of a range scan over the other: a scan of a map keyed by (object, component) cannot
+/// reports. That question is precisely why the per-element-name map could not simply be dropped in
+/// favour of a range scan over the other: a scan of a map keyed by (object, element name) cannot
 /// count distinct objects without walking every entry.
 ///
 /// # THE THREE WRAPPERS THAT USED TO SIT BETWEEN THE OBJECT AND ITS REFS
 ///
-/// The value was `ObjectBlockRefs { by_component: ComponentList }`, where `ComponentList` was
-/// `Empty | One(ComponentBlocks) | Many(Vec<ComponentBlocks>)` and `ComponentBlocks` was
-/// `{ component: Option<Arc<str>>, refs: BlockRefs }`. Every one of them existed to map a
+/// The value was `ObjectBlockRefs { by_element_name: ElementNameList }`, where `ElementNameList` was
+/// `Empty | One(ElementNameBlocks) | Many(Vec<ElementNameBlocks>)` and `ElementNameBlocks` was
+/// `{ element_name: Option<Arc<str>>, refs: BlockRefs }`. Every one of them existed to map a
 /// CALLER-SUPPLIED ELEMENT NAME onto blocks.
 ///
 /// # THE WRAPPERS WERE FREE IN BYTES AND THE NAME WAS NOT -- 16 PER OBJECT, NOT 96
@@ -4511,19 +5644,19 @@ pub(super) fn block_index_written_key(object_key: &str, block: &BlockIndex) -> S
 /// WRITTEN DOWN BECAUSE THE PLAN THIS WAS BUILT FROM HAD IT WRONG, and so did the first commit
 /// message of the change: "120 bytes of nesting before you reach the 24 that holds anything". That
 /// adds up four DECLARATION widths for types that occupy THE SAME BYTES. `ObjectBlockRefs` had one
-/// field, `ComponentList::One` held its `ComponentBlocks` INLINE, and `ComponentBlocks` was 16 of
+/// field, `ElementNameList::One` held its `ElementNameBlocks` INLINE, and `ElementNameBlocks` was 16 of
 /// name plus 24 of refs with no padding -- so all four were 40 bytes because they WERE the same 40
 /// bytes. Each of the base's own const assertions said 40, 40, 40 and 24, and reading them as a sum
 /// is the field-sum-against-`size_of` mistake in its most inviting form.
 ///
 /// So the per-object cost was 40 and is now 24. The saving is the 16-byte `Option<Arc<str>>` that
 /// held a constant `None`, and the three wrappers around it cost nothing -- which is exactly what
-/// `bucket_node_arms::the_component_level_is_not_a_list_of_one` measured and said in as many words,
+/// `bucket_node_arms::the_element_name_level_is_not_a_list_of_one` measured and said in as many words,
 /// "there are no bytes here to reclaim". That arm was right about the wrapper and looking one level
 /// too high: the bytes were in what the wrapper wrapped.
 ///
 /// There is no name left to map. `insert_object_block_lookup` was the only site in the crate that
-/// ever built a `ComponentBlocks`, and it wrote `component: None` as a literal because the page
+/// ever built a `ElementNameBlocks`, and it wrote `element_name: None` as a literal because the block
 /// entry it files from has no element name to give it. So the list held exactly one entry, that
 /// entry's name was a constant, and `ObjectBlockRefs` was a struct with one field. All three are
 /// deleted and an object now maps straight to its `BlockRefs`.
@@ -4534,15 +5667,15 @@ pub(super) fn block_index_written_key(object_key: &str, block: &BlockIndex) -> S
 ///   * `ObjectBlockRefs` carried `position`, `refs_for`, `all_refs` and `total_refs`. Every one
 ///     was a forwarding method over the list; `all_refs` and `total_refs` ARE `BlockRefs::iter`
 ///     and `BlockRefs::len` once the list is gone.
-///   * `ComponentList` carried the most: `iter`, `binary_search_by`, `insert`, `remove`, `Index`,
+///   * `ElementNameList` carried the most: `iter`, `binary_search_by`, `insert`, `remove`, `Index`,
 ///     `IndexMut`, `IntoIterator` and a hand-written `Serialize`/`Deserialize` pair. All of it is
-///     machinery for holding SEVERAL components -- the inline/spilled trade so a list of one costs
+///     machinery for holding SEVERAL element names -- the inline/spilled trade so a list of one costs
 ///     no allocation, the demotion on removal so an object that briefly held two does not keep the
 ///     vector, and the binary search the removals used to find a named slot. At one slot whose
 ///     name is a constant, each of those is machinery for nothing. The one piece worth keeping is
 ///     the inline/spilled trade itself, and `BlockRefs` already has it for the refs, which is the
 ///     level where it now applies.
-///   * `ComponentBlocks` carried the name field and nothing else.
+///   * `ElementNameBlocks` carried the name field and nothing else.
 ///
 /// THE EMPTY SLOT STOPPED BEING REPRESENTABLE, AND THAT IS A SIMPLIFICATION AND NOT A LOSS. The
 /// list could hold a slot with no refs -- `BlockRefs::remove` leaves `Many(vec![])` behind -- and
@@ -4551,14 +5684,20 @@ pub(super) fn block_index_written_key(object_key: &str, block: &BlockIndex) -> S
 ///
 /// # NO FORMAT STAMP IS OWED, AND IT IS CHECKED RATHER THAN ASSUMED
 ///
-/// The field holding this is `#[serde(default, skip_serializing)]` on `CoreIndex` and is rebuilt
-/// by a full bucket walk on load (`persistence`'s two `rebuild_object_block_lookup` calls). An
+/// The field holding this is `#[serde(default, skip_serializing)]` on `CoreIndex`, and what fills
+/// it on load is the DECODE, which files each block as it reads it.
+///
+/// THE TWO `rebuild_object_block_lookup` CALLS THIS PARAGRAPH USED TO NAME ARE GONE WITH THE
+/// FUNCTION, and the correction is made here rather than left standing because this is the
+/// paragraph a later change reads to decide whether it owes a stamp. The rebuild walked the blocks
+/// and read each one's key; the key left the entry at `SHARD_INDEX_FORMAT_VERSION` 27, so there
+/// was nothing left to rebuild FROM. The conclusion below is unchanged -- it never rested on
+/// WHICH pass fills the field, only on the field not being written. An
 /// index stamped with the current `SHARD_INDEX_FORMAT_VERSION` cannot carry it, because the writer
-/// skips it; an index stamped lower is refused by `persistence`'s `<` comparison. So the wire
-/// shape below has no reader a stamp could protect. The one observable difference for a
-/// pre-version index that DOES carry the old shape is which counter it lands in --
-/// `IndexLoadPath::Undecodable` rather than `RefusedStaleStamp` -- and both return `Ok(None)` and
-/// fall back to WAL replay.
+/// skips it; an index stamped lower is refused by the container header's version check in
+/// `decode_index_bytes`, before any payload is read. So the wire shape below has no reader a stamp
+/// could protect. A pre-version index that DOES carry the old shape lands in
+/// `IndexLoadPath::Undecodable`, returns `Ok(None)` and falls back to WAL replay.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     from = "BTreeMap<String, BlockRefs>",
@@ -4582,14 +5721,14 @@ pub(super) struct ObjectBlockLookup {
 ///      variant that keeps the key is a regression before a single tree node is counted.
 ///   2. THE KEY IS NOT A WORKING SET. IT IS THE SOURCE OF A WRITTEN FIELD. `impl Serialize for
 ///      CoreIndex` builds [`BlockKeysByPosition::from_lookup`] IN EVERY BUILD and composes each
-///      page's written key from it -- its own note says a release build without the inversion
-///      "would write no key at all" -- because the page entry carries no identity of its own.
+///      block's written key from it -- its own note says a release build without the inversion
+///      "would write no key at all" -- because the block entry carries no identity of its own.
 ///      Readers beside the encoder reach the same inversion through `block_identities`,
 ///      `identity_of`, `live_identity` and `block_identities_in`, and they were counted by the
 ///      COMPILER rather than by a grep over a method name: taking the object key off that inversion is twenty-four compiler diagnostics across ten files, TWENTY of them in production code and four in tests. The governing
 ///      rule is spelled out at `index_log.rs::strip_block_ref_key_repeat`: for a field omitted
 ///      because it is derivable, find WHO READS THE RECONSTRUCTION first. Here this allocation IS
-///      the reconstruction, so dropping it writes an index whose pages name no object.
+///      the reconstruction, so dropping it writes an index whose blocks name no object.
 ///   3. THE DERIVATION AVAILABLE IS MERGEABLE BY ONE BYTE. `hashing::stable_object_hash` is
 ///      FNV-1a-64, `h <- (h ^ b) * P` with `P` odd, so two running states take the same value on
 ///      the next byte if and only if they differ in their low eight bits ALONE. A chosen-key
@@ -4599,6 +5738,54 @@ pub(super) struct ObjectBlockLookup {
 ///      ground 1 again. Object keys arrive from the caller, so there is no funnel to hold a
 ///      uniqueness property the way `block_index_handle`'s single emitter holds its own.
 ///      `an_integer_addressed_lookup_serves_another_objects_refs` drives both halves.
+///   4. RELOCATING THE REFS INTO THE SLOT ENTRY IS NEITHER OF THE ABOVE, AND IT HAS SHIPPED.
+///      Each object's refs live in its `ObjectSlot` wherever the object HAS a slot row. This
+///      struct is what remains: the home for the kinds that have none.
+///
+///      WHAT IT BOUGHT, measured by
+///      `index_bytes_per_key::what_folding_the_block_refs_into_the_slot_would_save` before it was
+///      built and by `the_amplification_set_at_two_arms_four_times_apart` after: one per-object
+///      structure instead of two, worth 50.9 B/key at 1,792 keys and 50.9 at 7,168 -- a slope and
+///      not a constant divided by keys. `Option<BlockRefs>` turned out to cost ZERO over the bare
+///      union (a `Vec` pointer's niche is a RANGE, not the single value 0), so the slot is 48 B
+///      and the bucket 65, exactly the width the price assumed.
+///
+///      IT IS NOT GROUND 1, 2 OR 3. The address is still the object KEY, and the identity still
+///      exists -- so nothing above applies. What it cost instead was a
+///      `SHARD_INDEX_FORMAT_VERSION` step, because the consolidated map had to move from a
+///      top-level key of `ShardState` into `CoreIndex`: `impl Serialize for CoreIndex` composes
+///      every live block's written key from the refs, `serialize_block_index` REFUSES a block it
+///      cannot name, and a sibling field of `bucket_index` is unreachable from that encoder --
+///      `BucketNodeAt` says why, which is that no derive and no `serialize_with` can pass a
+///      sibling down.
+///
+///      # WHY THIS STRUCT STILL EXISTS, AND IT IS NOT A LEFTOVER
+///
+///      FOUR LIVE KINDS HAVE NO SLOT ROW TO FOLD INTO, measured over the write path by
+///      `where_an_objects_refs_could_live::where_each_kinds_refs_end_up`: `hash`, `set`, `zset`
+///      and `list` keep their rows in `RecordedMap`, whose value is the object's ELEMENTS and not
+///      an `ObjectSlot`, and `ContextNode` keeps a bare `ElementEntry` in `side_tables`. Giving
+///      them a row here instead would mean a CARRIER row in a durable map whose outer iteration
+///      feeds the dump manifest digest -- a row that exists only to hold refs changes what a
+///      restore validates. So they are served from this struct, and that arm asserts BOTH columns
+///      are populated so neither home can go quietly empty.
+///
+///      # THE TWO HALVES OF THE ROUTING, AND WHY THE SECOND IS NOT OPTIONAL
+///
+///      `insert_object_block_lookup` files into the slot when the object has a row and here when
+///      it does not. That alone would have saved NOTHING on the corpus the published figure uses:
+///      `where_an_objects_refs_could_live::whether_a_slot_row_exists_when_its_block_is_filed`
+///      measures that a first write has no row yet -- the row holds the object's ADDRESS and the
+///      address IS where the block landed, so a first write cannot install the row before filing
+///      the block. Every single-block object would have stayed here while every test passed. The
+///      second half is [`CoreIndex::adopt_refs_into_slot`], called by the door that installs a
+///      row.
+///
+///      BOTH HOMES ARE READ BY [`CoreIndex::object_block_refs`], so a missed adoption door costs
+///      FOOTPRINT and not correctness -- which is the right failure mode and an invisible one,
+///      hence the arm above reporting where each kind's refs actually landed.
+///
+///      `an_integer_addressed_lookup_serves_another_objects_refs` drives both halves of ground 3.
 const _: () = assert!(std::mem::size_of::<(Arc<str>, BlockRefs)>() == 40);
 /// Pinned on its own, because a width pin admits every alignment that divides it.
 const _: () = assert!(std::mem::align_of::<(Arc<str>, BlockRefs)>() == 8);
@@ -4615,13 +5802,13 @@ const _: () = assert!(std::mem::size_of::<(u64, (Arc<str>, BlockRefs))>() == 48)
 /// count, so that level is a constant head and not a per-object tree.
 const _: () = assert!(std::mem::size_of::<((u8, Arc<str>), BlockRefs)>() == 48);
 
-/// Whether this component argument names THE ONLY SLOT THERE IS.
+/// Whether this element name argument names THE ONLY SLOT THERE IS.
 ///
 /// # THIS IS THE ONE PIECE OF THE DELETED LEVELS THAT HAD TO STAY
 ///
-/// The component argument on this lookup's readers and removers is NOT always `None`, and
+/// The element name argument on this lookup's readers and removers is NOT always `None`, and
 /// believing otherwise is the way to get this collapse wrong. Two production sites reach it with a
-/// real `Some`: `bucket_store::bucket_index_block_address`, which passes a caller's component
+/// real `Some`: `bucket_store::bucket_index_block_address`, which passes a caller's element name
 /// straight through from the slow read path, and [`CoreIndex::contains_object_block_address`],
 /// which `storage_bucket_internals`'s hash-field sync asks `Some(field)` once per field.
 ///
@@ -4631,10 +5818,10 @@ const _: () = assert!(std::mem::size_of::<((u8, Arc<str>), BlockRefs)>() == 48);
 /// search returned `Err` and every caller took its miss branch.
 ///
 /// Spelled once, because the consequence of the three callers drifting apart on it is not a bigger
-/// index: a `Some` that started hitting would serve an object's whole page as the answer to a
+/// index: a `Some` that started hitting would serve an object's whole block as the answer to a
 /// field lookup that has always, correctly, found nothing.
-fn names_the_only_slot(component: Option<&str>) -> bool {
-    component.is_none()
+fn names_the_only_slot(element_name: Option<&str>) -> bool {
+    element_name.is_none()
 }
 
 impl ObjectBlockLookup {
@@ -4801,7 +5988,7 @@ impl From<ObjectBlockLookup> for BTreeMap<String, BlockRefs> {
         let mut flat = BTreeMap::new();
         for (model, objects) in nested.by_model {
             for (object, refs) in objects {
-                flat.insert(object_component_lookup_key(&model, &object), refs);
+                flat.insert(object_element_name_lookup_key(&model, &object), refs);
             }
         }
         flat
@@ -4809,7 +5996,7 @@ impl From<ObjectBlockLookup> for BTreeMap<String, BlockRefs> {
 }
 
 /// A kind is drawn from a fixed set of literals in the code, so a pool of them is bounded. A
-/// component name is not -- it comes from the caller -- and the cap is what makes sharing it safe
+/// element name is not -- it comes from the caller -- and the cap is what makes sharing it safe
 /// anyway: past the cap a name still works, it just allocates as it did before. So the cap is not
 /// a tuning knob, it is the thing that lets an unbounded input share a bounded pool.
 const KIND_POOL_CAP: usize = 64;
@@ -4821,13 +6008,13 @@ pub(super) fn intern_shared(pool: &mut std::collections::HashSet<Arc<str>>, kind
 
 /// Headroom in the same pool that only a KIND may use.
 ///
-/// Components are one per field, member or element, so they reach `KIND_POOL_CAP` on the first
+/// Element names are one per field, member or element, so they reach `KIND_POOL_CAP` on the first
 /// container key written and then the pool takes nothing new. Kinds are a closed set this engine
 /// spells itself -- about five -- so a reserve this size is never the binding constraint for them
 /// and the pool stays bounded by `KIND_POOL_CAP + KIND_RESERVE` either way.
 const KIND_RESERVE: usize = 16;
 
-/// Intern a KIND. Sees the reserve; a component does not.
+/// Intern a KIND. Sees the reserve; an element name does not.
 pub(super) fn intern_kind(pool: &mut std::collections::HashSet<Arc<str>>, kind: &str) -> Arc<str> {
     intern_up_to(pool, kind, KIND_POOL_CAP + KIND_RESERVE)
 }
@@ -4847,16 +6034,16 @@ fn intern_up_to(
     shared
 }
 
-/// The blocks holding one component, with the single-block case held inline.
+/// The blocks holding one element name, with the single-block case held inline.
 ///
 /// Measured over a corpus mixing single-value objects and multi-field ones: 3600 of 3600
-/// components hold exactly one ref. That is not a property of the workload mix the way the
-/// component count per object is -- it held for both object shapes -- so the single case is worth
+/// element names hold exactly one ref. That is not a property of the workload mix the way the
+/// element name count per object is -- it held for both object shapes -- so the single case is worth
 /// having a shape for.
 ///
 /// A `Vec` for one element costs a 24-byte header and, more expensively, its own heap allocation
 /// to hold a single 24-byte value. Inline costs 8 bytes more inside the enclosing vector and no
-/// allocation at all. The spilled arm keeps the behaviour unchanged for a component that does span
+/// allocation at all. The spilled arm keeps the behaviour unchanged for an element name that does span
 /// several blocks -- nothing in the measured corpus does, but the format allows it, so it stays
 /// representable rather than being asserted away.
 ///
@@ -4871,8 +6058,8 @@ pub(super) enum BlockRefs {
 /// THE LOOKUP'S PER-OBJECT VALUE, AND WHAT IT REPLACED.
 ///
 /// `BlockRefs` is now the value `ObjectBlockLookup` holds for each object, which is where the
-/// collapse's saving lands. The value was an `ObjectBlockRefs` holding a `ComponentList` holding a
-/// `ComponentBlocks` holding this -- and all four were 40, 40, 40 and 24 because the first three
+/// collapse's saving lands. The value was an `ObjectBlockRefs` holding a `ElementNameList` holding a
+/// `ElementNameBlocks` holding this -- and all four were 40, 40, 40 and 24 because the first three
 /// WERE THE SAME 40 BYTES, nested inline. The step is 40 to 24 per object: the 16 bytes of the
 /// always-`None` `Option<Arc<str>>`, and nothing for the wrappers. See [`ObjectBlockLookup`] on why
 /// reading those four declarations as a 120-byte sum is the mistake it looks like.
@@ -4910,7 +6097,7 @@ const _: () = assert!(
 
 /// AND THE WIDTH THIS REPLACED, DECOMPOSED IN TERMS OF TYPES THAT STILL EXIST.
 ///
-/// `ComponentBlocks` was `Option<Arc<str>>` plus `BlockRefs` with no padding, so its 40 is still
+/// `ElementNameBlocks` was `Option<Arc<str>>` plus `BlockRefs` with no padding, so its 40 is still
 /// checkable with the type itself deleted -- which is the point: a "before" number quoted in a
 /// comment goes stale silently, and this one cannot. If the name's width or the refs' width moves,
 /// this goes red and the 40-to-24 claim above has to be restated rather than left wrong.
@@ -4920,6 +6107,18 @@ const _: () = assert!(
 /// The half of that sum the collapse removed, named on its own so the saving is not inferred from
 /// a subtraction: the element name was 16 bytes and held a constant `None`.
 const _: () = assert!(std::mem::size_of::<Option<Arc<str>>>() == 16);
+
+#[cfg(test)]
+thread_local! {
+    static BLOCK_REF_VECTOR_SHIFTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn measure_block_ref_vector_shifts_for_test<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    BLOCK_REF_VECTOR_SHIFTS.with(|count| count.set(0));
+    let result = work();
+    (result, BLOCK_REF_VECTOR_SHIFTS.with(std::cell::Cell::get))
+}
 
 impl BlockRefs {
     pub(super) fn as_slice(&self) -> &[BlockLookupRef] {
@@ -4998,6 +6197,8 @@ impl BlockRefs {
             Self::Many(values) => match values.binary_search(&value) {
                 Ok(_) => false,
                 Err(at) => {
+                    #[cfg(test)]
+                    BLOCK_REF_VECTOR_SHIFTS.with(|count| count.set(count.get() + values.len() - at));
                     values.insert(at, value);
                     true
                 }
@@ -5089,7 +6290,7 @@ pub(super) struct DirtyObjectIndex {
 ///      `storage_bucket_internals`'s ownership reconstruct asks `contains(entry.object_key)` once
 ///      per live entry; `engine::object_manager_stats` ITERATES these keys and hands each to
 ///      `bucket_index_target_buckets_for_object_key`, which needs the text to route. A ring of
-///      derived ids answers neither. The text is not recoverable from an id -- the page entry
+///      derived ids answers neither. The text is not recoverable from an id -- the block entry
 ///      holds no identity, and this index is not the object lookup -- and `remove` by a derived id
 ///      would clear the dirty mark of any other key sharing that id, which is a dirty object that
 ///      is never dumped. That is the one failure this index exists to prevent, so the ring trades
@@ -5257,6 +6458,11 @@ impl DirtyObjectIndex {
         self.by_key.contains_key(object_key)
     }
 
+    /// Whether `object_key` is already marked dirty under exactly `routing_bucket`.
+    pub(super) fn is_marked_at(&self, object_key: &str, routing_bucket: u32) -> bool {
+        self.by_key.get(object_key) == Some(&routing_bucket)
+    }
+
     /// Every dirty object key, in key order -- what iterating the flat set gave.
     pub(super) fn iter(&self) -> impl Iterator<Item = &str> + '_ {
         self.by_key.keys().map(|key| &**key)
@@ -5294,17 +6500,17 @@ impl DirtyObjectIndex {
         })
     }
 
-    /// Swap this index's OWN copy of a key for the handle the page index holds.
+    /// Swap this index's OWN copy of a key for the handle the block index holds.
     ///
     /// WHY THIS EXISTS WHEN `insert_shared` ALREADY DOES THE RIGHT THING. It does, and it is wired:
     /// both sites that mark an object dirty read `any_shared_object_key` first and hand the handle
     /// in when there is one. An ORDERING defeats it. On an object's FIRST write the mark runs before
-    /// its page is filed, so the lookup has nothing to hand over, the `None` arm allocates a second
+    /// its block is filed, so the lookup has nothing to hand over, the `None` arm allocates a second
     /// copy of the characters, and every later `insert` for that object takes `insert_inner`'s
     /// early return and never reconsiders. The result is permanent: measured at 24.0 B/key across
     /// 40,040 keys, with ZERO of the dirty index's allocations shared with the bucket index.
     ///
-    /// So this is called once the page IS filed, when the handle finally exists -- the same
+    /// So this is called once the block IS filed, when the handle finally exists -- the same
     /// adopt-afterwards shape the ordered deadline map uses, for the same reason.
     ///
     /// POINTER IDENTITY IS THE WHOLE POINT, AND IT IS WHY A CONTENTS CHECK CANNOT WITNESS THIS.
@@ -5368,7 +6574,7 @@ impl DirtyObjectIndex {
             .insert(shared);
     }
 
-    /// The address of this index's key allocation, so a test can assert it IS the page
+    /// The address of this index's key allocation, so a test can assert it IS the block
     /// index's rather than an equal copy. Contents cannot tell those apart; pointers can --
     /// the same reason `ObjectBlockLookup::key_ptr` exists.
     #[cfg(test)]
@@ -5433,11 +6639,11 @@ impl DirtyObjectIndex {
     /// Does this routing bucket hold a dirty object? One ordered-map lookup.
     ///
     /// WHAT THIS REPLACES, AND WHY IT IS THE SAFE DIRECTION. `refresh_one_bucket_runtime_flags`
-    /// answered the same question by folding `any(page.dirty)` over every page the bucket holds.
+    /// answered the same question by folding `any(block.dirty)` over every block the bucket holds.
     /// This index is a strict SUPERSET of what that fold can find:
-    /// `dirty_objects_versus_the_blocks_own_dirty_flags` measures zero pages dirty whose object is
-    /// not in here, while half the members have no live page at all -- a string write marks the
-    /// data object AND its control-state record, and control state is not page-backed. So reading
+    /// `dirty_objects_versus_the_blocks_own_dirty_flags` measures zero blocks dirty whose object is
+    /// not in here, while half the members have no live block at all -- a string write marks the
+    /// data object AND its control-state record, and control state is not block-backed. So reading
     /// this can only ever report MORE dirt, which refuses a bucket release and raises an eviction
     /// weight; it cannot report less, which is the direction that would lose unflushed state.
     pub(super) fn has_bucket(&self, routing_bucket: u32) -> bool {
@@ -5729,8 +6935,8 @@ pub(super) struct BucketNode {
     ///
     /// # WHY IT IS NOT ON THE ENTRY
     ///
-    /// A LIVE entry is a per-PAGE fact: the page's own frame names every element on it, so the
-    /// entry needs no element name and dropping it is what one entry a page means. A TOMBSTONE is
+    /// A LIVE entry is a per-BLOCK fact: the block's own frame names every element on it, so the
+    /// entry needs no element name and dropping it is what one entry a block means. A TOMBSTONE is
     /// a per-ELEMENT fact -- recording WHICH element was removed is its whole content -- so a
     /// nameless one is not smaller, it is useless. Two consequences, both measured: the re-add
     /// sweep could not tell whose tombstone it was holding, so re-adding Y cleared X's and X came
@@ -5738,13 +6944,13 @@ pub(super) struct BucketNode {
     /// retention could not be bounded, so four removals of ONE member left four tombstones.
     ///
     /// A single struct cannot have a field only some of its instances pay for, and the entry is
-    /// the structure the index is MADE of -- one per page, millions of them, almost all live. So
+    /// the structure the index is MADE of -- one per block, millions of them, almost all live. So
     /// the name lives beside the entries instead, where ONLY A REMOVAL PAYS for it.
     ///
     /// # A VEC AND NOT A MAP
     ///
     /// Bounded at one row per distinct element removed, and every reader of it is already walking
-    /// this bucket's whole page list in the same call -- the sweep's probe, the two rebuilds'
+    /// this bucket's whole block list in the same call -- the sweep's probe, the two rebuilds'
     /// live-again test, the removal's already-tombstoned test. A linear find over the rows is
     /// strictly smaller than the walk it rides along with, and a map keyed by a tuple would have
     /// had to be given a string spelling to cross the wire.
@@ -5763,7 +6969,7 @@ pub(super) struct BucketNode {
     pub(super) tombstone_elements: TombstoneElements,
 }
 
-/// The element one tombstone entry is about, and the page that entry names.
+/// The element one tombstone entry is about, and the block that entry names.
 ///
 /// `page` is the tombstone entry's `(slab, offset, length)` -- how a page is identified everywhere
 /// in this index now that an entry does not name its element. It is STABLE across a dump and a
@@ -5773,8 +6979,8 @@ pub(super) struct BucketNode {
 pub(super) struct TombstoneElement {
     pub(super) object_key: Arc<str>,
     pub(super) model_id: crate::engine::storage_bucket_internals::StoredModelKind,
-    pub(super) component: Arc<str>,
-    #[serde(rename = "block", alias = "page")]
+    pub(super) element_name: Arc<str>,
+    #[serde(rename = "block")]
     pub(super) block: (u64, u64, u64),
 }
 
@@ -5786,16 +6992,23 @@ pub(super) struct TombstoneElement {
 /// `MirrorAlwaysMapped` against `MirrorAlwaysIndirect`, and the indirect form is one word.
 ///
 /// THE INDIRECTION IS PAID BY REMOVALS ONLY, which is the whole shape of this change: the element
-/// name left the ENTRY -- one per page, millions of them, almost all live -- for a structure only a
+/// name left the ENTRY -- one per block, millions of them, almost all live -- for a structure only a
 /// removal allocates. A bucket that has never had one holds `None` and dereferences nothing.
 ///
 /// `None` and `Some(empty)` are the same state to every reader here, and the reconcile that can
 /// empty the vector puts it back to `None` so the two cannot both be reachable with different
 /// behaviour.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct TombstoneElements(Option<Box<Vec<TombstoneElement>>>);
+pub(super) struct TombstoneElements(Option<Box<tombstone_identity_filter::TombstoneRows>>);
+
+#[path = "tombstone_identity_filter.rs"]
+mod tombstone_identity_filter;
 
 impl TombstoneElements {
+    fn from_rows(rows: Vec<TombstoneElement>) -> Self {
+        if rows.is_empty() { Self::default() }
+        else { Self(Some(Box::new(tombstone_identity_filter::TombstoneRows::new(rows)))) }
+    }
     pub(super) fn is_empty(&self) -> bool {
         self.0.as_ref().is_none_or(|rows| rows.is_empty())
     }
@@ -5808,12 +7021,26 @@ impl TombstoneElements {
         self.0.iter().flat_map(|rows| rows.iter())
     }
 
-    fn iter_mut(&mut self) -> impl Iterator<Item = &mut TombstoneElement> {
-        self.0.iter_mut().flat_map(|rows| rows.iter_mut())
+    fn update_block(&mut self, model_id: crate::engine::storage_bucket_internals::StoredModelKind,
+        object_key: &str, element_name: &str, block: (u64, u64, u64)) -> bool
+    {
+        self.0.as_mut().is_some_and(|rows| rows.update_block(model_id, object_key, element_name, block))
+    }
+
+    fn find(&self, model_id: crate::engine::storage_bucket_internals::StoredModelKind,
+        object_key: &str, element_name: &str) -> Option<&TombstoneElement>
+    {
+        self.0.as_ref()?.find(model_id, object_key, element_name)
+    }
+
+    fn may_contain(&self, model_id: crate::engine::storage_bucket_internals::StoredModelKind,
+        object_key: &str, element_name: &str) -> bool
+    {
+        self.0.as_ref().is_some_and(|rows| rows.may_contain(model_id, object_key, element_name))
     }
 
     fn push(&mut self, row: TombstoneElement) {
-        self.0.get_or_insert_with(Box::default).push(row);
+        self.0.get_or_insert_with(|| Box::new(tombstone_identity_filter::TombstoneRows::new(Vec::new()))).push(row);
     }
 
     /// Retain, and DROP THE ALLOCATION when nothing is left, so `None` is the only spelling of
@@ -5851,15 +7078,11 @@ impl<'de> Deserialize<'de> for TombstoneElements {
         D: serde::Deserializer<'de>,
     {
         let rows: Vec<TombstoneElement> = Deserialize::deserialize(deserializer)?;
-        Ok(if rows.is_empty() {
-            Self(None)
-        } else {
-            Self(Some(Box::new(rows)))
-        })
+        Ok(Self::from_rows(rows))
     }
 }
 
-/// How a tombstone row and a tombstone entry agree on which page they mean.
+/// How a tombstone row and a tombstone entry agree on which block they mean.
 ///
 /// The same triple `engine::live_block_key` computes, spelled here because `state` is below
 /// `engine` in the module tree and this is the one place the node itself needs it.
@@ -5960,11 +7183,11 @@ pub(super) fn tombstone_block_key(address: &ElementEntry) -> (u64, u64, u64) {
 /// is not a trade. There was no slack to absorb even the one word: the tail was six rounded to
 /// eight and the new field lands in a word of its own, so this is eight real bytes a bucket.
 ///
-/// WHAT IT BOUGHT, AND THE DENOMINATORS ARE WHY IT IS A TRADE. `BlockIndex` -- one per PAGE, which
+/// WHAT IT BOUGHT, AND THE DENOMINATORS ARE WHY IT IS A TRADE. `BlockIndex` -- one per BLOCK, which
 /// is the structure the index is MADE of -- stopped carrying `Option<Arc<str>>` for an element name
 /// that only a tombstone ever needed, and went 56 to 40. So eight bytes a BUCKET buys sixteen
-/// bytes a PAGE, and a bucket holds many pages: at the 1023-bucket default a shard pays about 8 KiB
-/// for it and recovers sixteen bytes on every page entry it holds.
+/// bytes a BLOCK, and a bucket holds many blocks: at the 1023-bucket default a shard pays about 8 KiB
+/// for it and recovers sixteen bytes on every block entry it holds.
 const _: () = assert!(std::mem::size_of::<BucketNode>() == 96);
 
 impl BucketNode {
@@ -5981,7 +7204,7 @@ impl BucketNode {
     ///
     /// THE IDENTITY ARRIVES AS A PARAMETER, for the same reason the four derivations in
     /// `070f24334` take it: it is leaving the entry, and a handle computed from
-    /// `page.object_key` is a handle no caller can supply once the field is gone. Same bytes into
+    /// `block.object_key` is a handle no caller can supply once the field is gone. Same bytes into
     /// the same hasher in the same order, so every handle is byte-identical; what moves is where
     /// the key comes from.
     pub(super) fn insert_block(
@@ -6050,7 +7273,7 @@ impl BucketNode {
 
     /// RECORD WHICH ELEMENT A TOMBSTONE ENTRY IN THIS BUCKET IS ABOUT.
     ///
-    /// Keyed on what identifies the element -- object, kind, name -- and valued by the PAGE the
+    /// Keyed on what identifies the element -- object, kind, name -- and valued by the BLOCK the
     /// tombstone entry names, so both of the questions the removal machinery asks can be answered:
     /// "is this element already tombstoned" reads the key, and "which entry do I take when this
     /// element is written back" reads the value.
@@ -6063,7 +7286,7 @@ impl BucketNode {
     ///
     /// This took `&str` and finished with `object_key: Arc::from(object_key)`, so the row owned
     /// a second copy of characters something else already had. Measured: with the object still
-    /// alive, the page index held the key at one address and the row it wrote held it at
+    /// alive, the block index held the key at one address and the row it wrote held it at
     /// another -- `what_the_tombstone_path_files_and_what_it_allocates`.
     ///
     /// The waste was plainest at the two rebuild callers, which pass `&element.object_key` -- a
@@ -6076,48 +7299,64 @@ impl BucketNode {
         &mut self,
         object_key: &Arc<str>,
         model_id: crate::engine::storage_bucket_internals::StoredModelKind,
-        component: &str,
+        element_name: &str,
         address: &ElementEntry,
     ) {
         let block = tombstone_block_key(address);
-        if let Some(row) = self.tombstone_elements.iter_mut().find(|row| {
-            row.model_id == model_id
-                && &*row.object_key == &**object_key
-                && &*row.component == component
-        }) {
-            row.block = block;
+        if self.tombstone_elements.update_block(model_id, object_key, element_name, block) {
             return;
         }
         self.tombstone_elements.push(TombstoneElement {
             // CLONING A HANDLE, NOT COPYING CHARACTERS. This was `Arc::from(object_key)`.
             object_key: Arc::clone(object_key),
             model_id,
-            component: Arc::from(component),
+            element_name: Arc::from(element_name),
             block,
         });
     }
 
-    /// The page the tombstone for this element names, if this bucket holds one.
+    /// Replace a reconstructed row list, preserving first position and last address per identity.
+    pub(super) fn rebuild_tombstone_elements(&mut self, mut rows: Vec<TombstoneElement>) {
+        let mut positions = HashMap::new();
+        let mut kept = 0;
+        for read in 0..rows.len() {
+            let row = &rows[read];
+            let identity = (row.model_id, Arc::clone(&row.object_key), Arc::clone(&row.element_name));
+            match positions.entry(identity) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let index: usize = *entry.get();
+                    rows[index].block = rows[read].block;
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(kept);
+                    rows.swap(kept, read);
+                    kept += 1;
+                }
+            }
+        }
+        if kept < rows.len() {
+            rows.truncate(kept);
+            rows.shrink_to_fit();
+        }
+        self.tombstone_elements = TombstoneElements::from_rows(rows);
+    }
+
+    /// The block the tombstone for this element names, if this bucket holds one.
     pub(super) fn tombstone_element_block(
         &self,
         object_key: &str,
         model_id: crate::engine::storage_bucket_internals::StoredModelKind,
-        component: &str,
+        element_name: &str,
     ) -> Option<(u64, u64, u64)> {
         self.tombstone_elements
-            .iter()
-            .find(|row| {
-                row.model_id == model_id
-                    && &*row.object_key == object_key
-                    && &*row.component == component
-            })
+            .find(model_id, object_key, element_name)
             .map(|row| row.block)
     }
 
-    /// The element the tombstone entry over this page is about.
+    /// The element the tombstone entry over this block is about.
     ///
     /// The other direction, for the two rebuilds: they hold a tombstone ENTRY and have to decide
-    /// whether its element is live again, which is a question about the element and not the page.
+    /// whether its element is live again, which is a question about the element and not the block.
     pub(super) fn tombstone_element_at(&self, address: &ElementEntry) -> Option<&TombstoneElement> {
         let block = tombstone_block_key(address);
         self.tombstone_elements.iter().find(|row| row.block == block)
@@ -6128,12 +7367,13 @@ impl BucketNode {
         &mut self,
         object_key: &str,
         model_id: crate::engine::storage_bucket_internals::StoredModelKind,
-        component: &str,
+        element_name: &str,
     ) {
+        if !self.tombstone_elements.may_contain(model_id, object_key, element_name) { return; }
         self.tombstone_elements.retain(|row| {
             !(row.model_id == model_id
                 && &*row.object_key == object_key
-                && &*row.component == component)
+                && &*row.element_name == element_name)
         });
     }
 
@@ -6146,9 +7386,9 @@ impl BucketNode {
 
     /// Put the rows back in step with the entries, DERIVED from the entries rather than trusted.
     ///
-    /// A row whose page no longer carries a deleted entry in this bucket describes a tombstone that
+    /// A row whose block no longer carries a deleted entry in this bucket describes a tombstone that
     /// is not here. That is the drift direction a reconcile can fix, and it is fixed the way
-    /// `reconcile_object_index_with_live_blocks` fixes the object list: by deriving from the pages,
+    /// `reconcile_object_index_with_live_blocks` fixes the object list: by deriving from the blocks,
     /// at the pass every bucket mutation already funnels through, instead of asking each mutation
     /// site to remember. The OTHER direction -- a deleted entry with no row -- is not repairable
     /// here and is not left to chance either: `insert_container_tombstone_entry` is the one
@@ -6157,16 +7397,22 @@ impl BucketNode {
         if self.tombstone_elements.is_empty() {
             return;
         }
-        let blocks: std::collections::BTreeSet<(u64, u64, u64)> = self
+        let mut blocks: Vec<(u64, u64, u64)> = self
             .block_index
             .values()
-            .filter(|block| block.deleted)
+            .filter(|block| block.deleted())
             .map(|block| tombstone_block_key(&block.address))
             .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
         self.tombstone_elements
-            .retain(|row| blocks.contains(&row.block));
+            .retain(|row| blocks.binary_search(&row.block).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "tombstone_reconcile_cost_tests.rs"]
+mod tombstone_reconcile_cost_tests;
 
 /// THE STORED SPELLING, WRITTEN OUT BY HAND BECAUSE THE DECLARATION NO LONGER MATCHES IT.
 ///
@@ -6191,9 +7437,9 @@ impl BucketNode {
 ///     engine writes does not carry it, and an index this engine writes has to load. An index
 ///     THIS engine writes will not load in an engine older than this change, which is the whole
 ///     of the break and is why it is stated here rather than discovered;
-///   * `object_ids`, `deleted_object_ids` and `page_refs` are still accepted as aliases, which is
-///     what lets the oldest written index load -- `core_index_loads_legacy_bucket_page_field_names`
-///     holds that spelling and an alias dropped from here is a store that stops loading;
+///   * each field has ONE accepted spelling. `object_ids`, `deleted_object_ids`, `page_index` and
+///     `page_refs` are not read: a key nothing declares falls to `Ignore`, so a document that
+///     spells one loads with that field empty;
 ///   * the fields that had `#[serde(default)]` still default when the key is absent, and the ones
 ///     that did not still REFUSE a node that omits them. Presence comes from the wire.
 ///
@@ -6205,20 +7451,20 @@ impl BucketNode {
 // `#[cfg(test)] impl Serialize for BucketNode` and the matching one for `BlockIndexMap` let a
 // test write `serde_json::to_string(&node)` and get bytes whose page keys were composed from the
 // entries' own copies of the identity. With that copy gone the only thing such an impl could
-// compose is a key naming nothing, once per page, returned as `Ok` -- and an inherent impl on the
+// compose is a key naming nothing, once per block, returned as `Ok` -- and an inherent impl on the
 // type is reachable from anywhere in the test tree, so nothing would ask the caller for the
 // identity it means.
 //
 // [`NodeNamedBy`] and [`BlockIndexNamedBy`] replace them. They are wrappers, so every one of the
 // twenty-six arms now states the objects its fixture wrote, and the compiler asked each of them
-// to. Their doc carries why the objects are matched by handle rather than listed per page.
+// to. Their doc carries why the objects are matched by handle rather than listed per block.
 
-/// THE BODY EVERY NODE DOOR GOES THROUGH, PARAMETERISED ON HOW THE PAGE INDEX IS WRITTEN.
+/// THE BODY EVERY NODE DOOR GOES THROUGH, PARAMETERISED ON HOW THE BLOCK INDEX IS WRITTEN.
 ///
-/// The page index used to be composed inside this function from an `Option` context, which is
+/// The block index used to be composed inside this function from an `Option` context, which is
 /// what let the keyless case exist. It arrives as a value that already knows how to write itself,
 /// so there is one body, no `Option`, and exactly two things that can be passed: the production
-/// [`BlockIndexAt`], which is handed the identity from beside each page, and the `#[cfg(test)]`
+/// [`BlockIndexAt`], which is handed the identity from beside each block, and the `#[cfg(test)]`
 /// [`PageIndexFromTheEntriesOwnCopies`], which is not reachable from production code.
 fn serialize_bucket_node<S, P>(
     node_ref: &BucketNode,
@@ -6308,13 +7554,7 @@ const BUCKET_NODE_FIELDS: &[&str] = &[
     "last_dump_sequence",
     "object_index",
     "deleted_object_index",
-    // THE CANONICAL SPELLING FIRST, THE TWO OLDER ONES AFTER IT. The reader has to accept the
-    // name a converged writer will write BEFORE that writer exists, or landing the reader first
-    // buys nothing: a reader that accepts only what it would write rejects its own future as
-    // surely as one that accepts only the past rejects its history. Until this entry existed the
-    // accepted set held two RETIRED spellings and not the current one.
     "block_index",
-    "page_index",
     "tombstone_elements",
 ];
 
@@ -6347,12 +7587,12 @@ impl<'de> Deserialize<'de> for BucketNodeField {
                     "ttl_ms" => BucketNodeField::TtlMs,
                     "dirty_generation" => BucketNodeField::DirtyGeneration,
                     "last_dump_sequence" => BucketNodeField::LastDumpSequence,
-                    // The three older spellings, each alongside the one that replaced it.
-                    "object_index" | "object_ids" => BucketNodeField::ObjectIndex,
-                    "deleted_object_index" | "deleted_object_ids" => {
-                        BucketNodeField::DeletedObjectIndex
-                    }
-                    "block_index" | "page_index" | "page_refs" => BucketNodeField::BlockIndex,
+                    // One spelling each. The older ones (`object_ids`, `deleted_object_ids`,
+                    // `page_index`, `page_refs`) are not accepted: the first release carries no
+                    // installed base, and an unrecognised key falls to `Ignore` below.
+                    "object_index" => BucketNodeField::ObjectIndex,
+                    "deleted_object_index" => BucketNodeField::DeletedObjectIndex,
+                    "block_index" => BucketNodeField::BlockIndex,
                     "tombstone_elements" => BucketNodeField::TombstoneElements,
                     _ => BucketNodeField::Ignore,
                 })
@@ -6363,11 +7603,11 @@ impl<'de> Deserialize<'de> for BucketNodeField {
     }
 }
 
-/// A DECODED NODE AND THE IDENTITY OF EVERY PAGE IN IT.
+/// A DECODED NODE AND THE IDENTITY OF EVERY BLOCK IN IT.
 ///
 /// The pair exists because serde hands a `Deserialize` impl no context and lets it return only
 /// `Self`: a node's decoder cannot reach the index's `object_block_lookup`, and the index's
-/// decoder cannot see inside a node's page index. What travels between them is this.
+/// decoder cannot see inside a node's block index. What travels between them is this.
 ///
 /// The same shape as `BucketNodeAt` on the encode side, for the same reason and in the other
 /// direction.
@@ -6376,7 +7616,7 @@ pub(super) struct BucketNodeWithBlockKeys {
     pub(super) block_keys: Vec<(u64, Arc<str>)>,
 }
 
-/// THE FIXTURE DOOR: a node on its own, with its page identities dropped.
+/// THE FIXTURE DOOR: a node on its own, with its block identities dropped.
 impl<'de> Deserialize<'de> for BucketNode {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -6421,7 +7661,7 @@ impl<'de> Deserialize<'de> for BucketNodeWithBlockKeys {
                 let mut object_index: Option<ObjectIndex> = None;
                 let mut deleted_object_index: Option<DeletedObjectIndex> = None;
                 // DECODED FLAT, and that is the change. It was `Option<BlockIndexMap>`, which
-                // threw the stored map's keys away inside the conversion; the page identities have
+                // threw the stored map's keys away inside the conversion; the block identities have
                 // to come out of this decode, so the flat form is what is held and the conversion
                 // happens where both halves can be kept.
                 let mut block_index: Option<BTreeMap<String, StoredBlockEntry>> = None;
@@ -6504,9 +7744,9 @@ impl<'de> Deserialize<'de> for BucketNodeWithBlockKeys {
                     in_memory.ok_or_else(|| M::Error::missing_field("in_memory"))?,
                 );
 
-                // AND A KEY THAT CANNOT BE INVERTED REFUSES THE NODE RATHER THAN FILING A PAGE
+                // AND A KEY THAT CANNOT BE INVERTED REFUSES THE NODE RATHER THAN FILING A BLOCK
                 // UNDER A GUESS. The identity is read back out of the key now, so this is the one
-                // place a stored page key can be rejected -- and the refusal is an `Err`, which
+                // place a stored block key can be rejected -- and the refusal is an `Err`, which
                 // `load_index` turns into a replay of the write-ahead log.
                 let (block_index, block_keys) =
                     block_index_and_identities(block_index.unwrap_or_default())
@@ -6555,7 +7795,7 @@ pub(super) enum BucketLayoutState {
 // `object_key` is a SERIALIZED MEMBER of the stored entry, so a derive on this struct is a derive
 // that reads the identity off the entry -- the one place it is about to stop being. The entry
 // reaches the wire through [`BlockEntryAt`] instead, which is handed the identity from BESIDE the
-// page and writes the same five keys in the same order.
+// block and writes the same five keys in the same order.
 //
 // AND IT ARRIVES THROUGH [`StoredBlockEntry`], FOR THE MIRROR-IMAGE REASON. A derived
 // `Deserialize` would go on compiling with the field gone -- serde IGNORES an unknown key on a
@@ -6566,11 +7806,106 @@ pub(super) enum BucketLayoutState {
 // key; what changes is that the thing it is read into is not the entry.
 #[derive(Debug, Clone)]
 pub(super) struct BlockIndex {
-    pub(super) model_id: crate::engine::storage_bucket_internals::StoredModelKind,
+    /// THE ADDRESS, AND NOW THE ONLY FIELD -- the tail is gone.
+    ///
+    /// `model_id`, `dirty` and `deleted` are packed into the eight bits
+    /// [`ElementEntry::holder_bits`] sets aside for whatever holds it. They are reached through
+    /// the accessors below and nothing else reads the bits.
+    ///
+    /// WHY ALL THREE HAD TO GO TOGETHER. The tail was three bytes inside an eight-byte rounding,
+    /// and a tail costs a WHOLE WORD at one byte just as at three -- so packing the two flags and
+    /// leaving the model spelling would have reclaimed exactly nothing.
+    /// `blocks_per_bucket::the_block_entry_reconstructs_and_what_emptying_its_tail_is_worth`
+    /// asserts that across every width the tail can take.
     pub(super) address: ElementEntry,
-    pub(super) dirty: bool,
-    pub(super) deleted: bool,
 }
+
+/// WHAT THE THREE PACKED FIELDS COST, AND WHERE THEY LIVE NOW.
+///
+/// `model_id` takes five bits as a dense position in `StoredModelKind::ALL` (NOT `report_code`,
+/// which is not dense), and `dirty` and `deleted` take one each -- seven of the eight bits
+/// [`ElementEntry::holder_bits`] sets aside. The address does not interpret them; this does.
+///
+/// THE WIRE DID NOT MOVE. `BlockIndex` carries no serde of its own -- it reaches the wire
+/// through `BlockEntryAt` and arrives through `StoredBlockEntry` -- so all three remain their
+/// own stored keys and no stamp is spent. The byte goldens are the guard on that.
+impl BlockIndex {
+    const DIRTY_BIT: u8 = 1 << 0;
+    const DELETED_BIT: u8 = 1 << 1;
+    const MODEL_SHIFT: u32 = 2;
+    const MODEL_MASK: u8 = 0b0001_1111 << Self::MODEL_SHIFT;
+
+    /// Build an entry from the parts its callers hold.
+    pub(super) fn new(
+        model_id: crate::engine::storage_bucket_internals::StoredModelKind,
+        address: ElementEntry,
+        dirty: bool,
+        deleted: bool,
+    ) -> Self {
+        let mut entry = Self { address };
+        entry.set_model_id(model_id);
+        entry.set_dirty(dirty);
+        entry.set_deleted(deleted);
+        entry
+    }
+
+    pub(super) fn model_id(&self) -> crate::engine::storage_bucket_internals::StoredModelKind {
+        let code = (self.address.holder_bits() & Self::MODEL_MASK) >> Self::MODEL_SHIFT;
+        crate::engine::storage_bucket_internals::StoredModelKind::from_packed_code(code)
+            .expect("a packed model code this entry wrote is in ALL by construction")
+    }
+
+    pub(super) fn set_model_id(
+        &mut self,
+        model_id: crate::engine::storage_bucket_internals::StoredModelKind,
+    ) {
+        let code = model_id.packed_code();
+        debug_assert!(code < 32, "a model code wider than five bits: {code}");
+        let bits = self.address.holder_bits();
+        self.address
+            .set_holder_bits((bits & !Self::MODEL_MASK) | ((code << Self::MODEL_SHIFT) & Self::MODEL_MASK));
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        self.address.holder_bits() & Self::DIRTY_BIT != 0
+    }
+
+    pub(super) fn set_dirty(&mut self, on: bool) {
+        self.set_flag(Self::DIRTY_BIT, on);
+    }
+
+    pub(super) fn deleted(&self) -> bool {
+        self.address.holder_bits() & Self::DELETED_BIT != 0
+    }
+
+    pub(super) fn set_deleted(&mut self, on: bool) {
+        self.set_flag(Self::DELETED_BIT, on);
+    }
+
+    fn set_flag(&mut self, bit: u8, on: bool) {
+        let bits = self.address.holder_bits();
+        self.address
+            .set_holder_bits(if on { bits | bit } else { bits & !bit });
+    }
+}
+
+// THE CLAIM: the entry IS its address, with no tail at all. Written as that equality rather
+// than as `== 16`, because the sixteen is incidental and the EMPTINESS is the change.
+const _: () = assert!(std::mem::size_of::<BlockIndex>() == std::mem::size_of::<ElementEntry>());
+// AND THE PAIR HAS NO PADDING, so the stride difference cannot hold for the wrong reason: a
+// change absorbed by padding on one side would leave the equality above true and the stride
+// unmoved.
+const _: () = assert!(
+    std::mem::size_of::<(u64, BlockIndex)>()
+        == std::mem::size_of::<u64>() + std::mem::size_of::<BlockIndex>()
+);
+// The three packed fields must not collide, and must fit the eight bits the address lends.
+const _: () = assert!(BlockIndex::DIRTY_BIT & BlockIndex::DELETED_BIT == 0);
+const _: () = assert!(BlockIndex::MODEL_MASK & BlockIndex::DIRTY_BIT == 0);
+const _: () = assert!(BlockIndex::MODEL_MASK & BlockIndex::DELETED_BIT == 0);
+const _: () = assert!(
+    BlockIndex::MODEL_MASK | BlockIndex::DIRTY_BIT | BlockIndex::DELETED_BIT == 0b0111_1111
+);
 
 /// One per stored block, AND IT CARRIES NO IDENTITY OF ITS OWN: a one-byte model spelling, an
 /// address, and two flags -- 19 bytes of field in 24, with FIVE OF SLACK.
@@ -6638,11 +7973,7 @@ pub(super) struct BlockIndex {
 /// decode still cross-checks an old `g` against `block_id.or(object_id)` through it.
 ///
 /// So the stored form moved, `SHARD_INDEX_FORMAT_VERSION` goes to 6 to pay for it, and the guards
-/// are `the_stored_spelling_of_a_block_entry_moved_in_exactly_one_slot` (the four goldens),
-/// `an_index_written_before_this_change_loads_block_for_block` (that an old row still decodes),
-/// `an_index_written_before_this_change_is_written_back_without_the_key_the_entry_shed` (what this
-/// binary writes back in its place) and `core_index_loads_legacy_bucket_page_field_names` (that
-/// the old names still read).
+/// are `the_stored_spelling_of_a_block_entry_is_pinned_over_three_shapes` (the three goldens).
 // FORTY, AND THE NEIGHBOUR BRACKET THAT STOOD HERE IS GONE.
 //
 // IT COULD DISTINGUISH NO CASE. The `!= 39` and `!= 41` lines sat in the SAME const context as
@@ -6664,7 +7995,24 @@ pub(super) struct BlockIndex {
 // rather than a curiosity: `block_entry_handles`, `blocks_per_bucket` and `per_item_byte_budget`
 // each reconstruct this width as eight-aligned field plus a tail rounded up to
 // `align_of::<BlockIndex>()`, so this value is the modulus of those decompositions.
-const _: () = assert!(std::mem::size_of::<BlockIndex>() == 24);
+// TWENTY-FOUR IS GONE, AND THE REPLACEMENT IS NOT A SMALLER LITERAL.
+//
+// This read `== 24` while the entry carried a three-byte tail. The tail is now EMPTY -- the
+// model spelling and the two flags are packed into the eight bits `ElementEntry` lends its
+// holder -- so the entry is exactly its address and the literal would be `== 16`.
+//
+// IT IS WRITTEN AS THE EQUALITY INSTEAD, BECAUSE THE SIXTEEN IS INCIDENTAL AND THE EMPTINESS IS
+// THE CLAIM. `== 16` would go red if `ElementEntry` ever moved for a reason that has nothing to
+// do with this entry, and it would pass if a new tail byte appeared on a leg where the address
+// also happened to shrink by eight. The equality cannot be satisfied by either accident.
+//
+// AND THIS IS WHY IT MATTERS MORE THAN A TIDY-UP: an absolute pin here fails at CONST
+// EVALUATION, which takes the whole lib-test target down and every other guard in the crate
+// with it. Four absolute pins on this type failed on this leg, and that is how this change
+// found them. Pin the DIFFERENCE and the moving TERM, never the constant.
+// The equality itself is asserted once, beside the packed accessors, rather than restated here:
+// two copies of one claim are two things to keep in step, which is the failure this file already
+// records for `TheEntryWithoutAnElementName`.
 const _: () = assert!(std::mem::align_of::<BlockIndex>() == 8);
 
 // THE WIDTH, MEASURED AT THIS COMMIT -- not a target.
@@ -6675,7 +8023,7 @@ const _: () = assert!(std::mem::align_of::<BlockIndex>() == 8);
 //
 // THE `object_key` TERM IS GONE FROM THIS SUM, which is the whole of the step. It was
 // `size_of::<Arc<str>>()` -- sixteen bytes, a fat pointer -- so the field set went 35 -> 19 and
-// the width 40 -> 24, a whole two words rather than one word and some rounding. The `component`
+// the width 40 -> 24, a whole two words rather than one word and some rounding. The `element_name`
 // term went the same way one leg earlier, from 56 -> 40.
 //
 // AND THIS BLOCK IS NOW THE ONLY DECOMPOSITION OF THIS STRUCT. `TheEntryWithoutAnElementName`
@@ -6687,14 +8035,27 @@ const _: () = assert!(std::mem::align_of::<BlockIndex>() == 8);
 // pair of claims it was built to hold apart: the SUM of the field widths is 40, and the TYPE
 // measures 40, neither inferred from the other.
 const _: () = {
-    let field_sum = std::mem::size_of::<crate::engine::storage_bucket_internals::StoredModelKind>() // model_id
-        + std::mem::size_of::<ElementEntry>()                                // address
-        + std::mem::size_of::<bool>()                                        // dirty
-        + std::mem::size_of::<bool>();                                       // deleted
+    // ONE TERM NOW, AND THE THREE THAT LEFT ARE NAMED SO THE SUM CANNOT BE READ AS UNCHANGED.
+    //
+    // `model_id`, `dirty` and `deleted` are no longer fields: they are five bits and two bits
+    // inside the flag word `ElementEntry` lends its holder. So the field sum IS the address, and
+    // the tail that used to round up to a whole word is empty.
+    //
+    // WHY ALL THREE HAD TO GO AT ONCE. The tail was three bytes inside an eight-byte rounding,
+    // and a tail costs a WHOLE WORD at one byte just as it does at three -- so packing the two
+    // flags and leaving the one-byte spelling behind would have reclaimed exactly nothing. That
+    // is asserted across every width the tail can take in
+    // `blocks_per_bucket::the_block_entry_reconstructs_and_what_emptying_its_tail_is_worth`.
+    let field_sum = std::mem::size_of::<ElementEntry>(); // address -- and nothing beside it
     // SPELLED AS TYPES, NOT AS LITERALS. A hand-written `1` for the model spelling goes on being
     // right by luck if the enum grows a payload; read off the type it goes red here instead.
-    assert!(field_sum == 19);
+    // SIXTEEN, NOT NINETEEN, AND THE ROUNDING NOW DOES NOTHING. Nineteen rounded UP to 24 and
+    // left five bytes standing empty; sixteen is already a multiple of eight, so the rounding is
+    // the identity and there is no slack for a future field to hide in. A field added here will
+    // therefore cost a whole word and say so, where before it was free up to five bytes.
+    assert!(field_sum == 16);
     assert!(std::mem::size_of::<BlockIndex>() == (field_sum + 7) / 8 * 8);
+    assert!(std::mem::size_of::<BlockIndex>() == field_sum);
     // AND THE WIDTH DID MOVE THIS TIME, WHICH IS WHY THE PAIR ABOVE IS NOT ENOUGH ON ITS OWN.
     //
     // The previous leg removed two fields and `size_of` stayed at FORTY, because thirty-five
@@ -6714,8 +8075,18 @@ const _: () = {
     // over the same expression, so a bracket could fail in no state the equality admits; thirteen
     // such pairs were removed from this tree for exactly that reason. The alignment pin above is
     // NOT dominated the same way, because a width admits every alignment that divides it.
-    assert!(std::mem::size_of::<BlockIndex>() == 24);
-    assert!(std::mem::size_of::<BlockIndex>() - field_sum == 5);
+    // THE WIDTH AGAINST THE SUM, AND THE SLACK IS ZERO NOW RATHER THAN FIVE.
+    //
+    // This read `== 24` beside `- field_sum == 5`: nineteen bytes of field in twenty-four,
+    // with five standing empty by construction because nineteen is not a multiple of eight.
+    // The tail is gone, the sum IS the address at sixteen, and sixteen is already a multiple
+    // of eight -- so the rounding does nothing and there is no slack left.
+    //
+    // THAT IS A REAL CONSEQUENCE, NOT BOOKKEEPING: a field added to this entry used to be
+    // free up to five bytes and now costs a WHOLE WORD. The zero is asserted so the next
+    // person to add one finds out here instead of in a footprint measurement.
+    assert!(std::mem::size_of::<BlockIndex>() == field_sum);
+    assert!(std::mem::size_of::<BlockIndex>() - field_sum == 0);
 };
 
 // WHAT THE ENTRY WOULD BE IF ITS ADDRESS FIELD HELD THE BARE WORD: THIRTY-TWO, MEASURED.
@@ -6740,10 +8111,10 @@ const _: () = {
 //   * `BlockRefs::insert` keeps the list as a SORTED SET ordered by `BlockLookupRef`'s derived
 //     `Ord`, whose second term is `block_ref_key` -- a `u64` HASH. Position in that list is
 //     position in hash order, which carries no ordinal.
-//   * The list is nested PER COMPONENT (`ComponentBlocks`), while `next_block_index_for_object`
-//     filters on `(model_id, object_key)` and NOT on the component. A position inside one
-//     component's list is the wrong denominator for a maximum taken across all of them.
-//   * `insert_object_block_lookup` returns early on `page.deleted`, so the list omits exactly the
+//   * The list is nested PER ELEMENT NAME (`ElementNameBlocks`), while `next_block_index_for_object`
+//     filters on `(model_id, object_key)` and NOT on the element name. A position inside one
+//     element name's list is the wrong denominator for a maximum taken across all of them.
+//   * `insert_object_block_lookup` returns early on `block.deleted`, so the list omits exactly the
 //     entries the walk still counts. Taking the ordinal from the list would hand out a value BELOW
 //     a deleted-but-still-reachable block's ordinal, which is the reuse this walk's own doc calls
 //     two live blocks claiming one position.
@@ -6776,16 +8147,16 @@ const _: () = {
 // # AND THE HANDLE'S UNIQUENESS ARGUMENT DOES NOT SURVIVE DROPPING `length`
 //
 // `block_index_handle` hashes five address terms, and the reading that frees it is that the bare
-// word IS the physical page, so slab and offset alone still tell two entries apart. THE SITE SAYS
+// word IS the physical block, so slab and offset alone still tell two entries apart. THE SITE SAYS
 // OTHERWISE. `storage_bucket_internals::emit_one_entry_a_block` dedups on the TRIPLE
 // `(block_slab_id, offset, length)`, and its own note states the safety direction: deduping on
 // that narrow triple is safe only because the handle hashes a WIDER tuple, so the set "can only
 // ever emit FEWER entries than the handle is able to tell apart, never more". Dropping `length`
 // from the handle takes the handle NARROWER than the dedup, which inverts that direction -- two
 // entries that differ only in length survive the dedup and then collide on one handle, and a
-// handle collision returns a DIFFERENT page rather than failing. That is the recorded
-// 39-of-40 element loss. `validate_bucket_ownership_index_from_entries` identifies a page by the
-// same triple plus `block_id`, so nothing in this tree treats slab and offset as a page identity.
+// handle collision returns a DIFFERENT block rather than failing. That is the recorded
+// 39-of-40 element loss. `validate_bucket_ownership_index_from_entries` identifies a block by the
+// same triple plus `block_id`, so nothing in this tree treats slab and offset as a block identity.
 //
 // Dropping `block_id` and `generation` from the handle alone WOULD stay on the safe side of that
 // argument -- both are terms the dedup does not use -- but it moves `block_index_written_key`,
@@ -6796,7 +8167,7 @@ const _: () = {
 // `BlockAddress` derives no `Serialize` and no `Deserialize`, and that is deliberate rather than an
 // oversight: its own doc says the serde "lives THERE rather than here -- it has to, because the
 // wire row spells all four and only the holder has all four in scope". `BlockIndex` IS the stored
-// form of the page index, so the field cannot hold the bare word without the wire row giving up
+// form of the block index, so the field cannot hold the bare word without the wire row giving up
 // three terms durably.
 const _: () = {
     #[allow(dead_code)]
@@ -6813,7 +8184,7 @@ const _: () = {
     // THE PROBE LOST THE TERM THE LIVE ENTRY LOST, FOR THE SECOND TIME, AND THE NUMBER WENT
     // 48 -> 32 -> 16.
     //
-    // It carried a `component: Option<Arc<str>>` and measured 48; that field left `BlockIndex` one
+    // It carried an `element_name: Option<Arc<str>>` and measured 48; that field left `BlockIndex` one
     // leg ago and the probe went to 32. It carried an `object_key: Arc<str>` and has now lost that
     // too, which takes it to 16. The probe's whole job is to answer "what would THIS entry measure
     // if its address field held the bare word", so keeping either term would have it measure a
@@ -6857,11 +8228,35 @@ const _: () = {
     // width was 32 whether or not `kind` and `routing_bucket` were declared on it. It cannot
     // check a decomposition, only a relation between two of them. Recorded here rather than left
     // as an apparent success.
+    // AND ON THIS LEG THE TIE NEEDED A TERM ADDED, WHICH IS THE FIRST TIME.
+    //
+    // Through three legs the expression stood untouched and only the two widths moved: 48 + 8 =
+    // 56, then 32 + 8 = 40, then 16 + 8 = 24. That is what made it a reconstruction rather than a
+    // restatement. It no longer holds, and the reason is not a width -- it is that the probe and
+    // the live entry stopped having the same SHAPE.
+    //
+    // `TheEntryHoldingOneAddressWord` still carries the three-byte tail -- a one-byte model
+    // spelling and two flags -- rounded up to a word. The live entry does not: those three are
+    // now bits inside the flag word `ElementEntry` lends its holder, so its tail is EMPTY. A tie
+    // between the two therefore has to name the rounded tail that left, or it is comparing a
+    // shape with a tail against one without and calling the difference a width.
+    //
+    // SPELLED FROM THE TYPES, so the term is the tail itself and not an 8. If a fourth packed
+    // field ever joins the flag word, this fails here and names the tail rather than passing
+    // because two roundings happened to cancel -- which is exactly how the stale decompositions
+    // above went on passing while they were false.
+    let departed_tail = std::mem::size_of::<crate::engine::storage_bucket_internals::StoredModelKind>()
+        + std::mem::size_of::<bool>()
+        + std::mem::size_of::<bool>();
+    let departed_tail_rounded = (departed_tail + 7) / 8 * 8;
+    assert!(departed_tail == 3);
+    assert!(departed_tail_rounded == 8);
     assert!(
         std::mem::size_of::<BlockIndex>()
             == std::mem::size_of::<TheEntryHoldingOneAddressWord>()
                 + (std::mem::size_of::<ElementEntry>()
                     - std::mem::size_of::<crate::block_store::BlockAddress>())
+                - departed_tail_rounded
     );
 };
 
@@ -6869,7 +8264,7 @@ const _: () = {
 //
 // THREE LANES WERE NAMED AND ONE HAS LANDED, so this reads as two. It said "Three lanes have to
 // land for this shape to exist, and this one owns NONE of them: the address field holding the bare
-// word (refused above, with its reasons), `component` leaving, and `object_key` becoming an ordinal
+// word (refused above, with its reasons), `element_name` leaving, and `object_key` becoming an ordinal
 // rather than a shared name." The element name HAS left `BlockIndex` on this branch -- the entry is
 // 40 -- so what stands between the live entry and this shape is the address word and the object
 // key. The probe below is unchanged: it was already written without an element name, which is why
@@ -6942,14 +8337,24 @@ const _: () = {
         + std::mem::size_of::<bool>()
         + std::mem::size_of::<bool>();
     assert!(field_sum == 11);
-    let live_field_sum =
-        std::mem::size_of::<crate::engine::storage_bucket_internals::StoredModelKind>()
-            + std::mem::size_of::<ElementEntry>()
-            + std::mem::size_of::<bool>()
-            + std::mem::size_of::<bool>();
-    assert!(live_field_sum == 19);
+    // ONE TERM, AND THE PARAGRAPH ABOVE IS NOW THE THING THAT CHANGED.
+    //
+    // It says an equality between a field sum and a width "can only be written for a field set
+    // that happens to pack exactly -- which is a coincidence to assert, not an invariant". That
+    // was right at nineteen in twenty-four. This leg makes it exact BY CONSTRUCTION rather than
+    // by coincidence: the entry is its address and nothing else, so the sum IS the width and the
+    // rounding is the identity. Both forms are asserted below -- the rounding relation the block
+    // has always carried, and the equality that is only available now -- because the second is
+    // the claim this leg makes and the first is what would catch a tail coming back.
+    let live_field_sum = std::mem::size_of::<ElementEntry>();
+    assert!(live_field_sum == 16);
     assert!(std::mem::size_of::<BlockIndex>() == (live_field_sum + 7) / 8 * 8);
-    assert!(std::mem::size_of::<BlockIndex>() - live_field_sum == 5);
+    assert!(std::mem::size_of::<BlockIndex>() == live_field_sum);
+    // AND THE SLACK IS ZERO, where it was five at 40, at 32, at 24 and at 16. The paragraph above
+    // calls that run of fives "not a coincidence worth trusting" because it was three bytes of
+    // tail rounding to a word every time. The tail is gone, so the five is gone with it -- and a
+    // field added here now costs a WHOLE WORD instead of being free up to five bytes.
+    assert!(std::mem::size_of::<BlockIndex>() - live_field_sum == 0);
     // AND THE DELTA IS ONE NOW, NOT TWO AND NOT THREE. This read `field_sum +
     // (ElementEntry - BlockAddress) + size_of::<Option<Arc<str>>>() + (Arc<str> - u32)`, naming
     // the three narrowings that stood between the live entry and the end of the leg. Two have
@@ -6965,18 +8370,34 @@ const _: () = {
     // why it could never have caught the staleness. The `(Arc<str> - u32)` term does not cancel:
     // it was the ordinal narrowing, and with the key gone there is no object term on either side
     // for it to describe. Removing it is the whole of the fold.
+    // AND THIS ONE NEEDED THE TAIL TOO -- BUT UNROUNDED, WHICH IS THE DISTINCTION.
+    //
+    // The tie between the two WIDTHS above subtracts the tail ROUNDED to a word, because a width
+    // is a field sum rounded up. This relation is between two FIELD SUMS, so it subtracts the tail
+    // RAW: three bytes, not eight. Getting that backwards would leave both relations passing on
+    // some legs and failing on others for reasons that have nothing to do with either claim.
+    //
+    // `field_sum` is the probe's, and the probe still carries the model spelling and the two flags.
+    // The live entry does not, so the live sum is the probe's plus the address widening minus the
+    // three bytes that became bits.
+    let departed_tail_raw =
+        std::mem::size_of::<crate::engine::storage_bucket_internals::StoredModelKind>()
+            + std::mem::size_of::<bool>()
+            + std::mem::size_of::<bool>();
+    assert!(departed_tail_raw == 3);
     assert!(
         live_field_sum
             == field_sum
                 + (std::mem::size_of::<ElementEntry>()
                     - std::mem::size_of::<crate::block_store::BlockAddress>())
+                - departed_tail_raw
     );
 };
 
 // THE DEFERRED DECISION, WITH A TRIGGER RATHER THAN A NOTE.
 //
 // This type holds the address DIRECTLY instead of the shared payload value the row
-// used to carry -- the value whose whole point was that the meaning of where a page
+// used to carry -- the value whose whole point was that the meaning of where a block
 // lives is defined in ONE place, shared with the model map's level-2 value. Holding
 // it directly means two places can describe that and DRIFT APART, and this tree has
 // a recorded case of two copies that agreed, were both silent on a path, and could
@@ -7019,8 +8440,8 @@ impl BlockIndex {
     /// wrong. THAT PROTECTION IS THE BRANCH ORDER OF ONE `if`, not a property of the design, which
     /// is why this is a fix and not a tidy-up: reorder those branches and the defect becomes live.
     ///
-    /// What it did cost was reporting. `storage_reporting` computed "any page in log" from the
-    /// stored flag, so a bucket whose only log-resident page was a tombstone reported no page in
+    /// What it did cost was reporting. `storage_reporting` computed "any block in log" from the
+    /// stored flag, so a bucket whose only log-resident block was a tombstone reported no block in
     /// log while one was in the log. Derived, it reports what is true.
     pub(super) fn log_backed(&self) -> bool {
         self.address.block_id().is_none()
@@ -7039,33 +8460,40 @@ impl BlockIndex {
     /// the caller, where a state IS in scope to ask, and makes the compiler name every site that
     /// cannot answer.
     ///
-    /// The component is NOT a term. An object id is per (shard, kind, key); which element of that
-    /// object a block holds is `component`, beside the id and not inside it.
+    /// The element name is NOT a term. An object id is per (shard, kind, key); which element of that
+    /// object a block holds is `element_name`, beside the id and not inside it.
     pub(super) fn object_id(&self, shard_id: crate::types::ShardId, object_key: &str) -> u64 {
         crate::engine::hashing::stable_block_object_id(
             shard_id,
-            self.model_id.as_str(),
+            self.model_id().as_str(),
             object_key,
         )
     }
 }
 
+/// TEMPORARY PROBE, TEST BUILDS ONLY: per kind, how many block filings found the object's slot row
+/// already present, and how many did not. Deleted once the fold's routing rule is chosen.
+#[cfg(test)]
+pub(super) static FILING_ROW_CENSUS: std::sync::Mutex<
+    Option<std::collections::BTreeMap<&'static str, (u64, u64)>>,
+> = std::sync::Mutex::new(None);
+
 impl CoreIndex {
-    /// THE LOOKUP ALREADY DESCRIBES THE PAGES, CHECKED WITHOUT REBUILDING IT.
+    /// THE LOOKUP ALREADY DESCRIBES THE BLOCKS, CHECKED WITHOUT REBUILDING IT.
     ///
     /// This is what replaces a `rebuild_object_block_lookup()` at a site whose filing now files
     /// the lookup as it goes. The rebuild is an O(blocks) whole-shard pass; the claim it was
-    /// standing in for is that the lookup and the page index agree, and that is checkable without
+    /// standing in for is that the lookup and the block index agree, and that is checkable without
     /// doing the work. So in a release build the pass is simply gone, and in a debug build the
     /// claim is verified on every run instead of being asserted in a comment.
     ///
-    /// DELETED PAGES ARE NOT IN EITHER SIDE. `insert_object_block_lookup` returns early on a
-    /// deleted page, so the reconstruction below applies the same filter -- which is also why a
+    /// DELETED BLOCKS ARE NOT IN EITHER SIDE. `insert_object_block_lookup` returns early on a
+    /// deleted block, so the reconstruction below applies the same filter -- which is also why a
     /// tombstone refile owes the lookup nothing and why the two sites this serves can do their
     /// tombstone pass after their live pass with no filing in between.
     ///
     // AND IT WAS SPENT, EXACTLY AS ITS OWN DOC SAID IT WOULD BE. The paragraph that stood here
-    // read: "It reads `page.object_key`, so it is one of the readers that has to go when the
+    // read: "It reads `block.object_key`, so it is one of the readers that has to go when the
     // identity leaves the entry -- at which point its only possible source would be the lookup it
     // is checking, and the check would be comparing the lookup with itself. It exists to earn the
     // removal of the two rebuild calls, and it is spent once the field is gone."
@@ -7078,20 +8506,20 @@ impl CoreIndex {
     // WHAT IT BOUGHT AND WHERE THAT OBLIGATION SITS NOW. It licensed the removal of two
     // whole-shard `rebuild_object_block_lookup()` calls on the load path by verifying, on every
     // debug run of every test, that filing-as-you-go leaves the lookup exactly where a rebuild
-    // would have. The obligation moved to the producers: every site that places a page files it,
+    // would have. The obligation moved to the producers: every site that places a block files it,
     // every site that drops one un-files it, and `fold_delta_block_items` carries the note that
     // those two are ONE obligation.
     //
     // WHAT IS LOST IS THE WHOLE-INDEX CROSS-CHECK, and that is stated rather than papered over.
     // The checkable half that survives is the converse -- every position the lookup names holds a
-    // live page -- and it is NOT written here, because a new assertion has to be driven red
+    // live block -- and it is NOT written here, because a new assertion has to be driven red
     // before it is worth anything and this commit is not the place to drive one. It is the next
     // guard this area owes.
     //
     // `rebuild_object_block_lookup` GOES WITH THEM, AND IT IS THE SAME ARGUMENT ONE LEVEL UP. It
-    // rebuilt the lookup by walking the pages and reading each one's key -- so with the key off
+    // rebuilt the lookup by walking the blocks and reading each one's key -- so with the key off
     // the entry there is nothing to rebuild FROM. The load path does not need it: the decode
-    // returns `BucketNodeWithBlockKeys`, the identities beside the pages, and files as it decodes.
+    // returns `BucketNodeWithBlockKeys`, the identities beside the blocks, and files as it decodes.
     // It had no production caller left and six test callers, each of which either compared the
     // maintained lookup against a fresh rebuild -- an oracle with only one side now -- or used it
     // to establish a lookup the write path already establishes.
@@ -7104,139 +8532,787 @@ impl CoreIndex {
         routing_bucket: u32,
         block_ref_key: u64,
         // THE IDENTITY, PASSED IN. The lookup is keyed by it and the entry is about to stop
-        // carrying it, so it arrives from the caller -- which always has it, because filing a page
+        // carrying it, so it arrives from the caller -- which always has it, because filing a block
         // is something done TO an object.
         object_key: &Arc<str>,
         block: &BlockIndex,
     ) {
-        if block.deleted {
+        if block.deleted() {
             return;
         }
-        let added = {
+        #[cfg(test)]
+        {
+            let present = self
+                .objects
+                .get(&block.model_id())
+                .is_some_and(|table| table.contains_key(object_key.as_ref()));
+            if let Ok(mut census) = FILING_ROW_CENSUS.lock() {
+                if let Some(census) = census.as_mut() {
+                    let row = census.entry(block.model_id().as_str()).or_insert((0, 0));
+                    if present {
+                        row.0 += 1;
+                    } else {
+                        row.1 += 1;
+                    }
+                }
+            }
+        }
+        let value = BlockLookupRef {
+            routing_bucket,
+            block_ref_key,
+        };
+        // WHERE THIS REF GOES, AND THE RULE IS THE ROW RATHER THAN THE KIND.
+        //
+        // An object with a slot row holds its refs IN that row -- one per-object structure instead
+        // of two, which is the whole saving. An object with no row has nowhere to put them and
+        // they go to the lookup, which is the case for every `hash`, `set`, `zset` and `list`
+        // object, whose rows live in `RecordedMap` and are not `ObjectSlot`s at all.
+        //
+        // KEYED ON THE ROW AND NOT ON A LIST OF KINDS, because the row is the thing that can
+        // actually hold a ref and a hand-kept list of kinds would go stale beside the accessors it
+        // describes. `which_kinds_file_refs_for_an_object_the_slot_map_has_no_row_for` measures
+        // which kinds that puts where.
+        //
+        // AND THE FIRST BLOCK OF AN OBJECT ARRIVES BEFORE ITS ROW DOES, measured by
+        // `whether_a_slot_row_exists_when_its_block_is_filed`: a first `StringSet` files its block
+        // and only then installs the address, because the address IS where the block landed. So
+        // this route alone would leave every single-block object in the lookup -- which is why the
+        // door that creates a row ADOPTS what the lookup holds for it. See
+        // `CoreIndex::adopt_refs_into_slot`.
+        let has_row = self
+            .objects
+            .get(&block.model_id())
+            .is_some_and(|table| table.contains_key(object_key.as_ref()));
+        let added = if has_row {
+            // TWO LOOKUPS RATHER THAN ONE, and the borrow checker is why: a `match` whose arm
+            // binds `&mut self.objects` holds that borrow across the other arm, where the lookup
+            // and the kind pool are needed. The second lookup is a hash hit on a table already in
+            // cache, and the alternative is an unsafe or a restructure of the whole door.
+            self.slot_refs_mut(block.model_id().as_str(), object_key.as_ref())
+                .map(|slot| slot.file_ref(value))
+                .unwrap_or(false)
+        } else {
             // The lookup is keyed by the kind's SHARED name, and the block no longer carries one --
             // it carries the one-byte spelling. `kind_pool` is where that shared name already
             // lives: the kinds are a closed set of about fifteen, so only the first block of each
             // allocates and the reserve in the pool exists for precisely this.
             let kind = crate::engine::state::intern_kind(
                 &mut self.kind_pool,
-                block.model_id.as_str(),
+                block.model_id().as_str(),
             );
-            let value = BlockLookupRef {
-                routing_bucket,
-                block_ref_key,
-            };
-            // THE LOOKUP IS KEYED ON A NAME THE ENTRY DOES NOT HAVE, so every page of an object
+            // THE LOOKUP IS KEYED ON A NAME THE ENTRY DOES NOT HAVE, so every block of an object
             // files under the SAME single slot -- which is what it already did, because an entry's
-            // component was `None` for every kind before the field was removed.
+            // element name was `None` for every kind before the field was removed.
             //
-            // THAT SLOT USED TO SIT UNDER THREE WRAPPERS. `ObjectBlockRefs` -> `ComponentList` ->
-            // `ComponentBlocks` -> `BlockRefs` was three wrappers in front of the 24 that holds
+            // THAT SLOT USED TO SIT UNDER THREE WRAPPERS. `ObjectBlockRefs` -> `ElementNameList` ->
+            // `ElementNameBlocks` -> `BlockRefs` was three wrappers in front of the 24 that holds
             // the answer, and all of it existed to map a caller-supplied ELEMENT NAME onto blocks.
             // THE WRAPPERS COST NOTHING -- all three were the same 40 bytes, nested inline -- and
             // the 16 the step recovers is the always-`None` name inside the innermost one.
-            // This was the only site in the crate that ever built a `ComponentBlocks`, and
+            // This was the only site in the crate that ever built a `ElementNameBlocks`, and
             // the name it wrote was a literal `None`. All three wrappers are gone and the object
             // maps straight to its refs -- see [`ObjectBlockLookup`] on what each one carried, and
-            // on the one piece that had to stay, because the component ARGUMENT on the readers and
+            // on the one piece that had to stay, because the element name ARGUMENT on the readers and
             // the removers still comes from callers and is still sometimes `Some`.
             self.object_block_lookup.file(&kind, object_key, value)
         };
+        // THE OWNER IS RECORDED WHEN THE REF IS, whichever home took it, and whether or not it was new:
+        // adding is idempotent and a missing owner would leave a block unnamed.
+        if added && self.bucket_owners.get().is_some() {
+            let first_in_bucket = self
+                .refs_of_object(block.model_id(), object_key.as_ref())
+                .is_some_and(|refs| {
+                    refs.iter()
+                        .filter(|block_ref| block_ref.routing_bucket == routing_bucket)
+                        .count()
+                        == 1
+                });
+            if first_in_bucket {
+                if let Some(owners) = self.bucket_owners.get_mut() {
+                    owners.add(routing_bucket, block.model_id(), object_key);
+                }
+            }
+        }
         if added {
-            if let Some(total) = self.object_component_block_refs.as_mut() {
+            if let Some(total) = self.object_element_name_block_refs.as_mut() {
                 *total = total.saturating_add(1);
             }
         }
     }
 
-    /// EVERY PAGE'S OBJECT IDENTITY, INDEXED BY THE POSITION THE PAGE IS HELD AT.
+    /// EVERY BLOCK'S OBJECT IDENTITY, INDEXED BY THE POSITION THE BLOCK IS HELD AT.
     ///
-    /// Built once by a reader that walks pages and needs to know which object each belongs to --
+    /// Built once by a reader that walks blocks and needs to know which object each belongs to --
     /// see [`BlockKeysByPosition`] for what it costs and [`BlockKeysByPosition::identity_of`] for
-    /// the two sources a page can be named by. A reader that starts FROM an object wants
+    /// the two sources a block can be named by. A reader that starts FROM an object wants
     /// [`Self::block_refs_for`] instead and should not build this.
-    pub(super) fn block_identities(&self) -> BlockKeysByPosition<'_> {
-        BlockKeysByPosition::from_lookup(&self.object_block_lookup)
+    /// THIS OBJECT'S REFS, FROM ITS SLOT ROW, or `None` when it has no row or no block.
+    ///
+    /// The two `None`s are deliberately not distinguished here: a caller asking what blocks an
+    /// object has is served from whichever home holds them, and [`Self::object_block_refs`] is the
+    /// door that tries both. Keeping the distinction inside this file is what stops every reader
+    /// having to know which kinds have rows.
+    fn slot_refs(&self, model_id: &str, object_key: &str) -> Option<&BlockRefs> {
+        let kind =
+            super::storage_bucket_internals::StoredModelKind::from_stored_name(model_id)?;
+        self.objects.get(&kind)?.get(object_key)?.refs()
     }
 
-    /// Every block ref this object holds, for one component.
+    /// The same row, mutably, for the removal doors.
+    fn slot_refs_mut(
+        &mut self,
+        model_id: &str,
+        object_key: &str,
+    ) -> Option<&mut super::object_record::ObjectSlot> {
+        let kind =
+            super::storage_bucket_internals::StoredModelKind::from_stored_name(model_id)?;
+        self.objects.get_mut(&kind)?.get_mut(object_key)
+    }
+
+    /// MOVE THIS OBJECT'S BLOCKS OUT OF THE LOOKUP AND INTO ITS SLOT ROW, WHICH HAS JUST COME
+    /// INTO BEING.
     ///
-    /// A named component resolves nothing and never did -- see [`names_the_only_slot`].
+    /// # WHY THE FOLD DOES NOT WORK WITHOUT THIS
+    ///
+    /// `insert_object_block_lookup` files into the slot when the object HAS a row and into the
+    /// lookup when it does not -- and `whether_a_slot_row_exists_when_its_block_is_filed` measures
+    /// that a first write has no row yet: 8 of 16 string filings found none, and every
+    /// control-state filing found none. That is not an ordering to swap. The row holds the
+    /// object's ADDRESS, and the address IS where the block landed, so a first write cannot install
+    /// the row before it has filed the block.
+    ///
+    /// So routing alone would leave every SINGLE-BLOCK object in the lookup -- and the amplification
+    /// arm writes each key once, which means the published figure would not have moved while every
+    /// test passed. This is the half that makes the saving real.
+    ///
+    /// # THE ORDER INSIDE IS LOAD-BEARING
+    ///
+    /// The row is checked BEFORE the lookup entry is removed. Taking an object's refs out of the
+    /// lookup without somewhere to put them drops the only record of where its blocks are, and
+    /// nothing downstream could tell that from an object that never had any.
+    ///
+    /// # A MISSED CALLER COSTS FOOTPRINT, NOT CORRECTNESS
+    ///
+    /// Both homes are read by [`Self::object_block_refs`], so an object whose refs stayed in the
+    /// lookup still answers every question correctly and merely costs what it cost before the
+    /// fold. That is the right failure mode for a change this wide -- but it is also invisible, so
+    /// `the_refs_end_up_in_the_slot_for_every_housed_kind` reports per kind where they landed
+    /// rather than leaving it to be assumed.
+    ///
+    /// The ref TOTAL does not move: this relocates refs, it does not add or drop any, so
+    /// `object_element_name_block_refs` is deliberately untouched.
+    pub(super) fn adopt_refs_into_slot(
+        &mut self,
+        kind: super::storage_bucket_internals::StoredModelKind,
+        object_key: &str,
+    ) -> bool {
+        let has_row = self
+            .objects
+            .get(&kind)
+            .is_some_and(|table| table.contains_key(object_key));
+        if !has_row {
+            return false;
+        }
+        let Some(adopted) = self.object_block_lookup.remove(kind.as_str(), object_key) else {
+            return false;
+        };
+        // UNREACHABLE, AND AN `expect` RATHER THAN A RECOVERY BRANCH. `has_row` was true two
+        // statements ago, this holds `&mut self` throughout and neither statement between can
+        // remove a row. A recovery branch here would have to put the refs back into the lookup,
+        // and writing one means writing a second, barely-reachable filing path whose own bugs
+        // nothing would ever find -- so the claim is stated where it is relied on instead.
+        let slot = self
+            .objects
+            .get_mut(&kind)
+            .and_then(|table| table.get_mut(object_key))
+            .expect(
+                "the slot row was present one statement ago and nothing between can drop one, so                  its absence here means `objects` was mutated through a path that bypasses this                  door",
+            );
+        match slot.refs_mut() {
+            // MERGED RATHER THAN REPLACED. An overwrite can have filed a block into the row
+            // already, so replacing would drop it -- which is one block of an object going missing
+            // with no error anywhere.
+            Some(existing) => {
+                for block_ref in adopted.iter() {
+                    existing.insert(block_ref.clone());
+                }
+            }
+            None => {
+                slot.replace_refs(Some(adopted));
+            }
+        }
+        true
+    }
+
+    /// WHETHER NO OBJECT IN THIS SHARD NAMES A BLOCK -- THE QUESTION TEN CALLERS USED TO ASK OF
+    /// THE LOOKUP ALONE.
+    ///
+    /// `object_block_lookup.is_empty()` WAS that question while the lookup was the only home. It
+    /// is not any more: a shard of strings has every ref in its slots and an EMPTY lookup, so the
+    /// old spelling answers "the inversion is unusable" for a perfectly healthy shard -- which is
+    /// how the dirty-mark path's own `debug_assert` fired the moment the fold landed. Every caller
+    /// that meant "is there an inversion to use" asks this instead.
+    ///
+    /// CHEAP IN THE CASE THAT MATTERS. `all` short-circuits on the first object holding refs, so a
+    /// populated shard answers after one slot. The walk is paid only by a shard where nothing
+    /// names a block -- the decode-then-rebuild window -- and there is nothing there to walk fast.
+    pub(super) fn names_no_object_blocks(&self) -> bool {
+        self.object_block_lookup.is_empty()
+            && self
+                .objects
+                .values()
+                .all(|table| table.values().all(|slot| slot.refs().is_none()))
+    }
+
+    /// HOW MANY OBJECTS NAME AT LEAST ONE BLOCK, across both homes.
+    ///
+    /// What `object_block_lookup.len()` meant: the count of distinct OBJECTS, which is the number
+    /// the stats path reports. An object has one home, so this is a sum and not a union -- and the
+    /// slot side is walked rather than counted, because a `HashMap`'s length counts rows and a row
+    /// with no block is a real state here.
+    pub(super) fn objects_naming_blocks(&self) -> usize {
+        self.object_block_lookup.len()
+            + self
+                .objects
+                .values()
+                .map(|table| table.values().filter(|slot| slot.refs().is_some()).count())
+                .sum::<usize>()
+    }
+
+    /// DROP EVERY OBJECT'S BLOCK REFS, from both homes, for the whole-shard rebuild that is about
+    /// to re-file all of them.
+    ///
+    /// `object_block_lookup.clear()` was this while the lookup was the only home. Left as it was,
+    /// a rebuild would clear the lookup, re-file every block, and leave every SLOT still holding
+    /// the refs it had before -- so a block that moved would be named twice, at its old position
+    /// and its new one, and `BlockKeysByPosition` would carry both.
+    pub(super) fn clear_object_blocks(&mut self) {
+        self.object_block_lookup.clear();
+        for table in self.objects.values_mut() {
+            for slot in table.values_mut() {
+                slot.take_refs();
+            }
+        }
+        // The refs are about to be re-filed, and each filing records its owner.
+        if self.bucket_owners.get().is_some() {
+            self.bucket_owners.set(super::bucket_owners::BucketOwners::default());
+        }
+    }
+
+    /// THE PER-BUCKET OWNERS, DERIVED FROM THE OBJECTS' REFS in both homes.
+    pub(super) fn derive_bucket_owners(&self) -> super::bucket_owners::BucketOwners {
+        // ONE OWNER PER (OBJECT, BUCKET): an object with several blocks in a bucket has several
+        // refs naming it, and is recorded once.
+        fn add_once(
+            owners: &mut super::bucket_owners::BucketOwners,
+            seen: &mut Vec<u32>,
+            kind: super::storage_bucket_internals::StoredModelKind,
+            object_key: &Arc<str>,
+            refs: &BlockRefs,
+        ) {
+            seen.clear();
+            for block_ref in refs.iter() {
+                if !seen.contains(&block_ref.routing_bucket) {
+                    seen.push(block_ref.routing_bucket);
+                    owners.add(block_ref.routing_bucket, kind, object_key);
+                }
+            }
+        }
+        let mut owners = super::bucket_owners::BucketOwners::default();
+        let mut seen: Vec<u32> = Vec::new();
+        for (kind, table) in &self.objects {
+            for (object_key, slot) in table {
+                if let Some(refs) = slot.refs() {
+                    add_once(&mut owners, &mut seen, *kind, object_key, refs);
+                }
+            }
+        }
+        for (model_id, object_key, refs) in self.object_block_lookup.iter() {
+            if let Some(kind) =
+                super::storage_bucket_internals::StoredModelKind::from_stored_name(model_id)
+            {
+                add_once(&mut owners, &mut seen, kind, object_key, refs);
+            }
+        }
+        owners.shrink();
+        owners
+    }
+
+    /// The refs an object holds, from whichever home has them.
+    fn refs_of_object(
+        &self,
+        kind: super::storage_bucket_internals::StoredModelKind,
+        object_key: &str,
+    ) -> Option<&BlockRefs> {
+        self.objects
+            .get(&kind)
+            .and_then(|table| table.get(object_key))
+            .and_then(|slot| slot.refs())
+            .or_else(|| self.object_block_lookup.get(kind.as_str(), object_key))
+    }
+
+    /// Build the owners if they are absent. O(objects) once; a no-op after.
+    pub(super) fn ensure_bucket_owners(&mut self) {
+        if self.bucket_owners.get().is_none() {
+            let owners = self.derive_bucket_owners();
+            self.bucket_owners.set(owners);
+        }
+    }
+
+    /// TEST ONLY: every ref's owner is recorded. The recorded set may hold EXTRA entries (stale ones
+    /// are harmless) but never fewer than the refs say, which is the property naming relies on.
+    #[cfg(test)]
+    pub(super) fn assert_bucket_owners_cover_every_ref(&self) {
+        let Some(recorded) = self.bucket_owners.get() else {
+            return;
+        };
+        // THE CHECK DERIVES EVERY OWNER FROM EVERY REF, so it is linear in the shard, and the delete
+        // path runs it. On a large fixture that made each delete cost the shard again, which hid
+        // what the owners save from every timing test. It runs on small shards only.
+        if recorded.entries() > OWNER_CHECK_MAX_ENTRIES {
+            return;
+        }
+        let truth = self.derive_bucket_owners();
+        for (bucket, expected) in truth.iter() {
+            let have = recorded.owners_of(*bucket);
+            for (kind, key) in expected.iter() {
+                assert!(
+                    have.is_some_and(|list| list.contains(kind, key)),
+                    "bucket {bucket}: object {key:?} of kind {kind:?} holds a ref there and is not recorded as an owner",
+                );
+            }
+        }
+    }
+
+    /// THE ALLOCATION THIS INDEX ALREADY HOLDS FOR `object_key`, UNDER ANY KIND.
+    ///
+    /// `ObjectBlockLookup::any_shared_object_key` was this while the lookup was the only structure
+    /// keyed by the object key. It is not any more: a string's key is held by its SLOT ROW and the
+    /// lookup has no entry for it at all, so the old spelling answers `None` for every housed kind
+    /// and whatever asked is left to allocate its own copy of characters this shard already holds.
+    ///
+    /// WHAT THAT COSTS WHERE IT IS NOT CAUGHT. For the block-filing paths it is transient -- the
+    /// `Arc` is handed to `insert_object_block_lookup`, which for a housed kind files the ref into
+    /// the slot and drops the key. For the DECODE'S adoption pass it is resident and permanent: a
+    /// string key with a TTL would end up with one allocation in its slot row and a second in the
+    /// expiry table, where before the fold there was one, and nothing would fail because the two
+    /// compare equal. Only a pointer tells them apart.
+    ///
+    /// Bounded by the KIND count and never by the object count: the outer level is one entry per
+    /// stored kind for the whole shard, which is the same argument the lookup's own version makes.
+    pub(super) fn any_shared_object_key(&self, object_key: &str) -> Option<Arc<str>> {
+        for table in self.objects.values() {
+            if let Some((stored, _)) = table.get_key_value(object_key) {
+                return Some(Arc::clone(stored));
+            }
+        }
+        // THE LOOKUP'S OWN DOOR, AND IT MUST STAY SPELLED OUT HERE. This is the fallback, so
+        // calling the spanning door would be infinite recursion -- which is exactly what a blanket
+        // rewrite of `.object_block_lookup.any_shared_object_key(` into `.any_shared_object_key(`
+        // produced: it rewrote this line too, and the stack overflow aborted the whole test
+        // process, taking every unrelated test in it. A rewrite over a call surface has to exclude
+        // the body of the door it is adding, because that body is the one place the old spelling
+        // is still the right one.
+        self.object_block_lookup.any_shared_object_key(object_key)
+    }
+
+    /// The same allocation, for a known kind. Tries the kind's slot row first and the lookup after,
+    /// which is the same order [`Self::object_block_refs`] uses and for the same reason.
+    pub(super) fn shared_object_key(&self, model_id: &str, object_key: &str) -> Option<Arc<str>> {
+        if let Some(kind) =
+            super::storage_bucket_internals::StoredModelKind::from_stored_name(model_id)
+        {
+            if let Some((stored, _)) = self
+                .objects
+                .get(&kind)
+                .and_then(|table| table.get_key_value(object_key))
+            {
+                return Some(Arc::clone(stored));
+            }
+        }
+        // The lookup's own door, spelled out for the reason given on the sibling above.
+        self.object_block_lookup.shared_object_key(model_id, object_key)
+    }
+
+    /// INSTALL A FRESHLY RECONSTRUCTED INDEX, KEEPING THE OBJECT ROWS THIS ONE ALREADY HOLDS.
+    ///
+    /// # WHY THIS EXISTS, AND IT IS THE SHARPEST EDGE THE FOLD HAS
+    ///
+    /// `rebuild_bucket_first_index` builds a fresh `CoreIndex` and installs it over the shard's.
+    /// That was safe for as long as EVERY field of this struct was DERIVED -- a reconstruct
+    /// rebuilds the block index from the model maps and throws the old one away. The consolidated
+    /// object map is NOT derived: it is the durable record of which objects exist. Assigning over
+    /// it discards every object in the shard.
+    ///
+    /// MEASURED, as the defect it was: a `SET` followed by an `EXPIRE` left `strings` EMPTY while
+    /// the deadline was recorded, because the expiry path reaches a reconstruct and the reconstruct
+    /// replaced the index wholesale. No removal door was called -- `remove_string_row`'s own
+    /// tripwire never fired -- which is why it took a statement-by-statement bracket of the
+    /// command tail to find. A durable field inside a structure something replaces wholesale is
+    /// invisible to the compiler and to every test that does not reach that path.
+    ///
+    /// # THE REFS ARE RE-HOMED RATHER THAN KEPT
+    ///
+    /// The rows survive; the refs on them do not. A reconstruct re-files every block it finds, and
+    /// it files into its OWN index, whose object map is empty -- so every ref it placed is in its
+    /// lookup. Keeping the old refs beside those would leave an object named in two places, one of
+    /// them describing an index that no longer exists. So the carried rows are stripped and the
+    /// reconstruct's own filings are adopted into them.
+    ///
+    /// # THE DESTRUCTURE IS THE GUARD
+    ///
+    /// Every field is named with no `..`, so a field added to `CoreIndex` is a COMPILE ERROR here
+    /// until someone says whether a reconstruct derives it or carries it. That is the same
+    /// mechanism `repack_decoded_btrees` uses on `ShardState`, and for the same reason: the set of
+    /// fields that must survive a rebuild is not a list anyone keeps up to date.
+    pub(super) fn install_reconstructed(&mut self, rebuilt: CoreIndex) {
+        let CoreIndex {
+            // ---- DERIVED: the reconstruct rebuilt these, and they replace what is here. ----
+            bucket_map,
+            block_slab_live,
+            object_block_lookup,
+            kind_pool,
+            object_element_name_block_refs,
+            released_buckets,
+            // Derived from the refs, which this rebuild re-homes: dropped here and rebuilt on demand.
+            bucket_owners: _,
+            // ---- CARRIED: durable, and the reconstruct has no way to derive it. ----
+            // CARRIED TOO, AND FOR THE SAME REASON `objects` IS: these four are the DURABLE
+            // authority for which container objects exist and what elements they hold. A
+            // reconstruct derives its filings FROM them, so anything it built of its own is a
+            // second, younger copy that would win silently.
+            hashes: rebuilt_hashes,
+            sets: rebuilt_sets,
+            zsets: rebuilt_zsets,
+            lists: rebuilt_lists,
+            objects: rebuilt_objects,
+        } = rebuilt;
+        debug_assert!(
+            rebuilt_objects.is_empty(),
+            "a reconstruct built {} object kind(s) of its own. It cannot: the object map is the durable record of which objects exist and is carried from the index being replaced, so anything built here is a second, younger copy that would win silently",
+            rebuilt_objects.len()
+        );
+        // THE CARRIED REFS ARE MERGED AND THEN PRUNED, WHICH IS THE ONLY RULE THAT HOLDS FOR
+        // BOTH CASES.
+        //
+        // Two wrong rules came first, each measured:
+        //
+        //   * STRIP EVERY CARRIED ROW. Red on
+        //     `address_footprint::the_warm_block_is_found_under_the_key_the_other_side_wrote`:
+        //     "a live block with no identity beside it while the inversion DOES name positions". A
+        //     reconstruct derives its filings from the model maps, and a resident block need not be
+        //     derivable from them -- a warmed block, or one in a released bucket. Its row's ref was
+        //     the only record of where it is.
+        //   * STRIP ONLY THE OBJECTS THE RECONSTRUCT RE-FILED. Red on the same arm, because an
+        //     object can have one block the reconstruct derived and another it did not; stripping
+        //     the row takes the second with it.
+        //
+        // So nothing is stripped on the way in. The reconstruct's filings are MERGED into the rows
+        // they belong to, and then every ref -- carried or merged -- is PRUNED against the block
+        // index this reconstruct just built. "A ref must name a block the index holds" is a property
+        // of the finished state rather than a guess about which refs are stale, and it is the same
+        // question `serialize_block_index` asks from the other direction.
+        self.bucket_map = bucket_map;
+        self.block_slab_live = block_slab_live;
+        self.object_block_lookup = object_block_lookup;
+        self.kind_pool = kind_pool;
+        self.object_element_name_block_refs = object_element_name_block_refs;
+        self.released_buckets = released_buckets;
+        self.bucket_owners = super::bucket_owners::OwnersCell::default();
+        // THE RECONSTRUCT'S OWN FILINGS MOVE INTO THE ROWS THEY BELONG TO. Without this the fold
+        // is undone by every rebuild: the rows would be back but every ref would sit in the
+        // lookup, so the figure would regress on any shard that has ever been reconstructed and
+        // nothing would fail.
+        self.adopt_every_lookup_ref_into_its_slot();
+        // AND THEN THE PRUNE. Anything naming a position the rebuilt block index does not hold is
+        // dropped, which is what makes merging safe: a block that moved leaves a carried ref behind
+        // at its old position, and a stale position could otherwise be served as another object's
+        // identity by `BlockKeysByPosition`.
+        self.prune_refs_to_the_blocks_the_index_holds();
+    }
+
+    /// DROP EVERY REF THAT NAMES A BLOCK THIS INDEX DOES NOT HOLD.
+    ///
+    /// The finished-state half of [`Self::install_reconstructed`]: rather than guessing which
+    /// carried refs a reconstruct invalidated, every ref is checked against the block index that
+    /// reconstruct built. A ref whose `(routing_bucket, block_ref_key)` names no block is dropped,
+    /// from whichever home holds it, and the running ref total is kept in step.
+    ///
+    /// AN OBJECT LEFT NAMING NOTHING LOSES ITS REF SET RATHER THAN KEEPING AN EMPTY ONE, for the
+    /// reason `ObjectSlot::refs` gives: `block_refs_for` answering `Some(&[])` where a caller
+    /// distinguishes "names nothing" by `None` sends the re-add after a removal down the wrong
+    /// branch.
+    fn prune_refs_to_the_blocks_the_index_holds(&mut self) {
+        let holds = |block_ref: &BlockLookupRef| -> bool {
+            self.bucket_map
+                .get(&block_ref.routing_bucket)
+                .is_some_and(|bucket| bucket.block_index.get(&block_ref.block_ref_key).is_some())
+        };
+        let mut dropped = 0usize;
+        let mut empty_slots: Vec<(super::storage_bucket_internals::StoredModelKind, Arc<str>)> =
+            Vec::new();
+        for (kind, table) in self.objects.iter_mut() {
+            for (object_key, slot) in table.iter_mut() {
+                let Some(refs) = slot.refs() else { continue };
+                let stale: Vec<BlockLookupRef> =
+                    refs.iter().filter(|r| !holds(r)).cloned().collect();
+                if stale.is_empty() {
+                    continue;
+                }
+                if let Some(refs) = slot.refs_mut() {
+                    for block_ref in &stale {
+                        if refs.remove(block_ref) {
+                            dropped += 1;
+                        }
+                    }
+                    if refs.is_empty() {
+                        empty_slots.push((*kind, Arc::clone(object_key)));
+                    }
+                }
+            }
+        }
+        for (kind, object_key) in empty_slots {
+            if let Some(slot) = self
+                .objects
+                .get_mut(&kind)
+                .and_then(|table| table.get_mut(object_key.as_ref()))
+            {
+                slot.take_refs();
+            }
+        }
+        let stale_in_lookup: Vec<(Arc<str>, Arc<str>, BlockLookupRef)> = self
+            .object_block_lookup
+            .iter()
+            .flat_map(|(model_id, object_key, refs)| {
+                refs.iter()
+                    .filter(|r| !holds(r))
+                    .map(move |r| (Arc::clone(model_id), Arc::clone(object_key), r.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (model_id, object_key, block_ref) in stale_in_lookup {
+            if self.remove_object_block_lookup_ref(
+                model_id.as_ref(),
+                object_key.as_ref(),
+                None,
+                &block_ref,
+            ) {
+                // The removal door already maintains the total for this arm.
+                continue;
+            }
+            dropped += 1;
+        }
+        if let Some(total) = self.object_element_name_block_refs.as_mut() {
+            *total = total.saturating_sub(dropped);
+        }
+    }
+
+    /// Move every ref the lookup holds into its object's slot row, for the objects that have one.
+    ///
+    /// The pairs are collected first because the adoption takes `&mut self`: an iteration over the
+    /// lookup cannot be live while its entries are being removed.
+    pub(super) fn adopt_every_lookup_ref_into_its_slot(&mut self) {
+        let pairs: Vec<(super::storage_bucket_internals::StoredModelKind, Arc<str>)> = self
+            .object_block_lookup
+            .iter()
+            .filter_map(|(model_id, object_key, _refs)| {
+                super::storage_bucket_internals::StoredModelKind::from_stored_name(model_id)
+                    .map(|kind| (kind, Arc::clone(object_key)))
+            })
+            .collect();
+        for (kind, object_key) in pairs {
+            self.adopt_refs_into_slot(kind, object_key.as_ref());
+        }
+    }
+
+    /// MOVE A KIND'S REFS BACK OUT OF ITS SLOTS AND INTO THE LOOKUP.
+    ///
+    /// The inverse of [`Self::adopt_refs_into_slot`], and it exists for one shape of fixture: a
+    /// test that removes a kind's inner table to measure what the table's rows cost on the wire.
+    /// After the fold those rows hold the only record of where that kind's blocks are, so removing
+    /// the table strands them and `serialize_block_index` refuses the index -- correctly. Spilling
+    /// first keeps every block nameable and changes no written byte, because the refs are not
+    /// written either way.
+    #[cfg(test)]
+    pub(super) fn spill_refs_to_lookup(
+        &mut self,
+        kind: super::storage_bucket_internals::StoredModelKind,
+    ) {
+        let taken: Vec<(Arc<str>, BlockRefs)> = match self.objects.get_mut(&kind) {
+            Some(table) => table
+                .iter_mut()
+                .filter_map(|(object_key, slot)| {
+                    slot.take_refs().map(|refs| (Arc::clone(object_key), refs))
+                })
+                .collect(),
+            None => return,
+        };
+        let shared_kind =
+            crate::engine::state::intern_kind(&mut self.kind_pool, kind.as_str());
+        for (object_key, refs) in taken {
+            for block_ref in refs.iter() {
+                self.object_block_lookup
+                    .file(&shared_kind, &object_key, block_ref.clone());
+            }
+        }
+    }
+
+    /// The address of the key allocation a kind's slot row holds, so a test can compare it against
+    /// the lookup's by POINTER. Contents cannot tell two copies apart.
+    #[cfg(test)]
+    pub(super) fn slot_key_ptr(
+        &self,
+        kind: super::storage_bucket_internals::StoredModelKind,
+        object_key: &str,
+    ) -> Option<*const u8> {
+        let (stored, _) = self.objects.get(&kind)?.get_key_value(object_key)?;
+        Some(stored.as_ptr())
+    }
+
+    pub(super) fn block_identities(&self) -> BlockKeysByPosition<'_> {
+        BlockKeysByPosition::from_parts(&self.objects, &self.object_block_lookup)
+    }
+
+    /// EVERY OBJECT THAT HOLDS BLOCK REFS, WHICHEVER HOME HOLDS THEM.
+    ///
+    /// # WHY THIS EXISTS, AND WHAT IT COST TO LEARN
+    ///
+    /// Refs live in TWO places since the fold: an object's own slot row for the kinds that have
+    /// one, and `object_block_lookup` for the rest. Reading one home answers for SOME of the
+    /// shard's objects and silently omits the others -- not an error, not an empty result, just a
+    /// shorter list. Any reader that means "every object with refs" and spells it
+    /// `object_block_lookup.iter()` is wrong by exactly the set of kinds that moved.
+    ///
+    /// THAT IS NOT HYPOTHETICAL. It took
+    /// `the_entry_cannot_name_its_object_by_slot::the_block_entry_is_the_only_durable_home_of_an_object_keys_characters`
+    /// red on `main` for several merges: it derives a bucket's objects from the lookup alone, its
+    /// fixture writes `StringSet`, and `strings` is one of the kinds whose refs moved to the slot.
+    /// The failure surfaced on that test's own APPARATUS assertion -- the bucket does not hold the
+    /// key it planted -- which is the only reason it was visible at all, because CI's suites are
+    /// `--exact` named filters and nothing runs it.
+    ///
+    /// So the walk gets a name. `from_parts` already knew how to do it and kept the knowledge
+    /// inside itself, which is why the next reader had to rediscover it and did not.
+    ///
+    /// AT MOST ONE HOME PER OBJECT, so this never yields an object twice: the filing route picks
+    /// by whether the slot row exists, and the adoption moves a set when a row arrives. The slot
+    /// home comes first for determinism rather than to resolve a disagreement.
+    ///
+    /// The kind is a `&'static str` on the slot side and an `Arc<str>` on the lookup side, so both
+    /// are handed out as `&str` -- a caller that needs the shared pointer identity of the kind
+    /// name must go to the home it cares about, which is what `string_keyed_holders` does.
+    pub(super) fn every_object_with_refs(
+        &self,
+    ) -> impl Iterator<Item = (&str, &str, &BlockRefs)> + '_ {
+        self.objects
+            .iter()
+            .flat_map(|(kind, table)| {
+                table.iter().filter_map(move |(object_key, slot)| {
+                    slot.refs().map(|refs| (kind.as_str(), object_key.as_ref(), refs))
+                })
+            })
+            .chain(
+                self.object_block_lookup
+                    .iter()
+                    .map(|(model_id, object_key, refs)| {
+                        (model_id.as_ref(), object_key.as_ref(), refs)
+                    }),
+            )
+    }
+
+    /// Every block ref this object holds, for one element name.
+    ///
+    /// A named element name resolves nothing and never did -- see [`names_the_only_slot`].
     pub(super) fn block_refs_for(
         &self,
         model_id: &str,
         object_key: &str,
-        component: Option<&str>,
+        element_name: Option<&str>,
     ) -> Option<&[BlockLookupRef]> {
-        if !names_the_only_slot(component) {
+        if !names_the_only_slot(element_name) {
             return None;
         }
-        self.object_block_lookup
-            .get(model_id, object_key)
+        self.object_block_refs(model_id, object_key)
             .map(BlockRefs::as_slice)
     }
 
-    /// Every block ref of this object, whatever its component.
+    /// Every block ref of this object, whatever its element name.
     pub(super) fn object_block_refs(
         &self,
         model_id: &str,
         object_key: &str,
     ) -> Option<&BlockRefs> {
-        self.object_block_lookup.get(model_id, object_key)
+        // THE SLOT FIRST, THEN THE LOOKUP. An object has at most one home -- the filing route
+        // picks by whether the row exists and the adoption moves a set when a row arrives -- so
+        // the order is for determinism rather than to resolve a disagreement. A reader must not
+        // have to know which home a kind uses.
+        self.slot_refs(model_id, object_key)
+            .or_else(|| self.object_block_lookup.get(model_id, object_key))
     }
 
     pub(super) fn remove_object_block_lookup_entry(
         &mut self,
         model_id: &str,
         object_key: &str,
-        component: Option<&str>,
+        element_name: Option<&str>,
     ) {
 
         // ONE SLOT IS THIS OBJECT'S ENTIRE SET OF REFS, so dropping the slot is dropping the
         // object's entry. What this replaces had to seek a range with an empty-string sentinel and
-        // take_while on the component, because the per-component map flattened every component of
-        // an object into one ordered set -- so a component's refs could only be found by range,
+        // take_while on the element name, because the per-element-name map flattened every element name of
+        // an object into one ordered set -- so an element name's refs could only be found by range,
         // not by index. Nesting deleted the range; the collapse deleted the index too, because
         // there is only ever the one slot.
         //
-        // A NAMED COMPONENT REMOVES NOTHING, which is what the binary search over a list of one
+        // A NAMED ELEMENT NAME REMOVES NOTHING, which is what the binary search over a list of one
         // already did -- see [`names_the_only_slot`].
-        if !names_the_only_slot(component) {
+        if !names_the_only_slot(element_name) {
             return;
         }
-        let removed = self
+        // BOTH HOMES, AND SUMMED RATHER THAN SHORT-CIRCUITED. An object holds its refs in its
+        // slot row where it has one and in the lookup where it does not, and this door is reached
+        // for either -- so taking only the first non-empty one would leave the other naming blocks
+        // that are about to be dropped. The sum is normally one term plus zero; adding them is
+        // what makes that a measurement rather than an assumption.
+        let from_slot = self
+            .slot_refs_mut(model_id, object_key)
+            .and_then(|slot| slot.take_refs())
+            .map_or(0, |refs| refs.len());
+        let from_lookup = self
             .object_block_lookup
             .remove(model_id, object_key)
             // By value, so the closure form: `remove` hands back an owned `BlockRefs`.
             .map_or(0, |refs| refs.len());
+        let removed = from_slot + from_lookup;
         if removed > 0 {
-            if let Some(total) = self.object_component_block_refs.as_mut() {
+            if let Some(total) = self.object_element_name_block_refs.as_mut() {
                 *total = total.saturating_sub(removed);
             }
         }
     }
 
-    /// Drop ONE ref an object holds under one component, leaving that component's other refs and
-    /// every other component alone.
+    /// Drop ONE ref an object holds under one element name, leaving that element name's other refs and
+    /// every other element name alone.
     ///
     /// # WHY THIS EXISTS WHEN THE WHOLE-SLOT REMOVAL ABOVE ALREADY DID
     ///
     /// The whole-slot removal is right when an entry's identity is its ELEMENT: a new filing for
     /// that element supersedes the previous one and nothing else shares the slot. It is wrong when
-    /// the identity is the PHYSICAL PAGE, which is what one entry per page makes it -- then every
-    /// entry of an object shares ONE slot, keyed `None`, and dropping the slot to file one page's
-    /// entry takes every other page of the object with it.
+    /// the identity is the PHYSICAL BLOCK, which is what one entry per block makes it -- then every
+    /// entry of an object shares ONE slot, keyed `None`, and dropping the slot to file one block's
+    /// entry takes every other block of the object with it.
     ///
     /// MEASURED, so the cost of not having this is on the record rather than argued: filing a
-    /// page-identity entry through the whole-slot removal, on a five-member set folded onto one
-    /// page and then written to once, left the listing serving ONE member -- the one just written --
+    /// block-identity entry through the whole-slot removal, on a five-member set folded onto one
+    /// block and then written to once, left the listing serving ONE member -- the one just written --
     /// and orphaned four. `write_after_fold` holds that shape.
     ///
     /// # THE SLOT GOES WHEN ITS LAST REF DOES
     ///
-    /// An empty component slot is not the same as an absent one, and the difference is load-bearing
+    /// An empty element name slot is not the same as an absent one, and the difference is load-bearing
     /// rather than tidiness. `position` finds an empty slot, `refs_for` answers `Some(&[])` for it,
     /// and the upsert's third case -- "the lookup is established and names NOTHING for this
-    /// component", which is exactly the re-add after a removal -- is distinguished by `refs_for`
+    /// element name", which is exactly the re-add after a removal -- is distinguished by `refs_for`
     /// answering `None`. Leaving an empty slot behind would send that case down the wrong branch
     /// and leak the tombstone the re-add is supposed to clear.
     ///
@@ -7247,30 +9323,49 @@ impl CoreIndex {
         &mut self,
         model_id: &str,
         object_key: &str,
-        component: Option<&str>,
+        element_name: Option<&str>,
         block_ref: &BlockLookupRef,
     ) -> bool {
-        // A NAMED COMPONENT REMOVES NOTHING -- see [`names_the_only_slot`].
-        if !names_the_only_slot(component) {
+        // A NAMED ELEMENT NAME REMOVES NOTHING -- see [`names_the_only_slot`].
+        if !names_the_only_slot(element_name) {
             return false;
         }
         let mut removed = false;
-        let mut now_empty = false;
-        if let Some(refs) = self.object_block_lookup.get_mut(model_id, object_key) {
-            removed = refs.remove(block_ref);
-            // THE SLOT GOES WHEN ITS LAST REF DOES, AND THE EMPTY STATE IS NOT REPRESENTABLE
-            // ABOVE ANY MORE. `BlockRefs::remove` turns the inline arm into an empty spilled one
-            // rather than panicking, and this is the single holder of the contract that the state
-            // is transient -- which is why the object's removal is decided in the same breath.
-            now_empty = refs.is_empty();
+        // THE SLOT HOME FIRST, AND IT CLEARS TO `None` RATHER THAN TO AN EMPTY SET.
+        //
+        // `BlockRefs::remove` turns the inline arm into an empty spilled one rather than
+        // panicking, and that empty state must not survive this door: `block_refs_for` answers
+        // `Some(&[])` for it where callers distinguish "names nothing" by `None`, and the re-add
+        // after a removal would take the wrong branch and leak the tombstone it is supposed to
+        // clear. `ObjectSlot::refs` carries that reasoning; here is where it is enforced for the
+        // slot home.
+        if let Some(slot) = self.slot_refs_mut(model_id, object_key) {
+            let mut now_empty = false;
+            if let Some(refs) = slot.refs_mut() {
+                removed = refs.remove(block_ref);
+                now_empty = refs.is_empty();
+            }
+            if now_empty {
+                slot.take_refs();
+            }
         }
-        // The object's whole entry goes when its last ref does: an object present in the lookup
-        // holding nothing is a `get` that succeeds and answers nothing.
-        if now_empty {
-            self.object_block_lookup.remove(model_id, object_key);
+        // THE LOOKUP HOME, ONLY IF THE SLOT DID NOT HOLD IT. An object has one home, so this is
+        // the other branch rather than a second attempt -- and asking the lookup for a ref the
+        // slot just removed would answer nothing anyway.
+        if !removed {
+            let mut now_empty = false;
+            if let Some(refs) = self.object_block_lookup.get_mut(model_id, object_key) {
+                removed = refs.remove(block_ref);
+                now_empty = refs.is_empty();
+            }
+            // The object's whole entry goes when its last ref does: an object present in the
+            // lookup holding nothing is a `get` that succeeds and answers nothing.
+            if now_empty {
+                self.object_block_lookup.remove(model_id, object_key);
+            }
         }
         if removed {
-            if let Some(total) = self.object_component_block_refs.as_mut() {
+            if let Some(total) = self.object_element_name_block_refs.as_mut() {
                 *total = total.saturating_sub(1);
             }
         }
@@ -7284,49 +9379,95 @@ impl CoreIndex {
     /// delete cost work proportional to the entire shard, and deleting a store cost the square of
     /// it. Removing the object's own entry is the same result for a fraction of the work.
     ///
-    /// Maintains `object_component_page_refs` exactly as the per-component removal above does,
+    /// Maintains `object_element_name_page_refs` exactly as the per-element-name removal above does,
     /// because that counter is what lets the stats path avoid walking the shard.
     pub(super) fn remove_object_from_block_lookup(
         &mut self,
         model_id: &str,
         object_key: &str,
     ) -> usize {
-        let Some(entry) = self.object_block_lookup.remove(model_id, object_key) else {
-            return 0;
-        };
-        let removed = entry.len();
+        // BOTH HOMES, for the reason the whole-entry removal above gives: the delete path is
+        // reached for a housed and an unhoused object alike, and leaving one home untouched
+        // leaves refs naming blocks that are going away.
+        let from_slot = self
+            .slot_refs_mut(model_id, object_key)
+            .and_then(|slot| slot.take_refs())
+            .map_or(0, |refs| refs.len());
+        let from_lookup = self
+            .object_block_lookup
+            .remove(model_id, object_key)
+            .map_or(0, |refs| refs.len());
+        let removed = from_slot + from_lookup;
         if removed > 0 {
-            if let Some(total) = self.object_component_block_refs.as_mut() {
+            if let Some(total) = self.object_element_name_block_refs.as_mut() {
                 *total = total.saturating_sub(removed);
             }
         }
         removed
     }
 
+    pub(super) fn contains_object_block_address_with_bucket_hint(
+        &self,
+        model_id: &str,
+        object_key: &str,
+        element_name: Option<&str>,
+        address: &ElementEntry,
+        routing_bucket: u32,
+    ) -> bool {
+        if element_name.is_none() {
+            if let Some(kind) =
+                crate::engine::storage_bucket_internals::StoredModelKind::from_stored_name(model_id)
+            {
+                let candidate = BlockIndex::new(kind, address.clone(), false, false);
+                let block_ref = BlockLookupRef {
+                    routing_bucket,
+                    block_ref_key: block_index_handle(object_key, &candidate),
+                };
+                if self
+                    .block_refs_for(model_id, object_key, element_name)
+                    .is_some_and(|refs| refs.binary_search(&block_ref).is_ok())
+                    && self
+                        .bucket_map
+                        .get(&routing_bucket)
+                        .and_then(|bucket| bucket.block_index.get(&block_ref.block_ref_key))
+                        .is_some_and(|block| {
+                            !block.deleted()
+                                && block.model_id().as_str() == model_id
+                                && same_block_address(&block.address, address)
+                        })
+                {
+                    return true;
+                }
+            }
+        }
+        // Hints and derived handles are accelerators, not ownership authority.
+        self.contains_object_block_address(model_id, object_key, element_name, address)
+    }
+
     pub(super) fn contains_object_block_address(
         &self,
         model_id: &str,
         object_key: &str,
-        component: Option<&str>,
+        element_name: Option<&str>,
         address: &ElementEntry,
     ) -> bool {
-        if let Some(block_refs) = self.block_refs_for(model_id, object_key, component) {
+        if let Some(block_refs) = self.block_refs_for(model_id, object_key, element_name) {
             return block_refs.iter().any(|block_ref| {
                 self.bucket_map
                     .get(&block_ref.routing_bucket)
                     .and_then(|bucket| bucket.block_index.get(&block_ref.block_ref_key))
                     .map(|block| {
-                        !block.deleted
-                            && block.model_id.as_str() == model_id
+                        !block.deleted()
+                            && block.model_id().as_str() == model_id
                             // THE IDENTITY IS NOT RE-COMPARED. This read
-                            // `&*page.object_key == object_key` against a page reached through
+                            // `&*block.object_key == object_key` against a block reached through
                             // THAT object's own ref list, so it asked whether the lookup was
-                            // right rather than which object the page belongs to.
+                            // right rather than which object the block belongs to.
                             //
-                            // The entry carries no element name; `component.is_none()` is the old
-                            // `page.component.as_deref() == component` with that constant folded
+                            // The entry carries no element name; `element_name.is_none()` is the old
+                            // `block.element_name.as_deref() == element_name` with that constant folded
                             // in, so the kinds this answers for do not move.
-                            && component.is_none()
+                            && element_name.is_none()
                             && same_block_address(&block.address, address)
                     })
                     .unwrap_or(false)
@@ -7334,14 +9475,14 @@ impl CoreIndex {
         }
 
         // AND NO SECOND ARM. A whole-shard walk comparing every entry's identity stood here for
-        // the case where the lookup held nothing, which is an index with pages and no lookup --
+        // the case where the lookup held nothing, which is an index with blocks and no lookup --
         // the window between a decode and the rebuild that used to fill it. The decode fills it
-        // now, so the object having no entry in the lookup means the object has no live page.
+        // now, so the object having no entry in the lookup means the object has no live block.
         false
     }
 }
 
-pub(super) fn object_component_lookup_key(model_id: &str, object_key: &str) -> String {
+pub(super) fn object_element_name_lookup_key(model_id: &str, object_key: &str) -> String {
     let mut key = String::new();
     push_lookup_part(&mut key, model_id);
     push_lookup_part(&mut key, object_key);
@@ -7374,19 +9515,19 @@ pub(super) fn next_block_index_for_object(
     // A block id is an ordinal INSIDE its object and must never be reused: this store keeps a
     // rewritten block's predecessor live, so an object numbering from zero again would have two
     // live blocks claiming one position. So the highest ordinal has to be taken over the object's
-    // LIVE pages and its TOMBSTONED ones together -- the lookup holds live pages only
+    // LIVE blocks and its TOMBSTONED ones together -- the lookup holds live blocks only
     // (`insert_object_block_lookup` returns early on a deleted one), and selecting on it alone
     // would step back over a deleted block's ordinal and hand it out twice.
     //
     // WHAT THIS REPLACED ASKED THE WHOLE SHARD TO ANSWER FOR ONE OBJECT. It built
-    // `BlockKeysByPosition::from_lookup` over the ENTIRE object lookup -- two `HashMap`s, one
+    // `BlockKeysByPosition::from_parts` over both ref homes -- two `HashMap`s, one
     // insert per block ref of every object in the shard -- and then walked this bucket's whole
-    // page index, calling `identity_of` on every page, to choose one integer. Both terms are
-    // sized by the shard and neither is sized by the object, so an append to a one-page object in
+    // block index, calling `identity_of` on every block, to choose one integer. Both terms are
+    // sized by the shard and neither is sized by the object, so an append to a one-block object in
     // a large shard paid for every other object in it.
     //
     // MEASURED, BEFORE: 475,584 bytes per call on a 3,200-block shard -- 14.5% of a feature
-    // append, and after #2232 declared that command's upsert components it is the dominant
+    // append, and after #2232 declared that command's upsert element names it is the dominant
     // remaining term. The same call is on the context-event path, where
     // `what_one_context_event_append_costs_at_two_series_lengths` recorded a flat allocation count
     // with bytes still climbing 2.66x over an 8x series: the signature of a buffer sized by
@@ -7403,22 +9544,22 @@ pub(super) fn next_block_index_for_object(
         .filter(|block_ref| block_ref.routing_bucket == routing_bucket)
         .filter_map(|block_ref| bucket.block_index.get(&block_ref.block_ref_key))
         // `model_id` is re-tested because one handle is reachable from one ref, and the ref came
-        // from this object's slot under this kind -- but the page it names is the authority on
+        // from this object's slot under this kind -- but the block it names is the authority on
         // what kind it is, which is what the walk this replaces tested.
-        .filter(|block| !block.deleted && block.model_id.as_str() == model_id)
+        .filter(|block| !block.deleted() && block.model_id().as_str() == model_id)
         .filter_map(|block| block.address.block_id())
         .max();
 
-    // THE DELETED HALF, AND WHY IT IS STILL A WALK. A tombstone row names its page by the triple
+    // THE DELETED HALF, AND WHY IT IS STILL A WALK. A tombstone row names its block by the triple
     // `(slab, offset, length)` and that triple carries NO ordinal, so the rows cannot answer this
-    // on their own -- the ordinal lives on the deleted page still sitting in the page index. What
+    // on their own -- the ordinal lives on the deleted block still sitting in the block index. What
     // makes the walk affordable is that it is now CONDITIONAL: a bucket holding no tombstone row
-    // at all cannot hold a tombstoned page of this object, and `TombstoneElements` is `None` in
+    // at all cannot hold a tombstoned block of this object, and `TombstoneElements` is `None` in
     // the overwhelming majority of buckets -- its own doc measures the case it is in at 2.32%. An
     // append-only object never reaches this arm.
     //
     // It also no longer builds the shard-wide position map even when it does run: a deleted
-    // page's object is stated by the tombstone row, which is the only source this half ever
+    // block's object is stated by the tombstone row, which is the only source this half ever
     // needed.
     let deleted_highest = if bucket.tombstone_elements.is_empty() {
         None
@@ -7426,7 +9567,7 @@ pub(super) fn next_block_index_for_object(
         bucket
             .block_index
             .iter()
-            .filter(|(_, block)| block.deleted && block.model_id.as_str() == model_id)
+            .filter(|(_, block)| block.deleted() && block.model_id().as_str() == model_id)
             .filter(|(_, block)| {
                 bucket
                     .tombstone_element_at(&block.address)
@@ -7436,7 +9577,7 @@ pub(super) fn next_block_index_for_object(
             .max()
     };
 
-    // A page whose removal named no element states its object nowhere, so it is counted by
+    // A block whose removal named no element states its object nowhere, so it is counted by
     // neither half -- exactly as `identity_of` answering `None` left it uncounted before.
     match live_highest.max(deleted_highest) {
         Some(highest) => u32::try_from(highest).unwrap_or(u32::MAX).saturating_add(1),
@@ -7444,49 +9585,49 @@ pub(super) fn next_block_index_for_object(
     }
 }
 
-/// THE ADDRESS THE RESIDENT MAP HOLDS FOR ONE ELEMENT, found by the component the index spells it
+/// THE ADDRESS THE RESIDENT MAP HOLDS FOR ONE ELEMENT, found by the element name the index spells it
 /// under.
 ///
 /// # ONE SPELLING TABLE, READ BY EVERY SITE THAT NEEDS AN ELEMENT'S IDENTITY
 ///
 /// Three things in this engine need to know WHICH element a write, a removal or a tombstone is
 /// about, and none of them can ask the index any more: the filing supersede term, the tombstone
-/// sweep, and the ordinal allocator below. They all have a component STRING in hand -- the
+/// sweep, and the ordinal allocator below. They all have an element name STRING in hand -- the
 /// rendering the index used to be filed under -- and the resident maps are keyed by the element
 /// itself, so each of them needs the same four-arm decode. It is written here once rather than
 /// three times, because several copies of a condition is how most of them come to agree and the
 /// rest do not, which this series has already hit with two filers disagreeing.
 ///
-/// `hex::encode` for a set member and for a zset member, base sixteen plus the two's-complement
+/// `member_element_name` for a set member and for a zset member, base sixteen plus the two's-complement
 /// bias for a list sequence, the field itself for a hash -- each the SAME rendering the write path
-/// files. A component this cannot parse answers `None` rather than defaulting to the empty member
+/// files. An element name this cannot parse answers `None` rather than defaulting to the empty member
 /// or to sequence zero: an unreadable name names nothing, which is the rule every arm of the
 /// derived view already follows, and the two defaults it replaces are both real elements whose
 /// address it would have taken.
-pub(super) fn resident_component_address<'a>(
+pub(super) fn resident_element_name_address<'a>(
     shard: &'a ShardState,
     model_id: &str,
     object_key: &str,
-    component: &str,
+    element_name: &str,
 ) -> Option<&'a ElementEntry> {
     match model_id {
-        "hash" => shard.hashes.get(object_key)?.get(component),
+        "hash" => shard.bucket_index.hashes.get(object_key)?.get(element_name),
         "set" => {
-            let member = hex::decode(component).ok()?;
-            shard.sets.get(object_key)?.get(&member)
+            let member = super::container_blocks::member_from_element_name(element_name)?;
+            shard.bucket_index.sets.get(object_key)?.get(&member)
         }
         "zset" => {
-            let member = hex::decode(component).ok()?;
+            let member = super::container_blocks::member_from_element_name(element_name)?;
             shard
-                .zsets
+                .bucket_index.zsets
                 .get(object_key)?
                 .get(&member)
                 .map(|(_, address)| address)
         }
         "list" => {
-            let biased = u64::from_str_radix(component, 16).ok()?;
+            let biased = u64::from_str_radix(element_name, 16).ok()?;
             let sequence = biased.wrapping_add(i64::MIN as u64) as i64;
-            shard.lists.get(object_key)?.get(&sequence)
+            shard.bucket_index.lists.get(object_key)?.get(&sequence)
         }
         // NOT A CONTAINER. Only the four container kinds have a level-two element at all, so there
         // is nothing for any other kind to be resident under and `None` is the whole answer.
@@ -7496,33 +9637,37 @@ pub(super) fn resident_component_address<'a>(
 
 /// The highest block ordinal any LIVE element of this object holds.
 ///
-/// NO COMPONENT IS RENDERED HERE, deliberately: the question is about ORDINALS, and rendering every
+/// NO ELEMENT NAME IS RENDERED HERE, deliberately: the question is about ORDINALS, and rendering every
 /// sibling's name back to a string to ask it would allocate once per element of the object on every
 /// container write. The addresses carry the ordinals and the map's keys are not read at all.
+/// HOW MANY TIMES THE SIBLING SCAN RAN, AND HOW MANY SIBLINGS IT LOOKED AT.
+///
+/// Counted rather than timed. This scan runs on the write path beside a per-op fsync priced at
+/// ~3.3 ms, so a wall clock cannot say which of the two a slow container build is paying for --
+/// which is exactly why the O(N) claim about it was "proven by inspection" and the quadratic curve
+/// it implies was not proven at all. Elements examined is the quantity the claim is about.
+#[cfg(test)]
+pub(super) static SIBLING_SCAN_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static SIBLING_SCAN_ELEMENTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub(super) fn resident_highest_block_id(
     shard: &ShardState,
     model_id: &str,
     object_key: &str,
 ) -> Option<u64> {
-    fn highest<'a>(addresses: impl Iterator<Item = &'a ElementEntry>) -> Option<u64> {
-        addresses.filter_map(ElementEntry::block_id).max()
-    }
     match model_id {
-        "hash" => highest(shard.hashes.get(object_key)?.values()),
-        "set" => highest(shard.sets.get(object_key)?.values()),
-        "zset" => highest(
-            shard
-                .zsets
-                .get(object_key)?
-                .values()
-                .map(|(_, address)| address),
-        ),
-        "list" => highest(shard.lists.get(object_key)?.values()),
+        "hash" => shard.bucket_index.hashes.highest_block_id(object_key),
+        "set" => shard.bucket_index.sets.highest_block_id(object_key),
+        "zset" => shard.bucket_index.zsets.highest_block_id(object_key),
+        "list" => shard.bucket_index.lists.highest_block_id(object_key),
         _ => None,
     }
 }
 
-/// THE ORDINAL A CONTAINER PAGE IS FILED UNDER: STABLE ACROSS AN OVERWRITE, UNASSIGNED PAST THE
+/// THE ORDINAL A CONTAINER BLOCK IS FILED UNDER: STABLE ACROSS AN OVERWRITE, UNASSIGNED PAST THE
 /// CEILING.
 ///
 /// `next_block_index_for_object` above is the same derivation for the TIMESTAMPED kinds, read off
@@ -7531,7 +9676,7 @@ pub(super) fn resident_highest_block_id(
 /// ways, both forced:
 ///
 ///   * AN OVERWRITE KEEPS THE ORDINAL IT ALREADY HAS. A container element is addressed by its
-///     component, and `HashSet` or `SetAdd` on an existing member REPLACES that member's block.
+///     element name, and `HashSet` or `SetAdd` on an existing member REPLACES that member's block.
 ///     Handing the replacement `max + 1` would make the ordinal climb once per WRITE rather than
 ///     once per ELEMENT, so a single member rewritten 65,536 times would reach the ceiling on a set
 ///     of one. Reading the element's own block first bounds the ordinal by the object's live
@@ -7552,12 +9697,12 @@ pub(super) fn resident_highest_block_id(
 ///
 /// # IT ASKS THE RESIDENT MAP NOW, NOT THE INDEX ENTRIES, AND THE FILTER IT NEEDED IS GONE WITH THEM
 ///
-/// This walked `bucket.block_index` and compared `page.component` to pick out the element's own
+/// This walked `bucket.block_index` and compared `block.element_name` to pick out the element's own
 /// block. That was the THIRD consumer of a per-element name on an index entry, after the filing
 /// supersede term and the tombstone sweep -- and the one that is not about removals at all, which
-/// is why it was the hardest of the three to see. An entry under one entry a page carries no
+/// is why it was the hardest of the three to see. An entry under one entry a block carries no
 /// element name, so the comparison matches nothing and EVERY overwrite falls through to `max + 1`:
-/// measured as `an_overwrite_of_a_component_less_hash_entry_reuses_its_ordinal` failing at round one
+/// measured as `an_overwrite_of_an_element_name_less_hash_entry_reuses_its_ordinal` failing at round one
 /// with `[0]` against `[1]`.
 ///
 /// THE RESIDENT MAP ANSWERS BOTH HALVES AND IS THE ONLY PLACE THAT CAN. It is keyed BY the element,
@@ -7566,16 +9711,16 @@ pub(super) fn resident_highest_block_id(
 ///
 /// THAT RETIRES THE `deleted` FILTER THIS WALK NEEDED, AND THE TWO HAZARDS THE FILTER EXISTED FOR
 /// ARE NOW UNREPRESENTABLE RATHER THAN GUARDED. A container removal leaves a TOMBSTONE ENTRY behind
-/// so the page recording it stays reachable, and that broke the old derivation in both directions at
+/// so the block recording it stays reachable, and that broke the old derivation in both directions at
 /// once: `max` stopped FALLING after a delete, so the ordinal climbed once per element ever written
 /// and a container churning distinct members walked to the ceiling for a set that never held more
-/// than a handful; and the component match found the TOMBSTONE, so a re-add was handed the dead
+/// than a handful; and the element name match found the TOMBSTONE, so a re-add was handed the dead
 /// block's position. Both were about a deleted entry being visible to a walk over entries. A removal
 /// drops its element from the resident map, so neither question arises here.
 ///
 /// AND IT IS ASKED BEFORE THE APPEND, WHICH IS WHAT MAKES THE LOOKUP THE RIGHT ANSWER. Every caller
-/// computes this before writing the page, because the append stamps the ordinal into the record
-/// header AND onto the address it returns from one value and `decode_block_record` refuses a page
+/// computes this before writing the block, because the append stamps the ordinal into the record
+/// header AND onto the address it returns from one value and `decode_block_record` refuses a block
 /// whose two copies disagree. So the resident map still holds the element's PREVIOUS address here --
 /// which is exactly the address whose ordinal an overwrite must keep.
 ///
@@ -7590,9 +9735,9 @@ pub(super) fn container_block_ordinal(
     shard: &ShardState,
     model_id: &str,
     object_key: &str,
-    component: &str,
+    element_name: &str,
 ) -> u32 {
-    if let Some(held) = resident_component_address(shard, model_id, object_key, component)
+    if let Some(held) = resident_element_name_address(shard, model_id, object_key, element_name)
         .and_then(ElementEntry::block_id)
     {
         // This element already holds a block, and the ordinal on it IS its position. An overwrite
@@ -7611,15 +9756,15 @@ pub(super) fn container_block_ordinal(
 pub(super) fn object_block_lookup_key(
     model_id: &str,
     object_key: &str,
-    component: Option<&str>,
+    element_name: Option<&str>,
 ) -> String {
     let mut key = String::new();
     push_lookup_part(&mut key, model_id);
     push_lookup_part(&mut key, object_key);
-    match component {
-        Some(component) => {
+    match element_name {
+        Some(element_name) => {
             key.push_str("1|");
-            push_lookup_part(&mut key, component);
+            push_lookup_part(&mut key, element_name);
         }
         None => key.push_str("0|"),
     }
@@ -7682,12 +9827,6 @@ pub(super) struct ExecuteOutcome {
     pub(super) mutated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct PackedFeatureBlock {
-    pub(super) version: u8,
-    pub(super) points: Vec<FeaturePoint>,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum PackedFeatureBlockDecode {
     Legacy,
@@ -7704,7 +9843,7 @@ pub(super) struct SeenSet {
 
 
 #[cfg(test)]
-mod component_lookup_tests {
+mod element_name_lookup_tests {
     //! WHAT HAPPENED TO THE NINE ARMS THIS MODULE HELD, AND WHAT THE EIGHT HERE NOW ARE, so the
     //! collapse is auditable rather than merely smaller. Four of the nine were deleted outright and
     //! two more lost their names to a restatement, and neither a deletion nor a rename leaves
@@ -7713,27 +9852,27 @@ mod component_lookup_tests {
     //! counted the two renames as deletions and did not account for the arms added at all.
     //!
     //! GONE, SUBJECT UNREPRESENTABLE -- there is one slot per object now, so there is no second
-    //! component to order against, none to sort first, and no sibling to disturb:
+    //! element name to order against, none to sort first, and no sibling to disturb:
     //!
-    //!   * `removing_one_component_leaves_the_others`
-    //!   * `removing_the_first_and_last_components_works`
-    //!   * `a_none_component_is_removable_and_does_not_take_the_others`
-    //!   * `every_ref_sharing_a_component_goes` -- its surviving half, that a whole-slot removal
+    //!   * `removing_one_element_name_leaves_the_others`
+    //!   * `removing_the_first_and_last_element_names_works`
+    //!   * `a_none_element_name_is_removable_and_does_not_take_the_others`
+    //!   * `every_ref_sharing_an_element_name_goes` -- its surviving half, that a whole-slot removal
     //!     takes every ref the slot held, is carried by
     //!     `the_running_ref_total_is_decremented_by_what_the_slot_held` below.
     //!
     //! RESTATED, SUBJECT MOVED:
     //!
-    //!   * `removing_an_absent_component_changes_nothing` becomes
-    //!     `a_removal_by_a_named_component_is_a_no_op`. Same call; the subject is now the
+    //!   * `removing_an_absent_element_name_changes_nothing` becomes
+    //!     `a_removal_by_a_named_element_name_is_a_no_op`. Same call; the subject is now the
     //!     predicate rather than a binary search that ran off the front of a list.
     //!   * `emptying_the_set_drops_the_key_entirely` becomes
     //!     `dropping_the_only_slot_drops_the_objects_key`, with `Some("only")` replaced by `None`,
-    //!     because a removal by a named component is a no-op and the old form would assert over a
+    //!     because a removal by a named element name is a no-op and the old form would assert over a
     //!     removal that correctly did nothing.
     //!
     //! KEPT, FULL TEETH -- three of them, and their claim is that the hand-maintained
-    //! `object_component_block_refs` counter agrees with the refs actually present, which is
+    //! `object_element_name_block_refs` counter agrees with the refs actually present, which is
     //! independent of how many slots exist. Their FIXTURES still had to move from `Some(x)` to
     //! `None`: left as they were, each one's first `assert!(index.remove_...)` would fail on a
     //! removal that correctly did nothing.
@@ -7747,13 +9886,13 @@ mod component_lookup_tests {
     //! one:
     //!
     //!   * `the_insert_accumulates_an_objects_blocks_into_the_one_slot` -- the half of the filing
-    //!     tripwire that HAS a discriminator, since the half about what a page carried cannot fail
+    //!     tripwire that HAS a discriminator, since the half about what a block carried cannot fail
     //!     here. See the note on [`page`] for why.
-    //!   * `a_named_component_resolves_nothing_while_the_unnamed_one_resolves_everything` -- the
+    //!   * `a_named_element_name_resolves_nothing_while_the_unnamed_one_resolves_everything` -- the
     //!     `names_the_only_slot` predicate, asserted BOTH WAYS in one arm so that loosening it
     //!     cannot satisfy a one-sided check.
     //!   * `the_refs_in_the_only_slot_stay_sorted_for_the_search_that_removes_them` -- carried out
-    //!     of `components_of_one_object_stay_separate` in `persistence_recovery_and_accounting.rs`, which the collapse deleted.
+    //!     of `element_names_of_one_object_stay_separate` in `persistence_recovery_and_accounting.rs`, which the collapse deleted.
     //!     The order claim it held belongs to `BlockRefs`, whose `insert` keeps the refs sorted and
     //!     whose `remove` binary-searches them, and nothing else in the tree asserted it.
 
@@ -7761,28 +9900,28 @@ mod component_lookup_tests {
 
     /// A block carrying nothing but the identity the lookup keys on.
     ///
-    /// THE COMPONENT PARAMETER THIS USED TO TAKE IS GONE, AND IT WAS ALREADY DEAD. It was accepted
+    /// THE ELEMENT NAME PARAMETER THIS USED TO TAKE IS GONE, AND IT WAS ALREADY DEAD. It was accepted
     /// and then never mentioned in the `BlockIndex` built below, because the field it used to fill
     /// came off the entry in this branch's previous commit. Keeping it would make the arms below
     /// read as though they varied something they did not.
     ///
-    /// IT IS ALSO WHY ONE TRIPWIRE IS NOT WRITTEN HERE. "The insert files every page under one
-    /// slot WHATEVER THE PAGE CARRIED" cannot fail against this tree: no page can carry an element
+    /// IT IS ALSO WHY ONE TRIPWIRE IS NOT WRITTEN HERE. "The insert files every block under one
+    /// slot WHATEVER THE BLOCK CARRIED" cannot fail against this tree: no block can carry an element
     /// name to file, so the clause after "whatever" has no values to range over and the assertion
     /// would pass on any insert at all. The half that can still move is asserted instead -- see
     /// [`the_insert_accumulates_an_objects_blocks_into_the_one_slot`].
     /// AND THE `object` PARAMETER IS REMOVED RATHER THAN RENAMED `_object`, which is the
-    /// treatment `entry_count_versus_block_count::block_at` already took for a dead `component`
+    /// treatment `entry_count_versus_block_count::block_at` already took for a dead `element_name`
     /// argument and for the same reason: a caller that still tries to name an object here should
     /// be a compile error and not a silent no-op. The entry has no field for it; the callers pass
     /// the key to `insert_object_block_lookup` themselves.
     fn block() -> BlockIndex {
-        BlockIndex {
-            model_id: crate::engine::storage_bucket_internals::StoredModelKind::Hash,
-            address: ElementEntry::from_parts(0, 0, 0, None, Some(0)),
-            dirty: false,
-            deleted: false,
-        }
+        BlockIndex::new(
+            crate::engine::storage_bucket_internals::StoredModelKind::Hash,
+            ElementEntry::from_parts(0, 0, 0, None, Some(0)),
+            false,
+            false,
+        )
     }
 
     /// EVERY ROUTE BY WHICH A `CoreIndex` COMES INTO EXISTENCE REPORTS A REF TOTAL OF ZERO.
@@ -7808,12 +9947,12 @@ mod component_lookup_tests {
     fn a_default_index_reports_a_ref_total_of_zero_by_every_route_one_is_built() {
         assert_eq!(
             Some(0),
-            CoreIndex::default().object_component_block_refs,
+            CoreIndex::default().object_element_name_block_refs,
             "the explicit route left the ref total unestablished"
         );
         assert_eq!(
             Some(0),
-            ShardState::default().bucket_index.object_component_block_refs,
+            ShardState::default().bucket_index.object_element_name_block_refs,
             "a default shard's index left the ref total unestablished, so every route through \
              `ShardState::default()` starts with a counter no filing can correct"
         );
@@ -7833,7 +9972,7 @@ mod component_lookup_tests {
             serde_json::from_value(stored).expect("a shard without the index key decodes");
         assert_eq!(
             Some(0),
-            without_the_key.bucket_index.object_component_block_refs,
+            without_the_key.bucket_index.object_element_name_block_refs,
             "a stored index with no `slot_index` key decoded to a counter no filing can correct, \
              which is the route a site list cannot cover"
         );
@@ -7845,14 +9984,14 @@ mod component_lookup_tests {
         .expect("a shard with the index key decodes");
         assert_eq!(
             Some(0),
-            with_the_key.bucket_index.object_component_block_refs,
+            with_the_key.bucket_index.object_element_name_block_refs,
             "the decoder left the ref total unestablished on an index that carried the key"
         );
     }
 
     /// Built through the real insert rather than assembled by hand, and that is deliberate rather
     /// than convenient: these arms turn on what the insert does with an object's second and third
-    /// page, and a fixture that imitates it can agree with an insert that has stopped doing it.
+    /// block, and a fixture that imitates it can agree with an insert that has stopped doing it.
     ///
     /// Each page gets its own `(routing_bucket, block_ref_key)` -- `(i, i)` -- so `pages` DISTINCT
     /// refs go in, and a count below is not a count of one ref filed repeatedly.
@@ -7860,7 +9999,7 @@ mod component_lookup_tests {
         let index = CoreIndex::default();
         // THE COUNTER IS ESTABLISHED BY THE TYPE NOW, AND THIS FIXTURE USED TO DO IT BY HAND.
         //
-        // It read "`object_component_block_refs` is `None` on a default index, and `None` means
+        // It read "`object_element_name_block_refs` is `None` on a default index, and `None` means
         // UNKNOWN rather than zero", and set `Some(0)` itself with a note that three arms here had
         // asserted `Some(n)` without the line and read back `None`. `impl Default for CoreIndex`
         // writes that zero now, so the line was a no-op -- and a no-op that STILL COMPILED and
@@ -7900,11 +10039,11 @@ mod component_lookup_tests {
         assert_eq!(
             3,
             refs_under_the_only_slot(&index, "k"),
-            "three pages of one object did not accumulate in its slot"
+            "three blocks of one object did not accumulate in its slot"
         );
         assert_eq!(
             Some(3),
-            index.object_component_block_refs,
+            index.object_element_name_block_refs,
             "the ref counter disagrees with the three refs that went in"
         );
         // AND ONE SLOT HOLDS ALL THREE. Not implied by the line above: a structure that kept three
@@ -7920,10 +10059,10 @@ mod component_lookup_tests {
     /// THE REFS IN THE ONE SLOT STAY SORTED, WHICH IS THE ORDER `remove` SEARCHES.
     ///
     /// CARRIED FROM AN ARM THE COLLAPSE DELETED, in the merge that joined the two branches.
-    /// `components_of_one_object_stay_separate` in `persistence_recovery_and_accounting.rs` asserted "removal binary-searches
+    /// `element_names_of_one_object_stay_separate` in `persistence_recovery_and_accounting.rs` asserted "removal binary-searches
     /// this vector, so its order is load-bearing" of the SECOND LEVEL's vector, and the
     /// element-name branch's rewrite of that arm moved the claim down onto the refs. The level is
-    /// gone and the rewrite with it -- it reads `by_component` and `refs_for(..)`, neither of which
+    /// gone and the rewrite with it -- it reads `by_element_name` and `refs_for(..)`, neither of which
     /// exists -- but the claim belongs here: [`BlockRefs::insert`] keeps the refs sorted and
     /// [`BlockRefs::remove`] binary-searches them, so an `insert` rewritten to append, which is the
     /// obvious way to add to a `Vec`, would leave every other arm in this module green and make
@@ -7947,7 +10086,7 @@ mod component_lookup_tests {
         const BLOCKS: u32 = 4;
         let mut index = CoreIndex::default();
         // The counter must be established before the inserts, for the reason `core_with` gives.
-        index.object_component_block_refs = Some(0);
+        index.object_element_name_block_refs = Some(0);
         // DESCENDING: (3,3), (2,2), (1,1), (0,0).
         let object_key: Arc<str> = Arc::from("k");
         for i in (0..BLOCKS).rev() {
@@ -7967,7 +10106,7 @@ mod component_lookup_tests {
         let held = refs.as_slice();
         assert!(
             held.windows(2).all(|pair| pair[0] < pair[1]),
-            "the refs in the slot are not strictly ascending, so `BlockRefs::remove`'s binary              search can miss a ref that is present: {held:?}"
+            "the refs in the slot are not strictly ascending, so `BlockRefs::remove`'s binary search can miss a ref that is present: {held:?}"
         );
 
         // THE REF INSERTED LAST IS AT THE FRONT, which an append cannot achieve.
@@ -7978,12 +10117,12 @@ mod component_lookup_tests {
         assert_eq!(
             Some(&lowest),
             held.first(),
-            "the lowest ref went in last and is not at the front, so the insert is not placing by              order: {held:?}"
+            "the lowest ref went in last and is not at the front, so the insert is not placing by order: {held:?}"
         );
 
         // AND `remove` FINDS IT. This is the failure an append-style insert actually produces: the
         // ref is present, `binary_search` looks for it in the wrong half, and the removal reports
-        // that an object's live page was never filed.
+        // that an object's live block was never filed.
         let mut slot = refs.clone();
         assert!(
             slot.remove(&lowest),
@@ -7997,7 +10136,7 @@ mod component_lookup_tests {
         );
     }
 
-    /// THE OTHER HALF: a lookup BY A NAMED COMPONENT resolves nothing, while the same lookup
+    /// THE OTHER HALF: a lookup BY A NAMED ELEMENT NAME resolves nothing, while the same lookup
     /// unnamed resolves everything.
     ///
     /// # WHAT CAN MAKE THIS FAIL, STATED PLAINLY BECAUSE IT IS NOT A STRUCTURAL DRIFT
@@ -8008,16 +10147,16 @@ mod component_lookup_tests {
     /// one-sided check is satisfied on whichever side an edit moves -- loosening the predicate so
     /// every query hits would redden a `Some`-misses assertion and leave a `None`-hits assertion
     /// passing, and only the pair says which way it went. And the consequence of loosening it is
-    /// not a bigger index: `bucket_store::bucket_index_block_address` passes a caller's component
-    /// straight through, so a `Some` that started hitting would serve an object's whole page as
+    /// not a bigger index: `bucket_store::bucket_index_block_address` passes a caller's element name
+    /// straight through, so a `Some` that started hitting would serve an object's whole block as
     /// the answer to a field lookup that has always, correctly, found nothing.
     #[test]
-    fn a_named_component_resolves_nothing_while_the_unnamed_one_resolves_everything() {
+    fn a_named_element_name_resolves_nothing_while_the_unnamed_one_resolves_everything() {
         let index = core_with("k", 2);
         assert_eq!(
             None,
             index.block_refs_for("hash", "k", Some("f0")),
-            "a lookup by element name resolved the object's pages"
+            "a lookup by element name resolved the object's blocks"
         );
         assert_eq!(
             2,
@@ -8029,19 +10168,19 @@ mod component_lookup_tests {
         );
     }
 
-    /// Restated from `removing_an_absent_component_changes_nothing`.
+    /// Restated from `removing_an_absent_element_name_changes_nothing`.
     #[test]
-    fn a_removal_by_a_named_component_is_a_no_op() {
+    fn a_removal_by_a_named_element_name_is_a_no_op() {
         let mut index = core_with("k", 2);
         index.remove_object_block_lookup_entry("hash", "k", Some("f0"));
         assert_eq!(
             2,
             refs_under_the_only_slot(&index, "k"),
-            "a removal by element name took the object's pages with it"
+            "a removal by element name took the object's blocks with it"
         );
         assert_eq!(
             Some(2),
-            index.object_component_block_refs,
+            index.object_element_name_block_refs,
             "the counter moved for a removal that removed nothing"
         );
 
@@ -8075,7 +10214,7 @@ mod component_lookup_tests {
             "the object stayed in the lookup with no slot, which is a `get` that succeeds and \
              answers nothing"
         );
-        assert_eq!(Some(0), index.object_component_block_refs);
+        assert_eq!(Some(0), index.object_element_name_block_refs);
     }
 
     /// THE COUNTER AGREES WITH THE REFS THAT ARE ACTUALLY THERE, after every single-ref removal.
@@ -8083,7 +10222,7 @@ mod component_lookup_tests {
     /// Recomputed from the structure rather than compared with a number written here. The failure
     /// this is for is a counter that drifts from the map it is supposed to describe, and an
     /// expected-number assertion cannot see that: it agrees with a counter that is wrong in the
-    /// same direction as the expectation. `object_component_block_refs` is maintained BY HAND on
+    /// same direction as the expectation. `object_element_name_block_refs` is maintained BY HAND on
     /// every path that touches the lookup, which is exactly the shape that drifts.
     fn refs_actually_present(index: &CoreIndex) -> usize {
         index
@@ -8096,7 +10235,7 @@ mod component_lookup_tests {
     #[test]
     fn a_single_ref_removal_keeps_the_counter_equal_to_what_is_present() {
         let mut index = core_with("k", 3);
-        index.object_component_block_refs = Some(refs_actually_present(&index));
+        index.object_element_name_block_refs = Some(refs_actually_present(&index));
         // FLOOR: there is something to remove, so the agreement below is not over an empty map.
         assert_eq!(
             3,
@@ -8118,31 +10257,31 @@ mod component_lookup_tests {
         );
         assert_eq!(
             Some(refs_actually_present(&index)),
-            index.object_component_block_refs,
+            index.object_element_name_block_refs,
             "the counter says {:?} and the lookup holds {}",
-            index.object_component_block_refs,
+            index.object_element_name_block_refs,
             refs_actually_present(&index)
         );
 
         // REMOVING A REF THAT IS NOT THERE MUST NOT MOVE THE COUNTER. A removal that reports
         // nothing and decrements anyway is the drift this guard exists for, and it is silent.
-        let before = index.object_component_block_refs;
+        let before = index.object_element_name_block_refs;
         assert!(
             !index.remove_object_block_lookup_ref("hash", "k", None, &b),
             "removing the same ref twice reported a second removal"
         );
         assert_eq!(
-            before, index.object_component_block_refs,
+            before, index.object_element_name_block_refs,
             "the counter moved for a removal that found nothing"
         );
         assert_eq!(
             Some(refs_actually_present(&index)),
-            index.object_component_block_refs
+            index.object_element_name_block_refs
         );
     }
 
     /// WHERE A COUNT AND A SLOT DISAGREE, restated from
-    /// `the_last_ref_of_a_component_takes_the_slot_and_not_just_the_ref`.
+    /// `the_last_ref_of_an_element_name_takes_the_slot_and_not_just_the_ref`.
     ///
     /// An empty slot is not an absent one: `refs_for` answered `Some(&[])` for the first and
     /// `None` for the second, and the upsert distinguishes its re-add case -- "established but
@@ -8157,7 +10296,7 @@ mod component_lookup_tests {
     #[test]
     fn the_last_ref_of_the_slot_takes_the_slot_and_the_objects_key() {
         let mut index = core_with("k", 2);
-        index.object_component_block_refs = Some(refs_actually_present(&index));
+        index.object_element_name_block_refs = Some(refs_actually_present(&index));
         assert_eq!(
             2,
             refs_actually_present(&index),
@@ -8185,7 +10324,7 @@ mod component_lookup_tests {
         );
         assert_eq!(
             Some(refs_actually_present(&index)),
-            index.object_component_block_refs
+            index.object_element_name_block_refs
         );
 
         // Second: the slot must GO, not become empty -- and with it the object's whole entry,
@@ -8209,22 +10348,22 @@ mod component_lookup_tests {
             index.object_block_refs("hash", "k").is_none(),
             "the object stayed in the lookup with no slot"
         );
-        assert_eq!(Some(0), index.object_component_block_refs);
+        assert_eq!(Some(0), index.object_element_name_block_refs);
         assert_eq!(0, refs_actually_present(&index));
     }
 
     /// Restated from `the_running_ref_total_is_decremented_by_what_was_removed`, and it carries
-    /// `every_ref_sharing_a_component_goes`'s surviving half: a whole-slot removal takes EVERY ref
+    /// `every_ref_sharing_an_element_name_goes`'s surviving half: a whole-slot removal takes EVERY ref
     /// the slot held, not one of them. Three went in, so a decrement of three is the claim and a
     /// decrement of one is the failure it is for.
     #[test]
     fn the_running_ref_total_is_decremented_by_what_the_slot_held() {
         let mut index = core_with("k", 3);
-        index.object_component_block_refs = Some(3);
+        index.object_element_name_block_refs = Some(3);
         index.remove_object_block_lookup_entry("hash", "k", None);
         assert_eq!(
             Some(0),
-            index.object_component_block_refs,
+            index.object_element_name_block_refs,
             "the whole-slot removal decremented by one ref rather than by the three it took"
         );
         assert_eq!(0, refs_actually_present(&index));
@@ -8293,7 +10432,7 @@ fn repack_nested<MK, K: Ord, V>(map: &mut HashMap<MK, BTreeMap<K, V>>) {
 /// Re-establish the key sharing that a decode undoes.
 ///
 /// THE WRITE PATH SHARES AND `serde` DOES NOT. Every holder of an object key points at one
-/// allocation while the shard is live, because each write takes the handle the page index already
+/// allocation while the shard is live, because each write takes the handle the block index already
 /// holds. A decode builds each map independently, so `serde` hands every occurrence its own
 /// allocation and a restored shard pays the duplication again -- permanently, since nothing after
 /// the load would otherwise bring them back together. Measured at one allocation before a round
@@ -8360,13 +10499,19 @@ fn adopt_canonical_key_allocations_in_hashed<V>(
 
 fn adopt_canonical_key_allocations(
     expires_at_ms: &mut BTreeMap<Arc<str>, u64>,
-    lookup: &ObjectBlockLookup,
+    // THE WHOLE INDEX AND NOT THE LOOKUP, because the canonical holder moved. A string key lives
+    // in its slot row now and the lookup has no entry for it, so a lookup-only source would hand
+    // this pass `None` for every housed kind and leave the expiry table holding a SECOND
+    // allocation of characters the slot row already holds -- equal contents, two refcounts, and
+    // nothing failing. `side_tables` and `bucket_index` are disjoint fields of `ShardState`, which
+    // is what lets the table be taken mutably while the index is read.
+    index: &CoreIndex,
 ) -> usize {
     let mut adopted = 0usize;
 
     let decoded = std::mem::take(expires_at_ms);
     for (key, value) in decoded {
-        match lookup.any_shared_object_key(&key) {
+        match index.any_shared_object_key(&key) {
             Some(canonical) => {
                 adopted += 1;
                 expires_at_ms.insert(canonical, value);
@@ -8403,14 +10548,23 @@ pub(super) static REPACK_ADOPTED_FIELDS: std::sync::atomic::AtomicUsize =
 pub(super) static REPACK_ADOPTED_HASHED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
+pub(super) fn thread_repack_calls() -> usize {
+    THREAD_REPACK_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static THREAD_REPACK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
+    #[cfg(test)]
+    THREAD_REPACK_CALLS.with(|calls| calls.set(calls.get() + 1));
     let ShardState {
         // ----- Packed here. Deserialized, and filled one entry at a time. -----
         wal_resident_blocks,
-        sets,
         seen,
-        zsets,
-        lists,
         side_tables,
         control_state_changes,
         context_event_timeline,
@@ -8423,9 +10577,12 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         // `hashes` IS BOUND, AND NOT FOR PACKING -- there is still nothing in it to pack, for
         // the reason just given. It is bound because its FIELD NAMES come out of a decode as
         // freshly minted handles and have to be pointed at the pool; see the adoption below.
-        hashes,
         buckets: _,
-        objects,
+        // `objects` HAS NO FIELD HERE ANY MORE: it is a field of `CoreIndex`, because each
+        // object's refs live in its slot and the index encoder composes every live block's
+        // written key from them. The two adoption terms below reach it through `bucket_index`,
+        // and the `&mut` they take on the map stays disjoint from the `&` they take on the
+        // lookup because those are different FIELDS of the one `&mut CoreIndex`.
         object_block_layouts: _,
         // Not a B-tree at all: the owned sorted array map is `serde(skip)` and is filled by
         // `fold_legacy_context_events`. An array has no half-empty-leaf shape for this pass to
@@ -8443,10 +10600,15 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         // refill happens in the expiry path rather than here, and is left to it.
         buckets_pending_flag_refresh: _,
         expiry_by_deadline: _,
+        expiry_scan_positions: _,
         rollups: _,
         control_coalesce_persist: _,
+        control_state_max_size: _,
         control_distinct_sketch: _,
+        set_listing_from_map: _,
+        feature_max_age_ms: _,
         dirty_objects: _,
+        blockless_owners: _,
         // A plain `u64` the decode leaves at 0 because it is `#[serde(skip)]`, and 0 is the value
         // this pass would want anyway: it means the first logged-deletion round after a load is
         // DUE, so a decoded image carries no claim to have checkpointed anything.
@@ -8461,6 +10623,9 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         // covered count is published beside the total rather than the total alone.
         live_user_bytes: _,
         live_objects_with_logical_size: _,
+        // Also `#[serde(skip)]`: a decoded image has counted no items, and 0 is the honest
+        // value rather than a claim that the durable form holds nothing.
+        durable_items: _,
         promote_scan_done: _,
         evict_sampler: _,
         routing_range_start: _,
@@ -8469,6 +10634,9 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         shard_id: _,
         shard_id_known: _,
         applied_wal_sequence: _,
+        file_restore_frontier: _,
+        captured_relocation_sequence: _,
+        wal_apply_discontinuous: _,
         index_format_version: _,
         // The bucket index's own containers are owned elsewhere and are deliberately left alone
         // here, so this pass cannot be blamed for a change in them.
@@ -8497,7 +10665,7 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
     // says: with the non-creating accessors below, the two encodes agree byte for byte. It was
     // never the re-key -- it was how the pass reached the table.
     let _adopted = u64s_mut(side_tables, SideTable::Expiry)
-        .map(|table| adopt_canonical_key_allocations(table, &bucket_index.object_block_lookup))
+        .map(|table| adopt_canonical_key_allocations(table, bucket_index))
         .unwrap_or(0);
     REPACK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut _adopted_hashed = 0usize;
@@ -8506,7 +10674,9 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
     // domain would have re-keyed an EMPTY table and cost every string key its canonical
     // handle with nothing failing -- the keys compare equal and only the sharing is lost,
     // which is the silent regression every term in this function exists to stop.
-    if let Some(table) = objects.get_mut(&super::storage_bucket_internals::StoredModelKind::String)
+    if let Some(table) = bucket_index
+        .objects
+        .get_mut(&super::storage_bucket_internals::StoredModelKind::String)
     {
         _adopted_hashed +=
             adopt_canonical_key_allocations_in_hashed(table, &bucket_index.object_block_lookup);
@@ -8520,7 +10690,9 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
     // `control_state` are the three maps this pass has ever covered; the four context kinds
     // that moved into `objects` before this were never in it, and adopting every kind here
     // would be a behaviour change nothing has measured.
-    if let Some(table) = objects.get_mut(&super::storage_bucket_internals::StoredModelKind::Feature)
+    if let Some(table) = bucket_index
+        .objects
+        .get_mut(&super::storage_bucket_internals::StoredModelKind::Feature)
     {
         _adopted_hashed +=
             adopt_canonical_key_allocations_in_hashed(table, &bucket_index.object_block_lookup);
@@ -8538,15 +10710,26 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
     // AND THE HASH FIELD NAMES. The wire shape is a map of owned names, so the decode minted a
     // handle per field with the pool taking no part; without this a reloaded shard holds the
     // duplication the conversion removed and nothing fails, because the names are equal.
-    let _adopted_fields = hashes.adopt_element_names(&mut bucket_index.kind_pool);
+    // SCOPED DESTRUCTURE, because this needs `hashes` AND `kind_pool` mutably at the same
+    // time and both are fields of the index now. Naming them makes the borrows disjoint; writing
+    // `bucket_index.hashes.adopt_element_names(&mut bucket_index.kind_pool)` would be two
+    // mutable borrows through one path.
+    let _adopted_fields = {
+        let CoreIndex {
+            hashes, kind_pool, ..
+        } = &mut *bucket_index;
+        hashes.adopt_element_names(kind_pool)
+    };
     REPACK_ADOPTED_FIELDS.fetch_add(_adopted_fields, std::sync::atomic::Ordering::Relaxed);
 
     repack_btree_map(wal_resident_blocks);
     // `expires_at_ms` has no field here any more: it is a domain of `u64_ledgers`, whose
     // tables are ordered maps built by the decode and not half-empty B-tree nodes.
-    sets.repack_decoded();
-    zsets.repack_decoded();
-    lists.repack_decoded();
+    // THROUGH THE INDEX, because these four moved inside it at stamp 31. Sequential, so each
+    // mutable borrow ends before the next begins.
+    bucket_index.sets.repack_decoded();
+    bucket_index.zsets.repack_decoded();
+    bucket_index.lists.repack_decoded();
     // `features` has no field here any more -- its series are in `objects`, and the adoption
     // above is the one thing this pass owed them. `objects` itself holds owned sorted arrays
     // built by `collect` at decode, so there is no half-empty B-tree node for this pass to
@@ -8625,6 +10808,9 @@ pub(super) enum SideTable {
     /// Per-object expiry instants. Paired with `expiry_by_deadline`, which is the deadline-ORDERED
     /// mirror and keeps its own field: a different key shape answering a different question.
     Expiry,
+    /// The retry ring of each feature key that has used a retry token. A key that never has is
+    /// not in the table, and the table is not in the image while it is empty.
+    RetryRings,
 }
 
 /// WHICH TABLE SHAPE A DOMAIN HOLDS. Three of them, so this is an enum and not the bool it was --
@@ -8639,6 +10825,9 @@ pub(super) enum SideTableShape {
     /// One `u64` per object key, ORDERED -- three production sites iterate the expiry table and a
     /// hash order would make those walks depend on a per-process seed.
     U64s,
+    /// One retry ring per object key, ORDERED for the same reason, stored as the ring's own byte
+    /// string. An empty table is never written.
+    Rings,
 }
 
 impl SideTable {
@@ -8650,6 +10839,7 @@ impl SideTable {
         SideTable::ControlStateUuid,
         SideTable::ContextCompressionWatermark,
         SideTable::Expiry,
+        SideTable::RetryRings,
     ];
 
     /// THE STORED SPELLING, which is the old field or domain name in every case. A serialized map
@@ -8662,6 +10852,7 @@ impl SideTable {
             SideTable::ControlStateUuid => "control_state_uuid",
             SideTable::ContextCompressionWatermark => "context_compression_watermark",
             SideTable::Expiry => "expires_at_ms",
+            SideTable::RetryRings => "retry_rings",
         }
     }
 
@@ -8674,6 +10865,7 @@ impl SideTable {
             "control_state_uuid" => Some(SideTable::ControlStateUuid),
             "context_compression_watermark" => Some(SideTable::ContextCompressionWatermark),
             "expires_at_ms" => Some(SideTable::Expiry),
+            "retry_rings" => Some(SideTable::RetryRings),
             _ => None,
         }
     }
@@ -8689,6 +10881,7 @@ impl SideTable {
             SideTable::ControlStateUuid
             | SideTable::ContextCompressionWatermark
             | SideTable::Expiry => SideTableShape::U64s,
+            SideTable::RetryRings => SideTableShape::Rings,
         }
     }
 }
@@ -8709,6 +10902,8 @@ pub(super) enum SideTableData {
     Counters(HashMap<ModelKey, BTreeMap<u64, i64>>),
     /// One `u64` per object key, in an ORDERED map for the reason `SideTableShape::U64s` gives.
     U64s(BTreeMap<ModelKey, u64>),
+    /// One retry ring per object key, ordered for the same reason.
+    Rings(BTreeMap<ModelKey, super::cell_retry_ring::RetryRing>),
 }
 
 /// One domain's ADDRESS table, created on first use, reached through the map rather than through
@@ -8844,7 +11039,13 @@ pub(super) mod side_table_serde {
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(tables.len()))?;
+        // A table of rings with no ring in it is not written, so a shard that never used a token
+        // stores the bytes it always stored. The count is of what is written.
+        let written = tables
+            .values()
+            .filter(|table| !matches!(table, SideTableData::Rings(rings) if rings.is_empty()))
+            .count();
+        let mut map = serializer.serialize_map(Some(written))?;
         // ORDERED BY THE DECLARATION, not by the hash, so the stored bytes do not depend on a
         // per-process hash seed. An index whose bytes move without its contents moving defeats
         // every byte-for-byte comparison this campaign relies on.
@@ -8853,6 +11054,11 @@ pub(super) mod side_table_serde {
                 Some(SideTableData::Addresses(table)) => map.serialize_entry(domain, table)?,
                 Some(SideTableData::Counters(table)) => map.serialize_entry(domain, table)?,
                 Some(SideTableData::U64s(table)) => map.serialize_entry(domain, table)?,
+                Some(SideTableData::Rings(table)) => {
+                    if !table.is_empty() {
+                        map.serialize_entry(domain, table)?
+                    }
+                }
                 None => {}
             }
         }
@@ -8889,6 +11095,11 @@ pub(super) mod side_table_serde {
                         Some((domain, SideTableShape::U64s)) => {
                             let table: BTreeMap<ModelKey, u64> = access.next_value()?;
                             out.insert(domain, SideTableData::U64s(table));
+                        }
+                        Some((domain, SideTableShape::Rings)) => {
+                            let table: BTreeMap<ModelKey, super::super::cell_retry_ring::RetryRing> =
+                                access.next_value()?;
+                            out.insert(domain, SideTableData::Rings(table));
                         }
                         // A spelling this binary does not declare. Skipped, not refused: see the
                         // module note above.
@@ -9144,7 +11355,7 @@ impl ShardState {
     /// Install one string key's address, returning the address it replaced.
     ///
     /// THE WRITE-BACK PRESERVES EVERYTHING THAT IS NOT THE ADDRESS. `ObjectSlot::set_address`
-    /// rewrites the page word, the page size and the two page flags and touches nothing else, so a
+    /// rewrites the block word, the block size and the two block flags and touches nothing else, so a
     /// row's deadline, model id and dirty bit survive an address rewrite. Building a fresh slot
     /// here instead would drop them -- and would not fail today, because those fields are still
     /// unfilled, which is exactly why
@@ -9154,20 +11365,27 @@ impl ShardState {
         key: ModelKey,
         address: &ElementEntry,
     ) -> Option<ElementEntry> {
-        let table = self.strings_mut();
-        match table.get_mut(&*key) {
-            Some(slot) => {
-                let previous = slot.address();
-                slot.set_address(address);
-                Some(previous)
-            }
-            None => {
-                let mut slot = super::object_record::ObjectSlot::default();
-                slot.set_address(address);
-                table.insert(key, slot);
-                None
-            }
+        const KIND: super::storage_bucket_internals::StoredModelKind =
+            super::storage_bucket_internals::StoredModelKind::String;
+        // BISECT CONTROL: the original shape, holding the table across the match.
+        let table = self.objects_of_kind_mut(KIND);
+        if let Some(slot) = table.get_mut(&*key) {
+            let previous = slot.address();
+            slot.set_address(address);
+            return Some(previous);
         }
+        let mut slot = super::object_record::ObjectSlot::default();
+        slot.set_address(address);
+        // THE KEY IS KEPT FOR THE ADOPTION BELOW, which needs it after the insert has taken
+        // ownership. A pointer clone, not a copy of the characters.
+        let object_key = std::sync::Arc::clone(&key);
+        self.objects_of_kind_mut(KIND).insert(key, slot);
+        // THE ROW HAS JUST COME INTO BEING, SO ITS BLOCKS MOVE IN. The block was filed before this
+        // -- the address being installed here is WHERE it was filed -- so without this the refs
+        // of every first write would stay in the lookup and the fold would save nothing on a
+        // single-block object. See `CoreIndex::adopt_refs_into_slot`.
+        self.bucket_index.adopt_refs_into_slot(KIND, object_key.as_ref());
+        None
     }
 
     /// Drop one string key's row, handing back the address it held.
@@ -9200,7 +11418,31 @@ impl ShardState {
             }
         }
         self.live_user_bytes = self.live_user_bytes.saturating_add(installed);
+        // ONE MORE ITEM RECORD IN THE DURABLE FORM, on BOTH arms above. An overwrite does not
+        // reduce what is stored: it adds a record and leaves the superseded one until a dump
+        // rewrites the live set. Counting only the `None` arm would make this the live count
+        // again and the ratio 1.0 by construction.
+        self.durable_items = self.durable_items.saturating_add(1);
         true
+    }
+
+    /// THEIR RESET: a dump re-serializes from the live set, so the durable item count becomes
+    /// the live count and the item ratio returns to exactly 1.0.
+    ///
+    /// Exactly, not approximately. A reset that left the figure above 1.0 would make a fixed
+    /// bound unreachable downward and so unusable as a trigger.
+    pub(super) fn mark_items_dumped(&mut self) {
+        self.durable_items = self.live_objects_with_logical_size;
+    }
+
+    /// Item records the durable form holds, superseded ones included.
+    pub(super) fn durable_items(&self) -> u64 {
+        self.durable_items
+    }
+
+    /// Distinct live objects -- the DENOMINATOR, which is not a record count.
+    pub(super) fn live_item_count(&self) -> u64 {
+        self.live_objects_with_logical_size
     }
 
     /// Drop one string row, keeping the live user-byte totals in step. THE ONE REMOVAL DOOR.
@@ -9235,6 +11477,20 @@ impl ShardState {
         removed
     }
 
+    /// THE ADDRESS ONLY, WHICH SINCE THE FOLD MEANS THE ROW'S BLOCK REFS ARE DISCARDED.
+    ///
+    /// `remove_string_row` hands back the whole slot and an object's refs live inside it, so taking
+    /// the address and dropping the slot drops the only record of where that object's blocks are.
+    /// For a DELETE that is right -- the blocks are tombstoned on their own path and the refs
+    /// should go. For a MOVE it is not: installing the address under another key leaves a row
+    /// naming no blocks, nothing in either home names them, and `serialize_block_index` then
+    /// refuses the whole index as unwritable. That is how
+    /// `bucket_dump_manifest_rejects_object_lifecycle_mismatch` went red, and it is why that test
+    /// now moves the slot instead.
+    ///
+    /// So a caller that wants to RENAME a row must move the slot -- `remove_string_row` followed by
+    /// an insert of what it returned -- rather than come through here. This door has no production
+    /// callers; the deletes all call `remove_string_row` directly.
     pub(super) fn take_string_address(&mut self, key: &str) -> Option<ElementEntry> {
         self.remove_string_row(key).map(|slot| slot.address())
     }
@@ -9320,6 +11576,58 @@ impl ShardState {
         u64s_in(&mut self.side_tables, SideTable::Expiry)
     }
 
+    /// The retry ring of `key`, if it has used a retry token and still holds one.
+    pub(super) fn retry_ring(&self, key: &str) -> Option<&super::cell_retry_ring::RetryRing> {
+        match self.side_tables.get(&SideTable::RetryRings) {
+            Some(SideTableData::Rings(table)) => table.get(key),
+            _ => None,
+        }
+    }
+
+    /// Files a token's first receipt in `key`'s ring, starting the ring and the table on first
+    /// use. The only door that creates either. Refused for a token the ring already holds.
+    pub(super) fn record_retry_token(
+        &mut self,
+        key: &str,
+        token: u64,
+        receipt: super::cell_retry_ring::RetryReceipt,
+    ) -> Result<(), String> {
+        let table = match self
+            .side_tables
+            .entry(SideTable::RetryRings)
+            .or_insert_with(|| SideTableData::Rings(BTreeMap::new()))
+        {
+            SideTableData::Rings(table) => table,
+            _ => unreachable!(
+                "the retry_rings domain does not hold rings; a table's shape is resolved from its \
+                 spelling on decode, so this cannot come off the wire"
+            ),
+        };
+        if !table.contains_key(key) {
+            table.insert(std::sync::Arc::from(key), super::cell_retry_ring::RetryRing::new());
+        }
+        let ring = table.get_mut(key).expect("the ring was just filed");
+        let outcome = ring.record(token, receipt).map(|_| ());
+        if ring.is_empty() {
+            table.remove(key);
+        }
+        outcome
+    }
+
+    /// Forgets `key`'s ring, and the table when it was the last. Never creates anything, so a
+    /// shard that never used a token is not touched by the deletes that call this.
+    pub(super) fn forget_retry_ring(&mut self, key: &str) -> bool {
+        let Some(SideTableData::Rings(table)) = self.side_tables.get_mut(&SideTable::RetryRings)
+        else {
+            return false;
+        };
+        let forgot = table.remove(key).is_some();
+        if table.is_empty() {
+            self.side_tables.remove(&SideTable::RetryRings);
+        }
+        forgot
+    }
+
     /// The control-state dedup ledger's expiry instants.
     pub(super) fn control_state_uuid(&self) -> &BTreeMap<ModelKey, u64> {
         self.u64s_of(SideTable::ControlStateUuid)
@@ -9388,14 +11696,15 @@ impl ShardState {
         &mut self,
         kind: super::storage_bucket_internals::StoredModelKind,
     ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects.entry(kind).or_default()
+        self.bucket_index.objects.entry(kind).or_default()
     }
 
     pub(super) fn objects_of_kind(
         &self,
         kind: super::storage_bucket_internals::StoredModelKind,
     ) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects
+        self.bucket_index
+            .objects
             .get(&kind)
             .unwrap_or_else(|| NO_OBJECTS_OF_THIS_KIND.get_or_init(HashMap::new))
     }
@@ -9412,8 +11721,9 @@ impl ShardState {
     /// The feature series.
     ///
     /// THE LARGEST OF THE EIGHT, AND THE ONLY ONE IN THE DECODE'S KEY-ADOPTION PASS. See
-    /// `repack_decoded_index`, where `objects` had to stop being `_` so this kind's table could be
-    /// adopted in the field's place.
+    /// `repack_decoded_btrees`, which reaches this kind's table through `bucket_index.objects` --
+    /// the map left `ShardState`'s destructure when it became a field of `CoreIndex`, so the pass
+    /// no longer has a binding for it at all.
     pub(super) fn features(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::Feature)
     }
@@ -9422,7 +11732,8 @@ impl ShardState {
     pub(super) fn features_mut(
         &mut self,
     ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects
+        self.bucket_index
+            .objects
             .entry(super::storage_bucket_internals::StoredModelKind::Feature)
             .or_default()
     }
@@ -9435,7 +11746,8 @@ impl ShardState {
     pub(super) fn context_audits_mut(
         &mut self,
     ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects
+        self.bucket_index
+            .objects
             .entry(super::storage_bucket_internals::StoredModelKind::ContextAudit)
             .or_default()
     }
@@ -9457,7 +11769,8 @@ impl ShardState {
     pub(super) fn context_summaries_mut(
         &mut self,
     ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects
+        self.bucket_index
+            .objects
             .entry(super::storage_bucket_internals::StoredModelKind::ContextSummary)
             .or_default()
     }
@@ -9479,7 +11792,8 @@ impl ShardState {
     pub(super) fn context_compressions_mut(
         &mut self,
     ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects
+        self.bucket_index
+            .objects
             .entry(super::storage_bucket_internals::StoredModelKind::ContextCompression)
             .or_default()
     }
@@ -9509,7 +11823,8 @@ impl ShardState {
     pub(super) fn context_children_mut(
         &mut self,
     ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects
+        self.bucket_index
+            .objects
             .entry(super::storage_bucket_internals::StoredModelKind::ContextChild)
             .or_default()
     }
@@ -9532,15 +11847,73 @@ impl ShardState {
     }
 
     /// Install one control-state block, under the control-state kind.
+    ///
+    /// # THE ROW'S BLOCK REFS ARE NOT THE CALLER'S TO REPLACE, AND THIS REPLACED THEM
+    ///
+    /// This was one `insert`, which overwrites any row already there. That was the whole story
+    /// while a row WAS an address; since the fold a row also carries this object's BLOCK REFS, and
+    /// an `insert` of a freshly built slot drops them -- the caller composes its slot from a
+    /// control-state record and has no refs to put in it.
+    ///
+    /// `adopt_refs_into_slot` below does not cover it: that door adopts from the LOOKUP, and by
+    /// the second write an object's refs are in its ROW, not the lookup. So it found nothing and
+    /// returned `false`, and the refs were already gone.
+    ///
+    /// MEASURED as one ordered event stream on `control_state_values_survive_unload_reload`, which
+    /// fails on its SECOND increment -- before it unloads anything, so the reload in its name is
+    /// not where it breaks:
+    ///
+    ///   LOOKUPARM filed=true                                   block 1 -> lookup, no row yet
+    ///   MARK  lookup_empty=true slots_with_refs=1 live_blocks=1 adopted into the row, passes
+    ///   REMOVE-ALL element name=None slots_with_refs=1             the element supersede, correctly
+    ///   SLOTARM filed=true                                      block 2 -> the ROW, read back
+    ///   MARK  lookup_empty=true slots_with_refs=0 live_blocks=1 the row was replaced: refs gone
+    ///
+    /// The object was then named by NEITHER home while its block was live, which is an index
+    /// `serialize_block_index` refuses as unwritable, a cold read answering `None`, and the
+    /// `debug_assert!` in `push_object_dirty_onto_its_existing_blocks` firing on the next mark.
+    ///
+    /// # THE SAME GUARANTEE `set_string_address` ALREADY DOCUMENTS
+    ///
+    /// That door writes through `get_mut` and `set_address` precisely so that "the write-back
+    /// preserves everything that is not the address", and says that building a fresh slot instead
+    /// "would drop them". The control-state door is its sibling and never got the treatment. It
+    /// takes a whole slot rather than an address, so it cannot write through `set_address`; it
+    /// carries the refs across instead, which is the same guarantee by the only means available.
+    ///
+    /// MERGED AND NOT ASSIGNED, for the reason `adopt_refs_into_slot` gives at its own merge: the
+    /// incoming slot may already carry a ref, and replacing would drop it -- one block of an
+    /// object going missing with no error anywhere.
     pub(super) fn insert_control_state_block(
         &mut self,
         key: ModelKey,
         slot: super::object_record::ObjectSlot,
     ) -> Option<super::object_record::ObjectSlot> {
-        self.objects
-            .entry(super::storage_bucket_internals::StoredModelKind::ControlState)
-            .or_default()
-            .insert(key, slot)
+        const KIND: super::storage_bucket_internals::StoredModelKind =
+            super::storage_bucket_internals::StoredModelKind::ControlState;
+        let object_key = std::sync::Arc::clone(&key);
+        let mut slot = slot;
+        let previous = {
+            let table = self.bucket_index.objects.entry(KIND).or_default();
+            if let Some(carried) = table.get(&*key).and_then(|row| row.refs().cloned()) {
+                match slot.refs_mut() {
+                    Some(existing) => {
+                        for block_ref in carried.iter() {
+                            existing.insert(block_ref.clone());
+                        }
+                    }
+                    None => {
+                        slot.replace_refs(Some(carried));
+                    }
+                }
+            }
+            table.insert(key, slot)
+        };
+        // SAME REASON AS THE STRING ROW ABOVE, and this kind needs it MORE: every control-state
+        // filing measured found no row at all, so without this none of its refs would ever reach
+        // a slot.
+        self.bucket_index.adopt_refs_into_slot(KIND, object_key.as_ref());
+        previous
     }
 
     /// Remove one control-state block.
@@ -9553,7 +11926,8 @@ impl ShardState {
         &mut self,
         key: &str,
     ) -> Option<super::object_record::ObjectSlot> {
-        self.objects
+        self.bucket_index
+            .objects
             .get_mut(&super::storage_bucket_internals::StoredModelKind::ControlState)
             .and_then(|objects| objects.remove(key))
     }
@@ -9572,7 +11946,7 @@ impl ShardState {
         key: &str,
         change: impl FnOnce(&mut super::object_record::ObjectSlot) -> R,
     ) -> Option<R> {
-        let slot = self
+        let slot = self.bucket_index
             .objects
             .get_mut(&super::storage_bucket_internals::StoredModelKind::ControlState)?
             .get_mut(key)?;
@@ -9590,8 +11964,25 @@ impl ShardState {
         &mut self,
         blocks: HashMap<ModelKey, super::object_record::ObjectSlot>,
     ) {
-        self.objects
-            .insert(super::storage_bucket_internals::StoredModelKind::ControlState, blocks);
+        // MERGED INTO THE TABLE, NOT ASSIGNED OVER IT: the row carries this key's block refs, and a
+        // fresh table of address-only rows left every control-state block named by nothing after a
+        // reload. The incoming map stays the authority on WHICH keys exist (an absent key is
+        // dropped); for a key it carries, only the address is written onto the row already there.
+        let mut incoming = blocks;
+        let table = self
+            .bucket_index
+            .objects
+            .entry(super::storage_bucket_internals::StoredModelKind::ControlState)
+            .or_default();
+        table.retain(|key, _| incoming.contains_key(key));
+        for (key, fresh) in incoming.drain() {
+            match table.get_mut(&key) {
+                Some(row) => row.set_address(&fresh.address()),
+                None => {
+                    table.insert(key, fresh);
+                }
+            }
+        }
     }
 
 }
@@ -9686,7 +12077,8 @@ impl ShardState {
     pub(super) fn context_indexes_mut(
         &mut self,
     ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects
+        self.bucket_index
+            .objects
             .entry(super::storage_bucket_internals::StoredModelKind::ContextIndex)
             .or_default()
     }
@@ -9707,7 +12099,8 @@ impl ShardState {
     pub(super) fn context_entities_mut(
         &mut self,
     ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects
+        self.bucket_index
+            .objects
             .entry(super::storage_bucket_internals::StoredModelKind::ContextEntity)
             .or_default()
     }
@@ -9727,7 +12120,8 @@ impl ShardState {
     pub(super) fn context_events_mut(
         &mut self,
     ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects
+        self.bucket_index
+            .objects
             .entry(super::storage_bucket_internals::StoredModelKind::ContextEvent)
             .or_default()
     }
@@ -9746,7 +12140,7 @@ impl ShardState {
             .insert(ModelKey::from(object_key), series.into());
     }
 
-    /// Point every `ModelKey`-keyed per-kind map at the page index's OWN key allocation.
+    /// Point every `ModelKey`-keyed per-kind map at the block index's OWN key allocation.
     ///
     /// THE MAPS ARE LISTED HERE AND NOWHERE ELSE, which is the point of naming them at one site: a
     /// map converted to `ModelKey` and not added below keeps allocating its own equal copy of every
@@ -9754,14 +12148,13 @@ impl ShardState {
     /// cloning an `Arc` is a refcount bump. The pointer-identity probes are what catch it.
     ///
     /// CALLED FROM `engine.rs` AFTER THE BUCKET INDEX IS FILLED, not from the write arms. The write
-    /// files its maps while the page index does not yet hold the key, so an adoption at the write
+    /// files its maps while the block index does not yet hold the key, so an adoption at the write
     /// site finds no handle to take -- counted, not assumed: the first attempt at the event pair
     /// adopted 0 of 400 keys from there.
     pub(super) fn adopt_object_key_allocations(&mut self, object_key: &str) -> bool {
         CONTEXT_EVENT_ADOPT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(canonical) = self
             .bucket_index
-            .object_block_lookup
             .any_shared_object_key(object_key)
         else {
             CONTEXT_EVENT_ADOPT_NO_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9795,8 +12188,8 @@ impl ShardState {
         // keys in `why_there_are_many_per_key_maps_and_not_one` -- and only `strings` could
         // share, so the other two each owned a second and third copy of the same characters.
         // `strings` TOO, and leaving it out is what the pointer guard caught. It takes its
-        // handle at its own write site, which runs BEFORE the page index holds one -- so it
-        // minted, while the maps adopted here later converged on the page index's
+        // handle at its own write site, which runs BEFORE the block index holds one -- so it
+        // minted, while the maps adopted here later converged on the block index's
         // allocation. Three holders, two allocations, and no byte probe would have said so.
         moved |= adopt_key_in(&mut self.strings_mut(), object_key, &canonical);
         // `control_state` TOO, for its RAW-keyed half. The counter commands file the raw object
@@ -9811,10 +12204,10 @@ impl ShardState {
         // through a declared operation rather than `adopt_key_in` because `RecordedMap` keeps its
         // map private, which is the invariant that kept them unconverted: nothing outside that
         // module can re-key them, so the adoption had to be declared there.
-        moved |= self.hashes.adopt_key(object_key, &canonical);
-        moved |= self.sets.adopt_key(object_key, &canonical);
-        moved |= self.zsets.adopt_key(object_key, &canonical);
-        moved |= self.lists.adopt_key(object_key, &canonical);
+        moved |= self.bucket_index.hashes.adopt_key(object_key, &canonical);
+        moved |= self.bucket_index.sets.adopt_key(object_key, &canonical);
+        moved |= self.bucket_index.zsets.adopt_key(object_key, &canonical);
+        moved |= self.bucket_index.lists.adopt_key(object_key, &canonical);
         // `seen` and `buckets` too: a raw key used for a string, a series, a selection, a
         // seen-set and a rate bucket lands in FIVE maps, and the pointer guard measured
         // THREE allocations before these two joined -- each was holding its own copy.
@@ -9900,7 +12293,7 @@ mod does_the_sharing_survive_a_decode {
         assert_eq!(before, 1, "the write path must establish exactly one allocation");
         println!("  VERDICT: sharing {} a decode", if after <= 1 { "SURVIVES" } else { "DOES NOT SURVIVE" });
 
-        // AND WITH THE PAGE INDEX POPULATED, THE ADOPTION PASS BRINGS THEM BACK TOGETHER.
+        // AND WITH THE BLOCK INDEX POPULATED, THE ADOPTION PASS BRINGS THEM BACK TOGETHER.
         //
         // The arm above has no page index, so there is no canonical handle to adopt and the pass
         // correctly leaves the decoded allocations alone -- which is the first-write case. This arm
@@ -9923,9 +12316,9 @@ mod does_the_sharing_survive_a_decode {
 
         // WHAT THIS ARM DOES AND DOES NOT COVER. `object_block_lookup` is
         // `serde(default, skip_serializing)`: it is never written, and a real load rebuilds it by
-        // filing each DECODED PAGE. This test hand-assembles a shard with no pages, so after the
+        // filing each DECODED BLOCK. This test hand-assembles a shard with no blocks, so after the
         // round trip the lookup is legitimately empty and there is nothing to adopt -- which is the
-        // first-write case, not a failure. Filing the page here stands in for that page-driven
+        // first-write case, not a failure. Filing the block here stands in for that block-driven
         // rebuild, so what follows tests THE PASS's contract: given a populated lookup and keys
         // that decoded independently, exactly one allocation must remain. Whether the rebuild
         // itself happens before the repack is a property of the decode order and is not asserted
@@ -9938,7 +12331,7 @@ mod does_the_sharing_survive_a_decode {
         let without_pass = distinct_key_allocations(&decoded, key);
         repack_decoded_btrees(&mut decoded);
         let with_pass = distinct_key_allocations(&decoded, key);
-        println!("  with a page index: {without_pass} distinct before the pass, {with_pass} after");
+        println!("  with a block index: {without_pass} distinct before the pass, {with_pass} after");
 
         // THE DISCRIMINATING ARM. If the pass did nothing, these two would be equal -- so this is
         // what stops the assertion below passing on a no-op.
@@ -9965,7 +12358,7 @@ mod does_the_sharing_survive_a_decode {
         // So the pass now collapses all three allocations a decode scattered, not two of them.
         assert_eq!(
             with_pass, 1,
-            "every holder must adopt the page index's handle: the ordered map and the hashed ones"
+            "every holder must adopt the block index's handle: the ordered map and the hashed ones"
         );
         assert!(
             with_pass < without_pass,
@@ -10002,7 +12395,7 @@ mod a_records_blocks_can_live_on_the_shard_beside_the_record {
             ObjectRecord::from_object_rows_with_layout(&address, 9, Some(1_700), true, reserved)
                 .expect("the layout arm refused an entry it is documented to hold");
         assert!(
-            matches!(record.page_address(), BlockAddress::Many(_)),
+            matches!(record.block_address(), BlockAddress::Many(_)),
             "the record should carry a handle rather than an inline address"
         );
 
@@ -10035,7 +12428,7 @@ mod a_records_blocks_can_live_on_the_shard_beside_the_record {
     ///
     /// So the subject moved from "the image is unchanged" to "the image carries the layouts". Both
     /// are real invariants and only one can hold at a time; the one that matters now is that a
-    /// reload does not drop where a multi-page record's pages live.
+    /// reload does not drop where a multi-block record's blocks live.
     ///
     /// AND IT IS READ BACK, which `assert_ne!` on the bytes alone would not show. Differing bytes
     /// are satisfied by a field that encodes something lossy, or something that cannot be read
@@ -10052,7 +12445,7 @@ mod a_records_blocks_can_live_on_the_shard_beside_the_record {
         let b = serde_json::to_vec(&with).expect("encoding a shard failed");
         assert_ne!(
             a, b,
-            "a filed layout did NOT change the stored bytes, so the field is skipped again and a              reload would drop where a multi-page record's pages are"
+            "a filed layout did NOT change the stored bytes, so the field is skipped again and a reload would drop where a multi-block record's blocks are"
         );
 
         let back: ShardState =
@@ -10060,7 +12453,7 @@ mod a_records_blocks_can_live_on_the_shard_beside_the_record {
         assert_eq!(
             1,
             back.object_block_layouts.len(),
-            "the layout did not survive the round trip, so the field is written but not readable              back -- which is the same loss as not writing it"
+            "the layout did not survive the round trip, so the field is written but not readable back -- which is the same loss as not writing it"
         );
     }
 }
@@ -10085,7 +12478,7 @@ mod the_dirty_index_adopts_the_block_indexs_handle_after_the_fact {
         (lookup, handle)
     }
 
-    /// Adoption replaces the index's own allocation with the page index's handle.
+    /// Adoption replaces the index's own allocation with the block index's handle.
     ///
     /// AND THE CONTROL IS THE SAME INDEX BEFORE THE CALL, not a different one: the assertion below
     /// must be FALSE first and TRUE after, or a `key_ptr` that always answered the handle would
@@ -10113,7 +12506,7 @@ mod the_dirty_index_adopts_the_block_indexs_handle_after_the_fact {
         assert_eq!(
             Some(handle.as_ptr()),
             dirty.key_ptr(key),
-            "after adopting, the index must hold the page index's allocation"
+            "after adopting, the index must hold the block index's allocation"
         );
         drop(lookup);
     }

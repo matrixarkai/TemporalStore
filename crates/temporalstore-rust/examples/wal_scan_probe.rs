@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
-//! What a recovered record actually carries: a command to re-run, an outcome naming a page, or
-//! the page bytes themselves. With the pages wiped, only the last two of those can rebuild a value.
+//! What a recovered record actually carries: a command to re-run, an outcome naming a block, or
+//! the block bytes themselves. With the blocks wiped, only the last two of those can rebuild a value.
 //!
 //!     cargo run --example wal_scan_probe -- <store-root>
 
@@ -58,10 +58,10 @@ fn main() {
     println!("  carrying a COMMAND to re-run          {with_command}");
     println!("  carrying OUTCOMES                     {with_outcomes}  ({outcome_items} items)");
     println!("     of those items, carrying a VALUE   {outcomes_carrying_a_value}");
-    println!("  carrying STAGED PAGES                 {with_staged_blocks}  ({staged_block_bytes} bytes)");
+    println!("  carrying STAGED BLOCKS                 {with_staged_blocks}  ({staged_block_bytes} bytes)");
     println!("  undecodable                           {undecodable}");
     println!();
-    println!("With the pages wiped, a value can only come back from a command to re-run, an");
-    println!("outcome that carries the value, or a staged page. A record with none of those");
+    println!("With the blocks wiped, a value can only come back from a command to re-run, an");
+    println!("outcome that carries the value, or a staged block. A record with none of those");
     println!("names an address that no longer exists.");
 }

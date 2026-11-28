@@ -6,7 +6,7 @@
 //! it gates nothing). Builds a store the way a batch-committing ingest does --
 //! thousands of hash batches (HashMultiSet + StringSet only, so every batch emits ONE
 //! upsert delta record), a durably-logged shard config (config-log present), threshold
-//! dumps part-way through (anchored base + durable pages), and an abrupt abort in place
+//! dumps part-way through (anchored base + durable blocks), and an abrupt abort in place
 //! of a clean shutdown -- then reloads and asserts the SERVED view equals the view every
 //! acked write implies. Each phase runs in its own process so the caller controls the
 //! recovery-mode environment per phase.
@@ -63,7 +63,7 @@ fn placement_value(user: u64, batch: u64) -> Vec<u8> {
     format!("placement-u{user}-b{batch}-{}", "y".repeat(60)).into_bytes()
 }
 
-/// The commands batch `b` writes. Every command carries upsert components, so the whole
+/// The commands batch `b` writes. Every command carries upsert element names, so the whole
 /// batch emits a single upsert delta record (the shape the scale ingest produced).
 fn batch_commands(b: u64) -> Vec<Command> {
     let user = b % USERS;
@@ -110,7 +110,7 @@ fn expected_view(
                 Command::StringSet { key, value } => {
                     strings.insert(key, value);
                 }
-                _ => unreachable!("harness batches hold only upsert-component commands"),
+                _ => unreachable!("harness batches hold only upsert-element-name commands"),
             }
         }
     }
@@ -141,7 +141,7 @@ fn write_batches(engine: &TemporalEngine, from: u64, to: u64, dump_at: &[u64]) {
             assert!(r.status.ok, "batch {b} command {i}: {}", r.status.message);
         }
         if dump_at.contains(&b) {
-            // Background threshold dump: fsync pages + persist the anchored base index,
+            // Background threshold dump: fsync blocks + persist the anchored base index,
             // the checkpoint base-only fold recovery starts from.
             engine.flush_shard_index(1);
         }

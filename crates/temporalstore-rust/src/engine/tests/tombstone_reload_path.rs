@@ -24,7 +24,7 @@
 //! # THE THREE THINGS ASSERTED
 //!
 //!   1. a reload of a store this binary wrote ACCEPTS the index -- so the tombstone entries and the
-//!      pages that record removals survive a round trip through the persisted index itself, not just
+//!      blocks that record removals survive a round trip through the persisted index itself, not just
 //!      through a replay;
 //!   2. a reload of a store stamped with the PREVIOUS version REFUSES it and replays;
 //!   3. the membership is identical either way, and is the membership after the removal rather than
@@ -88,26 +88,27 @@ fn members_of(engine: &TemporalEngine) -> BTreeSet<Vec<u8>> {
 
 /// (live, tombstoned) entries for the set under test.
 fn entry_counts(engine: &TemporalEngine) -> (usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut live = 0usize;
-    let mut tombstoned = 0usize;
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.model_id.as_str() != "set"
-                || &**named.at(bucket.routing_bucket, *handle) != KEY
-            {
-                continue;
-            }
-            if block.deleted {
-                tombstoned += 1;
-            } else {
-                live += 1;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut live = 0usize;
+        let mut tombstoned = 0usize;
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.model_id().as_str() != "set"
+                    || &**named.at(bucket.routing_bucket, *handle) != KEY
+                {
+                    continue;
+                }
+                if block.deleted() {
+                    tombstoned += 1;
+                } else {
+                    live += 1;
+                }
             }
         }
-    }
-    (live, tombstoned)
+        (live, tombstoned)
+    })
 }
 
 /// Seed the store, remove one member, and unload so the index is materialized.
@@ -126,7 +127,7 @@ fn seed_and_unload(dir: &std::path::Path) -> (BTreeSet<Vec<u8>>, Vec<u8>) {
             },
         );
     }
-    // A FOLD FIRST, so the survivors share a page and the removed member's page is one a fold had
+    // A FOLD FIRST, so the survivors share a block and the removed member's block is one a fold had
     // already rewritten -- the state #2028's refutation was about.
     engine
         .compact_shard_blocks(1)
@@ -151,10 +152,10 @@ fn seed_and_unload(dir: &std::path::Path) -> (BTreeSet<Vec<u8>>, Vec<u8>) {
     );
     let (live, tombstoned) = entry_counts(&engine);
     // THE DENOMINATOR, STATED FOR WHICHEVER PROJECTION IS FILING, and as the invariant rather than
-    // as a number. The fixture FOLDS before removing, so the survivors share one page:
+    // as a number. The fixture FOLDS before removing, so the survivors share one block:
     //
     //   * per-element, one entry names each surviving member -- MEMBERS - 1 of them;
-    //   * one entry a page, ONE entry names the folded page they all share.
+    //   * one entry a block, ONE entry names the folded block they all share.
     //
     // Either way exactly one tombstone names the member removed, and the membership assertion
     // directly above this one is what says the survivors are all there -- so this is a count of
@@ -193,11 +194,10 @@ fn a_reload_of_a_store_this_binary_wrote_reads_the_index_rather_than_replaying()
     crate::engine::persistence::reset_index_load_path_counts();
     let engine = engine_on(dir.path());
     load_on(&engine);
-    let (accepted, refused, absent, undecodable) =
-        crate::engine::persistence::index_load_path_counts();
+    let (accepted, absent, undecodable) = crate::engine::persistence::index_load_path_counts();
 
     println!("=== reload of a store written by THIS binary ===");
-    println!("  load paths: accepted={accepted} refused_stale={refused} absent={absent} undecodable={undecodable}");
+    println!("  load paths: accepted={accepted} absent={absent} undecodable={undecodable}");
     let (live, tombstoned) = entry_counts(&engine);
     let seen = members_of(&engine);
     println!("  entries after the reload: {live} live, {tombstoned} tombstone");
@@ -206,14 +206,14 @@ fn a_reload_of_a_store_this_binary_wrote_reads_the_index_rather_than_replaying()
     // DENOMINATOR: exactly one load must have been classified, or the tuple below says nothing.
     assert_eq!(
         1,
-        accepted + refused + absent + undecodable,
+        accepted + absent + undecodable,
         "the reload classified {} index loads, not one -- so the arm below is not about a single \
          load and the counters cannot be attributed",
-        accepted + refused + absent + undecodable
+        accepted + absent + undecodable
     );
     assert_eq!(
         1, accepted,
-        "THE RELOAD DID NOT READ THE INDEX. accepted={accepted} refused_stale={refused} \
+        "THE RELOAD DID NOT READ THE INDEX. accepted={accepted} \
          absent={absent} undecodable={undecodable}. A store this binary just wrote must load through \
          its own index: if it replayed instead, the membership below would be right for the WRONG \
          REASON and the persisted index's handling of tombstone entries would be untested."
@@ -229,8 +229,8 @@ fn a_reload_of_a_store_this_binary_wrote_reads_the_index_rather_than_replaying()
     );
     // THE SAME DENOMINATOR AS THE FIXTURE'S, ON THE OTHER SIDE OF THE ROUND TRIP. What this
     // assertion is FOR is the tombstone surviving -- one of them, either way -- and that half does
-    // not move. The live half does: per-element one entry names each survivor, one entry a page
-    // names the folded page they share.
+    // not move. The live half does: per-element one entry names each survivor, one entry a block
+    // names the folded block they share.
     //
     // And the assertions above this one are what make that a count rather than a defect. The
     // accept-or-replay check passes, so the binary reads the index it wrote rather than replaying;
@@ -243,7 +243,7 @@ fn a_reload_of_a_store_this_binary_wrote_reads_the_index_rather_than_replaying()
         (live, tombstoned),
         "the reload restored {live} live and {tombstoned} tombstone entries, where this projection \
          files {expected_live} live and 1. The tombstone entry must SURVIVE the round trip through \
-         the persisted index -- if it does not, the pages stop recording the removal the moment a \
+         the persisted index -- if it does not, the blocks stop recording the removal the moment a \
          store is reloaded, and a later derivation resurrects it."
     );
 }
@@ -257,18 +257,13 @@ fn a_reload_after_the_stamp_bump_replays_rather_than_reading_the_index() {
     // STAMP THE STORED INDEX WITH THE PREVIOUS VERSION, which is what every existing store looks
     // like to this binary.
     //
-    // THERE ARE TWO STAMPS AND THIS IS THE INNER ONE. The base index is written as a BINARY container
-    // whose first bytes carry an outer version, and changing that one makes `decode_index_bytes`
-    // REFUSE -- a corrupt-index path, not the stale-stamp path. What `load_index_inner` refuses on is
-    // the `index_format_version` FIELD inside the decoded state, which means the bytes must decode
-    // cleanly and then be judged. So the index is decoded, its field lowered, and re-serialized: and
-    // it is re-serialized as JSON deliberately, because `serialize_index_stamped` writes the binary
-    // container only when the field EQUALS the current constant and JSON otherwise, so a
-    // down-stamped state cannot be written in the binary form at all.
+    // THE STAMP IS THE CONTAINER HEADER'S. `decode_index_bytes` compares the struct version in the
+    // header with the constant before it reads a byte of the payload, so an image "from before the
+    // bump" is this build's payload behind a header that names the previous version -- and the
+    // decode refuses it, which the load turns into a replay.
     let index_path = dir.path().join("indexes").join("shard-1.index.json");
     let raw = std::fs::read(&index_path).expect("the unload wrote a base index");
-    let mut stored =
-        crate::engine::decode_index_bytes(&raw).expect("the stored base index decodes");
+    let stored = crate::engine::decode_index_bytes(&raw).expect("the stored base index decodes");
     let current = crate::engine::SHARD_INDEX_FORMAT_VERSION;
     assert_eq!(
         current, stored.index_format_version,
@@ -276,31 +271,25 @@ fn a_reload_after_the_stamp_bump_replays_rather_than_reading_the_index() {
          it must first be able to read",
         stored.index_format_version
     );
-    stored.index_format_version = current - 1;
-    std::fs::write(
-        &index_path,
-        serde_json::to_vec(&stored).expect("re-serialize the down-stamped state as JSON"),
-    )
-    .expect("write the down-stamped index");
-    // AND THE DOWN-STAMPED FILE STILL DECODES, which is the precondition for the arm below testing
-    // the stale-stamp path rather than the undecodable one.
-    let reread = std::fs::read(&index_path).expect("re-read");
-    let decoded =
-        crate::engine::decode_index_bytes(&reread).expect("the down-stamped index still decodes");
-    assert_eq!(
-        current - 1,
-        decoded.index_format_version,
-        "the down-stamp did not survive the round trip, so the arm below is not testing a stale stamp"
+    let down_stamped = crate::engine::encode_index_bytes_at_version(&stored, current - 1);
+    std::fs::write(&index_path, &down_stamped).expect("write the down-stamped index");
+    // AND THE DOWN-STAMPED FILE IS REFUSED ON ITS HEADER, which is the precondition for the arm
+    // below testing the stale-stamp path rather than some other undecodable one.
+    let refusal = crate::engine::decode_index_bytes(&down_stamped)
+        .err()
+        .expect("a down-stamped index must be refused by the decode");
+    assert!(
+        refusal.contains("struct version") && refusal.contains(&(current - 1).to_string()),
+        "the down-stamped index was refused, but not on its header's struct version: {refusal}"
     );
 
     crate::engine::persistence::reset_index_load_path_counts();
     let engine = engine_on(dir.path());
     load_on(&engine);
-    let (accepted, refused, absent, undecodable) =
-        crate::engine::persistence::index_load_path_counts();
+    let (accepted, absent, undecodable) = crate::engine::persistence::index_load_path_counts();
 
     println!("=== reload of a store stamped {} (this binary writes {current}) ===", current - 1);
-    println!("  load paths: accepted={accepted} refused_stale={refused} absent={absent} undecodable={undecodable}");
+    println!("  load paths: accepted={accepted} absent={absent} undecodable={undecodable}");
     let seen = members_of(&engine);
     let (live, tombstoned) = entry_counts(&engine);
     println!("  entries after the replay: {live} live, {tombstoned} tombstone");
@@ -308,15 +297,15 @@ fn a_reload_after_the_stamp_bump_replays_rather_than_reading_the_index() {
 
     assert_eq!(
         1,
-        accepted + refused + absent + undecodable,
+        accepted + absent + undecodable,
         "the reload classified {} index loads, not one",
-        accepted + refused + absent + undecodable
+        accepted + absent + undecodable
     );
     assert_eq!(
-        1, refused,
-        "THE STALE STAMP WAS NOT REFUSED. accepted={accepted} refused_stale={refused} \
-         absent={absent} undecodable={undecodable}. If the index was ACCEPTED then the bump from 3 \
-         to 5 does not gate anything and an index written before the page format changed would be \
+        1, undecodable,
+        "THE STALE STAMP WAS NOT REFUSED. accepted={accepted} absent={absent} \
+         undecodable={undecodable}. If the index was ACCEPTED then the bump from 3 \
+         to 5 does not gate anything and an index written before the block format changed would be \
          served as if it had not."
     );
     assert_eq!(
@@ -335,8 +324,8 @@ fn a_reload_after_the_stamp_bump_replays_rather_than_reading_the_index() {
     assert!(
         !seen.contains(&victim),
         "THE REMOVED MEMBER IS BACK AFTER A REPLAY. The removal's outcome carries the tombstone \
-         page's address so the replay can re-file the entry that keeps it reachable; if that address \
-         is not carried, replay re-drops the entry and the page is named by nothing."
+         block's address so the replay can re-file the entry that keeps it reachable; if that address \
+         is not carried, replay re-drops the entry and the block is named by nothing."
     );
     assert_eq!(
         MEMBERS - 1,
@@ -350,19 +339,19 @@ fn a_reload_after_the_stamp_bump_replays_rather_than_reading_the_index() {
     // THIS WAS A REFUTATION BEFORE IT WAS A FIX, and the distinction it turns on is why the outcome
     // carries an address at all. The membership a replay serves was always correct: the WAL outcome
     // states the removal and the replay applies it to the resident map and the index. What did NOT
-    // survive was the ENTRY that keeps the tombstone PAGE reachable -- a replay runs precisely when the
+    // survive was the ENTRY that keeps the tombstone BLOCK reachable -- a replay runs precisely when the
     // index was not usable, so there is no index to preserve it from, and the model maps cannot
     // re-derive it because a removed element is not in them.
     //
-    // So the tombstone page's address travels in the removal's outcome and the replay's install hands
-    // it back. Drop it and the replay re-drops the entry, the page is named by nothing, and a
+    // So the tombstone block's address travels in the removal's outcome and the replay's install hands
+    // it back. Drop it and the replay re-drops the entry, the block is named by nothing, and a
     // derivation after the recovery puts the element back: the original defect, on the one path where
     // it is hardest to see.
     assert_eq!(
         1, tombstoned,
         "THE REPLAY REBUILT {tombstoned} TOMBSTONE ENTRIES, NOT ONE. Zero means the removal is no \
-         longer recorded in the pages after a recovery, so a membership derived from the pages would \
-         resurrect the member. The outcome carries the tombstone page's address for exactly this; if \
+         longer recorded in the blocks after a recovery, so a membership derived from the blocks would \
+         resurrect the member. The outcome carries the tombstone block's address for exactly this; if \
          the install stops passing it, or the outcome stops carrying it, this is what fails."
     );
     println!(

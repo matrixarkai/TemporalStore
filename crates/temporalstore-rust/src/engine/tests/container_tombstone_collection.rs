@@ -5,7 +5,7 @@
 //!
 //! Four claims that the rest of this change rests on, each driven here rather than argued in a
 //! comment. They are grouped because they are the same subject seen from two ends: the first two are
-//! why the second page shape costs nothing, and the second two are why a tombstone cannot be
+//! why the second block shape costs nothing, and the second two are why a tombstone cannot be
 //! collected whenever it is convenient.
 //!
 //! # 1. AN EMPTY VALUE IS NOT A TOMBSTONE, AND THE BYTES PROVE IT
@@ -17,20 +17,20 @@
 //! every empty-valued hash field in the store would decode as a removal. So the assertion is on the
 //! bytes and not on the round trip: the two encodings must DIFFER.
 //!
-//! # 2. AND A LIVE SUFFIX PAGE IS THE SAME BYTES IN BOTH SHAPES
+//! # 2. AND A LIVE SUFFIX BLOCK IS THE SAME BYTES IN BOTH SHAPES
 //!
 //! Asserted by rewriting the magic in place and decoding the result as the first shape. That is a
 //! stronger statement than comparing two encoders' lengths, and it is the one that matters for a
-//! store being upgraded: the pages a `set` and a `zset` write are byte-identical across the change
+//! store being upgraded: the blocks a `set` and a `zset` write are byte-identical across the change
 //! apart from one character of magic.
 //!
 //! # 3. THE ORDER IS THE APPEND POSITION, AND THE FOLD HONOURS IT
 //!
-//! Fed the same pages in the wrong order, the derivation must give the same answer -- it sorts by
-//! append position rather than trusting its input. A derivation that happened to be handed pages in
+//! Fed the same blocks in the wrong order, the derivation must give the same answer -- it sorts by
+//! append position rather than trusting its input. A derivation that happened to be handed blocks in
 //! order would pass without sorting at all, so the input here is deliberately reversed.
 //!
-//! # 4. DROPPING A TOMBSTONE WHILE AN OLDER PAGE SURVIVES RESURRECTS ITS ELEMENT
+//! # 4. DROPPING A TOMBSTONE WHILE AN OLDER BLOCK SURVIVES RESURRECTS ITS ELEMENT
 //!
 //! This is the trap, and it is driven as a resurrection that actually happens rather than as a rule
 //! that forbids it. The naive collection rule -- "the fold rewrote these elements, so their
@@ -46,16 +46,16 @@ use crate::engine::container_blocks::{
     ContainerBlockWrite, ElementKeySpelling, CONTAINER_BLOCK_MAGIC, CONTAINER_BLOCK_MAGIC_V2,
 };
 
-/// An address at a chosen append position, which is what orders pages.
+/// An address at a chosen append position, which is what orders blocks.
 ///
-/// The block id and object id are set because a real page carries both, and a fixture that left them
+/// The block id and object id are set because a real block carries both, and a fixture that left them
 /// absent would be exercising a shape the write path does not produce. Neither participates in the
 /// ordering, which is the point being driven.
 fn at(slab: u64, offset: u64, len: u32) -> ElementEntry {
     ElementEntry::from_parts(slab, offset, u64::from(len), Some(0), Some(7))
 }
 
-/// rust-internal: operates on the page codec directly
+/// rust-internal: operates on the block codec directly
 #[test]
 fn the_two_shapes_put_their_spelling_byte_at_one_offset() {
     // EVERY CURSOR IN THE CODEC STARTS AT `MAGIC.len() + 1` and there are two magics. If they were
@@ -70,7 +70,7 @@ fn the_two_shapes_put_their_spelling_byte_at_one_offset() {
     );
     assert_ne!(
         CONTAINER_BLOCK_MAGIC, CONTAINER_BLOCK_MAGIC_V2,
-        "the two magics are equal, so nothing DISCRIMINATES the shapes and a tombstone in a new page \
+        "the two magics are equal, so nothing DISCRIMINATES the shapes and a tombstone in a new block \
          would be read by the old rule as an empty live value"
     );
     // And they differ in exactly one byte, which is what makes the rewrite in
@@ -88,7 +88,7 @@ fn the_two_shapes_put_their_spelling_byte_at_one_offset() {
     assert_eq!(1, differing, "the two magics differ in {differing} bytes, not one");
 }
 
-/// rust-internal: operates on the page codec directly
+/// rust-internal: operates on the block codec directly
 #[test]
 fn a_removal_that_cannot_be_framed_is_counted_and_writes_no_block() {
     crate::engine::container_blocks::reset_unframed_container_removal_count();
@@ -98,21 +98,21 @@ fn a_removal_that_cannot_be_framed_is_counted_and_writes_no_block() {
     let none = crate::engine::container_blocks::tombstone_block("string", "anything");
     assert!(
         none.is_none(),
-        "a kind whose pages name no element produced a tombstone page, which would be a page nothing \
+        "a kind whose blocks name no element produced a tombstone block, which would be a block nothing \
          can interpret"
     );
-    // A component the kind's spelling cannot produce: a set's components are hex, and this is not.
+    // An element name the kind's spelling cannot produce: a set's element names are hex, and this is not.
     let not_hex = crate::engine::container_blocks::tombstone_block("set", "zz-not-hex");
     assert!(
         not_hex.is_none(),
-        "a component a set's spelling cannot name produced a tombstone page"
+        "an element name a set's spelling cannot name produced a tombstone page"
     );
 
     let counted = crate::engine::container_blocks::unframed_container_removal_count();
     println!("unframable removals counted: {counted}");
     assert_eq!(
         2, counted,
-        "both unframable removals must be COUNTED and not silently dropped -- a removal the pages do \
+        "both unframable removals must be COUNTED and not silently dropped -- a removal the blocks do \
          not record is a hole, and this counter is how it announces itself instead of turning up \
          later as a resurrected member"
     );
@@ -120,23 +120,23 @@ fn a_removal_that_cannot_be_framed_is_counted_and_writes_no_block() {
     // AND THE FOUR REAL KINDS ALL FRAME, so the counter above is a defect signal and not a tolerance.
     //
     // THE ZSET FIXTURE HERE WAS STALE AND PASSED ANYWAY, which is why it is called out rather than
-    // quietly corrected. It spelled the component `{score:016x}{hex(member)}` -- the spelling zset
-    // components had BEFORE the score moved to the WAL outcome's value slot. That string is still
-    // all hex characters, so `hex::decode` accepted it and the page framed, and the arm went green
-    // while exercising a component shape the engine no longer produces: the score prefix was being
+    // quietly corrected. It spelled the element name `{score:016x}{hex(member)}` -- the spelling zset
+    // element names had BEFORE the score moved to the WAL outcome's value slot. That string is still
+    // all hex characters, so `hex::decode` accepted it and the block framed, and the arm went green
+    // while exercising an element name shape the engine no longer produces: the score prefix was being
     // framed as eight leading bytes of the MEMBER. A fixture whose premise has gone stale can keep
     // passing for the wrong reason, and only the round-trip added below would have caught it.
     crate::engine::container_blocks::reset_unframed_container_removal_count();
-    let components = [
+    let element_names = [
         ("hash", "some-field".to_string()),
-        ("set", hex::encode(b"a-member")),
-        // The CURRENT spelling: the member alone. The score is not in a component any more.
-        ("zset", hex::encode(b"a-member")),
+        ("set", crate::engine::container_blocks::member_element_name(b"a-member")),
+        // The current tagged member spelling carries no score.
+        ("zset", crate::engine::container_blocks::member_element_name(b"a-member")),
         ("list", format!("{:016x}", 7u64)),
     ];
-    for (kind, component) in &components {
-        let block = crate::engine::container_blocks::tombstone_block(kind, component);
-        assert!(block.is_some(), "{kind} could not frame a removal of {component}");
+    for (kind, element_name) in &element_names {
+        let block = crate::engine::container_blocks::tombstone_block(kind, element_name);
+        assert!(block.is_some(), "{kind} could not frame a removal of {element_name}");
         match decode_container_block(block.as_ref().expect("framed")) {
             ContainerBlockDecode::Framed { items, shape, .. } => {
                 assert_eq!(ContainerBlockShape::WithRemovals, shape, "{kind}: wrong shape");
@@ -144,27 +144,28 @@ fn a_removal_that_cannot_be_framed_is_counted_and_writes_no_block() {
                 assert!(items[0].deleted, "{kind}: the tombstone item is not marked removed");
                 // THE ROUND TRIP, AND IT IS THE PROPERTY A SIDE TABLE WOULD OTHERWISE HAVE TO HOLD.
                 //
-                // The tombstone page's single item carries the ELEMENT KEY as its key, so the
-                // element's identity is already stored durably in the page the entry points at.
+                // Canonical writer names round-trip exactly; legacy hex input is checked below.
+                // The tombstone block's single item carries the ELEMENT KEY as its key, so the
+                // element's identity is already stored durably in the block the entry points at.
                 // Asserting the inverse here is what makes that a measured property rather than a
-                // reading of the encoder: whatever `element_key_from_component` put in,
-                // `component_from_element_key` must give back, for every one of the four kinds.
+                // reading of the encoder: whatever `element_key_from_element_name` put in,
+                // `element_name_from_element_key` must give back, for every one of the four kinds.
                 //
                 // It is also the lossy arm's floor. `ScoreThenMember` drops the score on the way
                 // back -- deliberately, the resident map is the score's only copy -- so if a
-                // component ever carried a score again this assertion is what reddens, instead of
+                // element name ever carried a score again this assertion is what reddens, instead of
                 // the score silently becoming eight bytes of somebody's member.
                 let spelling = crate::engine::container_blocks::ElementKeySpelling::for_kind(kind)
                     .unwrap_or_else(|| panic!("{kind} has no element-key spelling"));
                 let recovered =
-                    crate::engine::container_blocks::component_from_element_key(spelling, &items[0].key)
+                    crate::engine::container_blocks::element_name_from_element_key(spelling, &items[0].key)
                         .unwrap_or_else(|| {
-                            panic!("{kind}: the tombstone page's own key did not read back as a component")
+                            panic!("{kind}: the tombstone block's own key did not read back as an element name")
                         });
                 assert_eq!(
-                    component, &recovered,
-                    "{kind}: the element is NOT recoverable from the tombstone page. The page item's \
-                     key went in as {component} and came back as {recovered}, so the page cannot \
+                    element_name, &recovered,
+                    "{kind}: the element is NOT recoverable from the tombstone block. The block item's \
+                     key went in as {element_name} and came back as {recovered}, so the block cannot \
                      stand in for a stored element name and a removal's identity would have to live \
                      somewhere else."
                 );
@@ -174,7 +175,7 @@ fn a_removal_that_cannot_be_framed_is_counted_and_writes_no_block() {
     }
     assert_eq!(
         4,
-        components.len(),
+        element_names.len(),
         "DENOMINATOR: all four container kinds must be covered"
     );
     assert_eq!(
@@ -184,33 +185,33 @@ fn a_removal_that_cannot_be_framed_is_counted_and_writes_no_block() {
     );
 
     // AND NEITHER UNFRAMABLE CASE ABOVE IS REACHABLE THROUGH THE PUBLIC SURFACE, which is what
-    // decides whether the pages can be the only record of a removed element.
+    // decides whether the blocks can be the only record of a removed element.
     //
     // The two that returned `None` are a kind with no element-key spelling (`string`, whose page is
-    // its whole object, so no container removal ever asks) and a set component that is not hex. A
-    // set component is `hex::encode(member)`, computed by the engine and never by a caller, so a
+    // its whole object, so no container removal ever asks) and a set element name that is not hex. A
+    // set element name is `hex::encode(member)`, computed by the engine and never by a caller, so a
     // non-hex one cannot arrive from a `SetRemove`. Both are reached here by calling the codec
     // directly with inputs no write path produces. So there is no removal of a container element
-    // that stores no page -- stated as the conclusion it is, because "a side table is redundant
-    // with the page" is only true while that holds.
+    // that stores no block -- stated as the conclusion it is, because "a side table is redundant
+    // with the block" is only true while that holds.
 }
 
-/// rust-internal: drives the page-derived membership fold
+/// rust-internal: drives the block-derived membership fold
 #[test]
 fn an_older_block_is_not_outranked_by_a_block_that_merely_does_not_mention_the_element() {
-    // THE DISTINCTION THE WHOLE DESIGN TURNS ON. A later page that SAYS NOTHING about an element must
-    // leave the earlier page's statement standing; only a page that says REMOVED may overrule it. Get
+    // THE DISTINCTION THE WHOLE DESIGN TURNS ON. A later block that SAYS NOTHING about an element must
+    // leave the earlier block's statement standing; only a block that says REMOVED may overrule it. Get
     // this wrong in the permissive direction and every fold silently empties the containers it did
     // not touch; get it wrong in the strict direction and no removal ever takes effect.
     let member = b"m".to_vec();
-    let component = hex::encode(&member);
+    let element_name = hex::encode(&member);
     let unrelated = b"other".to_vec();
 
     let older = encode_container_block_items(
         ElementKeySpelling::Hex,
         &[ContainerBlockWrite::live(&member, &member)],
     );
-    // A LATER page that is perfectly well formed and simply holds a different element.
+    // A LATER block that is perfectly well formed and simply holds a different element.
     let silent = encode_container_block_items(
         ElementKeySpelling::Hex,
         &[ContainerBlockWrite::live(&unrelated, &unrelated)],
@@ -243,16 +244,16 @@ fn an_older_block_is_not_outranked_by_a_block_that_merely_does_not_mention_the_e
         read(bytes.clone()),
     );
     println!(
-        "older + a later page that does not mention it: {} live, {} removed",
+        "older + a later block that does not mention it: {} live, {} removed",
         with_silence.live.len(),
         with_silence.removed.len()
     );
-    assert_eq!(2, with_silence.blocks_read, "DENOMINATOR: two pages must be read");
+    assert_eq!(2, with_silence.blocks_read, "DENOMINATOR: two blocks must be read");
     assert!(with_silence.is_complete());
     assert!(
-        with_silence.live.contains_key(&component),
-        "A LATER PAGE THAT DOES NOT MENTION THE ELEMENT REMOVED IT. Silence is not a removal: a fold \
-         writes pages that hold only the elements it batched, so treating an unmentioned element as \
+        with_silence.live.contains_key(&element_name),
+        "A LATER BLOCK THAT DOES NOT MENTION THE ELEMENT REMOVED IT. Silence is not a removal: a fold \
+         writes blocks that hold only the elements it batched, so treating an unmentioned element as \
          gone would empty every container a round did not fully rewrite."
     );
     assert!(with_silence.removed.is_empty());
@@ -268,24 +269,24 @@ fn an_older_block_is_not_outranked_by_a_block_that_merely_does_not_mention_the_e
         with_removal.live.len(),
         with_removal.removed.len()
     );
-    assert_eq!(3, with_removal.blocks_read, "DENOMINATOR: three pages must be read");
+    assert_eq!(3, with_removal.blocks_read, "DENOMINATOR: three blocks must be read");
     assert!(with_removal.is_complete());
     assert!(
-        with_removal.removed.contains(&component),
-        "a page that states the removal did not remove the element"
+        with_removal.removed.contains(&element_name),
+        "a block that states the removal did not remove the element"
     );
-    assert!(!with_removal.live.contains_key(&component));
+    assert!(!with_removal.live.contains_key(&element_name));
     // The unrelated element is untouched by either -- a control, so that "removed" above is not the
     // fold simply losing everything.
-    let unrelated_component = hex::encode(&unrelated);
+    let unrelated_element_name = hex::encode(&unrelated);
     assert!(
-        with_removal.live.contains_key(&unrelated_component),
+        with_removal.live.contains_key(&unrelated_element_name),
         "CONTROL: the element nothing removed is gone too, so the fold is losing items rather than \
          applying a tombstone"
     );
 }
 
-/// rust-internal: operates on the page codec directly
+/// rust-internal: operates on the block codec directly
 #[test]
 fn an_empty_value_and_a_removal_of_the_same_element_are_different_bytes() {
     let key = b"field-with-no-value".to_vec();
@@ -299,8 +300,8 @@ fn an_empty_value_and_a_removal_of_the_same_element_are_different_bytes() {
         &[ContainerBlockWrite::removed(&key)],
     );
 
-    println!("empty-valued page:  {} bytes {:?}", empty.len(), &empty[7..]);
-    println!("tombstone page:     {} bytes {:?}", removed.len(), &removed[7..]);
+    println!("empty-valued block:  {} bytes {:?}", empty.len(), &empty[7..]);
+    println!("tombstone block:     {} bytes {:?}", removed.len(), &removed[7..]);
 
     // DENOMINATOR: both must actually be frames, or "they differ" could be two failures.
     assert!(
@@ -339,11 +340,11 @@ fn an_empty_value_and_a_removal_of_the_same_element_are_different_bytes() {
     }
 }
 
-/// rust-internal: operates on the page codec directly
+/// rust-internal: operates on the block codec directly
 #[test]
 fn a_live_suffix_block_is_the_same_bytes_under_either_shape() {
     // A set member: the element key IS the member and so is the value, which is the suffix case --
-    // and the case that covers the two kinds whose pages dominate the store.
+    // and the case that covers the two kinds whose blocks dominate the store.
     let member = b"member-0007".to_vec();
     let block = encode_container_block_items(
         ElementKeySpelling::Hex,
@@ -394,7 +395,7 @@ fn a_live_suffix_block_is_the_same_bytes_under_either_shape() {
     }
 }
 
-/// rust-internal: drives the page-derived membership fold
+/// rust-internal: drives the block-derived membership fold
 #[test]
 fn the_fold_orders_blocks_by_append_position_and_not_by_the_order_it_was_handed_them() {
     let member = b"m".to_vec();
@@ -412,7 +413,7 @@ fn the_fold_orders_blocks_by_append_position_and_not_by_the_order_it_was_handed_
     // THE ORDER IS A FACT ABOUT THE ADDRESSES, asserted before it is relied on.
     assert!(
         append_position(&earlier) < append_position(&later),
-        "the later page does not compare greater, so nothing below is testing ordering"
+        "the later block does not compare greater, so nothing below is testing ordering"
     );
     // AND ACROSS A SLAB ROLL, which is the case a single-slab fixture would not cover and the one a
     // scalar packing of the pair would get wrong. The offset is the HIGHEST one an address can name,
@@ -421,7 +422,7 @@ fn the_fold_orders_blocks_by_append_position_and_not_by_the_order_it_was_handed_
     assert!(
         append_position(&at(1, crate::block_store::MAX_ADDRESSABLE_BLOCK_OFFSET, 1))
             < append_position(&at(2, 0, 1)),
-        "a page in a later slab does not compare greater than one at the highest offset of an \
+        "a block in a later slab does not compare greater than one at the highest offset of an \
          earlier slab, so the pair is not ordering slab before offset"
     );
 
@@ -444,7 +445,7 @@ fn the_fold_orders_blocks_by_append_position_and_not_by_the_order_it_was_handed_
     let reversed = derive_membership("set", vec![later.clone(), earlier.clone()], read());
     let forwards = derive_membership("set", vec![earlier, later], read());
 
-    let component = hex::encode(&member);
+    let element_name = hex::encode(&member);
     println!(
         "reversed input: {} live, {} removed; forwards: {} live, {} removed",
         reversed.live.len(),
@@ -452,25 +453,25 @@ fn the_fold_orders_blocks_by_append_position_and_not_by_the_order_it_was_handed_
         forwards.live.len(),
         forwards.removed.len()
     );
-    assert_eq!(2, reversed.blocks_read, "DENOMINATOR: both pages must be read");
+    assert_eq!(2, reversed.blocks_read, "DENOMINATOR: both blocks must be read");
     assert!(reversed.is_complete() && forwards.is_complete());
     assert!(
-        reversed.removed.contains(&component),
+        reversed.removed.contains(&element_name),
         "handed the tombstone FIRST, the fold kept the member -- so it applies items in the order it \
          receives them rather than in append order"
     );
-    assert!(!reversed.live.contains_key(&component));
+    assert!(!reversed.live.contains_key(&element_name));
     assert_eq!(
         forwards.removed, reversed.removed,
         "the two input orders disagree, which is the only thing the sort exists to prevent"
     );
 }
 
-/// rust-internal: drives the page-derived membership fold
+/// rust-internal: drives the block-derived membership fold
 #[test]
 fn a_tombstone_dropped_while_an_older_block_survives_resurrects_its_element() {
     let member = b"m".to_vec();
-    let component = hex::encode(&member);
+    let element_name = hex::encode(&member);
     let other = b"n".to_vec();
 
     let older = encode_container_block_items(
@@ -481,7 +482,7 @@ fn a_tombstone_dropped_while_an_older_block_survives_resurrects_its_element() {
         ElementKeySpelling::Hex,
         &[ContainerBlockWrite::removed(&member)],
     );
-    // What a fold writes when it rewrites the tombstone's page and DROPS the tombstone: a page
+    // What a fold writes when it rewrites the tombstone's block and DROPS the tombstone: a block
     // holding the round's other element and saying nothing about `m`.
     let folded_without_tombstone = encode_container_block_items(
         ElementKeySpelling::Hex,
@@ -512,66 +513,66 @@ fn a_tombstone_dropped_while_an_older_block_survives_resurrects_its_element() {
         read_from(blocks.clone()),
     );
     println!(
-        "with the tombstone:    {} live, {} removed, {} pages",
+        "with the tombstone:    {} live, {} removed, {} blocks",
         before.live.len(),
         before.removed.len(),
         before.blocks_read
     );
-    assert_eq!(2, before.blocks_read, "DENOMINATOR: two pages must be read");
+    assert_eq!(2, before.blocks_read, "DENOMINATOR: two blocks must be read");
     assert!(before.is_complete());
     assert!(
-        before.removed.contains(&component),
+        before.removed.contains(&element_name),
         "the member is not removed even with its tombstone present, so the fixture is wrong"
     );
 
-    // AFTER THE NAIVE RULE: the round rewrote the tombstone's page and dropped the tombstone, while
-    // the OLDER page was not relocated and still names the member.
+    // AFTER THE NAIVE RULE: the round rewrote the tombstone's block and dropped the tombstone, while
+    // the OLDER block was not relocated and still names the member.
     let after = derive_membership(
         "set",
         vec![older_at.clone(), folded_at.clone()],
         read_from(blocks.clone()),
     );
     println!(
-        "tombstone dropped:     {} live, {} removed, {} pages; member live again = {}",
+        "tombstone dropped:     {} live, {} removed, {} blocks; member live again = {}",
         after.live.len(),
         after.removed.len(),
         after.blocks_read,
-        after.live.contains_key(&component)
+        after.live.contains_key(&element_name)
     );
-    assert_eq!(2, after.blocks_read, "DENOMINATOR: two pages must be read");
+    assert_eq!(2, after.blocks_read, "DENOMINATOR: two blocks must be read");
     assert!(after.is_complete());
     assert!(
-        after.live.contains_key(&component),
+        after.live.contains_key(&element_name),
         "the resurrection did not happen, so this guard is not demonstrating the defect it exists \
          for -- and a rule that forbids a harmless thing is not evidence of anything"
     );
     assert!(
         after.removed.is_empty(),
-        "the pages still record a removal after the tombstone was dropped, which they cannot"
+        "the blocks still record a removal after the tombstone was dropped, which they cannot"
     );
 
-    // AND THE RULE DECLINES EXACTLY THAT ROUND. Three pages in the container, one rewritten.
+    // AND THE RULE DECLINES EXACTLY THAT ROUND. Three blocks in the container, one rewritten.
     assert!(
         !may_drop_tombstones(3, 1, 1),
-        "the rule permits dropping a tombstone in a round that rewrote one of three pages, which is \
+        "the rule permits dropping a tombstone in a round that rewrote one of three blocks, which is \
          the round just shown to resurrect"
     );
-    // Nor when every page is rewritten but into SEVERAL pages: a tombstone dropped into the first
+    // Nor when every block is rewritten but into SEVERAL blocks: a tombstone dropped into the first
     // batch is not seen by the second.
     assert!(
         !may_drop_tombstones(3, 3, 2),
-        "the rule permits dropping a tombstone in a round that split the container across two pages"
+        "the rule permits dropping a tombstone in a round that split the container across two blocks"
     );
     // And it PERMITS the total rewrite, which is the comparison design's own answer: the tombstone
     // goes once nothing older survives to name the element.
     assert!(
         may_drop_tombstones(3, 3, 1),
         "the rule forbids dropping a tombstone even when the whole container was rewritten into one \
-         page, which would mean tombstones are never collectable at all"
+         block, which would mean tombstones are never collectable at all"
     );
-    // The denominator case: a container with no pages must not read as a total rewrite.
+    // The denominator case: a container with no blocks must not read as a total rewrite.
     assert!(
         !may_drop_tombstones(0, 0, 1),
-        "a round over a container with no pages reads as a total rewrite"
+        "a round over a container with no blocks reads as a total rewrite"
     );
 }

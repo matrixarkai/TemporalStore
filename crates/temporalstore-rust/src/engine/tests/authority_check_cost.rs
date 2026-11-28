@@ -7,7 +7,7 @@
 //!
 //! `promote_model_maps_to_bucket_index_authority` runs on the request path and asks, per live
 //! model-map block, whether the bucket index names it. `contains_object_block_address` requires
-//! `page.component.as_deref() == component`, so a projection that files entries with no component
+//! `block.element_name.as_deref() == element_name`, so a projection that files entries with no element name
 //! while the check asks about a NAMED one would answer "missing" for every element -- and a single
 //! missing block rebuilds the whole shard index. **Per execute.**
 //!
@@ -19,7 +19,7 @@
 //!
 //! The check does not have its own walk: it consumes `visit_model_live_blocks`, the same
 //! projection the gate already switches. So under the gate both sides of the comparison may
-//! already be speaking about pages rather than elements -- the walk emitting `None` and the index
+//! already be speaking about blocks rather than elements -- the walk emitting `None` and the index
 //! holding `None` -- in which case this step needs no code change at all. Printed rather than
 //! predicted.
 //!
@@ -99,7 +99,7 @@ fn write_to(engine: &TemporalEngine, command: Command) {
 ///
 /// The re-derivation comes first on purpose: the check compares the model maps against the index,
 /// so both sides have to be speaking the same projection for the answer to mean anything. That is
-/// the question -- whether a projection that files entries with no component makes a check that
+/// the question -- whether a projection that files entries with no element name makes a check that
 /// asks about a named one report every element missing.
 fn one_check_under(gate_on: bool) -> (u64, u64, u64, bool) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -124,22 +124,23 @@ fn one_check_under(gate_on: bool) -> (u64, u64, u64, bool) {
         .compact_shard_blocks(1)
         .expect("the fold round must succeed");
 
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&1).expect("shard 1 loaded");
-    let (start, end) = shard.routing_range();
-    // The index as this projection would derive it, so both sides of the comparison agree about
-    // what shape the entries are in.
-    crate::engine::storage_bucket_internals::rebuild_bucket_first_index(1, shard, start, end);
+    let result = engine.shards.with_state_mut(1, |state| {
+        let shard = state.expect("shard 1 loaded");
+        let (start, end) = shard.routing_range();
+        // The index as this projection would derive it, so both sides of the comparison agree about
+        // what shape the entries are in.
+        crate::engine::storage_bucket_internals::rebuild_bucket_first_index(1, shard, start, end);
 
-    // RESET IMMEDIATELY BEFORE THE CALL BEING MEASURED, which is this instrument's contract.
-    crate::engine::storage_bucket_internals::reset_promote_model_map_check_counts();
-    let promoted = crate::engine::storage_bucket_internals::
-        promote_model_maps_to_bucket_index_authority(1, shard, start, end);
-    let (checks, rebuilds, blocks) =
-        crate::engine::storage_bucket_internals::promote_model_map_check_counts();
-    drop(shards);
+        // RESET IMMEDIATELY BEFORE THE CALL BEING MEASURED, which is this instrument's contract.
+        crate::engine::storage_bucket_internals::reset_promote_model_map_check_counts();
+        let promoted = crate::engine::storage_bucket_internals::
+            promote_model_maps_to_bucket_index_authority(1, shard, start, end);
+        let (checks, rebuilds, blocks) =
+            crate::engine::storage_bucket_internals::promote_model_map_check_counts();
+        (checks, rebuilds, blocks, promoted)
+    });
     drop(engine);
-    (checks, rebuilds, blocks, promoted)
+    result
 }
 
 #[test]
@@ -185,7 +186,7 @@ fn what_the_authority_check_answers_under_each_projection() {
         !on.4,
         "the gated projection made the authority check report the index incomplete, so it \
          rebuilt the whole shard index. The check asks whether each live block is NAMED by the \
-         index; a projection filing entries with no component against a check asking about a \
+         index; a projection filing entries with no element name against a check asking about a \
          named one reads every element as missing. That is a rebuild per load, per post-replay \
          fold, and per stream batch before the latch -- a latency regression no footprint or \
          correctness guard would catch"

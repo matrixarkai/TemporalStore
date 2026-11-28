@@ -24,7 +24,7 @@
 //! **There is no per-piece index from record number to byte offset.** A segmented log usually
 //! carries one, as a sidecar file, so that "read entries N through M" is a seek rather than a walk
 //! from the start of the piece. Here it would have no reader. Random access is by log id, which is
-//! already arithmetic and needs no index; and the only component that reads the log sequentially is
+//! already arithmetic and needs no index; and the only element name that reads the log sequentially is
 //! recovery (`engine::lifecycle::replay_wal_into_shard`), which starts at a watermark and reads
 //! forward to the end -- in BOUNDED WINDOWS, so it seeks into the middle of a piece once per
 //! window, and it does so by arithmetic on the log id, which is exactly why no index is wanted.
@@ -47,13 +47,87 @@
 //! would need none of that, was measured and made no difference: the cost is persisting the size,
 //! not allocating the blocks.
 
-use std::collections::{HashMap, HashSet};
+/// How many appended bytes pass between two marks of the byte-by-sequence index.
+const BYTE_MARK_STRIDE: u64 = 256 * 1024;
+/// Marks kept per shard: 4,096 of them span a gigabyte of log, past any dump gate.
+const BYTE_MARK_CAP: usize = 4096;
+
+/// Record a byte mark when `stride` bytes have passed since the last one.
+///
+/// At the cap the marks are THINNED, every other one dropped, rather than the oldest dropped: the
+/// oldest mark is the one a long-undumped write is looked up against, and losing it sent the figure
+/// back to a counter that a capped dump zeroes.
+fn push_byte_mark(
+    marks: &mut std::collections::VecDeque<(u64, u64)>,
+    sequence: u64,
+    total: u64,
+    stride: u64,
+    cap: usize,
+) {
+    if marks.back().map_or(true, |(_, through)| total - through >= stride) {
+        if marks.len() >= cap {
+            let kept: std::collections::VecDeque<(u64, u64)> =
+                marks.iter().copied().step_by(2).collect();
+            *marks = kept;
+        }
+        marks.push_back((sequence, total));
+    }
+}
+
+/// Count one appended record's bytes: the dump counter, the never-reset total, and the byte marks a
+/// figure relative to a sequence is read from. Every path that appends calls this, the buffered
+/// group-commit path and the unbuffered one alike; a path that counted only the dump counter left
+/// the total behind, so the figure read as zero while the log grew.
+fn note_appended_bytes(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    sequence: u64,
+    size: u64,
+) {
+    let total = inner.appended_bytes_by_shard.entry(shard_id).or_default();
+    *total += size;
+    let total = *total;
+    let marks = inner.byte_marks_by_shard.entry(shard_id).or_default();
+    push_byte_mark(marks, sequence, total, BYTE_MARK_STRIDE, BYTE_MARK_CAP);
+    *inner.undumped_bytes_by_shard.entry(shard_id).or_default() += size;
+}
+
+/// Bytes of log above `sequence`, to the granularity of a piece: the same walk as
+/// `log_id_after_sequence`, measured to where the records end.
+fn log_bytes_above_sequence(
+    root: &std::path::Path,
+    shard_id: ShardId,
+    sequence: u64,
+) -> Result<u64, WriteAheadLogError> {
+    let mut start = 0u64;
+    let mut end = 0u64;
+    let mut found = false;
+    for path in wal_segment_paths(root, shard_id) {
+        if !path.exists() {
+            continue;
+        }
+        let (last, record_end) = last_wal_sequence_in(&path)?;
+        let (base, header_len) = read_wal_base(&path)?;
+        let piece_end = base.saturating_add(record_end.saturating_sub(header_len));
+        if !found && last > 0 && last > sequence {
+            found = true;
+        }
+        if !found {
+            start = piece_end;
+        }
+        end = piece_end;
+    }
+    Ok(end.saturating_sub(start))
+}
+
+pub use crate::wal_outcome_kind::OutcomeKind;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -66,8 +140,6 @@ use crate::types::{Command, ShardId};
 pub enum WriteAheadLogError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
     /// A committed, newline-terminated record failed its per-record integrity envelope (the
     /// length or CRC/SHA-256 digest did not match the payload). This is silent value-loss --
     /// a bit-flip that still parses as JSON -- so recovery surfaces it as data loss and
@@ -75,6 +147,22 @@ pub enum WriteAheadLogError {
     #[error("wal record integrity error: {0}")]
     Corruption(String),
 }
+
+#[derive(Debug, Error)]
+#[error("WAL piece changed during group sync")]
+struct WalPieceChanged;
+
+impl WalPieceChanged {
+    fn io_error() -> WriteAheadLogError {
+        std::io::Error::new(std::io::ErrorKind::Interrupted, Self).into()
+    }
+
+    fn matches(error: &WriteAheadLogError) -> bool {
+        matches!(error, WriteAheadLogError::Io(error)
+            if error.get_ref().is_some_and(|cause| cause.is::<Self>()))
+    }
+}
+
 
 impl From<crate::log_framing::FramingError> for WriteAheadLogError {
     fn from(err: crate::log_framing::FramingError) -> Self {
@@ -105,90 +193,69 @@ pub fn encode_wal_line_for_test(
 }
 
 
-/// Read one record's bytes AS FRAMED, or `None` at the end of the records.
-///
-/// Lives in `log_framing` now, because the served-index log needs exactly this reader for
-/// exactly this reason and a second copy of the rule would be free to drift from this one.
-fn read_raw_record<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
-    crate::log_framing::read_raw_record(reader)
+#[path = "wal/packed_frames.rs"]
+mod packed_frames;
+mod point_readers;
+#[path = "wal/point_reads.rs"]
+mod point_reads;
+
+#[cfg(unix)]
+mod restore_reads;
+
+#[cfg(all(test, unix))]
+pub(crate) fn with_restore_batch_hook_for_test<R>(
+    hook: impl FnMut(ShardId, bool, &[(u64, u64)]) + 'static,
+    run: impl FnOnce() -> R,
+) -> R {
+    restore_reads::with_hook_for_test(Box::new(hook), run)
 }
 
+/// Read one complete physical record, including any continuation envelope and footer slots.
+fn read_raw_record<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<Option<packed_frames::ReadRecord>> {
+    packed_frames::read(reader)
+}
+
+#[cfg(test)]
+#[path = "wal/packed_frame_tests.rs"]
+mod packed_frame_tests;
+
 pub fn decode_wal_line(line: &[u8]) -> Result<WriteAheadLogRecord, WriteAheadLogError> {
+    decode_wal_payload(line, crate::wal_proto::decode)
+}
+
+pub(crate) fn decode_carried_blocks(line: &[u8]) -> Result<Vec<StagedBlock>, WriteAheadLogError> {
+    decode_wal_payload(line, crate::wal_proto::decode_carried_blocks)
+}
+
+fn decode_wal_payload<T>(
+    line: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, WriteAheadLogError> {
+    let unpacked;
+    let line = if line.first() == Some(&packed_frames::MAGIC) {
+        unpacked = packed_frames::unpack(&mut std::io::Cursor::new(line))?
+            .ok_or_else(|| WriteAheadLogError::Corruption("packed WAL frame is incomplete".to_string()))?;
+        unpacked.bytes.as_slice()
+    } else {
+        line
+    };
     let payload = crate::log_framing::decode_line(line)?;
-    // Which encoding a payload is in is a property of the payload, never of configuration: a log
-    // written across a flag change still reads end to end.
+    // Which protobuf shape a payload is in is a property of the payload, never of configuration: a
+    // log written across a flag change still reads end to end. A payload that names none of them is
+    // refused, because there is no other encoding of a record.
     if payload.first() == Some(&crate::wal_proto::BINARY_PAYLOAD_MARKER)
         || payload.first() == Some(&crate::wal_proto::RAW_PAYLOAD_MARKER)
         || payload.first() == Some(&crate::wal_proto::COMPRESSED_RAW_PAYLOAD_MARKER)
         || payload.first() == Some(&crate::wal_proto::COMPRESSED_ESCAPED_PAYLOAD_MARKER)
     {
-        return crate::wal_proto::decode(payload).map_err(|err| {
+        return decode(payload).map_err(|err| {
             WriteAheadLogError::Corruption(format!("engine wal record decode failed: {err}"))
         });
     }
-    let (document, carried) = split_carried_payloads(payload)?;
-    if carried.is_empty() {
-        return Ok(serde_json::from_slice::<WriteAheadLogRecord>(document)?);
-    }
-    crate::bytes_serde::with_payloads(carried, || {
-        serde_json::from_slice::<WriteAheadLogRecord>(document)
-    })
-    .map_err(WriteAheadLogError::from)
-}
-
-/// Separates the document from the payloads carried beside it.
-///
-/// A serde_json document never contains a literal 0x1f -- control bytes are escaped -- so this can
-/// only be the separator this writer put there. A record written without carried payloads has none
-/// and is returned whole.
-const CARRIED_SEPARATOR: u8 = 0x1f;
-
-fn split_carried_payloads(payload: &[u8]) -> Result<(&[u8], Vec<Vec<u8>>), WriteAheadLogError> {
-    let Some(document_end) = payload.iter().position(|byte| *byte == CARRIED_SEPARATOR) else {
-        return Ok((payload, Vec::new()));
-    };
-    let document = &payload[..document_end];
-    let rest = &payload[document_end + 1..];
-    let lengths_end = rest
-        .iter()
-        .position(|byte| *byte == CARRIED_SEPARATOR)
-        .ok_or_else(|| {
-            WriteAheadLogError::Corruption(
-                "record carries payloads but does not say how long they are".to_string(),
-            )
-        })?;
-    let lengths = std::str::from_utf8(&rest[..lengths_end])
-        .map_err(|_| {
-            WriteAheadLogError::Corruption("payload lengths are not readable".to_string())
-        })?
-        .split(',')
-        .map(|length| {
-            length.parse::<usize>().map_err(|_| {
-                WriteAheadLogError::Corruption(format!("payload length is not a number: {length}"))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut carried = Vec::with_capacity(lengths.len());
-    let mut at = lengths_end + 1;
-    for length in lengths {
-        let end = at.checked_add(length).filter(|end| *end <= rest.len()).ok_or_else(|| {
-            WriteAheadLogError::Corruption(
-                "record claims more carried payload than it holds".to_string(),
-            )
-        })?;
-        carried.push(
-            crate::bytes_serde::unescape_payload(&rest[at..end])
-                .map_err(WriteAheadLogError::Corruption)?,
-        );
-        at = end;
-    }
-    if at != rest.len() {
-        return Err(WriteAheadLogError::Corruption(
-            "record holds more carried payload than it claims".to_string(),
-        ));
-    }
-    Ok((document, carried))
+    Err(WriteAheadLogError::Corruption(format!(
+        "engine wal record names no known encoding: first byte {:?}",
+        payload.first()
+    )))
 }
 
 /// Encode a record. Protobuf, always.
@@ -199,16 +266,15 @@ fn split_carried_payloads(payload: &[u8]) -> Result<(&[u8], Vec<Vec<u8>>), Write
 /// on every value. A live store that turned it off wrote 8,756 bytes per record; the same traffic
 /// through this path writes 1,774.
 ///
-/// READING json is a different question and is still supported: a payload says what it is by its
-/// first byte, and logs already written -- here and in every fork and deployment of this project --
-/// hold JSON records that must keep loading. See `decode_wal_line`, which is where that lives now.
+/// There is no other encoding of a record: `decode_wal_line` refuses a payload that does not
+/// name a protobuf shape.
 fn encode_wal_payload(record: &WriteAheadLogRecord) -> Result<Vec<u8>, WriteAheadLogError> {
     crate::wal_proto::encode(record).map_err(|err| {
         WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}"))
     })
 }
 impl WalOutcomeItem {
-    /// The address a recorded page installs at.
+    /// The address a recorded block installs at.
     ///
     /// IT USED TO PUT THE ROUTING BUCKET BACK, and there is nothing left to put back: a
     /// `BlockAddress` does not hold one. The item still carries `routing_bucket` as its own field
@@ -217,7 +283,7 @@ impl WalOutcomeItem {
     ///
     /// KEPT AS A NAMED ACCESSOR rather than folded into `self.address.clone()` at fifteen sites,
     /// because what it names is still a distinction worth reading: `address` is an `Option` that is
-    /// `None` for an item that recorded no page, and "the address this item installs at, if it
+    /// `None` for an item that recorded no block, and "the address this item installs at, if it
     /// installs one" is the question every caller is asking.
     pub fn resolved_address(&self) -> Option<crate::block_store::ElementEntry> {
         self.address.clone()
@@ -230,9 +296,9 @@ pub struct WriteAheadLogRecord {
     // The names below are deliberately short. They are repeated in every record for the life of
     // the log, and on a small write they cost more than the data does; the alias on each keeps
     // every record already written readable.
-    #[serde(rename = "s", alias = "shard_id")]
+    #[serde(rename = "s")]
     pub shard_id: ShardId,
-    #[serde(rename = "q", alias = "sequence")]
+    #[serde(rename = "q")]
     pub sequence: u64,
     /// The operation this write performed, for a record that cannot say what it DID.
     ///
@@ -242,22 +308,20 @@ pub struct WriteAheadLogRecord {
     /// and on any write that still records nothing, so both replay exactly as they always did.
     #[serde(
         rename = "c",
-        alias = "command",
         default,
         skip_serializing_if = "Option::is_none"
     )]
     pub command: Option<Command>,
     #[serde(
         rename = "m",
-        alias = "metadata",
         default,
         skip_serializing_if = "Option::is_none"
     )]
     pub metadata: Option<WriteAheadLogRecordMetadata>,
-    /// Pages this write produced, carried in the record that records the write.
+    /// Blocks this write produced, carried in the record that records the write.
     ///
-    /// A page is often derived state rather than the command's own bytes, so it cannot be
-    /// rebuilt from the command alone. Carrying it here is what lets a read serve the page back
+    /// A block is often derived state rather than the command's own bytes, so it cannot be
+    /// rebuilt from the command alone. Carrying it here is what lets a read serve the block back
     /// out of the log. Empty and skipped for every write that stages nothing, so records
     /// written without this are byte-identical to before.
     ///
@@ -272,7 +336,6 @@ pub struct WriteAheadLogRecord {
     /// `tests/what_an_ack_promises.rs` walks all eight write shapes and prints the column.
     #[serde(
         rename = "p",
-        alias = "staged_blocks",
         default,
         skip_serializing_if = "Vec::is_empty"
     )]
@@ -290,7 +353,7 @@ pub struct WriteAheadLogRecord {
     /// `tests/what_an_ack_promises.rs` across all eight write shapes: every upsert cell records
     /// 20 results and 0 operations.
     ///
-    /// The exception is a write with no page to carry. A removal's record keeps its operation
+    /// The exception is a write with no block to carry. A removal's record keeps its operation
     /// instead (12 of 12 records on both separate removal cells), because `record_command` asks
     /// whether the blocks behind these results can be found again and a removal has staged none.
     /// So a reader cannot assume either field is the populated one: which it is depends on the
@@ -300,7 +363,6 @@ pub struct WriteAheadLogRecord {
     /// record from a build that had no such field.
     #[serde(
         rename = "t",
-        alias = "outcomes",
         default,
         skip_serializing_if = "Vec::is_empty"
     )]
@@ -308,22 +370,22 @@ pub struct WriteAheadLogRecord {
 }
 /// TS_WAL_DATA_ONLY: stop writing the operation into a record that already states its results.
 ///
-/// Default ON. Carrying both is bigger, and for a record whose page survives the crash it buys
+/// Default ON. Carrying both is bigger, and for a record whose block survives the crash it buys
 /// nothing -- the results are what replay installs, and the operation is consulted only when there
 /// are none. Set to a falsey value to keep writing both, which is what a consumer reading records
 /// directly would want.
 ///
 /// # THE "0 OF 300" THIS PARAGRAPH USED TO REPORT IS STALE. RE-MEASURED, IT IS 300 OF 300
 ///
-/// What it said was that an outcome can be installed only if the page it names is DURABLE; that
-/// under single-barrier the data-page fdatasync is deferred past the ack; and that this flag has
+/// What it said was that an outcome can be installed only if the block it names is DURABLE; that
+/// under single-barrier the data-block fdatasync is deferred past the ack; and that this flag has
 /// therefore removed the only thing that could re-derive the value. It cited
 /// `tests/wal_single_barrier_recovery.rs` recovering 0 of 300 acked keys, over a probe reading
 /// "300 records, all decoding, 0 carrying a command, 0 whose outcome items carry a value".
 ///
-/// The first half is sound and still is: `sync` is a fact about the LOG's barrier, and a page
+/// The first half is sound and still is: `sync` is a fact about the LOG's barrier, and a block
 /// fsync deferred past it is not made durable by it. What the reading MISSED is a third column.
-/// A record can carry the page itself, and at these defaults it does. Run on this commit, with no
+/// A record can carry the block itself, and at these defaults it does. Run on this commit, with no
 /// mode variable set:
 ///
 /// ```text
@@ -331,15 +393,15 @@ pub struct WriteAheadLogRecord {
 /// ```
 ///
 /// including `wal_is_self_sufficient_when_all_non_wal_state_is_wiped`, which deletes every
-/// non-WAL byte -- pages, served index and delta log -- and reads all 300 keys back. The probe
+/// non-WAL byte -- blocks, served index and delta log -- and reads all 300 keys back. The probe
 /// the old paragraph quoted prints the missing column itself, one line below the three it was
-/// read from: `carrying STAGED PAGES`.
+/// read from: `carrying STAGED BLOCKS`.
 ///
 /// `tests/what_an_ack_promises.rs` takes the count per write shape, per RESULT rather than per
-/// record, and matches each address-only result against the pages its own record carries:
+/// record, and matches each address-only result against the blocks its own record carries:
 ///
 /// ```text
-/// shape                       records operation results  bytes removal deadline addr-only pages no-way-back
+/// shape                       records operation results  bytes removal deadline addr-only blocks no-way-back
 /// sync  / separate / upsert        20         0      20      4       0        0        16    20           0
 /// sync  / batched  / upsert         1         0      20      4       0        0        16    20           0
 /// async / separate / upsert        20         0      20      4       0        0        16    20           0
@@ -350,20 +412,20 @@ pub struct WriteAheadLogRecord {
 /// async / batched  / removal        1         0      12      0       8        4         0     0           0
 /// ```
 ///
-/// Zero in the last column in all eight. An upsert's record carries its page; a removal's record
+/// Zero in the last column in all eight. An upsert's record carries its block; a removal's record
 /// keeps its operation or states the removal. So this flag does not cost an ack its durability at
 /// the shipped defaults, and the decision the old paragraph said was outstanding is not
 /// outstanding on these numbers.
 ///
 /// WHAT IS STILL WORTH WATCHING is the shape of the claim rather than the claim. Three of the
-/// eight cells are recoverable only because a page travels in the record, so the batch path asks
+/// eight cells are recoverable only because a block travels in the record, so the batch path asks
 /// `every_result_can_be_found_again` -- per RESULT. It used to decide from
 /// `sync || !staged_blocks.is_empty()`, and BOTH halves of that were wrong. The `sync` term is
 /// exactly the inference the first half of the old paragraph correctly rejects. The other half
-/// asked a per-result question at BATCH granularity, so one carried page anywhere in a batch
+/// asked a per-result question at BATCH granularity, so one carried block anywhere in a batch
 /// answered for every result in it: measured on a plant that stops one command kind staging, that
 /// left 12 of 20 acked results with no way back, and removing the `sync` term alone moved the 12
-/// by nothing. `no_cell_leaves_an_acked_result_with_no_way_back` is what fails if a batch's pages
+/// by nothing. `no_cell_leaves_an_acked_result_with_no_way_back` is what fails if a batch's blocks
 /// stop being carried, and `a_batch_is_not_recoverable_because_a_sibling_carried_a_block` is what
 /// fails if the question is asked at batch granularity again.
 ///
@@ -438,19 +500,19 @@ pub(crate) fn record_command(
 /// A batch is ONE record holding many results, so "can the blocks behind these results be found
 /// again" has as many answers as there are results. The rule the batch path used to form was
 /// `sync || !staged_blocks.is_empty()`, and the SCOPE was the defect rather than the term: the
-/// second half asks a per-result question at BATCH granularity, so one carried page anywhere in a
-/// batch answered it for every result in that batch -- including results whose own page was never
+/// second half asks a per-result question at BATCH granularity, so one carried block anywhere in a
+/// batch answered it for every result in that batch -- including results whose own block was never
 /// staged.
 ///
-/// Measured, on a batch of five command kinds where one kind stops staging its pages: that kind's
-/// four pages kept the staged set non-empty, the operation was dropped anyway, and 12 of 20 acked
+/// Measured, on a batch of five command kinds where one kind stops staging its blocks: that kind's
+/// four blocks kept the staged set non-empty, the operation was dropped anyway, and 12 of 20 acked
 /// results were left naming a block-store address and nothing else. Dropping the `sync` term
 /// moved that 12 by NOTHING, which is what separates the two halves: `sync` is a fact about the
 /// LOG's barrier, inert here because the staged test was already answering true.
 ///
 /// So a result is covered when it STATES ITSELF -- bytes, a removal, a new deadline -- or when
-/// this batch carries a page for it. The page match UNDER-matches by design, the same way
-/// `tests/what_an_ack_promises.rs` matches: a whole-object page spells its component `None` and is
+/// this batch carries a block for it. The block match UNDER-matches by design, the same way
+/// `tests/what_an_ack_promises.rs` matches: a whole-object page spells its element name `None` and is
 /// accepted for any element of its object, so coverage can only ever be counted LOW and a `true`
 /// here is the direction a durability claim needs.
 ///
@@ -460,28 +522,60 @@ pub(crate) fn every_result_can_be_found_again(
     outcomes: &[WalOutcomeItem],
     blocks: &[StagedBlock],
 ) -> bool {
-    outcomes.iter().all(|item| {
-        item.deleted
-            || item.ttl.is_some()
-            || item.value.as_ref().map(|value| !value.is_empty()).unwrap_or(false)
-            || blocks.iter().any(|block| {
-                block.object_id == item.object_id
-                    && (block.component.as_deref() == item.component.as_deref()
-                        || block.component.is_none())
-            })
+    let mut required = outcomes.iter().filter(|item| {
+        !item.deleted
+            && item.ttl.is_none()
+            && !item.value.as_ref().is_some_and(|value| !value.is_empty())
+    });
+    let matches = |item: &WalOutcomeItem, block: &StagedBlock| {
+        block.object_id == item.object_id
+            && (block.element_name.as_deref() == item.element_name.as_deref()
+                || block.element_name.is_none())
+    };
+    if blocks.len() < 512 {
+        return required.all(|item| blocks.iter().any(|block| matches(item, block)));
+    }
+    let mut coverage = None;
+    let mut linear_scans = 0;
+    required.all(|item| {
+        if linear_scans < 8 {
+            linear_scans += 1;
+            return blocks.iter().any(|block| matches(item, block));
+        }
+        // Some(None) remembers a refused allocation, retaining the scan without retries.
+        let index = coverage.get_or_insert_with(|| {
+            let mut index = HashSet::new();
+            index.try_reserve(blocks.len()).ok()?;
+            index.extend(blocks.iter().map(|block| (block.object_id, block.element_name.as_deref())));
+            Some(index)
+        });
+        match index {
+            Some(index) => {
+                index.contains(&(item.object_id, None))
+                    || item
+                        .element_name
+                        .as_deref()
+                        .is_some_and(|name| index.contains(&(item.object_id, Some(name))))
+            },
+            None => blocks.iter().any(|block| matches(item, block)),
+        }
     })
 }
+
+#[cfg(test)]
+#[path = "wal_recovery_coverage_tests.rs"]
+mod recovery_coverage_tests;
 
 #[cfg(test)]
 mod every_result_can_be_found_again_tests {
     use super::{every_result_can_be_found_again, StagedBlock, WalOutcomeItem};
 
     /// A result that names an address and states nothing about itself.
-    fn names_only_an_address(object_id: u64, component: &str) -> WalOutcomeItem {
+    fn names_only_an_address(object_id: u64, element_name: &str) -> WalOutcomeItem {
         WalOutcomeItem {
-            kind: "page".to_string(),
+            kind: "page".into(),
             object_key: format!("object/{object_id}"),
-            component: Some(component.to_string()),
+            element_name: Some(element_name.to_string()),
             object_id,
             routing_bucket: 7,
             address: None,
@@ -492,18 +586,18 @@ mod every_result_can_be_found_again_tests {
         }
     }
 
-    fn block_for(object_id: u64, component: &str) -> StagedBlock {
+    fn block_for(object_id: u64, element_name: &str) -> StagedBlock {
         StagedBlock {
             object_id,
-            component: Some(std::sync::Arc::from(component)),
+            element_name: Some(std::sync::Arc::from(element_name)),
             bytes: vec![b'p'; 8],
         }
     }
 
-    /// A PAGE COVERS THE RESULT IT BELONGS TO AND NO OTHERS.
+    /// A BLOCK COVERS THE RESULT IT BELONGS TO AND NO OTHERS.
     ///
     /// This is the regression the per-result scope exists for. A batch-granular implementation --
-    /// `!pages.is_empty()`, which is what this path carried before -- returns `true` for the mixed
+    /// `!blocks.is_empty()`, which is what this path carried before -- returns `true` for the mixed
     /// case below, and that is how a measured batch left 12 of 20 acked results with no way back
     /// while its rule said the batch was recoverable.
     #[test]
@@ -512,19 +606,19 @@ mod every_result_can_be_found_again_tests {
         let uncovered = names_only_an_address(2, "b");
         let blocks = vec![block_for(1, "a")];
         // THE REGIME FIRST, so the `false` below is about the uncovered result and not about a
-        // page set this helper failed to build: the covered result is covered on its own.
+        // block set this helper failed to build: the covered result is covered on its own.
         assert!(
             every_result_can_be_found_again(std::slice::from_ref(&covered), &blocks),
-            "a result whose own page IS staged must be covered, or the mixed case says nothing"
+            "a result whose own block IS staged must be covered, or the mixed case says nothing"
         );
         // THE CONCLUSION.
         assert!(
             !every_result_can_be_found_again(&[covered, uncovered], &blocks),
-            "a result whose own page was never staged is not recoverable because a SIBLING's was"
+            "a result whose own block was never staged is not recoverable because a SIBLING's was"
         );
     }
 
-    /// A result that states itself needs no page, which is what keeps a batched removal on the
+    /// A result that states itself needs no block, which is what keeps a batched removal on the
     /// one-record writer rather than writing one command record per removal.
     #[test]
     fn a_result_that_states_itself_needs_no_block() {
@@ -541,7 +635,7 @@ mod every_result_can_be_found_again_tests {
                 std::slice::from_ref(&names_only_an_address(3, "c")),
                 &[]
             ),
-            "a result that states nothing and has no page must NOT be recoverable"
+            "a result that states nothing and has no block must NOT be recoverable"
         );
         // THE CONCLUSION, each of the three statements on its own so one carrying the others is
         // not mistaken for all three working.
@@ -552,7 +646,7 @@ mod every_result_can_be_found_again_tests {
         ] {
             assert!(
                 every_result_can_be_found_again(std::slice::from_ref(&item), &[]),
-                "a result stating {label} needs no page and must be recoverable with none staged"
+                "a result stating {label} needs no block and must be recoverable with none staged"
             );
         }
     }
@@ -574,11 +668,11 @@ mod every_result_can_be_found_again_tests {
 /// pins a replay clock so TTLs resolve against the leader's timestamp instead of the restart
 /// clock. Both are scar tissue from logging operations rather than results.
 ///
-/// An outcome states the result instead: this object's page now lives at this address, or this
-/// object is gone. Replay can install that without running anything -- PROVIDED the page it
+/// An outcome states the result instead: this object's block now lives at this address, or this
+/// object is gone. Replay can install that without running anything -- PROVIDED the block it
 /// names is durable. Under single-barrier, the default, that fdatasync is deferred; see the
 /// durability note on `TS_WAL_DATA_ONLY` above, because with both defaults on a crash between
-/// the ack and the page write leaves nothing any replay can rebuild the value from.
+/// the ack and the block write leaves nothing any replay can rebuild the value from.
 ///
 /// DEFAULT ON. The comment here used to say "default OFF while both are carried", and described a
 /// state that no longer exists: records no longer carry both. A mixed workload was walked across
@@ -586,7 +680,7 @@ mod every_result_can_be_found_again_tests {
 /// come out of the records that record results.
 ///
 /// IT IS NOT "ZERO RECORDS CARRY AN OPERATION", WHICH IS WHAT THAT WALK WAS WRITTEN UP AS. The
-/// walk covered upserts, and a write with no page to carry keeps its operation on purpose --
+/// walk covered upserts, and a write with no block to carry keeps its operation on purpose --
 /// `record_command` asks whether the blocks behind the results can be found again, and a removal
 /// has staged none. Re-walked over all eight cells by `tests/what_an_ack_promises.rs`, the two
 /// SEPARATE removal cells keep an operation on every record:
@@ -601,7 +695,7 @@ mod every_result_can_be_found_again_tests {
 /// Both BATCHED removal cells answer the same way because the batch path asks
 /// `every_result_can_be_found_again`: a removal states itself, so there is nothing to find. The
 /// asynchronous one used to write twelve command records instead -- its rule asked whether the
-/// BATCH had staged a page, and a removal stages none.
+/// BATCH had staged a block, and a removal stages none.
 ///
 /// So "zero" was a count over the upsert half of the matrix read as a count over the whole of
 /// it -- which is the same error as the three-column reading recorded on `TS_WAL_DATA_ONLY`
@@ -614,14 +708,9 @@ pub fn wal_outcome_items_enabled() -> bool {
     // Default ON. Recording stopped costing the group-commit coalescing once results travelled
     // through the reserve-only append, and recovery prefers installing them over re-running an
     // operation wherever it has them. The variable now opts OUT.
-    !matches!(
-        std::env::var("TS_WAL_OUTCOME_ITEMS")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "false" | "no" | "off"
-    )
+    crate::env_flag::cached_flag(crate::env_flag::Slot::OutcomeItems, || {
+        !crate::env_flag::is_off_word(std::env::var("TS_WAL_OUTCOME_ITEMS").ok().as_deref())
+    })
 }
 
 fn outcome_not_deleted(deleted: &bool) -> bool {
@@ -633,11 +722,11 @@ fn outcome_not_deleted(deleted: &bool) -> bool {
 /// outcome said it twice.
 ///
 /// Their `object_id`s look equally redundant and are NOT. For a timestamped kind the item's is
-/// derived from (kind, key, COMPONENT) and the page's from (kind, key, None) -- per point against
+/// derived from (kind, key, ELEMENT NAME) and the block's from (kind, key, None) -- per point against
 /// per series -- so restoring one from the other writes the wrong id into the index entry. The
 /// bucket-index half of the equivalence gate is what caught that; the field stays.
 ///
-/// The page checksum stays too: the read path verifies it whenever it is present, and a rebuilt
+/// The block checksum stays too: the read path verifies it whenever it is present, and a rebuilt
 /// index entry without one would quietly stop being integrity-checked.
 mod outcome_address_serde {
     use crate::block_store::ElementEntry;
@@ -666,23 +755,23 @@ mod outcome_address_serde {
 /// One index mutation a write produced, stated as a result.
 ///
 /// Field for field this is the identity half of the log item being followed: the object it
-/// names, the kind/model it belongs to, its routing bucket, its object id, and where its page
+/// names, the kind/model it belongs to, its routing bucket, its object id, and where its block
 /// ended up. `deleted` covers the other outcome. Nothing here says which command ran, because
 /// replay does not need to know -- that is the entire point.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WalOutcomeItem {
-    #[serde(rename = "k", alias = "kind")]
-    pub kind: String,
-    #[serde(rename = "o", alias = "object_key")]
+    #[serde(rename = "k")]
+    pub kind: OutcomeKind,
+    #[serde(rename = "o")]
     pub object_key: String,
-    /// WHICH ELEMENT OF THAT OBJECT, FOR EVERY KEYED KIND THAT HAS NO PAGE TO ASK.
+    /// WHICH ELEMENT OF THAT OBJECT, FOR EVERY KEYED KIND THAT HAS NO BLOCK TO ASK.
     ///
     /// # IT WAS PUT UP FOR REMOVAL AND THE ANSWER IS NO, ON THREE INDEPENDENT GROUNDS
     ///
-    /// The case for removing it was good and half of it was acted on. A container page states its
+    /// The case for removing it was good and half of it was acted on. A container block states its
     /// own elements, so for `hash`, `set`, `zset` and `list` this field was a second copy of
-    /// something durable -- and `apply_outcome_item` now reads those four off the page instead,
-    /// live and removed, at a measured cost of ZERO block reads. What is left is what the page
+    /// something durable -- and `apply_outcome_item` now reads those four off the block instead,
+    /// live and removed, at a measured cost of ZERO block reads. What is left is what the block
     /// cannot answer.
     ///
     /// THE COMPILER WAS ASKED RATHER THAN A GREP, which is this tree's own rule and the only thing
@@ -693,25 +782,25 @@ pub struct WalOutcomeItem {
     ///   1. NINE READS IN `engine::lifecycle`, every one of them a TIMESTAMPED kind: `feature`,
     ///      `context_index`, `context_audit`, `context_child`, `context_summary`,
     ///      `context_compression`, and the entity/event/node/embedding arms below them. For these
-    ///      the component is a stored key parsed as a `u64`, and
+    ///      the element name is a stored key parsed as a `u64`, and
     ///      `container_blocks::ElementKeySpelling::for_kind` answers `None` for every one of them --
-    ///      their pages carry NO element-key frame at all. The payload cannot supply what it does
+    ///      their blocks carry NO element-key frame at all. The payload cannot supply what it does
     ///      not spell, so for these kinds this field is the only copy and removing it is data loss.
     ///   2. ITS ABSENCE IS A MEANING, which no removal can preserve. The timestamped arm opens
-    ///      "No component on a removal means the whole series went, not one point of it", and
+    ///      "No element name on a removal means the whole series went, not one point of it", and
     ///      `wal_proto` encodes exactly that as `object_deleted: item.deleted &&
-    ///      item.component.is_none()`. A field whose `None` is a statement cannot be deleted even
+    ///      item.element_name.is_none()`. A field whose `None` is a statement cannot be deleted even
     ///      where its `Some` is derivable.
-    ///   3. EIGHT READS IN `wal_proto`, where it is not stored as itself: `numeric_component`
+    ///   3. EIGHT READS IN `wal_proto`, where it is not stored as itself: `numeric_element_name`
     ///      renders it into the `timestamp_ms` and `entry_id` protobuf fields for the kinds whose
-    ///      component is a number, and reads it back out of them. Removing the field means removing
+    ///      element name is a number, and reads it back out of them. Removing the field means removing
     ///      a wire encoding, not a struct member.
     ///
     /// # WHAT WOULD ACTUALLY BUY IT, SO THE NEXT LANE DOES NOT RE-DERIVE THIS
     ///
-    /// Giving the timestamped kinds an element-key page frame of their own -- a fifth, sixth and
+    /// Giving the timestamped kinds an element-key block frame of their own -- a fifth, sixth and
     /// seventh `ElementKeySpelling`, and a `container_blocks` writer on their append paths. That is
-    /// a PAGE-FORMAT change for six or more kinds, not a field deletion, and it has to carry the
+    /// a BLOCK-FORMAT change for six or more kinds, not a field deletion, and it has to carry the
     /// absence-is-a-meaning case in (2) across with it. Until then this field is load-bearing for
     /// everything except the four kinds that no longer read it.
     ///
@@ -719,75 +808,72 @@ pub struct WalOutcomeItem {
     /// kinds that no longer read it, it is dead weight on the wire --
     /// `durable_outranks_derived::what_resolving_the_element_from_the_block_costs_a_replay` prices it
     /// at 24 B of a 114 B hash record and 85 B of a 182 B set record carrying a 20-byte member,
-    /// counting both this field and the carried page's own copy. That is what a later narrowing
+    /// counting both this field and the carried block's own copy. That is what a later narrowing
     /// would collect, and narrowing is what is available: the field cannot go, and for four kinds
     /// it no longer has to be written.
     ///
     /// # AND THE ROUTE THAT WOULD HAVE BOUGHT THE REMOVAL IS PRICED AND REFUSED
     ///
     /// Blocker (1) above names the thing that would unblock it: give the timestamped kinds an
-    /// element-key page frame, so the page answers for them as it does for the four container
+    /// element-key block frame, so the block answers for them as it does for the four container
     /// kinds. That was costed before it was built, by
     /// `durable_outranks_derived::what_the_element_name_on_a_timestamped_record_is_worth`, and the
     /// measurement refuses it. THREE NUMBERS, each with the denominator it is over:
     ///
-    ///   * THE PAGE ALREADY NAMES ITS POINTS, so most of the frame does not need building.
+    ///   * THE BLOCK ALREADY NAMES ITS POINTS, so most of the frame does not need building.
     ///     `packed_blocks::encode_feature_block` writes an eight-byte `timestamp_ms` in front of
-    ///     every point, and its own doc says why -- "it is what picks one point out of a page
-    ///     holding several". Driven through the real decoder on a 64-point append: ONE page, 64 of
-    ///     64 timestamps recovered, 0 outcomes whose object carried several pages. For every kind
-    ///     whose component IS the stored key, there is nothing to add.
-    ///   * ONLY ONE KIND CARRIES A SECOND TERM. `packed_blocks::timestamped_component` packs an
+    ///     every point, and its own doc says why -- "it is what picks one point out of a block
+    ///     holding several". Driven through the real decoder on a 64-point append: ONE block, 64 of
+    ///     64 timestamps recovered, 0 outcomes whose object carried several blocks. For every kind
+    ///     whose element name IS the stored key, there is nothing to add.
+    ///   * ONLY ONE KIND CARRIES A SECOND TERM. `packed_blocks::timestamped_element_name` packs an
     ///     identity beside the stored key for `context_event` alone -- `{stored:016x}{id:016x}` --
-    ///     and the page holds the timeline key but not the event id. So the frame work reduces to
-    ///     ONE kind, at about 8 B per page to put the id in the frame.
-    ///   * AND THE SAVING IS AN ORDER OF MAGNITUDE SMALLER THAN THE COMPONENT LOOKS, which is what
-    ///     settles it. `wal_proto::numeric_component` stores this field as NUMBERS for all eight
+    ///     and the block holds the timeline key but not the event id. So the frame work reduces to
+    ///     ONE kind, at about 8 B per block to put the id in the frame.
+    ///   * AND THE SAVING IS AN ORDER OF MAGNITUDE SMALLER THAN THE ELEMENT NAME LOOKS, which is what
+    ///     settles it. `wal_proto::numeric_element_name` stores this field as NUMBERS for all eight
     ///     timestamped kinds -- a `timestamp_ms`, plus an `entry_id` for `context_event` -- so the
-    ///     32-character hex component of a `context_event` is never written as 32 characters.
+    ///     32-character hex element name of a `context_event` is never written as 32 characters.
     ///     Measured through the real framer: a feature record is 523 B and 418 B without the field,
     ///     which is 105 B over the 64 outcomes IN THAT RECORD = **1.64 B per outcome**; a
     ///     context_event record is 169 B and 146 B = 23 B.
     ///
-    /// SO THE TRADE IS ~8 B PER PAGE AGAINST 1.64 B PER OUTCOME, and for the common case that is a
+    /// SO THE TRADE IS ~8 B PER BLOCK AGAINST 1.64 B PER OUTCOME, and for the common case that is a
     /// NET LOSS -- the store would get bigger to remove a field. Refused on the measurement.
     ///
-    /// THE GENERAL LESSON, WHICH IS WORTH MORE THAN THIS DECISION: A HEX-SPELLED COMPONENT IS NOT
+    /// THE GENERAL LESSON, WHICH IS WORTH MORE THAN THIS DECISION: A HEX-SPELLED ELEMENT NAME IS NOT
     /// STORED AS HEX. Pricing a removal from a field's SPELLING rather than from its ENCODER
     /// overstated it by about twenty times here. It is the same error as pricing the index-log row's
     /// element name from its string width when slot 5 had already become a constant nil -- read the
     /// encoder, not the type.
     #[serde(
         rename = "c",
-        alias = "component",
         default,
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
     )]
-    pub component: Option<String>,
-    #[serde(rename = "i", alias = "object_id")]
+    pub element_name: Option<String>,
+    #[serde(rename = "i")]
     pub object_id: u64,
-    #[serde(rename = "b", alias = "routing_bucket")]
+    #[serde(rename = "b")]
     pub routing_bucket: u32,
-    /// Where the page went. `None` for state that no page backs -- the seen-sets and token
+    /// Where the block went. `None` for state that no block backs -- the seen-sets and token
     /// buckets persist with the index snapshot and have no address to name.
     #[serde(
         rename = "a",
-        alias = "address",
         default,
         with = "outcome_address_serde",
         skip_serializing_if = "Option::is_none"
     )]
     pub address: Option<crate::block_store::ElementEntry>,
-    /// The bytes themselves, for an outcome with no page behind it.
+    /// The bytes themselves, for an outcome with no block behind it.
     ///
     /// A coverage probe over twelve accepted writes found four that recorded nothing --
-    /// BucketTake and SeenCheck because their state has no page, CommonDelete and CommonExpire
+    /// BucketTake and SeenCheck because their state has no block, CommonDelete and CommonExpire
     /// because they remove or re-stamp rather than upsert. An item carrying only an address
     /// cannot state those outcomes, which is why the design being followed gives its log item a
     /// `value` beside its `page`, and a `meta_log` flag to tell them apart.
     #[serde(
         rename = "v",
-        alias = "value",
         default,
         skip_serializing_if = "Option::is_none",
         with = "outcome_value_serde"
@@ -796,7 +882,6 @@ pub struct WalOutcomeItem {
     /// The deadline this outcome set, if it set one.
     #[serde(
         rename = "x",
-        alias = "ttl",
         default,
         skip_serializing_if = "Option::is_none"
     )]
@@ -804,15 +889,13 @@ pub struct WalOutcomeItem {
     /// The object is gone.
     #[serde(
         rename = "d",
-        alias = "deleted",
         default,
         skip_serializing_if = "outcome_not_deleted"
     )]
     pub deleted: bool,
-    /// This item states metadata rather than a page image -- their `meta_log`.
+    /// This item states metadata rather than a block image -- their `meta_log`.
     #[serde(
         rename = "m",
-        alias = "meta",
         default,
         skip_serializing_if = "outcome_not_deleted"
     )]
@@ -846,45 +929,44 @@ mod outcome_value_serde {
     }
 }
 
-/// A page put aside during a write, to be carried in that write's log record.
+/// A block put aside during a write, to be carried in that write's log record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StagedBlock {
-    /// The object the page belongs to, which is what a read has when it comes looking.
+    /// The object the block belongs to, which is what a read has when it comes looking.
     pub object_id: u64,
-    /// WHICH ELEMENT OF THAT OBJECT THIS PAGE IS.
+    /// WHICH ELEMENT OF THAT OBJECT THIS BLOCK IS.
     ///
-    /// The object id alone cannot answer that. One record carries many pages -- a batch writing
-    /// twenty-five fields of one hash writes one record with twenty-five pages -- and the reader
+    /// The object id alone cannot answer that. One record carries many blocks -- a batch writing
+    /// twenty-five fields of one hash writes one record with twenty-five blocks -- and the reader
     /// picks one out of it with a `find` over the id. So the id is not merely the registry's key,
-    /// it is the record's only discriminator BETWEEN ITS OWN PAGES, and it has had to stay
-    /// per-element for that reason alone. Measured on the product's own read: two pages of one key
-    /// sharing an id serve 1 of 2 correctly, and the page that loses is handed the FIRST page's
+    /// it is the record's only discriminator BETWEEN ITS OWN BLOCKS, and it has had to stay
+    /// per-element for that reason alone. Measured on the product's own read: two blocks of one key
+    /// sharing an id serve 1 of 2 correctly, and the block that loses is handed the FIRST block's
     /// BYTES rather than answering missing.
     ///
-    /// The component and not the page's ordinal, on four grounds that are measured elsewhere and
+    /// The element name and not the block's ordinal, on four grounds that are measured elsewhere and
     /// cited rather than re-derived here. `container_block_ordinal` derives the ordinal FROM this
-    /// component, so it is a lossy projection of the thing it would replace; #2008 measured that a
+    /// element name, so it is a lossy projection of the thing it would replace; #2008 measured that a
     /// delete frees an ordinal for the next insert to reuse ("correct for a position and would be
     /// silent corruption for an identity"); the ordinal is left at 0 past an object's 65,535th
-    /// element; and #1996 found the component is the ONLY copy of a member for an element the delta
+    /// element; and #1996 found the element name is the ONLY copy of a member for an element the delta
     /// fold delivers without a durable-map entry. The one fact this file adds: the hot write's
-    /// address is built with `block_id: None`, so on the very path this page exists to serve there
+    /// address is built with `block_id: None`, so on the very path this block exists to serve there
     /// is no ordinal on the address to read back.
     ///
-    /// `None` means the page IS its whole object -- a string, a control state -- which is what
-    /// `None` has always meant for `BlockIndex::component`. Skipped when absent, so a record for a
-    /// whole-object page is byte-identical to one written before this field existed.
+    /// `None` means the block IS its whole object -- a string, a control state -- which is what
+    /// `None` has always meant for `BlockIndex::element_name`. Skipped when absent, so a record for a
+    /// whole-object block is byte-identical to one written before this field existed.
     #[serde(
         rename = "k",
-        alias = "component",
         default,
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
     )]
-    pub component: Option<std::sync::Arc<str>>,
-    /// The page contents.
+    pub element_name: Option<std::sync::Arc<str>>,
+    /// The block contents.
     ///
     /// Carried beside the document when that is smaller, and encoded into it otherwise -- the same
-    /// choice every other payload gets. A page is the whole point of this record, so it is the
+    /// choice every other payload gets. A block is the whole point of this record, so it is the
     /// field where the difference between carrying bytes and encoding them shows up most.
     #[serde(with = "crate::bytes_serde")]
     pub bytes: Vec<u8>,
@@ -896,27 +978,12 @@ pub struct WriteAheadLogRecordMetadata {
     /// and saying so in every record costs more than the statement is worth.
     #[serde(
         rename = "v",
-        alias = "version",
         default = "current_write_ahead_log_format_version",
         skip_serializing_if = "is_current_write_ahead_log_format_version"
     )]
     pub version: u32,
-    #[serde(rename = "t", alias = "timestamp_ms")]
+    #[serde(rename = "t")]
     pub timestamp_ms: u64,
-    /// Per-item description of the write.
-    ///
-    /// Every field is derived from the command in the same record, so this is a convenience
-    /// rather than a source of truth -- see [`WriteAheadLogItemMetadata::from_command`], which
-    /// reconstructs it. New records leave it empty and skip it entirely rather than spend 147
-    /// bytes per write on data the record already contains; records written before that still
-    /// carry theirs and still load.
-    #[serde(
-        rename = "i",
-        alias = "items",
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub items: Vec<WriteAheadLogItemMetadata>,
     // Atomic-batch framing (all three set together, or all absent for a standalone write). A
     // batch of N commands is written as N contiguously-sequenced records sharing one `batch_id`,
     // buffered and made durable by a SINGLE barrier after the last record. `batch_index` is
@@ -933,119 +1000,16 @@ pub struct WriteAheadLogRecordMetadata {
 }
 
 impl WriteAheadLogRecordMetadata {
-    /// Metadata for a record carrying one command, without the per-item description.
-    ///
-    /// That description is derived entirely from the command this record already carries, and
-    /// read by nothing, so writing it costs 147 fsynced bytes per record to say what the record
-    /// says twice. `WriteAheadLogItemMetadata::from_command` reconstructs it for any caller that
-    /// wants it, and `single_command_with_items` writes it for one that cannot.
-    pub fn single_command(command: &Command) -> Self {
-        Self::for_command(command, false)
-    }
-
-    /// The same, carrying the per-item description, for a consumer that reads records directly
-    /// and has not moved to deriving it.
-    ///
-    /// `TS_WAL_ITEM_METADATA` used to select this for every writer in the process. Nothing set
-    /// it, and the cost it added was per write, so restoring the description is a call rather
-    /// than an export -- made by whoever knows the consumer that needs it.
-    pub fn single_command_with_items(command: &Command) -> Self {
-        Self::for_command(command, true)
-    }
-
-    fn for_command(command: &Command, with_items: bool) -> Self {
+    /// Metadata for a record carrying one command.
+    pub fn single_command(_command: &Command) -> Self {
         Self {
             version: WRITE_AHEAD_LOG_FORMAT_VERSION,
             timestamp_ms: current_time_ms(),
-            items: if with_items {
-                vec![WriteAheadLogItemMetadata::from_command(command)]
-            } else {
-                Vec::new()
-            },
             batch_id: None,
             batch_size: None,
             batch_index: None,
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WriteAheadLogItemMetadata {
-    pub item_kind: WriteAheadLogItemKind,
-    pub model: WriteAheadLogModel,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub object_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "slot_id")]
-    pub bucket_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub object_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub block_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl_ms: Option<u64>,
-    #[serde(default)]
-    pub deleted: bool,
-    #[serde(default)]
-    pub meta_log: bool,
-    #[serde(default)]
-    pub block_log: bool,
-}
-
-impl WriteAheadLogItemMetadata {
-    pub fn from_command(command: &Command) -> Self {
-        let object_key = command_object_key(command);
-        let bucket_id = object_key.as_deref().map(command_bucket_id);
-        let item_kind = command_item_kind(command);
-        Self {
-            item_kind,
-            model: command_model(command),
-            object_key,
-            bucket_id,
-            object_id: None,
-            block_id: None,
-            ttl_ms: command_ttl_ms(command),
-            deleted: matches!(
-                command,
-                Command::CommonDelete { .. }
-                    | Command::StringDelete { .. }
-                    | Command::HashDelete { .. }
-                    | Command::SetRemove { .. }
-                    | Command::FeatureDelete { .. }
-            ),
-            meta_log: matches!(
-                command,
-                Command::CommonExpire { .. } | Command::CommonTtl { .. }
-            ),
-            block_log: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum WriteAheadLogItemKind {
-    Kv,
-    Block,
-    Ttl,
-    DeleteObject,
-    Query,
-    Admin,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum WriteAheadLogModel {
-    Common,
-    String,
-    Hash,
-    Set,
-    Feature,
-    Sequence,
-    ControlState,
-    Context,
-    Admin,
-    Unknown,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1147,6 +1111,18 @@ pub struct WriteAheadLogGcReport {
     /// What those pieces held.
     #[serde(default)]
     pub dropped_segment_bytes: u64,
+    /// The pass did nothing because the piece it planned against was rolled, a reader appeared
+    /// that needs a record it would have dropped, or another pass for the shard was in flight.
+    /// The next pass starts again.
+    #[serde(default)]
+    pub skipped_raced: bool,
+    /// Whole-log scans the pass made under the append mutex. Zero when the append path's cache
+    /// vouched for the piece, which is every pass after the first of a process lifetime.
+    #[serde(default)]
+    pub full_scans_under_mutex: u32,
+    /// Bytes copied under the append mutex: only what was appended while the pass ran.
+    #[serde(default)]
+    pub bytes_copied_under_mutex: u64,
 }
 
 /// Evidence that the durable served index for a shard already reflects every WAL record at or
@@ -1214,6 +1190,7 @@ pub struct WriteAheadLogFlushReport {
     pub path: PathBuf,
     pub last_sequence: u64,
     pub persistent_bytes: u64,
+    /// The reported boundary is durable, including when an earlier barrier covered it.
     pub synced: bool,
 }
 
@@ -1243,20 +1220,161 @@ pub struct WriteAheadLogInfo {
 
 pub const WRITE_AHEAD_LOG_FORMAT_VERSION: u32 = 1;
 
+#[cfg(test)]
+#[path = "wal_commit_generation_tests.rs"]
+mod group_commit_generation_tests;
+
+#[cfg(test)]
+#[path = "wal_group_write_tests.rs"]
+mod group_write_tests;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_GROUP_COMMIT_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The local write-ahead log of one data directory.
+///
+/// A log directory has ONE writer process. A store takes the shard's lock file exclusively, without
+/// waiting, at its first append to that shard and keeps it until the store (and its clones) drop; a
+/// second store appending to the same shard, in this process or another, gets
+/// [`WAL_DIRECTORY_OWNED_BY_ANOTHER_PROCESS`]. Reading is not writing and needs no lock. Deleting
+/// the lock file out from under a running store violates the contract and is not defended against.
 #[derive(Debug, Clone)]
 pub struct LocalWriteAheadLogStore {
-    inner: Arc<Mutex<WriteAheadLogInner>>,
-    // Group-commit coordinator: serializes WAL fsyncs so many concurrent writers
-    // share one durability barrier. Always consulted -- `group_commit_configured` returns true,
-    // and `TS_GROUP_COMMIT`, which this comment used to name as its condition, is read by
-    // nothing.
-    // Writers append their bytes under the `inner` lock, RELEASE it, then coalesce
-    // their fsync here -- so a burst of concurrent writes amortizes onto ~1 fsync.
-    sync_coord: Arc<Mutex<HashMap<ShardId, GroupCommitState>>>,
+    inner: Arc<WriterDirectory>,
+    // The directory publishes stable owners only. It never protects payload work.
     /// Whether an append resolves its sequence from the warm cache. Read on the append path and
     /// on every execute, so it is an atomic beside the lock rather than a field inside it -- the
     /// engine asks without taking the log's lock.
     flat_append: Arc<AtomicBool>,
+    /// Whether this store's 2 ms loop flusher thread has been started (see `ensure_flusher`).
+    flusher_started: Arc<AtomicBool>,
+}
+
+/// Identifies one log owner without extending its files' lifetime through a derived cache.
+#[derive(Debug, Clone)]
+pub(crate) struct WriteAheadLogIdentity {
+    inner: std::sync::Weak<WriterDirectory>,
+}
+
+/// Keeps an in-flight snapshot's records readable without retaining the log owner.
+#[derive(Debug)]
+pub(crate) struct WriteAheadLogReadLease {
+    identity: WriteAheadLogIdentity,
+    coordinator: std::sync::Weak<GroupCommitCoordinator>,
+    slot: usize,
+    sequence: u64,
+}
+
+#[derive(Debug, Default)]
+struct ReadRetentions {
+    slots: Vec<Option<u64>>,
+    collecting: bool,
+    registrations: registration_records::RegistrationRecords,
+}
+
+impl ReadRetentions {
+    fn floor(&self) -> Option<u64> {
+        self.slots.iter().copied().flatten().min()
+    }
+}
+
+impl WriteAheadLogReadLease {
+    pub(crate) fn same_log(&self, store: &LocalWriteAheadLogStore) -> bool {
+        self.identity.same_log(store)
+    }
+
+    pub(crate) fn retain_earlier(&mut self, sequence: u64) {
+        if sequence >= self.sequence {
+            return;
+        }
+        if let Some(owner) = self.coordinator.upgrade() {
+            let mut retention = owner.read_retention.lock().expect("read retention lock poisoned");
+            debug_assert_eq!(retention.slots[self.slot], Some(self.sequence));
+            retention.slots[self.slot] = Some(sequence);
+            self.sequence = sequence;
+        }
+    }
+}
+
+impl Drop for WriteAheadLogReadLease {
+    fn drop(&mut self) {
+        if let Some(owner) = self.coordinator.upgrade() {
+            if let Ok(mut retention) = owner.read_retention.lock() {
+                debug_assert_eq!(retention.slots[self.slot], Some(self.sequence));
+                retention.slots[self.slot] = None;
+            };
+        }
+    }
+}
+
+fn retained_block_floor(
+    inner: &WriteAheadLogInner,
+    readers: Option<&GroupCommitCoordinator>,
+    shard: ShardId,
+) -> Option<u64> {
+    let lease_floor = readers.and_then(|coordinator| {
+        coordinator.read_retention.lock().expect("read retention lock poisoned")
+            .floor()
+    });
+    inner.block_retention_floor_by_shard.get(&shard).copied().into_iter()
+        .chain(lease_floor).min()
+}
+
+#[cfg(test)]
+#[path = "wal/read_retention_tests.rs"]
+mod read_retention_tests;
+
+#[cfg(test)]
+#[path = "wal/gc_hold_tests.rs"]
+mod gc_hold_tests;
+
+#[cfg(test)]
+#[path = "wal/append_lock_tests.rs"]
+mod append_lock_tests;
+
+#[cfg(test)]
+#[path = "wal/shard_writer_tests.rs"]
+mod shard_writer_tests;
+
+#[cfg(test)]
+#[path = "wal/ready_writer_tests.rs"]
+mod ready_writer_tests;
+
+#[cfg(test)]
+thread_local! {
+    static SHARD_WRITER_PHASE: std::cell::RefCell<Option<(&'static str, Box<dyn FnOnce()>)>> = const { std::cell::RefCell::new(None) };
+    static READY_AFTER_TAKE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static READY_BEFORE_IDLE_SKIP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn shard_writer_phase(phase: &'static str, shard: ShardId) {
+    SHARD_WRITER_PHASE.with(|slot| {
+        let hook = {
+            let mut slot = slot.borrow_mut();
+            if shard == 1 && slot.as_ref().is_some_and(|(expected, _)| *expected == phase) {
+                slot.take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = hook { hook(); }
+    });
+}
+
+#[path = "wal/registration_records.rs"]
+mod registration_records;
+
+impl WriteAheadLogIdentity {
+    pub(crate) fn same_log(&self, store: &LocalWriteAheadLogStore) -> bool {
+        std::ptr::eq(self.inner.as_ptr(), Arc::as_ptr(&store.inner))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_live(&self) -> bool { self.inner.strong_count() > 0 }
 }
 
 #[derive(Debug, Default)]
@@ -1268,6 +1386,44 @@ struct GroupCommitState {
     // process lifetime. Appends only grow the file (inode), never the directory,
     // so the per-append dir fsync is redundant after the first.
     dir_synced: bool,
+    // A barrier caller queued behind the previous owner. The next uncovered owner opens the
+    // adaptive batch window, giving that observed concurrency a chance to share one fsync.
+    contention_seen: bool,
+    // The thread that most recently requested durability for this shard. Alternating callers are
+    // a concurrent workload even when state-lock scheduling staggers their barrier arrivals.
+    last_caller: Option<std::thread::ThreadId>,
+    // Keep the adaptive window warm briefly after contention. Without this, a growing-object
+    // workload can alternate writers through the state lock yet arrive at the barrier one at a
+    // time, forgetting the concurrency between every pair of calls.
+    adaptive_until: Option<std::time::Instant>,
+    // A write+sync is in flight for this shard (set while one write is running).
+    inflight: bool,
+}
+
+#[derive(Debug, Default)]
+struct GroupCommitCoordinator {
+    // Serializes staged buffered appends for this stream without blocking durability or retention.
+    buffered_append: Mutex<()>,
+    state: Mutex<GroupCommitState>,
+    // No barrier or append-lock wait under this mutex. The active rename
+    // holds it only while publishing the new file name.
+    read_retention: Mutex<ReadRetentions>,
+    pending: AtomicUsize,
+    // Commit waiters sleep here until `durable_seq` covers them (the commit waiters).
+    wake: std::sync::Condvar,
+    // Test hook: the adaptive window in microseconds for THIS coordinator, 0 = use the setting.
+    // Per coordinator, not global, because the writers it coalesces run on other threads and the
+    // tests run in parallel.
+    #[cfg(test)]
+    adaptive_delay_us_for_test: std::sync::atomic::AtomicU64,
+}
+
+struct PendingGroupCommit<'a>(&'a AtomicUsize);
+
+impl Drop for PendingGroupCommit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
 }
 
 pub type WalError = WriteAheadLogError;
@@ -1276,8 +1432,108 @@ pub type WalStats = WriteAheadLogStats;
 pub type WalGcReport = WriteAheadLogGcReport;
 pub type LocalWalStore = LocalWriteAheadLogStore;
 
+pub(crate) enum CarriedBlockRead {
+    Block(Vec<u8>),
+    Record(Vec<u8>),
+}
+
+#[derive(Debug)]
+struct WriterDirectory {
+    root: PathBuf,
+    scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
+    point_reads: Arc<point_reads::State>,
+    reader_budget: Arc<point_readers::Budget>,
+    writers: Mutex<BTreeMap<ShardId, Arc<ShardWriter>>>,
+    ready: Arc<Mutex<BTreeSet<ShardId>>>,
+    #[cfg(test)]
+    background_flush_disabled: AtomicBool,
+}
+
+#[derive(Debug)]
+struct ShardWriter {
+    inner: Mutex<WriteAheadLogInner>,
+    coordinator: Arc<GroupCommitCoordinator>,
+}
+
+impl ShardWriter {
+    fn new(
+        shard_id: ShardId,
+        root: &Path,
+        scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
+        ready: Arc<Mutex<BTreeSet<ShardId>>>,
+        point_reads: Arc<point_reads::State>,
+        reader_budget: Arc<point_readers::Budget>,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(WriteAheadLogInner {
+                shard_id,
+                ready,
+                root: root.to_path_buf(),
+                active_path_by_shard: HashMap::new(),
+                append_lock_by_shard: HashMap::new(),
+                encode_scratch: Vec::new(),
+                point_reads,
+                point_read_counts: Arc::default(),
+                point_readers: point_readers::Cache::with_budget(reader_budget),
+                scratch,
+                stats: WriteAheadLogStats::default(),
+                last_sequence_by_shard: HashMap::new(),
+                undumped_bytes_by_shard: HashMap::new(),
+                appended_bytes_by_shard: HashMap::new(),
+                byte_marks_by_shard: HashMap::new(),
+                undumped_objects_by_shard: HashMap::new(),
+                durable_active_bytes_by_shard: HashMap::new(),
+                block_last_record_by_shard: HashMap::new(),
+                block_mode_by_shard: HashMap::new(),
+                durable_sequence_by_shard: HashMap::new(),
+                verified_len_by_shard: HashMap::new(),
+                gc_epoch_by_shard: HashMap::new(),
+                block_retention_floor_by_shard: HashMap::new(),
+                manifest_floor_revision: 0,
+                base_by_shard: HashMap::new(),
+                prealloc_physical_by_shard: HashMap::new(),
+                dir_sync_owed_by_shard: HashSet::new(),
+                pending_by_shard: HashMap::new(),
+                pending_total: 0,
+                group_writes: 0,
+                group_records: 0,
+            }),
+            coordinator: Arc::default(),
+        }
+    }
+    /// Lock the log for anything that reads or rewrites its file.
+    ///
+    /// Group-commit writers leave their records in a memory buffer until the next barrier (see
+    /// [`PendingWrite`]). Every other operation -- a scan, a read at a log id, a roll, reclaim,
+    /// a legacy append -- assumes the file holds every record it has a sequence for, so each takes
+    /// the lock through here and the buffer is written first. A failure is logged and the bytes
+    /// stay buffered: the writers waiting on them fail at their own barrier, and the append paths
+    /// refuse to write past them.
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, WriteAheadLogInner> {
+        let mut inner = self.lock_inner_raw();
+        if inner.pending_total > 0 {
+            let shard_id = inner.shard_id;
+            if let Err(err) = flush_pending_locked(&mut inner, shard_id) {
+                tracing::error!(shard_id, error = %err, "WAL batch write failed");
+            }
+        }
+        inner
+    }
+
+    /// The lock without the flush: only for the group-commit append, the barrier that does its own
+    /// flush, and accessors that read nothing but in-memory counters.
+    fn lock_inner_raw(&self) -> std::sync::MutexGuard<'_, WriteAheadLogInner> {
+        self.inner.lock().expect("write-ahead log lock poisoned")
+    }
+
+
+}
 #[derive(Debug)]
 struct WriteAheadLogInner {
+    // Keyed fields retain the existing generation/rollback algorithms, but contain
+    // only this shard. No mutable payload state is reachable through the directory lock.
+    shard_id: ShardId,
+    ready: Arc<Mutex<BTreeSet<ShardId>>>,
     root: PathBuf,
     /// The active piece's path, built once per shard.
     ///
@@ -1303,6 +1559,9 @@ struct WriteAheadLogInner {
     /// whole record again every time -- four kilobytes an append at a four-kilobyte value. Kept
     /// here so its capacity survives; a steady workload stops allocating for it entirely.
     encode_scratch: Vec<u8>,
+    point_reads: Arc<point_reads::State>,
+    point_read_counts: Arc<point_reads::Counts>,
+    point_readers: point_readers::Cache,
     // Set only by Default: the store owns its minted scratch directory, and the last
     // clone's drop removes it. Never set for a caller-supplied root.
     scratch: Option<std::sync::Arc<crate::scratch::ScratchDirGuard>>,
@@ -1316,6 +1575,15 @@ struct WriteAheadLogInner {
     /// saturates to zero, so the threshold never fires again. Counting growth is immune to that,
     /// and growth is what the threshold is about.
     undumped_bytes_by_shard: HashMap<ShardId, u64>,
+    /// Every byte appended for each shard since this process opened it. Never reset.
+    ///
+    /// `undumped_bytes_by_shard` is zeroed by ANY dump, including one capped at a few hundred
+    /// buckets that leaves most of the dirty set undumped. This is the quantity a byte figure
+    /// RELATIVE TO A SEQUENCE is read from, so the gate can ask how much log sits above the oldest
+    /// write nobody has dumped, which a capped dump does not move.
+    appended_bytes_by_shard: HashMap<ShardId, u64>,
+    /// `(sequence, appended bytes through that record)`, one mark per `BYTE_MARK_STRIDE` bytes.
+    byte_marks_by_shard: HashMap<ShardId, std::collections::VecDeque<(u64, u64)>>,
     /// OBJECT MUTATIONS in the undumped log suffix, beside the bytes above.
     ///
     /// Neither quantity the dump budget compares today survives a change in how the writer groups
@@ -1334,10 +1602,8 @@ struct WriteAheadLogInner {
     /// Per shard: how far the ACTIVE segment has actually been made durable, and the highest
     /// sequence covered by that barrier.
     ///
-    /// `stats` is one struct for the whole store, so its `persistent_bytes` and
-    /// `last_flushed_sequence` describe whichever shard synced most recently -- reporting them
-    /// for a specific shard attributes another shard's barrier to this one. Durability is a
-    /// property of a log, so it is tracked per log.
+    /// Durability belongs to this writer's active generation, independently of its
+    /// accumulated counters and of every other shard's barriers.
     durable_active_bytes_by_shard: HashMap<ShardId, u64>,
     durable_sequence_by_shard: HashMap<ShardId, u64>,
     /// Per shard, for the block footer: the offset and sequence of the last record that
@@ -1357,12 +1623,17 @@ struct WriteAheadLogInner {
     // skipped. Any mismatch (external append, or first touch this process lifetime) falls back to
     // the full scan. Only consulted when `flat_append()`; harmless to maintain when off.
     verified_len_by_shard: HashMap<ShardId, u64>,
+    /// Bumped each time a roll replaces a shard's active piece. A reclaim pass that copied from the
+    /// piece it saw when it planned refuses to swap if this moved.
+    gc_epoch_by_shard: HashMap<ShardId, u64>,
     // Lowest sequence whose record may still hold the only copy of a block's bytes -- the dump
     // watermark. A block written into the WAL is addressed by the byte offset of its record and
     // has no copy in a slab until it is dumped, so reclaiming that record destroys the block.
     // GC clamps its retain floor to this. Absent = no shard has WAL-resident blocks, and GC is
     // unconstrained, which is the behaviour when nothing registers a floor.
     block_retention_floor_by_shard: HashMap<ShardId, u64>,
+    /// Invalidates floor refreshes captured before a candidate manifest was adopted.
+    manifest_floor_revision: u64,
     // Cached (reclaim base, header length) per shard so turning a record's physical offset into
     // the log id that survives reclaim costs no file read on the write path. Filled on first use
     // and refreshed by reclaim -- the only thing that moves the base.
@@ -1378,36 +1649,202 @@ struct WriteAheadLogInner {
     // with it. The roll does not pay for that barrier itself: it records the debt here and the next
     // durable barrier, which was going to run anyway, settles it.
     dir_sync_owed_by_shard: HashSet<ShardId>,
+    /// Framed records appended by group-commit writers that have not been written to the file
+    /// yet, per shard. See [`PendingWrite`].
+    pending_by_shard: HashMap<ShardId, PendingWrite>,
+    /// Buffered bytes owned by this writer, so an idle flusher check is one load.
+    pending_total: usize,
+    /// Calls to `write(2)` made for buffered batches, and records they carried. Observability for
+    /// the tests and the A/B: `records / writes` is the batch size writers actually achieved.
+    group_writes: u64,
+    group_records: u64,
 }
 
+/// The log's write buffer for one shard: the bytes of records that have been sequenced and
+/// framed, and not yet written.
+///
+/// This is the in-memory half of a group commit. Writers append here under the log's lock --
+/// a copy, no system call -- and whichever writer next needs durability writes EVERYTHING
+/// buffered in one `write` and one `fdatasync`; the writers whose records that covered return
+/// together. While that write is in flight the next batch accumulates here, which is what makes
+/// the batch as large as the load is concurrent, with no timer on the commit path.
+///
+/// Invariant: `bytes` belong at file offset `start`, which is the shard's `verified_len` (the
+/// end of the records ON DISK) at the moment the first of them was buffered. Anything that reads
+/// or rewrites the file takes the lock through [`ShardWriter::lock_inner`], which
+/// flushes first, so no reader ever sees a log that is missing a record it has a sequence for.
+#[derive(Debug, Default)]
+struct PendingWrite {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+/// TS_WAL_GROUP_WRITE (default ON): buffer the records of concurrent synchronous writers and
+/// write them as one batch. Off restores one write per record.
+fn wal_group_write_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = GROUP_WRITE_OVERRIDE.with(|value| value.get()) {
+        return forced;
+    }
+    crate::engine::env_flag_default_on("TS_WAL_GROUP_WRITE")
+}
+
+/// TS_WAL_GROUP_FLUSH_BYTES: buffered bytes at which an appender writes the batch itself instead
+/// of leaving it for the next commit. 512 KiB, the size at which a full batch is
+/// written without waiting for the timer.
+fn wal_group_flush_bytes() -> usize {
+    std::env::var("TS_WAL_GROUP_FLUSH_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|bytes: &usize| *bytes > 0)
+        .unwrap_or(512 * 1024)
+}
+
+/// TS_WAL_GROUP_LOOP_INTERVAL_MS (default 2): the loop flusher's tick.
+fn wal_group_loop_interval() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let forced = LOOP_INTERVAL_MS_OVERRIDE.load(AtomicOrdering::SeqCst);
+        if forced > 0 {
+            return std::time::Duration::from_millis(forced);
+        }
+    }
+    let ms = std::env::var("TS_WAL_GROUP_LOOP_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(2);
+    std::time::Duration::from_millis(ms)
+}
+
+#[cfg(test)]
+thread_local! {
+    static GROUP_WRITE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SELECTED_FLUSH_TAIL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SELECTED_FLUSH_BEFORE_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_GROUP_COMMIT_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: forces the loop flusher's tick (ms); tests that inject write failures park the
+/// flusher so only the barrier under test retries.
+#[cfg(test)]
+pub(crate) static LOOP_INTERVAL_MS_OVERRIDE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Test hook: when `>= 0`, the next batch write stops after that many bytes and fails, the way a
+/// process killed or a disk failing part-way through a `write` leaves the file. Shared across
+/// threads because the write runs on whichever writer led the batch.
+#[cfg(test)]
+pub(crate) static TORN_BATCH_WRITE_BYTES: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(-1);
+
+#[cfg(test)]
+static TORN_BATCH_OWNER: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
+
+/// Arms (limit >= 0) or clears (limit < 0) the torn-write fault for the CALLING thread only.
+#[cfg(test)]
+pub(crate) fn set_torn_batch_write(limit: i64) {
+    *TORN_BATCH_OWNER.lock().unwrap_or_else(|p| p.into_inner()) =
+        if limit >= 0 { Some(std::thread::current().id()) } else { None };
+    TORN_BATCH_WRITE_BYTES.store(limit, AtomicOrdering::SeqCst);
+}
+
+#[cfg(test)]
+fn torn_batch_owner_is_current_thread() -> bool {
+    *TORN_BATCH_OWNER.lock().unwrap_or_else(|p| p.into_inner()) == Some(std::thread::current().id())
+}
+
+
 impl LocalWriteAheadLogStore {
+    fn shard_writer(&self, shard_id: ShardId) -> Arc<ShardWriter> {
+        if let Some(writer) = self.inner.writers.lock().expect("WAL directory poisoned")
+            .get(&shard_id).cloned() {
+            return writer;
+        }
+        // Construction is memory-only, but keep even allocation outside the directory.
+        // A racing loser has no files, pending bytes, or threads to dispose of.
+        let candidate = Arc::new(ShardWriter::new(
+            shard_id, &self.inner.root, self.inner.scratch.clone(), self.inner.ready.clone(),
+            self.inner.point_reads.clone(), self.inner.reader_budget.clone(),
+        ));
+        let winner = {
+            let mut writers = self.inner.writers.lock().expect("WAL directory poisoned");
+            writers.entry(shard_id).or_insert_with(|| candidate.clone()).clone()
+        };
+        // Drop a racing candidate only after the directory guard has gone away.
+        drop(candidate);
+        winner
+    }
+
+    fn existing_shard_writer(&self, shard_id: ShardId) -> Option<Arc<ShardWriter>> {
+        self.inner.writers.lock().expect("WAL directory poisoned").get(&shard_id).cloned()
+    }
+
+    fn writers(&self) -> Vec<(ShardId, Arc<ShardWriter>)> {
+        self.inner.writers.lock().expect("WAL directory poisoned")
+            .iter().map(|(id, writer)| (*id, writer.clone())).collect()
+    }
+
+    // Called only after dropping the requesting writer guard. Traverse a captured
+    // key range in bounded chunks; no prefix can hide a later idle descriptor.
+    fn evict_idle_reader_for_open(&self, requesting_shard: ShardId) -> bool {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let end = match self.inner.writers.try_lock() {
+            Ok(writers) => writers.keys().next_back().copied(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("WAL directory poisoned"),
+        };
+        let Some(end) = end else { return false; };
+        let mut cursor = None;
+        loop {
+            let start = cursor.map_or(Unbounded, Excluded);
+            let peers: Vec<_> = match self.inner.writers.try_lock() {
+                Ok(writers) => writers.range((start, Included(end))).take(32)
+                    .map(|(shard, writer)| (*shard, writer.clone())).collect(),
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("WAL directory poisoned"),
+            };
+            let Some((last, _)) = peers.last() else { return false; };
+            cursor = Some(*last);
+            for (shard, peer) in peers {
+                if shard == requesting_shard { continue; }
+                match peer.inner.try_lock() {
+                    Ok(mut inner) => {
+                        if inner.point_readers.retire_oldest() { return true; }
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => (),
+                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("write-ahead log lock poisoned"),
+                };
+            }
+            if cursor == Some(end) { return false; }
+        }
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let _ = fs::create_dir_all(&root);
         Self {
-            inner: Arc::new(Mutex::new(WriteAheadLogInner {
+            inner: Arc::new(WriterDirectory {
                 root,
-                active_path_by_shard: HashMap::new(),
-                append_lock_by_shard: HashMap::new(),
-                encode_scratch: Vec::new(),
                 scratch: None,
-                stats: WriteAheadLogStats::default(),
-                last_sequence_by_shard: HashMap::new(),
-                undumped_bytes_by_shard: HashMap::new(),
-                undumped_objects_by_shard: HashMap::new(),
-                durable_active_bytes_by_shard: HashMap::new(),
-                block_last_record_by_shard: HashMap::new(),
-                block_mode_by_shard: HashMap::new(),
-                durable_sequence_by_shard: HashMap::new(),
-                verified_len_by_shard: HashMap::new(),
-                block_retention_floor_by_shard: HashMap::new(),
-                base_by_shard: HashMap::new(),
-                prealloc_physical_by_shard: HashMap::new(),
-                dir_sync_owed_by_shard: HashSet::new(),
-            })),
-            sync_coord: Arc::new(Mutex::new(HashMap::new())),
+                point_reads: Arc::default(),
+                reader_budget: Arc::default(),
+                writers: Mutex::new(BTreeMap::new()),
+                ready: Arc::default(),
+                #[cfg(test)]
+                background_flush_disabled: AtomicBool::new(false),
+            }),
             flat_append: Arc::new(AtomicBool::new(true)),
+            flusher_started: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Isolate this fixture's foreground WAL counters before its first append.
+    #[cfg(test)]
+    pub(crate) fn disable_background_flush_for_test(&self) {
+        assert!(!self.flusher_started.load(AtomicOrdering::Acquire));
+        self.inner.background_flush_disabled.store(true, AtomicOrdering::Relaxed);
     }
 
     /// Whether an append resolves its sequence from the warm in-process cache.
@@ -1469,10 +1906,10 @@ impl LocalWriteAheadLogStore {
         self.append_with_sync_inner(shard_id, command, sync, Vec::new(), Vec::new())
     }
 
-    /// Append, carrying pages this write produced, and report the log id it landed at.
+    /// Append, carrying blocks this write produced, and report the log id it landed at.
     ///
-    /// The pages travel in the same record as the command, so one durability barrier covers
-    /// both and a read that finds the record finds the page with it.
+    /// The blocks travel in the same record as the command, so one durability barrier covers
+    /// both and a read that finds the record finds the block with it.
     pub fn append_with_sync_staged(
         &self,
         shard_id: ShardId,
@@ -1514,6 +1951,7 @@ impl LocalWriteAheadLogStore {
         staged_blocks: Vec<StagedBlock>,
         outcomes: Vec<WalOutcomeItem>,
     ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
         // The durable barrier is deferred out of the append critical section (below), so the
         // byte-append records with sync=false and the fsync is coalesced across concurrent
         // writers. Every acked write is still durable before its ack returns; only the fsync is
@@ -1523,7 +1961,7 @@ impl LocalWriteAheadLogStore {
         let next_sequence;
         let log_id;
         {
-            let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+            let mut inner = writer.lock_inner();
             // Acquiring the append lock creates the directory the first time it opens the lock
             // file; doing it again on every append was a syscall to learn something unchanged.
             let _append_lock = WalAppendLock::acquire(&mut inner, shard_id)?;
@@ -1582,7 +2020,7 @@ impl LocalWriteAheadLogStore {
             // duration is the natural batching window).
         }
         if group {
-            self.group_commit_sync(shard_id, next_sequence)?;
+            self.group_commit_sync_owned(&writer, shard_id, next_sequence)?;
         }
         Ok((record, log_id))
     }
@@ -1598,7 +2036,7 @@ impl LocalWriteAheadLogStore {
     /// Append without the durable barrier, carrying what the write recorded.
     ///
     /// Outcomes were kept off this path on the assumption that anything a record must CARRY forces
-    /// the staged branch. That is true of staged pages, whose addresses are back-patched once the
+    /// the staged branch. That is true of staged blocks, whose addresses are back-patched once the
     /// log id exists. It is not true of outcomes: their addresses are already resolved by the time
     /// they are staged, so they travel in the record like any other field -- and keeping them out
     /// cost every write its place in the group-commit queue for no durability reason.
@@ -1609,7 +2047,151 @@ impl LocalWriteAheadLogStore {
         outcomes: Vec<WalOutcomeItem>,
         staged_blocks: Vec<StagedBlock>,
     ) -> Result<WriteAheadLogRecord, WriteAheadLogError> {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        self.append_for_group_commit_with_location(shard_id, command, outcomes, staged_blocks)
+            .map(|(record, _)| record)
+    }
+
+    /// `(write calls, records)` made for buffered batches so far. Their ratio is the batch size.
+    pub fn group_write_counts(&self) -> (u64, u64) {
+        self.writers().into_iter().fold((0, 0), |(writes, records), (_, writer)| {
+            let inner = writer.lock_inner_raw();
+            (writes + inner.group_writes, records + inner.group_records)
+        })
+    }
+
+    pub(crate) fn append_for_group_commit_with_location(
+        &self,
+        shard_id: ShardId,
+        command: Command,
+        outcomes: Vec<WalOutcomeItem>,
+        staged_blocks: Vec<StagedBlock>,
+    ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
+        if !wal_group_write_enabled() {
+            return self.append_for_group_commit_unbuffered(shard_id, command, outcomes, staged_blocks);
+        }
+        let writer = self.shard_writer(shard_id);
+        let coordinator = writer.coordinator.clone();
+        let append = coordinator.buffered_append.lock().expect("WAL buffered append poisoned");
+        let mut rec = WriteAheadLogRecord {
+            shard_id,
+            sequence: 0,
+            metadata: Some(WriteAheadLogRecordMetadata::single_command(&command)),
+            command: record_command(command, &outcomes, !staged_blocks.is_empty()),
+            staged_blocks,
+            outcomes,
+        };
+        let mut inner = writer.lock_inner_raw();
+        let mut frame = std::mem::take(&mut inner.encode_scratch);
+        let warm = buffered_append_position(&inner, shard_id);
+        let mut encoded = false;
+        let mut _append_lock = None;
+        if let Some((last, generation)) = warm {
+            rec.sequence = last.saturating_add(1);
+            drop(inner);
+            #[cfg(test)]
+            BEFORE_WARM_WAL_FRAME.with(|slot| {
+                if let Some(wait) = slot.borrow_mut().take() {
+                    wait();
+                }
+            });
+            #[cfg(test)]
+            shard_writer_phase("encode", shard_id);
+            let result = encode_buffered_record(&rec, &mut frame);
+            inner = writer.lock_inner_raw();
+            if let Err(error) = result {
+                recycle_encode_scratch(&mut inner, frame);
+                return Err(error);
+            }
+            // A barrier may have drained the old pending bytes. The logical append
+            // still follows the same sequence if no writer or replacement advanced it.
+            encoded = inner.append_lock_by_shard.contains_key(&shard_id)
+                && inner.verified_len_by_shard.contains_key(&shard_id)
+                && inner.last_sequence_by_shard.get(&shard_id).copied() == Some(last)
+                && inner.gc_epoch_by_shard.get(&shard_id).copied() == generation;
+        }
+        if !encoded {
+            // Cold or invalidated capture. Reconcile using the existing owner path while
+            // serializing publication with other writers that do not use this scratch.
+            let last = match buffered_append_position(&inner, shard_id) {
+                Some((last, _)) => last,
+                None => {
+                    _append_lock = Some(WalAppendLock::acquire(&mut inner, shard_id)?);
+                    let known_len = ensure_active_wal_segment_len(&mut inner, shard_id)?;
+                    let (last, _) = resolve_last_sequence_for_append_known(
+                        &mut inner, shard_id, self.flat_append(), known_len,
+                    )?;
+                    inner.last_sequence_by_shard.insert(shard_id, last);
+                    #[cfg(all(test, unix))]
+                    AFTER_COLD_WAL_RECONCILE.with(|slot| {
+                        if let Some(check) = slot.borrow_mut().take() {
+                            check();
+                        }
+                    });
+                    last
+                }
+            };
+            rec.sequence = last.saturating_add(1);
+            #[cfg(test)]
+            shard_writer_phase("encode", shard_id);
+            if let Err(error) = encode_buffered_record(&rec, &mut frame) {
+                recycle_encode_scratch(&mut inner, frame);
+                return Err(error);
+            }
+        }
+        let seq = rec.sequence;
+        let buffered = buffer_record_locked(&mut inner, &rec, &frame);
+        recycle_encode_scratch(&mut inner, frame);
+        drop(append);
+        let offset = match buffered? {
+            Some(offset) => offset,
+            None => {
+                // The record crosses a block boundary, where a footer has to be written at a
+                // computed offset: rare (once per block), so it takes the unbuffered path
+                // after what is already buffered has been written.
+                flush_pending_locked(&mut inner, shard_id)?;
+                let report = append_record_locked(&mut inner, &rec, false, None)?;
+                inner.verified_len_by_shard.insert(shard_id, report.persistent_bytes);
+                report.offset
+            }
+        };
+        inner.stats.last_sequence = seq;
+        inner.last_sequence_by_shard.insert(shard_id, seq);
+        let (base, header_len) = cached_wal_base(&mut inner, shard_id)?;
+        let log_id = base.saturating_add(offset.saturating_sub(header_len));
+        // Size trigger: a batch that has grown past the threshold is written by the appender that
+        // grew it. Roll trigger: a piece that this record filled is sealed, and sealing needs
+        // the bytes on disk. Both write only; the fdatasync stays with the barrier.
+        let buffered = inner
+            .pending_by_shard
+            .get(&shard_id)
+            .map_or(0, |pending| pending.bytes.len());
+        let logical_end = inner
+            .verified_len_by_shard
+            .get(&shard_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(buffered as u64);
+        let segment_bytes = wal_segment_bytes();
+        let roll_due = segment_bytes > 0 && logical_end.saturating_sub(header_len) >= segment_bytes;
+        if buffered >= wal_group_flush_bytes() || roll_due {
+            flush_pending_locked(&mut inner, shard_id)?;
+            if roll_due {
+                let end = inner.verified_len_by_shard.get(&shard_id).copied();
+                roll_wal_segment_if_due(&mut inner, shard_id, end)?;
+            }
+        }
+        Ok((rec, log_id))
+    }
+
+    fn append_for_group_commit_unbuffered(
+        &self,
+        shard_id: ShardId,
+        command: Command,
+        outcomes: Vec<WalOutcomeItem>,
+        staged_blocks: Vec<StagedBlock>,
+    ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner();
         // Acquiring the append lock creates the directory the first time it opens the lock
         // file; doing it again on every append was a syscall to learn something unchanged.
         let _append_lock = WalAppendLock::acquire(&mut inner, shard_id)?;
@@ -1642,6 +2224,8 @@ impl LocalWriteAheadLogStore {
         // record is not yet durable); the coalesced barrier advances it once it reaches disk.
         let report = append_record_locked(&mut inner, &rec, false, None)?;
         inner.stats.last_sequence = report.current_sequence;
+        let (base, header_len) = cached_wal_base(&mut inner, shard_id)?;
+        let log_id = base.saturating_add(report.offset.saturating_sub(header_len));
         // Roll after the record lands, as the single-record path does. This is only safe because
         // sealing a piece now fsyncs its contents: the barrier this record is waiting for opens
         // the piece being WRITTEN, which after a roll is the new one, so without that fsync the
@@ -1657,7 +2241,7 @@ impl LocalWriteAheadLogStore {
         }
         // `inner` + `_append_lock` drop here so a concurrent writer can append while this
         // writer's (later, lock-released) group-commit fsync is in flight.
-        Ok(rec)
+        Ok((rec, log_id))
     }
 
     /// Phase 2 of a two-phase durable commit: the coalesced durable barrier for a sequence
@@ -1707,7 +2291,19 @@ impl LocalWriteAheadLogStore {
         staged_blocks: Vec<StagedBlock>,
         sync: bool,
     ) -> Result<WriteAheadLogRecord, WriteAheadLogError> {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        self.append_batch_as_one_record_at(shard_id, outcomes, staged_blocks, sync)
+            .map(|(record, _)| record)
+    }
+
+    pub fn append_batch_as_one_record_at(
+        &self,
+        shard_id: ShardId,
+        outcomes: Vec<WalOutcomeItem>,
+        staged_blocks: Vec<StagedBlock>,
+        sync: bool,
+    ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner();
         let _append_lock = WalAppendLock::acquire(&mut inner, shard_id)?;
         // Start a piece if a crash left none, exactly as every other append entry point does.
         // Without it the record creates the file with no base header, so it reads as starting at
@@ -1739,6 +2335,8 @@ impl LocalWriteAheadLogStore {
         let report = append_record_locked(&mut inner, &record, sync, None)?;
         inner.stats.last_sequence = report.current_sequence;
         inner.last_sequence_by_shard.insert(shard_id, seq);
+        let (base, header_len) = cached_wal_base(&mut inner, shard_id)?;
+        let log_id = base.saturating_add(report.offset.saturating_sub(header_len));
         // Roll AFTER the record, never before it and never inside it. A batch written this way
         // IS one record -- that is the whole point of the path -- so there is no inside to roll
         // in: the frame is written by one call and a torn frame was never a record. Rolling
@@ -1760,7 +2358,7 @@ impl LocalWriteAheadLogStore {
                 .verified_len_by_shard
                 .insert(shard_id, report.persistent_bytes);
         }
-        Ok(record)
+        Ok((record, log_id))
     }
 
     pub fn append_batch_atomic(
@@ -1769,20 +2367,49 @@ impl LocalWriteAheadLogStore {
         commands: Vec<Command>,
         sync: bool,
     ) -> Result<Vec<WriteAheadLogRecord>, WriteAheadLogError> {
+        self.append_batch_atomic_carried(shard_id, commands, sync, Vec::new())
+            .map(|(records, _)| records)
+    }
+
+    pub(crate) fn append_batch_atomic_carried(
+        &self,
+        shard_id: ShardId,
+        commands: Vec<Command>,
+        sync: bool,
+        staged_blocks: Vec<StagedBlock>,
+    ) -> Result<(Vec<WriteAheadLogRecord>, Option<u64>), WriteAheadLogError> {
+        self.append_batch_atomic_recorded(shard_id, commands, sync, staged_blocks, Vec::new())
+    }
+
+    pub(crate) fn append_batch_atomic_recorded(
+        &self,
+        shard_id: ShardId,
+        commands: Vec<Command>,
+        sync: bool,
+        mut staged_blocks: Vec<StagedBlock>,
+        mut staged_outcomes: Vec<WalOutcomeItem>,
+    ) -> Result<(Vec<WriteAheadLogRecord>, Option<u64>), WriteAheadLogError> {
         if commands.len() <= 1 {
             let mut records = Vec::with_capacity(commands.len());
+            let mut carrier = None;
             if let Some(command) = commands.into_iter().next() {
-                records.push(self.append_with_sync(shard_id, command, sync)?);
+                let (record, log_id) = self.append_with_outcomes(
+                    shard_id, command, sync, staged_blocks, staged_outcomes,
+                )?;
+                records.push(record);
+                carrier = Some(log_id);
             }
-            return Ok(records);
+            return Ok((records, carrier));
         }
+        let writer = self.shard_writer(shard_id);
         let batch_id = next_batch_id();
         let batch_size = commands.len() as u32;
         let mut records = Vec::with_capacity(commands.len());
+        let mut carrier = None;
         let last_sequence;
         let mut batch_end: Option<u64> = None;
         {
-            let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+            let mut inner = writer.lock_inner();
             // Acquiring the append lock creates the directory the first time it opens the lock
             // file; doing it again on every append was a syscall to learn something unchanged.
             let _append_lock = WalAppendLock::acquire(&mut inner, shard_id)?;
@@ -1791,7 +2418,7 @@ impl LocalWriteAheadLogStore {
             // address the sealed pieces already own. The single-record path has always done this;
             // the batch path did not, and nothing about a batch makes it safe to skip.
             ensure_active_wal_segment(&mut inner, shard_id)?;
-            let (disk_last_sequence, _) = last_wal_sequence_at(&inner.root, shard_id)?;
+            let (disk_last_sequence, _) = reconcile_owned_wal_tail(&mut inner, shard_id)?;
             let cached_last_sequence = inner
                 .last_sequence_by_shard
                 .get(&shard_id)
@@ -1829,10 +2456,17 @@ impl LocalWriteAheadLogStore {
                     shard_id,
                     sequence: seq,
                     metadata: Some(metadata),
-                    // No results on this path, so the operation is what replay has.
+                    // Commands remain present. The last record also captures the full
+                    // batch's outcomes so its carried frames have exact addresses.
                     command: Some(command),
-                    staged_blocks: Vec::new(),
-                    outcomes: Vec::new(),
+                    // The final record commits the entire batch. Carry derived blocks
+                    // there even when replay uses commands rather than outcomes.
+                    staged_blocks: if index + 1 == batch_size as usize {
+                        std::mem::take(&mut staged_blocks)
+                    } else { Vec::new() },
+                    outcomes: if index + 1 == batch_size as usize {
+                        std::mem::take(&mut staged_outcomes)
+                    } else { Vec::new() },
                 };
                 // Buffer every record (sync=false); the single durability barrier below covers
                 // the whole batch. append_record_locked keeps last_flushed_sequence honest -- it
@@ -1845,6 +2479,10 @@ impl LocalWriteAheadLogStore {
                     Some((&mut batch_file, &mut batch_physical)),
                 )?;
                 inner.stats.last_sequence = report.current_sequence;
+                if index + 1 == batch_size as usize {
+                    let (base, header_len) = cached_wal_base(&mut inner, shard_id)?;
+                    carrier = Some(base.saturating_add(report.offset.saturating_sub(header_len)));
+                }
                 batch_end = Some(report.persistent_bytes);
                 records.push(rec);
             }
@@ -1863,14 +2501,401 @@ impl LocalWriteAheadLogStore {
         if sync {
             // One coalesced fdatasync makes the entire buffered batch durable. Reusing the
             // group-commit barrier keeps the durable-watermark bookkeeping consistent.
-            self.group_commit_sync(shard_id, last_sequence)?;
+            self.group_commit_sync_owned(&writer, shard_id, last_sequence)?;
         }
-        Ok(records)
+        Ok((records, carrier))
+    }
+
+    /// The durable barrier, taking its batch window from configuration.
+    ///
+    /// # WHY THIS WRAPPER EXISTS, AND WHAT IT FIXED
+    ///
+    /// [`group_commit_delay`] documents itself as a deliberate widening of the
+    /// group-commit batch window, and is the documented meaning of `TS_WAL_COMMIT_DELAY_US` /
+    /// `[wal] commit_delay_us`. UNTIL THIS WRAPPER EXISTED IT WIDENED NOTHING ON THIS PATH.
+    /// Renaming the function and building `--all-targets` produced ZERO diagnostics: nothing a
+    /// default build compiles called it. Its only caller in the tree was
+    /// the node-local matrixobject wiring, which was `#[cfg(feature = "matrixobject")]` -- a
+    /// non-default feature -- and even there it configured the SHARED STORE's group commit, not
+    /// this one. That wiring has since been retired. The knob was read by nothing on the path its own documentation names.
+    ///
+    /// The zero-diagnostic rename is not by itself evidence: it is byte-identical to a gate
+    /// that never compiled the call site. So the inverse control was run -- a planted type
+    /// error in that same bin file turns `--all-targets` red (`bin "server"`), proving the
+    /// gate does reach it and that the cfg attribute is what hides the call.
+    ///
+    /// The default is still zero, so nothing changes for anyone who has not set it.
+    fn group_commit_sync(
+        &self,
+        shard_id: ShardId,
+        required_sequence: u64,
+    ) -> Result<(), WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        self.group_commit_sync_owned(&writer, shard_id, required_sequence)
+    }
+
+    fn group_commit_sync_owned(
+        &self,
+        writer: &ShardWriter,
+        shard_id: ShardId,
+        required_sequence: u64,
+    ) -> Result<(), WriteAheadLogError> {
+        for attempt in 0..3 {
+            let result = if wal_group_write_enabled() {
+                self.stream_commit(writer, shard_id, required_sequence)
+            } else {
+                self.group_commit_sync_with_policy_owned(
+                    writer,
+                    shard_id,
+                    required_sequence,
+                    group_commit_delay(),
+                    adaptive_group_commit_delay(),
+                )
+            };
+            match result {
+                Err(error) if attempt < 2 && WalPieceChanged::matches(&error) => continue,
+                result => return result,
+            }
+        }
+        unreachable!("last WAL group sync attempt returns its result")
+    }
+
+    /// Group commit per shard: register as a waiter, try to start a write, and return when the
+    /// write covering this sequence has completed.
+    ///
+    /// A commit that finds NO write in flight starts one at once with everything buffered; a
+    /// commit that finds one in flight only waits. When a write completes, every waiter it covers
+    /// returns; what was buffered meanwhile waits for the next loop tick (2 ms) or for 512 KiB.
+    fn stream_commit(
+        &self,
+        writer: &ShardWriter,
+        shard_id: ShardId,
+        required_sequence: u64,
+    ) -> Result<(), WriteAheadLogError> {
+        let coordinator = writer.coordinator.clone();
+        {
+            let st = coordinator.state.lock().expect("wal shard sync coordinator poisoned");
+            if st.durable_seq >= required_sequence {
+                return Ok(());
+            }
+        }
+        // Registered for as long as this commit is waiting: `stream_try_append` reads the count to
+        // learn whether another writer is queued behind the write it is about to start.
+        coordinator.pending.fetch_add(1, AtomicOrdering::AcqRel);
+        let _pending = PendingGroupCommit(&coordinator.pending);
+        self.ensure_flusher();
+        self.stream_try_append_owned(writer, shard_id, required_sequence)?;
+        let mut st = coordinator.state.lock().expect("wal shard sync coordinator poisoned");
+        let mut self_ticks = 0u32;
+        while st.durable_seq < required_sequence {
+            let (guard, timeout) = coordinator
+                .wake
+                .wait_timeout(st, std::time::Duration::from_millis(20))
+                .expect("wal shard sync coordinator poisoned");
+            st = guard;
+            if timeout.timed_out() && st.durable_seq < required_sequence && !st.inflight {
+                // The loop flusher should have run long ago (2 ms); drive the write here rather
+                // than wait on a thread that is not there.
+                self_ticks += 1;
+                drop(st);
+                self.stream_try_append_owned(writer, shard_id, required_sequence)?;
+                st = coordinator.state.lock().expect("wal shard sync coordinator poisoned");
+                if self_ticks > 1000 {
+                    break;
+                }
+            }
+        }
+        if st.durable_seq < required_sequence {
+            return Err(WriteAheadLogError::Corruption(
+                "wal commit waiter gave up before its record was durable".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Return at once when a write is in flight; otherwise write and sync everything buffered as
+    /// one task, complete the waiters, and go again while a full batch (512 KiB) has piled up
+    /// behind it.
+    #[cfg(test)]
+    fn stream_try_append(
+        &self,
+        shard_id: ShardId,
+        required_sequence: u64,
+    ) -> Result<(), WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        self.stream_try_append_owned(&writer, shard_id, required_sequence)
+    }
+
+    fn stream_try_append_owned(
+        &self,
+        writer: &ShardWriter,
+        shard_id: ShardId,
+        required_sequence: u64,
+    ) -> Result<(), WriteAheadLogError> {
+        let coordinator = writer.coordinator.clone();
+        loop {
+            {
+                let mut st = coordinator.state.lock().expect("wal shard sync coordinator poisoned");
+                if st.inflight {
+                    return Ok(());
+                }
+                st.inflight = true;
+            }
+            let window = group_commit_delay();
+            if !window.is_zero() {
+                std::thread::sleep(window);
+            } else if self.stream_writers_are_concurrent(writer, shard_id, &coordinator) {
+                // The adaptive window. A commit that finds nobody else queued writes at once, as
+                // an isolated writer must; one that finds concurrent writers holds the write for
+                // `stream_adaptive_window` so the records those writers append meanwhile leave in
+                // the SAME write and share its sync. OFF by default: measured on the 32-client
+                // single-shard rig a 1 ms window cut syncs per set by a third and CPU per set by
+                // about 10%, and cost 9-22% of throughput and ~1 ms of median latency.
+                #[cfg(test)]
+                let forced = coordinator.adaptive_delay_us_for_test.load(AtomicOrdering::SeqCst);
+                #[cfg(not(test))]
+                let forced = 0u64;
+                let adaptive = if forced > 0 {
+                    std::time::Duration::from_micros(forced)
+                } else {
+                    stream_adaptive_window()
+                };
+                if !adaptive.is_zero() {
+                    std::thread::sleep(adaptive);
+                }
+            }
+            let outcome = self.stream_write_and_sync(writer, shard_id, &coordinator, required_sequence);
+            let again;
+            {
+                let mut st = coordinator.state.lock().expect("wal shard sync coordinator poisoned");
+                st.inflight = false;
+                coordinator.wake.notify_all();
+                again = outcome.is_ok() && {
+                    let inner = writer.lock_inner_raw();
+                    inner
+                        .pending_by_shard
+                        .get(&shard_id)
+                        .is_some_and(|p| p.bytes.len() >= wal_group_flush_bytes())
+                };
+            }
+            outcome?;
+            if !again {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Whether a second writer is already in sight of this shard's log: another commit waiting
+    /// on the coordinator, or more than one appended record not yet durable. Either one means the
+    /// write about to start can carry more than one record if it is held for a moment.
+    fn stream_writers_are_concurrent(
+        &self,
+        writer: &ShardWriter,
+        shard_id: ShardId,
+        coordinator: &GroupCommitCoordinator,
+    ) -> bool {
+        if coordinator.pending.load(AtomicOrdering::Acquire) > 1 {
+            return true;
+        }
+        let durable = coordinator
+            .state
+            .lock()
+            .expect("wal shard sync coordinator poisoned")
+            .durable_seq;
+        let appended = writer
+            .lock_inner_raw()
+            .last_sequence_by_shard
+            .get(&shard_id)
+            .copied()
+            .unwrap_or(durable);
+        appended.saturating_sub(durable) > 1
+    }
+
+    /// One write task: ONE `write` of every buffered byte, ONE `fdatasync`. Returns the highest
+    /// sequence the sync covered. Bookkeeping mirrors `group_commit_sync_with_policy`.
+    fn stream_write_and_sync(
+        &self,
+        writer: &ShardWriter,
+        shard_id: ShardId,
+        coordinator: &GroupCommitCoordinator,
+        required_sequence: u64,
+    ) -> Result<u64, WriteAheadLogError> {
+        let (path, snapshot, record_end, generation, file) = {
+            let mut inner = writer.lock_inner_raw();
+            let written = flush_pending_locked_file(&mut inner, shard_id)?;
+            let path = active_wal_path(&mut inner, shard_id);
+            let snapshot = inner
+                .last_sequence_by_shard
+                .get(&shard_id)
+                .copied()
+                .unwrap_or(required_sequence)
+                .max(required_sequence);
+            let record_end = inner.verified_len_by_shard.get(&shard_id).copied().unwrap_or(0);
+            let generation = inner.gc_epoch_by_shard.get(&shard_id).copied();
+            let file = match written {
+                Some(file) => file,
+                None => {
+                    #[cfg(test)]
+                    WAL_BARRIER_REOPENS.with(|opens| opens.set(opens.get() + 1));
+                    match OpenOptions::new().read(true).write(true).open(path.as_path()) {
+                        Ok(file) => file,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound && snapshot == 0 => {
+                            return Ok(0);
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            };
+            (path, snapshot, record_end, generation, file)
+        };
+        #[cfg(test)]
+        BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() { hook(); }
+        });
+        crate::durability_metrics::record_barrier("engine_wal_group_commit");
+        file.sync_data()?;
+        #[cfg(test)]
+        AFTER_GROUP_COMMIT_SYNC.with(|slot| {
+            let observer = slot.borrow_mut().take();
+            if let Some(observer) = observer {
+                observer();
+            }
+        });
+        let (owed, dir_synced) = {
+            let entry = coordinator.state.lock().expect("wal shard sync coordinator poisoned");
+            let inner = writer.lock_inner_raw();
+            (inner.dir_sync_owed_by_shard.contains(&shard_id), entry.dir_synced)
+        };
+        if !dir_synced || owed {
+            sync_parent_dir(path.as_path())?;
+        }
+        let mut entry = coordinator.state.lock().expect("wal shard sync coordinator poisoned");
+        let mut inner = writer.lock_inner_raw();
+        inner.stats.flushes += 1;
+        inner.stats.syncs += 1;
+        if inner.gc_epoch_by_shard.get(&shard_id).copied() != generation {
+            // The obsolete descriptor cannot certify the current piece. A completed
+            // reclaim may already have published its own independent durability receipt.
+            if !inner.dir_sync_owed_by_shard.contains(&shard_id) {
+                if let Some(covered) = inner.durable_sequence_by_shard.get(&shard_id) {
+                    if *covered >= required_sequence {
+                        entry.durable_seq = entry.durable_seq.max(*covered);
+                        entry.dir_synced = true;
+                        return Ok(entry.durable_seq);
+                    }
+                }
+            }
+            return Err(WalPieceChanged::io_error());
+        }
+        inner.stats.last_flushed_sequence = inner.stats.last_flushed_sequence.max(snapshot);
+        inner.dir_sync_owed_by_shard.remove(&shard_id);
+        note_durable_record_end(&mut inner, shard_id, record_end, true);
+        let sequence = inner.durable_sequence_by_shard.entry(shard_id).or_default();
+        *sequence = (*sequence).max(snapshot);
+        entry.dir_synced = true;
+        entry.durable_seq = entry.durable_seq.max(snapshot);
+        Ok(snapshot)
+    }
+
+    /// The loop flusher: a thread that tries a write every 2 ms
+    /// (`TS_WAL_GROUP_LOOP_INTERVAL_MS`), so what accumulated behind a completed write
+    /// is written within one tick even when no new commit arrives. Holds only weak handles and
+    /// exits when the store is dropped.
+    fn ensure_flusher(&self) {
+        #[cfg(test)]
+        if self.inner.background_flush_disabled.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        if self.flusher_started.swap(true, AtomicOrdering::AcqRel) {
+            return;
+        }
+        let inner = Arc::downgrade(&self.inner);
+        let flat = Arc::downgrade(&self.flat_append);
+        let started = Arc::downgrade(&self.flusher_started);
+        let spawned = std::thread::Builder::new()
+            .name("wal-loop-flush".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(wal_group_loop_interval());
+                let (Some(inner), Some(flat_append), Some(flusher_started)) =
+                    (inner.upgrade(), flat.upgrade(), started.upgrade())
+                else {
+                    return;
+                };
+                let store = LocalWriteAheadLogStore { inner, flat_append, flusher_started };
+                store.flush_ready_once();
+            });
+        if spawned.is_err() {
+            self.flusher_started.store(false, AtomicOrdering::Release);
+        }
+    }
+
+    fn mark_ready(&self, shard_id: ShardId) {
+        self.inner.ready.lock().expect("WAL ready set poisoned").insert(shard_id);
+    }
+
+    fn flush_ready_once(&self) -> usize {
+        // Take only IDs. Neither shared guard covers a writer lock, I/O, or FD drop.
+        let ready = {
+            let mut ready = self.inner.ready.lock().expect("WAL ready set poisoned");
+            std::mem::take(&mut *ready)
+        };
+        let visited = ready.len();
+        #[cfg(test)]
+        READY_AFTER_TAKE.with(|slot| {
+            let hook = slot.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
+        for shard in ready {
+            let Some(writer) = self.existing_shard_writer(shard) else { continue; };
+            // Preserve coordinator -> writer ordering, and defer busy owners to a
+            // later tick. A written-but-unsynced batch must remain retryable too.
+            let needs_flush = match writer.coordinator.state.try_lock() {
+                Ok(sync) => match writer.inner.try_lock() {
+                    Ok(inner) => Some(sync.inflight || inner.pending_total > 0
+                        || inner.last_sequence_by_shard.get(&shard).copied().unwrap_or(0) > sync.durable_seq
+                        || inner.dir_sync_owed_by_shard.contains(&shard)),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("write-ahead log lock poisoned"),
+                },
+                Err(std::sync::TryLockError::WouldBlock) => None,
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("wal shard sync coordinator poisoned"),
+            };
+            match needs_flush {
+                None => { self.mark_ready(shard); continue; }
+                Some(false) => {
+                    #[cfg(test)]
+                    READY_BEFORE_IDLE_SKIP.with(|slot| {
+                        let hook = slot.borrow_mut().take();
+                        if let Some(hook) = hook { hook(); }
+                    });
+                    continue;
+                }
+                Some(true) => (),
+            }
+            if let Err(err) = self.stream_try_append_owned(&writer, shard, 0) {
+                tracing::error!(shard_id = shard, error = %err, "WAL loop flush failed");
+            }
+            // Never erase an append's concurrent enrollment. One final idle visit
+            // retires successful work; errors and in-flight syncs are retried.
+            self.mark_ready(shard);
+        }
+        visited
+    }
+
+    fn group_commit_coordinator(&self, shard_id: ShardId) -> Arc<GroupCommitCoordinator> {
+        self.shard_writer(shard_id).coordinator.clone()
+    }
+
+    fn existing_group_commit_coordinator(
+        &self,
+        shard_id: ShardId,
+    ) -> Option<Arc<GroupCommitCoordinator>> {
+        self.existing_shard_writer(shard_id).map(|writer| writer.coordinator.clone())
     }
 
     /// Coalesced WAL durability barrier (group commit). Ensures every byte appended for
     /// `shard_id` up to at least `required_sequence` is `fdatasync`'d to disk before
-    /// returning. Concurrent callers serialize on `sync_coord`; the first to run fsyncs
+    /// returning. Concurrent callers serialize on this shard's coordinator; the first to run fsyncs
     /// the file -- which flushes ALL pending appends, not just its own -- records the
     /// durable watermark, and any caller whose sequence is already covered returns
     /// without a second barrier. A burst of N concurrent writes therefore shares ~1
@@ -1878,18 +2903,127 @@ impl LocalWriteAheadLogStore {
     /// `inner` lock and releases it before calling here, so the snapshotted high-water
     /// sequence names only bytes already in the page cache; the fsync makes exactly those
     /// durable, and the watermark is never advanced past them.
-    fn group_commit_sync(
+    /// `window` is how long to let appends accumulate before the fsync. Taken as a PARAMETER
+    /// rather than read from configuration in here, so the arms that measure it drive it
+    /// directly: this file's `set_*_for_test` idiom is a `thread_local!`, and a barrier runs on
+    /// whichever thread calls it, so a thread-local override is invisible to exactly the
+    /// concurrent writers this window exists to coalesce.
+    #[cfg(test)]
+    fn group_commit_sync_windowed(
         &self,
         shard_id: ShardId,
         required_sequence: u64,
+        window: std::time::Duration,
     ) -> Result<(), WriteAheadLogError> {
-        let mut coord = self.sync_coord.lock().expect("wal sync coordinator poisoned");
-        let entry = coord.entry(shard_id).or_default();
+        self.group_commit_sync_with_policy(
+            shard_id,
+            required_sequence,
+            window,
+            std::time::Duration::ZERO,
+        )
+    }
+
+    #[cfg(test)]
+    fn group_commit_sync_with_policy(
+        &self,
+        shard_id: ShardId,
+        required_sequence: u64,
+        window: std::time::Duration,
+        adaptive_window: std::time::Duration,
+    ) -> Result<(), WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        self.group_commit_sync_with_policy_owned(&writer, shard_id, required_sequence, window, adaptive_window)
+    }
+
+    fn group_commit_sync_with_policy_owned(
+        &self,
+        writer: &ShardWriter,
+        shard_id: ShardId,
+        required_sequence: u64,
+        window: std::time::Duration,
+        adaptive_window: std::time::Duration,
+    ) -> Result<(), WriteAheadLogError> {
+        let coordinator = writer.coordinator.clone();
+        coordinator.pending.fetch_add(1, AtomicOrdering::AcqRel);
+        let _pending = PendingGroupCommit(&coordinator.pending);
+        let mut entry = coordinator.state.lock().expect("wal shard sync coordinator poisoned");
+        let caller = std::thread::current().id();
+        let writer_changed = entry
+            .last_caller
+            .as_ref()
+            .map(|previous| *previous != caller)
+            .unwrap_or(false);
+        entry.last_caller = Some(caller);
         if entry.durable_seq >= required_sequence {
+            if writer_changed || coordinator.pending.load(AtomicOrdering::Acquire) > 1 {
+                entry.contention_seen = true;
+            }
             return Ok(());
         }
-        let (path, snapshot, record_end) = {
-            let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        // THE BATCH WINDOW, AND WHY IT SITS EXACTLY HERE.
+        //
+        // AFTER the early return, so a writer already covered by someone else's barrier never
+        // sleeps -- it takes its free ride at full speed, which is the point of coalescing.
+        //
+        // BEFORE the snapshot below, which is what makes the window worth anything: appenders
+        // take `inner`, not `coord`, so they keep appending throughout this sleep, and the
+        // snapshot taken afterwards names those bytes too. One fsync then covers a group that
+        // arrived over `window` rather than only the group that happened to arrive during the
+        // previous fsync's flight. Snapshotting BEFORE the sleep would leave every append that
+        // landed during it to the next barrier -- the current behaviour, plus latency, minus
+        // the gain.
+        //
+        // Holding `coord` across the sleep is deliberate: other barrier callers block on it and
+        // then find themselves already durable. They wait, but they were waiting on an in-flight
+        // fsync anyway -- the window makes that wait longer and the fsync rarer, which is the
+        // whole trade. It is NOT free: ack waits on this barrier, so the window lands on write
+        // latency. A zero default keeps that cost opt-in.
+        let queued = coordinator.pending.load(AtomicOrdering::Acquire) > 1;
+        // More than one sequence beyond the durable watermark is concurrent work even when this
+        // caller owns the newest sequence and the other writers are still finishing block/index
+        // updates. This is the engine path a pending-barrier count cannot see: WAL append happens
+        // before those updates, so the undurable sequence span is the earliest reliable
+        // concurrency signal available here.
+        let several_unflushed_appends = if window.is_zero() && !adaptive_window.is_zero() {
+            let appended = writer.inner.lock()
+                .expect("write-ahead log lock poisoned")
+                .last_sequence_by_shard
+                .get(&shard_id)
+                .copied()
+                .unwrap_or(required_sequence);
+            appended.saturating_sub(entry.durable_seq) > 1
+        } else {
+            false
+        };
+        let contention =
+            queued || several_unflushed_appends || writer_changed || entry.contention_seen;
+        let now = std::time::Instant::now();
+        if window.is_zero() && contention && !adaptive_window.is_zero() {
+            entry.adaptive_until = Some(now + adaptive_group_commit_hold());
+        } else if !window.is_zero() {
+            entry.adaptive_until = None;
+        } else if entry.adaptive_until.is_some_and(|until| until <= now) {
+            entry.adaptive_until = None;
+        }
+        let use_adaptive_window = window.is_zero()
+            && !adaptive_window.is_zero()
+            && entry.adaptive_until.is_some_and(|until| until > now);
+        entry.contention_seen = false;
+        if !window.is_zero() {
+            std::thread::sleep(window);
+        } else if use_adaptive_window {
+            std::thread::sleep(adaptive_window);
+        }
+        let (path, snapshot, record_end, generation, file) = {
+            let mut inner = writer.lock_inner_raw();
+            // THE BATCH WRITE. Everything buffered since the previous barrier -- this caller's
+            // record and every concurrent writer's that arrived while the previous write was in
+            // flight -- goes to the file in ONE `write`, here, before the snapshot below names it
+            // durable. Writers whose records this covers find `durable_seq` already past their own sequence
+            // when they reach the coordinator and return without a write or a sync of their own.
+            // A failure leaves the bytes buffered and fails this barrier, so no waiter can be
+            // told its record is durable because an earlier writer's write was lost.
+            flush_pending_locked(&mut inner, shard_id)?;
             // The CACHED name, not a rebuilt one. `write_ahead_log_path` decides which of the
             // two piece names a store uses by asking whether each exists, so rebuilding it here
             // spent a `statx` per barrier re-deriving a name that cannot move while the log is
@@ -1924,52 +3058,59 @@ impl LocalWriteAheadLogStore {
                 .get(&shard_id)
                 .copied()
                 .unwrap_or(0);
-            (path, snapshot, record_end)
+            let generation = inner.gc_epoch_by_shard.get(&shard_id).copied();
+            let file = match OpenOptions::new().read(true).write(true).open(path.as_path()) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && snapshot == 0 => {
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            };
+            (path, snapshot, record_end, generation, file)
         };
-        // Asked by OPENING, not by an `exists()` before it. The open happens either way and
-        // answers the same question in the same syscall, with no window between two answers for
-        // the file to appear or vanish in. A shard with no file has nothing unsynced, which is
-        // what the early return says.
-        let file = match OpenOptions::new().read(true).write(true).open(path.as_path()) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                entry.durable_seq = entry.durable_seq.max(snapshot);
-                return Ok(());
-            }
-            Err(err) => return Err(err.into()),
-        };
+        #[cfg(test)]
+        BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() { hook(); }
+        });
         crate::durability_metrics::record_barrier("engine_wal_group_commit");
         file.sync_data()?;
-        let owed = {
-            let inner = self.inner.lock().expect("write-ahead log lock poisoned");
-            inner.dir_sync_owed_by_shard.contains(&shard_id)
-        };
-        if !entry.dir_synced || owed {
-            // The first durable append for this shard this process lifetime makes the directory
-            // entry durable once, and afterwards nothing touches it -- until a roll creates a new
-            // file under the same name, which is what `owed` reports.
-            sync_parent_dir(path.as_path())?;
-            entry.dir_synced = true;
-            self.inner
-                .lock()
-                .expect("write-ahead log lock poisoned")
-                .dir_sync_owed_by_shard
-                .remove(&shard_id);
-        }
-        entry.durable_seq = entry.durable_seq.max(snapshot);
-        {
-            let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
-            inner.stats.flushes += 1;
-            inner.stats.syncs += 1;
-            if snapshot > inner.stats.last_flushed_sequence {
-                inner.stats.last_flushed_sequence = snapshot;
+        #[cfg(test)]
+        AFTER_GROUP_COMMIT_SYNC.with(|slot| {
+            let observer = slot.borrow_mut().take();
+            if let Some(observer) = observer {
+                observer();
             }
-            // The barrier above covered everything written to this shard's active segment, so
-            // its records are durable as far as the end snapshotted before it. Recorded per
-            // shard for the same reason the flush path does it.
-            note_durable_record_end(&mut inner, shard_id, record_end, true);
-            let sequence_entry = inner.durable_sequence_by_shard.entry(shard_id).or_default();
-            *sequence_entry = (*sequence_entry).max(snapshot);
+        });
+        let owed = writer.lock_inner_raw().dir_sync_owed_by_shard.contains(&shard_id);
+        if !entry.dir_synced || owed {
+            sync_parent_dir(path.as_path())?;
+        }
+        let mut inner = writer.lock_inner_raw();
+        inner.stats.flushes += 1;
+        inner.stats.syncs += 1;
+        if inner.gc_epoch_by_shard.get(&shard_id).copied() != generation {
+            // The obsolete descriptor cannot certify the current piece. A completed
+            // reclaim may already have published its own independent durability receipt.
+            if !inner.dir_sync_owed_by_shard.contains(&shard_id) {
+                if let Some(covered) = inner.durable_sequence_by_shard.get(&shard_id) {
+                    if *covered >= required_sequence {
+                        entry.durable_seq = entry.durable_seq.max(*covered);
+                        entry.dir_synced = true;
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(WalPieceChanged::io_error());
+        }
+        inner.stats.last_flushed_sequence = inner.stats.last_flushed_sequence.max(snapshot);
+        inner.dir_sync_owed_by_shard.remove(&shard_id);
+        note_durable_record_end(&mut inner, shard_id, record_end, true);
+        let sequence = inner.durable_sequence_by_shard.entry(shard_id).or_default();
+        *sequence = (*sequence).max(snapshot);
+        entry.dir_synced = true;
+        entry.durable_seq = entry.durable_seq.max(snapshot);
+        if coordinator.pending.load(AtomicOrdering::Acquire) > 1 {
+            entry.contention_seen = true;
         }
         Ok(())
     }
@@ -1978,8 +3119,10 @@ impl LocalWriteAheadLogStore {
         &self,
         record: WriteAheadLogRecord,
     ) -> Result<WriteAheadLogAppendReport, WriteAheadLogError> {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
-        fs::create_dir_all(&inner.root)?;
+        let writer = self.shard_writer(record.shard_id);
+        let mut inner = writer.lock_inner_raw();
+        WalAppendLock::acquire(&mut inner, record.shard_id)?;
+        flush_pending_locked(&mut inner, record.shard_id)?;
         // Start a piece if a crash left none, before anything reads where the log ends. Replay
         // writes a record whose sequence is already decided, so creating the file without a base
         // header here would give it an address the sealed pieces already own -- and a replayed
@@ -1990,7 +3133,7 @@ impl LocalWriteAheadLogStore {
         let last_sequence = match inner.last_sequence_by_shard.get(&record.shard_id).copied() {
             Some(sequence) => sequence,
             None => {
-                let (sequence, _) = last_wal_sequence_at(&inner.root, record.shard_id)?;
+                let (sequence, _) = reconcile_owned_wal_tail(&mut inner, record.shard_id)?;
                 inner
                     .last_sequence_by_shard
                     .insert(record.shard_id, sequence);
@@ -2030,7 +3173,8 @@ impl LocalWriteAheadLogStore {
         offset: u64,
         size: u64,
     ) -> Result<Vec<u8>, WriteAheadLogError> {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner();
         // `offset` is a log id: a position in the log's whole history, not in whichever file
         // happens to hold it. That is the only position that means anything once the log is in
         // pieces, and unlike a file offset it survives reclaim.
@@ -2109,6 +3253,35 @@ impl LocalWriteAheadLogStore {
             |log_id, _line, decoded| decoded.map(|record| (log_id, record)),
         )
         .map(|(records, truncated, _resume_at)| (records, truncated))
+    }
+
+    // Discover a verified frame boundary without the recovery tail repair.
+    pub(crate) fn dump_segment_start_at(
+        &self,
+        shard_id: ShardId,
+        carrier_id: u64,
+    ) -> Result<Option<ReplayPosition>, WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner();
+        let Some((path, _)) = locate_log_id(&inner.root, shard_id, carrier_id)? else {
+            return Ok(None);
+        };
+        let (base, _) = read_wal_base(&path)?;
+        Ok(Some(ReplayPosition::at_record_start(base)))
+    }
+
+    // Use the replay scanner's framing and checksum verification, without
+    // editing a possibly torn log during manifest preflight.
+    pub(crate) fn scan_dump_frame_window(
+        &self,
+        shard_id: ShardId,
+        from: ReplayPosition,
+        end: u64,
+        budget: u64,
+    ) -> Result<(Vec<(u64, Vec<u8>, WriteAheadLogRecord)>, bool, ReplayPosition), WriteAheadLogError> {
+        self.scan_collect(shard_id, from.log_id(), end, budget, false, true,
+            |id, bytes, decoded| decoded.map(|record| (id, bytes, record)))
+            .map(|(records, more, next)| (records, more, ReplayPosition::at_record_start(next)))
     }
 
     /// One bounded window of decoded records, and where to resume reading.
@@ -2197,7 +3370,8 @@ impl LocalWriteAheadLogStore {
         start_record_aligned: bool,
         mut take: impl FnMut(u64, Vec<u8>, Option<WriteAheadLogRecord>) -> Option<T>,
     ) -> Result<(Vec<T>, bool, u64), WriteAheadLogError> {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner();
         let segments = wal_segment_pieces(&inner.root, shard_id);
         // No file at all is "nothing to scan", not an error. Distinguishing it here lets recovery
         // treat a missing log as "nothing to replay" while still surfacing a genuine decode failure
@@ -2214,13 +3388,13 @@ impl LocalWriteAheadLogStore {
             inner.stats.scans += 1;
             return Ok((Vec::new(), false, start_offset));
         }
-        // Finding the log's end also REPAIRS a torn tail, so it has to happen -- but it costs the
-        // whole file rather than the window, and a caller walking the log in pieces that repeated
-        // it per piece would trade a bounded read for a quadratic one. The first piece verifies;
-        // the continuations of that same walk do not.
-        if verify_tail {
-            let _ = last_wal_sequence_at(&inner.root, shard_id)?;
-        }
+        // Verification is read-only. Use the verified end to exclude a torn legacy
+        // tail from the initial scan without rewriting a file owned by another handle.
+        let verified_active_end = if verify_tail {
+            Some(last_wal_sequence_at(&inner.root, shard_id)?.1)
+        } else {
+            None
+        };
         let mut total = 0;
         let mut truncated = false;
         // Where a caller that ran out of budget resumes. Only meaningful when `truncated`.
@@ -2266,7 +3440,12 @@ impl LocalWriteAheadLogStore {
             // Also what skips a piece reclaimed since the listing above: an absent piece reads
             // as base zero with no length, so this says it ends before any window and the loop
             // moves on rather than opening a file that is gone. See `read_wal_base`.
-            let piece_len = path.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let physical_len = path.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let piece_len = if segments[index].starts_at.is_none() {
+                verified_active_end.map_or(physical_len, |end| end.min(physical_len))
+            } else {
+                physical_len
+            };
             if base.saturating_add(piece_len.saturating_sub(header_len)) <= start_offset {
                 continue;
             }
@@ -2314,6 +3493,9 @@ impl LocalWriteAheadLogStore {
                 // record -- its first byte is not a frame marker, so the reader falls to
                 // newline-delimited mode and hands back a fragment. `last_wal_sequence_forward`
                 // takes this same first step; the two walkers read one format and must agree.
+                if log_id >= end_offset {
+                    break 'segments;
+                }
                 let at = header_len.saturating_add(log_id.saturating_sub(base));
                 let stepped = skip_block_footer_if_due(&mut reader, at, header_len)?;
                 if stepped != at {
@@ -2322,11 +3504,14 @@ impl LocalWriteAheadLogStore {
                     // the ones it skips.
                     log_id = log_id.saturating_add(stepped.saturating_sub(at));
                 }
+                if log_id >= end_offset {
+                    break 'segments;
+                }
                 // Reads a record by the length it declares when it is framed that way, and to
                 // the newline when it is not, so one loop walks a log holding both. The
                 // preallocated zero run that trails the records ends the loop from inside the
                 // reader: no frame can start with a zero byte.
-                let Some(line) = read_raw_record(&mut reader)? else {
+                let Some(packed_frames::ReadRecord { bytes: line, physical_bytes: read }) = read_raw_record(&mut reader)? else {
                     // a scan must cross block boundaries: the zeros here are either the padding
                     // before a closed block's footer, with records continuing after it, or the
                     // reservation past the end. The footer is what tells them apart, and reading
@@ -2345,7 +3530,6 @@ impl LocalWriteAheadLogStore {
                         None => break,
                     }
                 };
-                let read = line.len();
                 if read == 0 {
                     break;
                 }
@@ -2408,7 +3592,8 @@ impl LocalWriteAheadLogStore {
         shard_id: ShardId,
         sequence: u64,
     ) -> Result<u64, WriteAheadLogError> {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner();
         let mut start = 0u64;
         for path in wal_segment_paths(&inner.root, shard_id) {
             if !path.exists() {
@@ -2427,8 +3612,10 @@ impl LocalWriteAheadLogStore {
         Ok(start)
     }
 
+    #[cfg(not(unix))]
     pub fn flush(&self, shard_id: ShardId) -> Result<WriteAheadLogFlushReport, WriteAheadLogError> {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner();
         fs::create_dir_all(&inner.root)?;
         let path = active_wal_path(&mut inner, shard_id);
         // The record end comes back from this scan. It used to be discarded and the file's
@@ -2470,6 +3657,115 @@ impl LocalWriteAheadLogStore {
         })
     }
 
+    #[cfg(unix)]
+    pub fn flush(&self, shard_id: ShardId) -> Result<WriteAheadLogFlushReport, WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        let coordinator = writer.coordinator.clone();
+        let mut sync = coordinator.state.lock().expect("wal shard sync coordinator poisoned");
+        while sync.inflight {
+            sync = coordinator.wake.wait(sync).expect("wal shard sync coordinator poisoned");
+        }
+        for _ in 0..3 {
+            let (path, file, owns_tail, generation, last_sequence, record_end, dir_owed, observer_metadata) = {
+                let mut inner = writer.lock_inner_raw();
+                // Do not let a failed queue write certify its reserved sequence.
+                let pending_file = flush_pending_locked_file(&mut inner, shard_id)?;
+                let owns_tail = inner.append_lock_by_shard.contains_key(&shard_id);
+                if owns_tail && !inner.verified_len_by_shard.contains_key(&shard_id) {
+                    ensure_active_wal_segment_len(&mut inner, shard_id)?;
+                }
+                let path = active_wal_path(&mut inner, shard_id);
+                let generation = inner.gc_epoch_by_shard.get(&shard_id).copied();
+                let cached = owns_tail.then(|| {
+                    inner.base_by_shard.get(&shard_id)?;
+                    inner.last_sequence_by_shard.get(&shard_id).copied()
+                        .zip(inner.verified_len_by_shard.get(&shard_id).copied())
+                }).flatten();
+                let dir_owed = inner.dir_sync_owed_by_shard.contains(&shard_id);
+                if let Some((sequence, end)) = cached {
+                    if pending_file.is_none() && !dir_owed
+                        && inner.durable_sequence_by_shard.get(&shard_id) == Some(&sequence)
+                        && inner.durable_active_bytes_by_shard.get(&shard_id) == Some(&end)
+                    {
+                        return Ok(WriteAheadLogFlushReport {
+                            shard_id, path: path.as_ref().clone(), last_sequence: sequence,
+                            persistent_bytes: end, synced: true,
+                        });
+                    }
+                }
+                let observer_metadata = (!owns_tail).then(|| path.metadata().ok()).flatten();
+                let (last_sequence, record_end) = match cached {
+                    Some(pair) => pair,
+                    None if owns_tail => reconcile_owned_wal_tail(&mut inner, shard_id)?,
+                    None => last_wal_sequence_at(&inner.root, shard_id)?,
+                };
+                if owns_tail {
+                    let _ = cached_wal_base(&mut inner, shard_id)?;
+                }
+                // Pin this file descriptor before leaving the namespace lock.
+                let file = match pending_file {
+                    Some(file) => file,
+                    None => match OpenOptions::new().read(true).write(true).open(path.as_path()) {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(WriteAheadLogFlushReport {
+                                shard_id, path: path.as_ref().clone(), last_sequence,
+                                persistent_bytes: 0, synced: false,
+                            });
+                        }
+                        Err(error) => return Err(error.into()),
+                    },
+                };
+                if !owns_tail && !same_observed_wal_piece(observer_metadata.as_ref(), &file) {
+                    continue;
+                }
+                (path, file, owns_tail, generation, last_sequence, record_end, dir_owed, observer_metadata)
+            };
+
+            #[cfg(test)]
+            SELECTED_FLUSH_BEFORE_SYNC.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().take() { hook(); }
+            });
+            #[cfg(test)]
+            wal_replacement_error("selected_flush_sync")?;
+            crate::durability_metrics::record_barrier("engine_wal_flush");
+            file.sync_all()?;
+            if dir_owed || !owns_tail || !sync.dir_synced {
+                sync_parent_dir(&path)?;
+            }
+            if !owns_tail && !same_observed_wal_path(observer_metadata.as_ref(), &path) {
+                continue;
+            }
+            let mut inner = writer.lock_inner_raw();
+            inner.stats.flushes += 1;
+            inner.stats.syncs += 1;
+            if inner.gc_epoch_by_shard.get(&shard_id).copied() != generation {
+                // A roll or reclaim may finish during sync. The old descriptor
+                // cannot certify the replacement file or retire its dir debt.
+                continue;
+            }
+            if owns_tail {
+                sync.dir_synced = true;
+                sync.durable_seq = sync.durable_seq.max(last_sequence);
+                inner.dir_sync_owed_by_shard.remove(&shard_id);
+                // An append can land while sync is in progress. Never put the
+                // append cache back at the earlier point that we synced.
+                inner.last_sequence_by_shard.entry(shard_id).or_insert(last_sequence);
+                inner.verified_len_by_shard.entry(shard_id).or_insert(record_end);
+                note_durable_record_end(&mut inner, shard_id, record_end, true);
+                let durable = inner.durable_sequence_by_shard.entry(shard_id).or_default();
+                *durable = (*durable).max(last_sequence);
+            }
+            inner.stats.last_flushed_sequence = inner.stats.last_flushed_sequence.max(last_sequence);
+            inner.stats.persistent_bytes = record_end;
+            return Ok(WriteAheadLogFlushReport {
+                shard_id, path: path.as_ref().clone(), last_sequence,
+                persistent_bytes: record_end, synced: true,
+            });
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WAL piece changed during flush").into())
+    }
+
     /// Hold WAL reclaim at `sequence`: records at or above it may still be the only copy of a
     /// block's bytes, so GC must not reclaim past it.
     ///
@@ -2484,21 +3780,117 @@ impl LocalWriteAheadLogStore {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    pub(crate) fn weak_identity(&self) -> WriteAheadLogIdentity {
+        WriteAheadLogIdentity { inner: Arc::downgrade(&self.inner) }
+    }
+
     pub fn set_block_retention_floor(&self, shard_id: ShardId, sequence: u64) {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner_raw();
         inner.block_retention_floor_by_shard.insert(shard_id, sequence);
     }
 
     /// The shard's block-retention floor, if one is registered.
     pub fn block_retention_floor(&self, shard_id: ShardId) -> Option<u64> {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
-        inner.block_retention_floor_by_shard.get(&shard_id).copied()
+        let writer = self.existing_shard_writer(shard_id)?;
+        let inner = writer.lock_inner_raw();
+        retained_block_floor(&inner, Some(&writer.coordinator), shard_id)
+    }
+
+    /// Called before releasing the index scope whose live floor already protects this sequence.
+    pub(crate) fn retain_read_sequence(&self, shard_id: ShardId, sequence: u64) -> WriteAheadLogReadLease {
+        let coordinator = self.group_commit_coordinator(shard_id);
+        let mut readers = coordinator.read_retention.lock().expect("read retention lock poisoned");
+        self.register_read_lease(&coordinator, &mut readers, sequence)
+    }
+
+    fn register_read_lease(
+        &self,
+        coordinator: &Arc<GroupCommitCoordinator>,
+        readers: &mut ReadRetentions,
+        sequence: u64,
+    ) -> WriteAheadLogReadLease {
+        let slot = match readers.slots.iter().position(Option::is_none) {
+            Some(slot) => slot,
+            None => {
+                let slot = readers.slots.len();
+                readers.slots.push(None);
+                slot
+            }
+        };
+        readers.slots[slot] = Some(sequence);
+        WriteAheadLogReadLease {
+            identity: self.weak_identity(),
+            coordinator: Arc::downgrade(coordinator),
+            slot,
+            sequence,
+        }
+    }
+
+    /// Pin a candidate before inspecting dependencies outside the published floor.
+    pub(crate) fn try_retain_unprotected_read_sequence(
+        &self,
+        shard_id: ShardId,
+        sequence: u64,
+    ) -> Option<WriteAheadLogReadLease> {
+        let coordinator = self.group_commit_coordinator(shard_id);
+        let mut readers = coordinator.read_retention.lock().expect("read retention lock poisoned");
+        // The collector marks this under the same lock, before it reads the lease floor.
+        // Once it starts, an otherwise unprotected piece may already be queued for removal.
+        if readers.collecting {
+            return None;
+        }
+        Some(self.register_read_lease(&coordinator, &mut readers, sequence))
+    }
+
+    pub(crate) fn manifest_floor_revision(&self, shard_id: ShardId) -> u64 {
+        self.existing_shard_writer(shard_id)
+            .map(|writer| writer.lock_inner_raw().manifest_floor_revision)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn replace_manifest_floor_if_current(
+        &self,
+        shard_id: ShardId,
+        revision: u64,
+        floor: Option<u64>,
+    ) -> Result<(), ()> {
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner_raw();
+        if inner.manifest_floor_revision != revision {
+            return Err(());
+        }
+        match floor {
+            Some(sequence) => {
+                inner.block_retention_floor_by_shard.insert(shard_id, sequence);
+            }
+            None => {
+                inner.block_retention_floor_by_shard.remove(&shard_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Retention covers the possible new manifest before the candidate lease drops.
+    pub(crate) fn adopt_manifest_floor(&self, shard_id: ShardId, floor: u64) {
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner_raw();
+        inner.manifest_floor_revision = inner
+            .manifest_floor_revision
+            .checked_add(1)
+            .expect("manifest floor revision exhausted");
+        inner
+            .block_retention_floor_by_shard
+            .entry(shard_id)
+            .and_modify(|current| *current = (*current).min(floor))
+            .or_insert(floor);
     }
 
     /// Drop the shard's floor, letting GC reclaim freely again. Call this only once no block
     /// resolves inside this shard's WAL.
     pub fn clear_block_retention_floor(&self, shard_id: ShardId) {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner_raw();
         inner.block_retention_floor_by_shard.remove(&shard_id);
     }
 
@@ -2508,7 +3900,8 @@ impl LocalWriteAheadLogStore {
     /// when the head is reclaimed. This is the difference between that and where the record
     /// physically sits now.
     pub fn base_offset(&self, shard_id: ShardId) -> Result<u64, WriteAheadLogError> {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner();
         let path = write_ahead_log_path(&inner.root, shard_id);
         Ok(read_wal_base(&path)?.0)
     }
@@ -2523,7 +3916,8 @@ impl LocalWriteAheadLogStore {
         shard_id: ShardId,
         log_id: u64,
     ) -> Result<Option<u64>, WriteAheadLogError> {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner();
         Ok(locate_log_id(&inner.root, shard_id, log_id)?.map(|(_, physical)| physical))
     }
 
@@ -2534,7 +3928,8 @@ impl LocalWriteAheadLogStore {
         shard_id: ShardId,
         physical_offset: u64,
     ) -> Result<u64, WriteAheadLogError> {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner();
         let path = write_ahead_log_path(&inner.root, shard_id);
         let (base, header_len) = read_wal_base(&path)?;
         Ok(base.saturating_add(physical_offset.saturating_sub(header_len)))
@@ -2549,7 +3944,8 @@ impl LocalWriteAheadLogStore {
         log_id: u64,
         size: u64,
     ) -> Result<Option<Vec<u8>>, WriteAheadLogError> {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner();
         let Some((path, physical)) = locate_log_id(&inner.root, shard_id, log_id)? else {
             return Ok(None);
         };
@@ -2565,6 +3961,136 @@ impl LocalWriteAheadLogStore {
         inner.stats.reads += 1;
         inner.stats.bytes_read += bytes.len() as u64;
         Ok(Some(bytes))
+    }
+
+    /// Read exactly one framed record at a stable log id.
+    pub fn read_frame_at_log_id(
+        &self,
+        shard_id: ShardId,
+        log_id: u64,
+    ) -> Result<Option<Vec<u8>>, WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner();
+        let Some((path, physical)) = locate_log_id(&inner.root, shard_id, log_id)? else {
+            return Ok(None);
+        };
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(physical))?;
+        let mut reader = BufReader::with_capacity(1024, file);
+        let raw = read_raw_record(&mut reader)?;
+        if let Some(record) = raw.as_ref() {
+            inner.stats.reads += 1;
+            inner.stats.bytes_read += record.physical_bytes;
+        }
+        Ok(raw.map(|record| record.bytes))
+    }
+
+    /// Read the framed records at many stable log ids, resolving the segment layout ONCE.
+    ///
+    /// [`read_frame_at_log_id`](Self::read_frame_at_log_id) lists and stats the shard's segment
+    /// files on every call, which is the right cost for one record and the wrong one for a load
+    /// that re-registers every log-resident value: 100,000 values over a log of 1,200 segments is
+    /// 100,000 directory listings, measured at about 100 s. This lists once, orders the segments
+    /// by the offsets they hold, and finds each id's segment by binary search. Ids sorted
+    /// ascending reuse the open file. The answer for an id is the answer the single read gives
+    /// (`None` when it is reclaimed or ahead of the log), in the order of `log_ids`.
+    pub fn read_frames_at_log_ids(
+        &self,
+        shard_id: ShardId,
+        log_ids: &[u64],
+    ) -> Result<Vec<Option<Vec<u8>>>, WriteAheadLogError> {
+        self.read_frames_mapped(shard_id, log_ids, |_, record| Ok(record.bytes))
+    }
+
+    // Packed headers, footers, and padding count in the end position even when the
+    // returned frame bytes omit them.
+    pub(crate) fn read_frames_with_ends(
+        &self,
+        shard_id: ShardId,
+        log_ids: &[u64],
+    ) -> Result<Vec<Option<(Vec<u8>, ReplayPosition)>>, WriteAheadLogError> {
+        self.read_frames_mapped(shard_id, log_ids, |log_id, record| {
+            log_id
+                .checked_add(record.physical_bytes)
+                .map(|end| (record.bytes, ReplayPosition::at_record_start(end)))
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "WAL frame end overflows log coordinates",
+                    )
+                })
+        })
+    }
+
+    fn read_frames_mapped<T>(
+        &self,
+        shard_id: ShardId,
+        log_ids: &[u64],
+        mut map: impl FnMut(u64, packed_frames::ReadRecord) -> std::io::Result<T>,
+    ) -> Result<Vec<Option<T>>, WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner();
+        // (path, base offset, header length, bytes of records) of every non-empty piece, in order.
+        let mut spans: Vec<(PathBuf, u64, u64, u64)> = Vec::new();
+        for piece in wal_segment_pieces(&inner.root, shard_id) {
+            if !piece.path.exists() {
+                continue;
+            }
+            let (base, header_len) = read_wal_base(&piece.path)?;
+            let length = piece.path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            if length <= header_len {
+                continue;
+            }
+            spans.push((piece.path.clone(), base, header_len, length - header_len));
+        }
+        let mut open: Option<(usize, File)> = None;
+        let mut out = Vec::with_capacity(log_ids.len());
+        for &log_id in log_ids {
+            // The last span whose base is at or below the id, if the id falls inside it.
+            let after = spans.partition_point(|span| span.1 <= log_id);
+            let hit = after
+                .checked_sub(1)
+                .filter(|&index| log_id - spans[index].1 < spans[index].3);
+            let Some(index) = hit else {
+                out.push(None);
+                continue;
+            };
+            if open.as_ref().map(|(held, _)| *held) != Some(index) {
+                open = Some((index, File::open(&spans[index].0)?));
+            }
+            let (_, file) = open.as_mut().expect("opened above");
+            file.seek(SeekFrom::Start(spans[index].2 + (log_id - spans[index].1)))?;
+            let mut reader = BufReader::with_capacity(1024, &mut *file);
+            let raw = read_raw_record(&mut reader)?;
+            if let Some(record) = raw.as_ref() {
+                inner.stats.reads += 1;
+                inner.stats.bytes_read += record.physical_bytes;
+            }
+            out.push(raw.map(|record| map(log_id, record)).transpose()?);
+        }
+        Ok(out)
+    }
+
+    /// Writable-restore batch admission. Observers decline without adopting ownership.
+    pub(crate) fn read_restore_frames_at_log_ids(
+        &self,
+        shard_id: ShardId,
+        requests: &[(u64, u64)],
+        writable_intent: bool,
+    ) -> Result<Option<Vec<Option<Vec<u8>>>>, WriteAheadLogError> {
+        #[cfg(unix)]
+        { restore_reads::read(self, shard_id, requests, writable_intent) }
+        #[cfg(not(unix))]
+        { let _ = (shard_id, requests, writable_intent); Ok(None) }
+    }
+
+    /// Select one carried block when the compressed record has a directory. Older encodings
+    /// return the complete checked record from the same file handle for the existing decoder.
+    pub(crate) fn read_carried_block_at_log_id(
+        &self, shard_id: ShardId, log_id: u64, sequence: u64, index: usize,
+        object_id: u64, element_name: Option<&str>,
+    ) -> Result<Option<CarriedBlockRead>, WriteAheadLogError> {
+        point_reads::read(self, shard_id, log_id, sequence, index, object_id, element_name)
     }
 
     /// Reclaim this shard's WAL prefix below `retain_from_sequence`, never going past what the
@@ -2608,133 +4134,78 @@ impl LocalWriteAheadLogStore {
         shard_id: ShardId,
         retain_from_sequence: u64,
     ) -> Result<WriteAheadLogGcReport, WriteAheadLogError> {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
-        fs::create_dir_all(&inner.root)?;
-        let path = active_wal_path(&mut inner, shard_id);
-        if !path.exists() {
+        let writer = self.shard_writer(shard_id);
+        // THE MUTEX IS HELD FOR A DECISION AND A SWAP, NOT FOR THE WORK.
+        //
+        // The append mutex used to be held from the first line of this function to the last: the
+        // directory listing and every unlink of a covered piece, three walks of the active piece
+        // (last sequence, record end, the split), the copy of the survivors, their fsync, the
+        // rename and the directory fsync. Every writer in the shard waited behind all of it.
+        //
+        //   1. UNDER THE MUTEX, a decision: the retain point (clamped to the last record and to
+        //      the block-retention floor), the active piece's record end from the append path's own
+        //      cache, one open of the piece, and the roll epoch. No record is read.
+        //   2. WITHOUT THE MUTEX, the work: unlink the covered pieces, find the split, copy the
+        //      survivors into a temp file and make it durable. Appends continue meanwhile; they
+        //      only add bytes past the record end this pass saw.
+        //   3. UNDER THE MUTEX, a validate-and-swap: the piece was not rolled, the floor did not
+        //      move below what the pass intends to drop; then the few bytes appended meanwhile are
+        //      added to the temp file, it is made durable, renamed over the piece, and the caches
+        //      are moved.
+        //
+        // One pass per shard at a time: a second caller is declined, not queued, because the pass
+        // it would have run is the one already in flight.
+        let coordinator = writer.coordinator.clone();
+        let Some(_running) = GcRunning::begin(Arc::clone(&coordinator)) else {
             return Ok(WriteAheadLogGcReport {
                 shard_id,
                 retain_from_sequence,
                 effective_retain_from_sequence: retain_from_sequence,
+                skipped_raced: true,
                 ..WriteAheadLogGcReport::default()
             });
-            // (an absent log has reclaimed nothing, so the default base of 0 is correct)
-        }
-
-        let bytes_before = path.metadata()?.len();
-        let (last_sequence, _) = last_wal_sequence_at(&inner.root, shard_id)?;
-        // Never delete the highest-sequence record. The WAL file is the sequence-generator
-        // source on restart (append seeds last_sequence_by_shard from last_wal_sequence_at), so
-        // emptying it entirely on a full reclaim (retain_from > max) would regress the next
-        // append to sequence 1 -> sequence REUSE + silent loss: the re-used seq is <= the
-        // persisted applied_wal_sequence anchor, so replay's `sequence > watermark` filter drops
-        // it. the zone-aligned wal Truncate always retains the tail zone holding the highest
-        // sequence for exactly this continuity reason. Clamp the retain floor to keep the tail.
-        let effective_retain = retain_from_sequence.min(last_sequence);
-        // Never reclaim past the block-retention floor. A record at or above it may carry the
-        // only copy of a block's bytes -- a block in the WAL has no copy in a slab until it is
-        // dumped -- so removing it loses data that the served index still points at, and the
-        // read fails at some later, unrelated moment.
-        let floor = inner
-            .block_retention_floor_by_shard
-            .get(&shard_id)
-            .copied()
-            .unwrap_or(u64::MAX);
-        let clamped_by_block_retention = effective_retain > floor;
-        let effective_retain = effective_retain.min(floor);
-        // Whole pieces below the retain point go without being read or copied. This uses the
-        // NARROWED point, not the one the caller asked for: the two clamps above exist to keep the
-        // highest-sequence record and anything a block still depends on, and a piece unlinked here
-        // is gone in a way the copy path below could never undo. What remains is the piece being
-        // written, which that path handles as it always has.
-        let (dropped_segments, dropped_bytes) =
-            drop_covered_wal_segments(&inner.root, shard_id, effective_retain)?;
-        // Records are appended in strictly ascending sequence -- the live path increments under
-        // the append lock, and the replay path refuses anything at or below the last sequence --
-        // so the records to keep are a contiguous SUFFIX and the ones to drop are a prefix.
-        // That is what makes the whole reclaim expressible as one number: every survivor moves
-        // down by exactly the length of the removed prefix.
-        let (base_offset, header_len) = read_wal_base(&path)?;
-        // Where the records stop. Under preallocation the file continues past them as a zeros
-        // reservation, which this pass must neither decode as a record nor copy into the
-        // rewritten file; the tail scan also repairs any torn non-zero tail first, exactly as
-        // an append would.
-        let (_, record_end) = last_wal_sequence_in(&path)?;
-        // One line at a time. A log is not bounded by memory, so neither this search nor the
-        // copy below may hold it: reclaiming a large log otherwise costs a transient allocation
-        // the size of the whole file.
+        };
         let mut tally = WalReadTally::start();
-        let mut source = open_wal_read(path.as_path(), &mut tally)?;
-        source.seek(SeekFrom::Start(header_len))?;
-        // Bounded by the cursor below rather than by `take`, because a Take is not seekable and
-        // stepping over a block's footer is a seek. the reclaim walk crosses blocks now.
+        let (plan, source) = {
+            let mut inner = writer.lock_inner_raw();
+            #[cfg(test)]
+            shard_writer_phase("reclaim_plan", shard_id);
+            WalAppendLock::acquire(&mut inner, shard_id)?;
+            flush_pending_locked(&mut inner, shard_id)?;
+            let floor = retained_block_floor(&inner, Some(&coordinator), shard_id);
+            match plan_gc_locked(&mut inner, shard_id, retain_from_sequence, self.flat_append(), floor, &mut tally)? {
+                Some(planned) => planned,
+                None => {
+                    // An absent log has reclaimed nothing.
+                    return Ok(WriteAheadLogGcReport {
+                        shard_id,
+                        retain_from_sequence,
+                        effective_retain_from_sequence: retain_from_sequence,
+                        ..WriteAheadLogGcReport::default()
+                    });
+                }
+            }
+        };
+        let full_scans_under_mutex = plan.full_scans;
+        gc_phase("planned");
+
+        // Whole pieces below the retain point go without being read or copied. This uses the
+        // NARROWED point, not the one the caller asked for: a piece unlinked here is gone in a way
+        // the copy path below could never undo. Only sealed pieces are touched, and a sealed piece
+        // is never written again; the roll adds pieces at the HIGH end, so a listing taken without
+        // the mutex cannot disagree with the unlinks about the prefix.
+        let (dropped_segments, dropped_bytes) =
+            drop_covered_wal_segments(&plan.root, shard_id, plan.effective_retain)?;
+
+        // One line at a time. A log is not bounded by memory, so neither this search nor the
+        // copy below may hold it. The handle was opened under the mutex, so it names the piece
+        // the plan describes even if a roll renames it from here on.
         let mut reader = BufReader::new(source);
-        let walk_until = record_end;
-        let mut records_before = 0usize;
-        let mut records_after = 0usize;
-        let mut split = None;
-        let mut cursor = header_len;
-        loop {
-            if cursor >= walk_until {
-                break;
-            }
-            // Step over a block footer this lands on, before reading. The branch below only
-            // catches a boundary with PADDING in front of its footer; a block whose records end
-            // flush against the footer has none, and the footer is then read as a record -- its
-            // first byte is not a frame marker, so the reader falls to newline-delimited mode and
-            // returns a fragment.
-            //
-            // That matters more here than in a scan that only counts: `cursor` becomes `split`
-            // below, the byte offset this reclaim keeps from. A fragment read at a boundary moves
-            // the line between what is copied and what is dropped, so the pass can retain or
-            // discard the wrong records rather than merely report the wrong number of them.
-            let stepped = skip_block_footer_if_due(&mut reader, cursor, header_len)?;
-            if stepped != cursor {
-                cursor = stepped;
-                if cursor >= walk_until {
-                    break;
-                }
-            }
-            let Some(line) = read_raw_record(&mut reader)? else {
-                // Padding before a closed block's footer, or the end. The footer decides.
-                match block_is_closed(&mut reader, cursor, header_len, walk_until)? {
-                    Some(next) => {
-                        cursor = next;
-                        continue;
-                    }
-                    None => break,
-                }
-            };
-            let read = line.len();
-            if read == 0 {
-                break;
-            }
-            // The delimiter comes off a text record and NOTHING comes off a binary frame, which
-            // ends where its declared length ends. Stripping a trailing `0x0A` off a frame takes
-            // a byte of the payload, and `decode_wal_line` below then refuses the whole sweep
-            // with `binary record is incomplete` -- so a log whose records happen to end in that
-            // byte reclaimed nothing at all, and the caller's `.ok()` rendered it as success.
-            // `info_at`'s walk already applied this rule; this one did not.
-            let trimmed = crate::log_framing::record_body(line.as_slice());
-            if !trimmed.iter().all(|byte| byte.is_ascii_whitespace()) {
-                records_before += 1;
-                if split.is_some() {
-                    // Past the split every remaining record is retained, and the sequence is
-                    // ascending, so there is nothing left to decide -- count it and move on
-                    // rather than parsing it again.
-                    records_after += 1;
-                } else if decode_wal_line(trimmed)?.sequence >= effective_retain {
-                    split = Some(cursor);
-                    records_after += 1;
-                }
-            }
-            cursor = cursor.saturating_add(read as u64);
-        }
-        // Nothing retained means everything before the end goes; the split is the end of file.
-        let split = split.unwrap_or(cursor);
-        let removed_bytes = split.saturating_sub(header_len);
-        let new_base = base_offset.saturating_add(removed_bytes);
-        let retained_bytes = cursor.saturating_sub(split);
+        let scan = scan_wal_prefix_for_split(&mut reader, plan.header_len, plan.record_end, plan.effective_retain)?;
+        let split = scan.split.unwrap_or(scan.cursor);
+        let removed_bytes = split.saturating_sub(plan.header_len);
+        let new_base = plan.base_offset.saturating_add(removed_bytes);
+        let retained_bytes = scan.cursor.saturating_sub(split);
 
         // Copying the survivors IS the cost of a pass, so reclaiming a sliver off the front of a
         // large log rewrites almost all of it to buy almost nothing. Decline that and let the
@@ -2748,9 +4219,9 @@ impl LocalWriteAheadLogStore {
         // on: the copy has to stay verbatim, and `block_is_closed` is what handles the footer it
         // displaces. This is here so a test can say "the case was reached".
         let retained_carries_a_block_footer = retained_bytes > 0 && {
-            let block = block_of(split.saturating_sub(header_len));
-            let slot = header_len + block_footer_at(block);
-            split <= slot && slot + WAL_BLOCK_FOOTER_BYTES <= record_end
+            let block = block_of(split.saturating_sub(plan.header_len));
+            let slot = plan.header_len + block_footer_at(block);
+            split <= slot && slot + WAL_BLOCK_FOOTER_BYTES <= plan.record_end
         };
         let worth_rewriting = reclaim_is_worth_rewriting(
             removed_bytes,
@@ -2758,56 +4229,119 @@ impl LocalWriteAheadLogStore {
             reclaim_min_copy_bytes(),
             reclaim_min_freed_percent(),
         );
+        let declined = |skipped_not_worth_rewrite: bool, skipped_raced: bool| WriteAheadLogGcReport {
+            shard_id,
+            retain_from_sequence,
+            effective_retain_from_sequence: plan.effective_retain,
+            clamped_by_block_retention: plan.clamped_by_block_retention,
+            clamped_by_durable_index: false,
+            records_before: scan.records_before,
+            records_after: scan.records_before,
+            records_removed: 0,
+            bytes_before: plan.bytes_before,
+            bytes_after: plan.bytes_before,
+            base_offset: plan.base_offset,
+            bytes_copied: 0,
+            skipped_not_worth_rewrite,
+            skipped_raced,
+            retained_bytes_carry_a_block_footer: retained_carries_a_block_footer,
+            dropped_segments,
+            dropped_segment_bytes: dropped_bytes,
+            full_scans_under_mutex,
+            bytes_copied_under_mutex: 0,
+        };
         if !worth_rewriting {
-            return Ok(WriteAheadLogGcReport {
-                shard_id,
-                retain_from_sequence,
-                effective_retain_from_sequence: effective_retain,
-                clamped_by_block_retention,
-                clamped_by_durable_index: false,
-                records_before,
-                records_after: records_before,
-                records_removed: 0,
-                bytes_before,
-                bytes_after: bytes_before,
-                base_offset,
-                bytes_copied: 0,
-                skipped_not_worth_rewrite: true,
-                retained_bytes_carry_a_block_footer: retained_carries_a_block_footer,
-                dropped_segments,
-                dropped_segment_bytes: dropped_bytes,
-            });
+            // The covered pieces are gone from the directory; a reader that cached the listing
+            // must not be sent to one of them.
+            writer.lock_inner().point_readers.clear_shard(shard_id);
+            return Ok(declined(true, false));
         }
 
-        let temp_path = path.with_extension("jsonl.tmp");
-        {
-            let mut temp = File::create(&temp_path)?;
-            // The base goes inside the file so it is swapped in by the same rename as the bytes
-            // it describes. A base kept beside the file could survive a crash disagreeing with
-            // them, and every address would then resolve to the wrong record.
-            temp.write_all(&crate::log_framing::encode_base_header(new_base))?;
-            // Copy the retained records byte for byte rather than decoding and re-encoding
-            // them. Re-encoding could change a record's length, which would break the offset
-            // arithmetic this whole scheme rests on, and it costs a parse per record.
-            let mut copy_tally = WalReadTally::start();
-            let mut source = open_wal_read(path.as_path(), &mut copy_tally)?;
-            source.seek(SeekFrom::Start(split))?;
-            std::io::copy(
-                &mut BufReader::new(source.take(record_end.saturating_sub(split))),
-                &mut temp,
-            )?;
-            temp.flush()?;
-            temp.sync_all()?;
+        let temp_path = plan.path.with_extension("jsonl.tmp");
+        let mut temp = File::create(&temp_path)?;
+        // The base goes inside the file so it is swapped in by the same rename as the bytes
+        // it describes. A base kept beside the file could survive a crash disagreeing with
+        // them, and every address would then resolve to the wrong record.
+        temp.write_all(&crate::log_framing::encode_base_header(new_base))?;
+        // Copy the retained records byte for byte rather than decoding and re-encoding
+        // them. Re-encoding could change a record's length, which would break the offset
+        // arithmetic this whole scheme rests on, and it costs a parse per record.
+        let mut source = reader.into_inner();
+        source.seek(SeekFrom::Start(split))?;
+        std::io::copy(
+            &mut BufReader::new((&mut source).take(plan.record_end.saturating_sub(split))),
+            &mut temp,
+        )?;
+        // Durable BEFORE the mutex is taken: the swap below then only has to make the few bytes
+        // appended meanwhile durable, not the whole survivor set.
+        temp.flush()?;
+        temp.sync_all()?;
+        gc_phase("scanned");
+
+        let mut inner = writer.lock_inner_raw();
+        #[cfg(test)]
+        shard_writer_phase("reclaim_publish", shard_id);
+        flush_pending_locked(&mut inner, shard_id)?;
+        inner.point_readers.clear_shard(shard_id);
+        let epoch_now = inner.gc_epoch_by_shard.get(&shard_id).copied().unwrap_or(0);
+        let floor_now = retained_block_floor(&inner, Some(&coordinator), shard_id)
+            .unwrap_or(u64::MAX);
+        let record_end_now = active_record_end(&mut inner, shard_id);
+        // Refused, not repaired: a roll renamed the piece this pass copied from, or a reader
+        // appeared that needs a record this pass was about to drop. The temp file describes a
+        // piece that no longer exists in that form. The next pass starts again from the new one.
+        if epoch_now != plan.epoch || plan.effective_retain > floor_now || record_end_now < plan.record_end {
+            drop(temp);
+            let _ = fs::remove_file(&temp_path);
+            return Ok(declined(false, true));
         }
-        fs::rename(&temp_path, path.as_path())?;
-        sync_parent_dir(&path)?;
+        // The bytes appended since the plan, which is all that can have changed: the prefix is
+        // never written again, and the records are only ever added at the end.
+        let tail = record_end_now - plan.record_end;
+        if tail > 0 {
+            let mut tail_tally = WalReadTally::start();
+            let mut live = open_wal_read(plan.path.as_path(), &mut tail_tally)?;
+            live.seek(SeekFrom::Start(plan.record_end))?;
+            std::io::copy(&mut BufReader::new(live.take(tail)), &mut temp)?;
+        }
+        temp.flush()?;
+        temp.sync_all()?;
+        drop(temp);
+        #[cfg(test)]
+        let injected = BEFORE_WAL_GC_ACTIVE_RENAME.with(|hook| hook.borrow_mut().take())
+            .map_or(Ok(()), |hook| hook());
+        // The initial floor check can avoid an unnecessary tail copy and sync.
+        // The final check also covers leases that changed while that I/O ran.
+        // Hold the selected retention lock through the namespace transition.
+        let readers = coordinator.read_retention.lock().expect("read retention lock poisoned");
+        if readers.floor().is_some_and(|floor| plan.effective_retain > floor) {
+            drop(readers);
+            let _ = fs::remove_file(&temp_path);
+            return Ok(declined(false, true));
+        }
+        let last_sequence = inner.last_sequence_by_shard.get(&shard_id).copied();
+        let rename = || fs::rename(&temp_path, plan.path.as_path());
+        #[cfg(test)]
+        let replaced = injected.and_then(|()| rename());
+        #[cfg(not(test))]
+        let replaced = rename();
+        drop(readers);
+        if let Err(error) = replaced {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+        invalidate_active_wal_piece(&mut inner, shard_id);
+        #[cfg(test)]
+        wal_replacement_error("reclaim_dirsync")?;
+        sync_parent_dir(&plan.path)?;
+        inner.dir_sync_owed_by_shard.remove(&shard_id);
         // Reclaim is the only thing that moves the base, so refresh the cache here rather than
         // letting an append compute a log id against a stale one.
         let new_header_len = crate::log_framing::encode_base_header(new_base).len() as u64;
         inner
             .base_by_shard
             .insert(shard_id, (new_base, new_header_len));
-        let bytes_after = path.metadata()?.len();
+        let bytes_after = plan.path.metadata()?.len();
         // The rewritten file ends exactly at its records: no reservation survives the rename,
         // and the record end IS the file length again. Leaving the old entries in place would
         // make the next append place its bytes against the pre-rewrite file.
@@ -2829,24 +4363,34 @@ impl LocalWriteAheadLogStore {
         // would keep exactly the figure that is now wrong -- which is what the group-commit
         // barrier's `max` did with it until a `flush` happened to overwrite it.
         note_durable_record_end(&mut inner, shard_id, bytes_after, false);
-        inner.prealloc_physical_by_shard.remove(&shard_id);
+        if let Some(sequence) = last_sequence {
+            inner.last_sequence_by_shard.insert(shard_id, sequence);
+            // The copied suffix includes every complete record through this sequence.
+            // Publish its coverage only after the replacement and parent directory are durable.
+            let durable = inner.durable_sequence_by_shard.entry(shard_id).or_default();
+            *durable = (*durable).max(sequence);
+            inner.stats.last_flushed_sequence = inner.stats.last_flushed_sequence.max(sequence);
+        }
         Ok(WriteAheadLogGcReport {
             shard_id,
             retain_from_sequence,
-            records_before,
-            records_after,
-            records_removed: records_before.saturating_sub(records_after),
-            bytes_before,
+            records_before: scan.records_before,
+            records_after: scan.records_after,
+            records_removed: scan.records_before.saturating_sub(scan.records_after),
+            bytes_before: plan.bytes_before,
             bytes_after,
             base_offset: new_base,
-            effective_retain_from_sequence: effective_retain,
-            clamped_by_block_retention,
+            effective_retain_from_sequence: plan.effective_retain,
+            clamped_by_block_retention: plan.clamped_by_block_retention,
             clamped_by_durable_index: false,
-            bytes_copied: retained_bytes,
+            bytes_copied: retained_bytes + tail,
             skipped_not_worth_rewrite: false,
+            skipped_raced: false,
             retained_bytes_carry_a_block_footer: retained_carries_a_block_footer,
             dropped_segments,
             dropped_segment_bytes: dropped_bytes,
+            full_scans_under_mutex,
+            bytes_copied_under_mutex: tail,
         })
     }
 
@@ -2866,7 +4410,8 @@ impl LocalWriteAheadLogStore {
     /// threshold is anchored on the durable manifest sequence and so survives a restart intact;
     /// the two are read together and either can release the dump.
     pub fn undumped_len_since_dump(&self, shard_id: ShardId) -> u64 {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner_raw();
         inner
             .undumped_bytes_by_shard
             .get(&shard_id)
@@ -2877,7 +4422,8 @@ impl LocalWriteAheadLogStore {
     /// Object mutations appended since this shard's last dump. See
     /// `undumped_objects_by_shard`.
     pub fn undumped_objects_since_dump(&self, shard_id: ShardId) -> u64 {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner_raw();
         inner
             .undumped_objects_by_shard
             .get(&shard_id)
@@ -2885,18 +4431,63 @@ impl LocalWriteAheadLogStore {
             .unwrap_or(0)
     }
 
+    /// Bytes appended at and above `sequence`, to within one mark stride (`BYTE_MARK_STRIDE`).
+    ///
+    /// `None` when no mark reaches back that far (the process opened the shard after that record,
+    /// or the marks aged out), which tells the caller to fall back to the whole undumped figure.
+    pub fn appended_len_since_sequence(&self, shard_id: ShardId, sequence: u64) -> Option<u64> {
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner_raw();
+        let marks = inner.byte_marks_by_shard.get(&shard_id)?;
+        let at = marks.partition_point(|(mark_sequence, _)| *mark_sequence <= sequence);
+        let (_, through) = *marks.get(at.checked_sub(1)?)?;
+        let total = inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
+        Some(total.saturating_sub(through))
+    }
+
+    /// Seed the undumped-bytes counter from what is already on disk above `sequence`.
+    ///
+    /// The counter counts appends in this process, so a shard opened over a log that a previous
+    /// process left undumped read 0 and waited a whole further gate of appends before anything
+    /// reclaimed the old tail. Called by the load path once it knows where replay started.
+    pub fn seed_undumped_from_sequence(&self, shard_id: ShardId, sequence: u64) {
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner_raw();
+        let Ok(bytes) = log_bytes_above_sequence(&inner.root, shard_id, sequence) else {
+            return;
+        };
+        let counter = inner.undumped_bytes_by_shard.entry(shard_id).or_default();
+        *counter = (*counter).max(bytes);
+    }
+
     /// Record that a dump captured this shard's log, resetting its undumped growth to 0.
     ///
     /// Called only once the dump manifest is durably written, so the counter never clears past
     /// state a crash could lose -- a restart mid-dump re-dumps rather than skipping.
     pub fn mark_dumped(&self, shard_id: ShardId) {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner_raw();
         inner.undumped_bytes_by_shard.insert(shard_id, 0);
         inner.undumped_objects_by_shard.insert(shard_id, 0);
+        // A mark at EXACTLY the dump boundary, so a write made after the dump is measured from the
+        // dump and not from the last stride mark, which can sit up to a whole stride before it.
+        let total = inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
+        if let Some(sequence) = inner.last_sequence_by_shard.get(&shard_id).copied() {
+            let marks = inner.byte_marks_by_shard.entry(shard_id).or_default();
+            if marks.back().map_or(true, |(last, _)| *last < sequence) {
+                if marks.len() >= BYTE_MARK_CAP {
+                    let kept: std::collections::VecDeque<(u64, u64)> =
+                        marks.iter().copied().step_by(2).collect();
+                    *marks = kept;
+                }
+                marks.push_back((sequence, total));
+            }
+        }
     }
 
     pub fn stats(&self, shard_id: ShardId) -> WriteAheadLogStats {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner();
         inner.stats.stats_full_scans = inner.stats.stats_full_scans.saturating_add(1);
         let path = active_wal_path(&mut inner, shard_id);
         // Durable bytes, not written bytes. An append puts a record in the file whether or not
@@ -2923,7 +4514,7 @@ impl LocalWriteAheadLogStore {
                 .unwrap_or_default(),
             persistent_bytes: sealed_bytes.saturating_add(durable_active),
             last_flushed_sequence: durable_sequence,
-            ..inner.stats
+            ..inner.point_read_counts.stats(inner.stats)
         }
     }
 
@@ -2937,7 +4528,7 @@ impl LocalWriteAheadLogStore {
     ///
     /// `stats` answers `last_sequence` with `last_wal_sequence_at`, a full-file scan. Measured by
     /// `what_one_stats_read_allocates`, that scan is **771,062 of the 776,311 bytes one
-    /// `shard_stats` read allocates over a 320-page store -- 99.3%** -- and it grows with the log,
+    /// `shard_stats` read allocates over a 320-block store -- 99.3%** -- and it grows with the log,
     /// while every other part of that read is flat or zero. `shard_stats` is what a node answers a
     /// stats request with, so the scan was paid again on every read for as long as the node was up.
     ///
@@ -2959,7 +4550,8 @@ impl LocalWriteAheadLogStore {
     /// `persistent_bytes` is computed exactly as `stats` computes it. The segment walk behind it
     /// measured a flat 497 B, so there is nothing to win by changing it and a number to lose.
     pub fn stats_without_rescan(&self, shard_id: ShardId) -> WriteAheadLogStats {
-        let mut inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner();
         // CACHE FIRST, AND THE COUNTER ONLY MOVES WHEN A SCAN ACTUALLY HAPPENS. `stats`
         // increments `stats_full_scans` unconditionally; doing that here would report scans this
         // path no longer performs to the four probes that read the counter.
@@ -2991,7 +4583,7 @@ impl LocalWriteAheadLogStore {
             last_sequence,
             persistent_bytes: sealed_bytes.saturating_add(durable_active),
             last_flushed_sequence: durable_sequence,
-            ..inner.stats
+            ..inner.point_read_counts.stats(inner.stats)
         }
     }
 
@@ -3002,7 +4594,8 @@ impl LocalWriteAheadLogStore {
     /// outside without them. Neither door is reachable in a release build.
     #[cfg(any(test, feature = "alloc-probe"))]
     pub fn probe_last_sequence_scan(&self, shard_id: ShardId) -> u64 {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner();
         last_wal_sequence_at(&inner.root, shard_id)
             .map(|(sequence, _)| sequence)
             .unwrap_or_default()
@@ -3010,19 +4603,23 @@ impl LocalWriteAheadLogStore {
 
     #[cfg(any(test, feature = "alloc-probe"))]
     pub fn probe_all_segment_bytes(&self, shard_id: ShardId) -> u64 {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner();
         wal_all_segment_bytes(&inner.root, shard_id)
     }
 
     pub fn raw_stats(&self, shard_id: ShardId) -> WriteAheadLogStats {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let Some(writer) = self.existing_shard_writer(shard_id) else {
+            return WriteAheadLogStats::default();
+        };
+        let inner = writer.lock_inner_raw();
         WriteAheadLogStats {
             last_sequence: inner
                 .last_sequence_by_shard
                 .get(&shard_id)
                 .copied()
                 .unwrap_or(inner.stats.last_sequence),
-            ..inner.stats
+            ..inner.point_read_counts.stats(inner.stats)
         }
     }
 
@@ -3035,7 +4632,8 @@ impl LocalWriteAheadLogStore {
     /// off this cached value instead. Returns 0 if this store has not yet observed the shard (no
     /// append and no scan); the write path always has, so the value equals the on-disk maximum.
     pub fn cached_last_sequence(&self, shard_id: ShardId) -> u64 {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let Some(writer) = self.existing_shard_writer(shard_id) else { return 0; };
+        let inner = writer.lock_inner_raw();
         inner
             .last_sequence_by_shard
             .get(&shard_id)
@@ -3044,24 +4642,29 @@ impl LocalWriteAheadLogStore {
     }
 
     pub fn info(&self, shard_id: ShardId) -> Result<WriteAheadLogInfo, WriteAheadLogError> {
-        let inner = self.inner.lock().expect("write-ahead log lock poisoned");
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner();
         let path = write_ahead_log_path(&inner.root, shard_id);
+        let (tail_sequence, _) = last_wal_sequence_at(&inner.root, shard_id)?;
         if !path.exists() {
+            let sealed_bytes = wal_all_segment_bytes(&inner.root, shard_id);
             return Ok(WriteAheadLogInfo {
                 shard_id,
                 path,
+                current_sequence: tail_sequence,
+                length_bytes: sealed_bytes,
+                persistent_length_bytes: sealed_bytes,
                 format_version: WRITE_AHEAD_LOG_FORMAT_VERSION,
                 ..WriteAheadLogInfo::default()
             });
         }
-        let _ = last_wal_sequence_at(&inner.root, shard_id)?;
         let (_, header_len) = read_wal_base(&path)?;
         let mut tally = WalReadTally::start();
         let mut file = open_wal_read(&path, &mut tally)?;
         file.seek(SeekFrom::Start(header_len))?;
         let mut reader = BufReader::new(file);
         let mut start_sequence = 0_u64;
-        let mut current_sequence = 0_u64;
+        let mut current_sequence = tail_sequence;
         let mut records = 0_usize;
         // Read BYTE lines, not String lines.
         //
@@ -3079,7 +4682,7 @@ impl LocalWriteAheadLogStore {
             // against a block's last record is read as a record, and the counts and sequences
             // reported here describe a log that stops at the first such boundary.
             info_at = skip_block_footer_if_due(&mut reader, info_at, info_header_len)?;
-            let Some(mut line) = read_raw_record(&mut reader)? else {
+            let Some(packed_frames::ReadRecord { bytes: mut line, physical_bytes }) = read_raw_record(&mut reader)? else {
                 match block_is_closed(&mut reader, info_at, info_header_len, info_len)? {
                     Some(next) => {
                         info_at = next;
@@ -3088,10 +4691,11 @@ impl LocalWriteAheadLogStore {
                     None => break,
                 }
             };
-            info_at = info_at.saturating_add(line.len() as u64);
+            info_at = info_at.saturating_add(physical_bytes);
             // Only a text record carries a trailing newline; a binary frame ends where its
             // declared length ends, and trimming it would take a byte of the payload.
-            if line.first() != Some(&crate::log_framing::FRAME_MAGIC_V3) {
+            if line.first() != Some(&crate::log_framing::FRAME_MAGIC_V3)
+                && line.first() != Some(&packed_frames::MAGIC) {
                 while line.last() == Some(&b'\n') || line.last() == Some(&b'\r') {
                     line.pop();
                 }
@@ -3140,12 +4744,8 @@ impl LocalWriteAheadLogStore {
 impl Default for LocalWriteAheadLogStore {
     fn default() -> Self {
         let scratch = crate::scratch::owned_scratch_dir("wals");
-        let store = Self::new(scratch.path());
-        store
-            .inner
-            .lock()
-            .expect("write-ahead log lock poisoned")
-            .scratch = Some(scratch);
+        let mut store = Self::new(scratch.path());
+        Arc::get_mut(&mut store.inner).expect("new WAL directory is unique").scratch = Some(scratch);
         store
     }
 }
@@ -3213,6 +4813,222 @@ fn drop_covered_wal_segments(
     Ok((dropped, freed))
 }
 
+/// What the reclaim pass decides under the append mutex, and then carries out without it.
+struct WalGcPlan {
+    root: PathBuf,
+    path: PathBuf,
+    effective_retain: u64,
+    clamped_by_block_retention: bool,
+    /// Where the active piece's records ended when the plan was made.
+    record_end: u64,
+    base_offset: u64,
+    header_len: u64,
+    bytes_before: u64,
+    /// The active piece's roll epoch. A swap is refused if it moved.
+    epoch: u64,
+    /// Whole-log scans the plan had to make because the append path's cache could not vouch for
+    /// the piece (first touch this process lifetime, or a foreign writer). Zero in steady state.
+    full_scans: u32,
+}
+
+/// The decision step of a reclaim pass. Runs under the append mutex and reads no record when the
+/// append path's cache is warm: the retain point comes from the cached last sequence, the record
+/// end from the cached record end, and the piece is opened once.
+///
+/// `Ok(None)` is an absent log.
+fn plan_gc_locked<'t>(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    retain_from_sequence: u64,
+    flat_append: bool,
+    retained_floor: Option<u64>,
+    tally: &'t mut WalReadTally,
+) -> Result<Option<(WalGcPlan, CountedWalFile<'t>)>, WriteAheadLogError> {
+    fs::create_dir_all(&inner.root)?;
+    let path = active_wal_path(inner, shard_id);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes_before = path.metadata()?.len();
+    let scans_before = inner.stats.append_full_scans;
+    // The same resolution an append makes: warm, it is the cached pair after one stat and, under
+    // preallocation, one byte read; cold, it is the whole-log scan, which also repairs a torn tail.
+    #[cfg(test)]
+    let flat_append = flat_append && !GC_PLAN_FORCES_FULL_SCAN.with(|force| force.get());
+    let (last_sequence, record_end) = resolve_last_sequence_for_append(inner, shard_id, flat_append)?;
+    let full_scans = inner.stats.append_full_scans.saturating_sub(scans_before) as u32;
+    // Never delete the highest-sequence record. The WAL file is the sequence-generator
+    // source on restart (append seeds last_sequence_by_shard from last_wal_sequence_at), so
+    // emptying it entirely on a full reclaim (retain_from > max) would regress the next
+    // append to sequence 1 -> sequence REUSE + silent loss: the re-used seq is <= the
+    // persisted applied_wal_sequence anchor, so replay's `sequence > watermark` filter drops
+    // it. the zone-aligned wal Truncate always retains the tail zone holding the highest
+    // sequence for exactly this continuity reason. Clamp the retain floor to keep the tail.
+    let effective_retain = retain_from_sequence.min(last_sequence);
+    // Never reclaim past the block-retention floor. A record at or above it may carry the
+    // only copy of a block's bytes -- a block in the WAL has no copy in a slab until it is
+    // dumped -- so removing it loses data that the served index still points at, and the
+    // read fails at some later, unrelated moment.
+    let floor = retained_floor.unwrap_or(u64::MAX);
+    let clamped_by_block_retention = effective_retain > floor;
+    let effective_retain = effective_retain.min(floor);
+    // The cache of open readers names pieces this pass is about to unlink.
+    inner.point_readers.clear_shard(shard_id);
+    let (base_offset, header_len) = cached_wal_base(inner, shard_id)?;
+    let source = open_wal_read(path.as_path(), tally)?;
+    let epoch = inner.gc_epoch_by_shard.get(&shard_id).copied().unwrap_or(0);
+    Ok(Some((
+        WalGcPlan {
+            root: inner.root.clone(),
+            path: (*path).clone(),
+            effective_retain,
+            clamped_by_block_retention,
+            record_end,
+            base_offset,
+            header_len,
+            bytes_before,
+            epoch,
+            full_scans,
+        },
+        source,
+    )))
+}
+
+/// Clears a shard's "a reclaim pass is running" mark on every way out, including an error and a
+/// panic, so one failed pass cannot decline every later one.
+struct GcRunning(Arc<GroupCommitCoordinator>);
+
+impl GcRunning {
+    fn begin(coordinator: Arc<GroupCommitCoordinator>) -> Option<Self> {
+        {
+            let mut readers = coordinator.read_retention.lock().expect("read retention lock poisoned");
+            if readers.collecting {
+                return None;
+            }
+            readers.collecting = true;
+        }
+        Some(Self(coordinator))
+    }
+}
+
+impl Drop for GcRunning {
+    fn drop(&mut self) {
+        if let Ok(mut readers) = self.0.read_retention.lock() {
+            readers.collecting = false;
+        }
+    }
+}
+
+/// What the walk over the retained prefix found.
+struct WalPrefixScan {
+    records_before: usize,
+    records_after: usize,
+    /// The offset of the first record at or above the retain point; `None` when there is none.
+    split: Option<u64>,
+    /// Where the walk stopped.
+    cursor: u64,
+}
+
+/// Walk the active piece's records from `header_len` to `walk_until` and find the first record at
+/// or above `effective_retain`. Reads only; takes no lock. Bounded by `walk_until` -- the record
+/// end the plan saw -- so a record appended meanwhile is never decoded here.
+fn scan_wal_prefix_for_split(
+    reader: &mut BufReader<CountedWalFile<'_>>,
+    header_len: u64,
+    walk_until: u64,
+    effective_retain: u64,
+) -> Result<WalPrefixScan, WriteAheadLogError> {
+    reader.seek(SeekFrom::Start(header_len))?;
+    let mut records_before = 0usize;
+    let mut records_after = 0usize;
+    let mut split = None;
+    let mut cursor = header_len;
+    loop {
+        if cursor >= walk_until {
+            break;
+        }
+        // Step over a block footer this lands on, before reading. The branch below only
+        // catches a boundary with PADDING in front of its footer; a block whose records end
+        // flush against the footer has none, and the footer is then read as a record -- its
+        // first byte is not a frame marker, so the reader falls to newline-delimited mode and
+        // returns a fragment.
+        //
+        // That matters more here than in a scan that only counts: `cursor` becomes `split`
+        // below, the byte offset this reclaim keeps from. A fragment read at a boundary moves
+        // the line between what is copied and what is dropped, so the pass can retain or
+        // discard the wrong records rather than merely report the wrong number of them.
+        let stepped = skip_block_footer_if_due(reader, cursor, header_len)?;
+        if stepped != cursor {
+            cursor = stepped;
+            if cursor >= walk_until {
+                break;
+            }
+        }
+        let Some(packed_frames::ReadRecord { bytes: line, physical_bytes: read }) = read_raw_record(reader)? else {
+            // Padding before a closed block's footer, or the end. The footer decides.
+            match block_is_closed(reader, cursor, header_len, walk_until)? {
+                Some(next) => {
+                    cursor = next;
+                    continue;
+                }
+                None => break,
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        // The delimiter comes off a text record and NOTHING comes off a binary frame, which
+        // ends where its declared length ends. Stripping a trailing `0x0A` off a frame takes
+        // a byte of the payload, and `decode_wal_line` below then refuses the whole sweep
+        // with `binary record is incomplete` -- so a log whose records happen to end in that
+        // byte reclaimed nothing at all, and the caller's `.ok()` rendered it as success.
+        // `info_at`'s walk already applied this rule; this one did not.
+        let trimmed = if line.first() == Some(&packed_frames::MAGIC) {
+            line.as_slice()
+        } else {
+            crate::log_framing::record_body(line.as_slice())
+        };
+        if !trimmed.iter().all(|byte| byte.is_ascii_whitespace()) {
+            records_before += 1;
+            if split.is_some() {
+                // Past the split every remaining record is retained, and the sequence is
+                // ascending, so there is nothing left to decide -- count it and move on
+                // rather than parsing it again.
+                records_after += 1;
+            } else if decode_wal_line(trimmed)?.sequence >= effective_retain {
+                split = Some(cursor);
+                records_after += 1;
+            }
+        }
+        cursor = cursor.saturating_add(read as u64);
+    }
+    Ok(WalPrefixScan { records_before, records_after, split, cursor })
+}
+
+/// Test hook: called at the named points of a reclaim pass, on the pass's own thread, with the
+/// append mutex NOT held, so a test can append, roll or count what a pass did between its steps.
+fn gc_phase(_phase: &'static str) {
+    #[cfg(test)]
+    GC_PHASE_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(_phase);
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    // Called with the append mutex held. A test may lower a read lease
+    // here, but must not enter an operation that acquires the append mutex.
+    static BEFORE_WAL_GC_ACTIVE_RENAME:
+        std::cell::RefCell<Option<Box<dyn FnOnce() -> std::io::Result<()>>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static GC_PHASE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&'static str)>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Plants the old behaviour in the plan step: resolve the log by walking it all, under the mutex.
+    pub(crate) static GC_PLAN_FORCES_FULL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// One byte at `offset`, or None at/past the end of the file.
 fn byte_at(path: &Path, offset: u64) -> Result<Option<u8>, WriteAheadLogError> {
     let mut tally = WalReadTally::start();
@@ -3277,6 +5093,10 @@ fn wal_segment_bytes() -> u64 {
 /// Zero is still accepted and still means "never roll".
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 256 * 1024;
 
+#[cfg(test)]
+#[path = "wal_info_roll_tests.rs"]
+mod info_roll_tests;
+
 thread_local! {
     /// Per-thread override of the rolling threshold.
     ///
@@ -3324,6 +5144,21 @@ fn ensure_active_wal_segment(
     inner: &mut WriteAheadLogInner,
     shard_id: ShardId,
 ) -> Result<(), WriteAheadLogError> {
+    ensure_active_wal_segment_len(inner, shard_id).map(|_| ())
+}
+
+/// [`ensure_active_wal_segment`], handing back the length of the piece it found when it was
+/// already started. The append that follows asks the same question of the same file under the
+/// same lock, so it can take this answer instead of a second `statx`.
+fn ensure_active_wal_segment_len(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+) -> Result<Option<u64>, WriteAheadLogError> {
+    // Established once: after the first append this process created or verified the piece itself,
+    // and nothing else writes to this directory.
+    if inner.verified_len_by_shard.contains_key(&shard_id) {
+        return Ok(None);
+    }
     let path = active_wal_path(inner, shard_id);
     // A piece of zero length is one that was created and never got its header, which a crash
     // between the two leaves behind. It has to be treated as absent: `read_wal_base` reads an
@@ -3333,27 +5168,86 @@ fn ensure_active_wal_segment(
     // Absent and empty take the same branch, so ONE answer decides both. Asking `metadata()`
     // for the length and `exists()` for the presence was the same `statx` issued twice about
     // the same file, back to back, under the same append lock.
-    if wal_path_len(path.as_path()).is_some_and(|length| length > 0) {
-        return Ok(());
+    if let Some(length) = wal_path_len(path.as_path()).filter(|length| *length > 0) {
+        return Ok(Some(length));
     }
     let start = log_id_after_sealed(&inner.root, shard_id)?;
     if start == 0 {
         // No sealed pieces: a log that starts at the beginning needs no header, exactly as before.
-        return Ok(());
+        return Ok(None);
     }
     let header = crate::log_framing::encode_base_header(start);
-    let mut file = File::create(path.as_path())?;
-    file.write_all(&header)?;
-    file.flush()?;
-    file.sync_all()?;
+    publish_active_wal_header(path.as_path(), &header, true, false)?;
+    inner.dir_sync_owed_by_shard.insert(shard_id);
     sync_parent_dir(&path)?;
+    inner.dir_sync_owed_by_shard.remove(&shard_id);
     inner
         .base_by_shard
         .insert(shard_id, (start, header.len() as u64));
     inner
         .verified_len_by_shard
         .insert(shard_id, header.len() as u64);
-    Ok(())
+    Ok(None)
+}
+
+// Call at the rename boundary under the store mutex and the lifetime append lock.
+// Restore the logical sequence cache only after replacement is complete.
+fn invalidate_active_wal_piece(inner: &mut WriteAheadLogInner, shard_id: ShardId) {
+    inner.verified_len_by_shard.remove(&shard_id);
+    inner.last_sequence_by_shard.remove(&shard_id);
+    inner.base_by_shard.remove(&shard_id);
+    inner.prealloc_physical_by_shard.remove(&shard_id);
+    inner.block_mode_by_shard.remove(&shard_id);
+    inner.block_last_record_by_shard.remove(&shard_id);
+    inner.durable_active_bytes_by_shard.remove(&shard_id);
+    inner.point_readers.clear_shard(shard_id);
+    inner.point_readers.clear_directory(shard_id);
+    inner.dir_sync_owed_by_shard.insert(shard_id);
+    *inner.gc_epoch_by_shard.entry(shard_id).or_default() += 1;
+}
+
+fn publish_active_wal_header(
+    path: &Path,
+    header: &[u8],
+    sync: bool,
+    rolling: bool,
+) -> std::io::Result<()> {
+    // Publish only a complete header. The lifetime append lock owns the temporary name.
+    if rolling {
+        File::create(path)?;
+        crate::fault::point("wal/roll/after_create");
+    }
+    let temp = path.with_extension("header.tmp");
+    let mut file = File::create(&temp)?;
+    if rolling {
+        #[cfg(test)]
+        if WAL_REPLACEMENT_ERROR.with(|fault| fault.get() == Some("roll_header")) {
+            file.write_all(&header[..header.len() / 2])?;
+            wal_replacement_error("roll_header")?;
+        }
+    }
+    file.write_all(header)?;
+    file.flush()?;
+    if sync {
+        file.sync_all()?;
+    }
+    fs::rename(&temp, path)
+}
+
+#[cfg(test)]
+thread_local! {
+    static WAL_TORN_TAIL_OBSERVED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static WAL_REPLACEMENT_ERROR: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn wal_replacement_error(phase: &'static str) -> std::io::Result<()> {
+    if WAL_REPLACEMENT_ERROR.with(|fault| fault.get() == Some(phase)) {
+        Err(std::io::Error::other(phase))
+    } else {
+        Ok(())
+    }
 }
 
 fn roll_wal_segment_if_due(
@@ -3366,7 +5260,13 @@ fn roll_wal_segment_if_due(
         return Ok(false);
     }
     let path = active_wal_path(inner, shard_id);
-    let length = wal_path_len(path.as_path()).unwrap_or(0);
+    // The caller that has just written a record knows where the records end, and the answer to
+    // "is the piece full" needs nothing else, so the file's length is asked for only by a caller
+    // that has no record end, or once a roll is actually due. It was one `statx` on every append.
+    let length = match record_end {
+        Some(end) => end,
+        None => wal_path_len(path.as_path()).unwrap_or(0),
+    };
     // From the cache, not the file. This runs on EVERY append to answer "is the piece full", and
     // `read_wal_base` opens the file and reads its header to do it -- through a `BufReader`, whose
     // buffer is eight kilobytes. That was 8,240 bytes and an open per write, to learn a number the
@@ -3382,6 +5282,10 @@ fn roll_wal_segment_if_due(
     if holds < threshold {
         return Ok(false);
     }
+    // A roll is due: now the file's real length matters, because a preallocated reservation past
+    // the records is trimmed before the piece is sealed.
+    let length = wal_path_len(path.as_path()).unwrap_or(0);
+    let record_end = record_end.min(length);
 
     // Trim the reservation before sealing, so a sealed piece's length IS its contents and every
     // reader that derives a sealed piece's end from its file length keeps being right.
@@ -3406,63 +5310,23 @@ fn roll_wal_segment_if_due(
         crate::durability_metrics::record_barrier("wal_seal_outgoing_piece");
         file.sync_all()?;
     }
-    inner.prealloc_physical_by_shard.remove(&shard_id);
-
-    // Seal by rename: atomic, so the piece is either being written or sealed, never neither.
     let sealed = sealed_wal_path(&inner.root, shard_id, base);
+    let last_sequence = inner.last_sequence_by_shard.get(&shard_id).copied();
     fs::rename(path.as_path(), &sealed)?;
+    invalidate_active_wal_piece(inner, shard_id);
     sync_parent_dir(&sealed)?;
-    // Sealed, and nothing to append to yet. A crash here leaves a log whose pieces are all sealed,
-    // and an absent piece reads as starting at log id zero -- which those pieces already own.
     crate::fault::point("wal/roll/after_rename");
 
-    // Start the next piece where this one ended. If a crash lands before this, the next append
-    // derives the same starting point from the sealed pieces.
+    // The next piece starts where the sealed one ended. Its directory entry is
+    // covered by the next durable append or explicit flush.
     let next_base = base.saturating_add(holds);
-    let mut file = File::create(path.as_path())?;
-    // Created, no header yet. A crash here leaves a piece of zero length, which reads as starting
-    // at log id zero for the same reason.
-    crate::fault::point("wal/roll/after_create");
-    file.write_all(&crate::log_framing::encode_base_header(next_base))?;
-    file.flush()?;
-    // No barrier for the header, and none for the directory entry. The header rides the barrier
-    // that makes the first record in this piece durable -- same file, and fsync covers the inode
-    // rather than the handle -- and if no record ever lands here the header was worth nothing. The
-    // directory entry is owed until the next durable barrier, which is before any record in this
-    // piece can be acked.
-    inner.dir_sync_owed_by_shard.insert(shard_id);
-
-    let new_header_len = crate::log_framing::encode_base_header(next_base).len() as u64;
-    inner
-        .base_by_shard
-        .insert(shard_id, (next_base, new_header_len));
-    inner.verified_len_by_shard.insert(shard_id, new_header_len);
-    // Whether a log is written in blocks is a property of the PIECE, and this just replaced it.
-    // The decision is cached per shard because it is answered once per piece, not once per
-    // append -- but nothing invalidated it here, so a shard that latched "no blocks" over a
-    // piece that was already occupied when this process first appended to it kept that answer
-    // for every piece it rolled into afterwards, however empty they started. Measured on the
-    // serving store: the binary carries the footer writer, the log rolls steadily, and not one
-    // piece across the whole store carries a footer.
-    //
-    // Dropping the entry rather than setting it: the next append re-reads the new piece, which is
-    // the same question this asks, and there is only one place that answers it.
-    inner.block_mode_by_shard.remove(&shard_id);
-    // The offset and sequence a footer would record belong to the piece that just sealed.
-    inner.block_last_record_by_shard.remove(&shard_id);
-    // How many bytes of the ACTIVE piece a barrier has covered -- and the active piece is now a
-    // different, empty one. The piece just sealed is counted from the filesystem as a sealed
-    // piece from here on, so leaving its length here counts it twice, and
-    // `persistent_length_bytes` then reports more durable bytes than the log physically holds.
-    // That is the direction the field exists to rule out: understating is survivable, overstating
-    // says unsynced records are on disk to survive a crash.
-    //
-    // It could not correct itself either. One of the three writers takes a `.max()` rather than
-    // overwriting, so a stale high value survives every barrier that path serves.
-    //
-    // Removed rather than set: absent reads as zero, and zero is what a piece whose header has
-    // not been barriered yet has actually got durable.
-    inner.durable_active_bytes_by_shard.remove(&shard_id);
+    let header = crate::log_framing::encode_base_header(next_base);
+    publish_active_wal_header(path.as_path(), &header, false, true)?;
+    inner.base_by_shard.insert(shard_id, (next_base, header.len() as u64));
+    inner.verified_len_by_shard.insert(shard_id, header.len() as u64);
+    if let Some(sequence) = last_sequence {
+        inner.last_sequence_by_shard.insert(shard_id, sequence);
+    }
     Ok(true)
 }
 
@@ -3509,6 +5373,7 @@ thread_local! {
 }
 
 fn active_wal_path(inner: &mut WriteAheadLogInner, shard_id: ShardId) -> std::sync::Arc<PathBuf> {
+    debug_assert_eq!(inner.shard_id, shard_id);
     #[cfg(test)]
     ACTIVE_PATH_CALLS.with(|calls| calls.set(calls.get() + 1));
     if let Some(path) = inner.active_path_by_shard.get(&shard_id) {
@@ -3619,14 +5484,17 @@ struct WalPiece {
 /// find out. Keeping them costs nothing and is what lets a walk decide from the name alone that a
 /// piece is behind it.
 fn wal_segment_pieces(root: &Path, shard_id: ShardId) -> Vec<WalPiece> {
+    wal_segment_pieces_from_entries(root, shard_id, fs::read_dir(root).into_iter().flatten().flatten())
+}
+
+fn wal_segment_pieces_from_entries(
+    root: &Path, shard_id: ShardId, entries: impl Iterator<Item = fs::DirEntry>,
+) -> Vec<WalPiece> {
     #[cfg(test)]
     WAL_SEGMENT_LISTINGS.with(|listings| listings.set(listings.get() + 1));
     // Built once for the whole listing rather than once per file: see `SealedNameParts`.
     let parts = SealedNameParts::for_shard(shard_id);
-    let mut sealed = fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
+    let mut sealed = entries
         .map(|entry| entry.path())
         .inspect(|_| {
             // The ENTRIES, not the call. This is the quantity that grows with the directory, and
@@ -3683,7 +5551,17 @@ fn locate_log_id(
     shard_id: ShardId,
     log_id: u64,
 ) -> Result<Option<(PathBuf, u64)>, WriteAheadLogError> {
-    for path in wal_segment_paths(root, shard_id) {
+    let pieces = wal_segment_pieces(root, shard_id);
+    for (index, piece) in pieces.iter().enumerate() {
+        // Sealed names already carry ordered base offsets. A piece before the next sealed
+        // base cannot own this address; opening its header would only repeat the listing.
+        // Always inspect the selected candidate and the active piece's actual header.
+        if pieces.get(index + 1).and_then(|next| next.starts_at)
+            .is_some_and(|next| log_id >= next)
+        {
+            continue;
+        }
+        let path = &piece.path;
         if !path.exists() {
             continue;
         }
@@ -3698,97 +5576,82 @@ fn locate_log_id(
             return Ok(None);
         }
         if log_id - base < holds {
-            return Ok(Some((path, header_len + (log_id - base))));
+            return Ok(Some((path.clone(), header_len + (log_id - base))));
         }
     }
     Ok(None)
 }
 
-/// Whether a handle still refers to a file that exists under some name.
+/// The error text a second process gets when it opens a log another process already owns.
+pub const WAL_DIRECTORY_OWNED_BY_ANOTHER_PROCESS: &str = "wal_directory_owned_by_another_process";
+
+/// The append lock is a marker: the lock itself is taken ONCE per (store, shard) and kept.
 ///
-/// A descriptor outlives the unlinking of its file, and `flock` on an unlinked inode succeeds --
-/// so a cached lock handle whose file has been removed would grant a lock nobody else contends
-/// for. Checked per acquisition; a link count of zero means re-open.
-#[cfg(unix)]
-fn still_linked(file: &File) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    file.metadata().map(|meta| meta.nlink() > 0).unwrap_or(false)
-}
-
-/// Locks are advisory no-ops off unix, so a stale handle costs nothing there.
-#[cfg(not(unix))]
-fn still_linked(_file: &File) -> bool {
-    true
-}
-
-struct WalAppendLock {
-    file: std::sync::Arc<File>,
-}
+/// THE CONTRACT: a log directory has one writer process. The lock file is locked exclusively and
+/// without waiting the first time a store appends to a shard, and the descriptor is kept for the
+/// life of the store, so a second process opening the same directory is refused at its first
+/// append instead of interleaving with this one. It used to be taken and released around every
+/// append -- a `flock` pair, an `fstat` and the probes that went with them, on every acked write,
+/// to guard against a writer the deployment does not have.
+///
+/// `flock` is per open file description, so a second store on the same directory in the SAME
+/// process is refused too: that is a second writer, and nothing else in this module would keep
+/// the two from placing bytes at the same offset.
+struct WalAppendLock;
 
 impl WalAppendLock {
-    /// Take the append lock, opening the lock file only the first time this shard needs it.
-    ///
-    /// An `Arc` clone is a refcount bump, so taking the lock allocates nothing once the handle
-    /// exists. What still happens every time is the `flock` and its release -- that is the lock.
     fn acquire(
         inner: &mut WriteAheadLogInner,
         shard_id: ShardId,
     ) -> Result<Self, WriteAheadLogError> {
-        let file = match inner.append_lock_by_shard.get(&shard_id) {
-            // Only if the handle still names a file. A cached descriptor on an UNLINKED inode
-            // would still lock successfully while another process, opening the path afresh, locked
-            // a different inode -- both would think they held the append lock. Re-opening by path
-            // every time made that impossible; this restores the guarantee for the cost of one
-            // fstat, which is still cheaper than the open and close it replaces.
-            Some(file) if still_linked(file) => file.clone(),
-            _ => {
-                fs::create_dir_all(&inner.root)?;
-                let path = inner.root.join(format!("shard-{shard_id}.wal.lock"));
-                let file = std::sync::Arc::new(
-                    OpenOptions::new()
-                        .create(true)
-                        .read(true)
-                        .write(true)
-                        .open(path)?,
-                );
-                inner.append_lock_by_shard.insert(shard_id, file.clone());
-                file
-            }
-        };
-        lock_file_exclusive(&file)?;
-        Ok(Self { file })
+        debug_assert_eq!(inner.shard_id, shard_id);
+        if inner.append_lock_by_shard.contains_key(&shard_id) {
+            return Ok(Self);
+        }
+        #[cfg(test)]
+        shard_writer_phase("cold_open", shard_id);
+        fs::create_dir_all(&inner.root)?;
+        let path = inner.root.join(format!("shard-{shard_id}.wal.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        #[cfg(test)]
+        WAL_LOCK_ACQUISITIONS.with(|count| count.set(count.get() + 1));
+        try_lock_file_exclusive(&file)?;
+        inner.append_lock_by_shard.insert(shard_id, std::sync::Arc::new(file));
+        Ok(Self)
     }
 }
 
-impl Drop for WalAppendLock {
-    fn drop(&mut self) {
-        let _ = unlock_file(&self.file);
-    }
+/// How many times a log took its lock file. Test-only: the contract is that it is once per shard,
+/// however many appends follow.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WAL_LOCK_ACQUISITIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(unix)]
-fn lock_file_exclusive(file: &File) -> Result<(), std::io::Error> {
+fn try_lock_file_exclusive(file: &File) -> Result<(), std::io::Error> {
     const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
     loop {
-        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
         if rc == 0 {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(err);
+        match err.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    WAL_DIRECTORY_OWNED_BY_ANOTHER_PROCESS,
+                ));
+            }
+            _ => return Err(err),
         }
-    }
-}
-
-#[cfg(unix)]
-fn unlock_file(file: &File) -> Result<(), std::io::Error> {
-    const LOCK_UN: i32 = 8;
-    let rc = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -3797,13 +5660,9 @@ unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
 }
 
+/// Locks are advisory no-ops off unix.
 #[cfg(not(unix))]
-fn lock_file_exclusive(_file: &File) -> Result<(), std::io::Error> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn unlock_file(_file: &File) -> Result<(), std::io::Error> {
+fn try_lock_file_exclusive(_file: &File) -> Result<(), std::io::Error> {
     Ok(())
 }
 
@@ -3835,6 +5694,17 @@ fn resolve_last_sequence_for_append(
     shard_id: ShardId,
     flat_append: bool,
 ) -> Result<(u64, u64), WriteAheadLogError> {
+    resolve_last_sequence_for_append_known(inner, shard_id, flat_append, None)
+}
+
+/// [`resolve_last_sequence_for_append`] with the active piece's length when the caller has just
+/// measured it under the same append lock, which saves the `statx` that would measure it again.
+fn resolve_last_sequence_for_append_known(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    flat_append: bool,
+    known_len: Option<u64>,
+) -> Result<(u64, u64), WriteAheadLogError> {
     let cached_last_sequence = inner
         .last_sequence_by_shard
         .get(&shard_id)
@@ -3845,37 +5715,18 @@ fn resolve_last_sequence_for_append(
             inner.last_sequence_by_shard.contains_key(&shard_id),
             inner.verified_len_by_shard.get(&shard_id),
         ) {
-            let path = active_wal_path(inner, shard_id);
-            let on_disk_len = wal_path_len(path.as_path()).unwrap_or(0);
-            // Under preallocation the file is allowed to be longer than the records; unchanged
-            // means "still exactly the size this process grew it to". Either way, the offset
-            // handed back is where the RECORDS end, which is where the next one goes.
-            let expected_physical = if wal_preallocate_enabled() {
-                inner
-                    .prealloc_physical_by_shard
-                    .get(&shard_id)
-                    .copied()
-                    .unwrap_or(verified_len)
-            } else {
-                verified_len
-            };
-            if on_disk_len == expected_physical {
-                // An unchanged length is not enough under preallocation: another process
-                // appending INSIDE the reservation leaves the file the same size. Its write
-                // starts with a frame byte, never NUL, so one byte read at our record end tells
-                // the two apart -- zero (or reading at the very end) means the reservation is
-                // still ours from here on.
-                let interloper = wal_preallocate_enabled()
-                    && verified_len < on_disk_len
-                    && byte_at(&path, verified_len)?.is_some_and(|byte| byte != 0);
-                if !interloper {
-                    return Ok((cached_last_sequence, verified_len));
-                }
-            }
+            // This process is the log's only writer (the lock above is held for the store's life),
+            // so the cached pair is authoritative: no `statx` to compare the length, and no
+            // one-byte read to look for another process inside the reservation. The first append
+            // after open has no cache and takes the scan below, which is the one tail check.
+            let _ = known_len;
+            return Ok((cached_last_sequence, verified_len));
         }
     }
     inner.stats.append_full_scans = inner.stats.append_full_scans.saturating_add(1);
-    let (disk_last_sequence, active_record_end) = last_wal_sequence_at(&inner.root, shard_id)?;
+    #[cfg(test)]
+    shard_writer_phase("cold_scan", shard_id);
+    let (disk_last_sequence, active_record_end) = reconcile_owned_wal_tail(inner, shard_id)?;
     // The scan may have truncated a torn tail, and under preallocation it reports where the
     // records stop rather than where the file ends -- the file may keep a zeros reservation
     // after them. The next append belongs at the record end; the fast path compares the file
@@ -3914,7 +5765,7 @@ fn resolve_last_sequence_for_append(
 ///
 /// That gap is not free. Pieces arrive faster than 64 per reclaim round on a busy log, so the
 /// backlog grows and the log never drains, and a log that does not drain is paid for at every
-/// restart: on a store whose page scan has been removed, draining the WAL took a restart from
+/// restart: on a store whose block scan has been removed, draining the WAL took a restart from
 /// 5,456 ms to 1,908 ms.
 ///
 /// 1024 is ~0.5 s of held lock at the measured rate and drains a backlog like that in one pass. It
@@ -3961,13 +5812,50 @@ pub fn group_commit_configured() -> bool {
 }
 
 /// `TS_WAL_COMMIT_DELAY_US` (config `[wal] commit_delay_us`): optional deliberate widening of the
-/// group-commit batch window under extreme load. Default 0 = pure timer-less coalescing (the group
-/// is exactly what accumulates during one durable barrier's in-flight duration).
+/// group-commit batch window under extreme load. Default 0 leaves timing to the adaptive policy,
+/// which opens a window only after same-shard concurrency is observed.
 pub fn group_commit_delay() -> std::time::Duration {
     let micros = std::env::var("TS_WAL_COMMIT_DELAY_US")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0);
+    std::time::Duration::from_micros(micros)
+}
+
+/// The window the group-write barrier holds a write for when other writers are in sight
+/// (`TS_WAL_STREAM_WINDOW_US`, microseconds, default 0 = start the write at once). Separate from
+/// `adaptive_group_commit_delay`, whose 1 ms default belongs to the per-record barrier.
+pub fn stream_adaptive_window() -> std::time::Duration {
+    let micros = std::env::var("TS_WAL_STREAM_WINDOW_US")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    std::time::Duration::from_micros(micros)
+}
+
+/// A short batch window used only after same-shard barrier contention has been observed.
+///
+/// Unlike [`group_commit_delay`], this does not tax an isolated writer: the first uncovered
+/// barrier for a shard runs immediately. A queued caller arms the next uncovered barrier, which
+/// then gives concurrent appenders a bounded chance to join the same fsync. Set to zero to keep
+/// purely arrival-driven grouping.
+pub fn adaptive_group_commit_delay() -> std::time::Duration {
+    let micros = std::env::var("TS_WAL_ADAPTIVE_COMMIT_DELAY_US")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(1_000);
+    std::time::Duration::from_micros(micros)
+}
+
+/// How long a shard remembers recently observed write concurrency.
+///
+/// The memory is intentionally short: it bridges staggered barrier arrivals in a busy workload,
+/// then expires so a shard that becomes serial returns to the timer-free path.
+pub fn adaptive_group_commit_hold() -> std::time::Duration {
+    let micros = std::env::var("TS_WAL_ADAPTIVE_COMMIT_HOLD_US")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(100_000);
     std::time::Duration::from_micros(micros)
 }
 
@@ -4040,6 +5928,8 @@ fn shard_uses_blocks(
 thread_local! {
     pub(crate) static WAL_FILE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static WAL_FILE_STATS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Opens the barrier made by path because no handle came from the write it covers.
+    pub(crate) static WAL_BARRIER_REOPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How many times a walk LISTS the log's directory, and how many pieces it reads a HEADER from.
@@ -4409,6 +6299,228 @@ fn append_record_locked(
     append_record_locked_on(inner, record, sync, known_offset, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_WARM_WAL_FRAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static AFTER_COLD_WAL_RECONCILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn buffered_append_position(inner: &WriteAheadLogInner, shard_id: ShardId) -> Option<(u64, Option<u64>)> {
+    if !inner.append_lock_by_shard.contains_key(&shard_id)
+        || !inner.verified_len_by_shard.contains_key(&shard_id)
+    {
+        return None;
+    }
+    inner.pending_by_shard.get(&shard_id).filter(|pending| !pending.bytes.is_empty())?;
+    Some((
+        inner.last_sequence_by_shard.get(&shard_id).copied()?,
+        inner.gc_epoch_by_shard.get(&shard_id).copied(),
+    ))
+}
+
+fn encode_buffered_record(record: &WriteAheadLogRecord, bytes: &mut Vec<u8>) -> Result<(), WriteAheadLogError> {
+    if crate::log_framing::binary_frame_enabled() {
+        crate::wal_proto::encode_binary_frame_into(record, bytes).map_err(|err| {
+            WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}"))
+        })?;
+    } else {
+        let payload = encode_wal_payload(record)?;
+        crate::log_framing::encode_record_into(&payload, bytes);
+    }
+    Ok(())
+}
+
+/// Add an encoded record to the shard's write buffer. Returns the file offset it will occupy,
+/// or `None` when it has to take the unbuffered path (it crosses a block boundary, where a footer
+/// is written at a computed offset, or the log's end is not known yet).
+///
+/// Everything the unbuffered primitive maintains per record is maintained here at the same moment,
+/// except the facts about the FILE, which change when the batch is written: `verified_len` (the
+/// end of the records on disk), the write counters and `persistent_bytes`.
+fn buffer_record_locked(
+    inner: &mut WriteAheadLogInner,
+    record: &WriteAheadLogRecord,
+    bytes: &[u8],
+) -> Result<Option<u64>, WriteAheadLogError> {
+    let shard_id = record.shard_id;
+    let Some(flushed_end) = inner.verified_len_by_shard.get(&shard_id).copied() else {
+        return Ok(None);
+    };
+    let pending_len = inner
+        .pending_by_shard
+        .get(&shard_id)
+        .map_or(0, |pending| pending.bytes.len() as u64);
+    let offset = flushed_end.saturating_add(pending_len);
+    let path = active_wal_path(inner, shard_id);
+    let uses_blocks = shard_uses_blocks(inner, shard_id, &path)?;
+    if uses_blocks {
+        let (_, header_len) = cached_wal_base(inner, shard_id)?;
+        if offset >= header_len {
+            let relative = offset - header_len;
+            let data_end = block_data_end(block_of(relative));
+            if relative + bytes.len() as u64 > data_end && relative <= data_end {
+                return Ok(None);
+            }
+        }
+    }
+    let size = bytes.len();
+    let pending = inner.pending_by_shard.entry(shard_id).or_default();
+    if pending.bytes.is_empty() {
+        pending.start = flushed_end;
+    }
+    pending.bytes.extend_from_slice(bytes);
+    inner.pending_total += size;
+    // Publish under the writer guard; dequeue never clears a later enrollment.
+    inner.ready.lock().expect("WAL ready set poisoned").insert(shard_id);
+    if inner.block_mode_by_shard.get(&shard_id).copied().unwrap_or(false) {
+        inner
+            .block_last_record_by_shard
+            .insert(shard_id, (offset, record.sequence));
+    }
+    inner.group_records += 1;
+    // Counted when the record is buffered, as the unbuffered primitive counts it when written:
+    // these are growth counters for the dump budget and nothing reads them mid-batch.
+    note_appended_bytes(inner, shard_id, record.sequence, size as u64);
+    *inner.undumped_objects_by_shard.entry(shard_id).or_default() +=
+        record.outcomes.len().max(1) as u64;
+    Ok(Some(offset))
+}
+
+/// Write a shard's buffered records to its log file in one `write`.
+///
+/// Under the cross-process append lock, at the offset the first buffered byte was assigned. A
+/// positioned write, so a retry after a partial failure rewrites the same bytes over the same
+/// place instead of appending a second copy after the torn part. On failure the bytes stay
+/// buffered (and `verified_len` does not move): nothing is lost, and the barrier that asked
+/// reports the error instead of a success.
+fn flush_pending_locked(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+) -> Result<(), WriteAheadLogError> {
+    flush_pending_locked_file(inner, shard_id).map(|_| ())
+}
+
+/// [`flush_pending_locked`], handing back the handle the batch was written through (`None` when
+/// there was nothing buffered). The barrier that follows syncs THAT handle: it is the file the
+/// bytes went into, and it spares the second `open` of the same path.
+fn flush_pending_locked_file(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+) -> Result<Option<File>, WriteAheadLogError> {
+    let Some(pending) = inner.pending_by_shard.get_mut(&shard_id) else {
+        return Ok(None);
+    };
+    if pending.bytes.is_empty() {
+        return Ok(None);
+    }
+    let start = pending.start;
+    let bytes = std::mem::take(&mut pending.bytes);
+    let path = active_wal_path(inner, shard_id);
+    match write_batch_bytes(inner, shard_id, path.as_path(), start, &bytes) {
+        Ok(file) => {
+            let end = start.saturating_add(bytes.len() as u64);
+            inner.pending_total = inner.pending_total.saturating_sub(bytes.len());
+            inner.verified_len_by_shard.insert(shard_id, end);
+            inner.stats.writes += 1;
+            inner.stats.bytes_written += bytes.len() as u64;
+            inner.stats.persistent_bytes = end;
+            inner.group_writes += 1;
+            // Keep the allocation for the next batch.
+            let mut recycled = bytes;
+            recycled.clear();
+            if let Some(pending) = inner.pending_by_shard.get_mut(&shard_id) {
+                pending.start = end;
+                pending.bytes = recycled;
+            }
+            Ok(Some(file))
+        }
+        Err(err) => {
+            if let Some(pending) = inner.pending_by_shard.get_mut(&shard_id) {
+                pending.bytes = bytes;
+            }
+            Err(err)
+        }
+    }
+}
+
+fn write_batch_bytes(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    path: &Path,
+    start: u64,
+    bytes: &[u8],
+) -> Result<File, WriteAheadLogError> {
+    let _append_lock = WalAppendLock::acquire(inner, shard_id)?;
+    #[cfg(test)]
+    WAL_FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
+    let file = OpenOptions::new().create(true).write(true).open(path)?;
+    if wal_preallocate_enabled() {
+        let needed = start.saturating_add(bytes.len() as u64);
+        let physical = file.metadata()?.len();
+        let physical = if physical < needed {
+            // Grown to a chunk boundary, as the unbuffered primitive does, so the barrier persists
+            // a size once per chunk rather than once per batch.
+            let chunk = wal_preallocate_chunk();
+            let target = needed
+                .saturating_add(chunk.saturating_sub(1))
+                .saturating_div(chunk)
+                .saturating_mul(chunk);
+            file.set_len(target)?;
+            target
+        } else {
+            physical
+        };
+        inner.prealloc_physical_by_shard.insert(shard_id, physical);
+    }
+    #[cfg(test)]
+    {
+        // Only the thread that armed the fault may consume it: the suite runs tests in parallel
+        // and any of them that writes a batch would otherwise take another test's injected fault.
+        let limit = if torn_batch_owner_is_current_thread() {
+            TORN_BATCH_WRITE_BYTES.swap(-1, AtomicOrdering::SeqCst)
+        } else {
+            -1
+        };
+        if limit >= 0 {
+            let torn = (limit as usize).min(bytes.len());
+            write_all_at_offset(&file, &bytes[..torn], start)?;
+            return Err(WriteAheadLogError::Io(std::io::Error::other(
+                "injected: write torn part-way through a batch",
+            )));
+        }
+    }
+    write_all_at_offset(&file, bytes, start)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn write_all_at_offset(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
+}
+
+#[cfg(not(unix))]
+fn write_all_at_offset(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(bytes)
+}
+
+fn recycle_encode_scratch(inner: &mut WriteAheadLogInner, bytes: Vec<u8>) {
+    // Compression reserves for the input bound; retain at most twice the final frame or 1 MiB.
+    let useful_capacity = bytes.len().saturating_mul(2).max(1024 * 1024);
+    inner.encode_scratch = if bytes.capacity() <= useful_capacity { bytes } else { Vec::new() };
+}
+
+#[cfg(test)]
+#[path = "wal_frame_reuse_tests.rs"]
+mod frame_reuse_tests;
+
 /// The same append, optionally writing through a handle the caller already opened.
 ///
 /// Only the atomic batch passes one. It holds the append lock and the `inner` lock across its
@@ -4422,6 +6534,10 @@ fn append_record_locked_on(
     known_offset: Option<u64>,
     reuse: Option<(&mut std::fs::File, &mut u64)>,
 ) -> Result<WriteAheadLogAppendReport, WriteAheadLogError> {
+    // This primitive places a record at the end of the records ON DISK. Buffered group-commit
+    // records that are not on disk yet would be overwritten by it, so they are written first -- and
+    // if they cannot be, this append fails rather than writing past them.
+    flush_pending_locked(inner, record.shard_id)?;
     let path = active_wal_path(inner, record.shard_id);
     // The caller has usually just measured this under the same append lock, so taking its answer
     // costs nothing and asking again costs a stat. With no answer in hand, the record end comes
@@ -4437,7 +6553,7 @@ fn append_record_locked_on(
                 if wal_preallocate_enabled() && path.exists() {
                     // Cold under the gate: the file may end in a reservation another process
                     // left, so ask the tail scan where the records stop.
-                    let (_, record_end) = last_wal_sequence_in(&path)?;
+                    let (_, record_end) = reconcile_owned_wal_tail(inner, record.shard_id)?;
                     record_end
                 } else {
                     path.metadata().map(|metadata| metadata.len()).unwrap_or(0)
@@ -4451,56 +6567,23 @@ fn append_record_locked_on(
     // Taken out and returned below: framing borrows the buffer while the rest of `inner` is still
     // needed, and `mem::take` is the cheap way to say that without splitting the struct.
     let mut bytes = std::mem::take(&mut inner.encode_scratch);
-    // BOTH flags, not just the first. The fused path writes the RAW marker and unescaped
-    // protobuf, which is what the length-prefixed frame wants and what the LINE frame cannot
-    // take: a line frame has to escape the newlines out of the payload first, and carries a
-    // different marker to say so. Fusing on `binary_records` alone wrote raw bytes into a line
-    // frame, and a value containing a newline then split into two unreadable records --
-    // `what_each_frame_costs_on_disk` toggles the frame flag precisely to catch that, and did.
-    // Compression is excluded from the borrowing writer deliberately: it reserves
-    // the frame from a length the payload does not have yet. See `encode`.
-    if crate::log_framing::binary_frame_enabled()
-        && !crate::wal_proto::compress_records_enabled()
-    {
-        // The payload lands directly in the frame. Building it separately meant carrying the
-        // record twice -- once into its own buffer and once into this one -- and at a four
-        // kilobyte value the second copy was four kilobytes of pure duplication.
-        let prepared = crate::wal_proto::prepare(record).map_err(|err| {
-            WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}"))
-        })?;
-        let written = crate::log_framing::encode_framed_into(
-            prepared.payload_len(),
-            |out| prepared.put(record, out),
-            &mut bytes,
-        );
-        match written {
-            // The record wrote a different number of bytes than it measured. The frame declares
-            // its length up front, so writing it would make every record after it unreadable --
-            // fail the append instead, with the buffer already cleared.
-            Err(mismatch) => {
-                inner.encode_scratch = bytes;
-                return Err(WriteAheadLogError::Corruption(format!(
-                    "engine wal record framing failed: {mismatch}"
-                )));
-            }
-            Ok(Err(err)) => {
-                inner.encode_scratch = bytes;
-                return Err(WriteAheadLogError::Corruption(format!(
-                    "engine wal record encode failed: {err}"
-                )));
-            }
-            Ok(Ok(())) => {}
+    #[cfg(test)]
+    shard_writer_phase("encode", record.shard_id);
+    // Binary frames can reuse their output even when compression determines the final length.
+    // Line frames still require escaped payload bytes and retain their existing encoder.
+    if crate::log_framing::binary_frame_enabled() {
+        if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
+            recycle_encode_scratch(inner, bytes);
+            return Err(WriteAheadLogError::Corruption(format!(
+                "engine wal record encode failed: {err}"
+            )));
         }
     } else {
         let payload = encode_wal_payload(record)?;
         crate::log_framing::encode_record_into(&payload, &mut bytes);
     }
-    // Close the block if this record will not fit in what is left of it, and start the next.
-    //
-    // A record is never split across the boundary: the one that does not fit moves whole into
-    // the next block. That wastes the tail of a block -- bounded by the largest record -- and
-    // buys a reader that never has to reassemble anything, which is the trade a log makes when
-    // its own footer is the thing keeping recovery cheap.
+    // Binary frames can span footer slots. Only a short remainder that cannot hold the
+    // packed header is padded; delimited and already occupied layouts retain their old path.
     let mut close_block_and_advance: Option<(u64, Vec<u8>)> = None;
     if shard_uses_blocks(inner, record.shard_id, &path)? {
         let (_, header_len) = cached_wal_base(inner, record.shard_id)?;
@@ -4519,21 +6602,30 @@ fn append_record_locked_on(
             // fall back to walking it, which is correct and only unoptimised.
             let slot_is_free = relative <= data_end;
             if relative + bytes.len() as u64 > data_end && slot_is_free {
-                // What this block ends up describing: the last record that STARTED in it.
-                let (last_offset, last_sequence) = inner
-                    .block_last_record_by_shard
-                    .get(&record.shard_id)
-                    .copied()
-                    .unwrap_or((offset, record.sequence.saturating_sub(1)));
-                let slot = encode_block_footer(
-                    index,
-                    (relative.saturating_sub(index * WAL_BLOCK_BYTES)) as u32,
-                    last_offset,
-                    last_sequence,
-                    0,
-                );
-                close_block_and_advance = Some((header_len + block_footer_at(index), slot));
-                offset = header_len + (index + 1) * WAL_BLOCK_BYTES;
+                let packable = bytes.first() == Some(&crate::log_framing::FRAME_MAGIC_V3)
+                    && u32::try_from(bytes.len()).is_ok();
+                if packable && data_end - relative > packed_frames::HEADER_BYTES as u64 {
+                    bytes = packed_frames::pack(&bytes, offset, header_len, record.sequence);
+                } else {
+                    // Close after the last complete record before moving past a short tail.
+                    let (last_offset, last_sequence) = inner
+                        .block_last_record_by_shard
+                        .get(&record.shard_id)
+                        .copied()
+                        .unwrap_or((offset, record.sequence.saturating_sub(1)));
+                    let slot = encode_block_footer(
+                        index,
+                        (relative.saturating_sub(index * WAL_BLOCK_BYTES)) as u32,
+                        last_offset,
+                        last_sequence,
+                        0,
+                    );
+                    close_block_and_advance = Some((header_len + block_footer_at(index), slot));
+                    offset = header_len + (index + 1) * WAL_BLOCK_BYTES;
+                    if packable && bytes.len() as u64 > WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES {
+                        bytes = packed_frames::pack(&bytes, offset, header_len, record.sequence);
+                    }
+                }
             }
             // When the slot is occupied nothing happens at all: no footer, and no advance
             // either. Advancing was the first attempt and it lost every record written
@@ -4680,12 +6772,9 @@ fn append_record_locked_on(
         *durable_sequence = (*durable_sequence).max(record.sequence);
     }
     let size = bytes.len() as u64;
-    // Every append path funnels through here, so this is the one place the undumped growth has
-    // to be counted for all of them.
-    *inner
-        .undumped_bytes_by_shard
-        .entry(record.shard_id)
-        .or_default() += size;
+    // The unbuffered primitive's own accounting; the buffered group-commit path calls the same
+    // helper when it buffers a record.
+    note_appended_bytes(inner, record.shard_id, record.sequence, size);
     // The same funnel, in the quantity the writer's batching cannot move. A record built from
     // outcomes carries one per object it mutated (`append_batch_as_one_record` is the whole batch
     // in one record); a record that carries none is one command, so one mutation. `max(1)` is not
@@ -4698,7 +6787,7 @@ fn append_record_locked_on(
     // Give the buffer back with its capacity, which is the whole reason it was borrowed. An early
     // return above simply drops it and the next append allocates once -- correct either way, just
     // not free that once.
-    inner.encode_scratch = bytes;
+    recycle_encode_scratch(inner, bytes);
     Ok(WriteAheadLogAppendReport {
         shard_id: record.shard_id,
         requested_sequence: record.sequence,
@@ -4785,7 +6874,33 @@ fn read_wal_base(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
         let mut file = open_wal_read(path, &mut tally)?;
         file.read_window(&mut window)?
     };
-    let scanned = &window[..read];
+    match decode_wal_base_probe(&window[..read])? {
+        Some(base) => Ok(base),
+        None => read_wal_base_buffered(path),
+    }
+}
+
+/// Read the base from the same descriptor that will serve the record. A concurrent rename
+/// must not combine an old path header with the bytes of its replacement.
+fn read_wal_base_from_file(file: &mut File) -> Result<(u64, u64), WriteAheadLogError> {
+    #[cfg(test)]
+    WAL_SEGMENT_HEADER_READS.with(|reads| reads.set(reads.get() + 1));
+    file.seek(SeekFrom::Start(0))?;
+    let mut window = [0u8; WAL_BASE_HEADER_PROBE_BYTES];
+    let read = file.read(&mut window)?;
+    if let Some(base) = decode_wal_base_probe(&window[..read])? { return Ok(base); }
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let read = reader.read_until(b'\n', &mut line)?;
+    match crate::log_framing::decode_base_header(&line)? {
+        Some(base) => Ok((base, read as u64)),
+        None => Ok((0, 0)),
+    }
+}
+
+fn decode_wal_base_probe(scanned: &[u8]) -> Result<Option<(u64, u64)>, WriteAheadLogError> {
+    let read = scanned.len();
     let line: &[u8] = match scanned.iter().position(|byte| *byte == b'\n') {
         // The terminated header line, inside the window. Every piece this engine has ever
         // written is this shape.
@@ -4802,18 +6917,18 @@ fn read_wal_base(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
         // called base zero. Read it the way the buffered reader did and let the decoder refuse
         // it.
         None if scanned.starts_with(crate::log_framing::BASE_HEADER_MAGIC) => {
-            return read_wal_base_buffered(path);
+            return Ok(None);
         }
         // A full window with no terminator and no magic: not a header, and the buffered reader
         // would have read to the first newline in the file to reach the same conclusion.
-        None => return Ok((0, 0)),
+        None => return Ok(Some((0, 0))),
     };
     if line.is_empty() {
-        return Ok((0, 0));
+        return Ok(Some((0, 0)));
     }
     match crate::log_framing::decode_base_header(line)? {
-        Some(base) => Ok((base, line.len() as u64)),
-        None => Ok((0, 0)),
+        Some(base) => Ok(Some((base, line.len() as u64))),
+        None => Ok(Some((0, 0))),
     }
 }
 
@@ -4891,6 +7006,48 @@ pub(crate) fn wal_base_header_probe_bytes() -> usize {
 /// end is what an appender needs -- it is where the next record goes -- and under preallocation
 /// it is the one length the file's own size no longer answers.
 fn last_wal_sequence_at(root: &Path, shard_id: ShardId) -> Result<(u64, u64), WriteAheadLogError> {
+    scan_wal_tail(root, shard_id, None)
+}
+
+// An observer never seeds the owning cache. On Unix also reject a path
+// replacement between its read-only scan, file open, and completion.
+fn same_observed_wal_piece(before: Option<&fs::Metadata>, file: &File) -> bool {
+    same_observed_wal_metadata(before, file.metadata().ok().as_ref())
+}
+
+fn same_observed_wal_path(before: Option<&fs::Metadata>, path: &Path) -> bool {
+    same_observed_wal_metadata(before, path.metadata().ok().as_ref())
+}
+
+#[cfg(unix)]
+fn same_observed_wal_metadata(before: Option<&fs::Metadata>, after: Option<&fs::Metadata>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    before.zip(after).is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_observed_wal_metadata(before: Option<&fs::Metadata>, after: Option<&fs::Metadata>) -> bool {
+    before.is_some() && after.is_some()
+}
+
+fn reconcile_owned_wal_tail(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+) -> Result<(u64, u64), WriteAheadLogError> {
+    if !inner.append_lock_by_shard.contains_key(&shard_id) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "WAL tail repair requires append ownership").into());
+    }
+    let active = active_wal_path(inner, shard_id);
+    scan_wal_tail(&inner.root, shard_id, Some(active.as_path()))
+}
+
+fn scan_wal_tail(
+    root: &Path,
+    shard_id: ShardId,
+    owned_active: Option<&Path>,
+) -> Result<(u64, u64), WriteAheadLogError> {
+    #[cfg(test)]
+    SELECTED_FLUSH_TAIL_SCANS.with(|count| count.set(count.get() + 1));
     // Newest first: the piece being written is empty right after a roll, and an empty piece is not
     // where the log ends. Only the piece being written can have a torn tail -- the sealed ones were
     // whole when they were renamed -- so this repairs that one and reads the rest.
@@ -4898,7 +7055,8 @@ fn last_wal_sequence_at(root: &Path, shard_id: ShardId) -> Result<(u64, u64), Wr
     pieces.reverse();
     let mut active_record_end = None;
     for piece in pieces {
-        let (sequence, record_end) = last_wal_sequence_in(&piece)?;
+        let repair = owned_active == Some(piece.as_path());
+        let (sequence, record_end) = scan_wal_piece_tail(&piece, repair)?;
         let active_record_end = *active_record_end.get_or_insert(record_end);
         if sequence > 0 {
             return Ok((sequence, active_record_end));
@@ -4928,8 +7086,8 @@ fn last_wal_sequence_at(root: &Path, shard_id: ShardId) -> Result<(u64, u64), Wr
 /// meets it sees bytes that are not a frame and concludes the log ended. It does not -- it
 /// continues in the next block. Returns the offset the reader should now be at.
 ///
-/// This is the cost of a footer, and it is the reason the reference's readers know about blocks
-/// rather than treating a stream as a flat run of records.
+/// A footer lets walking readers locate the next block instead of treating the stream as a flat
+/// run of records.
 
 /// Whether the block holding `at` has been closed, i.e. its footer slot is written.
 ///
@@ -4952,7 +7110,8 @@ fn block_is_closed<R: std::io::BufRead + std::io::Seek>(
     if slot_at + WAL_BLOCK_FOOTER_BYTES <= len {
         reader.seek(SeekFrom::Start(slot_at))?;
         let mut slot = vec![0u8; WAL_BLOCK_FOOTER_BYTES as usize];
-        if reader.read_exact(&mut slot).is_ok() && decode_block_footer(&slot).is_some() {
+        if reader.read_exact(&mut slot).is_ok() && decode_block_footer(&slot)
+            .is_some_and(|footer| footer.last_record_left_size == 0) {
             let next = header_len + (index + 1) * WAL_BLOCK_BYTES;
             if next >= len {
                 return Ok(None);
@@ -5013,7 +7172,8 @@ fn displaced_block_footer_end<R: std::io::BufRead + std::io::Seek>(
         return Ok(None);
     };
     let end = start + WAL_BLOCK_FOOTER_BYTES as usize;
-    if end > bytes.len() || decode_block_footer(&bytes[start..end]).is_none() {
+    if end > bytes.len() || !decode_block_footer(&bytes[start..end])
+        .is_some_and(|footer| footer.last_record_left_size == 0) {
         return Ok(None);
     }
     let next = at + end as u64;
@@ -5034,7 +7194,32 @@ fn skip_block_footer_if_due<R: std::io::BufRead + std::io::Seek>(
     }
     let relative = at - header_len;
     let index = block_of(relative);
-    if relative < block_data_end(index) {
+    let data_end = block_data_end(index);
+    // Prefix reclaim can move a complete footer away from its original block boundary.
+    // With no padding before it there is no zero run to start the footer search.
+    if header_len != 0 && relative != data_end {
+        let prefix = reader.fill_buf()?;
+        let possible_footer = prefix.first().is_some_and(|&length| {
+            (11..=WAL_BLOCK_FOOTER_BYTES as u8 - 2).contains(&length)
+        }) && prefix.get(1).is_none_or(|&high_byte| high_byte == 0)
+            && prefix.get(2).is_none_or(|&tag| tag == 9);
+        if possible_footer {
+            let resume = reader.stream_position()?;
+            let mut slot = [0u8; WAL_BLOCK_FOOTER_BYTES as usize];
+            let complete = match reader.read_exact(&mut slot) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => false,
+                Err(error) => return Err(error.into()),
+            };
+            if complete && decode_block_footer(&slot).is_some_and(|footer| {
+                footer.version == 2 && footer.last_record_left_size == 0
+            }) {
+                return Ok(at + WAL_BLOCK_FOOTER_BYTES);
+            }
+            reader.seek(SeekFrom::Start(resume))?;
+        }
+    }
+    if relative < data_end {
         return Ok(at);
     }
     // At or past this block's data end -- but that is a statement about POSITION, and a log
@@ -5088,7 +7273,7 @@ fn first_wal_sequence_in(path: &Path) -> Result<Option<u64>, WriteAheadLogError>
     if record_end >= len {
         return Ok(None);
     }
-    let Some(raw) = read_raw_record(&mut reader)? else {
+    let Some(packed_frames::ReadRecord { bytes: raw, .. }) = read_raw_record(&mut reader)? else {
         return Ok(None);
     };
     if raw.is_empty() || raw.iter().all(|byte| byte.is_ascii_whitespace()) {
@@ -5114,7 +7299,7 @@ fn last_wal_sequence_forward(path: &Path) -> Result<(u64, u64), WriteAheadLogErr
         if record_end >= len {
             break;
         }
-        let Some(raw) = read_raw_record(&mut reader)? else {
+        let Some(packed_frames::ReadRecord { bytes: raw, physical_bytes }) = read_raw_record(&mut reader)? else {
             // No record here. In a CLOSED block that means padding before its footer and the
             // records go on in the next one; in the open block it means the end.
             match block_is_closed(&mut reader, record_end, header_len, len)? {
@@ -5130,7 +7315,7 @@ fn last_wal_sequence_forward(path: &Path) -> Result<(u64, u64), WriteAheadLogErr
         }
         // A blank line carries nothing and is skipped, exactly as the windowed scan skips it.
         if raw.iter().all(|byte| byte.is_ascii_whitespace()) {
-            record_end = record_end.saturating_add(raw.len() as u64);
+            record_end = record_end.saturating_add(physical_bytes);
             continue;
         }
         // A record that will not decode is one of two different things, and conflating them
@@ -5141,7 +7326,7 @@ fn last_wal_sequence_forward(path: &Path) -> Result<(u64, u64), WriteAheadLogErr
         match decode_wal_line(&raw) {
             Ok(record) => {
                 last_sequence = last_sequence.max(record.sequence);
-                record_end = record_end.saturating_add(raw.len() as u64);
+                record_end = record_end.saturating_add(physical_bytes);
             }
             Err(err) => {
                 let at_end = {
@@ -5169,13 +7354,13 @@ fn last_wal_sequence_forward(path: &Path) -> Result<(u64, u64), WriteAheadLogErr
 /// Blocks fix that by making the answer writable in advance: every block ends with a footer
 /// naming the last record that started inside it, and because blocks are a fixed size, block N's
 /// footer is at a computed offset. Reopening reads the last footer present -- one seek, one small
-/// read -- and then walks only the final, still-open block. The walk stops being the file and
-/// becomes at most one block.
-const WAL_BLOCK_BYTES: u64 = 128 * 1024;
+/// read -- and then walks only the final, still-open block. A continuation footer points back
+/// to its crossing record, so a large tail costs that record plus at most one block.
+const WAL_BLOCK_BYTES: u64 = crate::stream_format::BLOCK_SIZE as u64;
 
 /// Reserved at the end of every block for its footer. The encoded footer is far smaller; the
 /// slot is fixed so that the arithmetic above stays arithmetic.
-const WAL_BLOCK_FOOTER_BYTES: u64 = 128;
+const WAL_BLOCK_FOOTER_BYTES: u64 = crate::stream_format::FOOTER_SIZE as u64;
 
 /// Marks a footer slot that has actually been written, so a slot inside preallocated zeros is
 /// not mistaken for a footer describing block zero.
@@ -5231,23 +7416,43 @@ fn encode_block_footer(
     use prost::Message;
     let footer = crate::storage_descriptor::BlockFooter {
         magic: WAL_BLOCK_FOOTER_MAGIC,
-        version: WRITE_AHEAD_LOG_FORMAT_VERSION,
+        version: 2,
         timestamp_ms: current_time_ms(),
         block_crc,
         block_number: index,
         block_end,
         last_record_offset,
-        // Records never straddle a block here: one that does not fit starts the next block
-        // instead. That is what keeps this field zero and the reader free of the case.
+        // This footer follows complete records, not a packed-frame continuation.
         last_record_left_size: 0,
         last_record_sequence,
         client_token: Vec::new(),
         truncated_offset: 0,
     };
+    encode_block_footer_message(&footer)
+}
+
+// Version two authenticates continuation metadata and stores a backward distance rather
+// than a file offset, so prefix reclaim can copy a packed record without changing it.
+fn encode_partial_block_footer(index: u64, back: u64, left: u32, sequence: u64) -> Vec<u8> {
+    encode_block_footer_message(&crate::storage_descriptor::BlockFooter {
+        magic: WAL_BLOCK_FOOTER_MAGIC,
+        version: 2,
+        timestamp_ms: current_time_ms(),
+        block_number: index,
+        block_end: (WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES) as u32,
+        last_record_offset: back,
+        last_record_left_size: left,
+        last_record_sequence: sequence,
+        ..Default::default()
+    })
+}
+
+fn encode_block_footer_message(footer: &crate::storage_descriptor::BlockFooter) -> Vec<u8> {
+    use prost::Message;
     let message = footer.encode_to_vec();
     assert!(
-        message.len() as u64 + 2 <= WAL_BLOCK_FOOTER_BYTES,
-        "a block footer must fit its slot: {} + 2 > {}",
+        message.len() as u64 + 2 + 4 <= WAL_BLOCK_FOOTER_BYTES,
+        "a block footer must fit its slot: {} + 6 > {}",
         message.len(),
         WAL_BLOCK_FOOTER_BYTES
     );
@@ -5260,6 +7465,11 @@ fn encode_block_footer(
     slot.extend_from_slice(&(message.len() as u16).to_le_bytes());
     slot.extend_from_slice(&message);
     slot.resize(WAL_BLOCK_FOOTER_BYTES as usize, 0);
+    if footer.version == 2 {
+        let crc = crate::checksum::crc32c(&slot[..slot.len() - 4]);
+        let end = slot.len();
+        slot[end - 4..].copy_from_slice(&crc.to_le_bytes());
+    }
     slot
 }
 
@@ -5275,8 +7485,17 @@ fn decode_block_footer(slot: &[u8]) -> Option<crate::storage_descriptor::BlockFo
         return None;
     }
     let footer = crate::storage_descriptor::BlockFooter::decode(&slot[2..2 + declared]).ok()?;
-    if footer.magic != WAL_BLOCK_FOOTER_MAGIC {
+    if footer.magic != WAL_BLOCK_FOOTER_MAGIC
+        || !matches!(footer.version, 1 | 2)
+        || (footer.version == 1 && footer.last_record_left_size != 0) {
         return None;
+    }
+    if footer.version == 2 {
+        let end = slot.len();
+        let expected = u32::from_le_bytes(slot[end - 4..].try_into().ok()?);
+        if crate::checksum::crc32c(&slot[..end - 4]) != expected {
+            return None;
+        }
     }
     Some(footer)
 }
@@ -5325,6 +7544,12 @@ fn footer_tail_hint(path: &Path) -> Result<Option<(u64, u64)>, WriteAheadLogErro
     let Some((index, footer)) = last_written_footer(&mut file, header_len, file_len)? else {
         return Ok(None);
     };
+    if footer.version == 2 && footer.last_record_left_size > 0 {
+        let at = header_len + block_footer_at(index);
+        return Ok(at.checked_sub(footer.last_record_offset)
+            .filter(|from| *from >= header_len)
+            .map(|from| (footer.last_record_sequence, from)));
+    }
     Ok(Some((
         footer.last_record_sequence,
         header_len + (index + 1) * WAL_BLOCK_BYTES,
@@ -5353,7 +7578,7 @@ fn last_wal_sequence_forward_from(
         if record_end >= len {
             break;
         }
-        let Some(raw) = read_raw_record(&mut reader)? else {
+        let Some(packed_frames::ReadRecord { bytes: raw, physical_bytes }) = read_raw_record(&mut reader)? else {
             // No record here. In a CLOSED block that means padding before its footer and the
             // records go on in the next one; in the open block it means the end.
             match block_is_closed(&mut reader, record_end, header_len, len)? {
@@ -5368,13 +7593,13 @@ fn last_wal_sequence_forward_from(
             break;
         }
         if raw.iter().all(|byte| byte.is_ascii_whitespace()) {
-            record_end = record_end.saturating_add(raw.len() as u64);
+            record_end = record_end.saturating_add(physical_bytes);
             continue;
         }
         match decode_wal_line(&raw) {
             Ok(record) => {
                 last_sequence = last_sequence.max(record.sequence);
-                record_end = record_end.saturating_add(raw.len() as u64);
+                record_end = record_end.saturating_add(physical_bytes);
             }
             Err(err) => {
                 let at_end = {
@@ -5397,6 +7622,10 @@ pub fn last_wal_sequence_in_for_test(path: &Path) -> Result<(u64, u64), WriteAhe
 }
 
 fn last_wal_sequence_in(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
+    scan_wal_piece_tail(path, false)
+}
+
+fn scan_wal_piece_tail(path: &Path, repair_owned_active: bool) -> Result<(u64, u64), WriteAheadLogError> {
     if !path.exists() {
         return Ok((0, 0));
     }
@@ -5410,13 +7639,15 @@ fn last_wal_sequence_in(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
         return last_wal_sequence_forward(path);
     }
     let (_, header_len) = read_wal_base(path)?;
-    // Read-WRITE, because this branch repairs a torn tail in place -- but it is still one of the
-    // read side's opens of a piece, and counted as one, or the residual would stop seeing this
-    // branch the moment binary framing were turned off.
+    // Only an ownership-checked active reconciliation may open this scan for writing.
     #[cfg(test)]
     WAL_PIECE_TAIL_READS.with(|reads| reads.set(reads.get() + 1));
     let mut tally = WalReadTally::start();
-    let mut file = open_wal_repair(path, &mut tally)?;
+    let mut file = if repair_owned_active {
+        open_wal_repair(path, &mut tally)?
+    } else {
+        open_wal_read(path, &mut tally)?
+    };
     let len = file.metadata()?.len();
     if len <= header_len {
         return Ok((0, len.min(header_len)));
@@ -5493,9 +7724,19 @@ fn last_wal_sequence_in(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
     };
 
     if good_offset < len && !tail_is_reservation {
-        file.set_len(good_offset)?;
-        file.sync_all()?;
-        sync_parent_dir(path)?;
+        #[cfg(test)]
+        WAL_TORN_TAIL_OBSERVED.with(|hook| {
+            if let Some(observed) = hook.borrow_mut().take() {
+                observed();
+            }
+        });
+        if repair_owned_active {
+            let sequence = line.as_ref().map(|bytes| decode_wal_line(bytes)).transpose()?;
+            file.set_len(good_offset)?;
+            file.sync_all()?;
+            sync_parent_dir(path)?;
+            return Ok((sequence.map_or(0, |record| record.sequence), good_offset));
+        }
     }
     let Some(line) = line else {
         return Ok((0, good_offset));
@@ -5539,111 +7780,15 @@ fn current_time_ms() -> u64 {
         .unwrap_or_default()
 }
 
-fn command_variant_name(command: &Command) -> Option<String> {
-    let value = serde_json::to_value(command).ok()?;
-    let object = value.as_object()?;
-    object
-        .get("kind")
-        .and_then(|value| value.as_str())
-        .map(ToString::to_string)
-}
-
-fn command_payload(command: &Command) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let value = serde_json::to_value(command).ok()?;
-    let object = value.as_object()?;
-    let mut payload = object.clone();
-    payload.remove("kind");
-    Some(payload)
-}
-
-fn command_object_key(command: &Command) -> Option<String> {
-    let payload = command_payload(command)?;
-    if let Some(key) = payload.get("key").and_then(|value| value.as_str()) {
-        return Some(key.to_string());
-    }
-    let tenant = payload.get("tenant_hash").and_then(|value| value.as_u64());
-    let node = payload
-        .get("node_hash")
-        .or_else(|| payload.get("parent_hash"))
-        .or_else(|| payload.get("start_node_hash"))
-        .and_then(|value| value.as_u64());
-    match (tenant, node) {
-        (Some(tenant), Some(node)) => Some(format!("context:{tenant}:{node}")),
-        (Some(tenant), None) => Some(format!("context:{tenant}")),
-        _ => None,
-    }
-}
-
-fn command_ttl_ms(command: &Command) -> Option<u64> {
-    let payload = command_payload(command)?;
-    payload.get("ttl_ms").and_then(|value| value.as_u64())
-}
-
-fn command_bucket_id(key: &str) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
-    let mut hash = FNV_OFFSET;
-    for byte in key.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash & 0x3fff
-}
-
-fn command_model(command: &Command) -> WriteAheadLogModel {
-    let Some(name) = command_variant_name(command) else {
-        return WriteAheadLogModel::Unknown;
-    };
-    if name.starts_with("common_") {
-        WriteAheadLogModel::Common
-    } else if name.starts_with("string_") {
-        WriteAheadLogModel::String
-    } else if name.starts_with("hash_") {
-        WriteAheadLogModel::Hash
-    } else if name.starts_with("set_") {
-        WriteAheadLogModel::Set
-    } else if name.starts_with("feature_") {
-        WriteAheadLogModel::Feature
-    } else if name.starts_with("sequence_") {
-        WriteAheadLogModel::Sequence
-    } else if name.starts_with("control_state_") {
-        WriteAheadLogModel::ControlState
-    } else if name.starts_with("context_") {
-        WriteAheadLogModel::Context
-    } else {
-        WriteAheadLogModel::Unknown
-    }
-}
-
-fn command_item_kind(command: &Command) -> WriteAheadLogItemKind {
-    let Some(name) = command_variant_name(command) else {
-        return WriteAheadLogItemKind::Admin;
-    };
-    if name.contains("delete") || name.contains("remove") {
-        WriteAheadLogItemKind::DeleteObject
-    } else if name.contains("expire") || name.ends_with("ttl") {
-        WriteAheadLogItemKind::Ttl
-    } else if name.contains("get")
-        || name.contains("query")
-        || name.contains("count")
-        || name.contains("stat")
-        || name.contains("debug")
-        || name.contains("manager")
-        || name.contains("members")
-        || name.contains("exists")
-    {
-        WriteAheadLogItemKind::Query
-    } else {
-        WriteAheadLogItemKind::Kv
-    }
-}
-
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            crate::durability_metrics::record_barrier("engine_wal_dir");
-            dir.sync_all()?;
-        }
+        let opened = File::open(parent);
+        #[cfg(unix)]
+        let dir = opened?;
+        #[cfg(not(unix))]
+        let Ok(dir) = opened else { return Ok(()); };
+        crate::durability_metrics::record_barrier("engine_wal_dir");
+        dir.sync_all()?;
     }
     Ok(())
 }
@@ -5720,9 +7865,9 @@ mod tests {
     fn eight_records_against_one_record_holding_eight() {
         fn item(index: usize) -> WalOutcomeItem {
             WalOutcomeItem {
-                kind: "string".to_string(),
+                kind: "string".into(),
                 object_key: format!("ingest-00042/{index}"),
-                component: None,
+                element_name: None,
                 object_id: 1000 + index as u64,
                 routing_bucket: 7,
                 address: None,
@@ -5743,7 +7888,6 @@ mod tests {
                 metadata: Some(WriteAheadLogRecordMetadata {
                     version: WRITE_AHEAD_LOG_FORMAT_VERSION,
                     timestamp_ms: 1_787_270_070_192,
-                    items: Vec::new(),
                     batch_id: Some(9),
                     batch_size: Some(8),
                     batch_index: Some(index as u32 + 1),
@@ -5762,7 +7906,6 @@ mod tests {
             metadata: Some(WriteAheadLogRecordMetadata {
                 version: WRITE_AHEAD_LOG_FORMAT_VERSION,
                 timestamp_ms: 1_787_270_070_192,
-                items: Vec::new(),
                 batch_id: None,
                 batch_size: None,
                 batch_index: None,
@@ -6468,7 +8611,7 @@ mod tests {
     ///
     /// # WHY THIS EXISTS SEPARATELY FROM THE SHARED STORE'S FIGURE
     ///
-    /// The per-append envelope measured by `one_append_amplification_report` is the SHARED STORE's
+    /// The per-append envelope measured by the retired `one_append_amplification_report` is the SHARED STORE's
     /// (`SharedStoreWalAppendMode::ProtobufAppendBlob`, summed over objects under the shard's
     /// shared WAL prefix). This log is a different encoder on a different path, so none of that
     /// figure carries over and neither does its direction.
@@ -6505,7 +8648,6 @@ mod tests {
                 metadata: Some(WriteAheadLogRecordMetadata {
                     version: WRITE_AHEAD_LOG_FORMAT_VERSION,
                     timestamp_ms: 1_787_270_070_192,
-                    items: Vec::new(),
                     batch_id: None,
                     batch_size: None,
                     batch_index: None,
@@ -6749,7 +8891,7 @@ mod tests {
         /// This is the LOCAL log's record: `encode_wal_payload` (a hand-written and generated
         /// protobuf of `EngineWalRecord`, marker byte first) inside `log_framing::encode_record`
         /// (a marker, a varint length and a CRC32C). It is NOT the shared store's log frame,
-        /// which `one_append_amplification_report` measures over two objects, and it is not the
+        /// which the retired `one_append_amplification_report` measured over two objects, and it is not the
         /// `TSIDX` container, whose byte figure is a compressed size and cannot name a field.
         mod every_byte_named {
             use super::*;
@@ -6811,7 +8953,7 @@ mod tests {
                     (Schema::Item, 8) => ("deleted", None),
                     (Schema::Item, 9) => ("meta_log", None),
                     (Schema::Item, 10) => ("block_log", None),
-                    (Schema::Item, 11) => ("component", None),
+                    (Schema::Item, 11) => ("element_name", None),
                     (Schema::Item, 12) => ("block", Some(Schema::BlockAddress)),
                     (Schema::Item, 13) => ("value", None),
                     (Schema::Item, 14) => ("kind_name", None),
@@ -6835,7 +8977,7 @@ mod tests {
                     (Schema::StagedBlock, 1) => ("object_id", None),
                     (Schema::StagedBlock, 2) => ("block", None),
                     (Schema::StagedBlock, 3) => ("routing_bucket", None),
-                    (Schema::StagedBlock, 4) => ("component", None),
+                    (Schema::StagedBlock, 4) => ("element_name", None),
                     _ => return None,
                 })
             }
@@ -6996,16 +9138,15 @@ mod tests {
                     metadata: Some(WriteAheadLogRecordMetadata {
                         version: WRITE_AHEAD_LOG_FORMAT_VERSION,
                         timestamp_ms: 1_787_270_070_192,
-                        items: Vec::new(),
                         batch_id: None,
                         batch_size: None,
                         batch_index: None,
                     }),
                     staged_blocks: Vec::new(),
                     outcomes: vec![WalOutcomeItem {
-                        kind: "string".to_string(),
+                        kind: "string".into(),
                         object_key: KEY.to_string(),
-                        component: None,
+                        element_name: None,
                         object_id: crate::engine::hashing::stable_block_object_id(
                             1, "string", KEY,
                         ),
@@ -7482,84 +9623,6 @@ mod tests {
         }
     }
 
-    /// A record that ENDS inside a block's footer slot, in a log written without footers.
-    ///
-    /// Reading is documented to tolerate such a log -- "records occupying what would be the
-    /// footer slots" -- and the two transition tests above cover a record that STARTS in a slot.
-    /// Neither covers one that ends there, and that is the case the tail walk got wrong: it
-    /// skipped to the next block on POSITION alone, without checking whether the slot held a
-    /// footer at all, discarding up to 128 bytes of record and resuming mid-record. On a real
-    /// store that skipped 92 bytes holding the start of a record and resumed on `"key":...`,
-    /// which the decoder reported as `invalid type: string "key" ... at line 1 column 5` --
-    /// refusing to open a store whose bytes were entirely intact.
-    #[test]
-    fn a_record_that_ends_inside_a_footer_slot_is_not_skipped() {
-        // Rolling off: these assertions are about blocks within one piece.
-        set_wal_segment_bytes_for_test(Some(0));
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_ahead_log_path(dir.path(), 1);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-
-        // Frames of a fixed size, laid end to end with nothing reserved -- a log as a writer
-        // that predates footers left it. 250 divides into the first block so that record 524
-        // ends at 131_000, which is inside the slot that starts at 130_944.
-        const FRAME: usize = 250;
-        let framed = |sequence: u64| -> Vec<u8> {
-            let mut pad = 8usize;
-            loop {
-                let payload = format!(
-                    "{{\"shard_id\":1,\"sequence\":{sequence},\"command\":{{\"kind\":\"string_set\",\"key\":\"{}\",\"value\":[118]}}}}",
-                    "k".repeat(pad)
-                );
-                let line = crate::log_framing::encode_line(payload.as_bytes());
-                match line.len().cmp(&FRAME) {
-                    std::cmp::Ordering::Equal => return line,
-                    std::cmp::Ordering::Less => pad += FRAME - line.len(),
-                    std::cmp::Ordering::Greater => {
-                        pad = pad
-                            .checked_sub(line.len() - FRAME)
-                            .expect("a frame of this size must be reachable by padding the key");
-                    }
-                }
-            }
-        };
-
-        let records = (WAL_BLOCK_BYTES as usize / FRAME) + 40;
-        let mut bytes = Vec::with_capacity(records * FRAME);
-        for sequence in 1..=records as u64 {
-            bytes.extend_from_slice(&framed(sequence));
-        }
-        std::fs::write(&path, &bytes).unwrap();
-
-        // The precondition this test exists for: some record must END inside a footer slot.
-        // Without it the test would pass on any reader and prove nothing.
-        let slot_start = block_data_end(0);
-        let ends_in_slot = (1..=records as u64)
-            .map(|n| n * FRAME as u64)
-            .filter(|end| *end >= slot_start && *end < WAL_BLOCK_BYTES)
-            .count();
-        assert!(
-            ends_in_slot > 0,
-            "no record ends inside the footer slot, so this test would not exercise the skip"
-        );
-
-        let store = LocalWriteAheadLogStore::new(dir.path());
-        let scanned = store.scan(1, 0, u64::MAX, u64::MAX).unwrap();
-        assert_eq!(
-            scanned.len(),
-            records,
-            "every record must survive the block boundary in a log written without footers"
-        );
-        for (_, line) in &scanned {
-            decode_wal_line(line).expect("every record must still decode");
-        }
-        let (last, _) = last_wal_sequence_in(&path).unwrap();
-        assert_eq!(
-            last, records as u64,
-            "the tail walk must reach the last record rather than stopping at a slot"
-        );
-    }
-
     /// What the footer actually buys, on equivalent logs. Ignored: a measurement, not a gate.
     ///
     // The footer-on / footer-off benchmark that lived here cannot run any more: there is no way
@@ -7683,6 +9746,56 @@ mod tests {
             records as u64 - retain_from + 1,
             missing.first()
         );
+    }
+
+    #[test]
+    fn a_record_walk_skips_a_valid_footer_at_a_reclaimed_boundary_without_padding() {
+        use std::io::{BufReader, Cursor, Seek, SeekFrom};
+
+        for (block_number, removed_prefix) in [(0, 4_096), (1, WAL_BLOCK_BYTES - 32)] {
+            let header = crate::log_framing::encode_base_header(removed_prefix);
+            let header_len = header.len() as u64;
+            let footer_start = header_len + block_footer_at(block_number) - removed_prefix;
+            let mut footer = crate::storage_descriptor::BlockFooter {
+                magic: WAL_BLOCK_FOOTER_MAGIC,
+                version: 2,
+                timestamp_ms: 1_795_768_730_000,
+                block_number,
+                block_end: block_footer_at(0) as u32,
+                last_record_offset: 130_800,
+                last_record_sequence: 300,
+                ..Default::default()
+            };
+            let valid = encode_block_footer_message(&footer);
+            if block_number == 0 {
+                assert_eq!(u16::from_le_bytes([valid[0], valid[1]]), 29);
+            }
+            let mut damaged = valid.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            footer.last_record_left_size = 450;
+            let continuation = encode_block_footer_message(&footer);
+            for (slot, complete) in [
+                (valid.as_slice(), true),
+                (damaged.as_slice(), false),
+                (continuation.as_slice(), false),
+                (&valid[..3], false),
+            ] {
+                let mut bytes = header.clone();
+                bytes.resize(footer_start as usize, 0);
+                bytes.extend_from_slice(slot);
+                bytes.push(crate::log_framing::FRAME_MAGIC_V3);
+                for capacity in [1, 3, 8_192] {
+                    let mut reader = BufReader::with_capacity(capacity, Cursor::new(bytes.as_slice()));
+                    reader.seek(SeekFrom::Start(footer_start)).unwrap();
+                    let expected = footer_start + if complete { WAL_BLOCK_FOOTER_BYTES } else { 0 };
+                    assert_eq!(
+                        skip_block_footer_if_due(&mut reader, footer_start, header_len).unwrap(),
+                        expected
+                    );
+                    assert_eq!(reader.stream_position().unwrap(), expected);
+                }
+            }
+        }
     }
 
     /// The displaced-footer search may only ever say YES on the MAGIC.
@@ -8022,7 +10135,6 @@ mod tests {
                 metadata: Some(WriteAheadLogRecordMetadata {
                     version: WRITE_AHEAD_LOG_FORMAT_VERSION,
                     timestamp_ms: 1_787_270_070_192,
-                    items: Vec::new(),
                     batch_id: None,
                     batch_size: None,
                     batch_index: None,
@@ -8067,52 +10179,6 @@ mod tests {
         }
     }
 
-    /// A lock file that was removed gets opened again, rather than locked as a ghost.
-    ///
-    /// The append lock handle is kept open per shard now, instead of being opened and closed on
-    /// every append. That is safe only while the handle still names a file: a descriptor outlives
-    /// the unlinking of its file, and `flock` on an unlinked inode SUCCEEDS -- so a stale handle
-    /// would hand out a lock that another process, opening the path afresh, could hold at the same
-    /// time. Two writers, both certain they held the append lock.
-    ///
-    /// Removing the file is the observable form of that: if the handle were reused blindly, the
-    /// file would never come back.
-    #[test]
-    fn a_removed_lock_file_is_opened_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LocalWriteAheadLogStore::new(dir.path());
-        let write = |index: usize| {
-            store
-                .append(
-                    1,
-                    Command::StringSet {
-                        key: format!("k{index}"),
-                        value: b"v".to_vec(),
-                    },
-                )
-                .unwrap()
-        };
-
-        write(0);
-        let lock_path = dir.path().join("shard-1.wal.lock");
-        assert!(lock_path.exists(), "the first append must create the lock file");
-
-        // Someone removes it out from under the running store.
-        std::fs::remove_file(&lock_path).expect("remove the lock file");
-        assert!(!lock_path.exists(), "the probe must actually remove it");
-
-        let record = write(1);
-        assert_eq!(record.sequence, 2, "the append must still succeed");
-        assert!(
-            lock_path.exists(),
-            "the lock file must be opened again, not locked as an unlinked ghost"
-        );
-
-        // And the log itself is intact across it.
-        let scanned = store.scan(1, 0, u64::MAX, u64::MAX).unwrap();
-        assert_eq!(scanned.len(), 2, "both records must be readable: {scanned:?}");
-    }
-
     /// Every `Command` variant's payload, sized by the compiler rather than by eye.
     ///
     /// `large_enum_variant` stays silent when the top variants are all wide -- it compares the
@@ -8135,6 +10201,8 @@ mod tests {
         ("StringSetEx", std::mem::size_of::<(String, Vec<u8>, u64)>()),
         ("StringSetConditional", std::mem::size_of::<(String, Vec<u8>, Option<u64>, StringSetCondition, bool, bool)>()),
         ("StringGet", std::mem::size_of::<(String)>()),
+        ("StringLen", std::mem::size_of::<(String)>()),
+        ("StringGetRange", std::mem::size_of::<(String, i64, i64)>()),
         ("StringDelete", std::mem::size_of::<(String)>()),
         ("HashSet", std::mem::size_of::<(String, String, Vec<u8>)>()),
         ("HashGet", std::mem::size_of::<(String, String)>()),
@@ -8143,6 +10211,7 @@ mod tests {
         ("HashIncrBy", std::mem::size_of::<(String, String, i64)>()),
         ("HashGetAll", std::mem::size_of::<(String)>()),
         ("HashLen", std::mem::size_of::<(String)>()),
+        ("HashFieldExists", std::mem::size_of::<(String, String)>()),
         ("HashDelete", std::mem::size_of::<(String, String)>()),
         ("SetAdd", std::mem::size_of::<(String, Vec<u8>)>()),
         ("ZSetAdd", std::mem::size_of::<(String, Vec<u8>, f64)>()),
@@ -8162,10 +10231,15 @@ mod tests {
         ("ListPop", std::mem::size_of::<(String, bool)>()),
         ("ListRange", std::mem::size_of::<(String, i64, i64)>()),
         ("ListLen", std::mem::size_of::<(String)>()),
+        ("ListSet", std::mem::size_of::<(String, i64, Vec<u8>)>()),
+        ("ListRemove", std::mem::size_of::<(String, i64, Vec<u8>)>()),
+        ("ListTrim", std::mem::size_of::<(String, i64, i64)>()),
         ("SetMembers", std::mem::size_of::<(String)>()),
+        ("SetCard", std::mem::size_of::<(String)>()),
+        ("SetIsMember", std::mem::size_of::<(String, Vec<u8>)>()),
         ("SetRemove", std::mem::size_of::<(String, Vec<u8>)>()),
         ("FeatureAppend", std::mem::size_of::<(String, Vec<FeaturePoint>)>()),
-        ("FeatureAppendWithPolicy", std::mem::size_of::<(String, Vec<FeaturePoint>, FeatureWritePolicy)>()),
+        ("FeatureAppendWithPolicy", std::mem::size_of::<(String, Vec<FeaturePoint>, FeatureWritePolicy, Option<u64>)>()),
         ("FeatureQuery", std::mem::size_of::<(String, u64, u64, Option<usize>)>()),
         ("FeatureQueryFiltered", std::mem::size_of::<(String, u64, u64, Option<usize>, Vec<FeatureFilter>)>()),
         ("FeatureReplace", std::mem::size_of::<(String, u64, u64, Vec<FeaturePoint>)>()),
@@ -8174,6 +10248,11 @@ mod tests {
         ("SequenceAdd", std::mem::size_of::<(String, Vec<SequenceFeatureRow>)>()),
         ("SequenceQuery", std::mem::size_of::<(String, u64, u64, usize, Vec<FeatureFilter>)>()),
         ("SequenceBatchQuery", std::mem::size_of::<(Vec<SequenceQuerySpec>)>()),
+        ("WindowReduceRank", std::mem::size_of::<(String, WindowReduceRankSpec)>()),
+        ("WindowReduceRollup", std::mem::size_of::<(String, WindowReduceRollupSpec)>()),
+        ("WindowReduceRemove", std::mem::size_of::<(String, WindowReduceRemoveSpec)>()),
+        ("WindowReduceFanInRank", std::mem::size_of::<(Vec<String>, WindowReduceRankSpec)>()),
+        ("WindowReduceRankBatch", std::mem::size_of::<(Vec<WindowReduceRankBatchItem>)>()),
         ("ControlStateIncrement", std::mem::size_of::<(String, u64, i64)>()),
         ("ControlStateIncrementWithOptions", std::mem::size_of::<(String, u64, i64, Option<u64>, Option<u64>)>()),
         ("ControlStateChangeAdd", std::mem::size_of::<(String, u64, Vec<u8>, Option<u64>, Option<u64>)>()),
@@ -8189,6 +10268,7 @@ mod tests {
         ("ControlStateManager", std::mem::size_of::<(String, Option<String>, Vec<(String, String)>, String, String, bool)>()),
         ("ControlStateDebug", std::mem::size_of::<(String, u64, u64)>()),
         ("ContextQueryNodeEmbeddings", std::mem::size_of::<(u64, Vec<u64>)>()),
+        ("ContextQueryNodeVectorProjections", std::mem::size_of::<(u64, Vec<u64>)>()),
         ("ContextResourceBlobBegin", std::mem::size_of::<(u64)>()),
         ("ContextResourceBlobAppend", std::mem::size_of::<(u64, String, String)>()),
         ("ContextResourceBlobCommit", std::mem::size_of::<(u64, String)>()),
@@ -8241,14 +10321,13 @@ mod tests {
         assert!(whole > 0);
     }
 
-    /// What their item SHAPE costs us, since we already have the type.
+    /// What the flat operation-log item occupies compared with the command sum type.
     ///
-    /// `WalItem` mirrors their operation-log item field for field -- the field numbers match
-    /// one-for-one and a test pins that. It is one flat message with optional fields, where
-    /// `Command` is a 99-variant sum type as wide as its widest arm. That difference, not any
-    /// individual field, is why our record is bigger than theirs.
+    /// `WalItem` is one flat message with optional fields, and a test pins its field numbers.
+    /// `Command` is a 99-variant sum type as wide as its widest arm. This probe reports the
+    /// storage occupied by both representations and the current record.
     ///
-    /// If the record carried the flat item the way theirs does, this is what it would occupy.
+    /// It also reports the computed record size with the command field replaced by the flat item.
     #[test]
     #[ignore]
     fn what_their_item_shape_would_cost() {
@@ -8256,14 +10335,14 @@ mod tests {
         let wal_item = size_of::<crate::wal_record::WalItem>();
         let command = size_of::<Option<Command>>();
         let record = size_of::<WriteAheadLogRecord>();
-        println!("  SHAPE WalItem (their item, our type)  {wal_item:>4} B");
+        println!("  SHAPE WalItem (flat message)          {wal_item:>4} B");
         println!("  SHAPE Option<Command> (a sum type)    {command:>4} B");
         println!("  SHAPE record as it stands             {record:>4} B");
         println!(
             "  SHAPE record with the flat item instead {:>4} B  (record - command + item)",
             record - command + wal_item
         );
-        println!("  their item is ~20 B of scalars plus the message, held by value");
+        println!("  the flat item is ~20 B of scalars plus the message, held by value");
         assert!(wal_item > 0);
     }
 
@@ -8410,7 +10489,7 @@ mod tests {
         // above what the record itself needs and far below anything with a hidden buffer in it.
         assert!(
             per_write < 2_000.0,
-            "a 256-byte write allocated {per_write:.0} B: something is allocating a buffer per              append again"
+            "a 256-byte write allocated {per_write:.0} B: something is allocating a buffer per append again"
         );
     }
 
@@ -8465,7 +10544,7 @@ mod tests {
         assert_eq!(
             read.len(),
             512,
-            "the batch wrote 512 records and the log reads back {}; a carried physical length              that missed a growth puts records at the wrong offset",
+            "the batch wrote 512 records and the log reads back {}; a carried physical length that missed a growth puts records at the wrong offset",
             read.len()
         );
 
@@ -8527,11 +10606,11 @@ mod tests {
 
         assert!(
             one_at_a_time >= 64,
-            "the control opened {one_at_a_time} times for 64 single appends, so the counter is              not counting opens and the batch figure below means nothing"
+            "the control opened {one_at_a_time} times for 64 single appends, so the counter is not counting opens and the batch figure below means nothing"
         );
         assert_eq!(
             batched, 1,
-            "a batch of 64 records opened the piece {batched} times; it holds the append lock and              the inner lock across the whole loop and rolls only afterwards, so one open covers it"
+            "a batch of 64 records opened the piece {batched} times; it holds the append lock and the inner lock across the whole loop and rolls only afterwards, so one open covers it"
         );
 
         // The same argument covers the physical length. Under preallocation each record asked the
@@ -8540,7 +10619,7 @@ mod tests {
         // copy when it grows the file.
         assert!(
             one_at_a_time_stats >= 1,
-            "the control never asked for the physical length ({one_at_a_time_stats}), so the              batch figure below is not measuring anything"
+            "the control never asked for the physical length ({one_at_a_time_stats}), so the batch figure below is not measuring anything"
         );
         assert_eq!(
             batched_stats, 1,
@@ -8837,11 +10916,11 @@ mod tests {
         let (never_keep_most, _, _, _) = run(Some(0), 0.10);
         let (default_keep_most, _, _, _) = run(None, 0.10);
         println!(
-            "  keeping most: never rolling copied {never_keep_most} B, at the default              {default_keep_most} B"
+            "  keeping most: never rolling copied {never_keep_most} B, at the default {default_keep_most} B"
         );
         assert!(
             default_keep_most * 4 < never_keep_most,
-            "rolling should confine the rewrite to the boundary piece: {default_keep_most} vs              {never_keep_most}"
+            "rolling should confine the rewrite to the boundary piece: {default_keep_most} vs {never_keep_most}"
         );
     }
 
@@ -8898,9 +10977,9 @@ mod tests {
                 let path = write_ahead_log_path(dir.path(), 1);
                 let outcomes = (0..items)
                     .map(|index| WalOutcomeItem {
-                        kind: "string".to_string(),
+                        kind: "string".into(),
                         object_key: format!("batch-key-{index:09}"),
-                        component: None,
+                        element_name: None,
                         object_id: index as u64,
                         routing_bucket: index as u32,
                         address: None,
@@ -9041,7 +11120,7 @@ mod tests {
             let envelope = per_record - value_len as f64;
             assert!(
                 envelope < 80.0,
-                "envelope is {envelope:.0} B at {value_len}B: that is the text fallback's shape,                  not the binary one -- has a default flipped?"
+                "envelope is {envelope:.0} B at {value_len}B: that is the text fallback's shape, not the binary one -- has a default flipped?"
             );
         }
     }
@@ -9165,7 +11244,7 @@ mod tests {
     #[test]
     fn default_store_scratch_dir_dies_with_the_last_clone() {
         let store = LocalWriteAheadLogStore::default();
-        let root = store.inner.lock().unwrap().root.clone();
+        let root = store.inner.root.clone();
         assert!(root.exists(), "Default must create its scratch dir");
         let clone = store.clone();
         drop(store);
@@ -9178,7 +11257,6 @@ mod tests {
     fn wal_interleaved_processes_refresh_sequence_from_disk() {
         let dir = tempfile::tempdir().unwrap();
         let first = LocalWriteAheadLogStore::new(dir.path());
-        let second = LocalWriteAheadLogStore::new(dir.path());
 
         let one = first
             .append(
@@ -9189,7 +11267,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let two = second
+        let two = first
             .append(
                 1,
                 Command::StringSet {
@@ -9198,7 +11276,9 @@ mod tests {
                 },
             )
             .unwrap();
-        let three = first
+        drop(first);
+        let second = LocalWriteAheadLogStore::new(dir.path());
+        let three = second
             .append(
                 1,
                 Command::StringSet {
@@ -9357,51 +11437,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_unframed_wal_still_loads_after_upgrade() {
-        let dir = tempfile::tempdir().unwrap();
-        // Simulate a pre-upgrade on-disk WAL: raw single-line JSON records, no framing.
-        let path = write_ahead_log_path(dir.path(), 3);
-        let make = |sequence: u64, key: &str| WriteAheadLogRecord {
-            shard_id: 3,
-            sequence,
-            command: Some(Command::StringSet {
-                key: key.to_string(),
-                value: b"v".to_vec(),
-            }),
-            metadata: None,
-            staged_blocks: Vec::new(),
-            outcomes: Vec::new(),
-        };
-        let mut raw = serde_json::to_vec(&make(1, "k1")).unwrap();
-        raw.push(b'\n');
-        raw.extend_from_slice(&serde_json::to_vec(&make(2, "k2")).unwrap());
-        raw.push(b'\n');
-        std::fs::write(&path, &raw).unwrap();
-
-        let store = LocalWriteAheadLogStore::new(dir.path());
-        // The legacy (unframed) records still load: sequence tail + scan see both.
-        assert_eq!(store.stats(3).last_sequence, 2);
-        let rows = store.scan(3, 0, u64::MAX, u64::MAX).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(decode_wal_line(&rows[0].1).unwrap().sequence, 1);
-        assert_eq!(decode_wal_line(&rows[1].1).unwrap().sequence, 2);
-        // A new append is framed and continues the sequence; the mixed file still loads.
-        let appended = store
-            .append(
-                3,
-                Command::StringSet {
-                    key: "k3".to_string(),
-                    value: b"v".to_vec(),
-                },
-            )
-            .unwrap();
-        assert_eq!(appended.sequence, 3);
-        let reopened = LocalWriteAheadLogStore::new(dir.path());
-        assert_eq!(reopened.scan(3, 0, u64::MAX, u64::MAX).unwrap().len(), 3);
-        assert_eq!(reopened.stats(3).last_sequence, 3);
-    }
-
     // rust-internal: verifies Rust WAL alias exports remain wired to the local mutation log API.
     #[test]
     fn wal_aliases_cover_local_mutation_log_api() {
@@ -9490,6 +11525,7 @@ mod tests {
             file.sync_all().unwrap();
         }
 
+        drop(store);
         let reopened = LocalWriteAheadLogStore::new(dir.path());
         assert_eq!(reopened.stats(7).last_sequence, 2);
         assert_eq!(reopened.scan(7, 0, u64::MAX, u64::MAX).unwrap().len(), 2);
@@ -9504,43 +11540,6 @@ mod tests {
             .unwrap();
         assert_eq!(record.sequence, 3);
         assert_eq!(reopened.scan(7, 0, u64::MAX, u64::MAX).unwrap().len(), 3);
-    }
-
-    // shared-corpus: storage_wal_structure_api_flush_parity
-    #[test]
-    fn wal_record_metadata_tracks_style_log_item_shape() {
-        // The derivation is the contract: anything that wants the per-item description can
-        // rebuild it from the command, which is why the record no longer stores it.
-        let command = Command::StringSet {
-            key: "k".to_string(),
-            value: b"v".to_vec(),
-        };
-        let item = WriteAheadLogItemMetadata::from_command(&command);
-        assert_eq!(item.item_kind, WriteAheadLogItemKind::Kv);
-        assert_eq!(item.model, WriteAheadLogModel::String);
-        assert_eq!(item.object_key.as_deref(), Some("k"));
-        assert!(!item.deleted);
-        assert!(!item.meta_log);
-        assert!(!item.block_log);
-
-        // The record does not carry it -- 147 fsynced bytes per write saying what the record
-        // already says.
-        let lean = WriteAheadLogRecordMetadata::single_command(&command);
-        assert!(
-            lean.items.is_empty(),
-            "the derived description should not be written by default"
-        );
-        let encoded = serde_json::to_string(&lean).unwrap();
-        assert!(
-            !encoded.contains("items"),
-            "an empty description must be skipped entirely, got {encoded}"
-        );
-
-        // The other constructor restores it for a consumer reading records directly. It is
-        // named rather than selected, so no environment can point the live path at it.
-        let full = WriteAheadLogRecordMetadata::single_command_with_items(&command);
-        assert_eq!(full.items.len(), 1);
-        assert_eq!(full.items[0].object_key.as_deref(), Some("k"));
     }
 
     // shared-corpus: storage_wal_structure_api_flush_parity
@@ -10134,37 +12133,37 @@ mod tests {
             source.len()
         );
 
-        let naming: Vec<&str> = source
-            .lines()
-            .map(|line| line.trim())
-            .filter(|line| line.contains(&field))
-            .collect();
+        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        let naming: Vec<&str> = lines.iter().copied().filter(|line| line.contains(&field)).collect();
+        let mut writes = Vec::new();
+        let mut current_fn = "";
+        for (index, line) in lines.iter().enumerate() {
+            if let Some((_, signature)) = line.split_once("fn ") {
+                current_fn = signature.split(['(', '<']).next().unwrap_or("");
+            }
+            if let Some((_, suffix)) = line.split_once(&field) {
+                let access = if suffix.is_empty() { lines[index + 1] } else { suffix };
+                if !access.starts_with(':')
+                    && !access.starts_with(".get(")
+                    && !access.starts_with(".contains_key(")
+                {
+                    writes.push((current_fn, access));
+                }
+            }
+        }
         assert_eq!(
-            naming.len(),
-            7,
-            "the lines naming the field changed; every one of them is either the declaration, \
-             its initialiser, the single writer, the roll that clears it, or one of the three \
-             readers: {naming:#?}"
+            writes,
+            [
+                ("invalidate_active_wal_piece", ".remove(&shard_id);"),
+                (door.as_str(), ".entry(shard_id)"),
+            ],
+            "durable bytes may only be written through their record-end writer or cleared at replacement"
         );
 
-        // Mutation reaches it through one door and one clearing, and through nothing else.
-        let entries = naming.iter().filter(|line| line.contains(".entry(")).count();
-        let inserts = naming.iter().filter(|line| line.contains(".insert(")).count();
-        let removes = naming.iter().filter(|line| line.contains(".remove(")).count();
-        assert_eq!(
-            (entries, inserts, removes),
-            (0, 0, 1),
-            "the field is mutated somewhere other than its one writer and the roll's clear: \
-             {naming:#?}"
-        );
-
-        // And the door itself: one definition, three barrier paths.
         let calls = source.matches(&format!("{door}(")).count();
         assert_eq!(
-            calls, 5,
-            "one definition, three barrier paths and the reclaim call the single writer; found \
-             {calls} mentions. Another one is fine -- update this number and make sure it \
-             passes a record end, not a file length"
+            calls, 7,
+            "the definition and every durable record-end publication must be accounted for"
         );
 
         // No barrier path derives it from a length. The two that did are the whole defect.
@@ -10499,6 +12498,42 @@ mod tests {
     }
 
     #[test]
+    fn stale_dump_retention_refresh_cannot_erase_adopted_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let reopened = LocalWriteAheadLogStore::new(dir.path());
+        append_n(&reopened, 1, 6);
+        let stale = reopened.manifest_floor_revision(1);
+        let lease = reopened.try_retain_unprotected_read_sequence(1, 3).unwrap();
+        reopened.adopt_manifest_floor(1, 3);
+        drop(lease);
+        assert!(reopened.replace_manifest_floor_if_current(1, stale, None).is_err());
+        reopened.gc_before_sequence_unchecked(1, 6).unwrap();
+        assert_eq!(sequences_on_disk(dir.path(), 1), vec![3, 4, 5, 6]);
+        let refreshed = reopened.manifest_floor_revision(1);
+        reopened.replace_manifest_floor_if_current(1, refreshed, None).unwrap();
+        reopened.gc_before_sequence_unchecked(1, 6).unwrap();
+        assert_eq!(sequences_on_disk(dir.path(), 1), vec![6]);
+    }
+
+    #[test]
+    fn candidate_dump_read_lease_protects_floor_and_allows_eligible_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        append_n(&store, 1, 6);
+        let collecting = GcRunning::begin(store.group_commit_coordinator(1)).unwrap();
+        assert!(store.try_retain_unprotected_read_sequence(1, 3).is_none());
+        assert!(store.try_retain_unprotected_read_sequence(2, 3).is_some());
+        drop(collecting);
+        let lease = store.try_retain_unprotected_read_sequence(1, 3).unwrap();
+        let report = store.gc_before_sequence_unchecked(1, 6).unwrap();
+        assert_eq!(report.effective_retain_from_sequence, 3);
+        assert_eq!(sequences_on_disk(dir.path(), 1), vec![3, 4, 5, 6]);
+        drop(lease);
+        store.gc_before_sequence_unchecked(1, 6).unwrap();
+        assert_eq!(sequences_on_disk(dir.path(), 1), vec![6]);
+    }
+
+    #[test]
     fn gc_will_not_reclaim_past_the_block_retention_floor() {
         // Records at or above the floor may hold the only copy of a block's bytes. Reclaiming
         // them destroys data the served index still points at.
@@ -10720,6 +12755,7 @@ mod tests {
         assert_eq!(info.current_sequence, 8);
 
         // the sequence cache rebuilt from disk, which drives the next append
+        drop(store);
         let store_reopened = LocalWriteAheadLogStore::new(dir.path());
         let report = store_reopened
             .append(
@@ -10860,8 +12896,8 @@ mod tests {
     #[test]
     fn a_staged_block_costs_about_a_third_over_its_contents() {
         // A byte vector serializes as an array of numbers -- about 5 bytes of log per byte of
-        // page -- which is what kept this from being on by default. Encoded, the record should
-        // be close to the page it carries.
+        // block -- which is what kept this from being on by default. Encoded, the record should
+        // be close to the block it carries.
         let block = vec![b'x'; 4096];
         let record = WriteAheadLogRecord {
             shard_id: 1,
@@ -10873,54 +12909,23 @@ mod tests {
             metadata: None,
             staged_blocks: vec![StagedBlock {
                 object_id: 7,
-                component: None,
+                element_name: None,
                 bytes: block.clone(),
             }],
             outcomes: Vec::new(),
         };
-        let encoded = serde_json::to_vec(&record).unwrap();
+        let encoded = crate::wal_proto::encode(&record).unwrap();
         let overhead = encoded.len() as f64 / block.len() as f64;
         assert!(
             overhead < 1.6,
-            "a staged page should cost about a third over its contents, got {overhead:.2}x              ({} bytes of record for {} bytes of page)",
+            "a staged block should cost about a third over its contents, got {overhead:.2}x ({} bytes of record for {} bytes of block)",
             encoded.len(),
             block.len()
         );
 
         // And it round-trips.
-        let decoded: WriteAheadLogRecord = serde_json::from_slice(&encoded).unwrap();
+        let decoded = crate::wal_proto::decode(&encoded).unwrap();
         assert_eq!(decoded.staged_blocks[0].bytes, block);
-    }
-
-    #[test]
-    fn a_record_written_with_the_array_shape_still_loads() {
-        // The long field name and the array-shaped bytes must both still load: the compact
-        // key is what gets written, and the long spelling is what the alias accepts.
-        let json = br#"{"shard_id":1,"sequence":2,"command":{"kind":"string_set","key":"k","value":[]},"staged_blocks":[{"object_id":9,"bytes":[104,105]}]}"#;
-        let decoded: WriteAheadLogRecord = serde_json::from_slice(json).unwrap();
-        assert_eq!(decoded.staged_blocks[0].object_id, 9);
-        assert_eq!(decoded.staged_blocks[0].bytes, b"hi".to_vec());
-    }
-
-    #[test]
-    fn a_record_with_no_staged_block_is_unchanged_on_disk() {
-        // The gate-off path must serialize exactly as it did before staging existed.
-        let record = WriteAheadLogRecord {
-            shard_id: 1,
-            sequence: 3,
-            command: Some(Command::StringSet {
-                key: "k".to_string(),
-                value: b"v".to_vec(),
-            }),
-            metadata: None,
-            staged_blocks: Vec::new(),
-            outcomes: Vec::new(),
-        };
-        let encoded = String::from_utf8(serde_json::to_vec(&record).unwrap()).unwrap();
-        assert!(
-            !encoded.contains("staged_pages"),
-            "an empty staged list must be skipped entirely, got {encoded}"
-        );
     }
 
     /// A pass that must rewrite a large log to free a sliver of it is declined.
@@ -10971,107 +12976,10 @@ mod tests {
         assert!(reclaim_is_worth_rewriting(25 * MB, retained, floor, 25));
     }
 
-    /// What is left in a small record once the payload stops being the problem.
-    ///
-    /// Prints one real record's bytes and attributes them, so the next decision about the format
-    /// is made against a breakdown rather than an impression.
+
+    /// A written record reads back unchanged.
     #[test]
-    fn small_record_byte_breakdown() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LocalWriteAheadLogStore::new(dir.path());
-        store
-            .append_with_sync(
-                1,
-                Command::StringSet {
-                    key: "bench-key-00000000".to_string(),
-                    value: vec![118u8; 64],
-                },
-                false,
-            )
-            .unwrap();
-        let raw = std::fs::read(write_ahead_log_path(dir.path(), 1)).unwrap();
-        let line = String::from_utf8_lossy(&raw);
-        let line = line.trim_end();
-        println!("  whole record ({} B):", line.len() + 1);
-        println!("    {line}");
-
-        let payload_start = line
-            .match_indices(' ')
-            .nth(2)
-            .map(|(index, _)| index + 1)
-            .unwrap_or(0);
-        let frame = payload_start + 1; // + the newline
-        let payload = &line[payload_start..];
-        let value_chars = payload
-            .split("\"value\":\"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-            .map(str::len)
-            .unwrap_or(0);
-        let metadata = payload
-            .find("\"m\":")
-            .map(|start| payload[start..].len() - 1)
-            .unwrap_or(0);
-        let key_chars = "bench-key-00000000".len();
-        let structure = payload.len() - value_chars - metadata - key_chars;
-
-        println!("    frame + newline : {frame:>4} B");
-        println!("    field names etc : {structure:>4} B");
-        println!("    the key         : {key_chars:>4} B");
-        println!("    the value       : {value_chars:>4} B  (64 B of data)");
-        println!("    metadata block  : {metadata:>4} B");
-        println!("    total           : {:>4} B for 64 B of user data", line.len() + 1);
-    }
-
-
-    /// A record written with the long field names still loads.
-    ///
-    /// The rename is only safe because every field keeps an alias for what it was called, and
-    /// nothing rewrites logs already on disk. This is that promise, in the shape the previous code
-    /// actually wrote -- including the format version, which new records leave out.
-    #[test]
-    fn a_record_with_the_long_field_names_still_loads() {
-        let written_before = concat!(
-            r#"{"shard_id":1,"sequence":7,"command":{"kind":"string_set","key":"k","#,
-            r#""value":[104,105]},"metadata":{"version":1,"timestamp_ms":1787429651961}}"#
-        );
-        let record: WriteAheadLogRecord =
-            serde_json::from_str(written_before).expect("the long field names must still load");
-
-        assert_eq!(record.shard_id, 1);
-        assert_eq!(record.sequence, 7);
-        assert_eq!(
-            record.command,
-            Some(Command::StringSet {
-                key: "k".to_string(),
-                value: b"hi".to_vec(),
-            })
-        );
-        let metadata = record.metadata.expect("the metadata block should load");
-        assert_eq!(metadata.version, WRITE_AHEAD_LOG_FORMAT_VERSION);
-        assert_eq!(metadata.timestamp_ms, 1_787_429_651_961);
-    }
-
-    /// A record that omits the version is read as the current one.
-    ///
-    /// New records leave it out precisely because that is what its absence means; if the default
-    /// were zero instead, every new record would read back claiming an unknown format.
-    #[test]
-    fn an_omitted_version_reads_as_the_current_one() {
-        let record: WriteAheadLogRecord = serde_json::from_str(
-            r#"{"s":1,"q":2,"c":{"kind":"string_get","key":"k"},"m":{"t":17}}"#,
-        )
-        .expect("a record without a version must load");
-        assert_eq!(
-            record.metadata.expect("metadata").version,
-            WRITE_AHEAD_LOG_FORMAT_VERSION,
-            "a record that does not name a version is the current one"
-        );
-    }
-
-    /// The short names really are what gets written, and a written record reads back unchanged.
-    #[test]
-    fn a_written_record_round_trips_through_the_short_names() {
+    fn a_written_record_round_trips_through_protobuf() {
         let record = WriteAheadLogRecord {
             shard_id: 3,
             sequence: 11,
@@ -11082,7 +12990,6 @@ mod tests {
             metadata: Some(WriteAheadLogRecordMetadata {
                 version: WRITE_AHEAD_LOG_FORMAT_VERSION,
                 timestamp_ms: 42,
-                items: Vec::new(),
                 batch_id: None,
                 batch_size: None,
                 batch_index: None,
@@ -11090,16 +12997,8 @@ mod tests {
             staged_blocks: Vec::new(),
             outcomes: Vec::new(),
         };
-        let encoded = serde_json::to_string(&record).unwrap();
-        assert!(
-            !encoded.contains("shard_id") && !encoded.contains("timestamp_ms"),
-            "the long names should not be written any more, got {encoded}"
-        );
-        assert!(
-            !encoded.contains("version"),
-            "the current version should be left out, got {encoded}"
-        );
-        let decoded: WriteAheadLogRecord = serde_json::from_str(&encoded).unwrap();
+        let encoded = crate::wal_proto::encode(&record).unwrap();
+        let decoded = crate::wal_proto::decode(&encoded).unwrap();
         assert_eq!(decoded, record, "a record must survive its own encoding");
     }
 
@@ -11457,48 +13356,6 @@ mod tests {
         };
         let framed = crate::log_framing::encode_line(&encode_wal_payload(&record).unwrap());
         assert_eq!(decode_wal_line(&framed).unwrap(), record);
-    }
-
-    /// A payload that escaping would grow stays encoded, so the record never gets bigger.
-    #[test]
-    fn a_payload_that_escaping_would_grow_stays_encoded() {
-        let newlines = vec![b'\n'; 2048];
-        let record = WriteAheadLogRecord {
-            shard_id: 1,
-            sequence: 4,
-            command: Some(Command::StringSet {
-                key: "k".to_string(),
-                value: newlines.clone(),
-            }),
-            metadata: None,
-            staged_blocks: Vec::new(),
-            outcomes: Vec::new(),
-        };
-        let payload = encode_wal_payload(&record).unwrap();
-        assert!(
-            !payload.contains(&0x1f),
-            "a payload that would grow should have been left in the document"
-        );
-        let framed = crate::log_framing::encode_line(&payload);
-        assert_eq!(decode_wal_line(&framed).unwrap(), record);
-    }
-
-    /// Records written before payloads were carried still load.
-    #[test]
-    fn a_record_written_before_payloads_were_carried_still_loads() {
-        let written_before = concat!(
-            r#"{"s":1,"q":7,"c":{"kind":"string_set","key":"k","value":"aGk="},"#,
-            r#""m":{"t":1787429651961}}"#
-        );
-        let framed = crate::log_framing::encode_line(written_before.as_bytes());
-        let decoded = decode_wal_line(&framed).unwrap();
-        assert_eq!(
-            decoded.command,
-            Some(Command::StringSet {
-                key: "k".to_string(),
-                value: b"hi".to_vec(),
-            })
-        );
     }
 
     /// A truncated payload section is corruption, not a record with fewer bytes in it.
@@ -12288,6 +14145,7 @@ mod tests {
             "the highest-sequence record must survive a full reclaim"
         );
         // And a reopened log continues rather than reusing a sequence.
+        drop(store);
         let reopened = LocalWriteAheadLogStore::new(dir.path());
         let next = reopened
             .append_with_sync(
@@ -13003,7 +14861,7 @@ mod tests {
     /// that follows opens the piece being WRITTEN, which after a roll is the new one. So the bytes
     /// in the piece just sealed have no barrier that ever covers them unless the roll provides one.
     ///
-    /// This counts the barrier. A test cannot show the loss itself without a real crash: the page
+    /// This counts the barrier. A test cannot show the loss itself without a real crash: the block
     /// cache serves the bytes back to this process whether or not they reached the device.
     #[test]
     fn sealing_a_piece_makes_its_contents_durable() {
@@ -13078,6 +14936,510 @@ mod tests {
         set_wal_segment_bytes_for_test(None);
     }
 
+    /// THE WINDOW IS HONOURED, deterministically, before anything is claimed for it.
+    ///
+    /// The payoff arm below is a concurrency comparison and so is a measurement, not a proof.
+    /// This is the proof: one uncovered barrier with a 40 ms window cannot return sooner than
+    /// 40 ms. If the sleep is ever moved above the early return, or dropped, this fails while
+    /// the comparison arm would merely get quieter.
+    #[test]
+    fn the_commit_window_is_honoured_by_an_uncovered_barrier() {
+        use std::time::{Duration, Instant};
+        const WINDOW: Duration = Duration::from_millis(40);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        let rec = store
+            .append_for_group_commit(
+                1,
+                Command::StringSet { key: "w".to_string(), value: vec![118u8; 16] },
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let start = Instant::now();
+        store.group_commit_sync_windowed(1, rec.sequence, WINDOW).unwrap();
+        let uncovered = start.elapsed();
+        assert!(
+            uncovered >= WINDOW,
+            "an uncovered barrier returned in {uncovered:?}, under the {WINDOW:?} window it was given. \
+             The window is what makes the group bigger than one fsync's flight; a barrier that \
+             does not wait for it is the timer-less behaviour wearing the knob's name."
+        );
+
+        // AND A COVERED BARRIER MUST NOT PAY IT. Same sequence again: already durable, so it
+        // takes the free ride. If the sleep were above the early return this would also take
+        // the window, which would put the cost on every writer and the benefit on none.
+        let start = Instant::now();
+        store.group_commit_sync_windowed(1, rec.sequence, WINDOW).unwrap();
+        let covered = start.elapsed();
+        assert!(
+            covered < WINDOW,
+            "a barrier whose sequence was ALREADY durable still waited {covered:?} for the \
+             {WINDOW:?} window. The sleep belongs after the early return: a free rider pays \
+             nothing, or the window costs every writer and buys nobody anything."
+        );
+    }
+
+    #[test]
+    fn the_adaptive_window_requires_observed_contention() {
+        use std::time::{Duration, Instant};
+
+        const ADAPTIVE: Duration = Duration::from_secs(1);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+
+        let first = store
+            .append_for_group_commit(
+                1,
+                Command::StringSet { key: "serial".to_string(), value: vec![1] },
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let start = Instant::now();
+        store
+            .group_commit_sync_with_policy(1, first.sequence, Duration::ZERO, ADAPTIVE)
+            .unwrap();
+        assert!(
+            start.elapsed() < ADAPTIVE,
+            "an isolated writer paid the adaptive window even though no barrier queued behind it",
+        );
+
+        let second = store
+            .append_for_group_commit(
+                1,
+                Command::StringSet { key: "concurrent-a".to_string(), value: vec![2] },
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let third = store
+            .append_for_group_commit(
+                1,
+                Command::StringSet { key: "concurrent-b".to_string(), value: vec![3] },
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let coordinator = store.group_commit_coordinator(1);
+        let gate = coordinator.state.lock().unwrap();
+        let syncs_before = store.stats(1).syncs;
+        let wait_for_pending = |expected| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while coordinator.pending.load(AtomicOrdering::Acquire) < expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "only {} of {expected} barrier callers registered",
+                    coordinator.pending.load(AtomicOrdering::Acquire),
+                );
+                std::thread::yield_now();
+            }
+        };
+        let start = std::thread::scope(|scope| {
+            let first_store = &store;
+            let first_barrier = scope.spawn(move || {
+                first_store
+                    .group_commit_sync_with_policy(
+                        1,
+                        second.sequence,
+                        Duration::ZERO,
+                        ADAPTIVE,
+                    )
+                    .unwrap();
+            });
+            wait_for_pending(1);
+            let second_store = &store;
+            let second_barrier = scope.spawn(move || {
+                second_store
+                    .group_commit_sync_with_policy(
+                        1,
+                        third.sequence,
+                        Duration::ZERO,
+                        ADAPTIVE,
+                    )
+                    .unwrap();
+            });
+            wait_for_pending(2);
+            let start = Instant::now();
+            drop(gate);
+            first_barrier.join().unwrap();
+            second_barrier.join().unwrap();
+            start
+        });
+        assert!(
+            start.elapsed() >= ADAPTIVE,
+            "two queued barriers did not open the adaptive batch window",
+        );
+        assert_eq!(
+            store.stats(1).syncs - syncs_before,
+            1,
+            "both queued writes must share the barrier opened by the adaptive window",
+        );
+    }
+
+    #[test]
+    fn an_appended_later_sequence_opens_the_adaptive_window() {
+        use std::time::{Duration, Instant};
+
+        const ADAPTIVE: Duration = Duration::from_millis(250);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        let earlier = store
+            .append_for_group_commit(
+                1,
+                Command::StringSet { key: "earlier".to_string(), value: vec![1] },
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let later = store
+            .append_for_group_commit(
+                1,
+                Command::StringSet { key: "later".to_string(), value: vec![2] },
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        let start = Instant::now();
+        store
+            .group_commit_sync_with_policy(1, earlier.sequence, Duration::ZERO, ADAPTIVE)
+            .unwrap();
+        assert!(
+            start.elapsed() >= ADAPTIVE,
+            "a later appended sequence did not open the adaptive batch window",
+        );
+
+        let start = Instant::now();
+        store
+            .group_commit_sync_with_policy(1, later.sequence, Duration::ZERO, ADAPTIVE)
+            .unwrap();
+        assert!(
+            start.elapsed() < ADAPTIVE,
+            "the later sequence was already durable but still paid the adaptive window",
+        );
+    }
+
+    #[test]
+    fn alternating_writer_threads_keep_the_adaptive_window_active() {
+        use std::time::{Duration, Instant};
+
+        const ADAPTIVE: Duration = Duration::from_millis(250);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        let first = store
+            .append_for_group_commit(
+                1,
+                Command::StringSet { key: "first-thread".to_string(), value: vec![1] },
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        std::thread::scope(|scope| {
+            let store = &store;
+            scope
+                .spawn(move || {
+                    store
+                        .group_commit_sync_with_policy(
+                            1,
+                            first.sequence,
+                            Duration::ZERO,
+                            ADAPTIVE,
+                        )
+                        .unwrap();
+                })
+                .join()
+                .unwrap();
+        });
+
+        let second = store
+            .append_for_group_commit(
+                1,
+                Command::StringSet { key: "second-thread".to_string(), value: vec![2] },
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let elapsed = std::thread::scope(|scope| {
+            let store = &store;
+            scope
+                .spawn(move || {
+                    let start = Instant::now();
+                    store
+                        .group_commit_sync_with_policy(
+                            1,
+                            second.sequence,
+                            Duration::ZERO,
+                            ADAPTIVE,
+                        )
+                        .unwrap();
+                    start.elapsed()
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(
+            elapsed >= ADAPTIVE,
+            "a different writer thread reached the shard but did not open the adaptive window",
+        );
+    }
+
+    #[test]
+    fn one_shards_commit_coordinator_does_not_hold_another_shard() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        let first = store
+            .append_for_group_commit(
+                1,
+                Command::StringSet { key: "one".to_string(), value: vec![1] },
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let second = store
+            .append_for_group_commit(
+                2,
+                Command::StringSet { key: "two".to_string(), value: vec![2] },
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        let first_coordinator = store.group_commit_coordinator(1);
+        let gate = first_coordinator.state.lock().unwrap();
+        std::thread::scope(|scope| {
+            let blocked_store = &store;
+            let blocked = scope.spawn(move || {
+                blocked_store
+                    .group_commit_sync_windowed(1, first.sequence, Duration::ZERO)
+                    .unwrap();
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while first_coordinator.pending.load(AtomicOrdering::Acquire) < 1 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the shard 1 barrier caller did not register",
+                );
+                std::thread::yield_now();
+            }
+
+            let (sent, received) = std::sync::mpsc::channel();
+            let independent_store = &store;
+            let independent = scope.spawn(move || {
+                independent_store
+                    .group_commit_sync_windowed(2, second.sequence, Duration::ZERO)
+                    .unwrap();
+                sent.send(()).unwrap();
+            });
+            received
+                .recv_timeout(Duration::from_secs(2))
+                .expect("shard 2 waited behind shard 1's commit coordinator");
+            drop(gate);
+            blocked.join().unwrap();
+            independent.join().unwrap();
+        });
+    }
+
+    /// WHAT THE COMMIT WINDOW BUYS IN FSYNCS PER WRITE, AND WHAT IT COSTS IN LATENCY.
+    ///
+    /// # THE QUANTITY THAT MATTERS IS BARRIERS, NOT BYTES
+    ///
+    /// A durable append costs about ONE BLOCK whatever the record holds, so the WAL's cost per
+    /// write is set by how many fsyncs it takes, not by how long the records are. That is why
+    /// this counts `engine_wal_group_commit` barriers from `durability_metrics` rather than
+    /// weighing the file: a byte count measured as file length is not a cost until you know the
+    /// flush granularity.
+    ///
+    /// # WHY IT HAS TO BE CONCURRENT
+    ///
+    /// A window cannot help a SERIAL writer: nothing else is appending during the sleep, so the
+    /// group is still one record and the only effect is the added latency. The window converts a
+    /// group whose size is set by one fsync's flight into one whose size is set by arrival rate
+    /// times the window, so it is worth exactly what concurrency gives it. Measured at both ends
+    /// and printed, with latency beside it, because a fsync saving bought with unbounded write
+    /// latency is not a saving anyone asked for.
+    ///
+    /// # WHAT FIVE RUNS SHOWED, AND WHICH CLAIM SURVIVES THEM
+    ///
+    /// fsyncs per write, 8 threads x 24 writes, same tree, five consecutive runs:
+    ///
+    /// | window | A | B | C | D | E |
+    /// |---|---|---|---|---|---|
+    /// | 0 | 0.229 | 0.208 | 0.219 | 0.219 | 0.286 |
+    /// | 200us | 0.203 | 0.182 | 0.172 | 0.182 | 0.302 |
+    /// | 1ms | 0.182 | 0.167 | 0.156 | 0.151 | 0.255 |
+    /// | 5ms | 0.182 | 0.130 | 0.130 | 0.135 | 0.255 |
+    ///
+    /// WHAT SURVIVES: the widest window took fewer barriers than the timer-less arm in ALL
+    /// FIVE, by 11% to 41%. That endpoint comparison is the only thing asserted below.
+    ///
+    /// WHAT DOES NOT SURVIVE: the sweep is NOT monotone. Run E put 200us WORSE than zero
+    /// (0.302 against 0.286), and 5ms never beat 1ms in any run. So this does not say a wider
+    /// window is always better -- only that >= 1ms reliably beats no window, and that there is
+    /// nothing past 1ms to buy. An earlier version of this note claimed MONOTONICITY off the
+    /// first four runs; the fifth refuted it. The assertion was narrowed to the endpoints
+    /// rather than the table being re-run until it agreed, which is the temptation here.
+    ///
+    /// THE WALL COLUMN DID NOT SURVIVE: across five runs the timer-less arm alone ranged 64 to 348 ms
+    /// for identical work, and one run reported the WIDEST window as 48% FASTER. So no latency
+    /// figure is claimed from it -- the cost is stated structurally instead (at most one window
+    /// per uncovered barrier, pinned deterministically next door). A loaded machine is the
+    /// normal condition here, so this is a property of the instrument, not of one bad run.
+    ///
+    /// AND THE BYTES DO NOT MOVE AT ALL: B/write is 1365.3 in every arm. The window changes
+    /// how many flushes carry the same bytes, so anyone reading file length to price this
+    /// would measure exactly zero -- the flush-granularity trap.
+    ///
+    /// Process-global counters, so this is `#[ignore]`d and run by name: a barrier from any
+    /// other test running beside it would land in the same tally.
+    ///
+    ///   cargo test -p temporalstore-rust --lib wal::tests::what_the_commit_window_buys_in_fsyncs_per_write -- --exact --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "drives concurrent durable barriers and sleeps; run by name"]
+    fn what_the_commit_window_buys_in_fsyncs_per_write() {
+        use std::time::{Duration, Instant};
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 24;
+        const WRITES: usize = THREADS * PER_THREAD;
+
+        struct Arm {
+            window: Duration,
+            barriers: u64,
+            elapsed: Duration,
+            bytes: u64,
+        }
+
+        let run = |window: Duration| -> Arm {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LocalWriteAheadLogStore::new(dir.path());
+            crate::durability_metrics::reset();
+            let start = Instant::now();
+            std::thread::scope(|scope| {
+                for thread in 0..THREADS {
+                    let store = &store;
+                    scope.spawn(move || {
+                        for index in 0..PER_THREAD {
+                            let rec = store
+                                .append_for_group_commit(
+                                    1,
+                                    Command::StringSet {
+                                        key: format!("t{thread:02}-k{index:04}"),
+                                        value: vec![118u8; 64],
+                                    },
+                                    Vec::new(),
+                                    Vec::new(),
+                                )
+                                .expect("append");
+                            store
+                                .group_commit_sync_windowed(1, rec.sequence, window)
+                                .expect("barrier");
+                        }
+                    });
+                }
+            });
+            let elapsed = start.elapsed();
+            let barriers = crate::durability_metrics::snapshot()
+                .get("engine_wal_group_commit")
+                .copied()
+                .unwrap_or(0);
+            // DURABILITY IS NOT TRADED FOR THE WINDOW: every record must still be there and in
+            // sequence. The window moves WHEN the fsync happens, never whether an acked write
+            // was covered by one.
+            let scanned = store.scan(1, 0, u64::MAX, u64::MAX).unwrap();
+            assert_eq!(
+                WRITES,
+                scanned.len(),
+                "{} of {WRITES} records survived a {window:?} window, so the window cost records \
+                 rather than fsyncs",
+                scanned.len()
+            );
+            let bytes = wal_segment_paths(dir.path(), 1)
+                .iter()
+                .filter_map(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len())
+                .sum();
+            Arm { window, barriers, elapsed, bytes }
+        };
+
+        let arms: Vec<Arm> = [
+            Duration::ZERO,
+            Duration::from_micros(200),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+        ]
+        .into_iter()
+        .map(run)
+        .collect();
+
+        println!();
+        println!("  WHAT A COMMIT WINDOW BUYS, {THREADS} THREADS x {PER_THREAD} WRITES = {WRITES} DURABLE WRITES");
+        println!();
+        println!(
+            "    {:>10} {:>10} {:>14} {:>12} {:>12}",
+            "window", "barriers", "fsyncs/write", "wall ms", "B/write"
+        );
+        for arm in &arms {
+            println!(
+                "    {:>10} {:>10} {:>14.3} {:>12.1} {:>12.1}",
+                format!("{:?}", arm.window),
+                arm.barriers,
+                arm.barriers as f64 / WRITES as f64,
+                arm.elapsed.as_secs_f64() * 1000.0,
+                arm.bytes as f64 / WRITES as f64,
+            );
+        }
+        println!();
+        let zero = &arms[0];
+        let widest = arms.last().expect("the sweep is not empty");
+        println!(
+            "    THE WIDEST WINDOW TAKES {:.3} -> {:.3} FSYNCS PER WRITE ({:+.1}%)",
+            zero.barriers as f64 / WRITES as f64,
+            widest.barriers as f64 / WRITES as f64,
+            100.0 * (widest.barriers as f64 - zero.barriers as f64) / zero.barriers.max(1) as f64,
+        );
+        println!(
+            "    the wall column above is INDICATIVE ONLY and is not a latency measurement:"
+        );
+        println!(
+            "    across five runs the timer-less arm alone ranged 64-348 ms for the same 192"
+        );
+        println!(
+            "    writes, so it is dominated by what else the machine is doing. The window's"
+        );
+        println!(
+            "    latency cost is STRUCTURAL, not measured here: at most one window per"
+        );
+        println!(
+            "    uncovered barrier, which `the_commit_window_is_honoured_by_an_uncovered_barrier`"
+        );
+        println!("    pins deterministically. B/write is identical in every arm.");
+        println!();
+
+        // --- THE FLOOR THAT MAKES THE COMPARISON MEAN ANYTHING: the timer-less arm must
+        // --- actually be paying for barriers, or there is no room for a window to help and
+        // --- every figure above is noise.
+        assert!(
+            zero.barriers > 0,
+            "the timer-less arm took no barriers at all over {WRITES} durable writes, so the \
+             counter is not reading this path and nothing below is a comparison"
+        );
+        // --- AND THE WINDOW MUST REDUCE THEM. This is the claim: a time-driven group is bigger
+        // --- than one sized by a single fsync's flight. If it ever stops holding, the window is
+        // --- cost with no benefit and the default must stay zero for a reason this states.
+        assert!(
+            widest.barriers < zero.barriers,
+            "a {:?} window took {} barriers against {} for the timer-less arm over {WRITES} \
+             writes. The window was expected to COALESCE -- appenders hold `inner` and not \
+             `coord`, so they keep arriving during the sleep and one fsync should cover more of \
+             them. If it does not, this knob is latency with no saving.",
+            widest.window,
+            widest.barriers,
+            zero.barriers
+        );
+    }
+
     /// What does writing one record per command cost against batching them? Prints.
     ///
     ///   cargo test -p temporalstore-rust --lib what_per_command_records_cost \
@@ -13136,5 +15498,681 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod byte_mark_tests {
+    use super::push_byte_mark;
+    use std::collections::VecDeque;
+
+    /// Past the cap the OLDEST mark must still be there: it is what a long-undumped write is
+    /// looked up against. Dropping the front sent that lookup back to a counter a dump zeroes.
+    #[test]
+    fn thinning_at_the_cap_keeps_the_oldest_mark_reachable() {
+        let mut marks: VecDeque<(u64, u64)> = VecDeque::new();
+        let (stride, cap) = (10u64, 8usize);
+        let mut total = 0u64;
+        for sequence in 1..=500u64 {
+            total += 10;
+            push_byte_mark(&mut marks, sequence, total, stride, cap);
+        }
+        // NON-VACUITY: far more marks were due than the cap holds.
+        assert!(marks.len() <= cap, "the cap did not hold: {}", marks.len());
+        assert_eq!(
+            marks.front().copied(),
+            Some((1, 10)),
+            "the oldest mark was dropped, so the oldest undumped write has nothing to read from"
+        );
+        let sequences: Vec<u64> = marks.iter().map(|(sequence, _)| *sequence).collect();
+        assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]), "marks out of order");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod selected_flush_tests {
+    use super::*;
+
+    struct BufferedMode;
+    impl BufferedMode {
+        fn new() -> Self {
+            GROUP_WRITE_OVERRIDE.with(|mode| mode.set(Some(true)));
+            Self
+        }
+    }
+    impl Drop for BufferedMode {
+        fn drop(&mut self) {
+            GROUP_WRITE_OVERRIDE.with(|mode| mode.set(None));
+            set_torn_batch_write(-1);
+        }
+    }
+
+    fn command(value: u8) -> Command {
+        Command::StringSet { key: "key".into(), value: vec![value; 32] }
+    }
+
+    #[test]
+    fn warm_flush_uses_verified_record_end_without_a_tail_walk() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.flat_append.store(true, AtomicOrdering::Relaxed);
+        store.append_with_sync(1, command(1), false).unwrap();
+        store.append_with_sync(1, command(2), false).unwrap();
+        let expected = last_wal_sequence_at(root.path(), 1).unwrap();
+        assert!(store.flush(1).unwrap().synced);
+        let before = store.raw_stats(1);
+        SELECTED_FLUSH_TAIL_SCANS.with(|count| count.set(0));
+        for _ in 0..3 {
+            let flushed = store.flush(1).unwrap();
+            assert!(flushed.synced);
+            assert_eq!((flushed.last_sequence, flushed.persistent_bytes), expected);
+        }
+        assert_eq!(SELECTED_FLUSH_TAIL_SCANS.with(|count| count.get()), 0);
+        let after = store.raw_stats(1);
+        assert_eq!((after.reads, after.scans, after.flushes, after.syncs),
+                   (before.reads, before.scans, before.flushes, before.syncs));
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened.scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn selected_flush_barrier_does_not_hold_the_wal_mutex_for_a_peer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.append_with_sync(1, command(1), false).unwrap();
+        let (paused, ready) = mpsc::sync_channel(0);
+        let (resume, released) = mpsc::channel();
+        let first = store.clone();
+        let flushing = std::thread::spawn(move || {
+            SELECTED_FLUSH_BEFORE_SYNC.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    paused.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(15)).unwrap();
+                }));
+            });
+            first.flush(1).unwrap()
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (peer_done, peer_result) = mpsc::channel();
+        let peer = store.clone();
+        let writer = std::thread::spawn(move || {
+            peer.append_with_sync(2, command(2), false).unwrap();
+            peer_done.send(peer.flush(2).unwrap()).unwrap();
+        });
+        let result = peer_result.recv_timeout(Duration::from_secs(5));
+        resume.send(()).unwrap();
+        writer.join().unwrap();
+        assert_eq!(flushing.join().unwrap().last_sequence, 1);
+        let result = result.expect("peer append and actual durability must run during the parked flush");
+        assert!(result.synced && result.persistent_bytes > 0);
+        assert_eq!(result.last_sequence, 1);
+        drop(store);
+        let cold = LocalWriteAheadLogStore::new(root.path());
+        for shard in [1, 2] {
+            let (rows, truncated) = cold.scan_decoded(shard, 0, u64::MAX, u64::MAX).unwrap();
+            assert!(!truncated);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.sequence, 1);
+        }
+    }
+
+    #[test]
+    fn selected_flush_retries_on_a_new_piece_before_releasing_a_same_stream_waiter() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.append_with_sync(1, command(1), false).unwrap();
+        let (paused, ready) = mpsc::sync_channel(0);
+        let (resume, released) = mpsc::channel();
+        let first = store.clone();
+        let flushing = std::thread::spawn(move || {
+            SELECTED_FLUSH_BEFORE_SYNC.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    paused.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(15)).unwrap();
+                }));
+            });
+            first.flush(1).unwrap()
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        set_wal_segment_bytes_for_test(Some(1));
+        {
+            let shard_writer = store.shard_writer(1);
+            let mut inner = shard_writer.lock_inner_raw();
+            let end = inner.verified_len_by_shard[&1];
+            assert!(roll_wal_segment_if_due(&mut inner, 1, Some(end)).unwrap());
+        }
+        set_wal_segment_bytes_for_test(Some(0));
+        store.append_with_sync(1, command(2), false).unwrap();
+        let (started, waiting) = mpsc::sync_channel(0);
+        let (done, receipt) = mpsc::channel();
+        let second = store.clone();
+        let waiter = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            done.send(second.flush(1).unwrap()).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = receipt.recv_timeout(Duration::from_millis(100));
+        resume.send(()).unwrap();
+        let first = flushing.join().unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        let second = receipt.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+        assert!(first.synced && second.synced);
+        assert_eq!(first.last_sequence, 2);
+        assert_eq!(second.last_sequence, 2);
+        assert_eq!(first.persistent_bytes, second.persistent_bytes);
+        drop(store);
+        assert_eq!(reopened_sequences(&LocalWriteAheadLogStore::new(root.path())), vec![1, 2]);
+    }
+
+    #[test]
+    fn both_group_barriers_refuse_to_publish_old_incarnation_after_roll() {
+        for stream in [false, true] {
+            let _case = ReplacementCase::new();
+            let root = tempfile::tempdir().unwrap();
+            let store = LocalWriteAheadLogStore::new(root.path());
+            store.append_with_sync(1, command(1), false).unwrap();
+            let mover = store.clone();
+            BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    set_wal_segment_bytes_for_test(Some(1));
+                    let shard_writer = mover.shard_writer(1);
+                    let mut inner = shard_writer.lock_inner_raw();
+                    let end = inner.verified_len_by_shard[&1];
+                    assert!(roll_wal_segment_if_due(&mut inner, 1, Some(end)).unwrap());
+                    set_wal_segment_bytes_for_test(Some(0));
+                }));
+            });
+            let zero = std::time::Duration::ZERO;
+            let sync = || {
+                if stream { store.stream_try_append(1, 1) }
+                else { store.group_commit_sync_with_policy(1, 1, zero, zero) }
+            };
+            assert!(sync().is_err());
+            {
+                let coord = store.group_commit_coordinator(1);
+                let state = coord.state.lock().unwrap();
+                assert_eq!(state.durable_seq, 0);
+                assert!(!state.dir_synced);
+            }
+            {
+                let shard_writer = store.shard_writer(1);
+                let inner = shard_writer.lock_inner_raw();
+                assert_ne!(inner.durable_sequence_by_shard.get(&1), Some(&1));
+                assert!(!inner.durable_active_bytes_by_shard.contains_key(&1));
+                assert!(inner.dir_sync_owed_by_shard.contains(&1));
+            }
+            sync().unwrap();
+            assert_eq!(store.flush(1).unwrap().last_sequence, 1);
+            drop(store);
+            assert_eq!(LocalWriteAheadLogStore::new(root.path())
+                .scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_buffered_append_keeps_process_ownership_through_adoption() {
+        const CHILD_ROOT: &str = "TS_TEST_WAL_COLD_APPEND_CHILD_ROOT";
+        const CHILD_OUTCOME: &str = "TS_TEST_WAL_COLD_APPEND_CHILD_OUTCOME";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let store = LocalWriteAheadLogStore::new(std::path::PathBuf::from(root));
+            let result = store.append_with_sync(1, command(2), false);
+            if std::env::var(CHILD_OUTCOME).as_deref() == Ok("refused") {
+                let Err(WriteAheadLogError::Io(error)) = result else {
+                    panic!("second process did not get the WAL ownership error: {result:?}");
+                };
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                assert_eq!(error.to_string(), WAL_DIRECTORY_OWNED_BY_ANOTHER_PROCESS);
+            } else {
+                assert_eq!(result.unwrap().sequence, 2);
+                assert_eq!(store.flush(1).unwrap().last_sequence, 2);
+            }
+            return;
+        }
+
+        let _case = ReplacementCase::new();
+
+        let root = tempfile::tempdir().unwrap();
+        let child_root = root.path().to_path_buf();
+        let run_child = move |outcome: &str| {
+            let name = concat!(module_path!(), "::cold_buffered_append_keeps_process_ownership_through_adoption");
+            let filter = name.split_once("::").unwrap().1;
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([filter, "--exact", "--test-threads=1"])
+                .env(CHILD_ROOT, &child_root)
+                .env(CHILD_OUTCOME, outcome)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        };
+        let during_adoption = run_child.clone();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        AFTER_COLD_WAL_RECONCILE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || during_adoption("refused")));
+        });
+        let previous = GROUP_WRITE_OVERRIDE.with(|mode| mode.replace(Some(true)));
+        let result = store.append_for_group_commit(1, command(1), vec![], vec![]);
+        GROUP_WRITE_OVERRIDE.with(|mode| mode.set(previous));
+        assert_eq!(result.unwrap().sequence, 1);
+        AFTER_COLD_WAL_RECONCILE.with(|slot| assert!(slot.borrow().is_none()));
+        assert_eq!(store.flush(1).unwrap().last_sequence, 1);
+        drop(store);
+        run_child("admitted");
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened_sequences(&reopened), vec![1, 2]);
+    }
+
+    #[test]
+    fn warm_buffer_encoding_allows_peer_append_and_revalidates_same_stream() {
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        let append = |store: &LocalWriteAheadLogStore, shard, value| {
+            store.append_for_group_commit(shard, command(value), vec![], vec![]).unwrap().sequence
+        };
+        assert_eq!(append(&store, 1, 1), 1);
+        let worker = store.clone();
+        let (waiting, parked) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let writing = std::thread::spawn(move || {
+            let _case = ReplacementCase::new();
+            BEFORE_WARM_WAL_FRAME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    waiting.send(()).unwrap();
+                    wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                }));
+            });
+            append(&worker, 1, 3)
+        });
+        parked.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let peer = store.clone();
+        let (finished, peer_result) = std::sync::mpsc::channel();
+        let peer_worker = std::thread::spawn(move || {
+            let _case = ReplacementCase::new();
+            assert_eq!(append(&peer, 2, 1), 1);
+            peer.flush(2).unwrap();
+            assert_eq!(peer.append_with_sync(1, command(2), false).unwrap().sequence, 2);
+            finished.send(()).unwrap();
+        });
+        let progress = peer_result.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = resume.send(());
+        peer_worker.join().unwrap();
+        progress.expect("peer append and same-stream intervening write must progress during encoding");
+        assert_eq!(writing.join().unwrap(), 3);
+        store.flush(1).unwrap();
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened_sequences(&reopened), vec![1, 2, 3]);
+        let (peer_rows, truncated) = reopened.scan_decoded(2, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(peer_rows.len(), 1);
+        assert_eq!(peer_rows[0].1.sequence, 1);
+    }
+
+    #[test]
+    fn commit_barrier_recaptures_after_a_roll() {
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.append_with_sync(1, command(1), false).unwrap();
+        let mover = store.clone();
+        BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                set_wal_segment_bytes_for_test(Some(1));
+                let shard_writer = mover.shard_writer(1);
+                let mut inner = shard_writer.lock_inner_raw();
+                let end = inner.verified_len_by_shard[&1];
+                assert!(roll_wal_segment_if_due(&mut inner, 1, Some(end)).unwrap());
+                set_wal_segment_bytes_for_test(Some(0));
+            }));
+        });
+        store.commit_barrier(1, 1).unwrap();
+        assert_eq!(store.info(1).unwrap().last_flushed_sequence, 1);
+        assert!(!store.shard_writer(1).lock_inner_raw().dir_sync_owed_by_shard.contains(&1));
+        drop(store);
+        assert_eq!(reopened_sequences(&LocalWriteAheadLogStore::new(root.path())), vec![1]);
+    }
+
+    #[test]
+    fn selected_barrier_failure_keeps_the_prior_durability_and_retries() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.append_with_sync(1, command(1), true).unwrap();
+        assert!(store.flush(1).unwrap().synced);
+        store.append_with_sync(1, command(2), false).unwrap();
+        WAL_REPLACEMENT_ERROR.with(|fault| fault.set(Some("selected_flush_sync")));
+        let failed = store.flush(1);
+        WAL_REPLACEMENT_ERROR.with(|fault| fault.set(None));
+        assert!(failed.is_err());
+        assert_eq!(store.shard_writer(1).lock_inner_raw().durable_sequence_by_shard.get(&1), Some(&1));
+        assert_eq!(store.flush(1).unwrap().last_sequence, 2);
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened.scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unowned_flush_reconciles_without_seeding_the_append_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.append_with_sync(1, command(7), false).unwrap();
+        let expected = last_wal_sequence_at(root.path(), 1).unwrap();
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        reopened.flat_append.store(true, AtomicOrdering::Relaxed);
+        SELECTED_FLUSH_TAIL_SCANS.with(|count| count.set(0));
+        for _ in 0..2 {
+            let flushed = reopened.flush(1).unwrap();
+            assert_eq!((flushed.last_sequence, flushed.persistent_bytes), expected);
+            assert!(flushed.persistent_bytes <= write_ahead_log_path(root.path(), 1).metadata().unwrap().len());
+        }
+        assert_eq!(SELECTED_FLUSH_TAIL_SCANS.with(|count| count.get()), 2);
+        let shard_writer = reopened.shard_writer(1);
+        let inner = shard_writer.lock_inner_raw();
+        assert!(!inner.append_lock_by_shard.contains_key(&1));
+        assert!(!inner.verified_len_by_shard.contains_key(&1));
+    }
+
+    #[test]
+    fn nonowner_flush_observes_another_writer_and_cannot_poison_a_later_append() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = LocalWriteAheadLogStore::new(root.path());
+        writer.append_with_sync(1, command(1), false).unwrap();
+        let reader = LocalWriteAheadLogStore::new(root.path());
+        reader.flat_append.store(true, AtomicOrdering::Relaxed);
+        assert_eq!(reader.flush(1).unwrap().last_sequence, 1);
+        writer.append_with_sync(1, command(2), false).unwrap();
+        assert_eq!(reader.flush(1).unwrap().last_sequence, 2);
+        drop(writer);
+        assert_eq!(reader.append_with_sync(1, command(3), false).unwrap().sequence, 3);
+        assert_eq!(reader.flush(1).unwrap().last_sequence, 3);
+        drop(reader);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened.scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn selected_flush_leaves_another_shards_buffer_pending() {
+        let _mode = BufferedMode::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.append_for_group_commit_with_location(1, command(1), vec![], vec![]).unwrap();
+        store.append_for_group_commit_with_location(2, command(2), vec![], vec![]).unwrap();
+        let before = store.shard_writer(2).lock_inner_raw().pending_by_shard[&2].bytes.len();
+        assert!(before > 0);
+        assert_eq!(store.flush(1).unwrap().last_sequence, 1);
+        assert_eq!(store.shard_writer(2).lock_inner_raw().pending_by_shard[&2].bytes.len(), before);
+        assert_eq!(store.flush(2).unwrap().last_sequence, 1);
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        for shard in [1, 2] {
+            let records = reopened.scan(shard, 0, u64::MAX, u64::MAX).unwrap();
+            assert_eq!(records.len(), 1);
+        }
+    }
+
+    #[test]
+    fn failed_selected_drain_cannot_advance_durability_and_can_retry() {
+        let _mode = BufferedMode::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.append_for_group_commit_with_location(1, command(3), vec![], vec![]).unwrap();
+        let before = {
+            let shard_writer = store.shard_writer(1);
+            let inner = shard_writer.lock_inner_raw();
+            (inner.pending_by_shard[&1].bytes.len(),
+             inner.durable_sequence_by_shard.get(&1).copied(),
+             inner.durable_active_bytes_by_shard.get(&1).copied())
+        };
+        assert!(before.0 > 0);
+        set_torn_batch_write(1);
+        let failed = store.flush(1);
+        set_torn_batch_write(-1);
+        assert!(failed.is_err());
+        let after = {
+            let shard_writer = store.shard_writer(1);
+            let inner = shard_writer.lock_inner_raw();
+            (inner.pending_by_shard[&1].bytes.len(),
+             inner.durable_sequence_by_shard.get(&1).copied(),
+             inner.durable_active_bytes_by_shard.get(&1).copied())
+        };
+        assert_eq!(after, before);
+        let retried = store.flush(1).unwrap();
+        assert_eq!(retried.last_sequence, 1);
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        let records = reopened.scan(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert_eq!(records.len(), 1);
+    }
+
+    struct ReplacementCase;
+    impl ReplacementCase {
+        fn new() -> Self {
+            set_wal_segment_bytes_for_test(Some(0));
+            Self
+        }
+    }
+    impl Drop for ReplacementCase {
+        fn drop(&mut self) {
+            set_wal_segment_bytes_for_test(None);
+            WAL_REPLACEMENT_ERROR.with(|fault| fault.set(None));
+        }
+    }
+
+    fn reopened_sequences(store: &LocalWriteAheadLogStore) -> Vec<u64> {
+        let (records, truncated) = store.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        records.into_iter().map(|(_, record)| record.sequence).collect()
+    }
+    fn seed_replacement(store: &LocalWriteAheadLogStore) {
+        store.flat_append.store(true, AtomicOrdering::Relaxed);
+        for n in 1..=4 {
+            assert_eq!(store.append_with_sync(1, command(n), false).unwrap().sequence, n as u64);
+        }
+        store.flush(1).unwrap();
+    }
+
+    fn check_warm_replacement_flush(store: &LocalWriteAheadLogStore, root: &Path) {
+        let expected = last_wal_sequence_at(root, 1).unwrap();
+        SELECTED_FLUSH_TAIL_SCANS.with(|count| count.set(0));
+        let flush = store.flush(1).unwrap();
+        assert!(flush.synced);
+        assert_eq!((flush.last_sequence, flush.persistent_bytes), expected);
+        assert_eq!(SELECTED_FLUSH_TAIL_SCANS.with(|count| count.get()), 0);
+    }
+
+    #[test]
+    fn roll_header_failure_cannot_reuse_the_old_piece_end() {
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        seed_replacement(&store);
+        set_wal_segment_bytes_for_test(Some(1));
+        WAL_REPLACEMENT_ERROR.with(|fault| fault.set(Some("roll_header")));
+        {
+            assert!(store.append_with_sync(1, command(5), false).is_err());
+            let shard_writer = store.shard_writer(1);
+            let inner = shard_writer.lock_inner_raw();
+            assert!(!inner.last_sequence_by_shard.contains_key(&1));
+            assert!(!inner.verified_len_by_shard.contains_key(&1));
+            assert!(!inner.base_by_shard.contains_key(&1));
+            assert!(!inner.durable_active_bytes_by_shard.contains_key(&1));
+        }
+        WAL_REPLACEMENT_ERROR.with(|fault| fault.set(None));
+        set_wal_segment_bytes_for_test(Some(0));
+        let flush = store.flush(1).unwrap();
+        assert!(flush.synced);
+        assert_eq!(flush.last_sequence, 5);
+        assert_eq!(flush.persistent_bytes, std::fs::metadata(&flush.path).unwrap().len());
+        check_warm_replacement_flush(&store, root.path());
+        assert_eq!(store.append_with_sync(1, command(6), false).unwrap().sequence, 6);
+        store.flush(1).unwrap();
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened_sequences(&reopened), vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn reclaim_directory_sync_failure_cannot_reuse_the_old_piece_end() {
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        seed_replacement(&store);
+        let old = store.shard_writer(1).lock_inner_raw().verified_len_by_shard[&1];
+        WAL_REPLACEMENT_ERROR.with(|fault| fault.set(Some("reclaim_dirsync")));
+        let failed = store.gc_before_sequence_unchecked(1, 4);
+        assert!(failed.unwrap_err().to_string().contains("reclaim_dirsync"));
+        {
+            let shard_writer = store.shard_writer(1);
+            let inner = shard_writer.lock_inner_raw();
+            assert!(!inner.verified_len_by_shard.contains_key(&1));
+            assert!(!inner.base_by_shard.contains_key(&1));
+            assert!(!inner.durable_active_bytes_by_shard.contains_key(&1));
+            assert!(inner.dir_sync_owed_by_shard.contains(&1));
+        }
+        let coordinator = store.group_commit_coordinator(1);
+        assert!(!coordinator.read_retention.lock().unwrap().collecting);
+        WAL_REPLACEMENT_ERROR.with(|fault| fault.set(None));
+        let flush = store.flush(1).unwrap();
+        assert_eq!(flush.last_sequence, 4);
+        assert!(flush.persistent_bytes < old);
+        check_warm_replacement_flush(&store, root.path());
+        assert_eq!(store.append_with_sync(1, command(5), false).unwrap().sequence, 5);
+        store.flush(1).unwrap();
+        assert_eq!(reopened_sequences(&store), vec![4, 5]);
+        let retry = store.gc_before_sequence_unchecked(1, 5).unwrap();
+        assert!(!retry.skipped_raced);
+        assert_eq!(retry.records_removed, 1);
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened_sequences(&reopened), vec![5]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn second_handle_cannot_replace_an_owned_active_wal_piece() {
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let writer = LocalWriteAheadLogStore::new(root.path());
+        seed_replacement(&writer);
+        let reader = LocalWriteAheadLogStore::new(root.path());
+        let path = write_ahead_log_path(root.path(), 1);
+        let before = std::fs::read(&path).unwrap();
+        assert!(reader.gc_before_sequence_unchecked(1, 4).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        check_warm_replacement_flush(&writer, root.path());
+        drop(writer);
+        assert_eq!(reader.gc_before_sequence_unchecked(1, 4).unwrap().records_removed, 3);
+    }
+
+    #[test]
+    fn successful_reclaim_and_roll_keep_a_coherent_warm_flush() {
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        seed_replacement(&store);
+        assert_eq!(store.gc_before_sequence_unchecked(1, 3).unwrap().records_removed, 2);
+        check_warm_replacement_flush(&store, root.path());
+        set_wal_segment_bytes_for_test(Some(1));
+        {
+            let shard_writer = store.shard_writer(1);
+            let mut inner = shard_writer.lock_inner_raw();
+            let end = inner.verified_len_by_shard[&1];
+            assert!(roll_wal_segment_if_due(&mut inner, 1, Some(end)).unwrap());
+        }
+        check_warm_replacement_flush(&store, root.path());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn second_handle_cannot_import_into_an_owned_wal_piece() {
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let writer = LocalWriteAheadLogStore::new(root.path());
+        let mut imported = writer.append_with_sync(1, command(1), false).unwrap();
+        imported.sequence = 2;
+        let restore = LocalWriteAheadLogStore::new(root.path());
+        assert!(restore.append_replayed_record(imported.clone()).is_err());
+        assert_eq!(writer.flush(1).unwrap().last_sequence, 1);
+        drop(writer);
+        assert!(restore.append_replayed_record(imported).unwrap().appended);
+        assert_eq!(restore.flush(1).unwrap().last_sequence, 2);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn nonowner_legacy_scan_cannot_truncate_an_overlapping_owned_append() {
+        const CHILD: &str = "TS_WAL_TAIL_REPAIR_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("nonowner_legacy_scan_cannot_truncate_an_overlapping_owned_append")
+                .args(["--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("TS_WAL_BINARY_FRAME", "0")
+                .env("TS_WAL_PREALLOCATE", "1")
+                .output().unwrap();
+            assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+
+        assert!(!crate::log_framing::binary_frame_enabled());
+        assert!(wal_preallocate_enabled());
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        seed_replacement(&store);
+        let path = write_ahead_log_path(root.path(), 1);
+        let add_torn = |offset| {
+            let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(b"torn").unwrap();
+        };
+        let before = store.shard_writer(1).lock_inner_raw().verified_len_by_shard[&1];
+        add_torn(before);
+        let reader = LocalWriteAheadLogStore::new(root.path());
+        let (observed, detect) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let reading = std::thread::spawn(move || {
+            WAL_TORN_TAIL_OBSERVED.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    observed.send(()).unwrap();
+                    wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                }));
+            });
+            reader.flush(1).unwrap()
+        });
+        detect.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(store.append_with_sync(1, command(5), false).unwrap().sequence, 5);
+        let written = fs::read(&path).unwrap();
+        resume.send(()).unwrap();
+        let observed = reading.join().unwrap();
+        assert_eq!(observed.last_sequence, 4);
+        assert_eq!(observed.persistent_bytes, before);
+        assert_eq!(fs::read(&path).unwrap(), written);
+        check_warm_replacement_flush(&store, root.path());
+        let verified_end = store.shard_writer(1).lock_inner_raw().verified_len_by_shard[&1];
+        drop(store);
+
+        // A cold owner still repairs a bad tail on the same inode.
+        let owner = LocalWriteAheadLogStore::new(root.path());
+        {
+            let shard_writer = owner.shard_writer(1);
+            let mut inner = shard_writer.lock_inner_raw();
+            WalAppendLock::acquire(&mut inner, 1).unwrap();
+            add_torn(verified_end);
+        }
+        assert_eq!(owner.flush(1).unwrap().last_sequence, 5);
+        assert_eq!(fs::metadata(&path).unwrap().len(), verified_end);
+        assert_eq!(reopened_sequences(&owner), vec![1, 2, 3, 4, 5]);
     }
 }

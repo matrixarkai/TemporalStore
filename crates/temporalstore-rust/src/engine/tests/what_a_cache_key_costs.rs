@@ -11,7 +11,7 @@
 //! keys that must not merge: `what_the_two_cache_keys_are` shows the logical and physical keys for
 //! one string agreeing on `shard_id` alone and differing in the other three.
 //!
-//! The **representation** is, and only for the page namespace, where every part of the key is an
+//! The **representation** is, and only for the block namespace, where every part of the key is an
 //! integer carried as formatted decimal text:
 //!
 //! ```text
@@ -37,7 +37,7 @@
 //! | `selector` | `String` | `Cow<'static, str>` — **borrowed** for literal selectors |
 //!
 //! The second is the one that pays on the hot path. `"value"`, `"members"` and the other literal
-//! selectors now cost no heap at all, where every key built a `String` for them before. The page
+//! selectors now cost no heap at all, where every key built a `String` for them before. The block
 //! selector still has to be computed, so it stays owned — with the exact capacity rather than a
 //! flat 64.
 //!
@@ -46,7 +46,7 @@
 //!
 //! # WHAT SURVIVES, AND WHAT THIS DOES NOT CLAIM
 //!
-//! The slack is gone; the **rendering** is not. A page key still spends far more than the 32 bytes
+//! The slack is gone; the **rendering** is not. A block key still spends far more than the 32 bytes
 //! of integers it names, and closing that means changing `CacheKey` itself — another crate's type —
 //! rather than its capacities. This arm prices that and does not attempt it.
 //!
@@ -105,11 +105,11 @@ fn what_a_cache_key_costs() {
     let logical = matrixcache::CacheKey::string(1, key);
     let physical = engine
         .string_block_cache_key_for_test(1, key)
-        .expect("the key is indexed, so it has a page key");
+        .expect("the key is indexed, so it has a block key");
 
     let struct_bytes = std::mem::size_of::<matrixcache::CacheKey>();
 
-    // ---- WHAT A PAGE KEY ACTUALLY SAYS, as integers: shard, slab, offset, length, bucket.
+    // ---- WHAT A BLOCK KEY ACTUALLY SAYS, as integers: shard, slab, offset, length, bucket.
     const BLOCK_INFORMATION_BYTES: usize = std::mem::size_of::<u32>()
         + std::mem::size_of::<u64>()
         + std::mem::size_of::<u64>()
@@ -140,7 +140,7 @@ fn what_a_cache_key_costs() {
 
     let (physical_heap, physical_allocs) = heap_and_allocs(&physical);
     let block_total = struct_bytes + physical_heap;
-    println!("  THE PAGE KEY AGAINST ITS INFORMATION CONTENT");
+    println!("  THE BLOCK KEY AGAINST ITS INFORMATION CONTENT");
     println!("    carried as integers     {BLOCK_INFORMATION_BYTES:>5} B   shard+slab+offset+length+bucket, no allocation");
     println!("    carried as it is        {block_total:>5} B   struct {struct_bytes} + heap {physical_heap}");
     println!(
@@ -158,11 +158,11 @@ fn what_a_cache_key_costs() {
         &*logical.selector
     );
 
-    // ---- AND THE PAGE SELECTOR IS STILL COMPUTED, so it is owned. That is not a defect: the
+    // ---- AND THE BLOCK SELECTOR IS STILL COMPUTED, so it is owned. That is not a defect: the
     // ---- bucket, offset and length are not known until the block is placed.
     assert!(
         matches!(physical.selector, Cow::Owned(_)),
-        "the page key's selector is borrowed, which would mean the bucket/offset/length triple had \
+        "the block key's selector is borrowed, which would mean the bucket/offset/length triple had \
          become a fixed set of literals -- re-read `page_selector` before trusting the byte \
          figures above"
     );
@@ -172,23 +172,23 @@ fn what_a_cache_key_costs() {
     let slab_digits = physical
         .record_key
         .strip_prefix("segment-")
-        .expect("a page record_key is the segment prefix plus digits");
+        .expect("a block record_key is the segment prefix plus digits");
     assert!(
         slab_digits.parse::<u64>().is_ok(),
-        "the page record_key's tail {slab_digits:?} is not a u64, so it carries something other \
+        "the block record_key's tail {slab_digits:?} is not a u64, so it carries something other \
          than a slab id and the comparison above measures the wrong thing"
     );
     let parts: Vec<&str> = physical
         .selector
         .strip_prefix("slot-")
-        .expect("a page selector starts with the slot prefix")
+        .expect("a block selector starts with the slot prefix")
         .split(':')
         .collect();
-    assert_eq!(parts.len(), 3, "the page selector {:?} did not split into bucket:offset:length", &*physical.selector);
+    assert_eq!(parts.len(), 3, "the block selector {:?} did not split into bucket:offset:length", &*physical.selector);
     for part in &parts {
         assert!(
             part.parse::<u64>().is_ok(),
-            "selector component {part:?} is not an integer, so the selector carries something \
+            "selector element name {part:?} is not an integer, so the selector carries something \
              other than the three numbers this arm prices"
         );
     }
@@ -198,7 +198,7 @@ fn what_a_cache_key_costs() {
     // ---- still fails if the representation is ever made compact, which is the point.
     assert!(
         block_total >= 3 * BLOCK_INFORMATION_BYTES,
-        "a page cache key now costs {block_total} B against {BLOCK_INFORMATION_BYTES} B of \
+        "a block cache key now costs {block_total} B against {BLOCK_INFORMATION_BYTES} B of \
          integers, under 3x. If the five numbers are carried AS numbers now then this arm has \
          served its purpose and should be deleted; check `size_of::<CacheKey>()` first, because a \
          smaller struct holding the same two text fields means the layout moved and not the \

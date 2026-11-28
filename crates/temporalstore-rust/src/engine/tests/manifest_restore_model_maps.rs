@@ -6,17 +6,112 @@
 //! A manifest carries a serialized `ShardState`. Three of the model maps that
 //! `collect_model_live_block_entries` walks are `skip_serializing` -- `hashes`, `context_events`,
 //! `context_indexes` -- so a freshly decoded manifest index has them EMPTY while its
-//! `bucket_index.bucket_map`, which does serialize, still names every one of their pages.
+//! `bucket_index.bucket_map`, which does serialize, still names every one of their blocks.
 //!
 //! `rebuild_bucket_block_ownership` clears `bucket_map` and repopulates it from the model maps.
 //! Run against a decoded manifest index without first re-deriving the unserialized maps, it
-//! therefore deletes from the index exactly the pages only the index still knew about.
+//! therefore deletes from the index exactly the blocks only the index still knew about.
 //!
 //! `install_bucket_dump_manifest` calls `rebuild_unserialized_model_maps_from_bucket_index` first
 //! and says in a comment why. The default single-barrier recovery arm in `load_shard_with` decodes
 //! the same bytes and calls only the ownership rebuild.
 #![allow(clippy::all)]
 use super::*;
+
+#[test]
+fn hash_free_restore_reconciliation_does_not_build_block_identities() {
+    use crate::engine::state::{
+        measure_block_identity_builds_for_test, measure_block_identity_visits_for_test,
+    };
+    use crate::engine::storage_bucket_internals::{
+        collect_bucket_index_live_block_entries,
+        rebuild_unserialized_model_maps_from_bucket_index,
+    };
+
+    const KEYS: usize = 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        1 << 20,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    for start in (0..KEYS).step_by(64) {
+        let response = engine.batch_execute(crate::types::BatchExecuteRequest {
+            shard_id: 1,
+            commands: (start..start + 64)
+                .map(|n| Command::StringSet {
+                    key: format!("restore-string-{n:05}"),
+                    value: vec![n as u8; 32],
+                })
+                .collect(),
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    let mut shard = decode_index_bytes(&engine.export_index_bytes(1).unwrap()).unwrap();
+    assert_eq!(shard.strings().len(), KEYS);
+    assert!(shard.bucket_index.hashes.is_empty());
+    let before = serialize_index(&shard);
+
+    let ((entries, control_visits), control_builds) = measure_block_identity_builds_for_test(|| {
+        measure_block_identity_visits_for_test(|| collect_bucket_index_live_block_entries(&shard))
+    });
+    assert!(!entries.is_empty(), "the control must name real blocks");
+    assert!(control_visits >= KEYS);
+    assert_eq!(control_builds, 1);
+    drop(entries);
+
+    let (((), visits), builds) = measure_block_identity_builds_for_test(|| {
+        measure_block_identity_visits_for_test(|| {
+            rebuild_unserialized_model_maps_from_bucket_index(&mut shard)
+        })
+    });
+    assert_eq!(builds, 0, "an empty hash map needs no shard-wide address set");
+    assert_eq!(visits, 0);
+    assert_eq!(serialize_index(&shard), before, "the restored image must stay unchanged");
+    println!("hash-free reconcile: control_visits={control_visits} visits={visits}");
+}
+
+#[test]
+fn nonempty_hash_reconciliation_still_filters_stale_addresses() {
+    use crate::engine::state::measure_block_identity_visits_for_test;
+    use crate::engine::storage_bucket_internals::rebuild_unserialized_model_maps_from_bucket_index;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        1 << 20,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::HashSet {
+            key: "restore-hash".into(),
+            field: "live".into(),
+            value: b"kept".to_vec(),
+        },
+    });
+    assert!(response.status.ok);
+    let mut shard = decode_index_bytes(&engine.export_index_bytes(1).unwrap()).unwrap();
+    let live = shard.bucket_index.hashes.get("restore-hash").unwrap().get("live").unwrap().clone();
+    shard.bucket_index.hashes.insert_element_for_test(
+        "restore-hash",
+        "ghost".into(),
+        crate::block_store::ElementEntry::from_parts(123_456, 0, 32, None, None),
+    );
+    assert_eq!(shard.bucket_index.hashes.get("restore-hash").unwrap().len(), 2);
+    let ((), visits) = measure_block_identity_visits_for_test(|| {
+        rebuild_unserialized_model_maps_from_bucket_index(&mut shard)
+    });
+    assert!(visits > 0, "a nonempty hash map still needs live-address validation");
+    let fields = shard.bucket_index.hashes.get("restore-hash").unwrap();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields.get("live"), Some(&live));
+    assert!(fields.get("ghost").is_none());
+}
 
 const SHARD: ShardId = 1;
 const HASH_FIELDS: usize = 6;
@@ -39,7 +134,7 @@ fn readable_hash_fields(engine: &TemporalEngine) -> usize {
 }
 
 /// THE CONTROL. `strings` is NOT `skip_serializing`, so it survives the manifest round trip and
-/// the ownership rebuild re-derives its pages from a map that still has them. If this ever drops
+/// the ownership rebuild re-derives its blocks from a map that still has them. If this ever drops
 /// with the hash count, the fault is the restore in general and not the unserialized maps.
 fn readable_strings(engine: &TemporalEngine) -> usize {
     (0..STRING_KEYS)
@@ -118,7 +213,7 @@ fn a_manifest_restore_on_the_default_recovery_arm_keeps_the_blocks_only_the_inde
     );
     drop(engine);
 
-    // A fresh engine over the SAME pages + index dirs, the way a restart arrives. No base index
+    // A fresh engine over the SAME blocks + index dirs, the way a restart arrives. No base index
     // file was ever materialized (no unload, no compaction), so the base watermark is 0 and the
     // durable manifest above is newer -- which is the arm being measured.
     let restarted =
@@ -135,7 +230,7 @@ fn a_manifest_restore_on_the_default_recovery_arm_keeps_the_blocks_only_the_inde
     assert_eq!(
         hashes_after, HASH_FIELDS,
         "the restore served {hashes_after} of {HASH_FIELDS} hash fields while serving \
-         {strings_after} of {STRING_KEYS} strings: the manifest's index named every hash page, \
+         {strings_after} of {STRING_KEYS} strings: the manifest's index named every hash block, \
          and the ownership rebuild dropped the ones no serialized model map could re-supply"
     );
 }

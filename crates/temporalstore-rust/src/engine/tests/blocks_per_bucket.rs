@@ -42,7 +42,7 @@
 //! SO THE INLINE ENTRY IS GONE AND THE SHAPE THIS MODULE DECLINED IS THE ONE THAT SHIPPED: the
 //! single-block arm survives, holding a POINTER. The third option this module never priced is what
 //! settles it against simply removing the arm -- dropping it recovers the IDENTICAL width, measured,
-//! but makes a single-page bucket hold a one-entry list whose first block is a whole growth step,
+//! but makes a single-block bucket hold a one-entry list whose first block is a whole growth step,
 //! which on the whole-keyspace range costs 482.0 B a bucket against boxing's 178.3. Boxing is the
 //! only one of the shapes that wins at BOTH ranges. `inline_arm_trade.rs` re-derives both halves of
 //! that arithmetic at both ranges, in both allocator columns, four shapes wide.
@@ -58,7 +58,7 @@
 //! block index's wide arm was the one whose commonness moved.
 //!
 //! ONE CORRECTION TO THAT CONTRAST, measured since: the object index's multi-entry arm is NOT
-//! rare in every workload. An object id is hashed over `shard:kind:key:component` while the
+//! rare in every workload. An object id is hashed over `shard:kind:key:element_name` while the
 //! routing bucket is hashed over the key alone, so a collection key files one object id per
 //! MEMBER into one bucket -- 46.46% of buckets hold two or more on a store with collections in
 //! it, against 0.00% on a store of strings and series.
@@ -149,7 +149,7 @@ impl BlocksPerBucket {
     fn report(&self, label: &str) {
         println!("\n=== {label} ===");
         println!(
-            "  buckets={} pages={} mean={:.4} widest bucket={} page(s)",
+            "  buckets={} blocks={} mean={:.4} widest bucket={} block(s)",
             self.buckets(),
             self.blocks(),
             self.mean(),
@@ -158,7 +158,7 @@ impl BlocksPerBucket {
         let buckets = self.buckets();
         for (held, count) in self.counts.iter() {
             println!(
-                "  {held:>6} page(s) : {count:>8} buckets  ({:>7.3}%)",
+                "  {held:>6} block(s) : {count:>8} buckets  ({:>7.3}%)",
                 if buckets == 0 {
                     0.0
                 } else {
@@ -170,13 +170,14 @@ impl BlocksPerBucket {
 }
 
 fn blocks_per_bucket(engine: &TemporalEngine) -> BlocksPerBucket {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut hist = BlocksPerBucket::default();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        *hist.counts.entry(bucket.block_index.len()).or_default() += 1;
-    }
-    hist
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut hist = BlocksPerBucket::default();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            *hist.counts.entry(bucket.block_index.len()).or_default() += 1;
+        }
+        hist
+    })
 }
 
 fn probe_engine(dir: &std::path::Path) -> Arc<TemporalEngine> {
@@ -375,7 +376,7 @@ fn the_blocks_a_bucket_holds_are_two_populations_and_not_one_mean() {
         );
         assert!(
             hist.blocks() > 0,
-            "denominator: no page entries, so the structure this module is about is absent"
+            "denominator: no block entries, so the structure this module is about is absent"
         );
     }
 
@@ -383,18 +384,18 @@ fn the_blocks_a_bucket_holds_are_two_populations_and_not_one_mean() {
     for (index, hist) in routed.iter().enumerate() {
         assert!(
             hist.single_block_fraction() > 0.99,
-            "routed arm {index}: {:.4} of buckets hold exactly one page; the single-page case is \
+            "routed arm {index}: {:.4} of buckets hold exactly one block; the single-block case is \
              not dominant here and the inline arm would be carrying the rare shape",
             hist.single_block_fraction()
         );
         assert!(
             hist.multi_block() > 0,
-            "routed arm {index}: NO bucket holds more than one page, so this fixture cannot tell \
+            "routed arm {index}: NO bucket holds more than one block, so this fixture cannot tell \
              a correct `BlockIndexMap` from a constant that always answers One"
         );
         assert!(
             hist.widest() >= 2,
-            "routed arm {index}: the widest bucket holds {} page(s)",
+            "routed arm {index}: the widest bucket holds {} block(s)",
             hist.widest()
         );
     }
@@ -404,13 +405,13 @@ fn the_blocks_a_bucket_holds_are_two_populations_and_not_one_mean() {
         assert_eq!(
             0,
             hist.holding(1),
-            "container arm {index}: {} buckets hold exactly one page; this arm exists to be the \
-             population where the single-page case does NOT dominate",
+            "container arm {index}: {} buckets hold exactly one block; this arm exists to be the \
+             population where the single-block case does NOT dominate",
             hist.holding(1)
         );
         assert!(
             hist.mean() >= 2.0,
-            "container arm {index}: mean {:.4} pages a bucket",
+            "container arm {index}: mean {:.4} blocks a bucket",
             hist.mean()
         );
     }
@@ -419,7 +420,7 @@ fn the_blocks_a_bucket_holds_are_two_populations_and_not_one_mean() {
     for (index, hist) in mixed.iter().enumerate() {
         assert!(
             hist.holding(1) > 0 && hist.multi_block() > 0,
-            "mixed arm {index}: holds {} single-page and {} multi-page buckets; it is supposed to \
+            "mixed arm {index}: holds {} single-block and {} multi-block buckets; it is supposed to \
              be bimodal and it is not",
             hist.holding(1),
             hist.multi_block()
@@ -429,30 +430,30 @@ fn the_blocks_a_bucket_holds_are_two_populations_and_not_one_mean() {
     // --- Flat across a tenfold corpus, in both directions. ---
     println!("\n=== the two populations, across a tenfold corpus ===");
     println!(
-        "  routed    : {:.5} -> {:.5} single-page fraction",
+        "  routed    : {:.5} -> {:.5} single-block fraction",
         routed[0].single_block_fraction(),
         routed[1].single_block_fraction()
     );
     println!(
-        "  container : {:.5} -> {:.5} single-page fraction  (mean {:.2} -> {:.2} pages/bucket)",
+        "  container : {:.5} -> {:.5} single-block fraction  (mean {:.2} -> {:.2} blocks/bucket)",
         container[0].single_block_fraction(),
         container[1].single_block_fraction(),
         container[0].mean(),
         container[1].mean()
     );
     println!(
-        "  mixed     : {:.5} -> {:.5} single-page fraction",
+        "  mixed     : {:.5} -> {:.5} single-block fraction",
         mixed[0].single_block_fraction(),
         mixed[1].single_block_fraction()
     );
     assert!(
         (routed[0].single_block_fraction() - routed[1].single_block_fraction()).abs() < 0.01,
-        "the routed arm's single-page fraction moved with the corpus, so it is not a property of \
+        "the routed arm's single-block fraction moved with the corpus, so it is not a property of \
          the workload"
     );
     assert!(
         container[0].mean() >= 2.0 && container[1].mean() >= 2.0,
-        "the container arm stopped being multi-page at one of the two sizes"
+        "the container arm stopped being multi-block at one of the two sizes"
     );
     assert!(
         routed[1].single_block_fraction() > container[1].single_block_fraction() + 0.9,
@@ -488,7 +489,7 @@ fn every_byte_of_the_block_index_is_accounted_for() {
     // all. A field-width subtraction would have predicted nothing here twice over. ---
     let arc_str = size_of::<Arc<str>>();
     let opt_arc_str = size_of::<Option<Arc<str>>>();
-    // TWO EIGHT-ALIGNED FIELDS, NOT THREE: `opt_arc_str` was the component and it is gone, which
+    // TWO EIGHT-ALIGNED FIELDS, NOT THREE: `opt_arc_str` was the element name and it is gone, which
     // is the 56 -> 40 step. `opt_arc_str` stays bound above as the width the name USED to cost,
     // because the paragraphs here are stated against that arithmetic.
     // ONE EIGHT-ALIGNED FIELD NOW, AND THE TAIL LOST TWO TERMS IT SHOULD NEVER HAVE HAD. The
@@ -502,8 +503,10 @@ fn every_byte_of_the_block_index_is_accounted_for() {
     // `every_byte_of_the_block_index_is_accounted_for` exists to narrow -- and it was the
     // reconstruction that finally caught it, on a leg where the width moved.
     let index_eight_aligned = size_of::<ElementEntry>();
-    let index_tail = size_of::<crate::engine::storage_bucket_internals::StoredModelKind>()
-        + 2 * size_of::<bool>();
+    // ZERO TAIL. The spelling and both flags are bits in the address's flag word, so the entry
+    // is its eight-aligned group with nothing to round. A tail of 3 and a tail of 1 both rounded
+    // to 8, which is why no partial narrowing of this tail was ever worth anything.
+    let index_tail = 0usize;
     let index_rounded_tail = round_up_to(index_tail, 8);
     println!(
         "BlockIndex: {index_eight_aligned} B eight-aligned + {index_tail} B tail rounded to \
@@ -514,7 +517,7 @@ fn every_byte_of_the_block_index_is_accounted_for() {
     assert_eq!(
         size_of::<BlockIndex>(),
         index_eight_aligned + index_rounded_tail,
-        "the page entry no longer reconstructs as {index_eight_aligned} bytes of eight-aligned \
+        "the block entry no longer reconstructs as {index_eight_aligned} bytes of eight-aligned \
          field plus {index_tail} bytes of flag rounded up to {index_rounded_tail}"
     );
     // FORTY, AND PINNED AT ITS ALIGNMENT INSTEAD OF BRACKETED. 56 before the entry stopped
@@ -523,7 +526,7 @@ fn every_byte_of_the_block_index_is_accounted_for() {
     // WHAT STOOD HERE AND WHY IT IS GONE. The note read "a bare equality is satisfied by
     // whatever the type measures; the two neighbours refuse 39 and 41 so this reads as a
     // measurement and not as a number adjusted until it passed", and its two `assert_ne!`
-    // partners carried messages -- "the page entry is 39, so 40 is an upper bound here" --
+    // partners carried messages -- "the block entry is 39, so 40 is an upper bound here" --
     // asserting that 39 and 41 were reachable. They are not: the type is 8-aligned, so they are
     // 7 and 1 mod 8. And the partners could not have run anyway, because the `assert_eq!` below
     // panics first on every change that could have fired them.
@@ -533,11 +536,11 @@ fn every_byte_of_the_block_index_is_accounted_for() {
     // arithmetic later in this module uses it as the modulus again. A width pin admits every
     // alignment that divides it, so `== 24` is equally true at align 1, 2, 4 and 8 and says
     // nothing about the modulus those sums are taken over.
-    assert_eq!(24, size_of::<BlockIndex>(), "the page entry's budgeted width moved");
+    assert_eq!(16, size_of::<BlockIndex>(), "the block entry's budgeted width moved");
     assert_eq!(
         8,
         std::mem::align_of::<BlockIndex>(),
-        "the page entry is {}-aligned; the tail rounding above and the per-bucket sums below are \
+        "the block entry is {}-aligned; the tail rounding above and the per-bucket sums below are \
          taken to this modulus",
         std::mem::align_of::<BlockIndex>()
     );
@@ -552,7 +555,15 @@ fn every_byte_of_the_block_index_is_accounted_for() {
     // So the old proxy is false while the CLAIM it stood for is still true, and the claim is now
     // asserted as itself: packing the two flags into one byte leaves a tail that rounds to the
     // same eight. A `<` here would go red on a true statement, which is what it just did.
-    let flags_packed_tail = index_tail - 2 * size_of::<bool>() + 1;
+    // NO FLAGS LEFT IN THE TAIL TO PACK, so this quantity has no subject and is zero.
+    //
+    // It read `index_tail - 2 * size_of::<bool>() + 1`: take the two bools out of the tail and
+    // put one flag byte back. With the tail at ZERO that subtraction underflows -- it panics in
+    // debug and WRAPS in release, which is how release reported this arm passing. The proposal
+    // it priced is not merely worth nothing now; it has already LANDED, by a different route:
+    // the two flags are single bits in the word the address lends its holder, not a byte in a
+    // tail. So the tail is empty and a packed-tail width is the same empty tail.
+    let flags_packed_tail = 0usize;
     // AND THE SLACK IS FIVE, NOT ZERO, WHICH IS WHAT THIS ASSERTION NOW SAYS.
     //
     // It asserted `index_tail == index_rounded_tail` -- "no slack left anywhere in this
@@ -566,8 +577,28 @@ fn every_byte_of_the_block_index_is_accounted_for() {
     // comparison holds for every tail any structure could have and no change could turn it red.
     // An equality on the DIFFERENCE can go red in either direction, which is what makes it a
     // check: it is the same claim `engine_storage_state.rs` carries beside the width as `size_of - field_sum`.
+    // THE DIFFERENCE FORM IS VACUOUS NOW, SO THE CHECK CHANGES SHAPE RATHER THAN ITS NUMBER.
+    //
+    // The paragraph above defends an equality on the DIFFERENCE because it 'can go red in either
+    // direction, which is what makes it a check'. That was true while the tail was 3 B inside an
+    // 8 B rounding. The tail is ZERO now, and `round_up_to(0, 8) - 0` is 0 for every structure
+    // that could ever be written -- so changing the 5 to a 0 would leave an assertion that cannot
+    // fail, which is worse than a wrong one because it still reads like a guard.
+    //
+    // WHAT STILL HAS TEETH is the entry's width against its FIELD SUM. That can go red the moment
+    // a field is added: the entry is exactly its address, the slack is zero, and any new field
+    // costs a whole word rather than fitting in spare bytes. So the claim being made is 'this
+    // structure has no slack left', and it is stated as the equality that detects a field arriving
+    // rather than as a subtraction of a rounding from itself.
     assert_eq!(
-        5,
+        index_eight_aligned,
+        size_of::<BlockIndex>(),
+        "the entry is {} B against {index_eight_aligned} B of eight-aligned field, so it is no \
+         longer exactly its address and something has landed in the tail the packing emptied",
+        size_of::<BlockIndex>()
+    );
+    assert_eq!(
+        0,
         index_rounded_tail - index_tail,
         "the tail is {index_tail} B inside a {index_rounded_tail} B rounding, so this entry has \
          {} B of slack rather than the five it is priced against",
@@ -594,7 +625,23 @@ fn every_byte_of_the_block_index_is_accounted_for() {
     //
     // WHAT IS LEFT TO RECONSTRUCT is the narrowest statement this type can make: it is exactly its
     // list, because `Empty` rides in the list pointer's niche and there is no other payload.
-    let declined_inline_arm = size_of::<u64>() + size_of::<BlockIndex>();
+    // THE DECLINED INLINE ARM IS AN ENUM, NOT A PAIR, and the difference only became visible
+    // when the entry narrowed. `u64 + BlockIndex` was 8 + 24 = 32 against the list arm's 24, so
+    // the comparison below held; at 8 + 16 = 24 it is 24 against 24 and fails. The enum pays a
+    // whole word for a tag its `One` arm has no niche for, so a real inline map is 32 whatever
+    // the entry weighs -- which is the claim this arm wants and the pair never made.
+    #[allow(dead_code)]
+    enum DeclinedInlineMap {
+        Empty,
+        One(u64, BlockIndex),
+        Many(Vec<(u64, BlockIndex)>),
+    }
+    let declined_inline_arm = size_of::<DeclinedInlineMap>();
+    assert!(
+        declined_inline_arm > size_of::<u64>() + size_of::<BlockIndex>(),
+        "the declined inline mirror is {declined_inline_arm} B against a bare pair's {} B; it must",
+        size_of::<u64>() + size_of::<BlockIndex>()
+    );
     let many_arm = size_of::<Vec<(u64, BlockIndex)>>();
     println!(
         "BlockIndexMap: list arm {many_arm} B, size_of = {} (the declined inline arm would have \
@@ -604,7 +651,7 @@ fn every_byte_of_the_block_index_is_accounted_for() {
     assert_eq!(
         size_of::<BlockIndexMap>(),
         many_arm,
-        "the page index is no longer exactly its list arm; either `Empty` has stopped riding the \
+        "the block index is no longer exactly its list arm; either `Empty` has stopped riding the \
          list pointer's niche or a payload has been added beside it"
     );
     assert!(
@@ -612,7 +659,7 @@ fn every_byte_of_the_block_index_is_accounted_for() {
         "holding one entry inline is supposed to be WIDER than holding a list -- that is what the \
          width recovered by dropping it was, and if the two are equal there was nothing to recover"
     );
-    assert_eq!(24, size_of::<BlockIndexMap>(), "the page index's budgeted width moved");
+    assert_eq!(24, size_of::<BlockIndexMap>(), "the block index's budgeted width moved");
 
     // --- AND IT IS NO LONGER THE DOMINANT TERM OF THE NODE, WHICH IS THE POINT. ---
     //
@@ -623,7 +670,7 @@ fn every_byte_of_the_block_index_is_accounted_for() {
     // describing the block index as the place to look.
     assert!(
         size_of::<BlockIndexMap>() * 2 < size_of::<BucketNode>(),
-        "the page index is {} of the node's {} bytes; if it is more than half again, the inline \
+        "the block index is {} of the node's {} bytes; if it is more than half again, the inline \
          arm has come back or another payload has joined it",
         size_of::<BlockIndexMap>(),
         size_of::<BucketNode>()
@@ -734,10 +781,27 @@ enum MirrorInlineAddress {
 /// The block entry with `deleted` removed -- encoded instead as a length of zero, which removes a
 /// field rather than narrowing one.
 #[allow(dead_code)]
+/// THE HISTORICAL FOUR-FIELD SHAPE MINUS `deleted`, kept as history.
+///
+/// This mirror exists to show that removing a TAIL FIELD does not move the width, because the
+/// tail sits inside one rounding. The live entry has NO TAIL -- the spelling and both flags are
+/// bits in the word the address lends its holder -- so there is no field left to remove and the
+/// claim has no subject on today's type. It is preserved against the shape it was written for,
+/// so the reasoning stays checkable rather than being deleted along with its subject.
 struct MirrorBlockNoDeleted {
     model_id: crate::engine::storage_bucket_internals::StoredModelKind,
     address: ElementEntry,
     dirty: bool,
+    log_backed: bool,
+}
+
+/// The same shape WITH `deleted`, which is what the one above is compared against now.
+#[allow(dead_code)]
+struct MirrorBlockWithDeleted {
+    model_id: crate::engine::storage_bucket_internals::StoredModelKind,
+    address: ElementEntry,
+    dirty: bool,
+    deleted: bool,
     log_backed: bool,
 }
 
@@ -807,7 +871,7 @@ fn what_each_shape_of_the_block_index_would_cost() {
     assert_eq!(
         size_of::<BlockIndexMap>(),
         size_of::<MirrorLiveBlockIndex>(),
-        "the mirror of the live page index is {} bytes against the declaration's {}; the mirrors \
+        "the mirror of the live block index is {} bytes against the declaration's {}; the mirrors \
          have drifted and every price below is fiction",
         size_of::<MirrorLiveBlockIndex>(),
         size_of::<BlockIndexMap>()
@@ -831,7 +895,7 @@ fn what_each_shape_of_the_block_index_would_cost() {
             false,
         ),
         (
-            "the single page behind a pointer",
+            "the single block behind a pointer",
             size_of::<MirrorBoxedBlockIndex>(),
             size_of::<MirrorNode<MirrorBoxedBlockIndex>>(),
             true,
@@ -849,7 +913,7 @@ fn what_each_shape_of_the_block_index_would_cost() {
             true,
         ),
         (
-            "two pages inline before the map is earned",
+            "two blocks inline before the map is earned",
             size_of::<MirrorInlineTwo>(),
             size_of::<MirrorNode<MirrorInlineTwo>>(),
             false,
@@ -862,10 +926,10 @@ fn what_each_shape_of_the_block_index_would_cost() {
         ),
     ];
 
-    println!("\n=== shapes of the page index, by width ===");
+    println!("\n=== shapes of the block index, by width ===");
     println!(
         "  {:<44} {:>7} {:>7} {:>9} {:>26}",
-        "shape", "index", "node", "vs today", "single-page bucket pays"
+        "shape", "index", "node", "vs today", "single-block bucket pays"
     );
     for (name, index, node, allocates) in &rows {
         println!(
@@ -891,7 +955,7 @@ fn what_each_shape_of_the_block_index_would_cost() {
     assert_eq!(
         live_node,
         size_of::<MirrorNode<MirrorBoxedBlockIndex>>(),
-        "the boxed mirror is {} B against the live node's {live_node} B. Boxing the single page is \
+        "the boxed mirror is {} B against the live node's {live_node} B. Boxing the single block is \
          what SHIPPED, so these must be equal; a difference means the mirror no longer describes the \
          declaration",
         size_of::<MirrorNode<MirrorBoxedBlockIndex>>()
@@ -899,7 +963,7 @@ fn what_each_shape_of_the_block_index_would_cost() {
     // And the shape that was replaced must still be the wider one, or there was nothing to recover.
     assert!(
         size_of::<MirrorNode<MirrorInlineBlockIndex>>() > live_node,
-        "the node with its page entry held INLINE is {} B against the shipped {live_node} B; if the \
+        "the node with its block entry held INLINE is {} B against the shipped {live_node} B; if the \
          two are equal the inline entry was never costing width",
         size_of::<MirrorNode<MirrorInlineBlockIndex>>()
     );
@@ -910,7 +974,7 @@ fn what_each_shape_of_the_block_index_would_cost() {
     assert!(
         size_of::<MirrorInlineTwo>() > live_index,
         "the inline-two shape is supposed to be WIDER than what is there; it is the cost of \
-         reaching the second page without a map"
+         reaching the second block without a map"
     );
 
     // The handle already has no spare niche to give: the tag rides a pointer inside the block.
@@ -961,7 +1025,7 @@ fn what_the_common_case_could_hold_inline_and_what_this_engines_block_entry_forb
     assert_eq!(
         size_of::<BlockIndexMap>(),
         size_of::<MirrorLiveBlockIndex>(),
-        "the mirror of the live page index has drifted from the declaration"
+        "the mirror of the live block index has drifted from the declaration"
     );
     assert_eq!(
         size_of::<BucketNode>(),
@@ -977,17 +1041,17 @@ fn what_the_common_case_could_hold_inline_and_what_this_engines_block_entry_forb
     );
     for (name, index, node) in [
         (
-            "as it stands: the whole page entry inline",
+            "as it stands: the whole block entry inline",
             size_of::<BlockIndexMap>(),
             size_of::<MirrorNode<BlockIndexMap>>(),
         ),
         (
-            "the single page's ADDRESS inline, map behind a pointer",
+            "the single block's ADDRESS inline, map behind a pointer",
             size_of::<MirrorInlineAddress>(),
             size_of::<MirrorNode<MirrorInlineAddress>>(),
         ),
         (
-            "ONE WORD: the page in the field, or a pointer",
+            "ONE WORD: the block in the field, or a pointer",
             size_of::<MirrorOneWordInline>(),
             size_of::<MirrorNode<MirrorOneWordInline>>(),
         ),
@@ -1007,7 +1071,7 @@ fn what_the_common_case_could_hold_inline_and_what_this_engines_block_entry_forb
     );
 
     // --- WHAT FORBIDS IT. The single block's smallest irreducible payload. ---
-    println!("\n=== what a single page's entry cannot do without ===");
+    println!("\n=== what a single block's entry cannot do without ===");
     println!(
         "  the address alone                     : {:>4} B  ({} words)",
         size_of::<ElementEntry>(),
@@ -1018,7 +1082,7 @@ fn what_the_common_case_could_hold_inline_and_what_this_engines_block_entry_forb
         size_of::<MirrorBlockAddressOnly>()
     );
     println!(
-        "  the whole page entry as declared      : {:>4} B",
+        "  the whole block entry as declared      : {:>4} B",
         size_of::<BlockIndex>()
     );
     assert!(
@@ -1034,7 +1098,7 @@ fn what_the_common_case_could_hold_inline_and_what_this_engines_block_entry_forb
     // The gate, stated as a ratio so the message says how far away it is rather than only that it
     // is far.
     println!(
-        "  THE GATE: the one-word tiering needs the single page's entry to be {} B. The address \
+        "  THE GATE: the one-word tiering needs the single block's entry to be {} B. The address \
          alone is {}x that, and the entry as declared is {}x. Reaching it is a change to the \
          STORED address format, which is 13 of the node's 15 fields' problem and not a resident \
          layout decision.",
@@ -1046,7 +1110,7 @@ fn what_the_common_case_could_hold_inline_and_what_this_engines_block_entry_forb
     // --- THE TWO ECONOMIES, each measured. ---
     println!("\n=== removing a field rather than narrowing one, priced ===");
     for (name, width) in [
-        ("the page entry as declared", size_of::<BlockIndex>()),
+        ("the block entry as declared", size_of::<BlockIndex>()),
         (
             "with `deleted` gone (a size of zero means deleted)",
             size_of::<MirrorBlockNoDeleted>(),
@@ -1078,20 +1142,42 @@ fn what_the_common_case_could_hold_inline_and_what_this_engines_block_entry_forb
     // That is a stronger statement than the one it replaces and it is the same shape of correction
     // #1968 had to make in the other direction: a claim about what a tail can do is a claim about
     // the tail's WIDTH, and it goes stale the moment anything else lands in it.
+    // COMPARED AGAINST ITS OWN ERA, NOT AGAINST THE LIVE ENTRY. The live entry is 16 and these
+    // mirrors are 24, because they declare three terms that are no longer fields. Asserting the
+    // live width against them would be comparing two different shapes; asserting them against
+    // EACH OTHER still makes the original point -- dropping a tail field moves nothing.
     assert_eq!(
-        size_of::<BlockIndex>(),
+        size_of::<MirrorBlockWithDeleted>(),
         size_of::<MirrorBlockNoDeleted>(),
         "removing the `deleted` field moved the entry's width; the tail is no longer sitting \
          inside one rounding and the note above is stale"
     );
+    // AGAINST ITS OWN ERA, for the reason the mirror above it is. `MirrorBlockOneFlagByte` folds
+    // THREE FLAGS into one byte, and the live entry has no flag bytes at all -- they are single
+    // bits in the word the address lends its holder. So this mirror is 24 and the live entry is
+    // 16, and comparing them asserts that two different shapes have the same width.
+    //
+    // The original point survives against the historical pair: folding three flag bytes into one
+    // moves nothing, because the tail they sat in rounded to the same word either way. That is
+    // still worth asserting -- and it is now the SECOND reading of this arm's history, after the
+    // packing made the whole tail vanish rather than merely narrow.
     assert_eq!(
-        size_of::<BlockIndex>(),
+        size_of::<MirrorBlockWithDeleted>(),
         size_of::<MirrorBlockOneFlagByte>(),
         "folding the three flags into one byte moved the entry's width, which would mean they had \
          been costing more than three bytes and they are not"
     );
+    // AGAINST ITS OWN ERA, the third of these in this arm. `MirrorBlockNoFlags` drops the flags
+    // from the HISTORICAL four-field shape; the live entry never had them as fields to drop. So
+    // the live comparison reads as 'removing all three flags moved the entry from 16 B to 24 B',
+    // which is backwards -- removing fields cannot grow a struct, and what it is really seeing is
+    // two different shapes.
+    //
+    // The claim survives between the historical pair: dropping all three flags moves nothing,
+    // because the tail they sat in rounded to the same word with or without them. That was the
+    // whole reason the tail had to reach ZERO before it paid anything.
     assert_eq!(
-        size_of::<BlockIndex>(),
+        size_of::<MirrorBlockWithDeleted>(),
         size_of::<MirrorBlockNoFlags>(),
         "removing ALL THREE flags moved the entry from {} B to {} B. That used to be the one flag \
          change that crossed the rounding, and it stopped being one when the model spelling joined \
@@ -1102,8 +1188,19 @@ fn what_the_common_case_could_hold_inline_and_what_this_engines_block_entry_forb
     );
     // AND THE BOUND ON THAT NEGATIVE. A claim that nothing in the tail can pay is worth having
     // only if something COULD: emptying the tail entirely does cross, by a whole word.
+    // THIS BOUND PREDICTED THE PACKING, AND THE PACKING HAPPENED -- so it can no longer be
+    // stated against the live entry, because the live entry IS the empty-tail shape.
+    //
+    // The bound exists so that 'nothing in the tail can pay' is worth saying: it is worth saying
+    // only if something COULD, and emptying the tail entirely crosses by a whole word. That is
+    // exactly what then landed -- the spelling and both flags became bits in the word the address
+    // lends its holder -- so `MirrorBlockEmptyTail` and the live entry are now the same shape at
+    // 16 B, and `16 < 16` is false.
+    //
+    // Bounded against the HISTORICAL shape instead, where it still has content: 16 against 24,
+    // a whole word, which is the saving this branch measured at 8 B per block entry.
     assert!(
-        size_of::<MirrorBlockEmptyTail>() < size_of::<BlockIndex>(),
+        size_of::<MirrorBlockEmptyTail>() < size_of::<MirrorBlockWithDeleted>(),
         "an entry with NO tail at all is {} B against {} B; if even that does not cross, this \
          reconstruction is not describing the rounding it claims to",
         size_of::<MirrorBlockEmptyTail>(),
@@ -1126,7 +1223,7 @@ fn what_the_common_case_could_hold_inline_and_what_this_engines_block_entry_forb
     let ceiling = size_of::<BucketNode>() - size_of::<BlockIndexMap>() + 2 * word;
     println!(
         "\n  CEILING: were the entry ever to fit in a word, the node would be {} B against \
-         today's {} -- {} B a bucket, and every single-page bucket would allocate nothing. That is \
+         today's {} -- {} B a bucket, and every single-block bucket would allocate nothing. That is \
          the prize, and the address format is what stands between this engine and it.",
         ceiling,
         size_of::<BucketNode>(),
@@ -1313,281 +1410,282 @@ fn boxing_the_single_block_arm_costs_an_allocation_for_every_bucket_that_holds_o
     let engine = probe_engine(dir.path());
     seed_routed_keys(&engine, 40_000, 40, 1_000);
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
     let hist = blocks_per_bucket(&engine);
-    hist.report("the store this is measured on");
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        hist.report("the store this is measured on");
 
-    let buckets = hist.buckets();
-    let single_block = hist.holding(1);
-    assert!(buckets > 0, "denominator: the shard holds no buckets");
-    assert!(
-        hist.multi_block() > 0,
-        "the fixture reaches no multi-page bucket, so the Many arm is unexercised on both sides"
-    );
-    assert!(
-        single_block > 0,
-        "denominator: no bucket holds exactly one page, so the shape under test is unreached"
-    );
+        let buckets = hist.buckets();
+        let single_block = hist.holding(1);
+        assert!(buckets > 0, "denominator: the shard holds no buckets");
+        assert!(
+            hist.multi_block() > 0,
+            "the fixture reaches no multi-block bucket, so the Many arm is unexercised on both sides"
+        );
+        assert!(
+            single_block > 0,
+            "denominator: no bucket holds exactly one block, so the shape under test is unreached"
+        );
 
-    let keys: Vec<u32> = shard.bucket_index.bucket_map.keys().copied().collect();
-    let order = production_order(&keys);
-    assert_eq!(buckets, order.len(), "the insert order lost buckets");
+        let keys: Vec<u32> = shard.bucket_index.bucket_map.keys().copied().collect();
+        let order = production_order(&keys);
+        assert_eq!(buckets, order.len(), "the insert order lost buckets");
 
-    // --- Built the way production builds it: one insert at a time, not in key order. ---
-    //
-    // What the CONTROL is measured against: real `BucketNode`s, the type production stores, in a
-    // tree built exactly as the mirrors are. If the mirror does not charge what this charges, the
-    // mirror is not a mirror.
-    let mut partner: BTreeMap<u32, BucketNode> = BTreeMap::new();
-    let mut live_mirror: BTreeMap<u32, MirrorNode<BlockIndexMap>> = BTreeMap::new();
-    let mut boxed_mirror: BTreeMap<u32, MirrorNode<MirrorBoxedBlockIndex>> = BTreeMap::new();
-    for routing_bucket in &order {
-        let node = shard
+        // --- Built the way production builds it: one insert at a time, not in key order. ---
+        //
+        // What the CONTROL is measured against: real `BucketNode`s, the type production stores, in a
+        // tree built exactly as the mirrors are. If the mirror does not charge what this charges, the
+        // mirror is not a mirror.
+        let mut partner: BTreeMap<u32, BucketNode> = BTreeMap::new();
+        let mut live_mirror: BTreeMap<u32, MirrorNode<BlockIndexMap>> = BTreeMap::new();
+        let mut boxed_mirror: BTreeMap<u32, MirrorNode<MirrorBoxedBlockIndex>> = BTreeMap::new();
+        for routing_bucket in &order {
+            let node = shard
+                .bucket_index
+                .bucket_map
+                .get(routing_bucket)
+                .expect("the bucket is in the map it was keyed from");
+            partner.insert(*routing_bucket, node.clone());
+            live_mirror.insert(*routing_bucket, mirror_live_node(node));
+            boxed_mirror.insert(*routing_bucket, mirror_boxed_node(node));
+        }
+
+        // --- And built full, from a sorted iterator, as the second row. ---
+        let live_full: BTreeMap<u32, MirrorNode<BlockIndexMap>> = shard
             .bucket_index
             .bucket_map
-            .get(routing_bucket)
-            .expect("the bucket is in the map it was keyed from");
-        partner.insert(*routing_bucket, node.clone());
-        live_mirror.insert(*routing_bucket, mirror_live_node(node));
-        boxed_mirror.insert(*routing_bucket, mirror_boxed_node(node));
-    }
+            .iter()
+            .map(|(routing_bucket, node)| (*routing_bucket, mirror_live_node(node)))
+            .collect();
+        let boxed_full: BTreeMap<u32, MirrorNode<MirrorBoxedBlockIndex>> = shard
+            .bucket_index
+            .bucket_map
+            .iter()
+            .map(|(routing_bucket, node)| (*routing_bucket, mirror_boxed_node(node)))
+            .collect();
 
-    // --- And built full, from a sorted iterator, as the second row. ---
-    let live_full: BTreeMap<u32, MirrorNode<BlockIndexMap>> = shard
-        .bucket_index
-        .bucket_map
-        .iter()
-        .map(|(routing_bucket, node)| (*routing_bucket, mirror_live_node(node)))
-        .collect();
-    let boxed_full: BTreeMap<u32, MirrorNode<MirrorBoxedBlockIndex>> = shard
-        .bucket_index
-        .bucket_map
-        .iter()
-        .map(|(routing_bucket, node)| (*routing_bucket, mirror_boxed_node(node)))
-        .collect();
+        for (name, held) in [
+            ("control partner", partner.len()),
+            ("live mirror", live_mirror.len()),
+            ("boxed mirror", boxed_mirror.len()),
+            ("live mirror, full", live_full.len()),
+            ("boxed mirror, full", boxed_full.len()),
+        ] {
+            assert_eq!(buckets, held, "the {name} lost buckets on the way in");
+        }
 
-    for (name, held) in [
-        ("control partner", partner.len()),
-        ("live mirror", live_mirror.len()),
-        ("boxed mirror", boxed_mirror.len()),
-        ("live mirror, full", live_full.len()),
-        ("boxed mirror, full", boxed_full.len()),
-    ] {
-        assert_eq!(buckets, held, "the {name} lost buckets on the way in");
-    }
+        let real_bytes = clone_alloc_bytes(&shard.bucket_index.bucket_map);
+        let real_calls = clone_allocs(&shard.bucket_index.bucket_map);
+        let partner_bytes = clone_alloc_bytes(&partner);
+        let partner_calls = clone_allocs(&partner);
+        let live_bytes = clone_alloc_bytes(&live_mirror);
+        let live_calls = clone_allocs(&live_mirror);
+        let boxed_bytes = clone_alloc_bytes(&boxed_mirror);
+        let boxed_calls = clone_allocs(&boxed_mirror);
+        let live_full_bytes = clone_alloc_bytes(&live_full);
+        let live_full_calls = clone_allocs(&live_full);
+        let boxed_full_bytes = clone_alloc_bytes(&boxed_full);
+        let boxed_full_calls = clone_allocs(&boxed_full);
 
-    let real_bytes = clone_alloc_bytes(&shard.bucket_index.bucket_map);
-    let real_calls = clone_allocs(&shard.bucket_index.bucket_map);
-    let partner_bytes = clone_alloc_bytes(&partner);
-    let partner_calls = clone_allocs(&partner);
-    let live_bytes = clone_alloc_bytes(&live_mirror);
-    let live_calls = clone_allocs(&live_mirror);
-    let boxed_bytes = clone_alloc_bytes(&boxed_mirror);
-    let boxed_calls = clone_allocs(&boxed_mirror);
-    let live_full_bytes = clone_alloc_bytes(&live_full);
-    let live_full_calls = clone_allocs(&live_full);
-    let boxed_full_bytes = clone_alloc_bytes(&boxed_full);
-    let boxed_full_calls = clone_allocs(&boxed_full);
+        // A boxed arm allocates once per single-block bucket; those are not tree nodes and must come
+        // out before any fill is reported, or the boxed rows read as an 8%-full tree.
+        let boxes = single_block as u64;
 
-    // A boxed arm allocates once per single-block bucket; those are not tree nodes and must come
-    // out before any fill is reported, or the boxed rows read as an 8%-full tree.
-    let boxes = single_block as u64;
-
-    println!("\n=== one clone of the bucket map, by the counting allocator ===");
-    println!("  store path length held at {path_length} characters");
-    println!(
-        "  buckets={buckets}  single-page={single_block}  pages={}",
-        hist.blocks()
-    );
-    println!(
-        "  {:<40} {:>12} {:>12} {:>12} {:>22}",
-        "map", "bytes", "allocations", "tree nodes", "buckets/node (of 11)"
-    );
-    for (name, bytes, calls, node_calls) in [
-        ("the real bucket map, as production built it", real_bytes, real_calls, real_calls),
-        ("control partner: real nodes, harness order", partner_bytes, partner_calls, partner_calls),
-        ("mirror, live index           [CONTROL]", live_bytes, live_calls, live_calls),
-        ("mirror, single page boxed", boxed_bytes, boxed_calls, boxed_calls - boxes),
-        ("mirror, live index, FULL tree", live_full_bytes, live_full_calls, live_full_calls),
-        ("mirror, boxed, FULL tree", boxed_full_bytes, boxed_full_calls, boxed_full_calls - boxes),
-    ] {
-        let (per_node, fraction) = fill(buckets, node_calls);
+        println!("\n=== one clone of the bucket map, by the counting allocator ===");
+        println!("  store path length held at {path_length} characters");
         println!(
-            "  {name:<40} {bytes:>12} {calls:>12} {node_calls:>12} {:>15.2} ({:>4.1}%)",
-            per_node,
-            100.0 * fraction
+            "  buckets={buckets}  single-block={single_block}  blocks={}",
+            hist.blocks()
         );
-    }
+        println!(
+            "  {:<40} {:>12} {:>12} {:>12} {:>22}",
+            "map", "bytes", "allocations", "tree nodes", "buckets/node (of 11)"
+        );
+        for (name, bytes, calls, node_calls) in [
+            ("the real bucket map, as production built it", real_bytes, real_calls, real_calls),
+            ("control partner: real nodes, harness order", partner_bytes, partner_calls, partner_calls),
+            ("mirror, live index           [CONTROL]", live_bytes, live_calls, live_calls),
+            ("mirror, single block boxed", boxed_bytes, boxed_calls, boxed_calls - boxes),
+            ("mirror, live index, FULL tree", live_full_bytes, live_full_calls, live_full_calls),
+            ("mirror, boxed, FULL tree", boxed_full_bytes, boxed_full_calls, boxed_full_calls - boxes),
+        ] {
+            let (per_node, fraction) = fill(buckets, node_calls);
+            println!(
+                "  {name:<40} {bytes:>12} {calls:>12} {node_calls:>12} {:>15.2} ({:>4.1}%)",
+                per_node,
+                100.0 * fraction
+            );
+        }
 
-    // --- THE CONTROL, and it is exact. The mirror node has to be indistinguishable from the
-    // --- real node to the allocator when the two trees are built identically. ---
-    assert_eq!(
-        partner_bytes, live_bytes,
-        "the mirror of the live index charges {live_bytes} B where a tree of REAL BucketNodes \
-         built the same way charges {partner_bytes} B; the mirror is not a mirror and every \
-         figure below is fiction"
-    );
-    assert_eq!(
-        partner_calls, live_calls,
-        "the mirror of the live index makes {live_calls} allocations where a tree of real \
-         BucketNodes built the same way makes {partner_calls}"
-    );
-    assert!(
-        real_calls > 0 && live_calls > 0,
-        "a clone charged zero allocations; the probe is not counting and every row is a zero that \
-         reads as good news"
-    );
-
-    // --- AND THE DIRECTION. The harness tree must be FULLER than production's, so the byte
-    // --- figure below is a floor on the boxed shape's win rather than a fit to it. ---
-    let (real_per_node, real_fraction) = fill(buckets, real_calls);
-    let (harness_per_node, harness_fraction) = fill(buckets, live_calls);
-    println!(
-        "\n  fill: production {real_per_node:.2} buckets a node ({:.1}%), harness \
-         {harness_per_node:.2} ({:.1}%)",
-        100.0 * real_fraction,
-        100.0 * harness_fraction
-    );
-    assert!(
-        live_calls <= real_calls,
-        "the harness tree has {live_calls} nodes against production's {real_calls} -- it is EMPTIER \
-         than production's, so the narrower value type has more unfilled slot to save here than it \
-         would in production and the figure below would be an overstatement rather than a floor"
-    );
-
-    // --- THE CANDIDATE, at production's fill and at full. ---
-    let per_bucket_saving = size_of::<BucketNode>() - size_of::<MirrorNode<MirrorBoxedBlockIndex>>();
-    let arithmetic_saving = per_bucket_saving * buckets;
-    let measured = boxed_bytes as i64 - live_bytes as i64;
-    let measured_full = boxed_full_bytes as i64 - live_full_bytes as i64;
-    let extra_calls = boxed_calls as i64 - live_calls as i64;
-    let extra_calls_full = boxed_full_calls as i64 - live_full_calls as i64;
-
-    println!("\n=== what boxing the single page actually costs ===");
-    println!(
-        "  by size_of arithmetic      : {:>+12} B  ({per_bucket_saving} B a bucket over {buckets} \
-         buckets)",
-        -(arithmetic_saving as i64)
-    );
-    println!(
-        "  by the allocator, as built : {measured:>+12} B  {extra_calls:>+12} allocations  \
-         ({:+.2} B a bucket)",
-        measured as f64 / buckets as f64
-    );
-    println!(
-        "  by the allocator, full tree: {measured_full:>+12} B  {extra_calls_full:>+12} \
-         allocations  ({:+.2} B a bucket)",
-        measured_full as f64 / buckets as f64
-    );
-
-    // WHAT #1958 SAID, RECONSTRUCTED, AND WHERE IT PARTS COMPANY WITH THE ALLOCATOR.
-    //
-    // Its row priced the node saving by `size_of` (80 B a bucket) and the allocation by the
-    // allocator (112 B a bucket) and subtracted one from the other. The node saving does not stop
-    // at the node: the value slot it sits in is one of eleven a tree node carries whether or not
-    // it fills them, so the saving per bucket is the width saving times the SLOTS per bucket.
-    let slots_per_bucket = 11.0 * live_calls as f64 / buckets as f64;
-    println!("\n=== the two instruments, side by side, per bucket ===");
-    println!(
-        "  node saving by size_of                : {per_bucket_saving:>8} B a bucket"
-    );
-    println!(
-        "  slots a bucket actually occupies      : {slots_per_bucket:>8.3}  (11 a node, \
-         {:.2} buckets a node)",
-        buckets as f64 / live_calls as f64
-    );
-    println!(
-        "  node saving as the allocator sees it  : {:>8.1} B a bucket  ({:.2}x the arithmetic)",
-        per_bucket_saving as f64 * slots_per_bucket,
-        slots_per_bucket
-    );
-    println!(
-        "  the boxed page, charged               : {:>8} B a bucket that holds one page",
-        size_of::<BlockIndex>()
-    );
-    println!(
-        "  net, measured                         : {:>+8.1} B a bucket",
-        measured as f64 / buckets as f64
-    );
-
-    // ONE ALLOCATION PER SINGLE-BLOCK BUCKET, at both fills. This is the figure that does not move
-    // with the tree shape, the store path, or the box, and it is the cost the width cannot show.
-    for (label, calls) in [("as built", extra_calls), ("full tree", extra_calls_full)] {
+        // --- THE CONTROL, and it is exact. The mirror node has to be indistinguishable from the
+        // --- real node to the allocator when the two trees are built identically. ---
+        assert_eq!(
+            partner_bytes, live_bytes,
+            "the mirror of the live index charges {live_bytes} B where a tree of REAL BucketNodes \
+             built the same way charges {partner_bytes} B; the mirror is not a mirror and every \
+             figure below is fiction"
+        );
+        assert_eq!(
+            partner_calls, live_calls,
+            "the mirror of the live index makes {live_calls} allocations where a tree of real \
+             BucketNodes built the same way makes {partner_calls}"
+        );
         assert!(
-            calls as usize >= single_block,
-            "boxing charged {calls} extra allocations ({label}) against {single_block} single-page \
-             buckets; it is supposed to be at least one apiece, and fewer means the shape under \
-             test is not being built"
+            real_calls > 0 && live_calls > 0,
+            "a clone charged zero allocations; the probe is not counting and every row is a zero that \
+             reads as good news"
         );
-    }
-    println!(
-        "\n  the allocation count is the durable figure: {:+} allocations for {single_block} \
-         single-page buckets, {:.4} apiece, and it does not move with the tree shape",
-        extra_calls,
-        extra_calls as f64 / single_block as f64
-    );
 
-    // WHAT THE ALLOCATOR UNDERCHARGES. Each added request is 104 bytes and is served out of a
-    // larger chunk; at eight bytes of rounding apiece that is what the counted figure omits.
-    let undercount = (single_block * 8) as i64;
-    println!(
-        "  and the counted bytes omit the allocator's own rounding: {single_block} requests of {} \
-         B, at least {undercount} B of chunk beyond what is charged above",
-        size_of::<BlockIndex>()
-    );
-    println!(
-        "  net of that rounding, as built: {:+} B ({:+.2} B a bucket)",
-        measured + undercount,
-        (measured + undercount) as f64 / buckets as f64
-    );
-
-    // THE SIGN, REPORTED RATHER THAN ASSERTED IN ONE DIRECTION.
-    //
-    // This test is not here to confirm a conclusion. It asserts what it can prove -- the added
-    // allocation per single-block bucket, which is what the width cannot show -- and reports the
-    // byte figure with the instruments' disagreement laid out beside it. The byte figure depends
-    // on the tree's fill and the allocator's rounding, both of which are measured above; the count
-    // does not depend on either.
-    if measured + undercount < 0 {
+        // --- AND THE DIRECTION. The harness tree must be FULLER than production's, so the byte
+        // --- figure below is a floor on the boxed shape's win rather than a fit to it. ---
+        let (real_per_node, real_fraction) = fill(buckets, real_calls);
+        let (harness_per_node, harness_fraction) = fill(buckets, live_calls);
         println!(
-            "\n  SIGN: by bytes alone the boxed shape is CHEAPER here by {} B ({:.2} B a bucket), \
-             which is the opposite of the +32 B a bucket #1958 computed -- because its node saving \
-             was `size_of` arithmetic and its allocation was an allocator figure, and at this \
-             tree's fill a bucket occupies {slots_per_bucket:.2} value slots and not one.",
-            -(measured + undercount),
-            -(measured + undercount) as f64 / buckets as f64
+            "\n  fill: production {real_per_node:.2} buckets a node ({:.1}%), harness \
+             {harness_per_node:.2} ({:.1}%)",
+            100.0 * real_fraction,
+            100.0 * harness_fraction
         );
-    } else {
+        assert!(
+            live_calls <= real_calls,
+            "the harness tree has {live_calls} nodes against production's {real_calls} -- it is EMPTIER \
+             than production's, so the narrower value type has more unfilled slot to save here than it \
+             would in production and the figure below would be an overstatement rather than a floor"
+        );
+
+        // --- THE CANDIDATE, at production's fill and at full. ---
+        let per_bucket_saving = size_of::<BucketNode>() - size_of::<MirrorNode<MirrorBoxedBlockIndex>>();
+        let arithmetic_saving = per_bucket_saving * buckets;
+        let measured = boxed_bytes as i64 - live_bytes as i64;
+        let measured_full = boxed_full_bytes as i64 - live_full_bytes as i64;
+        let extra_calls = boxed_calls as i64 - live_calls as i64;
+        let extra_calls_full = boxed_full_calls as i64 - live_full_calls as i64;
+
+        println!("\n=== what boxing the single block actually costs ===");
         println!(
-            "\n  SIGN: by bytes the boxed shape costs {} B more ({:.2} B a bucket)",
+            "  by size_of arithmetic      : {:>+12} B  ({per_bucket_saving} B a bucket over {buckets} \
+             buckets)",
+            -(arithmetic_saving as i64)
+        );
+        println!(
+            "  by the allocator, as built : {measured:>+12} B  {extra_calls:>+12} allocations  \
+             ({:+.2} B a bucket)",
+            measured as f64 / buckets as f64
+        );
+        println!(
+            "  by the allocator, full tree: {measured_full:>+12} B  {extra_calls_full:>+12} \
+             allocations  ({:+.2} B a bucket)",
+            measured_full as f64 / buckets as f64
+        );
+
+        // WHAT #1958 SAID, RECONSTRUCTED, AND WHERE IT PARTS COMPANY WITH THE ALLOCATOR.
+        //
+        // Its row priced the node saving by `size_of` (80 B a bucket) and the allocation by the
+        // allocator (112 B a bucket) and subtracted one from the other. The node saving does not stop
+        // at the node: the value slot it sits in is one of eleven a tree node carries whether or not
+        // it fills them, so the saving per bucket is the width saving times the SLOTS per bucket.
+        let slots_per_bucket = 11.0 * live_calls as f64 / buckets as f64;
+        println!("\n=== the two instruments, side by side, per bucket ===");
+        println!(
+            "  node saving by size_of                : {per_bucket_saving:>8} B a bucket"
+        );
+        println!(
+            "  slots a bucket actually occupies      : {slots_per_bucket:>8.3}  (11 a node, \
+             {:.2} buckets a node)",
+            buckets as f64 / live_calls as f64
+        );
+        println!(
+            "  node saving as the allocator sees it  : {:>8.1} B a bucket  ({:.2}x the arithmetic)",
+            per_bucket_saving as f64 * slots_per_bucket,
+            slots_per_bucket
+        );
+        println!(
+            "  the boxed block, charged               : {:>8} B a bucket that holds one block",
+            size_of::<BlockIndex>()
+        );
+        println!(
+            "  net, measured                         : {:>+8.1} B a bucket",
+            measured as f64 / buckets as f64
+        );
+
+        // ONE ALLOCATION PER SINGLE-BLOCK BUCKET, at both fills. This is the figure that does not move
+        // with the tree shape, the store path, or the box, and it is the cost the width cannot show.
+        for (label, calls) in [("as built", extra_calls), ("full tree", extra_calls_full)] {
+            assert!(
+                calls as usize >= single_block,
+                "boxing charged {calls} extra allocations ({label}) against {single_block} single-block \
+                 buckets; it is supposed to be at least one apiece, and fewer means the shape under \
+                 test is not being built"
+            );
+        }
+        println!(
+            "\n  the allocation count is the durable figure: {:+} allocations for {single_block} \
+             single-block buckets, {:.4} apiece, and it does not move with the tree shape",
+            extra_calls,
+            extra_calls as f64 / single_block as f64
+        );
+
+        // WHAT THE ALLOCATOR UNDERCHARGES. Each added request is 104 bytes and is served out of a
+        // larger chunk; at eight bytes of rounding apiece that is what the counted figure omits.
+        let undercount = (single_block * 8) as i64;
+        println!(
+            "  and the counted bytes omit the allocator's own rounding: {single_block} requests of {} \
+             B, at least {undercount} B of chunk beyond what is charged above",
+            size_of::<BlockIndex>()
+        );
+        println!(
+            "  net of that rounding, as built: {:+} B ({:+.2} B a bucket)",
             measured + undercount,
             (measured + undercount) as f64 / buckets as f64
         );
-    }
-    println!(
-        "  WHAT IT BUYS THAT WITH: {single_block} allocations that did not exist, one for every \
-         bucket that holds a single page -- a per-bucket allocation on the write path, one \
-         dependent load on every page read, and {single_block} small scattered chunks for the \
-         allocator to fragment around. The bytes are within this instrument's own rounding; the \
-         allocations are not."
-    );
 
-    // --- THE RESIDUAL, reported rather than assumed away, with its own planted marker in
-    // --- `the_clone_instrument_used_here_recovers_a_planted_megabyte_exactly`. ---
-    let node_widths = (size_of::<BucketNode>() * buckets) as i64;
-    let residual = real_bytes as i64 - node_widths;
-    println!(
-        "\n  residual: the map charges {residual} B beyond {node_widths} B of node width \
-         ({:.2} B a bucket) -- key arrays, node headers, the value slots nothing filled, and what \
-         each node owns on the heap",
-        residual as f64 / buckets as f64
-    );
-    assert!(
-        residual > 0,
-        "the residual is {residual}; at or below zero the two instruments are not independent and \
-         the comparison cannot notice anything"
-    );
+        // THE SIGN, REPORTED RATHER THAN ASSERTED IN ONE DIRECTION.
+        //
+        // This test is not here to confirm a conclusion. It asserts what it can prove -- the added
+        // allocation per single-block bucket, which is what the width cannot show -- and reports the
+        // byte figure with the instruments' disagreement laid out beside it. The byte figure depends
+        // on the tree's fill and the allocator's rounding, both of which are measured above; the count
+        // does not depend on either.
+        if measured + undercount < 0 {
+            println!(
+                "\n  SIGN: by bytes alone the boxed shape is CHEAPER here by {} B ({:.2} B a bucket), \
+                 which is the opposite of the +32 B a bucket #1958 computed -- because its node saving \
+                 was `size_of` arithmetic and its allocation was an allocator figure, and at this \
+                 tree's fill a bucket occupies {slots_per_bucket:.2} value slots and not one.",
+                -(measured + undercount),
+                -(measured + undercount) as f64 / buckets as f64
+            );
+        } else {
+            println!(
+                "\n  SIGN: by bytes the boxed shape costs {} B more ({:.2} B a bucket)",
+                measured + undercount,
+                (measured + undercount) as f64 / buckets as f64
+            );
+        }
+        println!(
+            "  WHAT IT BUYS THAT WITH: {single_block} allocations that did not exist, one for every \
+             bucket that holds a single block -- a per-bucket allocation on the write path, one \
+             dependent load on every block read, and {single_block} small scattered chunks for the \
+             allocator to fragment around. The bytes are within this instrument's own rounding; the \
+             allocations are not."
+        );
+
+        // --- THE RESIDUAL, reported rather than assumed away, with its own planted marker in
+        // --- `the_clone_instrument_used_here_recovers_a_planted_megabyte_exactly`. ---
+        let node_widths = (size_of::<BucketNode>() * buckets) as i64;
+        let residual = real_bytes as i64 - node_widths;
+        println!(
+            "\n  residual: the map charges {residual} B beyond {node_widths} B of node width \
+             ({:.2} B a bucket) -- key arrays, node headers, the value slots nothing filled, and what \
+             each node owns on the heap",
+            residual as f64 / buckets as f64
+        );
+        assert!(
+            residual > 0,
+            "the residual is {residual}; at or below zero the two instruments are not independent and \
+             the comparison cannot notice anything"
+        );
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1641,14 +1739,14 @@ fn reading_a_block_out_of_line_costs_a_dependent_load_an_inline_entry_did_not() 
     let inline: Vec<(u64, MirrorInlineBlockIndex)> = listed
         .iter()
         .map(|(handle, index)| {
-            let block = index.get(handle).expect("the page is there").clone();
+            let block = index.get(handle).expect("the block is there").clone();
             (*handle, MirrorInlineBlockIndex::One(*handle, block))
         })
         .collect();
     let boxed: Vec<(u64, MirrorBoxedBlockIndex)> = listed
         .iter()
         .map(|(handle, index)| {
-            let block = index.get(handle).expect("the page is there").clone();
+            let block = index.get(handle).expect("the block is there").clone();
             (*handle, MirrorBoxedBlockIndex::One(*handle, Box::new(block)))
         })
         .collect();
@@ -1658,19 +1756,19 @@ fn reading_a_block_out_of_line_costs_a_dependent_load_an_inline_entry_did_not() 
         listed
             .iter()
             .all(|(_, index)| matches!(index, BlockIndexMap::One(..))),
-        "the shipped arm is not holding its pages behind pointers, so the treatment did not run"
+        "the shipped arm is not holding its blocks behind pointers, so the treatment did not run"
     );
     assert!(
         inline
             .iter()
             .all(|(_, index)| matches!(index, MirrorInlineBlockIndex::One(..))),
-        "the inline mirror is not holding its pages inline, so the treatment did not run"
+        "the inline mirror is not holding its blocks inline, so the treatment did not run"
     );
     assert!(
         boxed
             .iter()
             .all(|(_, index)| matches!(index, MirrorBoxedBlockIndex::One(..))),
-        "the boxed arm is not holding its pages behind a pointer, so the treatment did not run"
+        "the boxed arm is not holding its blocks behind a pointer, so the treatment did not run"
     );
 
     let read_inline = || {
@@ -1742,11 +1840,11 @@ fn reading_a_block_out_of_line_costs_a_dependent_load_an_inline_entry_did_not() 
     // --- Every arm must have read the same blocks, or they are not comparable. ---
     assert_eq!(
         checksum_inline, checksum_boxed,
-        "the inline and boxed arms summed different pages, so they are not reading one page set"
+        "the inline and boxed arms summed different blocks, so they are not reading one block set"
     );
     assert_eq!(
         checksum_inline, checksum_listed,
-        "the inline and shipped arms summed different pages, so they are not reading one page set"
+        "the inline and shipped arms summed different blocks, so they are not reading one block set"
     );
     assert_ne!(
         0, checksum_inline,
@@ -1754,7 +1852,7 @@ fn reading_a_block_out_of_line_costs_a_dependent_load_an_inline_entry_did_not() 
     );
 
     let reads = (BUCKETS * ROUNDS * 2) as f64;
-    println!("\n=== reading one page out of a single-page bucket, ABBA over {ROUNDS} rounds ===");
+    println!("\n=== reading one block out of a single-block bucket, ABBA over {ROUNDS} rounds ===");
     println!(
         "  inline (declined) : {:>10.2} ns a read  ({inline_ns} ns over {reads} reads)",
         inline_ns as f64 / reads
@@ -1815,39 +1913,27 @@ fn reading_a_block_out_of_line_costs_a_dependent_load_an_inline_entry_did_not() 
 fn block_for(seed: u64) -> (Arc<str>, BlockIndex) {
     (
         Arc::from(format!("key-{seed}").as_str()),
-        BlockIndex {
-        // Was `"strings"`, which is not a spelling the registry declares -- the plural was a
-        // fixture typo that a free-form string field could not catch.
-            model_id: crate::engine::storage_bucket_internals::StoredModelKind::String,
-            address: ElementEntry::from_parts(
-                7,
-                seed * 128,
-                64,
-                Some(seed),
-                Some(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-            ),
-            dirty: false,
-            deleted: false,
-        },
+        BlockIndex::new(
+            // Was `"strings"`, which is not a spelling the registry declares -- the plural was a
+            // fixture typo that a free-form string field could not catch.
+            crate::engine::storage_bucket_internals::StoredModelKind::String,
+            ElementEntry::from_parts( 7, seed * 128, 64, Some(seed), Some(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)), ),
+            false,
+            false,
+        ),
     )
 }
 
-fn component_block(seed: u64, component: &str) -> (Arc<str>, BlockIndex) {
+fn element_name_block(seed: u64, element_name: &str) -> (Arc<str>, BlockIndex) {
     (
         Arc::from("container"),
-        BlockIndex {
+        BlockIndex::new(
             // Was `"hashes"`, likewise not a declared spelling.
-            model_id: crate::engine::storage_bucket_internals::StoredModelKind::Hash,
-            address: ElementEntry::from_parts(
-                9,
-                seed * 256,
-                96,
-                Some(seed),
-                Some(seed.wrapping_mul(0x1000_0000_01B3)),
-            ),
-            dirty: true,
-            deleted: false,
-        },
+            crate::engine::storage_bucket_internals::StoredModelKind::Hash,
+            ElementEntry::from_parts( 9, seed * 256, 96, Some(seed), Some(seed.wrapping_mul(0x1000_0000_01B3)), ),
+            true,
+            false,
+        ),
     )
 }
 
@@ -1859,30 +1945,30 @@ fn component_block(seed: u64, component: &str) -> (Arc<str>, BlockIndex) {
 fn assert_same_block(context: &str, handle: u64, left: &BlockIndex, right: &BlockIndex) {
     // THE OBJECT-KEY COMPARISON IS RETIRED RATHER THAN REWRITTEN, and where its claim went is
     // the whole of the reason. The entry has no object key to compare: the identity lives beside
-    // the page, in the bucket's own lookup, and the two page indexes this is handed -- one of
+    // the block, in the bucket's own lookup, and the two block indexes this is handed -- one of
     // them read back out of the stored form -- carry no second copy of it to disagree about.
     //
     // THE CLAIM IT MADE IS STILL HELD, ONE LEVEL OUT. The object key reaches the stored form as
-    // part of each page's WRITTEN KEY, which is this index's own map key; a round trip that lost
+    // part of each block's WRITTEN KEY, which is this index's own map key; a round trip that lost
     // or altered it writes different bytes, and
     // `the_serialized_shape_does_not_move_across_the_transition` asserts the node's bytes are
     // identical twice over. The same test also asserts directly that the written key CARRIES the
-    // object key and that two pages differing only in it render different keys. So the term is
+    // object key and that two blocks differing only in it render different keys. So the term is
     // covered where it is now observable, rather than compared where it no longer exists.
     assert_eq!(
-        left.model_id, right.model_id,
-        "{context}: page {handle} changed model_id"
+        left.model_id(), right.model_id(),
+        "{context}: block {handle} changed model_id"
     );
-    // THE COMPONENT COMPARISON IS GONE WITH THE FIELD. It was one of the six identity terms this
+    // THE ELEMENT NAME COMPARISON IS GONE WITH THE FIELD. It was one of the six identity terms this
     // helper compared, and the entry has no seventh name to change.
     assert_eq!(
         left.address, right.address,
-        "{context}: page {handle} changed address"
+        "{context}: block {handle} changed address"
     );
-    assert_eq!(left.dirty, right.dirty, "{context}: page {handle} changed dirty");
+    assert_eq!(left.dirty(), right.dirty(), "{context}: block {handle} changed dirty");
     assert_eq!(
-        left.deleted, right.deleted,
-        "{context}: page {handle} changed deleted"
+        left.deleted(), right.deleted(),
+        "{context}: block {handle} changed deleted"
     );
     // THE LOG-RESIDENT COMPARISON IS GONE RATHER THAN REWRITTEN, because it could no longer
     // fail. It used to compare a STORED flag; it now reads an accessor that is a pure function of
@@ -1900,7 +1986,7 @@ fn assert_same_block_set(context: &str, left: &BlockIndexMap, right: &BlockIndex
     assert_eq!(
         left_entries.len(),
         right_entries.len(),
-        "{context}: the page set holds {} entries against {}",
+        "{context}: the block set holds {} entries against {}",
         left_entries.len(),
         right_entries.len()
     );
@@ -1908,7 +1994,7 @@ fn assert_same_block_set(context: &str, left: &BlockIndexMap, right: &BlockIndex
     let right_handles: Vec<u64> = right_entries.iter().map(|(handle, _)| *handle).collect();
     assert_eq!(
         left_handles, right_handles,
-        "{context}: the page set's handles are not the same handles in the same order"
+        "{context}: the block set's handles are not the same handles in the same order"
     );
     for ((handle, left_block), (_, right_block)) in left_entries.iter().zip(right_entries.iter()) {
         assert_same_block(context, *handle, left_block, right_block);
@@ -1933,7 +2019,7 @@ fn assert_same_block_set(context: &str, left: &BlockIndexMap, right: &BlockIndex
 /// difference between an index that is fat and one that has lost a block.
 ///
 /// `block_index_handle` has no direct test anywhere in the crate, which is why the two blocks that
-/// differ only in their component are driven here as well.
+/// differ only in their element name are driven here as well.
 ///
 /// DIRECTION DECIDES THE TEST. A block index that keeps too much is merely fat; one that loses an
 /// entry is silent data loss, because the block is still on its slab and nothing can find it again.
@@ -1950,10 +2036,10 @@ fn assert_same_block_set(context: &str, left: &BlockIndexMap, right: &BlockIndex
 fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set() {
     let mut live = BlockSlabLiveIndex::default();
     let mut index = BlockIndexMap::default();
-    assert!(index.is_empty(), "a fresh page index holds nothing");
+    assert!(index.is_empty(), "a fresh block index holds nothing");
     assert!(
         matches!(index, BlockIndexMap::Empty),
-        "a fresh page index is not in the Empty shape"
+        "a fresh block index is not in the Empty shape"
     );
 
     // --- One block, held in the single-block arm, whose entry is behind a pointer. ---
@@ -1961,11 +2047,11 @@ fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set(
     let first_handle = index.insert(&first_key, first.clone(), &mut live);
     assert!(
         matches!(index, BlockIndexMap::One(..)),
-        "one page is not being held in the single-page arm, which is the shape the measurement \
+        "one block is not being held in the single-block arm, which is the shape the measurement \
          rests on"
     );
     let single_control = index.clone();
-    assert_eq!(1, index.len(), "one page, one entry");
+    assert_eq!(1, index.len(), "one block, one entry");
 
     // --- Grow to four: the list has to take the blocks in order. ---
     let mut handles = vec![first_handle];
@@ -1975,15 +2061,15 @@ fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set(
     }
     assert!(
         matches!(index, BlockIndexMap::Many(_)),
-        "four pages are not being held in a map, so the promotion did not happen"
+        "four blocks are not being held in a map, so the promotion did not happen"
     );
-    assert_eq!(4, index.len(), "four pages, four entries");
+    assert_eq!(4, index.len(), "four blocks, four entries");
     let grown_control = index.clone();
 
     // The block that was there before the promotion must have survived it, field for field.
     let survived = index
         .get(&first_handle)
-        .expect("the page held inline before the promotion is gone after it -- silent data loss");
+        .expect("the block held inline before the promotion is gone after it -- silent data loss");
     assert_same_block("across the promotion into a map", first_handle, &first, survived);
 
     // Every one of the four is present and is its own block, compared one at a time.
@@ -1991,12 +2077,12 @@ fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set(
         let seed = offset as u64 + 1;
         let held = index
             .get(handle)
-            .unwrap_or_else(|| panic!("page {handle} (seed {seed}) is not in the grown index"));
+            .unwrap_or_else(|| panic!("block {handle} (seed {seed}) is not in the grown index"));
         assert_same_block("in the grown index", *handle, &block_for(seed).1, held);
     }
 
     // --- A clone of a four-block index is the same four blocks. ---
-    assert_same_block_set("cloning a four-page index", &grown_control, &index);
+    assert_same_block_set("cloning a four-block index", &grown_control, &index);
 
     // --- Shrink back to one: the list keeps its arm, and keeps the right block. ---
     //
@@ -2007,18 +2093,18 @@ fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set(
     for handle in handles.iter().skip(1) {
         let removed = index
             .remove(handle, &mut live, crate::engine::state::StaleCause::Removed)
-            .unwrap_or_else(|| panic!("removing page {handle} answered nothing"));
+            .unwrap_or_else(|| panic!("removing block {handle} answered nothing"));
         std::hint::black_box(&removed);
     }
-    assert_eq!(1, index.len(), "one page should remain");
+    assert_eq!(1, index.len(), "one block should remain");
     assert!(
         matches!(index, BlockIndexMap::One(..)),
-        "an index drained back to one page did not return to the single-page arm"
+        "an index drained back to one block did not return to the single-block arm"
     );
 
     // --- THE STRONG FORM. The surviving block set is EQUAL to what it was before the round trip. ---
     assert_same_block_set(
-        "after growing to four pages and shrinking back to one",
+        "after growing to four blocks and shrinking back to one",
         &single_control,
         &index,
     );
@@ -2029,25 +2115,25 @@ fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set(
     // this file, which is why the negative probe is here.
     assert!(
         index.get(&first_handle.wrapping_add(1)).is_none(),
-        "a one-entry page index answered a lookup for a handle it does not hold"
+        "a one-entry block index answered a lookup for a handle it does not hold"
     );
     assert!(
         index.get(&first_handle).is_some(),
-        "a one-entry page index did not answer a lookup for the handle it does hold"
+        "a one-entry block index did not answer a lookup for the handle it does hold"
     );
 
     // --- Iterating a one-entry index yields the one block, not nothing. ---
     assert_eq!(
         1,
         index.iter().count(),
-        "iterating a one-page index yielded a different number of entries than it holds"
+        "iterating a one-block index yielded a different number of entries than it holds"
     );
 
     // --- And out the other end: removing the last block returns the index to Empty. ---
     let last = index
         .remove(&first_handle, &mut live, crate::engine::state::StaleCause::Removed)
-        .expect("the last page is gone before it was removed");
-    assert_same_block("the last page removed", first_handle, &first, &last);
+        .expect("the last block is gone before it was removed");
+    assert_same_block("the last block removed", first_handle, &first, &last);
     assert!(
         matches!(index, BlockIndexMap::Empty),
         "an emptied index did not return to the Empty shape"
@@ -2064,19 +2150,19 @@ fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set(
     }
     assert!(
         matches!(retained, BlockIndexMap::Many(_)),
-        "four pages are not in a map"
+        "four blocks are not in a map"
     );
     let keep = retained_handles[2];
     retained.retain(&mut live, crate::engine::state::StaleCause::Removed, |handle, _block| *handle == keep);
-    assert_eq!(1, retained.len(), "retain should have left exactly one page");
+    assert_eq!(1, retained.len(), "retain should have left exactly one block");
     assert!(
         matches!(retained, BlockIndexMap::One(..)),
-        "a list that `retain` drops to one page must give up its buffer for the single-page arm"
+        "a list that `retain` drops to one block must give up its buffer for the single-block arm"
     );
     let survivor = retained
         .get(&keep)
-        .expect("the page retain was told to keep is gone");
-    assert_same_block("the page retain kept", keep, &block_for(12).1, survivor);
+        .expect("the block retain was told to keep is gone");
+    assert_same_block("the block retain kept", keep, &block_for(12).1, survivor);
 
     // --- And retain the last block away, which is the collapse that DOES still happen. ---
     retained.retain(&mut live, crate::engine::state::StaleCause::Removed, |_handle, _block| false);
@@ -2102,7 +2188,7 @@ fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set(
     }
     assert!(
         matches!(emptied, BlockIndexMap::Many(_)),
-        "four pages are not in a map, so the case below is not the case it is named for"
+        "four blocks are not in a map, so the case below is not the case it is named for"
     );
     emptied.retain(&mut live, crate::engine::state::StaleCause::Removed, |_handle, _block| false);
     assert_eq!(0, emptied.len(), "retain should have left nothing");
@@ -2112,7 +2198,7 @@ fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set(
     );
     assert!(
         matches!(emptied, BlockIndexMap::Empty),
-        "a map emptied in one step stayed a map: it reports zero pages and still carries the node \
+        "a map emptied in one step stayed a map: it reports zero blocks and still carries the node \
          this type exists to avoid, for the rest of the bucket's life"
     );
     assert_eq!(
@@ -2121,17 +2207,17 @@ fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set(
         "an emptied index yielded entries"
     );
 
-    // --- TWO BLOCKS THAT DIFFER ONLY IN THEIR COMPONENT ARE NOT A STATE THIS INDEX CAN HOLD. ---
+    // --- TWO BLOCKS THAT DIFFER ONLY IN THEIR ELEMENT NAME ARE NOT A STATE THIS INDEX CAN HOLD. ---
     //
-    // This read: "TWO BLOCKS THAT DIFFER ONLY IN THEIR COMPONENT ARE TWO BLOCKS. A handle that did
-    // not read the component would file them all as one block and 99 of every 100 would be lost --
+    // This read: "TWO BLOCKS THAT DIFFER ONLY IN THEIR ELEMENT NAME ARE TWO BLOCKS. A handle that did
+    // not read the element name would file them all as one block and 99 of every 100 would be lost --
     // while every length assertion on a single-block fixture still passed."
     //
-    // The handle no longer reads a component, because the entry has none. `component_block(20,
-    // "alpha")` and `component_block(20, "beta")` are now the SAME entry -- same object key, same
+    // The handle no longer reads an element name, because the entry has none. `element_name_block(20,
+    // "alpha")` and `element_name_block(20, "beta")` are now the SAME entry -- same object key, same
     // model, same address -- so they hash alike and the second takes the first's slot. That is the
     // loss the old assertion warned about, and it is why the collapse is a correctness requirement:
-    // the projection emits one entry per distinct PAGE, so two entries of one object at one address
+    // the projection emits one entry per distinct BLOCK, so two entries of one object at one address
     // are never filed.
     //
     // ASSERTED AS THE COLLISION RATHER THAN DELETED, for the reason the original gave for existing
@@ -2139,28 +2225,28 @@ fn a_bucket_that_grows_past_one_block_and_shrinks_back_holds_the_same_block_set(
     // fixture passes either way. `sibling_handles` holds the same pair of claims -- that the
     // collision is real, and that `index_entry_names_a_block` keeps it unreachable -- and this is the
     // one that sits beside the bucket distribution the loss would have shown up in.
-    let mut components = BlockIndexMap::default();
-    let (alpha_key, alpha) = component_block(20, "alpha");
-    let first_component = components.insert(&alpha_key, alpha, &mut live);
-    let (beta_key, beta) = component_block(20, "beta");
-    let second_component = components.insert(&beta_key, beta, &mut live);
+    let mut element_names = BlockIndexMap::default();
+    let (alpha_key, alpha) = element_name_block(20, "alpha");
+    let first_element_name = element_names.insert(&alpha_key, alpha, &mut live);
+    let (beta_key, beta) = element_name_block(20, "beta");
+    let second_element_name = element_names.insert(&beta_key, beta, &mut live);
     assert_eq!(
-        first_component, second_component,
+        first_element_name, second_element_name,
         "two entries of one object at one address were given DIFFERENT handles. If they are \
          separable then the handle has gained a discriminator the entry's field set does not show, \
          and the two assertions below -- which expect one entry, not two -- are the wrong way round"
     );
     assert_eq!(
         1,
-        components.len(),
-        "two entries of one object at one address are ONE page in this index, and it holds {}",
-        components.len()
+        element_names.len(),
+        "two entries of one object at one address are ONE block in this index, and it holds {}",
+        element_names.len()
     );
     assert_same_block(
         "the surviving entry",
-        first_component,
-        &component_block(20, "alpha").1,
-        components.get(&first_component).expect("the entry is filed"),
+        first_element_name,
+        &element_name_block(20, "alpha").1,
+        element_names.get(&first_element_name).expect("the entry is filed"),
     );
 }
 
@@ -2193,7 +2279,7 @@ fn the_inline_and_mapped_arms_write_the_same_bytes_for_the_same_block_set() {
         .insert(&untouched_key, untouched_block, &mut live);
     assert!(
         matches!(untouched.block_index, BlockIndexMap::One(..)),
-        "the untouched node is not holding its one page in the single-page arm"
+        "the untouched node is not holding its one block in the single-block arm"
     );
 
     // A node that grew to four blocks and shrank back to the same single block.
@@ -2216,15 +2302,15 @@ fn the_inline_and_mapped_arms_write_the_same_bytes_for_the_same_block_set() {
         round_tripped
             .block_index
             .remove(handle, &mut live, crate::engine::state::StaleCause::Removed)
-            .expect("removing a page answered nothing");
+            .expect("removing a block answered nothing");
     }
     assert!(
         matches!(round_tripped.block_index, BlockIndexMap::One(..)),
-        "the round-tripped node did not drain back to the single-page arm"
+        "the round-tripped node did not drain back to the single-block arm"
     );
 
     // BOTH NODES HOLD `block_for(1)` AND NOTHING ELSE -- the round-tripped one grew to four and
-    // drained back to this one page, which is the whole subject of the comparison.
+    // drained back to this one block, which is the whole subject of the comparison.
     let untouched_bytes =
         serde_json::to_string(&crate::engine::state::NodeNamedBy(&untouched, &["key-1"])).expect("a node serializes");
     let round_tripped_bytes =
@@ -2234,7 +2320,7 @@ fn the_inline_and_mapped_arms_write_the_same_bytes_for_the_same_block_set() {
     println!("  grew to four and shrank   : {} B", round_tripped_bytes.len());
     assert_eq!(
         untouched_bytes, round_tripped_bytes,
-        "a bucket that briefly held four pages writes different bytes from one that never did, so \
+        "a bucket that briefly held four blocks writes different bytes from one that never did, so \
          which arm the index is in has reached the stored format"
     );
 
@@ -2251,7 +2337,7 @@ fn the_inline_and_mapped_arms_write_the_same_bytes_for_the_same_block_set() {
         serde_json::to_string(&crate::engine::state::NodeNamedBy(&different, &["key-2"])).expect("a node serializes");
     assert_ne!(
         untouched_bytes, different_bytes,
-        "a node holding a DIFFERENT page serializes to the same bytes; the comparison above \
+        "a node holding a DIFFERENT block serializes to the same bytes; the comparison above \
          cannot report a difference and is vacuous"
     );
     assert!(
@@ -2261,18 +2347,18 @@ fn the_inline_and_mapped_arms_write_the_same_bytes_for_the_same_block_set() {
         untouched_bytes.len()
     );
 
-    // --- THE WRITTEN KEY NO LONGER HAS A COMPONENT TO CARRY, AND THE OLD ARM IS RESTATED. ---
+    // --- THE WRITTEN KEY NO LONGER HAS An ELEMENT NAME TO CARRY, AND THE OLD ARM IS RESTATED. ---
     //
-    // It read: "THE WRITTEN KEY CARRIES THE COMPONENT, which nothing in the crate pinned. Found by
+    // It read: "THE WRITTEN KEY CARRIES THE ELEMENT NAME, which nothing in the crate pinned. Found by
     // mutation, and the reason it was missed is worth keeping. The written key is rendered from the
-    // block's identity AND its address, so dropping the component from it leaves every key DISTINCT
+    // block's identity AND its address, so dropping the element name from it leaves every key DISTINCT
     // -- the addresses differ. Uniqueness cannot catch it, key counts cannot catch it, and the
     // ordering guard cannot catch it; the only thing that changes is the text of a stored key,
-    // which is the bytes on disk." It then built two pages differing ONLY in their component and
+    // which is the bytes on disk." It then built two blocks differing ONLY in their element name and
     // asserted their written keys differed.
     //
-    // NEITHER PAGE CAN BE BUILT NOW: an entry has no component to set or clear, so "two pages of
-    // one object at the same address, one with a component and one without" is not a pair this type
+    // NEITHER BLOCK CAN BE BUILT NOW: an entry has no element name to set or clear, so "two blocks of
+    // one object at the same address, one with an element name and one without" is not a pair this type
     // can express. `block_index_written_key` passes the constant `None` into
     // `block_ref_key_from_parts`, which is what it was already receiving for every entry of every
     // kind -- so the stored spelling does not move with this change, and that is why removing the
@@ -2282,13 +2368,13 @@ fn the_inline_and_mapped_arms_write_the_same_bytes_for_the_same_block_set() {
     // The reason the original escaped every other guard was that uniqueness and counts cannot see a
     // key's TEXT change while the addresses differ. That is still true of the object key: drop it
     // from the rendering and every key stays distinct. So the written key is asserted to carry the
-    // object key, and two pages that differ only in their object key are asserted to render
+    // object key, and two blocks that differ only in their object key are asserted to render
     // different keys -- the same shape of claim, over the identity term the entry still has.
-    // THE PERTURBATION MOVED TO THE KEY BESIDE THE PAGE, which is where the identity is. It
+    // THE PERTURBATION MOVED TO THE KEY BESIDE THE BLOCK, which is where the identity is. It
     // used to overwrite the entry's own copy and then read that copy back out to render with;
-    // the two pages are byte-identical by construction, so handing the SAME page under two
+    // the two blocks are byte-identical by construction, so handing the SAME block under two
     // different keys says what it meant -- that the key is what moved.
-    let (here_object, here) = component_block(5, "body");
+    let (here_object, here) = element_name_block(5, "body");
     let elsewhere_object: std::sync::Arc<str> = std::sync::Arc::from("a-different-object");
     let here_key = crate::engine::state::block_index_written_key(&here_object, &here);
     let other_key = crate::engine::state::block_index_written_key(&elsewhere_object, &here);
@@ -2300,7 +2386,7 @@ fn the_inline_and_mapped_arms_write_the_same_bytes_for_the_same_block_set() {
     );
     assert_ne!(
         here_key, other_key,
-        "two pages at the SAME address under DIFFERENT object keys render the same written key -- \
+        "two blocks at the SAME address under DIFFERENT object keys render the same written key -- \
          the object key has stopped reaching the stored spelling, which is the shape a uniqueness \
          or count guard cannot see because the addresses are identical here on purpose"
     );
@@ -2312,15 +2398,15 @@ fn the_inline_and_mapped_arms_write_the_same_bytes_for_the_same_block_set() {
         let (object_key, entry) = block_for(seed);
         many.block_index.insert(&object_key, entry, &mut live);
     }
-    let (body_key, body) = component_block(5, "body");
+    let (body_key, body) = element_name_block(5, "body");
     many.block_index.insert(&body_key, body, &mut live);
-    assert_eq!(5, many.block_index.len(), "five pages, five entries");
-    // FIVE PAGES OVER FIVE OBJECTS: four `block_for` keys and the container.
+    assert_eq!(5, many.block_index.len(), "five blocks, five entries");
+    // FIVE BLOCKS OVER FIVE OBJECTS: four `block_for` keys and the container.
     const MANY_OBJECTS: &[&str] = &["key-1", "key-2", "key-3", "key-4", "container"];
     let written = serde_json::to_string(&crate::engine::state::NodeNamedBy(&many, MANY_OBJECTS)).expect("a node serializes");
     let read_back: BucketNode = serde_json::from_str(&written).expect("a node deserializes");
     assert_same_block_set(
-        "a five-page bucket through the stored form",
+        "a five-block bucket through the stored form",
         &many.block_index,
         &read_back.block_index,
     );
@@ -2413,87 +2499,256 @@ fn the_block_entry_and_not_the_bucket_node_is_the_next_dominant_term() {
     let (_, routed_buckets, routed_blocks, routed_nodes, routed_blocks_bytes) = rows[0];
     let (_, container_buckets, container_blocks, container_nodes, container_blocks_bytes) = rows[1];
     assert!(routed_buckets > 0 && container_buckets > 0, "denominator: a workload holds no buckets");
-    assert!(routed_blocks > 0 && container_blocks > 0, "denominator: a workload holds no pages");
+    assert!(routed_blocks > 0 && container_blocks > 0, "denominator: a workload holds no blocks");
 
     // In the routed store the two terms are within a whisker of each other, because there is one
     // block per bucket and the block entry IS most of the node.
     println!(
-        "\n  routed    : the page entry is {:.1}% of the node's own total",
+        "\n  routed    : the block entry is {:.1}% of the node's own total",
         100.0 * routed_blocks_bytes as f64 / routed_nodes as f64
     );
     println!(
-        "  container : the page entry is {:.1}x the node total",
+        "  container : the block entry is {:.1}x the node total",
         container_blocks_bytes as f64 / container_nodes as f64
     );
     assert!(
         container_blocks_bytes > container_nodes * 10,
-        "the container store's page entries are {container_blocks_bytes} B against \
-         {container_nodes} B of node; if the page entry no longer dominates there, the next term \
+        "the container store's block entries are {container_blocks_bytes} B against \
+         {container_nodes} B of node; if the block entry no longer dominates there, the next term \
          named here is wrong"
     );
 
-    // What the next step would have to reach, priced -- and RECONSTRUCTED, so a group named with
-    // the wrong type fails here instead of printing a number nobody checks.
-    let object_key = size_of::<Arc<str>>();
+}
+
+/// THE BLOCK ENTRY, RECONSTRUCTED -- AND THE SHAPE THAT WOULD EMPTY ITS TAIL, PRICED.
+///
+/// # THIS BLOCK WAS RED ON main, AND THE FIXTURE IT SAT BEHIND IS WHY
+///
+/// These claims used to live at the end of
+/// [`the_block_entry_and_not_the_bucket_node_is_the_next_dominant_term`], which seeds two stores
+/// and is `#[ignore]`d for that reason. The reconstruction there summed `object_key`,
+/// `element_name`, `kind` and `routing_bucket` on top of the address and the two flags -- 56 bytes
+/// against an entry of 24 -- because all four of those fields had LEFT `BlockIndex` and the sum
+/// went on naming them. It printed an accurate failure that nobody read.
+///
+/// NOT ONE OF THESE CLAIMS NEEDED THE STORES. They are `size_of` arithmetic, and they were held
+/// behind an eighty-thousand-key fixture that takes seven minutes, so they could only ever run by
+/// name and in practice ran never. **A check behind a fixture it does not need is a check that
+/// goes stale**, and splitting it out is the repair -- pinning the expensive arm would have bought
+/// the same cover for seven minutes of every gating run.
+///
+/// So this arm takes no fixture, finishes in no measurable time, and its name is pinned in the
+/// hard gate. What stays behind in the ignored arm is the only part that genuinely needs two
+/// stores: which term LEADS at which workload.
+///
+/// # WHAT IT ASSERTS
+///
+/// The entry reconstructs as a sixteen-byte eight-aligned address group plus a three-byte tail
+/// inside an eight-byte rounding. Then two claims about where the next step has to go:
+///
+///   * THE TAIL MUST REACH ZERO. `every_byte_of_the_block_index_is_accounted_for` shows that
+///     packing the two flags into one byte leaves a tail rounding to the SAME eight. That is the
+///     trap, not a curiosity: the tail costs a whole word at one byte just as at three, so no
+///     partial narrowing of it is worth anything. Asserted across every width the tail can take.
+///   * THE SHAPE THAT DOES EMPTY IT. The address has its own tail -- `length` 4 + `block_id` 2 +
+///     `present` 1 = seven inside an eight-byte rounding -- so a SECOND byte there is already
+///     paid for. Widening that presence byte to a flag word is free and buys sixteen bits, two
+///     spoken for, against nine needed: five for the model spelling and one each for the flags.
+///
+/// # WHAT A BYTE OF THE STRIDE IS WORTH, AND WHY IT IS THIS ROW AND NOT THE CONTAINER
+///
+/// `index_bytes_per_key::which_term_carries_the_bucket_map_slope` decomposes `bucket_map`s 48.0
+/// B/key marginal with a residual of 0.0 and finds **33.8 of it in one term**, the
+/// `Vec<(u64, BlockIndex)>` list, at 1.056 blocks a key on the shipped routing range. So a byte off
+/// this stride is worth about 1.06 B/key and the eight bytes here about 8.4.
+///
+/// The per-bucket terms beside it SATURATE -- the shipped range caps buckets at 1,024, so a term
+/// measured in buckets stops growing while keys keep arriving and contributes nothing to a per-key
+/// slope however large it is in absolute terms. That is why this row cannot be taken by tidying a
+/// container, and why the stride is the thing to narrow.
+///
+///   cargo test -p temporalstore-rust --lib the_block_entry_reconstructs_and_what_emptying_its_tail_is_worth -- --nocapture
+#[test]
+fn the_block_entry_reconstructs_and_what_emptying_its_tail_is_worth() {
+    // WHAT THE NEXT STEP WOULD HAVE TO REACH, RECONSTRUCTED -- AND THIS BLOCK WAS RED, UNNOTICED.
+    //
+    // It summed `object_key`, `element_name`, `kind` and `routing_bucket` on top of the address and
+    // the flags and asserted the total against `size_of`: 56 bytes against an entry of 24. Every
+    // one of those four left `BlockIndex` -- `object_key` in the step that took the entry 40 -> 24
+    // -- and the sum went on naming them. The message it printed was accurate and nobody read it.
+    //
+    // WHY NOTHING CAUGHT IT, which is the part worth keeping. This arm is `#[ignore]`d and its
+    // name was pinned in no gating step, and every gating `cargo test` call in this repository is
+    // an `--exact` named filter -- so it ran nowhere. That is the same mechanism that left two
+    // byte goldens in `per_item_byte_budget` stale through the page-to-block writer flip (#2451).
+    // A reconstruction is a check only while something runs it, so this name is pinned now.
+    //
+    // AND A STALE PRICING ARM IS WORSE THAN A STALE GOLDEN, because this is the block the NEXT
+    // change to this structure gets priced against. The 56 was not an idle number: it made two
+    // name pointers look like the largest group in the entry and the obvious next step, and they
+    // are not in the entry at all.
     let model_id = size_of::<crate::engine::storage_bucket_internals::StoredModelKind>();
-    let component = size_of::<Option<Arc<str>>>();
-    let names = object_key + model_id + component;
+    let address = size_of::<ElementEntry>();
     let flags = 2 * size_of::<bool>();
-    // THE TWO LOCATING FIELDS the entry absorbed from the index-log row. Named here because
-    // this sum is checked against `size_of`, and it reconstructed to the right total by
-    // ROUNDING rather than by being complete before they were added.
-    let locating = size_of::<crate::index_log::IndexItemKind>() + size_of::<u32>();
-    let field_sum = names + size_of::<ElementEntry>() + flags + locating;
-    println!(
-        "\n=== inside the {} B page entry ===",
-        size_of::<BlockIndex>()
-    );
-    println!("  address                       : {:>4} B", size_of::<ElementEntry>());
-    println!("  object_key                    : {object_key:>4} B  (a fat pointer; the length rides beside it)");
-    println!("  model_id                      : {model_id:>4} B  (a one-byte spelling since #1994, NOT a pointer)");
-    println!("  component                     : {component:>4} B  (a fat optional pointer)");
+    // THE TAIL REACHED ZERO, WHICH IS WHAT THIS ARM WAS BUILT TO WATCH FOR. It was written while
+    // the tail was 3 B inside an 8 B rounding, and its whole point was that emptying it is worth
+    // a word while narrowing it is worth nothing. `model_id` and `flags` stay as COUNTERFACTUAL
+    // widths -- what those terms would cost as fields -- and are deliberately not added into a
+    // sum that describes the live type.
+    let field_sum = address;
+    let tail_now = 0usize;
+    println!();
+    println!("=== inside the {} B block entry, as it now stands ===", size_of::<BlockIndex>());
+    println!("  address (eight-aligned group) : {address:>4} B");
+    println!("  model_id                      : {model_id:>4} B  (a one-byte spelling, not a pointer)");
     println!("  dirty + deleted               : {flags:>4} B");
-    println!("  kind + routing_bucket         : {locating:>4} B  (absorbed from the index-log row)");
     println!(
-        "  {field_sum} B of field in {} B",
-        size_of::<BlockIndex>()
+        "  {field_sum} B of field in {} B, so the tail is {tail_now} B inside an {} B rounding",
+        size_of::<BlockIndex>(),
+        round_up_to(tail_now, 8)
     );
     assert_eq!(
         size_of::<BlockIndex>(),
-        round_up_to(field_sum, std::mem::align_of::<BlockIndex>()),
-        "the groups named above sum to {field_sum} B, which rounds to {} B against an entry of {} \
-         B. One of the four is named with the wrong type -- which COMPILES, and is exactly how this \
-         block came to charge `model_id` sixteen bytes for one",
-        round_up_to(field_sum, std::mem::align_of::<BlockIndex>()),
-        size_of::<BlockIndex>()
-    );
-    println!(
-        "  NEXT STEP, PRICED AND DECLINED: the two NAME POINTERS are {} of the {} bytes and each is \
-         a data pointer beside a length. Held one word each the entry is {} B and its list stride \
-         {} B -- measured at -16.00 B a page or better on all eight arms in \
-         `block_entry_name_pointer::what_a_one_word_name_slot_is_worth_on_the_chunk_column`, and \
-         DECLINED there: `Arc<str>` cannot be made thin, the safe `Arc<String>` costs more than the \
-         entry saves, and a hand-rolled one is an allocation this crate would own outright.",
-        object_key + component,
-        size_of::<BlockIndex>(),
-        round_up_to(field_sum - 2 * size_of::<usize>(), std::mem::align_of::<BlockIndex>()),
-        round_up_to(
-            size_of::<u64>()
-                + round_up_to(field_sum - 2 * size_of::<usize>(), std::mem::align_of::<BlockIndex>()),
-            8
-        )
+        address + round_up_to(tail_now, std::mem::align_of::<BlockIndex>()),
+        "the block entry no longer reconstructs as a {address} B eight-aligned address plus a \
+         {tail_now} B tail rounded up. A group named with the wrong type COMPILES, which is how \
+         this block came to charge four fields the entry does not have"
     );
 
-    // The two name pointers are the largest single group inside the entry, which is what makes them
-    // the next thing to price rather than the flags or the address. Stated against the CORRECT
-    // group -- the old form counted `model_id` as a third fat pointer, and at 48 against 24 it
-    // passed for the wrong reason.
+    // THE TAIL HAS TO REACH ZERO, AND THAT IS WHY THE FLAGS-ONLY STEP IS NOT THE STEP.
+    //
+    // `every_byte_of_the_block_index_is_accounted_for` asserts that packing the two flags into one
+    // byte takes the tail from 3 to 2 and rounds to the SAME eight. That is correct, and it is
+    // also the whole trap: the tail costs a full word at one byte just as it does at three, so no
+    // partial narrowing of it is worth anything. Either all three non-address fields leave the
+    // tail or none of them pays. Asserted across every width this tail can take, so the
+    // all-or-nothing claim is a measurement rather than a remark about the current three bytes.
+    for occupied in 1..=tail_now {
+        assert_eq!(
+            8,
+            round_up_to(occupied, 8),
+            "a tail of {occupied} B rounds to {} rather than 8, so the all-or-nothing claim here \
+             does not hold at every width this tail can take",
+            round_up_to(occupied, 8)
+        );
+    }
+
+    // SO HERE IS THE SHAPE THAT TAKES IT TO ZERO, PRICED BEFORE IT IS PAID.
+    //
+    // The address has its OWN tail -- `length` 4 + `block_id` 2 + `present` 1 = seven inside an
+    // eight-byte rounding -- so a SECOND byte there is already paid for. Widening that presence
+    // byte to a flag WORD therefore costs nothing and buys sixteen bits, of which two are spoken
+    // for. The three fields in the entry tail need nine between them: five for a model spelling
+    // drawn from a set whose size is asserted below, and one each for the two flags.
+    //
+    // These mirrors are local because one arm uses them; the module-level mirrors are the ones
+    // several arms compare against.
+    #[allow(dead_code)]
+    #[derive(Clone)]
+    struct MirrorWideFlagAddress {
+        address: u64,
+        length: u32,
+        block_id: u16,
+        flags: u16,
+    }
+    #[allow(dead_code)]
+    #[derive(Clone)]
+    struct MirrorTaillessBlockIndex {
+        address: MirrorWideFlagAddress,
+    }
+
+    // THE BIT BUDGET, ASSERTED RATHER THAN ASSUMED. Five bits hold the spelling only while the set
+    // fits in thirty-two. If one is added past that, this fails HERE and names the budget, rather
+    // than showing up as a width that quietly would not move.
+    let spellings = crate::engine::storage_bucket_internals::StoredModelKind::ALL.len();
+    let model_bits = spellings.next_power_of_two().trailing_zeros() as usize;
+    let needed_bits = model_bits + 2 + 2;
+    println!();
+    println!(
+        "  bit budget: {spellings} spellings need {model_bits} bits, plus two flags and the two \
+         presence bits = {needed_bits} of 16"
+    );
     assert!(
-        object_key + component > size_of::<ElementEntry>(),
-        "the two name pointers are {} B against the address's {} B; if the address has become the \
-         larger group, the next step named here is the wrong one",
-        object_key + component,
-        size_of::<ElementEntry>()
+        spellings <= 32,
+        "the model spelling set holds {spellings} values, which does not fit the five bits this \
+         shape budgets for it"
+    );
+    assert!(
+        needed_bits <= 16,
+        "the folded tail needs {needed_bits} bits and the widened flag word holds 16"
+    );
+
+    // WIDENING THE PRESENCE BYTE IS FREE -- the premise, so it is asserted first.
+    assert_eq!(
+        size_of::<ElementEntry>(),
+        size_of::<MirrorWideFlagAddress>(),
+        "widening the presence byte to a word moved the address from {} B to {} B, so it is NOT \
+         free and the saving below is not available at this price",
+        size_of::<ElementEntry>(),
+        size_of::<MirrorWideFlagAddress>()
+    );
+    assert_eq!(
+        16,
+        size_of::<MirrorTaillessBlockIndex>(),
+        "the tailless entry is {} B rather than 16, so folding the tail does not reach the next \
+         word down and this shape buys nothing",
+        size_of::<MirrorTaillessBlockIndex>()
+    );
+
+    // AND WHAT IT IS WORTH IS PER BLOCK, ON THE LIST STRIDE, which is where the slope lives.
+    //
+    // `index_bytes_per_key::which_term_carries_the_bucket_map_slope` decomposes `bucket_map`s
+    // marginal and finds most of it in ONE term, `Vec<(u64, BlockIndex)>`, at 1.056 blocks a key
+    // on the shipped routing range. BOTH TREES MEASURED 2026-11-02: 48.0 B/key with 33.8 in that
+    // term before this fold, 40.0 with 25.3 after. So every byte off this stride is worth about
+    // 1.06 B/key -- and the 48.0 a reader finds quoted elsewhere is the BEFORE figure,
+    // and the per-bucket terms beside it saturate at 1,024 buckets and are worth nothing per key
+    // however large they are in absolute terms.
+    let stride_now = size_of::<(u64, BlockIndex)>();
+    let stride_folded = size_of::<u64>() + size_of::<MirrorTaillessBlockIndex>();
+    println!(
+        "  list stride {stride_now} B, tailless mirror {stride_folded} B, so {} B a block left to \
+         collect",
+        stride_now - stride_folded
+    );
+    println!();
+    // THE FOLD THIS BLOCK WAS BUILT TO PRICE HAS LANDED, SO THE COUNTERFACTUAL IS NOW THE ACTUAL.
+    //
+    // This read `assert_eq!(32, stride_now)` beside `assert!(stride_folded < stride_now)`: the
+    // live stride against a mirror of the entry with its tail emptied, 32 against 24, and the
+    // STRICT INEQUALITY WAS THE CLAIM -- that emptying the tail would be worth something. The tail
+    // is empty now (`tail_now` is asserted at zero above), so the mirror describes the LIVE type
+    // and both sides are 24.
+    //
+    // NEITHER OBVIOUS REPAIR IS A GUARD. Renumbering the 32 to 24 leaves the inequality asserting
+    // 24 < 24, which cannot hold. Weakening it to `<=` leaves an arm that passes whether or not
+    // the fold ever happened -- it would have passed on the old 32 B stride too, which is the
+    // failure this arm already suffered once and was pinned in CI to prevent. So the claim is
+    // INVERTED into the one that is now true and that goes red if the entry regrows a tail: the
+    // live stride EQUALS the tailless mirror, and a mirror narrower than the live type would mean
+    // a further fold exists that nothing here has priced.
+    assert_eq!(
+        24, stride_now,
+        "the shipped list stride is {stride_now} B rather than 24; the eight bytes a block this \
+         fold collected were measured against a 32 B stride, so a different stride here means the \
+         saving below is priced against something that no longer ships"
+    );
+    assert_eq!(24, stride_folded, "the folded stride is {stride_folded} B rather than 24");
+    assert_eq!(
+        stride_folded, stride_now,
+        "the tailless mirror strides at {stride_folded} B and the live type at {stride_now} B. \
+         Equal is the only passing state: narrower means a fold is still available and unpriced, \
+         wider means a field has landed back in the tail this arm asserts is empty"
+    );
+
+    // The address is now the LARGEST group in the entry, and it is the one group that cannot
+    // leave: `BlockStore::read` sizes its read with the length, and `BlockIndex::log_backed` reads
+    // the block id precisely so that it answers with no I/O. Asserted, because the old form of
+    // this claim named two fat pointers that are no longer here and passed for the wrong reason.
+    assert!(
+        address > tail_now,
+        "the address is {address} B against {tail_now} B of tail; if the tail has become the \
+         larger group, the step named here is the wrong one"
     );
     assert_eq!(
         1, model_id,

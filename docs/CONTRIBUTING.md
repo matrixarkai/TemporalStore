@@ -47,7 +47,7 @@ Rust production surfaces are HTTP/JSON, RESP, tonic/gRPC, Rust SDKs, harnesses,
 and MatrixArk MCP integration. Do not add brpc or thrift to Rust unless the
 project explicitly re-scopes that work.
 
-Rust storage keeps its native page/log format. compatibility is proven by
+Rust storage keeps its native block/log format. compatibility is proven by
 migration/replay and shared logical reads, not byte-for-byte internal layout.
 
 ## Pull Request Checklist
@@ -61,6 +61,9 @@ migration/replay and shared logical reads, not byte-for-byte internal layout.
       committed
 
 ## Generated And Local Files
+
+For the Apache-2.0 contribution terms, see the
+[repository contribution guide](https://github.com/matrixarkai/TemporalStore/blob/main/CONTRIBUTING.md#license).
 
 Do not commit `target/`, `build-ubuntu22/`, `output/`, `target-rust-bench/`,
 `.local/`, local benchmark reports, credentials, or third-party dependency

@@ -64,6 +64,59 @@ published key, change its value, or add a `legacy_alias` field as a side effect
 of renaming an internal field. New implementation symbols should use block,
 slab, or bucket according to the object they describe.
 
+## What the wire carries now
+
+The slab wire names were flipped to the canonical spelling once the test that governs
+every such decision could be applied to the files that matter. That test is a count:
+a name the committed corpora carry is part of what older builds emitted, so it stays.
+
+**Six of the nine `compat/*.json` files are referenced by no test, harness or
+workflow.** Counting all nine made every retired slab name look pinned; counting the
+three anything reads shows them at zero. The flipped names are `zone_id`, `band`,
+`band_id`, `bands` and `storage_zone_samples`, each now emitted under the field's own
+canonical name with every retired spelling kept as an accepted alias.
+
+Three emitted names did NOT move:
+
+| emitted name | why it stays |
+|---|---|
+| `stale_page_tombstones` | 8 occurrences in the live corpora |
+| `block_segment_id` | 1 occurrence in the live corpora |
+| `zones`, on the index-log meta item | an asserted byte-identity invariant — below |
+
+A serde `rename` replaces the accepted name rather than adding to it, so every reader
+was widened and shipped before any writer moved. That ordering is not a courtesy; it is
+the only order in which a flip is available at all.
+
+### The index-log meta item keeps `zones`, and a test is why
+
+`MetaItem.slabs` was the last site considered and the only one refused, and the reason is
+not the one I expected to give.
+
+The reason I expected to give was its silence: the field carries `#[serde(default)]`, so a
+binary without the widened reader finds no `zones` key and loads an EMPTY slab catalog
+during an index-log replay, which is recovery, with no error anywhere. That argument was
+going to be answered by dating it — every binary carrying the widened reader reads a
+flipped item correctly, and the rest pre-date the first release.
+
+The better evidence is in a test:
+`meta_item_without_zones_serializes_byte_identically_to_pre_fold` asserts that an anchor
+whose slab list is empty serializes with `zones` present as an empty array, and states why
+— **a row is read by position, so a field that vanishes when it is empty moves every field
+behind it.** Byte-identity with a pre-fold anchor is an invariant somebody wrote down and
+asserted; a premise about which binaries exist is one I derived. The assertion outranks it,
+so the field keeps its emitted name.
+
+What this site DID gain is reader width: it now also accepts `extents` and `bands`
+alongside `slabs` and `zones`, which is strictly additive and costs the invariant nothing.
+
+A stamp is not an alternative here, and that was checked rather than assumed:
+`INDEX_LOG_RECORD_VERSION` is written into every record and compared nowhere, so bumping it
+buys nothing on this path. For contrast, the shard index's own stamp does work in both
+directions on the default codec — the container writes a version ahead of the payload and
+the decode refuses on inequality, so a future stamp is refused too. The one-sided `<`
+comparison that gets quoted is a second guard, for bare-JSON images.
+
 ## Remaining page spellings
 
 The remaining spellings have specific compatibility or integration roles:
@@ -75,6 +128,37 @@ The remaining spellings have specific compatibility or integration roles:
   `invalidate_page_segment` API calls. Their names belong to that dependency.
 - MatrixObject's `page_size` setting, which describes its actual page tier.
 - Compatibility test names and accepted stored field strings.
+
+### In markdown
+
+The repository's markdown carries `block`. Eight occurrences remain OUTSIDE this
+file, and each either has a named reader or would state something false if it
+moved:
+
+- `--mode corrupt-page`, in the scale-validation notes. The value is matched in
+  `storage_crash_harness.rs`, so renaming it would document a command that does
+  not exist.
+- `unreadable-page`, in the fault runbook. A readiness blocker string, also
+  carried by `docs/ops/temporalstore-alerts.yml`.
+- `Page-backed State`, in the feature table. A feature name, spelled as an
+  identifier in the compatibility corpora.
+- `page-cache`, in the ingestion performance notes. The term covers both the
+  operating system's page cache and this engine's own cache, and that line does
+  not say which it means.
+- `{"page": 1, "chunk": 3}` and `#page=1`, in the secondary-index mechanism. A
+  document locator field and a URL fragment, both naming a PDF's pages.
+- `headings/pages/paragraphs`, in the context deep dive. A document's pages in
+  the extraction pipeline, which is not this tier.
+- the metric-name regular expression in the Prometheus sanity queries, where
+  `page` selects metrics by name.
+
+This file is not in that count, and deliberately: it names the retired spellings
+in order to record them, so it carries more of them than anything else in the
+repository and a count that included it could not be stated here at all.
+
+A web page is neither this tier nor a block. Where markdown described one, the
+sentence was reworded to say what the thing is -- a document, a guide, a URL --
+rather than renamed into something untrue.
 
 These are not permission to introduce page-named TemporalStore implementation
 types. Preserve their behavior when updating callers or dependency versions.

@@ -8,23 +8,23 @@
 //! Read the rest of this header as the 226.35 B/object state it was written against. It is
 //! **176.35 B/object** now, measured on the same corpus and the same range, and the step is
 //! EXACTLY the 50.0 B/object this module predicted for two of its own terms -- `entry/object_key`
-//! at 30.0 and `entry/model_id` at 20.0. A page entry no longer restates the `object_key` and
+//! at 30.0 and `entry/model_id` at 20.0. A block entry no longer restates the `object_key` and
 //! `model_id` that the composite key it is filed under already spells; the decoder parses the key
 //! (`index_log::block_ref_key_parts`), which is the load-path change named below as the whole cost
 //! of taking that direction, and `SHARD_INDEX_FORMAT_VERSION` moved 26 -> 27.
 //!
-//! THE PER-PAGE CLASS CARRIES THE WHOLE OF THE STEP: 177.015 -> 127.015 B/object, with per-bucket
+//! THE PER-BLOCK CLASS CARRIES THE WHOLE OF THE STEP: 177.015 -> 127.015 B/object, with per-bucket
 //! at 49.331 and per-shard at 0.004 unmoved. Four things in this module changed with it, each
 //! named where it is:
 //!
 //!   * `entry/object_key` and `entry/model_id` are GONE from `TERMS`, and an entry that writes
 //!     either lands in the `no-unclassified` panic.
-//!   * `page/map_key/kind` and `page/map_key/object_key` are `Identity` rather than `Redundancy`:
+//!   * `block/map_key/kind` and `block/map_key/object_key` are `Identity` rather than `Redundancy`:
 //!     the key is the only copy, and there is no reconstructor left to name.
 //!   * `key-restates-the-entry` is retired and `address-restates-the-key` stands in its place --
 //!     the surviving duplication runs the other way.
 //!   * `the_page_keys_characters_are_not_read_back_by_the_decoder` is
-//!     `the_block_keys_characters_are_read_back_by_the_decoder_now`: a handle-keyed page index is
+//!     `the_block_keys_characters_are_read_back_by_the_decoder_now`: a handle-keyed block index is
 //!     REFUSED where it used to decode byte-identically.
 //!
 //! AND THE THIRD FIELD DID NOT GO. `address` is still written twice and will stay: its five VALUES
@@ -65,7 +65,7 @@
 //! 51 terms are DECLARED; the 51st is `node/tombstone_elements`, the one key the encoder writes
 //! only for a bucket that has had a removal, and its absence from this fixture is asserted rather
 //! than tolerated. Nine of the 51 are redundancy, each with a named reconstructor and each
-//! reconstruction asserted on every page or bucket of the corpus:
+//! reconstruction asserted on every block or bucket of the corpus:
 //!
 //! ```text
 //!     payload      407,144 B     50.893 B/object    22.48%
@@ -84,7 +84,7 @@
 //! THE WHOLE OF IT IS THREE SCALES AND NOT TWO:
 //!
 //! ```text
-//!     per-page      1,416,120 B    177.015 B/object    78.20%    linear in the store
+//!     per-block      1,416,120 B    177.015 B/object    78.20%    linear in the store
 //!     per-bucket      394,644 B     49.331 B/object    21.79%    212.38 -> 49.33 as buckets saturate
 //!     per-shard            29 B      0.004 B/object     0.00%    two field names and three braces
 //! ```
@@ -96,13 +96,13 @@
 //!
 //! AND THE CLASS OF EVERY TERM IS MEASURED, NEVER READ OFF ITS NAME. `slot_index/bucket_map` is
 //! bucket-keyed and holds one entry per BUCKET; the `block_index` inside each of those holds one
-//! entry per PAGE, 7.81 of them per bucket on this range -- so a name-based reading of the
+//! entry per BLOCK, 7.81 of them per bucket on this range -- so a name-based reading of the
 //! structure under `bucket_map` is wrong by that factor. Every term declares a scale and the sweep
 //! asserts it against the measured instance count at three store sizes: all 50 held, exactly.
 //!
-//! EVERY PER-PAGE FACT IS WRITTEN TWICE, AND THE TWO COPIES ARE NOT THE SAME PRICE. A page's
+//! EVERY PER-BLOCK FACT IS WRITTEN TWICE, AND THE TWO COPIES ARE NOT THE SAME PRICE. A block's
 //! object, kind and address are written once inside its composite map key --
-//! `{kind}:{object_key}:{component}:{slab}:{offset}:{length}:{block_id}:{generation}` -- and once
+//! `{kind}:{object_key}:{element_name}:{slab}:{offset}:{length}:{block_id}:{generation}` -- and once
 //! as the `object_key`, `model_id` and `address` fields of the entry filed under it:
 //!
 //! ```text
@@ -120,27 +120,27 @@
 //! THE RECONSTRUCTION IS ASSERTED, NOT ARGUED. The key is rebuilt from the entry's OWN WRITTEN
 //! BYTES -- the address decoded back through its production `Deserialize`, the string re-formatted
 //! by this module rather than by `block_index_written_key`, which would have compared one renderer
-//! with itself -- and matched character for character on all 8,000 pages. `node/routing_slot` is
+//! with itself -- and matched character for character on all 8,000 blocks. `node/routing_slot` is
 //! rebuilt from the map key its bucket is filed under, on all 1,024.
 //!
-//! AND THE KEY'S CHARACTERS ARE NOT READ BACK. The decoder takes the page index as a
+//! AND THE KEY'S CHARACTERS ARE NOT READ BACK. The decoder takes the block index as a
 //! `BTreeMap<String, StoredBlockEntry>` and consumes it with `into_values()`, so what the map key
 //! spells reaches nothing. Measured rather than read off the source: every page key in a 2,000-key
 //! index is replaced by the decimal of its handle, fed to the production decoder, and re-encoded --
 //! and the `slot_index` that comes back is byte-identical to the undoctored one's, with the
 //! instrument proved able to fire by a one-character change to one entry's `object_key`.
 //!
-//! AND THE LARGEST PER-BUCKET TERM RESTATES THE PAGES BESIDE IT. `node/object_index` is 22.603
+//! AND THE LARGEST PER-BUCKET TERM RESTATES THE BLOCKS BESIDE IT. `node/object_index` is 22.603
 //! B/object, second only to the entry's `object_key`, and it holds the ids of the objects a bucket
 //! carries. Those ids are a pure function of the shard, the kind and the object key -- all three of
-//! which the page entries in the SAME BUCKET write -- so on all 1,024 buckets the written
-//! `object_index` is EXACTLY the set derivable from its own pages. Derived here rather than through
+//! which the block entries in the SAME BUCKET write -- so on all 1,024 buckets the written
+//! `object_index` is EXACTLY the set derivable from its own blocks. Derived here rather than through
 //! `engine::hashing::stable_block_object_id`, which bumps two process-wide atomics per call in a
 //! test build that other arms read and reset: a probe calling it 8,000 times would move a counter
 //! it is not measuring.
 //!
-//! AND TWO SLOTS ARE WRITTEN FOR NOTHING ON EVERY PAGE. The composite's component slot is empty on
-//! all 8,000 pages -- `block_index_written_key` passes a literal `None` -- so one of its seven
+//! AND TWO SLOTS ARE WRITTEN FOR NOTHING ON EVERY BLOCK. The composite's element name slot is empty on
+//! all 8,000 blocks -- `block_index_written_key` passes a literal `None` -- so one of its seven
 //! separators delimits a hole. And a stored address writes `oi` as null on all 8,000, because
 //! `impl From<ElementEntry> for BlockAddressWire` fills it from a literal `None` too -- the type it
 //! converts from has no such field to read: 9.000 B/object of JSON for a slot the only conversion
@@ -154,8 +154,8 @@
 //!
 //! ```text
 //!     removal                          stream B/obj     container B/obj (padded -> scattered)
-//!     page key -> the handle                 19.6           -5.14 to -6.77      COSTS
-//!     page key -> drop the empty slot         1.0           +0.12 to -0.71      noise
+//!     block key -> the handle                 19.6           -5.14 to -6.77      COSTS
+//!     block key -> drop the empty slot         1.0           +0.12 to -0.71      noise
 //!     address -> drop the nil `oi`           10.0           +0.06 to +0.29      ~free
 //!     entry -> drop `object_key`             30.0           +2.34 to +2.96
 //!     entry -> drop `model_id`               20.0           +0.26 to +0.37
@@ -165,7 +165,7 @@
 //!
 //! THE COMPOSITE KEY IS ALREADY FREE WHERE IT IS PAID. It is the most duplicated structure in the
 //! index and also the most COMPRESSIBLE one -- sorted, sharing long prefixes, mostly repeating
-//! decimal runs -- so replacing it with the hash the live map already keys the page by removes 19.6
+//! decimal runs -- so replacing it with the hash the live map already keys the block by removes 19.6
 //! B/object of stream and lands a container 5.1 to 6.8 B/object LARGER, on all four points. A
 //! removal whose stream saving is real and whose artefact saving is negative is a measured
 //! negative, and it is the one a reader of the 41 B/object figure would have reached for first.
@@ -184,7 +184,7 @@
 //! decomposition can be wrong in every term and still sum to the whole when its last term is
 //! "everything else", because the remainder absorbs the error -- so there is no such term, and two
 //! independent sum identities are asserted: the whole of `slot_index` against the sum of all terms,
-//! and the page-level subtree against the sum of the page-level terms alone. The second is what
+//! and the block-level subtree against the sum of the block-level terms alone. The second is what
 //! would catch a term charged at the wrong level, which is the error the 7.81x name would invite.
 //!
 //! Every term is asserted NON-ZERO except the one that is structurally empty, which is asserted
@@ -276,7 +276,7 @@ fn key_text(ordinal: usize, width: usize, shape: KeyShape) -> String {
 /// the amortisation the shipped range exists for happens, so it is named.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 enum Scale {
-    /// One instance per stored page. The page count is asserted against the object count.
+    /// One instance per stored block. The block count is asserted against the object count.
     PerBlock,
     /// One instance per resident bucket.
     PerBucket,
@@ -287,7 +287,7 @@ enum Scale {
 impl Scale {
     fn label(self) -> &'static str {
         match self {
-            Scale::PerBlock => "per-page",
+            Scale::PerBlock => "per-block",
             Scale::PerBucket => "per-bucket",
             Scale::PerShard => "per-shard",
         }
@@ -305,7 +305,7 @@ enum Nature {
     /// Structure: punctuation, and the JSON field names a named encoding spends on every entry.
     Envelope,
     /// Reconstructible, character for character, from another term of the same index. Every term
-    /// in this class has its reconstruction asserted on every page or bucket of the corpus.
+    /// in this class has its reconstruction asserted on every block or bucket of the corpus.
     Redundancy,
 }
 
@@ -332,6 +332,18 @@ const TERMS: &[(&str, Scale, Nature, &str)] = &[
     ("slot_index/field_name", Scale::PerShard, Nature::Envelope, ""),
     ("slot_index/open_brace", Scale::PerShard, Nature::Envelope, ""),
     ("bucket_map/field_name", Scale::PerShard, Nature::Envelope, ""),
+    // `objects` IS THE SECOND KEY OF THE CORE INDEX, and it is charged as ONE subtree rather than
+    // decomposed. This walk is a decomposition of the BLOCK index -- what a bucket, a node and an
+    // entry each spend -- and the object rows are a different structure with its own arms
+    // (`ObjectSlotWire`'s record and element array). Charging the subtree whole keeps the part-sum
+    // clause honest without this test growing a second decomposition it would then have to keep
+    // current; `one_record_per_object` is where the row's own bytes are accounted.
+    ("objects/field_name", Scale::PerShard, Nature::Envelope, ""),
+    ("objects/field_tail", Scale::PerShard, Nature::Envelope, ""),
+    ("objects/subtree", Scale::PerShard, Nature::Payload, ""),
+    ("container_maps/field_name", Scale::PerShard, Nature::Envelope, ""),
+    ("container_maps/field_tail", Scale::PerShard, Nature::Envelope, ""),
+    ("container_maps/subtree", Scale::PerShard, Nature::Payload, ""),
     ("bucket_map/field_tail", Scale::PerShard, Nature::Envelope, ""),
     ("bucket_map/open_brace", Scale::PerShard, Nature::Envelope, ""),
     // ---- per-bucket: the map entry, the node envelope and the node's own eleven fields ----
@@ -358,63 +370,63 @@ const TERMS: &[(&str, Scale, Nature, &str)] = &[
         "node/object_index",
         Scale::PerBucket,
         Nature::Redundancy,
-        "the stable object id of each page entry in the same bucket, from its kind and object key",
+        "the stable object id of each block entry in the same bucket, from its kind and object key",
     ),
     ("node/deleted_object_index", Scale::PerBucket, Nature::Identity, ""),
     ("node/tombstone_elements", Scale::PerBucket, Nature::Payload, ""),
     ("node/page_index/field_name", Scale::PerBucket, Nature::Envelope, ""),
-    ("page_index/open_brace", Scale::PerBucket, Nature::Envelope, ""),
-    // ---- per-page: the composite map key, split into the eight slots it composes ----
-    ("page/map_key_quotes", Scale::PerBlock, Nature::Envelope, ""),
+    ("block_index/open_brace", Scale::PerBucket, Nature::Envelope, ""),
+    // ---- per-block: the composite map key, split into the eight slots it composes ----
+    ("block/map_key_quotes", Scale::PerBlock, Nature::Envelope, ""),
     // AND THESE TWO STOPPED BEING REDUNDANCY, WHICH IS THE WHOLE OF WHAT THIS MODULE'S HEADLINE
     // PROPOSAL BOUGHT. They were classed `Redundancy` with the entry's own fields named as their
     // reconstructor, because the entry wrote both again. It does not: the decoder parses them out
     // of this key now (`index_log::block_ref_key_parts`), so the key is the ONLY copy and the only
     // copy of a fact a reader needs is `Identity`. A term is only `Redundancy` where a
     // reconstructor is NAMED, and there is nothing left to name.
-    ("page/map_key/kind", Scale::PerBlock, Nature::Identity, ""),
-    ("page/map_key/object_key", Scale::PerBlock, Nature::Identity, ""),
+    ("block/map_key/kind", Scale::PerBlock, Nature::Identity, ""),
+    ("block/map_key/object_key", Scale::PerBlock, Nature::Identity, ""),
     (
-        "page/map_key/component_slot",
+        "block/map_key/element_name_slot",
         Scale::PerBlock,
         Nature::Envelope,
         "",
     ),
     (
-        "page/map_key/block_slab_id",
+        "block/map_key/block_slab_id",
         Scale::PerBlock,
         Nature::Redundancy,
         "the entry's own `address.a` word, high half",
     ),
     (
-        "page/map_key/offset",
+        "block/map_key/offset",
         Scale::PerBlock,
         Nature::Redundancy,
         "the entry's own `address.a` word, low half",
     ),
     (
-        "page/map_key/length",
+        "block/map_key/length",
         Scale::PerBlock,
         Nature::Redundancy,
         "the entry's own `address.l` slot",
     ),
     (
-        "page/map_key/block_id",
+        "block/map_key/block_id",
         Scale::PerBlock,
         Nature::Redundancy,
         "the entry's own `address.pi` slot",
     ),
     (
-        "page/map_key/generation",
+        "block/map_key/generation",
         Scale::PerBlock,
         Nature::Redundancy,
         "the entry's own `address.g` slot",
     ),
-    ("page/map_key/separators", Scale::PerBlock, Nature::Envelope, ""),
-    ("page/map_key/empty_slot_separator", Scale::PerBlock, Nature::Envelope, ""),
-    ("page/map_key_colon", Scale::PerBlock, Nature::Envelope, ""),
-    ("page/map_entry_tail", Scale::PerBlock, Nature::Envelope, ""),
-    // ---- per-page: the entry the key is filed against ----
+    ("block/map_key/separators", Scale::PerBlock, Nature::Envelope, ""),
+    ("block/map_key/empty_slot_separator", Scale::PerBlock, Nature::Envelope, ""),
+    ("block/map_key_colon", Scale::PerBlock, Nature::Envelope, ""),
+    ("block/map_entry_tail", Scale::PerBlock, Nature::Envelope, ""),
+    // ---- per-block: the entry the key is filed against ----
     ("entry/open_brace", Scale::PerBlock, Nature::Envelope, ""),
     ("entry/field_tails", Scale::PerBlock, Nature::Envelope, ""),
     // `entry/object_key` AND `entry/model_id` ARE GONE FROM THIS TABLE BECAUSE THEY ARE GONE FROM
@@ -436,7 +448,7 @@ const TERMS: &[(&str, Scale, Nature, &str)] = &[
 ];
 
 /// The one term that is structurally empty and is asserted EXACTLY zero rather than non-zero.
-const STRUCTURALLY_EMPTY: &str = "page/map_key/component_slot";
+const STRUCTURALLY_EMPTY: &str = "block/map_key/element_name_slot";
 
 /// The declared scale and nature of a label, or a panic naming the label.
 fn declared(label: &str) -> (Scale, Nature, &'static str) {
@@ -521,22 +533,22 @@ impl Tally {
     }
 }
 
-/// EVERY TERM THE PAGE ENTRY'S COMPOSITE MAP KEY IS MADE OF, and nothing else.
+/// EVERY TERM THE BLOCK ENTRY'S COMPOSITE MAP KEY IS MADE OF, and nothing else.
 ///
-/// Named as a list rather than matched by a prefix so that a term added under `page/` later has to
+/// Named as a list rather than matched by a prefix so that a term added under `block/` later has to
 /// be put in or left out ON PURPOSE. [`Tally::sum_of`] refuses a member that was not charged.
 const BLOCK_KEY_TERMS: &[&str] = &[
-    "page/map_key_quotes",
-    "page/map_key/kind",
-    "page/map_key/object_key",
-    "page/map_key/component_slot",
-    "page/map_key/block_slab_id",
-    "page/map_key/offset",
-    "page/map_key/length",
-    "page/map_key/block_id",
-    "page/map_key/generation",
-    "page/map_key/separators",
-    "page/map_key/empty_slot_separator",
+    "block/map_key_quotes",
+    "block/map_key/kind",
+    "block/map_key/object_key",
+    "block/map_key/element_name_slot",
+    "block/map_key/block_slab_id",
+    "block/map_key/offset",
+    "block/map_key/length",
+    "block/map_key/block_id",
+    "block/map_key/generation",
+    "block/map_key/separators",
+    "block/map_key/empty_slot_separator",
 ];
 
 /// THE ENTRY FIELDS WHOSE VALUES THE COMPOSITE KEY RESTATES, envelope included -- because removing
@@ -561,11 +573,11 @@ const ENTRY_RESTATED_TERMS: &[&str] = &[
 
 /// The five address values as the composite key renders them: decimals and nothing else.
 const KEY_ADDRESS_TERMS: &[&str] = &[
-    "page/map_key/block_slab_id",
-    "page/map_key/offset",
-    "page/map_key/length",
-    "page/map_key/block_id",
-    "page/map_key/generation",
+    "block/map_key/block_slab_id",
+    "block/map_key/offset",
+    "block/map_key/length",
+    "block/map_key/block_id",
+    "block/map_key/generation",
 ];
 
 /// The same five values as the named `address` object beside the key writes them.
@@ -593,11 +605,11 @@ fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
 /// THE STABLE OBJECT ID FOR A SHARD, A KIND AND A KEY -- WRITTEN OUT HERE, AND NOT FOR STYLE.
 ///
 /// `engine::hashing::stable_block_object_id` bumps two PROCESS-WIDE atomics on every call in a test
-/// build, and other arms in this suite reset and read them. A probe that called it once per page
+/// build, and other arms in this suite reset and read them. A probe that called it once per block
 /// over an 8,000-object corpus would move a counter it is not measuring, in a binary that runs its
 /// tests in one process -- a measurement perturbing the suite it is meant to be measured in.
 ///
-/// AND IT IS ALSO THE HONEST FORM OF THE CLAIM. What is being shown is that the WRITTEN page
+/// AND IT IS ALSO THE HONEST FORM OF THE CLAIM. What is being shown is that the WRITTEN block
 /// entries carry enough to rebuild the written `object_index`; an independent implementation over
 /// their bytes is what shows that, where calling the engine's own would be the engine agreeing with
 /// itself. The cost is that this is a GOLDEN: a change to the derivation breaks it, which is the
@@ -638,8 +650,12 @@ struct Reading {
     json_len: usize,
     msgpack_len: usize,
     container_len: usize,
-    /// Every page's written map key paired with the handle the live map files it under, joined on
-    /// the renderer the encoder itself uses. Used to price a handle-keyed page index; NOT used for
+    /// The shipped msgpack payload framed again at zstd-3, the level the codec-1 counterfactual is
+    /// taken at. The shipped container is written at a lower level, so the two container arms
+    /// differ by the level as well as by the format unless they are compared on this figure.
+    container_at_counterfactual_level_len: usize,
+    /// Every block's written map key paired with the handle the live map files it under, joined on
+    /// the renderer the encoder itself uses. Used to price a handle-keyed block index; NOT used for
     /// the reconstruction claim, which goes the other way, from the entry's written bytes.
     handles_by_written_key: BTreeMap<String, u64>,
 }
@@ -680,76 +696,84 @@ fn reading_on(keys: usize, width: usize, shape: KeyShape, end_routing_bucket: u3
         assert!(response.status.ok, "the seed must ack at {ordinal}: {response:?}");
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("shard is loaded");
-    assert_eq!(
-        keys,
-        shard.strings().len(),
-        "[CLAUSE seed-landed] the fixture acked {keys} string object(s) and the index holds {}, so \
-         the denominator every figure below is taken against is not the corpus",
-        shard.strings().len()
-    );
+    engine.shards.with_state(SHARD, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+        assert_eq!(
+            keys,
+            shard.strings().len(),
+            "[CLAUSE seed-landed] the fixture acked {keys} string object(s) and the index holds {}, so \
+             the denominator every figure below is taken against is not the corpus",
+            shard.strings().len()
+        );
 
-    let buckets = shard.bucket_index.bucket_map.len();
-    let blocks: usize = shard
-        .bucket_index
-        .bucket_map
-        .values()
-        .map(|node| node.block_index.len())
-        .sum();
+        let buckets = shard.bucket_index.bucket_map.len();
+        let blocks: usize = shard
+            .bucket_index
+            .bucket_map
+            .values()
+            .map(|node| node.block_index.len())
+            .sum();
 
-    // THE JOIN FROM A WRITTEN KEY TO THE HANDLE THE LIVE MAP FILES THE PAGE UNDER.
-    //
-    // Built through the encoder's own renderer, which is legitimate HERE and nowhere else in this
-    // module: this is bookkeeping for a counterfactual, not the redundancy claim. The claim is
-    // taken in the other direction -- the key rebuilt from the entry's WRITTEN BYTES -- because a
-    // comparison against `block_index_written_key` would be a renderer compared with itself.
-    let identity_keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-        &shard.bucket_index.object_block_lookup,
-    );
-    let mut handles_by_written_key = BTreeMap::new();
-    for node in shard.bucket_index.bucket_map.values() {
-        let identities = crate::engine::state::block_identities_in(node, &identity_keys);
-        for (handle, block) in node.block_index.iter() {
-            let object_key = identities.get(handle).unwrap_or_else(|| {
-                panic!(
-                    "[CLAUSE join-total] the page at handle {handle} in bucket {} has no identity \
-                     beside it, so no counterfactual over page keys can be priced",
-                    node.routing_bucket
-                )
-            });
-            let written = crate::engine::state::block_index_written_key(object_key, block);
-            assert!(
-                handles_by_written_key.insert(written.clone(), *handle).is_none(),
-                "[CLAUSE join-total] two pages render the written key `{written}`, so a key is not \
-                 a page's name and the join below is not one-to-one"
-            );
+        // THE JOIN FROM A WRITTEN KEY TO THE HANDLE THE LIVE MAP FILES THE BLOCK UNDER.
+        //
+        // Built through the encoder's own renderer, which is legitimate HERE and nowhere else in this
+        // module: this is bookkeeping for a counterfactual, not the redundancy claim. The claim is
+        // taken in the other direction -- the key rebuilt from the entry's WRITTEN BYTES -- because a
+        // comparison against `block_index_written_key` would be a renderer compared with itself.
+        let identity_keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+        let mut handles_by_written_key = BTreeMap::new();
+        for node in shard.bucket_index.bucket_map.values() {
+            let identities = crate::engine::state::block_identities_in(node, &identity_keys);
+            for (handle, block) in node.block_index.iter() {
+                let object_key = identities.get(handle).unwrap_or_else(|| {
+                    panic!(
+                        "[CLAUSE join-total] the block at handle {handle} in bucket {} has no identity \
+                         beside it, so no counterfactual over block keys can be priced",
+                        node.routing_bucket
+                    )
+                });
+                let written = crate::engine::state::block_index_written_key(object_key, block);
+                assert!(
+                    handles_by_written_key.insert(written.clone(), *handle).is_none(),
+                    "[CLAUSE join-total] two blocks render the written key `{written}`, so a key is not \
+                     a block's name and the join below is not one-to-one"
+                );
+            }
         }
-    }
-    assert_eq!(
-        handles_by_written_key.len(),
-        blocks,
-        "[CLAUSE join-total] the join names {} page(s) against {blocks} resident",
-        handles_by_written_key.len()
-    );
+        assert_eq!(
+            handles_by_written_key.len(),
+            blocks,
+            "[CLAUSE join-total] the join names {} block(s) against {blocks} resident",
+            handles_by_written_key.len()
+        );
 
-    let container = crate::engine::encode_index_bytes(shard);
-    let msgpack = msgpack_payload_of(&container);
-    let json = serde_json::to_vec(shard).expect("the index must serialize as JSON");
-    let value = serde_json::to_value(shard).expect("the index must serialize as a value");
+        let container = crate::engine::encode_index_bytes(shard);
+        let msgpack = msgpack_payload_of(&container);
+        let frame_start = container
+            .windows(4)
+            .position(|window| window == [0x28, 0xb5, 0x2f, 0xfd])
+            .expect("the container must hold a zstd frame");
+        let container_at_counterfactual_level_len = frame_start
+            + zstd::stream::encode_all(msgpack.as_slice(), COUNTERFACTUAL_ZSTD_LEVEL)
+                .expect("the payload compresses")
+                .len();
+        let json = serde_json::to_vec(shard).expect("the index must serialize as JSON");
+        let value = serde_json::to_value(shard).expect("the index must serialize as a value");
 
-    Reading {
-        objects: keys,
-        blocks,
-        buckets,
-        width,
-        shape,
-        value,
-        json_len: json.len(),
-        msgpack_len: msgpack.len(),
-        container_len: container.len(),
-        handles_by_written_key,
-    }
+        Reading {
+            objects: keys,
+            blocks,
+            buckets,
+            width,
+            shape,
+            value,
+            json_len: json.len(),
+            msgpack_len: msgpack.len(),
+            container_len: container.len(),
+            container_at_counterfactual_level_len,
+            handles_by_written_key,
+        }
+    })
 }
 
 /// The pre-compression payload the default codec writes, pulled back out of the container.
@@ -786,11 +810,11 @@ impl Reading {
 // THE WALK
 // =================================================================================================
 
-/// The eight slots a page's written key composes, in the order the composite writes them.
+/// The eight slots a block's written key composes, in the order the composite writes them.
 struct KeySlots {
     kind: String,
     object_key: String,
-    component: String,
+    element_name: String,
     block_slab_id: String,
     offset: String,
     length: String,
@@ -798,7 +822,7 @@ struct KeySlots {
     generation: String,
 }
 
-/// Split a written page key into its eight slots, and REFUSE a key the split does not recompose.
+/// Split a written block key into its eight slots, and REFUSE a key the split does not recompose.
 ///
 /// The five numbers are taken from the right, because an object key may contain a colon while a
 /// rendered `u64` may not. The recomposition is asserted rather than assumed: a split that does
@@ -814,16 +838,16 @@ fn split_written_key(key: &str) -> KeySlots {
     let mut from_left = head.splitn(2, ':');
     let kind = from_left.next().unwrap_or_default().to_string();
     let rest = from_left.next().unwrap_or_default();
-    // The component slot is the LAST colon-separated run of the head's tail, and the object key is
+    // The element name slot is the LAST colon-separated run of the head's tail, and the object key is
     // everything before it -- so an object key holding a colon stays in one slot.
-    let (object_key, component) = match rest.rfind(':') {
+    let (object_key, element_name) = match rest.rfind(':') {
         Some(at) => (rest[..at].to_string(), rest[at + 1..].to_string()),
         None => (rest.to_string(), String::new()),
     };
     let slots = KeySlots {
         kind,
         object_key,
-        component,
+        element_name,
         block_slab_id,
         offset,
         length,
@@ -834,7 +858,7 @@ fn split_written_key(key: &str) -> KeySlots {
         "{}:{}:{}:{}:{}:{}:{}:{}",
         slots.kind,
         slots.object_key,
-        slots.component,
+        slots.element_name,
         slots.block_slab_id,
         slots.offset,
         slots.length,
@@ -843,7 +867,7 @@ fn split_written_key(key: &str) -> KeySlots {
     );
     assert_eq!(
         recomposed, key,
-        "[CLAUSE key-split-recomposes] the eight-slot split of a written page key does not rebuild \
+        "[CLAUSE key-split-recomposes] the eight-slot split of a written block key does not rebuild \
          it, so every per-slot figure taken from it is a guess"
     );
     slots
@@ -872,6 +896,9 @@ fn node_field_label(name: &str) -> &'static str {
     }
 }
 
+/// The four container maps the core index writes beside `objects`.
+const CONTAINER_MAPS: [&str; 4] = ["hashes", "sets", "zsets", "lists"];
+
 /// An address slot that is not one of the five the wire declares is a PANIC naming it.
 fn address_field_label(name: &str) -> &'static str {
     match name {
@@ -889,22 +916,22 @@ fn address_field_label(name: &str) -> &'static str {
 
 /// THE WHOLE OF `slot_index`, CHARGED TERM BY TERM, WITH THREE SUM IDENTITIES ASSERTED.
 ///
-/// Returns the tally, the page-level subtotal measured independently, and the reconstruction count.
+/// Returns the tally, the block-level subtotal measured independently, and the reconstruction count.
 struct Walked {
     tally: Tally,
     /// The bytes of every `block_index` VALUE, summed over buckets and measured directly off the
     /// JSON rather than from the tally. The second, independent identity: a term charged at the
-    /// bucket level that belongs at the page level balances the whole and breaks this.
+    /// bucket level that belongs at the block level balances the whole and breaks this.
     block_subtree_bytes: usize,
-    /// Pages whose written key was rebuilt from the entry's own written bytes, character for
+    /// Blocks whose written key was rebuilt from the entry's own written bytes, character for
     /// character.
     keys_reconstructed: usize,
     /// Buckets whose `routing_slot` field was rebuilt from the map key it is filed under.
     slots_reconstructed: usize,
     /// Buckets whose written `object_index` is exactly the set of ids derivable from the kinds and
-    /// object keys of the page entries written in that same bucket.
+    /// object keys of the block entries written in that same bucket.
     buckets_whose_object_index_is_derivable: usize,
-    /// Pages whose stored address writes its `oi` slot as JSON null.
+    /// Blocks whose stored address writes its `oi` slot as JSON null.
     ///
     /// `impl From<ElementEntry> for BlockAddressWire` fills `object_id` with a LITERAL `None` --
     /// the type it converts from has no such field to read -- so this is a property of the writer
@@ -925,19 +952,43 @@ fn walk(reading: &Reading) -> Walked {
 
     let core = slot_index.as_object().expect("the core index writes an object");
     for name in core.keys() {
-        assert_eq!(
-            name, "bucket_map",
+        assert!(
+            name == "bucket_map"
+                || name == "objects"
+                || CONTAINER_MAPS.contains(&name.as_str()),
             "[CLAUSE no-unclassified] the core index writes the key `{name}`, which this \
              decomposition does not name"
         );
     }
+    let container_maps_present: Vec<&str> =
+        CONTAINER_MAPS.iter().copied().filter(|name| core.contains_key(*name)).collect();
     assert_eq!(
         core.len(),
-        1,
+        2 + container_maps_present.len(),
         "[CLAUSE no-unclassified] the core index writes {} key(s); this walk charges the \
-         punctuation of exactly one",
-        core.len()
+         punctuation of `bucket_map`, `objects` and the container maps it finds ({:?})",
+        core.len(),
+        container_maps_present
     );
+    // THE FOUR CONTAINER MAPS, EACH CHARGED WHOLE. A store of string objects writes them empty,
+    // so they cost a fixed handful of bytes per shard; a store of containers charges their rows
+    // to `container_maps/subtree` and is not decomposed further here.
+    // ONE CHARGE PER TERM: a per-shard term is one instance, so the four maps are summed first.
+    let names_len: usize = container_maps_present.iter().map(|n| klen(n) + 1).sum();
+    let subtrees_len: usize = container_maps_present
+        .iter()
+        .map(|n| jlen(core.get(*n).expect("present")))
+        .sum();
+    tally.add("container_maps/field_name", names_len, names_len);
+    tally.add("container_maps/field_tail", container_maps_present.len(), 0);
+    tally.add("container_maps/subtree", subtrees_len, 0);
+    // THE OBJECT ROWS, AS ONE SUBTREE. See the term table on why this is charged whole.
+    let objects = core
+        .get("objects")
+        .expect("the core index writes `objects`");
+    tally.add("objects/field_name", klen("objects") + 1, klen("objects") + 1);
+    tally.add("objects/field_tail", 1, 0);
+    tally.add("objects/subtree", jlen(objects), 0);
     tally.add("bucket_map/field_name", klen("bucket_map") + 1, klen("bucket_map") + 1);
     tally.add("bucket_map/field_tail", 1, 0);
 
@@ -1002,7 +1053,7 @@ fn walk(reading: &Reading) -> Walked {
             }
         }
 
-        // THE IDS THE NODE WRITES, held while the pages beside them are walked.
+        // THE IDS THE NODE WRITES, held while the blocks beside them are walked.
         let written_object_ids: std::collections::BTreeSet<u64> = node
             .get("object_index")
             .expect("a bucket node writes `object_index`")
@@ -1018,15 +1069,15 @@ fn walk(reading: &Reading) -> Walked {
             .get("block_index")
             .expect("a bucket node writes `block_index`");
         block_subtree_bytes += jlen(block_index);
-        let blocks = block_index.as_object().expect("the page index writes an object");
+        let blocks = block_index.as_object().expect("the block index writes an object");
         assert!(
             !blocks.is_empty(),
-            "[CLAUSE no-empty-page-index] bucket `{bucket_key}` writes an EMPTY page index, and \
+            "[CLAUSE no-empty-block-index] bucket `{bucket_key}` writes an EMPTY block index, and \
              this walk charges one separator byte per entry -- an empty object's second brace has \
              no entry to be charged to, so the partition identity would be off by one per such \
              bucket"
         );
-        tally.add("page_index/open_brace", 1, 0);
+        tally.add("block_index/open_brace", 1, 0);
 
         for (block_key, entry_value) in blocks.iter() {
             blocks_seen += 1;
@@ -1036,29 +1087,29 @@ fn walk(reading: &Reading) -> Walked {
             assert_eq!(
                 klen(block_key) - block_key.len(),
                 2,
-                "[CLAUSE map-key-quotes-are-two] the written page key `{block_key}` renders {} B \
+                "[CLAUSE map-key-quotes-are-two] the written block key `{block_key}` renders {} B \
                  wider than its characters, so it carries escaping and this term is not quotes",
                 klen(block_key) - block_key.len()
             );
-            tally.add("page/map_key_quotes", klen(block_key) - block_key.len(), 0);
-            tally.add("page/map_key_colon", 1, 0);
-            tally.add("page/map_entry_tail", 1, 0);
+            tally.add("block/map_key_quotes", klen(block_key) - block_key.len(), 0);
+            tally.add("block/map_key_colon", 1, 0);
+            tally.add("block/map_entry_tail", 1, 0);
 
             let slots = split_written_key(block_key);
-            tally.add("page/map_key/kind", slots.kind.len(), 0);
-            tally.add("page/map_key/object_key", slots.object_key.len(), 0);
-            tally.add("page/map_key/component_slot", slots.component.len(), 0);
-            tally.add("page/map_key/block_slab_id", slots.block_slab_id.len(), 0);
-            tally.add("page/map_key/offset", slots.offset.len(), 0);
-            tally.add("page/map_key/length", slots.length.len(), 0);
-            tally.add("page/map_key/block_id", slots.block_id.len(), 0);
-            tally.add("page/map_key/generation", slots.generation.len(), 0);
+            tally.add("block/map_key/kind", slots.kind.len(), 0);
+            tally.add("block/map_key/object_key", slots.object_key.len(), 0);
+            tally.add("block/map_key/element_name_slot", slots.element_name.len(), 0);
+            tally.add("block/map_key/block_slab_id", slots.block_slab_id.len(), 0);
+            tally.add("block/map_key/offset", slots.offset.len(), 0);
+            tally.add("block/map_key/length", slots.length.len(), 0);
+            tally.add("block/map_key/block_id", slots.block_id.len(), 0);
+            tally.add("block/map_key/generation", slots.generation.len(), 0);
             // SEVEN SEPARATORS, AND ONE OF THEM DELIMITS A SLOT THAT IS ALWAYS EMPTY. Charged
             // apart from the other six because what it is worth to remove is a different number.
-            tally.add("page/map_key/separators", 6, 0);
-            tally.add("page/map_key/empty_slot_separator", 1, 0);
+            tally.add("block/map_key/separators", 6, 0);
+            tally.add("block/map_key/empty_slot_separator", 1, 0);
 
-            let entry = entry_value.as_object().expect("a page entry writes an object");
+            let entry = entry_value.as_object().expect("a block entry writes an object");
             tally.add("entry/open_brace", 1, 0);
             tally.add("entry/field_tails", entry.len(), 0);
             for (field, value) in entry.iter() {
@@ -1096,7 +1147,7 @@ fn walk(reading: &Reading) -> Walked {
                         }
                     }
                     other => panic!(
-                        "[CLAUSE no-unclassified] a page entry writes the key `{other}`, which \
+                        "[CLAUSE no-unclassified] a block entry writes the key `{other}`, which \
                          this decomposition does not name"
                     ),
                 }
@@ -1105,7 +1156,7 @@ fn walk(reading: &Reading) -> Walked {
             // ---- THE RECONSTRUCTION, AND HALF OF IT IS CLOSED BECAUSE THE PROPOSAL LANDED ----
             //
             // THIS CLAUSE WAS `key-restates-the-entry` AND IT HAS INVERTED. It rebuilt the whole
-            // page key from the entry's own written `object_key`, `model_id` and `address`, and
+            // block key from the entry's own written `object_key`, `model_id` and `address`, and
             // asserted the result was the key the entry is filed under -- which was the evidence
             // that the key held nothing the entry did not, so calling it redundancy was fair. The
             // entry writes neither name now, so that comparison has ONE SOURCE on two of its
@@ -1121,7 +1172,7 @@ fn walk(reading: &Reading) -> Walked {
             let decoded: crate::ElementEntry = serde_json::from_value(
                 entry
                     .get("address")
-                    .expect("a page entry writes `address`")
+                    .expect("a block entry writes `address`")
                     .clone(),
             )
             .expect("a written address decodes through its own production impl");
@@ -1140,22 +1191,22 @@ fn walk(reading: &Reading) -> Walked {
                     decoded.block_id().unwrap_or_default().to_string().as_str(),
                     decoded.generation().unwrap_or_default().to_string().as_str(),
                 ),
-                "[CLAUSE address-restates-the-key] the five decimals in the page key {block_key:?} \
+                "[CLAUSE address-restates-the-key] the five decimals in the block key {block_key:?} \
                  are not what the entry's own written address spells, so the address is not a \
                  restatement of them and classing it redundancy would be wrong"
             );
             keys_reconstructed += 1;
 
-            // AND THE OBJECT ID THE NODE FILES THIS PAGE'S OBJECT UNDER, FROM THE KEY'S OWN TWO
+            // AND THE OBJECT ID THE NODE FILES THIS BLOCK'S OBJECT UNDER, FROM THE KEY'S OWN TWO
             // NAME SLOTS -- which is where those two terms live now, and the reason this arm still
             // has content: the ids in `node/object_index` are derived from a kind and an object key
             // that the entry no longer carries, so the derivation reads the key.
             //
-            // A LIVE page only: a removal's id goes to `deleted_object_index`, and this fixture
+            // A LIVE block only: a removal's id goes to `deleted_object_index`, and this fixture
             // performs none -- which `optional-stays-absent` pins.
             if !entry
                 .get("deleted")
-                .expect("a page entry writes `deleted`")
+                .expect("a block entry writes `deleted`")
                 .as_bool()
                 .expect("`deleted` is written as a boolean")
             {
@@ -1174,7 +1225,7 @@ fn walk(reading: &Reading) -> Walked {
 
     assert_eq!(
         blocks_seen, reading.blocks,
-        "[CLAUSE part-sum] the walk saw {blocks_seen} written page(s) against {} resident",
+        "[CLAUSE part-sum] the walk saw {blocks_seen} written block(s) against {} resident",
         reading.blocks
     );
 
@@ -1272,12 +1323,16 @@ fn report(reading: &Reading, walked: &Walked) {
 // THE COUNTERFACTUAL SURFACES
 // =================================================================================================
 
+/// The zstd level the codec-1 counterfactual is encoded at. The shipped container is written at a
+/// different, lower level, so any comparison between the two arms is made at THIS level.
+const COUNTERFACTUAL_ZSTD_LEVEL: i32 = 3;
+
 /// The container `TSIDX\x01` codec 1 writes: the magic, the codec id, and a zstd-3 frame over the
 /// struct's JSON.
 ///
-/// THIS IS A PRODUCTION CONTAINER ARM OF THIS STORE AND NOT A SURFACE INVENTED HERE.
-/// `engine::wrap_index_json` writes exactly this whenever the codec is not the binary one, and
-/// `decode_index_bytes` sniffs and reads it. It is used for every counterfactual below for one
+/// THIS WAS A PRODUCTION CONTAINER ARM OF THIS STORE AND NOT A SURFACE INVENTED HERE.
+/// The retired `engine::wrap_index_json` wrote exactly this whenever the codec was not the binary
+/// one; no reader takes it any more. It is used for every counterfactual below for one
 /// reason: a doctored stream has to be RE-ENCODED, and the only re-encoding this module can take
 /// that is byte-for-byte what production writes is the JSON one. A msgpack payload rebuilt from a
 /// `serde_json::Value` is NOT that -- measured: it differs from the production payload at byte 4,
@@ -1289,7 +1344,7 @@ fn report(reading: &Reading, walked: &Walked) {
 fn json_container_bytes(value: &serde_json::Value) -> usize {
     const MAGIC: &[u8] = b"TSIDX\x01";
     const CODEC_BYTE: usize = 1;
-    const ZSTD_LEVEL: i32 = 3;
+    const ZSTD_LEVEL: i32 = COUNTERFACTUAL_ZSTD_LEVEL;
     let json = serde_json::to_vec(value).expect("the doctored index serializes");
     let payload =
         zstd::stream::encode_all(json.as_slice(), ZSTD_LEVEL).expect("the payload compresses");
@@ -1302,7 +1357,7 @@ enum Candidate {
     /// Nothing is changed. The CONTROL: it must reproduce the undoctored stream byte for byte, or
     /// every price below is a price of the doctoring machinery rather than of a removal.
     Control,
-    /// The page index is keyed by the handle the LIVE map already keys it by, rendered as a
+    /// The block index is keyed by the handle the LIVE map already keys it by, rendered as a
     /// decimal, in place of the composite.
     BlockKeyBecomesTheHandle,
     /// The composite loses the slot that is always empty, and the separator that delimits it.
@@ -1312,7 +1367,7 @@ enum Candidate {
     /// Priced and BLOCKED, and the reason is not a scope decision. The five VALUES are in the key;
     /// the two PRESENCE bits beside them are not. `block_index_written_key` renders
     /// `block_id().unwrap_or_default()`, and `ElementEntry::block_id()` is `None` EXACTLY while a
-    /// block is log-resident -- so a staged page and the first page of an object in a slab render
+    /// block is log-resident -- so a staged block and the first block of an object in a slab render
     /// ONE key and differ in `log_backed()`, which has production readers.
     /// `the_key_a_block_is_filed_under_inverts_exactly::the_presence_bits_of_an_address_are_not_in_the_key_it_renders`
     /// builds both and asserts the keys identical. Trimming the address slot-wise instead is
@@ -1331,8 +1386,8 @@ impl Candidate {
     fn label(self) -> &'static str {
         match self {
             Candidate::Control => "control: nothing removed",
-            Candidate::BlockKeyBecomesTheHandle => "page key -> the live map's handle",
-            Candidate::BlockKeyDropsTheEmptySlot => "page key -> drop the always-empty slot",
+            Candidate::BlockKeyBecomesTheHandle => "block key -> the live map's handle",
+            Candidate::BlockKeyDropsTheEmptySlot => "block key -> drop the always-empty slot",
             Candidate::EntryDropsAddress => "entry -> drop `address` (BLOCKED)",
             Candidate::AddressDropsTheAlwaysNilSlot => "address -> drop the always-nil `oi` slot",
         }
@@ -1365,7 +1420,7 @@ fn doctor(reading: &Reading, candidate: Candidate) -> serde_json::Value {
             let mut replacement = serde_json::Map::with_capacity(block_index.len());
             for (block_key, entry_value) in block_index.iter() {
                 let mut entry = entry_value.clone();
-                let fields = entry.as_object_mut().expect("a page entry is an object");
+                let fields = entry.as_object_mut().expect("a block entry is an object");
                 let new_key = match candidate {
                     Candidate::Control
                     | Candidate::EntryDropsAddress
@@ -1383,10 +1438,10 @@ fn doctor(reading: &Reading, candidate: Candidate) -> serde_json::Value {
                     Candidate::BlockKeyDropsTheEmptySlot => {
                         let slots = split_written_key(block_key);
                         assert!(
-                            slots.component.is_empty(),
-                            "[CLAUSE empty-slot-is-empty] the component slot of `{block_key}` holds \
+                            slots.element_name.is_empty(),
+                            "[CLAUSE empty-slot-is-empty] the element name slot of `{block_key}` holds \
                              `{}`, so dropping it would drop a term rather than a hole",
-                            slots.component
+                            slots.element_name
                         );
                         format!(
                             "{}:{}:{}:{}:{}:{}:{}",
@@ -1413,7 +1468,7 @@ fn doctor(reading: &Reading, candidate: Candidate) -> serde_json::Value {
                         let was = address.remove("oi").expect("the `oi` slot was written");
                         assert!(
                             was.is_null(),
-                            "[CLAUSE empty-slot-is-empty] the `oi` slot of a page in this fixture \
+                            "[CLAUSE empty-slot-is-empty] the `oi` slot of a block in this fixture \
                              holds `{was}`, so dropping it would drop a value rather than a hole"
                         );
                     }
@@ -1423,8 +1478,8 @@ fn doctor(reading: &Reading, candidate: Candidate) -> serde_json::Value {
                 }
                 assert!(
                     replacement.insert(new_key.clone(), entry).is_none(),
-                    "[CLAUSE doctoring-is-one-to-one] the doctored page index files two entries \
-                     under `{new_key}`, so this candidate loses a page rather than bytes"
+                    "[CLAUSE doctoring-is-one-to-one] the doctored block index files two entries \
+                     under `{new_key}`, so this candidate loses a block rather than bytes"
                 );
             }
             *node.get_mut("block_index").expect("block_index") =
@@ -1486,7 +1541,7 @@ fn the_slot_index_term_table_is_well_formed() {
     assert_eq!(
         declared(STRUCTURALLY_EMPTY).0,
         Scale::PerBlock,
-        "[CLAUSE table-unique] the structurally empty term must be a per-page one, or the \
+        "[CLAUSE table-unique] the structurally empty term must be a per-block one, or the \
          exemption below exempts the wrong thing"
     );
     println!();
@@ -1539,9 +1594,9 @@ fn what_the_slot_index_is_made_of_on_the_shipped_routing_range() {
     );
     assert_eq!(
         reading.blocks, reading.objects,
-        "[CLAUSE one-page-an-object] the fixture holds {} page(s) for {} object(s), so a per-PAGE \
+        "[CLAUSE one-block-an-object] the fixture holds {} block(s) for {} object(s), so a per-BLOCK \
          term and a per-OBJECT term are different quantities here and every B/object figure below \
-         would silently be a B/page figure",
+         would silently be a B/block figure",
         reading.blocks, reading.objects
     );
 
@@ -1560,26 +1615,26 @@ fn what_the_slot_index_is_made_of_on_the_shipped_routing_range() {
         tally.total()
     );
 
-    // ---- IDENTITY TWO: THE PAGE SUBTREE, MEASURED SEPARATELY ----
+    // ---- IDENTITY TWO: THE BLOCK SUBTREE, MEASURED SEPARATELY ----
     //
     // THIS IS THE ONE THAT CATCHES A TERM CHARGED AT THE WRONG LEVEL. `bucket_map` is bucket-keyed
-    // and the `block_index` inside it is page-keyed at 7.81 entries a bucket, so a term moved
+    // and the `block_index` inside it is block-keyed at 7.81 entries a bucket, so a term moved
     // between those two levels is wrong by that factor and the whole still balances.
     let block_level: usize = tally
         .rows
         .iter()
         .filter(|entry| {
             let label: &str = entry.0;
-            label.starts_with("page/")
+            label.starts_with("block/")
                 || label.starts_with("entry/")
-                || label == "page_index/open_brace"
+                || label == "block_index/open_brace"
         })
         .map(|entry| entry.1.bytes)
         .sum();
     assert_eq!(
         block_level, walked.block_subtree_bytes,
-        "[CLAUSE part-sum-page-subtree] the page-level terms charge {block_level} B against {} B of \
-         written page index, so a term is charged at the bucket level that belongs at the page \
+        "[CLAUSE part-sum-block-subtree] the block-level terms charge {block_level} B against {} B of \
+         written block index, so a term is charged at the bucket level that belongs at the block \
          level or the reverse -- the error the bucket-keyed NAME of this structure invites",
         walked.block_subtree_bytes
     );
@@ -1611,7 +1666,7 @@ fn what_the_slot_index_is_made_of_on_the_shipped_routing_range() {
             assert_eq!(
                 row.bytes, 0,
                 "[CLAUSE structurally-empty] `{label}` holds {} B; it is the always-absent \
-                 component the key composer passes as a literal `None`, and content there means \
+                 element name the key composer passes as a literal `None`, and content there means \
                  the composite now names something",
                 row.bytes
             );
@@ -1629,7 +1684,7 @@ fn what_the_slot_index_is_made_of_on_the_shipped_routing_range() {
     // ---- THE TWO RECONSTRUCTIONS, COUNTED ----
     assert_eq!(
         walked.keys_reconstructed, reading.blocks,
-        "[CLAUSE address-restates-the-key] {} of {} page(s) write an address whose five values are \
+        "[CLAUSE address-restates-the-key] {} of {} block(s) write an address whose five values are \
          exactly the five decimals in the key they are filed under",
         walked.keys_reconstructed, reading.blocks
     );
@@ -1641,25 +1696,25 @@ fn what_the_slot_index_is_made_of_on_the_shipped_routing_range() {
     );
     // THE SECOND-LARGEST TERM, AND IT IS NOT CLASSED BY ITS NAME EITHER. `node/object_index` holds
     // the ids of the objects a bucket carries, and those ids are a pure function of the shard, the
-    // kind and the object key -- all three of which the page entries in the SAME BUCKET write. So
+    // kind and the object key -- all three of which the block entries in the SAME BUCKET write. So
     // the question is answerable by derivation, and it is answered on every bucket rather than
     // argued from the shape.
     assert_eq!(
         walked.buckets_whose_object_index_is_derivable, reading.buckets,
-        "[CLAUSE object-index-restates-the-pages] {} of {} bucket(s) write an `object_index` that \
-         is exactly the set of ids derivable from the kinds and object keys of their own page \
-         entries -- a bucket that writes an id no page beside it accounts for carries something \
-         the pages do not, and calling this term redundancy would be wrong",
+        "[CLAUSE object-index-restates-the-blocks] {} of {} bucket(s) write an `object_index` that \
+         is exactly the set of ids derivable from the kinds and object keys of their own block \
+         entries -- a bucket that writes an id no block beside it accounts for carries something \
+         the blocks do not, and calling this term redundancy would be wrong",
         walked.buckets_whose_object_index_is_derivable, reading.buckets
     );
 
     report(&reading, &walked);
 
-    // ---- THE TWO COPIES OF EACH PER-PAGE FACT, AND EXACTLY ONE OF THEM IS NEEDED ----
+    // ---- THE TWO COPIES OF EACH PER-BLOCK FACT, AND EXACTLY ONE OF THEM IS NEEDED ----
     //
     // The key side and the entry side state the same three facts -- the object, the kind and the
     // address -- and the reconstruction above was asserted in the direction that matters: the key
-    // is rebuildable from the entry. So a page can be written with the key or with the fields, and
+    // is rebuildable from the entry. So a block can be written with the key or with the fields, and
     // the two sides are NOT the same price, which is the whole point of pricing them apart.
     let key_side = tally.sum_of(BLOCK_KEY_TERMS);
     let entry_side = tally.sum_of(ENTRY_RESTATED_TERMS);
@@ -1705,17 +1760,17 @@ fn what_the_slot_index_is_made_of_on_the_shipped_routing_range() {
          against {key_address} B of decimals in the key, so the direction this arm reports is wrong"
     );
 
-    // ---- A SLOT THE WRITER FILLS WITH A LITERAL `None`, ON EVERY PAGE ----
+    // ---- A SLOT THE WRITER FILLS WITH A LITERAL `None`, ON EVERY BLOCK ----
     assert_eq!(
         walked.nil_object_id_slots, reading.blocks,
         "[CLAUSE the-nil-slot-is-always-nil] {} of {} stored address(es) write `oi` as null; \
-         `impl From<ElementEntry> for BlockAddressWire` fills it from a LITERAL `None`, so a page \
+         `impl From<ElementEntry> for BlockAddressWire` fills it from a LITERAL `None`, so a block \
          carrying a value there means that literal has stopped being one and this term is no \
          longer a hole",
         walked.nil_object_id_slots, reading.blocks
     );
     println!(
-        "  THE `oi` SLOT IS NULL ON ALL {} PAGES and costs {:.3} B/object. The writer fills it \
+        "  THE `oi` SLOT IS NULL ON ALL {} BLOCKS and costs {:.3} B/object. The writer fills it \
          from a literal `None` -- the type it converts from has no such field -- and the reader \
          consumes it only as the right-hand side of `block_id.or(object_id)`. It is not skipped \
          for a reason the source states: the index log packs this struct POSITIONALLY, so a \
@@ -1734,23 +1789,23 @@ fn what_the_slot_index_is_made_of_on_the_shipped_routing_range() {
         100.0 * whole as f64 / reading.json_len as f64
     );
     println!(
-        "  {} object(s) in {} bucket(s) = {occupancy:.2} per bucket; {} page(s), one an object.",
+        "  {} object(s) in {} bucket(s) = {occupancy:.2} per bucket; {} block(s), one an object.",
         reading.objects, reading.buckets, reading.blocks
     );
     println!(
-        "  THE PAGE ENTRY'S MAP KEY is {:.3} B/object of it, and every character of it was rebuilt \
-         from the entry it is filed against, on all {} pages.",
-        (tally.bytes_of("page/map_key_quotes")
-            + tally.bytes_of("page/map_key/kind")
-            + tally.bytes_of("page/map_key/object_key")
-            + tally.bytes_of("page/map_key/component_slot")
-            + tally.bytes_of("page/map_key/block_slab_id")
-            + tally.bytes_of("page/map_key/offset")
-            + tally.bytes_of("page/map_key/length")
-            + tally.bytes_of("page/map_key/block_id")
-            + tally.bytes_of("page/map_key/generation")
-            + tally.bytes_of("page/map_key/separators")
-            + tally.bytes_of("page/map_key/empty_slot_separator")) as f64
+        "  THE BLOCK ENTRY'S MAP KEY is {:.3} B/object of it, and every character of it was rebuilt \
+         from the entry it is filed against, on all {} blocks.",
+        (tally.bytes_of("block/map_key_quotes")
+            + tally.bytes_of("block/map_key/kind")
+            + tally.bytes_of("block/map_key/object_key")
+            + tally.bytes_of("block/map_key/element_name_slot")
+            + tally.bytes_of("block/map_key/block_slab_id")
+            + tally.bytes_of("block/map_key/offset")
+            + tally.bytes_of("block/map_key/length")
+            + tally.bytes_of("block/map_key/block_id")
+            + tally.bytes_of("block/map_key/generation")
+            + tally.bytes_of("block/map_key/separators")
+            + tally.bytes_of("block/map_key/empty_slot_separator")) as f64
             / reading.objects as f64,
         reading.blocks
     );
@@ -1773,8 +1828,8 @@ fn what_the_slot_index_is_made_of_on_the_shipped_routing_range() {
 ///
 /// THIS IS WHERE THE CLASSIFICATION IS EARNED. A name-based reading of `slot_index/bucket_map` says
 /// bucket-keyed and is wrong by the bucket occupancy for everything inside its `block_index`. So no
-/// term is classed by its name: a term declared per-page whose instance count is not EXACTLY the
-/// page count fails here, and so does a per-bucket term that is not exactly the bucket count and a
+/// term is classed by its name: a term declared per-block whose instance count is not EXACTLY the
+/// block count fails here, and so does a per-bucket term that is not exactly the bucket count and a
 /// per-shard term that is not exactly one. An earlier probe on this structure reported 3 -> 1 -> 0
 /// copies per object as the store grew, from a ceiling that did not move with the corpus; an
 /// identity asserted at three sizes is what refuses that shape of result.
@@ -1812,7 +1867,7 @@ fn how_each_term_of_the_slot_index_scales_with_the_store() {
     for reading in readings.iter() {
         assert_eq!(
             reading.blocks, reading.objects,
-            "[CLAUSE one-page-an-object] {} object(s) hold {} page(s)",
+            "[CLAUSE one-block-an-object] {} object(s) hold {} block(s)",
             reading.objects, reading.blocks
         );
     }
@@ -1972,10 +2027,29 @@ fn how_each_term_of_the_slot_index_scales_with_the_store() {
     // closing on its own measurement rather than a figure being re-goldened, which is why the
     // arithmetic is written here beside the new value.
     //
-    // THE PER-PAGE CLASS CARRIES THE WHOLE OF IT: 177.015 -> 127.015 B/object, while per-bucket
+    // THE PER-BLOCK CLASS CARRIES THE WHOLE OF IT: 177.015 -> 127.015 B/object, while per-bucket
     // stays at 49.331 and per-shard at 0.004. A step that had moved the per-bucket class would be
-    // a step in something other than the page entry.
-    let published = 176.35f64;
+    // a step in something other than the block entry.
+    // 176.35 -> 242.51 WHEN THE CONSOLIDATED OBJECT MAP MOVED UNDER `slot_index`.
+    //
+    // THIS IS NOT THE STORED INDEX GETTING BIGGER, and that distinction is the whole of why the
+    // number is re-goldened rather than treated as a regression. `objects` was a TOP-LEVEL key of
+    // the serialized `ShardState`; it is a field of `CoreIndex` now, written inside `slot_index`,
+    // because the encoder composes every live block's written key from the refs in each object's
+    // slot and cannot reach a sibling field. The same bytes are in the image, one level down -- so
+    // the WHOLE image is unchanged and this figure, which is `slot_index`'s own division, rises by
+    // exactly what the object rows cost. `SHARD_INDEX_FORMAT_VERSION` 30 is what the move paid.
+    //
+    // The step is charged to one term, `objects/subtree`, and deliberately not decomposed: this
+    // walk is a decomposition of the BLOCK index, and the object rows are a different structure
+    // with their own arms. `one_record_per_object` is where their bytes are accounted.
+    // 242.51 -> 218.51 B/OBJECT AT 8,000 OBJECTS: exactly 24.00 B/object less, and the cause is
+    // #3073, which wrote an object's row by position. The row was a keyed map
+    // `{"r":{"a":..,"n":..,"f":..,"m":..,"u":..}}` and is now `[[..,..,..,..,..]]`: 26 bytes of
+    // wrapper and field names are gone and 2 brackets are added, a net 24 per object. The figure is
+    // the measured division. The clause went unseen because the walk above panicked on the
+    // unnamed container maps before it reached this line.
+    let published = 218.51f64;
     assert!(
         (division - published).abs() / published < 0.005,
         "[CLAUSE matches-the-published-division] `slot_index` divides to {division:.2} B/object at \
@@ -1984,15 +2058,15 @@ fn how_each_term_of_the_slot_index_scales_with_the_store() {
         large.objects
     );
 
-    // THE PER-PAGE CLASS IS THE LINE. Its two half-slopes must agree: a per-page term whose cost
+    // THE PER-BLOCK CLASS IS THE LINE. Its two half-slopes must agree: a per-block term whose cost
     // moved with the store would mean the per-object figure has no single value at all.
     let block_lower = half_at_scale((small, small_walk), (middle, middle_walk), Scale::PerBlock);
     let block_upper = half_at_scale((middle, middle_walk), (large, large_walk), Scale::PerBlock);
     assert!(
         (block_lower - block_upper).abs() / block_upper < 0.05,
-        "[CLAUSE the-per-page-class-is-a-line] the per-page class grows {block_lower:.3} B/object \
+        "[CLAUSE the-per-block-class-is-a-line] the per-block class grows {block_lower:.3} B/object \
          over the lower half and {block_upper:.3} over the upper, so the class that is supposed to \
-         be one cost per stored page is not"
+         be one cost per stored block is not"
     );
 
     // AND THE PER-BUCKET CLASS IS THE NON-LINEARITY, because the range bounds it.
@@ -2099,8 +2173,13 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
         let baseline_stream = slot_index_entry_bytes_of(&reading.value);
         let baseline_container = json_container_bytes(&reading.value);
         let shipped_container = reading.container_len;
-        let apart = (baseline_container as f64 - shipped_container as f64).abs()
-            / shipped_container as f64;
+        let shipped_at_counterfactual_level = reading.container_at_counterfactual_level_len;
+        // THE ARMS ARE COMPARED AT ONE COMPRESSION LEVEL. The shipped container moved from zstd-3
+        // to zstd-1, which grew it by up to 18% with the payload unchanged, so a comparison against
+        // the zstd-3 counterfactual was measuring the level and calling it the format. The limit
+        // below is unchanged; what moved is the figure it is applied to.
+        let apart = (baseline_container as f64 - shipped_at_counterfactual_level as f64).abs()
+            / shipped_at_counterfactual_level as f64;
 
         println!();
         println!(
@@ -2112,7 +2191,8 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
             "  baseline: json_stream `slot_index` {baseline_stream} B = {:.2} B/object; whole \
              json_stream {} B; codec-1 container {baseline_container} B = {:.2} B/object; SHIPPED \
              msgpack container {shipped_container} B = {:.2} B/object -- the two container arms are \
-             {:.2}% apart.",
+             {:.2}% apart at zstd-3 (the shipped payload at zstd-3 is \
+             {shipped_at_counterfactual_level} B).",
             baseline_stream as f64 / reading.objects as f64,
             reading.json_len,
             baseline_container as f64 / reading.objects as f64,
@@ -2143,7 +2223,7 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
                 let original = serde_json::to_vec(&reading.value).expect("the baseline serializes");
                 assert_eq!(
                     rebuilt, original,
-                    "[CLAUSE doctoring-control] rebuilding the page index without changing \
+                    "[CLAUSE doctoring-control] rebuilding the block index without changing \
                      anything did not reproduce the stream, so every saving below is partly the \
                      cost of the doctoring itself"
                 );
@@ -2185,11 +2265,11 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
             // negative rather than a caution. The composite key is the most duplicated structure
             // in the index and it is also the most COMPRESSIBLE one: sorted, sharing long
             // prefixes, and mostly decimal runs that repeat. The handle the live map already keys
-            // the page by is a hash, so a stream that looks 19 B/object shorter lands LARGER.
+            // the block by is a hash, so a stream that looks 19 B/object shorter lands LARGER.
             if candidate == Candidate::BlockKeyBecomesTheHandle {
                 assert!(
                     container_saved <= 0,
-                    "[CLAUSE the-key-is-free-on-the-artefact] re-keying the page index by its \
+                    "[CLAUSE the-key-is-free-on-the-artefact] re-keying the block index by its \
                      handle saved {container_saved} B of container at {} {} object(s) -- the \
                      recorded direction is that it COSTS, and a flip here is the finding changing \
                      rather than the fixture",
@@ -2234,7 +2314,7 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
     println!();
     println!("================ WHICH DIRECTION IS THE ONE WORTH TAKING ================");
     println!(
-        "  The three per-page facts -- the object, the kind and the address -- are each written \
+        "  The three per-block facts -- the object, the kind and the address -- are each written \
          TWICE: once inside the composite map key, once as fields of the entry filed under it. \
          EXACTLY ONE of the two sides may go, never both, and the two sides are nothing like the \
          same price on the artefact."
@@ -2242,7 +2322,7 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
     println!(
         "  DROPPING THE KEY COSTS. It is 41 B/object of stream and the most compressible structure \
          in the index -- sorted, sharing prefixes, mostly repeating decimal runs -- so replacing it \
-         with the hash the live map already keys the page by lands a LARGER container on every \
+         with the hash the live map already keys the block by lands a LARGER container on every \
          point measured above."
     );
     println!(
@@ -2260,7 +2340,7 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
     );
     println!(
         "  AND THE THIRD IS BLOCKED, not deferred. The address's five VALUES are in the key and the \
-         two PRESENCE bits beside them are not: a log-resident page and the first page of an \
+         two PRESENCE bits beside them are not: a log-resident block and the first block of an \
          object in a slab render ONE key and differ in `log_backed()`. Its container price stays \
          priced here, and `the_presence_bits_of_an_address_are_not_in_the_key_it_renders` is why \
          it is not taken."
@@ -2270,13 +2350,13 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
 
 // =================================================================================================
 
-/// THE PAGE KEY'S CHARACTERS ARE READ BACK NOW, AND THIS TEST'S SUBJECT INVERTED RATHER THAN MOVED.
+/// THE BLOCK KEY'S CHARACTERS ARE READ BACK NOW, AND THIS TEST'S SUBJECT INVERTED RATHER THAN MOVED.
 ///
 /// # WHAT IT USED TO SAY, AND WHY THE NAME CHANGED WITH THE FACT
 ///
 /// It was `the_page_keys_characters_are_not_read_back_by_the_decoder`, and it measured exactly
-/// that: an index whose every page key was replaced by the decimal of the handle the live map files
-/// that page under decoded to the same `slot_index`, BYTE FOR BYTE, as the undoctored one. The
+/// that: an index whose every block key was replaced by the decimal of the handle the live map files
+/// that block under decoded to the same `slot_index`, BYTE FOR BYTE, as the undoctored one. The
 /// composite key was a name the writer composed and the reader discarded -- `block_index` decoded as
 /// a `BTreeMap<String, StoredBlockEntry>` consumed by `into_values()`.
 ///
@@ -2288,12 +2368,12 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
 ///
 /// # WHAT IT SAYS NOW, AND IT IS A STRONGER STATEMENT THAN THE EQUALITY IT REPLACES
 ///
-/// Re-keying every page by its handle does not produce an equal index. It does not produce an index
+/// Re-keying every block by its handle does not produce an equal index. It does not produce an index
 /// at all: the decode REFUSES, because a decimal handle is not an eight-slot composite and the one
-/// place a page's object can be read from is the name it is filed under. A silent misread is the
+/// place a block's object can be read from is the name it is filed under. A silent misread is the
 /// failure this change could have had, and a refusal naming the key is what it has instead.
 ///
-/// AND THE CHARACTERS ARE PROVED TO REACH THE DECODED INDEX. One character of ONE page key's
+/// AND THE CHARACTERS ARE PROVED TO REACH THE DECODED INDEX. One character of ONE block key's
 /// object-key slot is changed -- the key left a well-formed composite -- and the decoded
 /// `slot_index` must MOVE. Under the old behaviour that doctoring changed nothing at all, which is
 /// the whole difference this change makes, measured in one assertion.
@@ -2311,7 +2391,11 @@ fn the_block_keys_characters_are_read_back_by_the_decoder_now() {
     // subject: one arm below needs the `Err` and the others need the bytes.
     let try_the_decoder = |value: &serde_json::Value| -> Result<Vec<u8>, String> {
         let bytes = serde_json::to_vec(value).expect("the index serializes");
-        let decoded = crate::engine::decode_index_bytes(&bytes)?;
+        // THE STRUCT'S OWN DESERIALIZER: `decode_index_bytes` reads the msgpack container and
+        // nothing else, and what this closure asks -- does the decoder read the key's characters
+        // back -- is the struct's to answer, which is what the retired plain-JSON arm called.
+        let decoded = serde_json::from_slice::<crate::engine::state::ShardState>(&bytes)
+            .map_err(|error| error.to_string())?;
         let again = serde_json::to_value(&decoded).expect("the decoded index re-serializes");
         Ok(serde_json::to_vec(
             again
@@ -2324,30 +2408,30 @@ fn the_block_keys_characters_are_read_back_by_the_decoder_now() {
     };
     let through_the_decoder = |value: &serde_json::Value| -> Vec<u8> {
         try_the_decoder(value)
-            .expect("a served index in plain JSON is a shape the decoder sniffs and accepts")
+            .expect("a served index in plain JSON is a shape the struct's deserializer accepts")
     };
 
     let baseline = through_the_decoder(&reading.value);
     assert!(
         !baseline.is_empty(),
-        "[CLAUSE the-round-trip-carries-pages] the decoded `slot_index` is empty, so the \
+        "[CLAUSE the-round-trip-carries-blocks] the decoded `slot_index` is empty, so the \
          comparison below would hold for an index that lost everything"
     );
     assert!(
         baseline.len() > 64 * reading.objects,
-        "[CLAUSE the-round-trip-carries-pages] the decoded `slot_index` is {} B for {} object(s), \
-         which is too little to be carrying one page each",
+        "[CLAUSE the-round-trip-carries-blocks] the decoded `slot_index` is {} B for {} object(s), \
+         which is too little to be carrying one block each",
         baseline.len(),
         reading.objects
     );
 
-    // ---- THE INVERSION: A HANDLE-KEYED PAGE INDEX IS REFUSED, NOT SILENTLY EQUAL ----
+    // ---- THE INVERSION: A HANDLE-KEYED BLOCK INDEX IS REFUSED, NOT SILENTLY EQUAL ----
     let rekeyed = try_the_decoder(&doctor(&reading, Candidate::BlockKeyBecomesTheHandle));
     let refusal = match rekeyed {
         Ok(bytes) => panic!(
-            "[CLAUSE page-key-is-read] re-keying every page index by its handle still DECODES, to \
+            "[CLAUSE block-key-is-read] re-keying every block index by its handle still DECODES, to \
              a {} B `slot_index` against the baseline's {} -- the key is the only source of a \
-             page's object now, so a decimal handle in its place has to be refused and not read",
+             block's object now, so a decimal handle in its place has to be refused and not read",
             bytes.len(),
             baseline.len()
         ),
@@ -2355,14 +2439,14 @@ fn the_block_keys_characters_are_read_back_by_the_decoder_now() {
     };
     assert!(
         refusal.contains("is not a block-ref key"),
-        "[CLAUSE page-key-is-read] the handle-keyed index was refused with {refusal:?}, which is \
+        "[CLAUSE block-key-is-read] the handle-keyed index was refused with {refusal:?}, which is \
          not the key parse refusing -- a refusal for some other reason would pass this arm while \
          saying nothing about whether the key is read"
     );
 
     // ---- AND THE CHARACTERS REACH THE DECODED INDEX, WHICH IS WHAT THE OLD CLAIM DENIED ----
     //
-    // ONE CHARACTER OF ONE PAGE KEY'S OBJECT-KEY SLOT, and the key stays a well-formed composite --
+    // ONE CHARACTER OF ONE BLOCK KEY'S OBJECT-KEY SLOT, and the key stays a well-formed composite --
     // so what is measured is the decoder READING the slot, not the decoder refusing a malformed
     // name. Under the old behaviour this doctoring moved nothing at all.
     let mut tampered = reading.value.clone();
@@ -2397,7 +2481,7 @@ fn the_block_keys_characters_are_read_back_by_the_decoder_now() {
                 "{}:{}:{}:{}:{}:{}:{}:{}",
                 slots.kind,
                 object_key,
-                slots.component,
+                slots.element_name,
                 slots.block_slab_id,
                 slots.offset,
                 slots.length,
@@ -2412,29 +2496,29 @@ fn the_block_keys_characters_are_read_back_by_the_decoder_now() {
     }
     assert_eq!(
         touched, 1,
-        "[CLAUSE instrument-fires] the tamper reached {touched} page(s) and must reach exactly \
+        "[CLAUSE instrument-fires] the tamper reached {touched} block(s) and must reach exactly \
          one, or a comparison that fails says nothing about which change caused it"
     );
     let tampered_out = through_the_decoder(&tampered);
     assert_ne!(
         tampered_out, baseline,
-        "[CLAUSE page-key-is-read] changing one character of ONE page key's object-key slot left \
+        "[CLAUSE block-key-is-read] changing one character of ONE block key's object-key slot left \
          the decoded `slot_index` byte-identical, so the decoder is not reading the slot and the \
-         identity it files that page under came from somewhere else"
+         identity it files that block under came from somewhere else"
     );
 
     println!();
-    println!("================ THE PAGE KEY IS WRITTEN AND READ ================");
+    println!("================ THE BLOCK KEY IS WRITTEN AND READ ================");
     println!(
-        "  {} object(s), {} page(s), {} bucket(s), baseline `slot_index` {} B.",
+        "  {} object(s), {} block(s), {} bucket(s), baseline `slot_index` {} B.",
         reading.objects,
         reading.blocks,
         reading.buckets,
         baseline.len()
     );
-    println!("  every page key replaced by its handle -> REFUSED: {refusal}");
+    println!("  every block key replaced by its handle -> REFUSED: {refusal}");
     println!(
-        "  one character changed in ONE page key's object-key slot moves the decoded index ({} B \
+        "  one character changed in ONE block key's object-key slot moves the decoded index ({} B \
          against {} B) -- under the shape this change replaced it moved NOTHING.",
         tampered_out.len(),
         baseline.len()
@@ -2535,28 +2619,28 @@ fn what_the_slot_index_is_made_of_on_the_unbounded_routing_range() {
         per_object(whole) - per_object(shipped.slot_index_entry_bytes())
     );
 
-    // THE PER-PAGE CLASS DOES NOT KNOW WHICH RANGE IT IS ON. That is the statement that makes the
+    // THE PER-BLOCK CLASS DOES NOT KNOW WHICH RANGE IT IS ON. That is the statement that makes the
     // whole difference between the two published columns attributable to ONE class rather than
     // spread over the index -- and it is asserted rather than inferred from the two totals.
     //
     // THE EXACT CLAUSE AND THE TOLERANT ONE, AND THE EXACT ONE IS NOT DERIVED FROM IT. The two
-    // columns write the same objects in the same order, and a per-page term depends only on the
-    // page's own key and address -- so the two totals are not merely close, they are the SAME
+    // columns write the same objects in the same order, and a per-block term depends only on the
+    // block's own key and address -- so the two totals are not merely close, they are the SAME
     // BYTES, and a tolerance wide enough to survive rounding is wider than drifts worth catching.
     let block_unbounded_bytes = walked.tally.at_scale(Scale::PerBlock);
     let block_shipped_bytes = shipped_walk.tally.at_scale(Scale::PerBlock);
     assert_eq!(
         block_unbounded_bytes, block_shipped_bytes,
-        "[CLAUSE the-per-page-class-is-range-blind] the per-page class is {block_unbounded_bytes} B \
+        "[CLAUSE the-per-block-class-is-range-blind] the per-block class is {block_unbounded_bytes} B \
          unbounded and {block_shipped_bytes} B on the shipped range for the SAME corpus -- a \
-         per-page term depends only on the page's own key and address, so a difference here means \
+         per-block term depends only on the block's own key and address, so a difference here means \
          one of them does not"
     );
     let block_unbounded = per_object(block_unbounded_bytes);
     let block_shipped = per_object(block_shipped_bytes);
     assert!(
         (block_unbounded - block_shipped).abs() / block_shipped < 0.02,
-        "[CLAUSE the-per-page-class-is-range-blind] the per-page class is {block_unbounded:.3} \
+        "[CLAUSE the-per-block-class-is-range-blind] the per-block class is {block_unbounded:.3} \
          B/object unbounded and {block_shipped:.3} on the shipped range -- if it moves with the \
          routing range then the fall between the two published columns is not the one class this \
          arm attributes it to"
@@ -2573,7 +2657,7 @@ fn what_the_slot_index_is_made_of_on_the_unbounded_routing_range() {
     println!(
         "  `slot_index` is {:.2} B/object here against {:.2} on the shipped range, and {:.3} of the \
          {:.3} B/object difference is the per-bucket class alone: EVERY per-bucket term divides by \
-         ONE object on this range. The per-page class does not move. Read the two columns together \
+         ONE object on this range. The per-block class does not move. Read the two columns together \
          or neither.",
         per_object(whole),
         per_object(shipped.slot_index_entry_bytes()),

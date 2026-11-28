@@ -29,10 +29,10 @@
 //!
 //! AND THE CONTAINER STORE IS NOT A DIFFERENT ROUTING CALL, A DIFFERENT RANGE OR A DIFFERENT KEY
 //! SHAPE. It is the same call on the same range. Routing takes the OBJECT KEY and never sees the
-//! component; the block HANDLE is `state::block_index_handle`, which hashes the component, and does.
+//! element name; the block HANDLE is `state::block_index_handle`, which hashes the element name, and does.
 //! So a hash's hundred fields are a hundred distinct handles under one object key, and one object
 //! key is one bucket at any range.
-//! `routing_never_sees_the_component_which_is_why_a_containers_blocks_share_one_bucket` asserts
+//! `routing_never_sees_the_element_name_which_is_why_a_containers_blocks_share_one_bucket` asserts
 //! both halves against the functions themselves.
 //!
 //! WHAT THIS MODULE DOES NOT CLAIM. It does not propose a code change, and it does not recommend
@@ -227,7 +227,7 @@ impl BlocksPerBucket {
     /// readable without ever reporting a mean in place of a count.
     fn report(&self, label: &str) {
         println!(
-            "{label}: {} buckets, {} pages, mean {:.4}, single-page {:.5}, widest {}, multi-page {}",
+            "{label}: {} buckets, {} blocks, mean {:.4}, single-block {:.5}, widest {}, multi-block {}",
             self.buckets(),
             self.blocks(),
             self.mean(),
@@ -238,7 +238,7 @@ impl BlocksPerBucket {
         for (held, count) in &self.counts {
             if *held <= 8 || held % 8 == 0 || *held == self.widest() {
                 println!(
-                    "    {held:>4} page(s): {count:>6} buckets ({:>7.3}%)",
+                    "    {held:>4} block(s): {count:>6} buckets ({:>7.3}%)",
                     100.0 * *count as f64 / self.buckets().max(1) as f64
                 );
             }
@@ -247,53 +247,56 @@ impl BlocksPerBucket {
 }
 
 fn blocks_per_bucket(engine: &TemporalEngine) -> BlocksPerBucket {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut hist = BlocksPerBucket::default();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        if bucket.block_index.is_empty() {
-            continue;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut hist = BlocksPerBucket::default();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            if bucket.block_index.is_empty() {
+                continue;
+            }
+            *hist.counts.entry(bucket.block_index.len()).or_default() += 1;
         }
-        *hist.counts.entry(bucket.block_index.len()).or_default() += 1;
-    }
-    hist
+        hist
+    })
 }
 
 /// Every bucket that holds a block, with the OBJECT KEYS it holds, deduplicated and sorted. The
 /// element-by-element picture a count cannot give.
 fn bucket_key_sets(engine: &TemporalEngine) -> BTreeMap<u32, BTreeSet<String>> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    // A BUCKET THAT HOLDS NO PAGE CONTRIBUTES NO ROW, which is what the `is_empty` skip said.
-    // It falls out of the walk rather than being tested for: a bucket with no pages yields
-    // nothing to group under it.
-    let mut contents: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
-    for (routing_bucket, _handle, object_key, _block) in
-        super::blocks_with_identity(&shard.bucket_index)
-    {
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        // A BUCKET THAT HOLDS NO BLOCK CONTRIBUTES NO ROW, which is what the `is_empty` skip said.
+        // It falls out of the walk rather than being tested for: a bucket with no blocks yields
+        // nothing to group under it.
+        let mut contents: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+        for (routing_bucket, _handle, object_key, _block) in
+            super::blocks_with_identity(&shard.bucket_index)
+        {
+            contents
+                .entry(routing_bucket)
+                .or_default()
+                .insert(object_key.to_string());
+        }
         contents
-            .entry(routing_bucket)
-            .or_default()
-            .insert(object_key.to_string());
-    }
-    contents
+    })
 }
 
 /// Every bucket with the BLOCK HANDLES it holds -- the map's own keys, which are object ids and
-/// therefore distinguish a container's components. A key set cannot see a lost component; this
+/// therefore distinguish a container's element names. A key set cannot see a lost element name; this
 /// can.
 fn bucket_handle_sets(engine: &TemporalEngine) -> BTreeMap<u32, BTreeSet<u64>> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut contents: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
-    for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
-        let handles: BTreeSet<u64> = bucket.block_index.iter().map(|(handle, _)| *handle).collect();
-        if handles.is_empty() {
-            continue;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut contents: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+        for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
+            let handles: BTreeSet<u64> = bucket.block_index.iter().map(|(handle, _)| *handle).collect();
+            if handles.is_empty() {
+                continue;
+            }
+            contents.insert(*routing_bucket, handles);
         }
-        contents.insert(*routing_bucket, handles);
-    }
-    contents
+        contents
+    })
 }
 
 fn flatten<T: Ord + Clone>(contents: &BTreeMap<u32, BTreeSet<T>>) -> BTreeSet<T> {
@@ -311,17 +314,18 @@ fn flatten<T: Ord + Clone>(contents: &BTreeMap<u32, BTreeSet<T>>) -> BTreeSet<T>
 /// from `One` to `Many` and still buys list capacity -- but it no longer buys the bucket's FIRST
 /// allocation, because the single block already had one. `inline_arm_trade.rs` is the measurement.
 fn block_index_arms(engine: &TemporalEngine) -> (usize, usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut arms = (0usize, 0usize, 0usize);
-    for bucket in shard.bucket_index.bucket_map.values() {
-        match &bucket.block_index {
-            crate::engine::state::BlockIndexMap::Empty => arms.0 += 1,
-            crate::engine::state::BlockIndexMap::One(_, _) => arms.1 += 1,
-            crate::engine::state::BlockIndexMap::Many(_) => arms.2 += 1,
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut arms = (0usize, 0usize, 0usize);
+        for bucket in shard.bucket_index.bucket_map.values() {
+            match &bucket.block_index {
+                crate::engine::state::BlockIndexMap::Empty => arms.0 += 1,
+                crate::engine::state::BlockIndexMap::One(_, _) => arms.1 += 1,
+                crate::engine::state::BlockIndexMap::Many(_) => arms.2 += 1,
+            }
         }
-    }
-    arms
+        arms
+    })
 }
 
 fn total<T>(contents: &BTreeMap<u32, BTreeSet<T>>) -> usize {
@@ -374,7 +378,7 @@ fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
             assert_eq!(
                 hist.blocks(),
                 keys.len(),
-                "{records}/{end_routing_bucket}: the index holds {} pages for {} written keys; \
+                "{records}/{end_routing_bucket}: the index holds {} blocks for {} written keys; \
                  the histogram below is not over the fixture",
                 hist.blocks(),
                 keys.len()
@@ -398,7 +402,7 @@ fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
         // THE WIDE ARM REPRODUCES #1959. One key, one bucket, essentially no collision.
         assert!(
             wide.single_block_fraction() > 0.99,
-            "on the whole keyspace {records} routed keys gave a single-page fraction of {:.5}; \
+            "on the whole keyspace {records} routed keys gave a single-block fraction of {:.5}; \
              #1959 measured 0.99900 and this arm is meant to reproduce it",
             wide.single_block_fraction()
         );
@@ -422,20 +426,20 @@ fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
         // THE ANTI-CONSTANT ASSERTION.
         assert!(
             narrow.multi_block() > 0,
-            "the narrow arm at {records} records reached no bucket holding more than one page, so \
+            "the narrow arm at {records} records reached no bucket holding more than one block, so \
              it cannot tell a correct `BlockIndexMap` from a constant answering `One`"
         );
 
         // AND THE FILL IS THE FINDING. The same keys, the same workload, the same engine.
         assert!(
             narrow.single_block_fraction() < 0.25,
-            "the narrow arm at {records} records is {:.5} single-page; if a production-range shard \
-             were still single-page-dominated then #1959's reading would hold at both widths and \
+            "the narrow arm at {records} records is {:.5} single-block; if a production-range shard \
+             were still single-block-dominated then #1959's reading would hold at both widths and \
              the range would not be the lever",
             narrow.single_block_fraction()
         );
         println!(
-            "  {records} routed keys: whole keyspace {:.4} pages a bucket over {} buckets, \
+            "  {records} routed keys: whole keyspace {:.4} blocks a bucket over {} buckets, \
              0..{NARROW_END} {:.4} over {} -- a factor of {:.1} on the bucket count",
             wide.mean(),
             wide.buckets(),
@@ -460,7 +464,7 @@ fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
     );
     assert!(
         narrow_large.mean() > narrow_small.mean() * 5.0,
-        "on 0..{NARROW_END} a tenfold corpus moved the pages a bucket holds from {:.4} only to \
+        "on 0..{NARROW_END} a tenfold corpus moved the blocks a bucket holds from {:.4} only to \
          {:.4}; the bucket count is capped by the range, so the fill is what must grow",
         narrow_small.mean(),
         narrow_large.mean()
@@ -468,7 +472,7 @@ fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
 }
 
 // =============================================================================================
-// 2. THE MECHANISM: ROUTING TAKES THE KEY, THE HANDLE TAKES THE COMPONENT
+// 2. THE MECHANISM: ROUTING TAKES THE KEY, THE HANDLE TAKES THE ELEMENT NAME
 // =============================================================================================
 
 /// WHY A CONTAINER STORE PUTS A HUNDRED BLOCKS IN ONE BUCKET, read off the two functions.
@@ -479,12 +483,12 @@ fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
 /// things:
 ///
 ///   * `block_routing_bucket(object_key, start, end)` takes the OBJECT KEY and nothing else;
-///   * `state::block_index_handle(page)` -- the block's handle, and the key of `BlockIndexMap` --
-///     hashes `page.component` as a term of its own, which is what keeps a container's fields
+///   * `state::block_index_handle(block)` -- the block's handle, and the key of `BlockIndexMap` --
+///     hashes `block.element_name` as a term of its own, which is what keeps a container's fields
 ///     from overwriting each other in one entry.
 ///
 /// `stable_block_object_id(shard, kind, key)` is a THIRD thing and takes neither: since the
-/// component left it, a hash's hundred fields are ONE object id, a hundred distinct block handles,
+/// element name left it, a hash's hundred fields are ONE object id, a hundred distinct block handles,
 /// and one bucket at ANY range. Narrowing the range cannot split a container; widening it cannot
 /// spread one. The seeded arm below holds the handle count -- `total(&handles)` over
 /// `bucket_handle_sets` is asserted at `CONTAINERS * MEMBERS` -- so the collapse asserted in the
@@ -496,14 +500,14 @@ fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
 /// rust-internal: reads the engine's own placement functions, no product behaviour
 #[test]
 #[ignore = "seeds a container store; run by name"]
-fn routing_never_sees_the_component_which_is_why_a_containers_blocks_share_one_bucket() {
+fn routing_never_sees_the_element_name_which_is_why_a_containers_blocks_share_one_bucket() {
     // --- Against the functions themselves, at both widths. ---
     for end_routing_bucket in [WIDE_END, NARROW_END] {
         let key = "bag-000000";
         let home = block_routing_bucket(key, 0, end_routing_bucket);
         let mut ids: BTreeSet<u64> = BTreeSet::new();
         for _f in 0..100 {
-            // The routing call takes the key. There is no component argument to give it,
+            // The routing call takes the key. There is no element name argument to give it,
             // and since this change there is none to give the identity call either.
             assert_eq!(
                 block_routing_bucket(key, 0, end_routing_bucket),
@@ -515,7 +519,7 @@ fn routing_never_sees_the_component_which_is_why_a_containers_blocks_share_one_b
         assert_eq!(
             ids.len(),
             1,
-            "a hundred components gave {} distinct object ids on 0..{end_routing_bucket}, not 1. \
+            "a hundred element names gave {} distinct object ids on 0..{end_routing_bucket}, not 1. \
              The id names the OBJECT now, so every field of one hash is the same object and this \
              set is supposed to hold exactly one number",
             ids.len()
@@ -552,7 +556,7 @@ fn routing_never_sees_the_component_which_is_why_a_containers_blocks_share_one_b
         assert_eq!(
             total(&handles),
             CONTAINERS * MEMBERS,
-            "the index holds {} pages for {} written fields",
+            "the index holds {} blocks for {} written fields",
             total(&handles),
             CONTAINERS * MEMBERS
         );
@@ -566,7 +570,7 @@ fn routing_never_sees_the_component_which_is_why_a_containers_blocks_share_one_b
             assert!(
                 held.contains(key),
                 "{key} routes to bucket {home} on 0..{end_routing_bucket} and that bucket does \
-                 not hold it; filing and routing disagree, which is the shape that makes a page \
+                 not hold it; filing and routing disagree, which is the shape that makes a block \
                  invisible to a scoped reader"
             );
         }
@@ -587,7 +591,7 @@ fn routing_never_sees_the_component_which_is_why_a_containers_blocks_share_one_b
             .collect();
         assert!(
             split.is_empty(),
-            "{} container keys had pages in more than one bucket on 0..{end_routing_bucket} \
+            "{} container keys had blocks in more than one bucket on 0..{end_routing_bucket} \
              ({:?}); a container is one object key and one object key is one bucket at any range",
             split.len(),
             &split[..split.len().min(5)]
@@ -604,13 +608,13 @@ fn routing_never_sees_the_component_which_is_why_a_containers_blocks_share_one_b
         assert_eq!(
             hist.counts.get(&1).copied().unwrap_or_default(),
             0,
-            "a container store on 0..{end_routing_bucket} produced a single-page bucket; every \
-             field is its own page under one key, so none is possible"
+            "a container store on 0..{end_routing_bucket} produced a single-block bucket; every \
+             field is its own block under one key, so none is possible"
         );
         assert_eq!(
             hist.widest(),
             MEMBERS,
-            "the widest bucket on 0..{end_routing_bucket} holds {} pages, not the {MEMBERS} \
+            "the widest bucket on 0..{end_routing_bucket} holds {} blocks, not the {MEMBERS} \
              fields a container was written with",
             hist.widest()
         );
@@ -684,7 +688,7 @@ fn the_narrow_range_holds_the_same_blocks_the_wide_one_does_bucket_for_bucket() 
             contents.keys().copied().collect::<BTreeSet<u32>>(),
             routed.keys().copied().collect::<BTreeSet<u32>>(),
             "on 0..{end_routing_bucket} the index occupies {} buckets and routing names {}; a \
-             bucket in one and not the other is a page nothing summarises",
+             bucket in one and not the other is a block nothing summarises",
             contents.len(),
             routed.len()
         );
@@ -713,16 +717,16 @@ fn the_narrow_range_holds_the_same_blocks_the_wide_one_does_bucket_for_bucket() 
         key_sets.insert(end_routing_bucket, contents);
     }
 
-    // 3. THE SAME BLOCKS, REGROUPED. The handle is `state::block_index_handle(page)`, which
+    // 3. THE SAME BLOCKS, REGROUPED. The handle is `state::block_index_handle(block)`, which
     // hashes the block's own fields and carries no bucket, so an identical handle set is what
     // says the narrow store holds the same blocks and not merely the same number of them.
     let wide = handle_sets.get(&WIDE_END).expect("wide handles");
     let narrow = handle_sets.get(&NARROW_END).expect("narrow handles");
     assert_eq!(
         wide, narrow,
-        "the whole-keyspace store holds {} page handles and the 0..{NARROW_END} store holds {}; \
-         {} are in one and not the other. The range regroups pages; it must not change which \
-         pages exist",
+        "the whole-keyspace store holds {} block handles and the 0..{NARROW_END} store holds {}; \
+         {} are in one and not the other. The range regroups blocks; it must not change which \
+         blocks exist",
         wide.len(),
         narrow.len(),
         wide.symmetric_difference(narrow).count()
@@ -737,7 +741,7 @@ fn the_narrow_range_holds_the_same_blocks_the_wide_one_does_bucket_for_bucket() 
          not move, the set equality above compares a store with itself and asserts nothing"
     );
     println!(
-        "  the same {} page handles, regrouped from {wide_buckets} buckets into {narrow_buckets}",
+        "  the same {} block handles, regrouped from {wide_buckets} buckets into {narrow_buckets}",
         wide.len()
     );
 }
@@ -788,7 +792,7 @@ fn a_store_reopened_on_the_other_range_keeps_every_block_in_both_directions() {
             assert_eq!(
                 handles_before.len(),
                 RECORDS,
-                "{direction}: the store went in holding {} pages for {RECORDS} keys",
+                "{direction}: the store went in holding {} blocks for {RECORDS} keys",
                 handles_before.len()
             );
             engine.flush_shard_index(1);
@@ -803,7 +807,7 @@ fn a_store_reopened_on_the_other_range_keeps_every_block_in_both_directions() {
             readable,
             RECORDS,
             "{direction} from 0..{from_end} to 0..{to_end}: {readable} of {RECORDS} records \
-             survived. A page filed under a bucket nothing summarises is supposed to be invisible \
+             survived. A block filed under a bucket nothing summarises is supposed to be invisible \
              to a SCOPED reader and still reachable by the full walk; unreadable is active loss"
         );
 
@@ -814,7 +818,7 @@ fn a_store_reopened_on_the_other_range_keeps_every_block_in_both_directions() {
         assert_eq!(
             handles_after,
             handles_before,
-            "{direction} from 0..{from_end} to 0..{to_end}: {} page handles went in and {} came \
+            "{direction} from 0..{from_end} to 0..{to_end}: {} block handles went in and {} came \
              back; {} are in one and not the other",
             handles_before.len(),
             handles_after.len(),
@@ -848,15 +852,14 @@ fn a_store_reopened_on_the_other_range_keeps_every_block_in_both_directions() {
             .map(|handles| handles.len())
             .sum();
 
-        let entries = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard 1");
+        let entries = engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
             collect_live_block_entries(shard).len()
-        };
+        });
         println!(
             "  {direction} 0..{from_end} -> 0..{to_end}: {readable}/{RECORDS} readable, \
-             {entries} live pages, {buckets_before} buckets -> {} buckets, {} buckets holding \
-             {blocks_outside} pages above the shard's end",
+             {entries} live blocks, {buckets_before} buckets -> {} buckets, {} buckets holding \
+             {blocks_outside} blocks above the shard's end",
             after.len(),
             outside.len()
         );
@@ -879,9 +882,9 @@ fn a_store_reopened_on_the_other_range_keeps_every_block_in_both_directions() {
             assert_eq!(
                 blocks_outside,
                 RECORDS,
-                "{direction} from 0..{from_end} to 0..{to_end}: {blocks_outside} of {RECORDS} pages \
+                "{direction} from 0..{from_end} to 0..{to_end}: {blocks_outside} of {RECORDS} blocks \
                  came back filed above the shard's end, not all of them. The engine does not \
-                 re-file a page whose address carries an explicit bucket, so either every page is \
+                 re-file a block whose address carries an explicit bucket, so either every block is \
                  outside or the write path has stopped stamping one -- a partial count means the \
                  two halves of this fixture disagree and neither figure can be read"
             );
@@ -1034,41 +1037,42 @@ fn filling_a_bucket_trades_a_node_a_block_for_a_map_node_a_bucket_and_the_fill_d
             let keys = seed_routed(&engine, records);
             let arms = block_index_arms(&engine);
 
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard 1");
-            let buckets = shard.bucket_index.bucket_map.len();
-            let blocks: usize = shard
-                .bucket_index
-                .bucket_map
-                .values()
-                .map(|bucket| bucket.block_index.len())
-                .sum();
-            assert_eq!(
-                blocks,
-                keys.len(),
-                "{records}/{end_routing_bucket}: the map holds {blocks} pages for {} keys, so the \
-                 per-page divisor below is not the fixture's",
-                keys.len()
-            );
-            assert!(buckets > 0, "{records}/{end_routing_bucket}: no buckets to divide by");
-
-            let (bytes, allocs) = clone_counts(&shard.bucket_index.bucket_map);
-            assert!(
-                bytes > 0 && allocs > 0,
-                "{records}/{end_routing_bucket}: the instrument charged {bytes} B in {allocs} \
-                 calls for a map of {buckets} buckets; a zero reading is the instrument failing, \
-                 not the map being free"
-            );
-            observed.insert(
-                (records, end_routing_bucket),
-                Arm {
-                    bytes,
-                    allocs,
-                    buckets,
+            engine.shards.with_state(1, |state| {
+                let shard = state.expect("shard 1");
+                let buckets = shard.bucket_index.bucket_map.len();
+                let blocks: usize = shard
+                    .bucket_index
+                    .bucket_map
+                    .values()
+                    .map(|bucket| bucket.block_index.len())
+                    .sum();
+                assert_eq!(
                     blocks,
-                    arms,
-                },
-            );
+                    keys.len(),
+                    "{records}/{end_routing_bucket}: the map holds {blocks} blocks for {} keys, so the \
+                     per-block divisor below is not the fixture's",
+                    keys.len()
+                );
+                assert!(buckets > 0, "{records}/{end_routing_bucket}: no buckets to divide by");
+
+                let (bytes, allocs) = clone_counts(&shard.bucket_index.bucket_map);
+                assert!(
+                    bytes > 0 && allocs > 0,
+                    "{records}/{end_routing_bucket}: the instrument charged {bytes} B in {allocs} \
+                     calls for a map of {buckets} buckets; a zero reading is the instrument failing, \
+                     not the map being free"
+                );
+                observed.insert(
+                    (records, end_routing_bucket),
+                    Arm {
+                        bytes,
+                        allocs,
+                        buckets,
+                        blocks,
+                        arms,
+                    },
+                );
+            })
         }
     }
 
@@ -1107,8 +1111,8 @@ fn filling_a_bucket_trades_a_node_a_block_for_a_map_node_a_bucket_and_the_fill_d
 
         assert_eq!(
             wide.blocks, narrow.blocks,
-            "the two arms at {records} records hold {} and {} pages; a per-page figure over \
-             different page counts is two questions",
+            "the two arms at {records} records hold {} and {} blocks; a per-block figure over \
+             different block counts is two questions",
             wide.blocks, narrow.blocks
         );
         assert!(
@@ -1123,22 +1127,22 @@ fn filling_a_bucket_trades_a_node_a_block_for_a_map_node_a_bucket_and_the_fill_d
         assert_eq!(
             wide.arms.2, 0,
             "on the whole keyspace {} buckets are already on the `Many` arm at {records} records; \
-             at one page a bucket none should be, and if any are then the wide arm is not the \
-             single-page shape every figure here is compared against",
+             at one block a bucket none should be, and if any are then the wide arm is not the \
+             single-block shape every figure here is compared against",
             wide.arms.2
         );
         assert!(
             narrow.arms.2 > 0,
             "on 0..{NARROW_END} no bucket reached the `Many` arm at {records} records, so the \
-             fill did not happen and the per-page figures below compare two single-page stores"
+             fill did not happen and the per-block figures below compare two single-block stores"
         );
 
         // NEITHER DIRECTION IS ASSERTED. The fill trades one node per BLOCK for one node per
         // BUCKET plus a `BTreeMap` node per filled bucket, and which of those is larger depends
         // on the fill -- so the sign is reported, with the arm counts that explain it.
         println!(
-            "  {records} records: allocations a page {:.4} -> {:.4} ({:+.1}%); bytes a page \
-             {:.1} -> {:.1} ({:+.1}%); page index arms One {} -> {}, Many {} -> {}",
+            "  {records} records: allocations a block {:.4} -> {:.4} ({:+.1}%); bytes a block \
+             {:.1} -> {:.1} ({:+.1}%); block index arms One {} -> {}, Many {} -> {}",
             wide.allocs_per_block(),
             narrow.allocs_per_block(),
             100.0 * (narrow.allocs_per_block() - wide.allocs_per_block()) / wide.allocs_per_block(),
@@ -1163,17 +1167,17 @@ fn filling_a_bucket_trades_a_node_a_block_for_a_map_node_a_bucket_and_the_fill_d
     let small_ratio = small_narrow.allocs_per_block() / small_wide.allocs_per_block();
     let large_ratio = large_narrow.allocs_per_block() / large_wide.allocs_per_block();
     println!(
-        "  the fill deepens from {:.2} to {:.2} pages a bucket between the two corpus sizes, and \
+        "  the fill deepens from {:.2} to {:.2} blocks a bucket between the two corpus sizes, and \
          the allocation ratio moves from {small_ratio:.3} to {large_ratio:.3}",
         small_narrow.blocks as f64 / small_narrow.buckets as f64,
         large_narrow.blocks as f64 / large_narrow.buckets as f64
     );
     assert!(
         large_ratio < small_ratio,
-        "the narrow range costs {large_ratio:.3}x the allocations a page at {LARGE} records and \
-         {small_ratio:.3}x at {SMALL}. A deeper fill spreads the map node over more pages, so the \
+        "the narrow range costs {large_ratio:.3}x the allocations a block at {LARGE} records and \
+         {small_ratio:.3}x at {SMALL}. A deeper fill spreads the map node over more blocks, so the \
          larger corpus must be the better of the two; if it is not, the node is not what the \
-         per-page figure is tracking"
+         per-block figure is tracking"
     );
 }
 
@@ -1232,51 +1236,52 @@ fn filling_a_bucket_coarsens_the_dirty_set_by_exactly_the_keys_it_holds() {
         load_on(&engine, end_routing_bucket);
         let keys = seed_routed(&engine, SMALL);
 
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard 1");
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard 1");
 
-        // DENOMINATOR: a freshly written store has every key dirty. If it did not, the drain
-        // below would drop nothing and report a clean zero for the wrong reason.
-        let dirty_buckets: Vec<(u32, u64)> = shard.dirty_objects.bucket_counts().collect();
-        let dirty_keys: usize = dirty_buckets.iter().map(|(_, count)| *count as usize).sum();
-        assert_eq!(
-            dirty_keys,
-            keys.len(),
-            "on 0..{end_routing_bucket} the dirty index holds {dirty_keys} keys after writing {}; \
-             the drain below is not over the fixture",
-            keys.len()
-        );
+            // DENOMINATOR: a freshly written store has every key dirty. If it did not, the drain
+            // below would drop nothing and report a clean zero for the wrong reason.
+            let dirty_buckets: Vec<(u32, u64)> = shard.dirty_objects.bucket_counts().collect();
+            let dirty_keys: usize = dirty_buckets.iter().map(|(_, count)| *count as usize).sum();
+            assert_eq!(
+                dirty_keys,
+                keys.len(),
+                "on 0..{end_routing_bucket} the dirty index holds {dirty_keys} keys after writing {}; \
+                 the drain below is not over the fixture",
+                keys.len()
+            );
 
-        let (empty_arm, one_arm, many_arm) = shard.dirty_objects.bucket_arms();
-        assert_eq!(
-            empty_arm, 0,
-            "on 0..{end_routing_bucket} {empty_arm} dirty buckets hold an Empty key set; a set \
-             that empties is meant to be dropped from the map by its caller"
-        );
+            let (empty_arm, one_arm, many_arm) = shard.dirty_objects.bucket_arms();
+            assert_eq!(
+                empty_arm, 0,
+                "on 0..{end_routing_bucket} {empty_arm} dirty buckets hold an Empty key set; a set \
+                 that empties is meant to be dropped from the map by its caller"
+            );
 
-        // THE MEASUREMENT: drain ONE bucket -- what a dump of one bucket drops -- and count it.
-        // The widest bucket, because that is the amplification an operator actually meets.
-        let widest = dirty_buckets
-            .iter()
-            .max_by_key(|(_, count)| *count)
-            .map(|(routing_bucket, _)| *routing_bucket)
-            .expect("a freshly written store has a dirty bucket");
-        let dropped = shard.dirty_objects.drain_buckets(&[widest]);
-        assert!(
-            dropped > 0,
-            "on 0..{end_routing_bucket} draining bucket {widest} dropped nothing, so this arm \
-             measures the drain not running rather than what it drains"
-        );
+            // THE MEASUREMENT: drain ONE bucket -- what a dump of one bucket drops -- and count it.
+            // The widest bucket, because that is the amplification an operator actually meets.
+            let widest = dirty_buckets
+                .iter()
+                .max_by_key(|(_, count)| *count)
+                .map(|(routing_bucket, _)| *routing_bucket)
+                .expect("a freshly written store has a dirty bucket");
+            let dropped = shard.dirty_objects.drain_buckets(&[widest]);
+            assert!(
+                dropped > 0,
+                "on 0..{end_routing_bucket} draining bucket {widest} dropped nothing, so this arm \
+                 measures the drain not running rather than what it drains"
+            );
 
-        println!(
-            "  0..{end_routing_bucket}: {} dirty buckets over {dirty_keys} dirty keys; \
-             DirtyKeySet arms (Empty {empty_arm}, One {one_arm}, Many {many_arm}); draining the \
-             widest bucket dropped {dropped} keys"
-        , dirty_buckets.len());
-        observed.insert(
-            end_routing_bucket,
-            (dirty_buckets.len(), dirty_keys, one_arm, many_arm, dropped),
-        );
+            println!(
+                "  0..{end_routing_bucket}: {} dirty buckets over {dirty_keys} dirty keys; \
+                 DirtyKeySet arms (Empty {empty_arm}, One {one_arm}, Many {many_arm}); draining the \
+                 widest bucket dropped {dropped} keys"
+            , dirty_buckets.len());
+            observed.insert(
+                end_routing_bucket,
+                (dirty_buckets.len(), dirty_keys, one_arm, many_arm, dropped),
+            );
+        })
     }
 
     let (wide_buckets, _, wide_one, wide_many, wide_dropped) =
@@ -1416,32 +1421,33 @@ fn an_objects_bucket_cannot_be_recomputed_from_its_key_once_the_range_has_moved(
 
     // And the stored lookup is right exactly where the recomputation is wrong: its refs carry the
     // bucket as filed rather than as computed.
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut checked = 0usize;
-    for (_model, object, refs) in shard.bucket_index.object_block_lookup.iter() {
-        let sits_in = actual.get(object.as_ref()).copied();
-        for block_ref in refs.iter() {
-            assert_eq!(
-                Some(block_ref.routing_bucket),
-                sits_in,
-                "the lookup files {object} in bucket {} while the bucket map holds it in {sits_in:?}",
-                block_ref.routing_bucket
-            );
-            checked += 1;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut checked = 0usize;
+        for (_model, object, refs) in shard.bucket_index.object_block_lookup.iter() {
+            let sits_in = actual.get(object.as_ref()).copied();
+            for block_ref in refs.iter() {
+                assert_eq!(
+                    Some(block_ref.routing_bucket),
+                    sits_in,
+                    "the lookup files {object} in bucket {} while the bucket map holds it in {sits_in:?}",
+                    block_ref.routing_bucket
+                );
+                checked += 1;
+            }
         }
-    }
-    assert_eq!(
-        checked, KEYS,
-        "checked {checked} stored block refs against {KEYS} objects; a lookup that held none \
-         would agree with the bucket map trivially"
-    );
+        assert_eq!(
+            checked, KEYS,
+            "checked {checked} stored block refs against {KEYS} objects; a lookup that held none \
+             would agree with the bucket map trivially"
+        );
+    })
 }
 
 /// WHAT A DERIVED READ WOULD COST, COUNTED, AT BOTH POPULATIONS.
 ///
 /// Suppose the bucket were somehow known. A bucket's blocks are held as a flat list sorted by
-/// HANDLE, and `block_index_handle` hashes the object key, the component and the whole address
+/// HANDLE, and `block_index_handle` hashes the object key, the element name and the whole address
 /// together -- so the list's order carries no trace of the object key. Finding one object's
 /// blocks in it is a walk of the WHOLE list: there is no bisection, because the list is not
 /// ordered on what is being looked for, and no early stop, because nothing says how many blocks
@@ -1459,42 +1465,43 @@ fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
     #[derive(Default)]
     struct Walk {
         lengths: Vec<usize>,
-        components: Vec<usize>,
+        element_names: Vec<usize>,
         scattered: usize,
         objects: usize,
     }
 
     fn measure(engine: &TemporalEngine) -> Walk {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let mut walk = Walk::default();
-        let mut by_bucket: BTreeMap<u32, Vec<(u64, String)>> = BTreeMap::new();
-        for (routing_bucket, handle, object_key, _block) in
-            super::blocks_with_identity(&shard.bucket_index)
-        {
-            by_bucket
-                .entry(routing_bucket)
-                .or_default()
-                .push((handle, object_key.to_string()));
-        }
-        for entries in by_bucket.values() {
-            let mut per_object: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-            for (at, (_handle, key)) in entries.iter().enumerate() {
-                per_object.entry(key.clone()).or_default().push(at);
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
+            let mut walk = Walk::default();
+            let mut by_bucket: BTreeMap<u32, Vec<(u64, String)>> = BTreeMap::new();
+            for (routing_bucket, handle, object_key, _block) in
+                super::blocks_with_identity(&shard.bucket_index)
+            {
+                by_bucket
+                    .entry(routing_bucket)
+                    .or_default()
+                    .push((handle, object_key.to_string()));
             }
-            for positions in per_object.values() {
-                walk.objects += 1;
-                // A walk cannot stop before the end: it has no count to stop on.
-                walk.lengths.push(entries.len());
-                walk.components.push(positions.len());
-                let first = *positions.first().expect("non-empty");
-                let last = *positions.last().expect("non-empty");
-                if last - first + 1 != positions.len() {
-                    walk.scattered += 1;
+            for entries in by_bucket.values() {
+                let mut per_object: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                for (at, (_handle, key)) in entries.iter().enumerate() {
+                    per_object.entry(key.clone()).or_default().push(at);
+                }
+                for positions in per_object.values() {
+                    walk.objects += 1;
+                    // A walk cannot stop before the end: it has no count to stop on.
+                    walk.lengths.push(entries.len());
+                    walk.element_names.push(positions.len());
+                    let first = *positions.first().expect("non-empty");
+                    let last = *positions.last().expect("non-empty");
+                    if last - first + 1 != positions.len() {
+                        walk.scattered += 1;
+                    }
                 }
             }
-        }
-        walk
+            walk
+        })
     }
 
     fn pct(sorted: &[usize], p: f64) -> usize {
@@ -1509,12 +1516,12 @@ fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
         let mut sorted = walk.lengths.clone();
         sorted.sort_unstable();
         let mean = sorted.iter().sum::<usize>() as f64 / sorted.len() as f64;
-        let blocks: usize = walk.components.iter().sum();
+        let blocks: usize = walk.element_names.iter().sum();
         let mean_blocks = blocks as f64 / walk.objects as f64;
         // What the shipped shape probes: the `One` arm is inline and probes nothing, the `Many`
         // arm bisects.
         let probes: f64 = walk
-            .components
+            .element_names
             .iter()
             .map(|n| if *n <= 1 { 0.0 } else { (*n as f64).log2().ceil() })
             .sum::<f64>()
@@ -1524,7 +1531,7 @@ fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
              examines p50 {} p90 {} p99 {} MAX {} mean {mean:.4} entries | the shipped lookup \
              probes {probes:.4} | {} of {} objects have their blocks SCATTERED through the list",
             walk.objects,
-            walk.components.iter().copied().max().unwrap_or(0),
+            walk.element_names.iter().copied().max().unwrap_or(0),
             pct(&sorted, 0.50),
             pct(&sorted, 0.90),
             pct(&sorted, 0.99),
@@ -1550,11 +1557,11 @@ fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
         "the routed arm measured no objects, so every figure it reports is vacuous"
     );
     assert_eq!(
-        routed.components.iter().copied().max(),
+        routed.element_names.iter().copied().max(),
         Some(1),
         "the routed arm's widest object holds {:?} blocks; this population is defined by holding \
          one, and if it does not the two populations below are the same population",
-        routed.components.iter().copied().max()
+        routed.element_names.iter().copied().max()
     );
 
     // POPULATION TWO: containers on the same range -- a hundred blocks an object.
@@ -1569,11 +1576,11 @@ fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
         walk
     };
     assert_eq!(
-        container.components.iter().copied().max(),
+        container.element_names.iter().copied().max(),
         Some(100),
         "the container arm's widest object holds {:?} blocks rather than 100, so it is not the \
          population it claims to be",
-        container.components.iter().copied().max()
+        container.element_names.iter().copied().max()
     );
 
     // NEITHER ARM ABOVE CAN ANSWER WHETHER AN OBJECT'S BLOCKS ARE CONTIGUOUS IN THE LIST, and
@@ -1602,7 +1609,7 @@ fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
     println!(
         "  CONTIGUITY, on the one arm that can answer it: {} of {} objects have their blocks \
          SCATTERED through their bucket's list rather than sitting in one run. The list is sorted \
-         by HANDLE and the handle hashes the object key, the component and the address together, \
+         by HANDLE and the handle hashes the object key, the element name and the address together, \
          so the order carries no trace of the object -- a derived walk cannot bisect to a run and \
          cannot stop at the end of one.",
         crowded.scattered, crowded.objects
@@ -1634,18 +1641,18 @@ fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
     );
 }
 
-// `a_walk_of_the_flat_list_answers_in_handle_order_not_component_order` WAS HERE, AND IT IS GONE
+// `a_walk_of_the_flat_list_answers_in_handle_order_not_element_name_order` WAS HERE, AND IT IS GONE
 // FOR TWO REASONS -- ONE OF WHICH WAS TRUE BEFORE THIS COMMIT TOUCHED ANYTHING.
 //
 // ITS SUBJECT NO LONGER EXISTS. It asserted that a walk of a bucket's flat block list answers in
-// handle order while `ObjectBlockRefs::position` bisects `by_component` in COMPONENT order, so a
-// derived read would have to sort. `by_component` and `position` are both gone: an object has one
-// slot, so there is no component order for a derived answer to come back in the wrong one of.
+// handle order while `ObjectBlockRefs::position` bisects `by_element_name` in ELEMENT NAME order, so a
+// derived read would have to sort. `by_element_name` and `position` are both gone: an object has one
+// slot, so there is no element name order for a derived answer to come back in the wrong one of.
 //
 // AND IT COULD ONLY EVER HAVE FAILED. Both sides of its comparison were vectors of EMPTY STRINGS.
-// `walked` pushed `String::new()` per page by construction, and `held` pushed
-// `component.component.as_deref().unwrap_or("")` -- and every entry's component was already `None`
-// once the element name came off the page entry, so every `held` element was `""` too. So
+// `walked` pushed `String::new()` per block by construction, and `held` pushed
+// `element_name.element_name.as_deref().unwrap_or("")` -- and every entry's element name was already `None`
+// once the element name came off the block entry, so every `held` element was `""` too. So
 // `walked == held` for every object, `differed` stayed 0, and the closing
 // `assert_eq!(differed, compared)` was unsatisfiable for any non-empty fixture. It never reported
 // that because the arm carries `#[ignore]` and is run only by name: an assertion inside a test
@@ -1695,29 +1702,30 @@ fn the_bucket_a_block_is_filed_in_is_the_bucket_its_key_computes_within_one_rang
     }
 
     fn check(engine: &TemporalEngine, end_routing_bucket: u32) -> Verdict {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        // THE COMPARISON IS DERIVED-AGAINST-FILED AND THAT IS WHY THE POSITION DOOR IS RIGHT
-        // HERE. What is recomputed is where a key WOULD route on this range; the lookup records
-        // the bucket each page was FILED under, which is the bucket it sits in. So the inversion
-        // answers for every page, and a disagreement between the two is the finding rather than
-        // a missing name.
-        let mut verdict = Verdict { blocks: 0, filed_elsewhere: Vec::new() };
-        for (routing_bucket, _handle, object_key, block) in
-            super::blocks_with_identity(&shard.bucket_index)
-        {
-            if block.deleted {
-                continue;
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
+            // THE COMPARISON IS DERIVED-AGAINST-FILED AND THAT IS WHY THE POSITION DOOR IS RIGHT
+            // HERE. What is recomputed is where a key WOULD route on this range; the lookup records
+            // the bucket each block was FILED under, which is the bucket it sits in. So the inversion
+            // answers for every block, and a disagreement between the two is the finding rather than
+            // a missing name.
+            let mut verdict = Verdict { blocks: 0, filed_elsewhere: Vec::new() };
+            for (routing_bucket, _handle, object_key, block) in
+                super::blocks_with_identity(&shard.bucket_index)
+            {
+                if block.deleted() {
+                    continue;
+                }
+                verdict.blocks += 1;
+                let computed = block_routing_bucket(&object_key, 0, end_routing_bucket);
+                if computed != routing_bucket {
+                    verdict
+                        .filed_elsewhere
+                        .push((object_key.to_string(), routing_bucket, computed));
+                }
             }
-            verdict.blocks += 1;
-            let computed = block_routing_bucket(&object_key, 0, end_routing_bucket);
-            if computed != routing_bucket {
-                verdict
-                    .filed_elsewhere
-                    .push((object_key.to_string(), routing_bucket, computed));
-            }
-        }
-        verdict
+            verdict
+        })
     }
 
     fn report(stage: &str, v: &Verdict) {
@@ -1776,11 +1784,10 @@ fn the_bucket_a_block_is_filed_in_is_the_bucket_its_key_computes_within_one_rang
         // PATH THREE: RELEASE AND RELOAD. A released bucket's blocks come back from the model maps,
         // where `rebuild_bucket_first_index` stamps only the object id -- the documented way a
         // block comes out of a reconstruct still unrouted.
-        let buckets: Vec<u32> = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let buckets: Vec<u32> = engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
             shard.bucket_index.bucket_map.keys().copied().take(16).collect()
-        };
+        });
         let released = engine.release_bucket_index_blocks(1, buckets.clone());
         println!(
             "      release of {} buckets: (released, refused, blocks) = {released:?}",
@@ -1900,56 +1907,57 @@ fn the_loaded_range_is_reachable_from_the_state_the_bucket_set_reader_already_ta
     let routed = seed_routed(&engine, 400);
     let containers = seed_container(&engine, 8, 100);
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
 
-    // The shard knows its own range, and it is the one it was loaded on.
-    let (start, end) = shard.routing_range();
-    assert_eq!(
-        (start, end),
-        (0, NARROW_END),
-        "the shard reports the range 0..{end} after being loaded on 0..{NARROW_END}; if a loaded \
-         shard did not carry its own range the recomputation below would have nothing to use"
-    );
+        // The shard knows its own range, and it is the one it was loaded on.
+        let (start, end) = shard.routing_range();
+        assert_eq!(
+            (start, end),
+            (0, NARROW_END),
+            "the shard reports the range 0..{end} after being loaded on 0..{NARROW_END}; if a loaded \
+             shard did not carry its own range the recomputation below would have nothing to use"
+        );
 
-    let mut compared = 0usize;
-    let mut agreed = 0usize;
-    for key in routed.iter().chain(containers.iter()) {
-        // What the lookup reports, the way the bucket-set reader reports it.
-        let mut reported: BTreeSet<u32> = BTreeSet::new();
-        for kind in crate::engine::storage_model_kinds() {
-            if let Some(entry) = shard.bucket_index.object_block_refs(kind, key) {
-                reported.extend(entry.iter().map(|block_ref| block_ref.routing_bucket));
+        let mut compared = 0usize;
+        let mut agreed = 0usize;
+        for key in routed.iter().chain(containers.iter()) {
+            // What the lookup reports, the way the bucket-set reader reports it.
+            let mut reported: BTreeSet<u32> = BTreeSet::new();
+            for kind in crate::engine::storage_model_kinds() {
+                if let Some(entry) = shard.bucket_index.object_block_refs(kind, key) {
+                    reported.extend(entry.iter().map(|block_ref| block_ref.routing_bucket));
+                }
+            }
+            if reported.is_empty() {
+                continue;
+            }
+            compared += 1;
+            // An object's blocks share ONE bucket, so the set the lookup reports is one element and
+            // the recomputation can be compared against it directly.
+            let computed = block_routing_bucket(key, start, end);
+            if reported.len() == 1 && reported.contains(&computed) {
+                agreed += 1;
             }
         }
-        if reported.is_empty() {
-            continue;
-        }
-        compared += 1;
-        // An object's blocks share ONE bucket, so the set the lookup reports is one element and
-        // the recomputation can be compared against it directly.
-        let computed = block_routing_bucket(key, start, end);
-        if reported.len() == 1 && reported.contains(&computed) {
-            agreed += 1;
-        }
-    }
-    assert_eq!(
-        compared,
-        routed.len() + containers.len(),
-        "compared {compared} objects against {} written; a lookup holding fewer would make the \
-         agreement below a statement about a subset",
-        routed.len() + containers.len()
-    );
-    println!(
-        "  {agreed} of {compared} objects: the bucket set the lookup reports is the single bucket \
-         recomputed from the range the shard itself carries. The range is reachable at the call \
-         site, so that reader is threadable and NOT the refutation."
-    );
-    assert_eq!(
-        agreed, compared,
-        "only {agreed} of {compared} objects agreed, so the recomputation does not reproduce what \
-         the lookup reports even with the loaded range in hand"
-    );
+        assert_eq!(
+            compared,
+            routed.len() + containers.len(),
+            "compared {compared} objects against {} written; a lookup holding fewer would make the \
+             agreement below a statement about a subset",
+            routed.len() + containers.len()
+        );
+        println!(
+            "  {agreed} of {compared} objects: the bucket set the lookup reports is the single bucket \
+             recomputed from the range the shard itself carries. The range is reachable at the call \
+             site, so that reader is threadable and NOT the refutation."
+        );
+        assert_eq!(
+            agreed, compared,
+            "only {agreed} of {compared} objects agreed, so the recomputation does not reproduce what \
+             the lookup reports even with the loaded range in hand"
+        );
+    })
 }
 
 /// THE ONE LIVE POPULATION WHERE RECOMPUTING A BUCKET IS UNSOUND: A PRE-STAMP STORE BUILT NARROW.
@@ -2054,66 +2062,67 @@ fn a_pre_stamp_store_built_narrow_is_adopted_onto_a_range_that_cannot_compute_it
         response.status
     );
 
-    let shards = reopened.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let (start, end) = shard.routing_range();
-    println!("  the reopened shard carries the range 0..{end} after being ASKED for 0..{NARROW_END}");
-    assert_eq!(
-        (start, end),
-        (0, u32::MAX),
-        "the pre-stamp store was adopted onto 0..{end} rather than the legacy whole keyspace; the \
-         mechanism this test rests on is not the one that ran"
-    );
+    reopened.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let (start, end) = shard.routing_range();
+        println!("  the reopened shard carries the range 0..{end} after being ASKED for 0..{NARROW_END}");
+        assert_eq!(
+            (start, end),
+            (0, u32::MAX),
+            "the pre-stamp store was adopted onto 0..{end} rather than the legacy whole keyspace; the \
+             mechanism this test rests on is not the one that ran"
+        );
 
-    // --- Does a recomputation on the ADOPTED range find the blocks? ---
-    let placed = super::blocks_with_identity(&shard.bucket_index);
-    let mut blocks = 0usize;
-    let mut computed_elsewhere = 0usize;
-    for (routing_bucket, _handle, object_key, block) in &placed {
-        if block.deleted {
-            continue;
+        // --- Does a recomputation on the ADOPTED range find the blocks? ---
+        let placed = super::blocks_with_identity(&shard.bucket_index);
+        let mut blocks = 0usize;
+        let mut computed_elsewhere = 0usize;
+        for (routing_bucket, _handle, object_key, block) in &placed {
+            if block.deleted() {
+                continue;
+            }
+            blocks += 1;
+            if block_routing_bucket(object_key, start, end) != *routing_bucket {
+                computed_elsewhere += 1;
+            }
         }
-        blocks += 1;
-        if block_routing_bucket(object_key, start, end) != *routing_bucket {
-            computed_elsewhere += 1;
-        }
-    }
-    assert!(
-        blocks > 0,
-        "the reopened store holds no live blocks, so nothing below is measured"
-    );
+        assert!(
+            blocks > 0,
+            "the reopened store holds no live blocks, so nothing below is measured"
+        );
 
-    // The index still answers, which is what makes the derived answer the thing that would break.
-    let mut lookup_correct = 0usize;
-    for (_model, object, refs) in shard.bucket_index.object_block_lookup.iter() {
-        let sits_in: Option<u32> = placed
-            .iter()
-            .find(|(_, _, named, _)| named.as_ref() == object.as_ref())
-            .map(|(routing_bucket, ..)| *routing_bucket);
-        if refs.iter().all(|block_ref| Some(block_ref.routing_bucket) == sits_in) {
-            lookup_correct += 1;
+        // The index still answers, which is what makes the derived answer the thing that would break.
+        let mut lookup_correct = 0usize;
+        for (_model, object, refs) in shard.bucket_index.object_block_lookup.iter() {
+            let sits_in: Option<u32> = placed
+                .iter()
+                .find(|(_, _, named, _)| named.as_ref() == object.as_ref())
+                .map(|(routing_bucket, ..)| *routing_bucket);
+            if refs.iter().all(|block_ref| Some(block_ref.routing_bucket) == sits_in) {
+                lookup_correct += 1;
+            }
         }
-    }
 
-    println!(
-        "  a pre-stamp store built on 0..{NARROW_END} and adopted onto the whole keyspace: {} live \
-         blocks, and a bucket recomputed from the ADOPTED range misses {} of them ({:.2}%). The \
-         stored lookup answers correctly for {} objects, because it records where a block IS \
-         rather than where a key computes.",
-        blocks,
-        computed_elsewhere,
-        computed_elsewhere as f64 * 100.0 / blocks as f64,
-        lookup_correct
-    );
-    assert_eq!(
-        computed_elsewhere, blocks,
-        "only {computed_elsewhere} of {blocks} blocks are missed by the recomputation. If the \
-         adopted range could compute this store's buckets there would be no population where \
-         deriving a bucket is unsound, and the refutation would rest on cost alone"
-    );
-    assert!(
-        lookup_correct > 0,
-        "the stored lookup answered correctly for no object, so it is not the thing that keeps this \
-         store readable and the contrast above is unfounded"
-    );
+        println!(
+            "  a pre-stamp store built on 0..{NARROW_END} and adopted onto the whole keyspace: {} live \
+             blocks, and a bucket recomputed from the ADOPTED range misses {} of them ({:.2}%). The \
+             stored lookup answers correctly for {} objects, because it records where a block IS \
+             rather than where a key computes.",
+            blocks,
+            computed_elsewhere,
+            computed_elsewhere as f64 * 100.0 / blocks as f64,
+            lookup_correct
+        );
+        assert_eq!(
+            computed_elsewhere, blocks,
+            "only {computed_elsewhere} of {blocks} blocks are missed by the recomputation. If the \
+             adopted range could compute this store's buckets there would be no population where \
+             deriving a bucket is unsound, and the refutation would rest on cost alone"
+        );
+        assert!(
+            lookup_correct > 0,
+            "the stored lookup answered correctly for no object, so it is not the thing that keeps this \
+             store readable and the contrast above is unfounded"
+        );
+    })
 }

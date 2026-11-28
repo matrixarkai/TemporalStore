@@ -25,7 +25,7 @@
 //! of BLOCKS PER BUCKET, and blocks per bucket is
 //!
 //! ```text
-//!     records x pages-per-record / bucket-count
+//!     records x blocks-per-record / bucket-count
 //! ```
 //!
 //! -- which contains the RECORD COUNT. A fixed bucket count therefore lands at a different fill
@@ -59,7 +59,7 @@
 //! The mechanism claimed is that the RANGE WIDTH is the modulus, so narrowing it groups keys.
 //! `narrowing_the_range_changes_nothing_for_a_store_whose_blocks_share_one_object_key` is the
 //! workload where that mechanism predicts NO effect: routing takes the object key and never the
-//! component, so a single key's many component blocks sit in one bucket at every range. If the
+//! element name, so a single key's many element name blocks sit in one bucket at every range. If the
 //! sweep's effect showed up there too, the explanation would be wrong.
 
 #![allow(clippy::all)]
@@ -245,8 +245,8 @@ impl BlocksPerBucket {
     fn report(&self, label: &str) {
         let buckets = self.buckets();
         println!(
-            "  {label}: {buckets} occupied buckets over {} pages | mean {:.4} min {} p50 {} \
-             p90 {} p99 {} MAX {} | buckets holding >1 page: {} of {buckets}",
+            "  {label}: {buckets} occupied buckets over {} blocks | mean {:.4} min {} p50 {} \
+             p90 {} p99 {} MAX {} | buckets holding >1 block: {} of {buckets}",
             self.blocks(),
             self.mean(),
             self.min(),
@@ -264,7 +264,7 @@ impl BlocksPerBucket {
         );
         for (held, count) in &self.counts {
             println!(
-                "        {held:>6} page(s): {count:>6} buckets ({:>7.3}% of {buckets})",
+                "        {held:>6} block(s): {count:>6} buckets ({:>7.3}% of {buckets})",
                 100.0 * *count as f64 / buckets.max(1) as f64
             );
         }
@@ -273,7 +273,7 @@ impl BlocksPerBucket {
     /// The same line without the rows, for the sweep table.
     fn line(&self, label: &str) {
         println!(
-            "  {label:<34} buckets {:>6} pages {:>6} | mean {:>8.3} p50 {:>5} p90 {:>5} \
+            "  {label:<34} buckets {:>6} blocks {:>6} | mean {:>8.3} p50 {:>5} p90 {:>5} \
              p99 {:>5} MAX {:>5}",
             self.buckets(),
             self.blocks(),
@@ -287,16 +287,17 @@ impl BlocksPerBucket {
 }
 
 fn blocks_per_bucket(engine: &TemporalEngine) -> BlocksPerBucket {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut hist = BlocksPerBucket::default();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        if bucket.block_index.is_empty() {
-            continue;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut hist = BlocksPerBucket::default();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            if bucket.block_index.is_empty() {
+                continue;
+            }
+            *hist.counts.entry(bucket.block_index.len()).or_default() += 1;
         }
-        *hist.counts.entry(bucket.block_index.len()).or_default() += 1;
-    }
-    hist
+        hist
+    })
 }
 
 /// How many buckets sit in each arm of `BlockIndexMap`: (Empty, One, Many).
@@ -305,17 +306,18 @@ fn blocks_per_bucket(engine: &TemporalEngine) -> BlocksPerBucket {
 /// node plus one allocation instead of the width of a whole entry. `inline_arm_trade.rs` is the
 /// measurement that moved it, and this range is the reason it moved.
 fn block_index_arms(engine: &TemporalEngine) -> (usize, usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut arms = (0usize, 0usize, 0usize);
-    for bucket in shard.bucket_index.bucket_map.values() {
-        match &bucket.block_index {
-            crate::engine::state::BlockIndexMap::Empty => arms.0 += 1,
-            crate::engine::state::BlockIndexMap::One(_, _) => arms.1 += 1,
-            crate::engine::state::BlockIndexMap::Many(_) => arms.2 += 1,
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut arms = (0usize, 0usize, 0usize);
+        for bucket in shard.bucket_index.bucket_map.values() {
+            match &bucket.block_index {
+                crate::engine::state::BlockIndexMap::Empty => arms.0 += 1,
+                crate::engine::state::BlockIndexMap::One(_, _) => arms.1 += 1,
+                crate::engine::state::BlockIndexMap::Many(_) => arms.2 += 1,
+            }
         }
-    }
-    arms
+        arms
+    })
 }
 
 /// The store path length every arm is held at, asserted equal across arms because allocation
@@ -331,7 +333,7 @@ fn store_path_length(dir: &std::path::Path) -> usize {
 /// THE RANGE SWEEP AS A HISTOGRAM WITH PERCENTILES AND A MAX, AT TWO CORPUS SIZES.
 ///
 /// The question a default has to answer is "how full is a bucket", and the answer is not a
-/// property of the range alone. `records x pages-per-record / bucket-count` contains the record
+/// property of the range alone. `records x blocks-per-record / bucket-count` contains the record
 /// count, so the same candidate range lands at a different fill for every corpus -- and a
 /// candidate chosen at one corpus size is chosen for that size only. This reports the whole
 /// distribution at each of the five arms at each of the two sizes so that the dependence is
@@ -370,8 +372,8 @@ fn the_blocks_a_bucket_holds_at_every_candidate_range_as_percentiles_and_max() {
             assert_eq!(
                 records,
                 hist.blocks(),
-                "on 0..{end_routing_bucket} at {records} records the index holds {} pages for \
-                 {records} one-page records; the denominator is not what it is read as",
+                "on 0..{end_routing_bucket} at {records} records the index holds {} blocks for \
+                 {records} one-block records; the denominator is not what it is read as",
                 hist.blocks()
             );
             let label = if end_routing_bucket == WIDE_END {
@@ -413,7 +415,7 @@ fn the_blocks_a_bucket_holds_at_every_candidate_range_as_percentiles_and_max() {
         assert_eq!(
             1,
             wide.max(),
-            "on the shipped default at {records} records the widest bucket holds {} pages. Every \
+            "on the shipped default at {records} records the widest bucket holds {} blocks. Every \
              key lands alone by construction at a modulus of 4.29 billion, so a bucket holding \
              two means the fixture is not the shape every figure here is compared against",
             wide.max()
@@ -421,7 +423,7 @@ fn the_blocks_a_bucket_holds_at_every_candidate_range_as_percentiles_and_max() {
         assert_eq!(
             0,
             wide.buckets_holding_more_than_one(),
-            "on the shipped default at {records} records {} buckets hold more than one page",
+            "on the shipped default at {records} records {} buckets hold more than one block",
             wide.buckets_holding_more_than_one()
         );
     }
@@ -439,7 +441,7 @@ fn the_blocks_a_bucket_holds_at_every_candidate_range_as_percentiles_and_max() {
                 // candidate is a poor one at this size.
                 println!(
                     "  NOTE 0..{candidate} at {records} records: {} of {} buckets hold more than \
-                     one page -- at {:.3} records a bucket this candidate is the shipped default \
+                     one block -- at {:.3} records a bucket this candidate is the shipped default \
                      in all but name",
                     hist.buckets_holding_more_than_one(),
                     hist.buckets(),
@@ -450,8 +452,8 @@ fn the_blocks_a_bucket_holds_at_every_candidate_range_as_percentiles_and_max() {
             assert!(
                 hist.buckets_holding_more_than_one() > 0,
                 "0..{candidate} at {records} records produced no bucket holding more than one \
-                 page, so this arm did not fill and every figure taken from it describes the \
-                 single-page shape instead"
+                 block, so this arm did not fill and every figure taken from it describes the \
+                 single-block shape instead"
             );
         }
     }
@@ -460,7 +462,7 @@ fn the_blocks_a_bucket_holds_at_every_candidate_range_as_percentiles_and_max() {
 /// THE FILL A CANDIDATE PRODUCES MOVES WITH THE CORPUS, WHICH IS WHY NO FIXED DEFAULT IS RIGHT.
 ///
 /// THIS IS THE FINDING. The crossover the container shapes have is a property of BLOCKS PER
-/// BUCKET, and blocks per bucket is `records x pages-per-record / bucket-count`. A shipped default
+/// BUCKET, and blocks per bucket is `records x blocks-per-record / bucket-count`. A shipped default
 /// fixes the denominator and nothing else, so the fill it lands at is set by the corpus -- which
 /// the engine does not know when it loads a shard. The same candidate is therefore below the
 /// crossover at one corpus size and above it at another, and this asserts that it genuinely is
@@ -486,7 +488,7 @@ fn the_fill_a_candidate_range_produces_moves_with_the_corpus_not_only_with_the_r
             let hist = blocks_per_bucket(&engine);
             fills.insert((records, candidate), (hist.mean(), hist.buckets()));
             println!(
-                "  0..{candidate} at {records} records: p50 {} pages, MAX {} pages over {} \
+                "  0..{candidate} at {records} records: p50 {} blocks, MAX {} blocks over {} \
                  occupied buckets of {} in the range",
                 hist.percentile(0.50),
                 hist.max(),
@@ -511,7 +513,7 @@ fn the_fill_a_candidate_range_produces_moves_with_the_corpus_not_only_with_the_r
         let ratio = large / small;
         let saturated = small_occupied == range_buckets && large_occupied == range_buckets;
         println!(
-            "  0..{candidate}: fill {small:.3} -> {large:.3} pages a bucket as the corpus goes \
+            "  0..{candidate}: fill {small:.3} -> {large:.3} blocks a bucket as the corpus goes \
              {SMALL} -> {LARGE} ({ratio:.2}x against a corpus ratio of {corpus_ratio:.2}x); \
              occupancy {small_occupied}/{range_buckets} -> {large_occupied}/{range_buckets}, \
              saturated at both sizes: {saturated}"
@@ -544,9 +546,9 @@ fn the_fill_a_candidate_range_produces_moves_with_the_corpus_not_only_with_the_r
             assert!(
                 large < 11.0,
                 "0..{candidate} is saturated at neither corpus size (occupancy {small_occupied} \
-                 -> {large_occupied} of {range_buckets}) yet reached a fill of {large:.3} pages a \
+                 -> {large_occupied} of {range_buckets}) yet reached a fill of {large:.3} blocks a \
                  bucket. A candidate with more buckets than the corpus has records is supposed to \
-                 stay near one page a bucket; if it does not, the classification this arm rests \
+                 stay near one block a bucket; if it does not, the classification this arm rests \
                  on is wrong"
             );
             println!(
@@ -570,13 +572,13 @@ fn the_fill_a_candidate_range_produces_moves_with_the_corpus_not_only_with_the_r
         })
         .collect();
     println!(
-        "  candidates whose fill straddles the eleven-page crossover between {SMALL} and {LARGE} \
+        "  candidates whose fill straddles the eleven-block crossover between {SMALL} and {LARGE} \
          records: {straddlers:?} of {:?}",
         CANDIDATES
     );
     assert!(
         !straddlers.is_empty(),
-        "no candidate's fill crosses the eleven-page mark between {SMALL} and {LARGE} records. \
+        "no candidate's fill crosses the eleven-block mark between {SMALL} and {LARGE} records. \
          The claim this module makes is that a fixed bucket count cannot hold a fill across corpus \
          sizes; if no candidate straddles, that claim is not established by this fixture and the \
          recommendation must not lean on it"
@@ -651,13 +653,13 @@ fn the_read_path_entries_examined_a_lookup_grow_with_the_fill_a_candidate_produc
             *observed.get(&(records, WIDE_END)).expect("the wide arm ran");
         assert_eq!(
             1, wide_max,
-            "the shipped default at {records} records holds {wide_max} pages in its widest \
-             bucket, so it is not the single-page shape this section's zero is attributed to"
+            "the shipped default at {records} records holds {wide_max} blocks in its widest \
+             bucket, so it is not the single-block shape this section's zero is attributed to"
         );
         assert_eq!(
             0.0, wide_per_lookup,
             "the shipped default at {records} records examined {wide_per_lookup} entries a \
-             lookup. The `One` arm holds its page inline and never reaches `find_block`, so a \
+             lookup. The `One` arm holds its block inline and never reaches `find_block`, so a \
              non-zero here means the counter is reading a path other than the one named"
         );
     }
@@ -847,14 +849,15 @@ fn both_byte_columns_and_the_allocations_a_record_at_every_candidate_range() {
             let arms = block_index_arms(&engine);
 
             let (request_bytes, chunk_bytes, allocs) = {
-                let shards = engine.shards.read().expect("engine lock poisoned");
-                let shard = shards.get(&1).expect("shard 1");
-                let probe = Probe::start();
-                let copy = shard.bucket_index.bucket_map.clone();
-                let counts = probe.stop();
-                std::hint::black_box(&copy);
-                drop(copy);
-                (counts.alloc_bytes, counts.chunk_bytes, counts.allocs)
+                engine.shards.with_state(1, |state| {
+                    let shard = state.expect("shard 1");
+                    let probe = Probe::start();
+                    let copy = shard.bucket_index.bucket_map.clone();
+                    let counts = probe.stop();
+                    std::hint::black_box(&copy);
+                    drop(copy);
+                    (counts.alloc_bytes, counts.chunk_bytes, counts.allocs)
+                })
             };
             assert!(
                 request_bytes > 0 && allocs > 0,
@@ -901,8 +904,8 @@ fn both_byte_columns_and_the_allocations_a_record_at_every_candidate_range() {
             let arm = observed.get(&(records, end_routing_bucket)).expect("arm ran");
             assert_eq!(
                 arm.blocks, arm.records,
-                "on 0..{end_routing_bucket} at {records} records the index holds {} pages for \
-                 {records} records; a per-record figure over a different page count is two \
+                "on 0..{end_routing_bucket} at {records} records the index holds {} blocks for \
+                 {records} records; a per-record figure over a different block count is two \
                  questions",
                 arm.blocks
             );
@@ -940,14 +943,14 @@ fn both_byte_columns_and_the_allocations_a_record_at_every_candidate_range() {
         assert_eq!(
             0, wide.arms.2,
             "on the shipped default at {records} records {} buckets are already on the `Many` \
-             arm; at one page a bucket none should be",
+             arm; at one block a bucket none should be",
             wide.arms.2
         );
         let narrowest = observed.get(&(records, CANDIDATES[0])).expect("narrowest arm");
         assert!(
             narrowest.arms.2 > 0,
             "0..{} at {records} records put no bucket on the `Many` arm, so no candidate filled \
-             and the table above compares single-page stores",
+             and the table above compares single-block stores",
             CANDIDATES[0]
         );
     }
@@ -1018,40 +1021,41 @@ fn the_dump_drain_and_the_release_unit_coarsen_by_the_blocks_a_bucket_holds() {
             load_on(&engine, end_routing_bucket);
             let keys = seed_routed(&engine, LARGE);
             let hist = blocks_per_bucket(&engine);
-            let mut shards = engine.shards.write().expect("engine lock poisoned");
-            let shard = shards.get_mut(&1).expect("shard 1");
+            engine.shards.with_state_mut(1, |state| {
+                let shard = state.expect("shard 1");
 
-            // DENOMINATOR: a freshly written store has every key dirty. Without this the drain
-            // could drop nothing and report a clean zero for the wrong reason.
-            let dirty_buckets: Vec<(u32, u64)> = shard.dirty_objects.bucket_counts().collect();
-            let dirty_keys: usize = dirty_buckets.iter().map(|(_, count)| *count as usize).sum();
-            assert_eq!(
-                dirty_keys,
-                keys.len(),
-                "on 0..{end_routing_bucket} the dirty index holds {dirty_keys} keys after writing \
-                 {}",
-                keys.len()
-            );
+                // DENOMINATOR: a freshly written store has every key dirty. Without this the drain
+                // could drop nothing and report a clean zero for the wrong reason.
+                let dirty_buckets: Vec<(u32, u64)> = shard.dirty_objects.bucket_counts().collect();
+                let dirty_keys: usize = dirty_buckets.iter().map(|(_, count)| *count as usize).sum();
+                assert_eq!(
+                    dirty_keys,
+                    keys.len(),
+                    "on 0..{end_routing_bucket} the dirty index holds {dirty_keys} keys after writing \
+                     {}",
+                    keys.len()
+                );
 
-            // THE DUMP DRAIN, on the WIDEST dirty bucket -- the amplification an operator meets.
-            let widest_dirty = dirty_buckets
-                .iter()
-                .max_by_key(|(_, count)| *count)
-                .map(|(routing_bucket, _)| *routing_bucket)
-                .expect("a freshly written store has a dirty bucket");
-            let drained = shard.dirty_objects.drain_buckets(&[widest_dirty]);
-            assert!(
-                drained > 0,
-                "on 0..{end_routing_bucket} draining bucket {widest_dirty} dropped nothing, so \
-                 this arm measures the drain not running"
-            );
-            (
-                dirty_buckets.len(),
-                dirty_keys,
-                drained,
-                hist.percentile(0.50),
-                hist.max(),
-            )
+                // THE DUMP DRAIN, on the WIDEST dirty bucket -- the amplification an operator meets.
+                let widest_dirty = dirty_buckets
+                    .iter()
+                    .max_by_key(|(_, count)| *count)
+                    .map(|(routing_bucket, _)| *routing_bucket)
+                    .expect("a freshly written store has a dirty bucket");
+                let drained = shard.dirty_objects.drain_buckets(&[widest_dirty]);
+                assert!(
+                    drained > 0,
+                    "on 0..{end_routing_bucket} draining bucket {widest_dirty} dropped nothing, so \
+                     this arm measures the drain not running"
+                );
+                (
+                    dirty_buckets.len(),
+                    dirty_keys,
+                    drained,
+                    hist.percentile(0.50),
+                    hist.max(),
+                )
+            })
         };
 
         // THE RELEASE UNIT, on a store RELOADED so the pass is not refused.
@@ -1078,33 +1082,34 @@ fn the_dump_drain_and_the_release_unit_coarsen_by_the_blocks_a_bucket_holds() {
             }
             let engine = engine_on(dir.path());
             load_on(&engine, end_routing_bucket);
-            let mut shards = engine.shards.write().expect("engine lock poisoned");
-            let shard = shards.get_mut(&1).expect("shard 1");
-            let widest_bucket = shard
-                .bucket_index
-                .bucket_map
-                .iter()
-                .max_by_key(|(_, bucket)| bucket.block_index.len())
-                .map(|(routing_bucket, _)| *routing_bucket)
-                .expect("a written store has a bucket");
-            let held = shard
-                .bucket_index
-                .bucket_map
-                .get(&widest_bucket)
-                .map(|bucket| bucket.block_index.len())
-                .unwrap_or_default();
-            let released = crate::engine::storage_bucket_internals::release_bucket_blocks(
-                shard,
-                &[widest_bucket],
-            );
-            assert_eq!(
-                0, released.refused_buckets,
-                "on 0..{end_routing_bucket} the release of bucket {widest_bucket} (holding \
-                 {held} pages) was refused {} time(s): {:?}. A refused release frees zero pages \
-                 at every range, which would read as the release unit not moving with the fill",
-                released.refused_buckets, released.refusals
-            );
-            released.released_blocks
+            engine.shards.with_state_mut(1, |state| {
+                let shard = state.expect("shard 1");
+                let widest_bucket = shard
+                    .bucket_index
+                    .bucket_map
+                    .iter()
+                    .max_by_key(|(_, bucket)| bucket.block_index.len())
+                    .map(|(routing_bucket, _)| *routing_bucket)
+                    .expect("a written store has a bucket");
+                let held = shard
+                    .bucket_index
+                    .bucket_map
+                    .get(&widest_bucket)
+                    .map(|bucket| bucket.block_index.len())
+                    .unwrap_or_default();
+                let released = crate::engine::storage_bucket_internals::release_bucket_blocks(
+                    shard,
+                    &[widest_bucket],
+                );
+                assert_eq!(
+                    0, released.refused_buckets,
+                    "on 0..{end_routing_bucket} the release of bucket {widest_bucket} (holding \
+                     {held} blocks) was refused {} time(s): {:?}. A refused release frees zero blocks \
+                     at every range, which would read as the release unit not moving with the fill",
+                    released.refused_buckets, released.refusals
+                );
+                released.released_blocks
+            })
         };
 
         let label = if end_routing_bucket == WIDE_END {
@@ -1115,7 +1120,7 @@ fn the_dump_drain_and_the_release_unit_coarsen_by_the_blocks_a_bucket_holds() {
         println!(
             "  {label:<24} fill p50 {fill_p50:>4} MAX {fill_max:>4} | {dirty_buckets_len} dirty \
              buckets over {dirty_keys} dirty keys | a one-bucket dump drains {drained} keys | a \
-             one-bucket release frees {blocks_released} pages",
+             one-bucket release frees {blocks_released} blocks",
         );
         observed.insert(
             end_routing_bucket,
@@ -1128,7 +1133,7 @@ fn the_dump_drain_and_the_release_unit_coarsen_by_the_blocks_a_bucket_holds() {
         *observed.get(&WIDE_END).expect("the wide arm ran");
     assert_eq!(
         1, wide_max,
-        "the shipped default's widest bucket holds {wide_max} pages, so it is not the one-page \
+        "the shipped default's widest bucket holds {wide_max} blocks, so it is not the one-block \
          shape the rest of this test compares against"
     );
     assert_eq!(
@@ -1137,7 +1142,7 @@ fn the_dump_drain_and_the_release_unit_coarsen_by_the_blocks_a_bucket_holds() {
     );
     assert_eq!(
         1, wide_released,
-        "on the shipped default a release of one bucket freed {wide_released} pages, not one"
+        "on the shipped default a release of one bucket freed {wide_released} blocks, not one"
     );
 
     // AND EVERY CANDIDATE COARSENS BOTH, monotonically: the narrower the range the deeper the
@@ -1147,14 +1152,14 @@ fn the_dump_drain_and_the_release_unit_coarsen_by_the_blocks_a_bucket_holds() {
         let (drained, released, _, _) = *observed.get(&candidate).expect("candidate ran");
         assert!(
             drained > wide_drained && released > wide_released,
-            "0..{candidate} drains {drained} keys and releases {released} pages a bucket against \
+            "0..{candidate} drains {drained} keys and releases {released} blocks a bucket against \
              the shipped default's {wide_drained} and {wide_released}. If a candidate did not \
              coarsen either unit then it did not fill a bucket and this whole section is vacuous"
         );
         if let Some((wider, wider_drained, wider_released)) = previous {
             assert!(
                 drained <= wider_drained && released <= wider_released,
-                "0..{candidate} drains {drained} keys and releases {released} pages against \
+                "0..{candidate} drains {drained} keys and releases {released} blocks against \
                  0..{wider}'s {wider_drained} and {wider_released}, yet 0..{candidate} is the \
                  WIDER range and therefore the shallower fill"
             );
@@ -1166,8 +1171,8 @@ fn the_dump_drain_and_the_release_unit_coarsen_by_the_blocks_a_bucket_holds() {
         *observed.get(&CANDIDATES[0]).expect("narrowest ran");
     println!(
         "  the write-path and release price of the fill at {LARGE} records: a one-bucket dump \
-         drains {wide_drained} key and a release frees {wide_released} page on the shipped \
-         default, against {narrow_drained} keys and {narrow_released} pages at 0..{} -- both \
+         drains {wide_drained} key and a release frees {wide_released} block on the shipped \
+         default, against {narrow_drained} keys and {narrow_released} blocks at 0..{} -- both \
          units coarsen by exactly the fill",
         CANDIDATES[0]
     );
@@ -1182,11 +1187,11 @@ fn the_dump_drain_and_the_release_unit_coarsen_by_the_blocks_a_bucket_holds() {
 /// Everything above is attributed to one mechanism: the range width is the MODULUS, so narrowing
 /// it maps more object keys onto one bucket. That explanation makes a falsifiable prediction in
 /// the other direction -- a store whose blocks all share ONE OBJECT KEY cannot be regrouped by any
-/// range, because `block_routing_bucket` takes the object key and never the component while the
+/// range, because `block_routing_bucket` takes the object key and never the element name while the
 /// block handle `stable_block_object_id(shard, kind, key)` takes both. One key is one
 /// bucket at every range.
 ///
-/// So this seeds a single container key with many component blocks and sweeps the same five ranges
+/// So this seeds a single container key with many element name blocks and sweeps the same five ranges
 /// over it. If the byte and fill figures moved here too, the mechanism named above would not be
 /// the mechanism and the sweep would be measuring something else.
 ///
@@ -1219,7 +1224,7 @@ fn narrowing_the_range_changes_nothing_for_a_store_whose_blocks_share_one_object
             format!("0..{end_routing_bucket}")
         };
         println!(
-            "  {label:<24} {} occupied buckets, {} pages, p50 {} MAX {} | arms E{} O{} M{}",
+            "  {label:<24} {} occupied buckets, {} blocks, p50 {} MAX {} | arms E{} O{} M{}",
             hist.buckets(),
             hist.blocks(),
             hist.percentile(0.50),
@@ -1236,12 +1241,12 @@ fn narrowing_the_range_changes_nothing_for_a_store_whose_blocks_share_one_object
     let (_, wide_blocks, wide_max) = *observed.get(&WIDE_END).expect("the wide arm ran");
     assert!(
         wide_blocks >= MEMBERS,
-        "the container arm wrote {wide_blocks} pages for {MEMBERS} components; an absent effect \
+        "the container arm wrote {wide_blocks} blocks for {MEMBERS} element names; an absent effect \
          over an empty store is not a control"
     );
     assert!(
         wide_max > 1,
-        "the container arm's widest bucket holds {wide_max} page, so the components did not share \
+        "the container arm's widest bucket holds {wide_max} block, so the element names did not share \
          a bucket even on the shipped default and this control is not the shape it names"
     );
 
@@ -1252,14 +1257,14 @@ fn narrowing_the_range_changes_nothing_for_a_store_whose_blocks_share_one_object
             (1, wide_blocks, wide_max),
             (buckets, blocks, max),
             "on 0..{end_routing_bucket} a store of one object key occupied {buckets} buckets \
-             holding {blocks} pages with a widest of {max}, against the shipped default's 1 \
-             bucket, {wide_blocks} pages, widest {wide_max}. Routing takes the object key and \
-             never the component, so the range cannot split one key -- if it did here, the \
+             holding {blocks} blocks with a widest of {max}, against the shipped default's 1 \
+             bucket, {wide_blocks} blocks, widest {wide_max}. Routing takes the object key and \
+             never the element name, so the range cannot split one key -- if it did here, the \
              mechanism every figure in this module is attributed to is not the mechanism"
         );
     }
     println!(
-        "  the control holds: one object key is one bucket holding {wide_blocks} pages at all {} \
+        "  the control holds: one object key is one bucket holding {wide_blocks} blocks at all {} \
          ranges, so the sweep's effect is the modulus over OBJECT KEYS and nothing else",
         swept_ranges().len()
     );
@@ -1295,19 +1300,20 @@ fn try_load_on(engine: &TemporalEngine, end_routing_bucket: u32) -> crate::types
 }
 
 /// Every bucket that holds a block, with the block HANDLES it holds. A key set cannot see a lost
-/// component; this can.
+/// element name; this can.
 fn bucket_handle_sets(engine: &TemporalEngine) -> BTreeMap<u32, BTreeSet<u64>> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let mut contents: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
-    for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
-        let handles: BTreeSet<u64> = bucket.block_index.iter().map(|(handle, _)| *handle).collect();
-        if handles.is_empty() {
-            continue;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut contents: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+        for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
+            let handles: BTreeSet<u64> = bucket.block_index.iter().map(|(handle, _)| *handle).collect();
+            if handles.is_empty() {
+                continue;
+            }
+            contents.insert(*routing_bucket, handles);
         }
-        contents.insert(*routing_bucket, handles);
-    }
-    contents
+        contents
+    })
 }
 
 /// A STORE BUILT ON THE OLD DEFAULT IS REFUSED UNDER THE NEW ONE, LOUDLY AND BEFORE THE DECODE.
@@ -1376,7 +1382,7 @@ fn a_store_built_on_the_old_default_is_refused_under_the_new_default() {
     assert!(
         !status.ok,
         "a store built on 0..{OLD_DEFAULT_END_ROUTING_BUCKET} loaded successfully on \
-         0..{}. Its pages are filed under nine-figure buckets the shard does not hold; the load \
+         0..{}. Its blocks are filed under nine-figure buckets the shard does not hold; the load \
          has to refuse, because nothing re-files them and every record still reads",
         crate::DEFAULT_END_ROUTING_BUCKET
     );
@@ -1399,11 +1405,7 @@ fn a_store_built_on_the_old_default_is_refused_under_the_new_default() {
         );
     }
     assert!(
-        !engine
-            .shards
-            .read()
-            .expect("engine lock poisoned")
-            .contains_key(&1),
+        !engine.shards.with_state(1, |state| state.is_some()),
         "the load was refused and the shard is in the served map anyway, so the refusal is a \
          warning rather than a refusal"
     );
@@ -1447,7 +1449,7 @@ fn a_store_built_on_the_new_default_round_trips_whole() {
         assert_eq!(
             RECORDS,
             handles.len(),
-            "the store went in holding {} pages for {RECORDS} keys",
+            "the store went in holding {} blocks for {RECORDS} keys",
             handles.len()
         );
         engine.flush_shard_index(1);
@@ -1464,7 +1466,7 @@ fn a_store_built_on_the_new_default_round_trips_whole() {
     let handles_after: BTreeSet<u64> = after.values().flatten().copied().collect();
     let outside: Vec<u32> = after.keys().copied().filter(|bucket| *bucket > end).collect();
     println!(
-        "  built and reopened on 0..{end}: {readable}/{RECORDS} readable, {} page handles, \
+        "  built and reopened on 0..{end}: {readable}/{RECORDS} readable, {} block handles, \
          {buckets_before} buckets -> {} buckets, {} occupied above the shard's end",
         handles_after.len(),
         after.len(),
@@ -1474,7 +1476,7 @@ fn a_store_built_on_the_new_default_round_trips_whole() {
     assert_eq!(RECORDS, readable, "{readable} of {RECORDS} records came back");
     assert_eq!(
         handles_before, handles_after,
-        "{} page handles went in and {} came back; {} are in one and not the other",
+        "{} block handles went in and {} came back; {} are in one and not the other",
         handles_before.len(),
         handles_after.len(),
         handles_before.symmetric_difference(&handles_after).count()
@@ -1482,7 +1484,7 @@ fn a_store_built_on_the_new_default_round_trips_whole() {
     assert!(
         outside.is_empty(),
         "{} buckets are occupied above the shard's end on a store built and read on the same \
-         range: {outside:?}. Those pages are outside every per-bucket sweep the shard runs",
+         range: {outside:?}. Those blocks are outside every per-bucket sweep the shard runs",
         outside.len()
     );
     assert!(
@@ -1599,11 +1601,7 @@ fn a_store_that_predates_the_stamp_is_refused_rather_than_adopted_onto_a_guessed
         status.message
     );
     assert!(
-        !engine
-            .shards
-            .read()
-            .expect("engine lock poisoned")
-            .contains_key(&1),
+        !engine.shards.with_state(1, |state| state.is_some()),
         "the load was refused and the shard is in the served map anyway, so the refusal is a \
          warning wearing an error's clothes"
     );
@@ -1697,8 +1695,7 @@ fn the_convenience_load_is_deliberately_not_the_production_default() {
     let engine = engine_on(dir.path());
     engine.load_shard(1);
     let convenience = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        shards.get(&1).expect("shard 1 is loaded").routing_range()
+        engine.shards.with_state(1, |shard| shard.expect("shard 1 is loaded").routing_range())
     };
     println!(
         "  Engine::load_shard gives {convenience:?}; the production default end is {}",
@@ -1816,7 +1813,7 @@ fn the_routing_range_decision_covers_its_four_cases_in_the_right_order() {
     );
     let manifest_dir = index_dir.join("slot-dumps").join("shard-1");
     std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
-    std::fs::write(manifest_dir.join("dump-0001.json"), b"{}").expect("write a manifest");
+    std::fs::write(manifest_dir.join("dump-0001.manifest"), b"{}").expect("write a manifest");
     assert!(
         store_has_on_disk_state(&index_dir, 1),
         "a shard with a durable bucket dump manifest and no base index is not reported as having \
@@ -1837,7 +1834,7 @@ fn the_routing_range_decision_covers_its_four_cases_in_the_right_order() {
     }
     // Put the base index back so the cases below are over the shape they describe.
     std::fs::write(index_dir.join("shard-1.index.json"), b"{}").expect("write a base index");
-    std::fs::remove_file(manifest_dir.join("dump-0001.json")).expect("removable");
+    std::fs::remove_file(manifest_dir.join("dump-0001.manifest")).expect("removable");
 
     // CASE 1: a stamp that agrees -- load, write nothing.
     write_routing_range_stamp(
@@ -1896,7 +1893,7 @@ fn the_routing_range_decision_covers_its_four_cases_in_the_right_order() {
             decide_routing_range(&index_dir, 1, 0, 255),
             RoutingRangeDecision::Refuse { .. }
         ),
-        "with no pages on disk a disagreeing stamp stopped refusing, so the stamp check does not \
+        "with no blocks on disk a disagreeing stamp stopped refusing, so the stamp check does not \
          run before the on-disk-state check"
     );
 }
@@ -1945,20 +1942,21 @@ fn the_routing_range_decision_covers_its_four_cases_in_the_right_order() {
 fn what_the_narrower_address_is_worth_a_record_at_both_ranges_and_in_both_columns() {
     /// Every live address a record is resident in, counted rather than assumed to be two.
     fn resident_addresses(engine: &TemporalEngine) -> (usize, usize, usize) {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1");
-        let in_model_maps = shard.strings().len()
-            + shard.hashes.values().map(|fields| fields.len()).sum::<usize>()
-            + shard.features().values().map(|series| series.len()).sum::<usize>()
-            + shard.context_nodes().len()
-            + shard.control_state_blocks().len();
-        let in_bucket_index = shard
-            .bucket_index
-            .bucket_map
-            .values()
-            .map(|bucket| bucket.block_index.len())
-            .sum::<usize>();
-        (in_model_maps, in_bucket_index, in_model_maps + in_bucket_index)
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
+            let in_model_maps = shard.strings().len()
+                + shard.bucket_index.hashes.values().map(|fields| fields.len()).sum::<usize>()
+                + shard.features().values().map(|series| series.len()).sum::<usize>()
+                + shard.context_nodes().len()
+                + shard.control_state_blocks().len();
+            let in_bucket_index = shard
+                .bucket_index
+                .bucket_map
+                .values()
+                .map(|bucket| bucket.block_index.len())
+                .sum::<usize>();
+            (in_model_maps, in_bucket_index, in_model_maps + in_bucket_index)
+        })
     }
 
     const OLD_WIDTH: usize = 32;
@@ -1990,14 +1988,15 @@ fn what_the_narrower_address_is_worth_a_record_at_both_ranges_and_in_both_column
             );
 
             let (request_bytes, chunk_bytes, allocs) = {
-                let shards = engine.shards.read().expect("engine lock poisoned");
-                let shard = shards.get(&1).expect("shard 1");
-                let probe = Probe::start();
-                let copy = shard.bucket_index.bucket_map.clone();
-                let counts = probe.stop();
-                std::hint::black_box(&copy);
-                drop(copy);
-                (counts.alloc_bytes, counts.chunk_bytes, counts.allocs)
+                engine.shards.with_state(1, |state| {
+                    let shard = state.expect("shard 1");
+                    let probe = Probe::start();
+                    let copy = shard.bucket_index.bucket_map.clone();
+                    let counts = probe.stop();
+                    std::hint::black_box(&copy);
+                    drop(copy);
+                    (counts.alloc_bytes, counts.chunk_bytes, counts.allocs)
+                })
             };
             assert!(
                 request_bytes > 0 && chunk_bytes > 0 && allocs > 0,
@@ -2063,7 +2062,7 @@ fn what_the_narrower_address_is_worth_a_record_at_both_ranges_and_in_both_column
             per_record >= 2.0,
             "0..{end_routing_bucket} at {records} records: {per_record:.2} addresses a record. \
              There are two per stored record -- one in the model map a read resolves through, one \
-             in the page-index entry -- so anything under two means a map was not walked"
+             in the block-index entry -- so anything under two means a map was not walked"
         );
     }
 
@@ -2102,7 +2101,7 @@ fn what_the_narrower_address_is_worth_a_record_at_both_ranges_and_in_both_column
         assert_eq!(
             narrow.2, wide.2,
             "{records} records: the two ranges hold {} and {} resident addresses. The RANGE cannot \
-             change how many addresses a store holds -- it decides only which bucket each page is \
+             change how many addresses a store holds -- it decides only which bucket each block is \
              filed in -- so a difference means the two arms did not store the same thing and the \
              per-record figures above are not comparable",
             narrow.2, wide.2
@@ -2203,7 +2202,7 @@ fn a_command_that_names_no_block_derives_no_bucket_and_a_read_derives_two() {
     // THE READ ARM IS THE DENOMINATOR: a zero here would make the ratio below 0/0.
     assert!(
         read_derivations >= RECORDS as u64,
-        "{read_derivations} derivations over {RECORDS} reads. A read derives its page's bucket to \
+        "{read_derivations} derivations over {RECORDS} reads. A read derives its block's bucket to \
          build the cache key, so this cannot be under one a read -- and if it is, the control below \
          is measuring nothing"
     );
@@ -2227,15 +2226,15 @@ fn a_command_that_names_no_block_derives_no_bucket_and_a_read_derives_two() {
     // that matters is the one printed rather than one a reader has to compute.
     println!(
         "  the keyless arm is {:.2}% of the read arm ({keyless_derivations} against \
-         {read_derivations}) -- the mechanism predicts nothing for a command that names no page",
+         {read_derivations}) -- the mechanism predicts nothing for a command that names no block",
         100.0 * keyless_derivations as f64 / read_derivations as f64
     );
     assert_eq!(
         0, keyless_derivations,
-        "{keyless_derivations} bucket derivations over {RECORDS} commands that name no page, on a \
-         store holding none. The mechanism this change introduces is one derivation per page named, \
+        "{keyless_derivations} bucket derivations over {RECORDS} commands that name no block, on a \
+         store holding none. The mechanism this change introduces is one derivation per block named, \
          so this arm has to pay none -- a non-zero count means something derives a bucket on a path \
-         with no page to derive one for, and the first version of this arm caught exactly that in \
+         with no block to derive one for, and the first version of this arm caught exactly that in \
          the fixture rather than in the engine"
     );
     assert_eq!(

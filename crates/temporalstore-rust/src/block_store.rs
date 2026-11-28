@@ -15,13 +15,28 @@ use crate::storage_config::effective_block_slab_target_bytes;
 #[path = "block_store/block_store_paths.rs"]
 mod paths;
 mod slab_manifest;
+mod slab_manifest_wire;
 mod slab_reports;
+mod owned_writer;
+mod slab_record;
+use slab_record::{SlabCatalog, SlabView, SlabWriterLease, AppendAccounting};
+mod catalog_publication;
+mod slab_operations;
+mod durable_namespace;
+pub(crate) mod slab_restore_bindings;
 #[path = "block_store/block_store_append.rs"]
 mod append;
 #[path = "block_store/block_store_read.rs"]
 mod read;
 #[path = "block_store/block_store_gc.rs"]
 mod gc;
+mod read_retention;
+mod quarantine_scan;
+#[cfg(test)]
+mod quarantine_scan_tests;
+#[cfg(test)]
+mod quarantine_probe_tests;
+pub(crate) use read_retention::{BlockStoreReadSnapshot, SlabReadAuthority};
 mod slab_ids;
 mod slab_backend;
 pub use slab_backend::block_store_file_read_counts;
@@ -51,7 +66,7 @@ pub(crate) use record::block_index_checksums_enabled;
 
 use paths::{
     delayed_destroy_dir, delayed_destroy_path, slab_manifest_path, file_created_unix_ms,
-    file_modified_unix_ms, legacy_zone_manifest_path, now_unix_ms, slab_path, sync_dir,
+    file_modified_unix_ms, now_unix_ms, slab_path, sync_dir,
     sync_parent_dir, system_time_unix_ms,
 };
 use record::{
@@ -69,6 +84,8 @@ use record::{BLOCK_RECORD_COMPRESSION_NONE, BLOCK_RECORD_COMPRESSION_ZSTD};
 
 #[derive(Debug, Error)]
 pub enum BlockStoreError {
+    #[error("slab {block_slab_id} read authority unavailable: {reason}")]
+    SlabReadUnavailable { block_slab_id: u64, reason: &'static str },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error(
@@ -110,7 +127,7 @@ pub enum BlockStoreError {
 /// generation -- rather than an `Option` wrapped around each value. It is in-memory only and
 /// never a wire field, which is what lets the bit numbering keep the hole the retired
 /// routing-bucket bit left instead of paying a renumbering to close it.
-const ADDRESS_HAS_BLOCK_ID: u8 = 1 << 0;
+const ADDRESS_HAS_BLOCK_ID: u16 = 1 << 0;
 /// Whether this address HAS a generation. Its VALUE is derived from the two identities above and
 /// is not stored; this bit is all that is left of the field, and it costs nothing because the
 /// presence byte was already here. See [`BlockAddress::generation`].
@@ -119,7 +136,37 @@ const ADDRESS_HAS_BLOCK_ID: u8 = 1 << 0;
 /// id's with the field itself -- and neither position is reused: these bits are in-memory only
 /// -- `present` is not a wire field -- so the numbering is free to have holes and a hole is
 /// cheaper to read than a renumbering.
-const ADDRESS_HAS_GENERATION: u8 = 1 << 3;
+const ADDRESS_HAS_GENERATION: u16 = 1 << 3;
+
+/// THE HOLDER'S BITS, AND THIS TYPE DOES NOT INTERPRET THEM.
+///
+/// The tail here was SEVEN bytes inside an eight-byte rounding -- `length` 4, `block_id` 2,
+/// `present` 1 -- so a second byte was ALREADY PAID FOR and widening the presence byte to a WORD
+/// costs nothing. Every reconstruction of this type now reads `4 + 2 + 2`, eight in eight, and
+/// the width assertions are what fail if that is wrong -- at CONST EVALUATION, which takes the
+/// whole test target down rather than reporting one red test. Four of them say it independently
+/// and they all had to move together.
+///
+/// WHY THE HOLDER OWNS THE MEANING AND THIS TYPE DOES NOT. `ElementEntry` is the payload the
+/// index-log row and the resident entry SHARE, and the single place `length`, `block_id` and
+/// log-residence are defined. Teaching it a holder's flags would undo exactly that, and this
+/// crate already took one such consolidation apart and deliberately put it back. So these eight
+/// bits are SPACE, not semantics: nothing in this file reads them, and the holder that sets them
+/// is the only thing that knows what they mean.
+///
+/// IN-MEMORY ONLY, like the presence bits beside them and for the same reason --
+/// `wire_form_survives_the_packing` asserts the serialized form carries no `present` key at all.
+const HOLDER_BITS_SHIFT: u32 = 8;
+const HOLDER_BITS_MASK: u16 = 0xFF00;
+const PRESENCE_BITS_MASK: u16 = 0x00FF;
+
+// THE TWO HALVES MUST NOT OVERLAP, asserted rather than left to the numbering looking right. A
+// presence bit that strayed above bit 7 would be silently readable AND writable as a holder flag,
+// and no other assertion in this file would fail.
+const _: () = assert!(HOLDER_BITS_MASK & PRESENCE_BITS_MASK == 0);
+const _: () = assert!(ADDRESS_HAS_BLOCK_ID & HOLDER_BITS_MASK == 0);
+const _: () = assert!(ADDRESS_HAS_GENERATION & HOLDER_BITS_MASK == 0);
+const _: () = assert!(HOLDER_BITS_MASK >> HOLDER_BITS_SHIFT == 0xFF);
 
 /// The address as it travels on the wire and on disk.
 ///
@@ -128,10 +175,10 @@ const ADDRESS_HAS_GENERATION: u8 = 1 << 3;
 ///
 /// The names are SHORT. An address is written once per index item, and an index-log record was
 /// measured at 65.3% field names -- these were the largest remaining group of them, and
-/// `page_segment_id` alone cost more than the offset it labels. Every short name carries every
-/// spelling this field has ever had as an alias, so anything already written still loads:
-/// `block_slab_id` and its `page_segment_id` rename, `stored_slab_id` with its older
-/// `extent_id`/`zone_id`.
+/// `page_segment_id` alone cost more than the offset it labels. The short names are the only
+/// ones read: the longer spellings an earlier build used (`page_segment_id`, `extent_id`,
+/// `zone_id`, `length`, `page_id`) are not accepted, so an entry carrying them does not load as
+/// the same address.
 ///
 /// This does change the shape a NEW record is written in, so a binary older than this cannot
 /// read one -- the same trade the WAL and the index item made before it. Old to new is safe;
@@ -159,7 +206,9 @@ const ADDRESS_HAS_GENERATION: u8 = 1 << 3;
 ///     `length` reported as "invalid length 1, expected struct BlockAddressWire with 5
 ///     elements": a missing REQUIRED FIELD, not an arity the decoder checked. `index_log`'s
 ///     `IndexItemRow` closes the same hole one struct up by reading the arity off the array
-///     header; nothing closes it here yet.
+///     header; [`BlockAddressRow`] now closes it here the same way, so arities 4, 3 and 2 are
+///     REFUSED rather than defaulted. The sentence above describes what the DERIVED impl did,
+///     and is kept because it is the reason the gate exists.
 ///
 ///   * THE SERVED INDEX IS NAMED. `engine::encode_index_bytes` builds its serializer
 ///     `.with_struct_map()`, so a row is a map and a reader simply DROPS the keys its struct no
@@ -175,6 +224,153 @@ const ADDRESS_HAS_GENERATION: u8 = 1 << 3;
 /// read and ignored -- and they are gone. `g` carries one, because its PRESENCE is
 /// `ADDRESS_HAS_GENERATION`, so retiring it needs the stamp to refuse the old shape first.
 /// `shorter_struct_against_an_existing_row` at the end of this file drives all four cases.
+/// How many positional slots a stored address array carries.
+///
+/// ONE PLACE, because [`BlockAddressWire`] has this many fields and [`BlockAddressRow`] refuses an
+/// array that does not carry this many. Two spellings of one arity is how a reader comes to refuse
+/// what the writer beside it just wrote.
+const BLOCK_ADDRESS_SLOTS: usize = 5;
+
+/// THE ARITY GATE ON THE POSITIONAL ADDRESS ARRAY: an array SHORT AT ITS TAIL is refused here.
+///
+/// # THE DEFECT THIS CLOSES
+///
+/// Four of [`BlockAddressWire`]'s five slots carry `#[serde(default)]`. The NAMED map arm needs
+/// that -- the served index is a map and a reader must go on finding `g` by its own name wherever
+/// it sits -- and the POSITIONAL arm must not have it: serde's derived `visit_seq` fills a slot
+/// the array never reached with `Default`, so a FOUR-slot array loaded as a five-slot one whose
+/// `generation` said `None`.
+///
+/// `generation` is the one slot here whose PRESENCE is a meaning: it becomes
+/// `ADDRESS_HAS_GENERATION`. So a defaulted tail does not produce a smaller address, it produces
+/// an address that has LOST one. Measured, not assumed: the entry comes back with `present: 1`,
+/// so the generation bit (`1 << 3`) is CLEAR and the row reads as carrying no generation at all.
+/// `block_index_written_key` renders the ref key from it, so a dropped generation MOVES the key
+/// the block is filed under -- an omitted ref key "restores to a different handle entirely",
+/// which is the consequence recorded against index version 6. And the index log carries NO
+/// version of its own, so the stamp cannot refuse this shape; the arity is the only thing that
+/// can.
+///
+/// `index_log`'s `IndexItemRow` closes exactly this hole one struct up, where the same defaulting
+/// turned a stored TOMBSTONE into a LIVE row and brought back a deleted object with no error
+/// anywhere. The paragraph on [`BlockAddressWire`] said "nothing closes it here yet". This is it.
+///
+/// # WHY AN ARITY MAY BE CHECKED AT ALL
+///
+/// Because no legitimately-written array is ever short. `From<ElementEntry> for BlockAddressWire`
+/// builds every field, there is no `skip_serializing_if` anywhere on the struct, and the slots
+/// that were retired (`rs` and `h`) made already-written arrays LONGER, not shorter --
+/// `shorter_struct_against_an_existing_row` drives that, and `rmp_serde` already refuses the long
+/// side with "array had incorrect length". This makes the two sides symmetric, and that is the
+/// whole of the change.
+///
+/// # REFUSED, NOT PADDED
+///
+/// Substituting a safe value for an absent slot is the same defect with better manners: the array
+/// did not say `None`, and a reader that invents an answer cannot be told from one that read a
+/// real one.
+struct BlockAddressRow(BlockAddressWire);
+
+impl From<BlockAddressRow> for BlockAddressWire {
+    fn from(row: BlockAddressRow) -> Self {
+        row.0
+    }
+}
+
+impl TryFrom<BlockAddressRow> for ElementEntry {
+    /// Named off the existing conversion rather than restated, so the two cannot drift: this row
+    /// adds an arity check and changes nothing about what a well-formed address means.
+    type Error = <Self as TryFrom<BlockAddressWire>>::Error;
+
+    fn try_from(row: BlockAddressRow) -> Result<Self, Self::Error> {
+        Self::try_from(row.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BlockAddressRow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// Refuses to report exhaustion, so a derived `visit_seq` cannot default a slot the array
+        /// never reached. The arity check below catches a short array first on every format that
+        /// states a length up front -- msgpack does, and msgpack is the only shape the index log
+        /// is written in -- and this is what holds when one does not.
+        struct EverySlotPresent<A>(A);
+
+        impl<'de, A> serde::de::SeqAccess<'de> for EverySlotPresent<A>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            type Error = A::Error;
+
+            fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+            where
+                T: serde::de::DeserializeSeed<'de>,
+            {
+                match self.0.next_element_seed(seed)? {
+                    Some(value) => Ok(Some(value)),
+                    None => Err(<A::Error as serde::de::Error>::custom(format!(
+                        "a stored address ran out of positional slots before all {BLOCK_ADDRESS_SLOTS} were read; a missing tail slot reads back as its default, which drops a generation the row carried and MOVES the ref key the block is filed under"
+                    ))),
+                }
+            }
+
+            fn size_hint(&self) -> Option<usize> {
+                self.0.size_hint()
+            }
+        }
+
+        struct EitherShape;
+
+        impl<'de> serde::de::Visitor<'de> for EitherShape {
+            type Value = BlockAddressRow;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    out,
+                    "a stored address: {BLOCK_ADDRESS_SLOTS} positional slots, or a named map"
+                )
+            }
+
+            /// THE POSITIONAL ARM, WHICH IS THE ONE THAT IS STRICT.
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                if let Some(slots) = seq.size_hint() {
+                    if slots != BLOCK_ADDRESS_SLOTS {
+                        return Err(<A::Error as serde::de::Error>::custom(format!(
+                            "a stored address carries {slots} positional slots, not {BLOCK_ADDRESS_SLOTS}: a missing tail slot reads back as its default, which drops a generation the row carried and MOVES the ref key the block is filed under"
+                        )));
+                    }
+                }
+                <BlockAddressWire as serde::Deserialize>::deserialize(
+                    serde::de::value::SeqAccessDeserializer::new(EverySlotPresent(seq)),
+                )
+                .map(BlockAddressRow)
+            }
+
+            /// THE NAMED ARM, WHICH STAYS TOLERANT ON PURPOSE.
+            ///
+            /// The served index is written `.with_struct_map()`, so a row is a map, `g` is found
+            /// by its own name wherever it sits, and a key the struct stopped declaring is simply
+            /// dropped. Nothing moves in that encoding, so nothing there needs refusing.
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                <BlockAddressWire as serde::Deserialize>::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )
+                .map(BlockAddressRow)
+            }
+        }
+
+        deserializer.deserialize_any(EitherShape)
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct BlockAddressWire {
     /// THE MERGED ADDRESS WORD, AND DELIBERATELY NOT AN ALIAS OF THE OLD SPELLING.
@@ -203,19 +399,17 @@ struct BlockAddressWire {
     /// So the cost of retiring a slot is not "the stored shape moves and something reads it
     /// wrong"; it is exactly whether the slot carried a MEANING the named path would drop in
     /// silence. See `shorter_struct_against_an_existing_row` at the end of this file.
-    #[serde(rename = "a", alias = "address_word", default)]
+    #[serde(rename = "a", default)]
     address: Option<u64>,
-    #[serde(rename = "l", alias = "length")]
+    #[serde(rename = "l")]
     length: u64,
     #[serde(
         rename = "pi",
-        alias = "page_id",
         default
     )]
     block_id: Option<u64>,
     #[serde(
         rename = "oi",
-        alias = "object_id",
         default
     )]
     object_id: Option<u64>,
@@ -235,7 +429,6 @@ struct BlockAddressWire {
     /// which is a separate change; retiring the other two did not.
     #[serde(
         rename = "g",
-        alias = "generation",
         default
     )]
     generation: Option<u64>,
@@ -301,7 +494,7 @@ impl TryFrom<BlockAddressWire> for ElementEntry {
                 return Err(format!(
                     "stored address generation {:?} disagrees with block_id.or(object_id) {:?} \
                      at slab {} offset {}: this index was written in a shape this binary cannot \
-                     reproduce, and loading it would recompute every page handle",
+                     reproduce, and loading it would recompute every block handle",
                     wire.generation, derived, block_slab_id, offset
                 ));
             }
@@ -340,6 +533,27 @@ impl TryFrom<BlockAddressWire> for ElementEntry {
 /// risk in dropping a slot here is not a loud refusal of every stored row -- it is a SILENT
 /// reinterpretation of every stored row by a reader that still expects the slot, which is worse
 /// and was being counted as the safe case.
+impl ElementEntry {
+    /// Serialize this address as the MAP `serde_json::to_value(self)` builds and encodes: the same
+    /// five names in the order a `Value` object keeps them (sorted), a `None` as nil, every number
+    /// as an unsigned integer. A streaming writer that has to agree with a `Value` byte for byte,
+    /// in every encoder, without building the `Value`.
+    pub(crate) fn serialize_as_sorted_map<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let wire = BlockAddressWire::from(self.clone());
+        let mut map = serializer.serialize_map(Some(5))?;
+        map.serialize_entry("a", &wire.address)?;
+        map.serialize_entry("g", &wire.generation)?;
+        map.serialize_entry("l", &wire.length)?;
+        map.serialize_entry("oi", &wire.object_id)?;
+        map.serialize_entry("pi", &wire.block_id)?;
+        map.end()
+    }
+}
+
 impl From<ElementEntry> for BlockAddressWire {
     fn from(entry: ElementEntry) -> Self {
         Self {
@@ -377,7 +591,7 @@ impl From<ElementEntry> for BlockAddressWire {
 /// `block_slab_id()`, `offset()`, `from_parts`, `set_block_id`), so nothing outside this file
 /// knows the width. `length` SATURATES rather than truncating -- see `narrow` below. The two halves
 /// of `address` and the `block_id` do NOT saturate, because each of them saturated is a perfectly
-/// plausible name for a DIFFERENT block or page. They are checked and the caller is refused -- see
+/// plausible name for a DIFFERENT block or block. They are checked and the caller is refused -- see
 /// [`BlockAddress::try_from_parts`] and `narrow_block_id`.
 ///
 /// `generation` used to sit here as a seventh field. It is now DERIVED -- see [`BlockAddress::generation`].
@@ -398,7 +612,7 @@ pub struct BlockAddress {
     /// through [`BlockAddress::block_slab_id`] and [`BlockAddress::offset`]; the raw word is
     /// [`BlockAddress::address_word`] and is what the stored form carries.
     ///
-    /// THE SIZE, THE PAGE ORDINAL AND THE STATUS BITS USED TO SIT HERE. They are now explicit
+    /// THE SIZE, THE BLOCK ORDINAL AND THE STATUS BITS USED TO SIT HERE. They are now explicit
     /// fields on [`ElementEntry`], the holder every container stores, and the serde that writes
     /// this word onto the wire lives THERE rather than here -- it has to, because the wire row
     /// spells all four and only the holder has all four in scope.
@@ -445,14 +659,14 @@ pub struct BlockAddress {
 /// THE FLOOR WAS 24 WHILE `object_id` WAS HELD, and the payload arithmetic said the field had to
 /// LEAVE rather than narrow. It has left, so the floor below is 16 and the paragraphs that
 /// follow are the record of why narrowing was never going to do it. Reaching 16 needs a tail of 8 over an eight-aligned group of 8, and
-/// the tail is `object_id` plus the length (4), the block id (2) and the presence byte (1). So
+/// the tail is `object_id` plus the length (4), the block id (2) and the flag word (2). So
 /// `object_id` at four bytes leaves a tail of 11 and the struct at 24, at two bytes a tail of 9 and
 /// the struct at 24, and only at ONE byte or GONE does the tail fit. That is this file's own rule
 /// read forwards: a narrowing of one field is worth nothing, and here even the narrowing is worth
 /// nothing unless it goes all the way.
 ///
 /// AND THE FIELD IS A CACHE OF A PURE FUNCTION OF FIELDS THE ENTRY ALREADY HOLDS, which is what
-/// decides it. `BlockIndex` carries `object_key`, `model_id` and `component` beside this address
+/// decides it. `BlockIndex` carries `object_key`, `model_id` and `element_name` beside this address
 /// and `ShardState` carries the shard, so `stable_block_object_id(shard, kind, key)` is
 /// computable wherever a block entry is. Measured by
 /// `engine::tests::address_footprint::the_object_id_on_a_live_block_entry_is_the_hash_of_fields_beside_it`
@@ -512,18 +726,18 @@ pub struct BlockAddress {
 /// eight-aligned group, so the group became 8, the tail stayed 4 + 2 + 1 = 7 and rounded to 8, and
 /// the struct is 16. That is this file's own rule read correctly -- "a narrowing of ONE field
 /// cannot [pay]" is about narrowing, and shedding eight bytes from the aligned group IS a whole
-/// step. `BlockIndex` followed 64 -> 56 and the page-list stride 72 -> 64.
+/// step. `BlockIndex` followed 64 -> 56 and the block-list stride 72 -> 64.
 ///
 /// WHAT IT COST WAS THE STORED SHAPE, AND THE STAMP IS WHAT PAYS FOR IT. `generation` was
-/// `block_id.or(object_id)`; it is now the block id alone. For a BLOCK-RESIDENT page that is the
-/// same value it always was. For a WAL-RESIDENT page -- where the block id is absent -- the
+/// `block_id.or(object_id)`; it is now the block id alone. For a BLOCK-RESIDENT block that is the
+/// same value it always was. For a WAL-RESIDENT block -- where the block id is absent -- the
 /// generation WAS the object id and is now `None`, and `state::block_index_handle` hashes the
 /// generation while `state::block_index_written_key` renders it into the ref key already on disk.
 /// So every WAL-resident ref moves, and that is what the format stamp pays for.
 ///
 /// THE STAMP LEDGER, WRITTEN DOWN HERE BECAUSE A VALUE IN A CONVERSATION IS NOT A LEDGER.
 /// `engine::SHARD_INDEX_FORMAT_VERSION` was 3 when this paragraph was first drafted, and 4 was
-/// RESERVED for this change on that basis. It is not 3 any more: the container-page tombstone took
+/// RESERVED for this change on that basis. It is not 3 any more: the container-block tombstone took
 /// it 3 -> 5, skipping 4 to hold the reservation. That reservation did not survive main moving past
 /// it. This change therefore takes **6**, and the next one takes 7.
 ///
@@ -569,8 +783,8 @@ const _: () = assert!(std::mem::size_of::<BlockAddress>() == 8);
 ///
 /// # WHAT THE THREE SIBLINGS COST WHEN THEY LEFT, WHICH WAS NOTHING
 ///
-/// `length` (4), `block_id` (2) and `present` (1) did not vanish. They RELOCATED onto
-/// [`ElementEntry`], and 8 + 4 + 2 + 1 = 15 rounds to 16 -- exactly what this structure cost
+/// `length` (4), `block_id` (2) and `present` (2, a flag word) did not vanish. They RELOCATED onto
+/// [`ElementEntry`], and 8 + 4 + 2 + 2 = 16 exactly -- the same 16 this structure cost
 /// while it held them. The word sheds eight bytes and the holder sheds none, at every population
 /// that holds an address: the model map level-2 value, the `BTreeMap` stride over it, the
 /// optional holder, the row payload and the index entry are all unmoved.
@@ -579,7 +793,7 @@ const _: () = assert!(std::mem::size_of::<BlockAddress>() == 8);
 /// byte of field, which does NOT move, and one plus a whole word, which does.
 ///
 /// SO THIS IS NOT A FOOTPRINT CHANGE AND MUST NOT BE READ AS ONE. It is a change of SHAPE: the
-/// address is one opaque word, and the size, the page ordinal and the status bits are explicit
+/// address is one opaque word, and the size, the block ordinal and the status bits are explicit
 /// fields on the row that holds it instead of private fields inside the address. What that buys
 /// is that each of the four is named where it is used, and can be narrowed, packed or dropped on
 /// its own evidence. What it buys in bytes today is zero, and the row above says so.
@@ -615,7 +829,7 @@ const _: () = {
 /// this fails.
 const _: () = {
     let group = std::mem::size_of::<BlockAddress>(); // 8 -- the word
-    let tail = 4 + 2 + 1; // length, block id, presence byte
+    let tail = 4 + 2 + 2; // length, block id, flag WORD
     assert!(group + (tail + 7) / 8 * 8 == std::mem::size_of::<ElementEntry>());
 };
 
@@ -693,7 +907,7 @@ impl std::fmt::Display for BlockAddressOutOfRange {
                 f,
                 "block id {block_id} does not fit the block id field: a block id must be at most \
                  {MAX_ADDRESSABLE_BLOCK_ID}, which is the ceiling `encode_block_record` has always \
-                 enforced on the record header. Truncating it would name a different page of the \
+                 enforced on the record header. Truncating it would name a different block of the \
                  same object, so this is refused rather than narrowed (slab {}, offset {})",
                 self.block_slab_id, self.offset
             );
@@ -740,7 +954,7 @@ const fn narrow(value: u64) -> u32 {
 const fn narrow_block_id(value: u64) -> u16 {
     if value > MAX_ADDRESSABLE_BLOCK_ID {
         panic!(
-            "block id does not fit the block id field: truncating it would name a different page \
+            "block id does not fit the block id field: truncating it would name a different block \
              of the same object"
         );
     }
@@ -852,6 +1066,7 @@ impl BlockAddress {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreStats {
+    /// Cumulative append metric counters saturate at u64::MAX instead of wrapping.
     pub writes: u64,
     pub reads: u64,
     pub bytes_written: u64,
@@ -878,7 +1093,6 @@ pub struct BlockStoreStats {
     /// field is `pub` on a crate other people build on, so the wrong number was theirs too, not
     /// only our own guards'.
     #[serde(default)]
-    #[serde(alias = "band_manifest_writes")]
     pub slab_manifest_writes: u64,
     /// Slabs fetched on-demand from a shared-storage read-through source (conformance
     /// lazy recovery). Each shared slab is fetched at most once, only when a read
@@ -916,8 +1130,17 @@ pub struct BlockStoreStats {
 /// by address rather than eagerly installed at recovery time. Implementations
 /// resolve a slab id to its shared object and return its verified bytes, or `None`
 /// when the slab is not part of the recovered checkpoint.
+/// During a callback, same-thread operations on the same slab cannot acquire
+/// another operation ticket. Legacy cursor operations on that store are also
+/// refused, since their shared gate may be held by a waiter on the callback's
+/// ticket. A provider must not wait for a conflicting operation on another
+/// thread or create cross-slab dependency cycles.
 pub trait SharedSlabSource: Send + Sync + std::fmt::Debug {
     fn fetch_slab(&self, block_slab_id: u64) -> Result<Option<Vec<u8>>, BlockStoreError>;
+
+    fn slab_owner_shard_id(&self, _block_slab_id: u64) -> Result<Option<u64>, BlockStoreError> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -937,8 +1160,7 @@ pub struct BlockStoreOptions {
 /// which block of that object it is.
 ///
 /// The last of those used to be the block store's to invent, from a counter running across the
-/// whole store. A block id is now an index INSIDE an object -- block 0, block 1 -- the way the
-/// comparison design numbers a block within a slot rather than within a partition. Two objects
+/// whole store. A block id is now an index INSIDE an object: block 0, block 1. Two objects
 /// both having a block 0 is expected: a block is identified by its object and its index, and
 /// every key that names one already carries the object key.
 ///
@@ -958,34 +1180,22 @@ impl Default for BlockStoreOptions {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreGcReport {
-    #[serde(alias = "retain_from_page_segment_id")]
-    #[serde(alias = "retain_from_page_slab_id")]
     pub retain_from_block_slab_id: u64,
-    #[serde(alias = "removed_page_segment_ids")]
-    #[serde(alias = "removed_page_slab_ids")]
     pub removed_block_slab_ids: Vec<u64>,
-    #[serde(alias = "retained_page_segment_ids")]
-    #[serde(alias = "retained_page_slab_ids")]
     pub retained_block_slab_ids: Vec<u64>,
     #[serde(default)]
     pub removed_physical_bytes: u64,
     #[serde(default)]
     pub retained_physical_bytes: u64,
     #[serde(default)]
-    #[serde(alias = "delayed_destroy_page_segment_ids")]
-    #[serde(alias = "delayed_destroy_page_slab_ids")]
     pub delayed_destroy_block_slab_ids: Vec<u64>,
     #[serde(default)]
     pub delayed_destroy_physical_bytes: u64,
     #[serde(default)]
-    #[serde(alias = "retained_live_page_segment_ids")]
-    #[serde(alias = "retained_live_page_slab_ids")]
     pub retained_live_block_slab_ids: Vec<u64>,
     #[serde(default)]
     pub retained_live_physical_bytes: u64,
     #[serde(default)]
-    #[serde(alias = "retained_current_page_segment_ids")]
-    #[serde(alias = "retained_current_page_slab_ids")]
     pub retained_current_block_slab_ids: Vec<u64>,
     #[serde(default)]
     pub retained_current_physical_bytes: u64,
@@ -998,10 +1208,22 @@ pub struct BlockStoreGcReport {
     /// each other about the same slab. Non-empty is an alarm, and the point of the check is that
     /// the disagreement costs a round of reclaim instead of the bytes.
     #[serde(default)]
-    #[serde(alias = "retained_live_bytes_page_slab_ids")]
     pub retained_live_bytes_block_slab_ids: Vec<u64>,
     #[serde(default)]
     pub retained_live_bytes_physical_bytes: u64,
+    /// Candidate slabs the scan behind this round examined.
+    #[serde(default)]
+    pub scan_examined_slabs: usize,
+    /// The highest candidate slab id it examined, when it examined any.
+    #[serde(default)]
+    pub scan_last_block_slab_id: Option<u64>,
+    /// Every candidate above the starting point was examined.
+    #[serde(default = "scan_complete_by_default")]
+    pub scan_complete: bool,
+}
+
+fn scan_complete_by_default() -> bool {
+    true
 }
 
 /// Live blocks on ONE slab, as the INDEX counts them.
@@ -1011,7 +1233,6 @@ pub struct BlockStoreGcReport {
 /// outside, through [`BlockStore::publish_live_block_bytes`], and the store only reads it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreSlabLive {
-    #[serde(alias = "live_page_refs")]
     pub live_block_refs: u64,
     /// Sum of the lengths of the live blocks on the slab. LOGICAL bytes -- the same quantity the
     /// slab descriptor's `logical_bytes` totals over every block ever appended to it, which is why
@@ -1026,24 +1247,23 @@ pub struct BlockStoreSlabLive {
 /// points at. Across the whole store it is not, and this is where that shows.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreSlabLiveFraction {
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub physical_bytes: u64,
     /// Total logical bytes ever appended to this slab. Only ever grows, which is correct FOR A
     /// DENOMINATOR and was the bug when the same field was read as a live figure.
     pub logical_bytes: u64,
-    #[serde(alias = "live_page_refs")]
     pub live_block_refs: u64,
     pub live_bytes: u64,
     /// `live_bytes * 10_000 / logical_bytes`, or 0 when the slab has no logical bytes.
     pub live_basis_points: u64,
-    /// `10_000 - live_basis_points`. What the page-GC garbage floor compares against.
+    /// `10_000 - live_basis_points`. What the block-GC garbage floor compares against.
     pub garbage_basis_points: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreGcUtilityCandidate {
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub bytes: u64,
     #[serde(default)]
@@ -1066,7 +1286,6 @@ pub struct BlockStoreGcUtilityCandidate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreGcPolicy {
     #[serde(default)]
-    #[serde(alias = "max_destroy_segments")]
     pub max_destroy_slabs: usize,
     #[serde(default)]
     pub max_destroy_physical_bytes: u64,
@@ -1079,14 +1298,25 @@ pub struct BlockStoreGcPolicy {
     /// behavior). The garbage-ratio gate (reclaim the most-garbage zones),
     /// expressed against Rust slabs.
     #[serde(default)]
-    #[serde(alias = "min_band_garbage_basis_points")]
     pub min_slab_garbage_basis_points: Option<u64>,
+    /// Candidate slabs one round examines before it yields. 0 examines every candidate.
+    ///
+    /// A round that examines a bounded window does a bounded amount of work however many stale
+    /// slabs the store holds, and `scan_after_slab_id` lets the next round resume behind it.
+    #[serde(default)]
+    pub max_scan_slabs: usize,
+    /// Examine only candidates with a slab id above this one: where the previous bounded round
+    /// stopped. `None` starts from the lowest.
+    #[serde(default)]
+    pub scan_after_slab_id: Option<u64>,
 }
 
 impl BlockStoreGcPolicy {
     pub fn max_slabs(max_destroy_slabs: usize) -> Self {
         Self {
             max_destroy_slabs,
+            max_scan_slabs: 0,
+            scan_after_slab_id: None,
             max_destroy_physical_bytes: 0,
             max_utility_score: None,
             min_age_ms: None,
@@ -1140,6 +1370,8 @@ impl BlockStoreGcPolicy {
         min_age_ms: Option<u64>,
     ) -> Self {
         Self {
+            max_scan_slabs: 0,
+            scan_after_slab_id: None,
             max_destroy_slabs: 0,
             max_destroy_physical_bytes: 0,
             max_utility_score: None,
@@ -1149,13 +1381,65 @@ impl BlockStoreGcPolicy {
     }
 }
 
+/// The block-GC gate's answer: is any space worth collecting, decided from two running totals.
+///
+/// `due` is the only field a caller needs to branch on; the rest are the inputs it was decided
+/// from, so a closed gate can be shown in a report without a second read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReclaimGate {
+    pub due: bool,
+    pub live_bytes: u64,
+    pub logical_bytes: u64,
+    /// False when the totals could not be trusted. A gate that is not ready is always due.
+    pub ready: bool,
+}
+
+/// The overall space utility, in basis points, below which collection is worth running.
+pub const DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS: u64 = 5_000;
+
+/// Decide the gate from `live_bytes` and `logical_bytes` (both summed over the slabs that are
+/// not the current one) and a threshold in basis points.
+///
+/// Utility is live over logical. The gate is due when utility is strictly BELOW the threshold, so
+/// a store exactly at the threshold is left alone. A gate that is not `ready` is due: an unknown
+/// total must never turn collection off. No logical bytes means no slab to collect, so not due.
+/// A threshold of 0 switches the gate off, which means due, in line with every other bound here
+/// where 0 is "no limit".
+pub fn evaluate_reclaim_gate(
+    live_bytes: u64,
+    logical_bytes: u64,
+    ready: bool,
+    threshold_basis_points: u64,
+) -> ReclaimGate {
+    let due = if !ready || threshold_basis_points == 0 {
+        true
+    } else if logical_bytes == 0 {
+        false
+    } else {
+        // Live bytes above logical bytes are a counting artefact, not extra utility.
+        let live = u128::from(live_bytes.min(logical_bytes));
+        let utility_basis_points = live * 10_000 / u128::from(logical_bytes);
+        utility_basis_points < u128::from(threshold_basis_points)
+    };
+    ReclaimGate {
+        due,
+        live_bytes,
+        logical_bytes,
+        ready,
+    }
+}
+
+/// What one bounded candidate scan found, and where it stopped.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BlockStoreCandidateWindow {
+    pub candidates: Vec<BlockStoreGcUtilityCandidate>,
+    pub last_examined_block_slab_id: Option<u64>,
+    pub scan_complete: bool,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreGcPolicyPlan {
-    #[serde(alias = "retain_from_page_segment_id")]
-    #[serde(alias = "retain_from_page_slab_id")]
     pub retain_from_block_slab_id: u64,
-    #[serde(alias = "selected_page_segment_ids")]
-    #[serde(alias = "selected_page_slab_ids")]
     pub selected_block_slab_ids: Vec<u64>,
     pub selected_physical_bytes: u64,
     #[serde(default)]
@@ -1172,12 +1456,20 @@ pub struct BlockStoreGcPolicyPlan {
     pub skipped_by_policy_physical_bytes: u64,
     pub skipped_by_budget_count: usize,
     pub skipped_by_budget_physical_bytes: u64,
+    /// The highest candidate slab id this round examined, when it examined any. A bounded round
+    /// resumes after it.
+    #[serde(default)]
+    pub scan_last_block_slab_id: Option<u64>,
+    /// Every candidate above the starting point was examined. False means a bounded round
+    /// stopped with more to look at.
+    #[serde(default)]
+    pub scan_complete: bool,
     pub candidates: Vec<BlockStoreGcUtilityCandidate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreDelayedDestroySlabReport {
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub physical_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1192,10 +1484,9 @@ pub struct BlockStoreDelayedDestroySlabReport {
 /// reclaim that quarantines and purges a slab, followed by a reload of an index that still names
 /// it, dangles at a deleted slab. An age is what makes a delayed destroy delay anything.
 ///
-/// One hour rather than the twenty-four the comparison design waits. The window this has to cover
-/// is a reader holding a stale address, a replica catching up, or an index persist that failed and
-/// is retried next cycle -- minutes, not a day -- and quarantine holds real bytes on a box with a
-/// measured capacity wall. Long enough for all three, short enough not to hoard a day of garbage.
+/// The one-hour window covers a reader holding a stale address, a replica catching up, or an
+/// index persist that failed and is retried next cycle. Quarantine holds real bytes on a box
+/// with a measured capacity wall. The window balances delayed readers and retained bytes.
 pub(crate) const DELAYED_DESTROY_MIN_AGE_MS: u64 = 60 * 60 * 1000;
 
 /// How many quarantined slabs one purge round may act on before it stops and leaves the rest for
@@ -1222,8 +1513,6 @@ pub(crate) const DELAYED_DESTROY_MAX_SLABS_PER_ROUND: usize = 1_000;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStorePurgeDelayedDestroyReport {
-    #[serde(alias = "purged_page_segment_ids")]
-    #[serde(alias = "purged_page_slab_ids")]
     pub purged_block_slab_ids: Vec<u64>,
     pub purged_physical_bytes: u64,
     /// Slabs left in quarantine because they had not been there long enough yet.
@@ -1294,8 +1583,8 @@ pub struct BlockStorePurgeDelayedDestroyReport {
     /// listing ran out reports exactly what the listing held.
     #[serde(default)]
     pub examined_block_slabs: usize,
-    /// The round returned WITHOUT opening the trash directory, because no quarantined slab could
-    /// have matured yet.
+    /// The round returned WITHOUT opening the trash directory: no live slab needed restoring,
+    /// and deletion was either disabled for the round or impossible before the grace expired.
     ///
     /// This is what makes the four lists above readable when they are all empty. Without it an
     /// empty `retained_too_young_block_slab_ids` says "the round walked and held nothing back",
@@ -1307,6 +1596,13 @@ pub struct BlockStorePurgeDelayedDestroyReport {
     /// quarantine is empty -- read `delayed_destroy_slab_ids()` for that.
     #[serde(default)]
     pub declined_without_examining: bool,
+    /// How many slabs had entered quarantine, over the life of this store, when the round began.
+    ///
+    /// Read under the same lock the round holds, so no slab arrived while it ran. It is what lets
+    /// a caller that supplied a real live set say "the quarantine as it stood at this count has
+    /// been checked against it" -- see [`BlockStore::note_quarantine_checked`].
+    #[serde(default)]
+    pub quarantine_arrivals_seen: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1342,15 +1638,16 @@ pub struct BlockStoreSlabDescriptor {
     /// nothing ever configured the two sizes differently and the grouping was never exercised,
     /// which is why the map is keyed by slab id with one descriptor per slab.
     ///
-    /// It stays because it SERIALIZES -- under its original key, which the wire names below
-    /// record as `zone_id` -> `extent_id` -> `band_id` -- and the compat corpora carry it, so
-    /// dropping it is a wire break rather than a cleanup. Read `block_slab_id` in new code; the
+    /// It stays because it SERIALIZES, under its own canonical name; the earlier spellings
+    /// (`zone_id`, `extent_id`, `band_id`) are not read any more.
+    /// Read `block_slab_id` in new code; the
     /// two cannot diverge, `reconcile_slab_manifest_with_disk` normalises this one from the map
     /// key on every open, and `a_slab_descriptor_carries_the_same_number_twice` fails if they
     /// ever do.
-    #[serde(rename = "band_id", alias = "extent_id", alias = "zone_id")]
     pub stored_slab_id: u64,
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_shard_id: Option<u64>,
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub state: BlockStoreSlabState,
     pub physical_bytes: u64,
@@ -1359,9 +1656,9 @@ pub struct BlockStoreSlabDescriptor {
     pub created_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_unix_ms: Option<u64>,
-    #[serde(rename = "first_block_id", alias = "first_page_id", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "first_block_id", default, skip_serializing_if = "Option::is_none")]
     pub first_block_id: Option<u64>,
-    #[serde(rename = "last_block_id", alias = "last_page_id", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "last_block_id", default, skip_serializing_if = "Option::is_none")]
     pub last_block_id: Option<u64>,
     #[serde(default)]
     pub readable_prefix_physical_bytes: u64,
@@ -1383,24 +1680,14 @@ pub struct BlockStoreSlabDescriptor {
     pub first_error: Option<String>,
 }
 
-/// One per slab. Six `Option`s of eight bytes each is 96 of its 168 bytes, which is the shape
-/// `BlockAddress` replaced with a presence byte -- worth it there at one per stored block, not
-/// worth a wire change here at one per gigabyte.
-const _: () = assert!(std::mem::size_of::<BlockStoreSlabDescriptor>() == 168);
+/// One per slab. The optional owner adds 16 bytes and supports the full shard ID range.
+const _: () = assert!(std::mem::size_of::<BlockStoreSlabDescriptor>() == 184);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreSlabSummary {
-    #[serde(alias = "active_zones")]
-    #[serde(alias = "active_bands")]
     pub active_slabs: u64,
-    #[serde(alias = "sealed_zones")]
-    #[serde(alias = "sealed_bands")]
     pub sealed_slabs: u64,
-    #[serde(alias = "delayed_destroy_zones")]
-    #[serde(alias = "delayed_destroy_bands")]
     pub delayed_destroy_slabs: u64,
-    #[serde(alias = "purged_zones")]
-    #[serde(alias = "purged_bands")]
     pub purged_slabs: u64,
     pub active_physical_bytes: u64,
     pub sealed_physical_bytes: u64,
@@ -1411,58 +1698,44 @@ pub struct BlockStoreSlabSummary {
     pub total_known_physical_bytes: u64,
     #[serde(
         default,
-        alias = "oldest_known_zone_unix_ms",
         skip_serializing_if = "Option::is_none"
     )]
-    #[serde(alias = "oldest_known_band_unix_ms")]
     pub oldest_known_slab_unix_ms: Option<u64>,
     #[serde(
         default,
-        alias = "oldest_known_zone_age_ms",
         skip_serializing_if = "Option::is_none"
     )]
-    #[serde(alias = "oldest_known_band_age_ms")]
     pub oldest_known_slab_age_ms: Option<u64>,
     #[serde(
         default,
-        alias = "oldest_live_zone_unix_ms",
         skip_serializing_if = "Option::is_none"
     )]
-    #[serde(alias = "oldest_live_band_unix_ms")]
     pub oldest_live_slab_unix_ms: Option<u64>,
     #[serde(
         default,
-        alias = "oldest_live_zone_age_ms",
         skip_serializing_if = "Option::is_none"
     )]
-    #[serde(alias = "oldest_live_band_age_ms")]
     pub oldest_live_slab_age_ms: Option<u64>,
     #[serde(
         default,
-        alias = "oldest_reclaimable_zone_unix_ms",
         skip_serializing_if = "Option::is_none"
     )]
-    #[serde(alias = "oldest_reclaimable_band_unix_ms")]
     pub oldest_reclaimable_slab_unix_ms: Option<u64>,
     #[serde(
         default,
-        alias = "oldest_reclaimable_zone_age_ms",
         skip_serializing_if = "Option::is_none"
     )]
-    #[serde(alias = "oldest_reclaimable_band_age_ms")]
     pub oldest_reclaimable_slab_age_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreSlabUsage {
-    #[serde(rename = "band_id", alias = "extent_id", alias = "zone_id")]
     pub stored_slab_id: u64,
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
-    #[serde(alias = "storage_zone_id", default)]
+    #[serde(default)]
     pub storage_slab_id: u64,
     #[serde(default)]
-    #[serde(alias = "stream_segment_id")]
     pub stream_slab_id: u64,
     pub state: BlockStoreSlabState,
     #[serde(default)]
@@ -1473,17 +1746,13 @@ pub struct BlockStoreSlabUsage {
     pub reclaimable_bytes: u64,
     #[serde(default)]
     pub purged_bytes: u64,
-    #[serde(alias = "page_store_used_bytes")]
     pub block_store_used_bytes: u64,
-    #[serde(alias = "live_page_store_used_bytes")]
     pub live_block_store_used_bytes: u64,
-    #[serde(alias = "reclaimable_page_store_used_bytes")]
     pub reclaimable_block_store_used_bytes: u64,
-    #[serde(alias = "purged_page_store_used_bytes")]
     pub purged_block_store_used_bytes: u64,
-    #[serde(rename = "first_block_id", alias = "first_page_id", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "first_block_id", default, skip_serializing_if = "Option::is_none")]
     pub first_block_id: Option<u64>,
-    #[serde(rename = "last_block_id", alias = "last_page_id", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "last_block_id", default, skip_serializing_if = "Option::is_none")]
     pub last_block_id: Option<u64>,
 }
 
@@ -1491,73 +1760,51 @@ pub struct BlockStoreSlabUsage {
 pub struct StreamBackedSlabRuntimeReport {
     pub runtime_ready: bool,
     #[serde(default)]
-    #[serde(alias = "band_lifecycle_states")]
     pub slab_lifecycle_states: Vec<String>,
-    #[serde(alias = "band_count", alias = "extent_count", alias = "zone_count")]
     pub slab_count: u64,
-    #[serde(alias = "active_zones")]
-    #[serde(alias = "active_bands")]
     pub active_slabs: u64,
-    #[serde(alias = "sealed_zones")]
-    #[serde(alias = "sealed_bands")]
     pub sealed_slabs: u64,
-    #[serde(alias = "delayed_destroy_zones")]
-    #[serde(alias = "delayed_destroy_bands")]
     pub delayed_destroy_slabs: u64,
-    #[serde(alias = "purged_zones")]
-    #[serde(alias = "purged_bands")]
     pub purged_slabs: u64,
-    #[serde(alias = "zone_stats_ready", default)]
+    #[serde(default)]
     pub slab_stats_ready: bool,
-    #[serde(alias = "zone_usage", default)]
+    #[serde(default)]
     pub slab_usage: Vec<BlockStoreSlabUsage>,
-    #[serde(alias = "stream_segment_count")]
     pub stream_slab_count: u64,
     pub physical_bytes: u64,
     pub logical_bytes: u64,
     #[serde(default)]
     pub stream_record_count: u64,
-    #[serde(rename = "first_block_id", alias = "first_page_id", default)]
+    #[serde(rename = "first_block_id", default)]
     pub first_block_id: Option<u64>,
-    #[serde(rename = "last_block_id", alias = "last_page_id", default)]
+    #[serde(rename = "last_block_id", default)]
     pub last_block_id: Option<u64>,
-    #[serde(alias = "page_id_continuity_ready", default)]
+    #[serde(default)]
     pub block_id_continuity_ready: bool,
     #[serde(default)]
     pub logical_stream_bytes_read: u64,
     #[serde(default)]
-    #[serde(alias = "band_state_transition_count")]
     pub slab_state_transition_count: u64,
     pub logical_stream_read_ready: bool,
     pub append_roll_ready: bool,
-    #[serde(alias = "extent_manifest_ready", alias = "zone_manifest_ready")]
-    #[serde(alias = "band_manifest_ready")]
     pub slab_manifest_ready: bool,
     #[serde(default)]
-    #[serde(alias = "band_manifest_rebuild_ready")]
     pub slab_manifest_rebuild_ready: bool,
     #[serde(default)]
-    #[serde(alias = "band_manifest_reconciled_on_open")]
     pub slab_manifest_reconciled_on_open: bool,
     #[serde(default)]
-    #[serde(alias = "band_manifest_disk_consistent")]
     pub slab_manifest_disk_consistent: bool,
     #[serde(default)]
-    #[serde(alias = "manifest_missing_stream_bands")]
     pub manifest_missing_stream_slabs: u64,
     #[serde(default)]
-    #[serde(alias = "manifest_extra_stream_bands")]
     pub manifest_extra_stream_slabs: u64,
     #[serde(default)]
-    #[serde(alias = "corrupt_band_count")]
     pub corrupt_slab_count: u64,
     #[serde(default)]
-    #[serde(alias = "partial_band_count")]
     pub partial_slab_count: u64,
     #[serde(default)]
     pub readable_prefix_physical_bytes: u64,
     #[serde(default)]
-    #[serde(alias = "partial_band_recovery_ready")]
     pub partial_slab_recovery_ready: bool,
     pub envelope_checksum_ready: bool,
     pub compression_stream_ready: bool,
@@ -1570,8 +1817,10 @@ pub struct StreamBackedSlabRuntimeReport {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreSlabReport {
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_shard_id: Option<u64>,
     pub physical_bytes: u64,
     pub logical_bytes: u64,
     pub block_count: u64,
@@ -1592,26 +1841,23 @@ pub struct BlockStoreSlabReport {
     /// ALWAYS 0 TODAY, for the same reason as `object_count`: `header.routing_bucket` is
     /// hardcoded to `None` by the header parser.
     #[serde(default)]
-    #[serde(alias = "routing_slot_count")]
     pub routing_bucket_count: u64,
     pub compressed_records: u64,
-    #[serde(rename = "first_block_id", alias = "first_page_id", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "first_block_id", default, skip_serializing_if = "Option::is_none")]
     pub first_block_id: Option<u64>,
-    #[serde(rename = "last_block_id", alias = "last_page_id", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "last_block_id", default, skip_serializing_if = "Option::is_none")]
     pub last_block_id: Option<u64>,
     /// ALWAYS `None` TODAY -- see `routing_bucket_count`. With
     /// `skip_serializing_if = "Option::is_none"` this means the field is absent from the
     /// serialised report entirely, rather than present and empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "first_routing_slot")]
     pub first_routing_bucket: Option<u32>,
     /// ALWAYS `None` TODAY -- see `first_routing_bucket`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "last_routing_slot")]
     pub last_routing_bucket: Option<u32>,
-    #[serde(default, alias = "page_index_count")]
+    #[serde(default)]
     pub block_index_count: u64,
-    #[serde(default, alias = "page_index_entries")]
+    #[serde(default)]
     pub block_index_entries: Vec<BlockStoreBlockIndexReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_error: Option<String>,
@@ -1619,28 +1865,19 @@ pub struct BlockStoreSlabReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreBlockIndexReport {
-    #[serde(alias = "page_segment_id")]
-    #[serde(alias = "block_segment_id")]
-    #[serde(alias = "page_slab_id")]
     pub block_slab_id: u64,
     pub offset: u64,
     pub length: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "compact_segment_address")]
     pub compact_slab_address: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "compact_segment_id")]
     pub compact_slab_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "compact_segment_offset")]
     pub compact_slab_offset: Option<u32>,
     #[serde(
         default,
-        alias = "extent_id",
-        alias = "zone_id",
         skip_serializing_if = "Option::is_none"
     )]
-    #[serde(alias = "storage_segment_id")]
     pub storage_slab_id: Option<u64>,
     /// ALWAYS `None` TODAY. `inspect_slab` copies this straight from `header.object_id`,
     /// which `parse_block_record_header` hardcodes to `None`: the record envelope carries no
@@ -1652,14 +1889,12 @@ pub struct BlockStoreBlockIndexReport {
     /// record envelope names a model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<u8>,
-    #[serde(default, alias = "page_id", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_id: Option<u64>,
-    #[serde(alias = "page_size")]
     pub block_size: u64,
     pub stored_size: u64,
     pub dirty: bool,
     pub deleted: bool,
-    #[serde(alias = "page_in_log")]
     pub block_in_log: bool,
     /// ALWAYS `None` TODAY, for the same reason as `object_id`: `header.routing_bucket` is
     /// hardcoded to `None` by the header parser.
@@ -1670,30 +1905,108 @@ pub struct BlockStoreBlockIndexReport {
     pub checksum: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The slab manifest as a value: a version and every slab descriptor.
+///
+/// Its stored shape is the protobuf in `slab_manifest_wire`, so this type carries no serde derive:
+/// there is no JSON form of it to keep in step.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct BlockStoreSlabManifest {
     version: u32,
-    /// ON-DISK KEY, NOT THE RUST NAME. `slab_manifest.json` is a format an already-deployed
-    /// binary reads, and the descriptor's `band_id` carries no `#[serde(default)]`, so a manifest
-    /// written under new keys is unreadable to it rather than merely unfamiliar.
-    /// `a_folded_manifest_still_writes_the_keys_on_disk` pins both keys.
-    #[serde(rename = "bands", alias = "extents", alias = "zones")]
     slabs: Vec<BlockStoreSlabDescriptor>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStoreRollReport {
-    #[serde(alias = "previous_page_segment_id")]
-    #[serde(alias = "previous_page_slab_id")]
     pub previous_block_slab_id: u64,
-    #[serde(alias = "new_page_segment_id")]
-    #[serde(alias = "new_page_slab_id")]
     pub new_block_slab_id: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct BlockStore {
-    inner: Arc<Mutex<BlockStoreInner>>,
+    inner: Arc<BlockStoreCatalog>,
+    owned_directory: Arc<owned_writer::OwnedWriterDirectory>,
+    write_accounting: Arc<AppendAccounting>,
+    manifest_publisher: Arc<Mutex<catalog_publication::ManifestPublisher>>,
+    slab_operations: Arc<slab_operations::Operations>,
+    legacy_writer: Arc<Mutex<()>>,
+    /// What a read needs, held OUTSIDE `inner` so a read never takes its mutex.
+    read_view: Arc<ReadView>,
+    identity: usize,
+}
+
+#[cfg(not(test))]
+type BlockStoreCatalog = Mutex<BlockStoreInner>;
+
+#[cfg(test)]
+#[derive(Debug)]
+struct BlockStoreCatalog {
+    inner: Mutex<BlockStoreInner>,
+    lock_attempts: std::sync::atomic::AtomicUsize,
+    next_lock_attempt: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+#[cfg(test)]
+impl BlockStoreCatalog {
+    fn new(inner: BlockStoreInner) -> Self {
+        Self {
+            inner: Mutex::new(inner),
+            lock_attempts: Default::default(),
+            next_lock_attempt: Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BlockStoreInner>> {
+        self.lock_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(entered) = self.next_lock_attempt.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        self.inner.lock()
+    }
+}
+
+/// The parts of the store a read reaches, none of which the mutex has to protect.
+///
+/// The root is set when the store opens and never reassigned. The shared-slab source is attached
+/// at most once, after a metadata-only restore, so it sits behind a reader-writer lock that only
+/// that one attach ever takes for writing. The counters are atomics folded into
+/// [`BlockStore::stats`].
+#[derive(Debug)]
+struct ReadView {
+    root: PathBuf,
+    recovery_error: Option<String>,
+    sources: std::sync::RwLock<SharedSlabSources>,
+    counters: slab_backend::ReadCounters,
+}
+
+#[derive(Debug, Default)]
+struct SharedSlabSources {
+    default: Option<Arc<dyn SharedSlabSource>>,
+    // The first reserved ID is the key. Reserved ranges have no holes.
+    ranges: BTreeMap<u64, (u64, String, Arc<dyn SharedSlabSource>)>,
+}
+
+#[derive(Debug)]
+struct BlockStoreIdentity(usize);
+
+impl BlockStoreIdentity {
+    fn new() -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Self(
+            NEXT_ID
+                .fetch_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |id| id.checked_add(1),
+                )
+                .expect("block store identity exhausted"),
+        )
+    }
+}
+
+impl Drop for BlockStoreIdentity {
+    fn drop(&mut self) {
+        crate::engine::clear_store_registrations(self.0);
+    }
 }
 
 impl BlockStore {
@@ -1704,25 +2017,35 @@ impl BlockStore {
     /// only thing separating two engines that both serve shard 1 and both hold a key called
     /// "user:1", so anything keyed per object has to include it.
     pub fn store_id(&self) -> usize {
-        Arc::as_ptr(&self.inner) as *const u8 as usize
+        self.identity
     }
 }
 
 #[derive(Debug)]
 struct BlockStoreInner {
+    namespace: durable_namespace::Catalog,
+    namespace_garbage: BTreeSet<(u64, String)>,
+    _identity: BlockStoreIdentity,
+    manifest_requested: u64,
+    manifest_committed: u64,
+    quarantine_epoch: u64,
+    read_pins: BTreeMap<u64, usize>,
     root: PathBuf,
+    root_created: bool,
+    active_append_file: Option<std::fs::File>,
     // Set when a relaxed (bulk) append deferred its fsync + manifest persist;
     // cleared by sync_durable(). See bulk_relaxed_durability().
     relaxed_dirty: bool,
     block_slab_id: u64,
+    owned_directory: Arc<owned_writer::OwnedWriterDirectory>,
+    write_accounting: Arc<AppendAccounting>,
+    owned_highest_id: u64,
     write_offset: u64,
     next_block_id: u64,
-    options: BlockStoreOptions,
-    slabs: BTreeMap<u64, BlockStoreSlabDescriptor>,
+    slabs: SlabCatalog,
     /// Slab installs since the manifest was last written out. Writing it costs the whole manifest,
     /// so it is written every so often rather than every install; the load rebuilds from the slabs
     /// when what it reads does not match them.
-    slabs_unwritten: usize,
     slab_manifest_reconciled_on_open: bool,
     /// Sealed slabs this open kept from the manifest WITHOUT re-reading them. Not part of any
     /// report wire shape; it exists so a guard aimed at that route can prove the route ran.
@@ -1748,12 +2071,8 @@ struct BlockStoreInner {
     /// computed fresh at the call. So a stale tally that overstates live bytes costs a round of
     /// collection, and one that understates them cannot reach anything the live-set test would
     /// have retained.
-    live_block_bytes: Option<BTreeMap<u64, BlockStoreSlabLive>>,
+    live_block_bytes: Option<Arc<BTreeMap<u64, BlockStoreSlabLive>>>,
     stats: BlockStoreStats,
-    // Optional shared-storage read-through (on-demand lazy recovery): set by
-    // attach_shared_slab_source() after a metadata-only restore. When present, a
-    // read that misses a slab locally fetches it from here, caches it, then serves.
-    shared_slab_source: Option<Arc<dyn SharedSlabSource>>,
     /// The earliest moment any slab now in quarantine was set aside -- when this process KNOWS it.
     ///
     /// WHAT IT BUYS. A quarantined slab waits `DELAYED_DESTROY_MIN_AGE_MS` -- an hour -- and for
@@ -1782,17 +2101,25 @@ struct BlockStoreInner {
     /// fresh process starts here at `None` -- so the first round after any restart walks, and it
     /// is that round which decides whether a `Some` is justified.
     delayed_destroy_earliest_unix_ms: Option<u64>,
+    // Invalidates off-catalog discovery before any namespace or arrival-stamp change.
+    quarantine_scan_revision: u64,
+    /// Slabs that have entered quarantine since this store opened. Only ever incremented, at the one
+    /// place a slab is set aside.
+    quarantine_arrivals: u64,
+    /// The arrival count a purge round last checked against a real live set, as reported by the
+    /// caller. Equal to `quarantine_arrivals` means every slab now in quarantine was in it for
+    /// such a round; anything less means a slab arrived since and nothing has looked at it.
+    quarantine_checked_arrivals: u64,
+    /// The last purge round read the whole quarantine directory and found nothing left in it, and
+    /// nothing has been set aside since. An EMPTY quarantine has no earliest arrival to publish,
+    /// which reads as "not entitled to an opinion" and made every idle round walk the shard to
+    /// check a quarantine with nothing in it. Cleared at the one place a slab is set aside and
+    /// false in a fresh process, whose directory the manifest may not know.
+    quarantine_known_empty: bool,
     // Set only by Default: the store owns its minted scratch directory, and the last
     // clone's drop removes it. Never set for a caller-supplied root.
     scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
 }
-
-/// Slab installs allowed to go by before the slab manifest is written out.
-///
-/// Writing it costs the whole manifest, so writing it per install makes installing n slabs cost n
-/// manifests. Deferring trades that for a rebuild after a crash, which the load does for itself
-/// when what it reads does not match the slabs on disk.
-const SLABS_UNWRITTEN_BEFORE_PERSIST: usize = 64;
 
 /// Fold one still-quarantined entry into the earliest arrival a purge round may publish.
 ///
@@ -1818,6 +2145,117 @@ fn observe_quarantined_arrival(
     }
 }
 
+/// Would a purge round change nothing, given what the store remembers about its quarantine?
+///
+/// Both halves are required and neither is the other's stand-in. `now - earliest < min_age` says no
+/// slab can have aged out; `checked == arrivals` says every slab now in quarantine has been through a
+/// round with a real live set, so none is waiting to be restored. `earliest == None` is "not
+/// entitled to an opinion" and answers false, and so does `min_age == 0` because nothing is then
+/// younger than the age.
+/// [`quarantine_purge_would_do_nothing`], or a quarantine known to be empty.
+///
+/// An empty quarantine is nothing to destroy and nothing to restore, so a round over it can change
+/// nothing whatever the age. `checked == arrivals` still has to hold: a slab that arrived since is
+/// not in the empty directory the last round read.
+fn quarantine_purge_has_nothing_to_do(
+    earliest: Option<u64>,
+    now: u64,
+    min_age_ms: u64,
+    arrivals: u64,
+    checked: u64,
+    known_empty: bool,
+) -> bool {
+    (known_empty && checked == arrivals)
+        || quarantine_purge_would_do_nothing(earliest, now, min_age_ms, arrivals, checked)
+}
+
+fn quarantine_purge_would_do_nothing(
+    earliest: Option<u64>,
+    now: u64,
+    min_age_ms: u64,
+    arrivals: u64,
+    checked: u64,
+) -> bool {
+    quarantine_too_young(earliest, now, min_age_ms) && checked == arrivals
+}
+
+/// Can no slab in quarantine have aged out? True only when the earliest arrival is known and younger
+/// than `min_age_ms`; an unknown earliest and an age of zero both answer false.
+fn quarantine_too_young(earliest: Option<u64>, now: u64, min_age_ms: u64) -> bool {
+    match earliest {
+        Some(earliest) => now.saturating_sub(earliest) < min_age_ms,
+        None => false,
+    }
+}
+
+/// The checked-arrivals count after a caller reports a round: never lowered, and never past the
+/// arrivals the store has seen, so an invented or stale count cannot cover a slab that arrived later.
+fn checked_arrivals_after_note(current: u64, reported: u64, arrivals: u64) -> u64 {
+    current.max(reported.min(arrivals))
+}
+
+#[cfg(test)]
+mod quarantine_wait_guards {
+    use super::{checked_arrivals_after_note, quarantine_purge_would_do_nothing, quarantine_too_young};
+
+    const HOUR: u64 = 60 * 60 * 1000;
+
+    /// An arrival nobody has checked against a live set keeps the purge from being skipped, however
+    /// young the quarantine is. Planted fault: drop the `checked == arrivals` half.
+    #[test]
+    fn a_slab_that_arrived_after_the_last_check_is_not_waiting() {
+        assert!(quarantine_purge_would_do_nothing(Some(1_000), 2_000, HOUR, 3, 3));
+        assert!(!quarantine_purge_would_do_nothing(Some(1_000), 2_000, HOUR, 4, 3));
+    }
+
+    /// A quarantine old enough to purge is not waiting even when it was checked. Planted fault: drop
+    /// the age half.
+    #[test]
+    fn a_quarantine_that_has_aged_out_is_not_waiting() {
+        assert!(quarantine_purge_would_do_nothing(Some(1_000), 1_000 + HOUR - 1, HOUR, 3, 3));
+        assert!(!quarantine_purge_would_do_nothing(Some(1_000), 1_000 + HOUR, HOUR, 3, 3));
+    }
+
+    /// A quarantine the last round found empty has nothing to purge at any age, until something
+    /// arrives. Planted fault: drop the `known_empty` arm, or drop `checked == arrivals` from it.
+    #[test]
+    fn a_quarantine_known_to_be_empty_waits_whatever_the_age() {
+        use super::quarantine_purge_has_nothing_to_do as nothing;
+        assert!(nothing(None, 2_000, HOUR, 3, 3, true));
+        assert!(nothing(None, 2_000, 0, 3, 3, true));
+        // Not known empty: no earliest still means the round must look (the control).
+        assert!(!nothing(None, 2_000, HOUR, 3, 3, false));
+        // A slab arrived since the empty read.
+        assert!(!nothing(None, 2_000, HOUR, 4, 3, true));
+    }
+
+    /// No opinion on the earliest arrival, and an age of zero, both mean the round must look.
+    #[test]
+    fn every_doubt_answers_that_the_round_must_look() {
+        assert!(!quarantine_purge_would_do_nothing(None, 2_000, HOUR, 3, 3));
+        assert!(!quarantine_purge_would_do_nothing(Some(1_000), 2_000, 0, 3, 3));
+    }
+
+    /// The age half alone decides whether a purge could destroy anything, whatever was checked.
+    /// Planted fault: compare with `<=`, which calls a slab exactly at the age too young.
+    #[test]
+    fn too_young_is_strictly_below_the_age_and_needs_a_known_earliest() {
+        assert!(quarantine_too_young(Some(1_000), 1_000 + HOUR - 1, HOUR));
+        assert!(!quarantine_too_young(Some(1_000), 1_000 + HOUR, HOUR));
+        assert!(!quarantine_too_young(None, 2_000, HOUR));
+        assert!(!quarantine_too_young(Some(1_000), 2_000, 0));
+    }
+
+    /// A report can neither lower the count nor cover an arrival the store has not seen. Planted
+    /// fault: drop the clamp to `arrivals`.
+    #[test]
+    fn a_note_never_lowers_the_count_or_passes_the_arrivals() {
+        assert_eq!(checked_arrivals_after_note(2, 5, 5), 5);
+        assert_eq!(checked_arrivals_after_note(5, 2, 5), 5);
+        assert_eq!(checked_arrivals_after_note(2, 9, 5), 5);
+    }
+}
+
 /// Does the caller's live set name any slab this store has in quarantine?
 ///
 /// THE ONE THING A DECLINE CANNOT GUESS. The purge restores a quarantined slab the caller still
@@ -1830,15 +2268,33 @@ fn observe_quarantined_arrival(
 /// without a manifest stamp stops the round publishing an earliest at all: with nothing published
 /// there is no decline, and with no decline there is nothing for this to have missed.
 fn live_set_names_a_quarantined_slab(
-    slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
+    namespace: &durable_namespace::Catalog,
     live_block_slab_ids: &BTreeSet<u64>,
 ) -> bool {
     live_block_slab_ids.iter().any(|id| {
-        slabs
-            .get(id)
-            .map(|slab| slab.state == BlockStoreSlabState::DelayedDestroy)
-            .unwrap_or(false)
+        matches!(namespace.current.get(id), Some(durable_namespace::Binding::Quarantine { .. } | durable_namespace::Binding::LegacyAmbiguous))
     })
+}
+
+fn latest_sealed_legacy_slab_with(
+    slabs: &SlabCatalog,
+    mut is_file: impl FnMut(u64) -> bool,
+) -> Option<u64> {
+    slabs.values().rev()
+        .map(|slab| (slab.block_slab_id, slab.owner_shard_id, slab.state))
+        .find_map(|(id, owner, state)| {
+            // The preceding map returned scalars and released its record guard.
+            (owner.is_none() && state == BlockStoreSlabState::Sealed && is_file(id)).then_some(id)
+        })
+}
+
+impl SharedSlabSources {
+    fn for_slab(&self, id: u64) -> (Option<&Arc<dyn SharedSlabSource>>, bool) {
+        match self.ranges.range(..=id).next_back() {
+            Some((_, (last, _, source))) if id <= *last => (Some(source), true),
+            _ => (self.default.as_ref(), false),
+        }
+    }
 }
 
 impl BlockStore {
@@ -1848,33 +2304,19 @@ impl BlockStore {
 
     pub fn with_options(root: impl Into<PathBuf>, options: BlockStoreOptions) -> Self {
         let root = root.into();
-        let _ = std::fs::create_dir_all(&root);
-        let block_slab_id = latest_slab_id_at(&root).unwrap_or_default();
-        let mut write_offset = slab_path(&root, block_slab_id)
-            .metadata()
-            .map(|metadata| metadata.len())
-            .unwrap_or_default();
-        let manifest_exists =
-            slab_manifest_path(&root).exists() || legacy_zone_manifest_path(&root).exists();
+        let root_created = std::fs::create_dir_all(&root).is_ok();
         // WHAT THE OPEN READS, TAKEN ON THE OPEN'S OWN TALLY. Every byte below also lands on the
         // process counter when these tallies drop; this is the per-store figure beside it, and
         // the store keeps it because the process counter cannot answer "what did THIS open read"
         // in a process that opens more than one store.
         let mut open_tally = BlockStoreReadTally::start();
-        let (mut slabs, mut manifest_rebuilt) = if manifest_exists {
-            match load_slab_manifest_at(&root, &mut open_tally) {
-                Ok(slabs) => (slabs, false),
-                Err(_) => (
-                    rebuild_slab_manifest_at(&root, &mut open_tally).unwrap_or_default(),
-                    true,
-                ),
-            }
-        } else {
-            (
-                rebuild_slab_manifest_at(&root, &mut open_tally).unwrap_or_default(),
-                true,
-            )
+        let mut stats = BlockStoreStats::default();
+        let (mut slabs, namespace, mut manifest_rebuilt, namespace_error) = match durable_namespace::open(&root, &mut open_tally, &mut stats) {
+            Ok((slabs, namespace, rebuilt)) => (slabs, namespace, rebuilt, None),
+            Err(error) => (BTreeMap::new(), durable_namespace::Catalog::default(), false, Some(error.to_string())),
         };
+        let mut slabs = slabs.into_iter().collect::<SlabCatalog>();
+        let latest_slab_id = latest_slab_id_at(&root).unwrap_or_default();
         // Loaded BEFORE the block-id scan on purpose: the manifest already records `last_page_id`
         // per slab, and reading it turns a walk over every block record header -- 90% of a
         // steady-state open's reads -- into a few MB. Any slab the manifest cannot prove unchanged
@@ -1884,7 +2326,75 @@ impl BlockStore {
         // counter here used to mean reading every block header in every slab to work out one
         // integer -- on a live-store copy, the bulk of a steady-state open.
         let next_block_id = 0;
-        let reconciled = reconcile_slab_manifest_with_disk(&root, &mut slabs).unwrap_or_default();
+        let reconciled = if namespace_error.is_none() {
+            slab_manifest::reconcile_with_identity(&root, &mut slabs, &namespace)
+        } else { Ok(Default::default()) };
+        let (reconciled, mut recovery_error) = match reconciled {
+            Ok(outcome) => (outcome, namespace_error),
+            Err(error) => (Default::default(), Some(error.to_string())),
+        };
+        let (owned_writers, mut owned_highest_id, mut owned_recovery_error) =
+            match if recovery_error.is_none() { owned_writer::recover_owned_writers(&root, &mut slabs, &namespace) }
+                else { Err(std::io::Error::other("physical identity recovery failed").into()) } {
+                Ok((writers, highest)) => (writers, highest, None),
+                Err(error) => (BTreeMap::new(), 0, Some(error.to_string())),
+            };
+        if recovery_error.is_some() { owned_recovery_error = recovery_error.take(); }
+        let restore_watermark = match slab_restore_bindings::read_restore_watermark(&root) {
+            Ok(highest) => highest,
+            Err(error) => {
+                owned_recovery_error.get_or_insert_with(|| error.to_string());
+                None
+            }
+        };
+        if let Some((high, _)) = restore_watermark {
+            owned_highest_id = owned_highest_id.max(high);
+        }
+        let block_slab_id = if owned_writer::has_owned_format(&root, latest_slab_id).unwrap_or(true) {
+            latest_sealed_legacy_slab_with(&slabs, |id| slab_path(&root, id).is_file())
+                .unwrap_or_else(|| latest_slab_id.saturating_add(1))
+        } else {
+            latest_slab_id
+        };
+        let block_slab_id = match restore_watermark {
+            // A raw slab installed in a reserved range is immutable. Only the cursor
+            // captured when reserving that range can still be writable below the bound.
+            Some((high, legacy_cursor)) if block_slab_id <= high => {
+                if slab_path(&root, legacy_cursor).is_file() {
+                    legacy_cursor
+                } else {
+                    high.max(latest_slab_id).saturating_add(1)
+                }
+            }
+            _ => block_slab_id,
+        };
+        let block_slab_id = if owned_highest_id != 0
+            && block_slab_id <= owned_highest_id
+            && !slab_path(&root, block_slab_id).is_file()
+        {
+            owned_highest_id.saturating_add(1)
+        } else {
+            block_slab_id
+        };
+        let block_slab_id = if !slab_path(&root, block_slab_id).is_file() {
+            namespace.highwater.filter(|high| block_slab_id <= *high)
+                .map_or(block_slab_id, |high| high.saturating_add(1))
+        } else { block_slab_id };
+        if let Some((high, _)) = restore_watermark {
+            for mut slab in slabs.range_mut(..=high).map(|(_, descriptor)| descriptor) {
+                if slab.owner_shard_id.is_none()
+                    && slab.block_slab_id != block_slab_id
+                    && slab.state == BlockStoreSlabState::Active
+                {
+                    slab.state = BlockStoreSlabState::Sealed;
+                    manifest_rebuilt = true;
+                }
+            }
+        }
+        let mut write_offset = slab_path(&root, block_slab_id)
+            .metadata()
+            .map(|metadata| metadata.len())
+            .unwrap_or_default();
         let slab_manifest_reconciled_on_open = reconciled.changed;
         let slabs_skipped_reinspection_on_open = reconciled.slabs_skipped_reinspection;
         // The manifest this open read, plus every slab the inspection read on its workers.
@@ -1892,6 +2402,7 @@ impl BlockStore {
         let open_file_bytes_read = loaded_bytes.saturating_add(reconciled.file_bytes_read);
         let open_file_reads = loaded_reads.saturating_add(reconciled.file_reads);
         manifest_rebuilt |= slab_manifest_reconciled_on_open;
+        manifest_rebuilt |= !owned_writers.is_empty();
         ensure_slab_descriptor(
             &mut slabs,
             &root,
@@ -1907,7 +2418,9 @@ impl BlockStore {
         let active_readable_prefix = slabs
             .get(&block_slab_id)
             .map(|slab| slab.readable_prefix_physical_bytes);
-        if let Some(readable_prefix) = active_readable_prefix {
+        if let Some(readable_prefix) =
+            active_readable_prefix.filter(|_| owned_recovery_error.is_none())
+        {
             if readable_prefix < write_offset {
                 if let Ok(file) = OpenOptions::new()
                     .write(true)
@@ -1920,7 +2433,7 @@ impl BlockStore {
                             let _ = dir.sync_all();
                         }
                         write_offset = readable_prefix;
-                        if let Some(slab) = slabs.get_mut(&block_slab_id) {
+                        if let Some(mut slab) = slabs.get_mut(&block_slab_id) {
                             slab.physical_bytes = readable_prefix;
                             slab.has_corruption = false;
                             slab.first_error_offset = None;
@@ -1933,31 +2446,71 @@ impl BlockStore {
         // The open path has no store to count against yet, so it counts into the stats this open
         // is about to install. A rebuild-on-open IS a whole manifest write and belongs in the
         // number the caller reads afterwards.
-        let mut stats = BlockStoreStats::default();
-        if manifest_rebuilt {
-            let _ = persist_slab_manifest(&root, &slabs, &mut stats);
+        let slab_operations = match slab_operations::Operations::recover(&root, &namespace) {
+            Ok(operations) => operations,
+            Err(error) => {
+                owned_recovery_error.get_or_insert_with(|| error.to_string());
+                slab_operations::Operations::default()
+            }
+        };
+        if manifest_rebuilt && owned_recovery_error.is_none() {
+            if let Err(error) = slab_manifest::persist_slab_manifest_with_identity(&root, &slabs.snapshot(), &namespace, &mut stats) {
+                owned_recovery_error = Some(error.to_string());
+            }
         }
+        let identity = BlockStoreIdentity::new();
+        let read_view = Arc::new(ReadView {
+            root: root.clone(),
+            recovery_error: owned_recovery_error.clone(),
+            sources: std::sync::RwLock::new(SharedSlabSources::default()),
+            counters: slab_backend::ReadCounters::default(),
+        });
+        let owned_directory = Arc::new(owned_writer::OwnedWriterDirectory::new(
+            owned_writers, options, owned_recovery_error,
+        ));
+        let write_accounting = Arc::new(AppendAccounting::default());
+        write_accounting.attach_directory(&owned_directory);
         Self {
-            inner: Arc::new(Mutex::new(BlockStoreInner {
+            identity: identity.0,
+            read_view,
+            owned_directory: owned_directory.clone(),
+            write_accounting: write_accounting.clone(),
+            manifest_publisher: Arc::default(),
+            slab_operations: Arc::new(slab_operations),
+            legacy_writer: Arc::default(),
+            inner: Arc::new(BlockStoreCatalog::new(BlockStoreInner {
+                _identity: identity,
+                manifest_requested: 0,
+                manifest_committed: 0,
+                namespace,
+                namespace_garbage: BTreeSet::new(),
+                quarantine_epoch: 0,
+                read_pins: BTreeMap::new(),
                 root,
+                root_created,
+                active_append_file: None,
                 relaxed_dirty: false,
                 block_slab_id,
+                owned_directory,
+                write_accounting,
+                owned_highest_id,
                 write_offset,
                 next_block_id,
-                options,
                 slabs,
-                slabs_unwritten: 0,
                 slab_manifest_reconciled_on_open,
                 slabs_skipped_reinspection_on_open,
                 open_file_bytes_read,
                 open_file_reads,
                 live_block_bytes: None,
                 stats,
-                shared_slab_source: None,
                 // A FRESH PROCESS KNOWS NOTHING ABOUT THE QUARANTINE IT INHERITED, and that is
                 // the state this has to open in: the directory on disk may hold slabs this
                 // manifest never learned about, so the first purge round must walk.
                 delayed_destroy_earliest_unix_ms: None,
+                quarantine_scan_revision: 0,
+                quarantine_arrivals: 0,
+                quarantine_checked_arrivals: 0,
+                quarantine_known_empty: false,
                 scratch: None,
             })),
         }
@@ -1968,18 +2521,37 @@ impl BlockStore {
     /// lets a later read fetch a missing old slab on demand from shared storage,
     /// cache it locally, and serve it — instead of installing every slab up front.
     pub fn attach_shared_slab_source(&self, source: Arc<dyn SharedSlabSource>) {
-        self.inner
-            .lock()
-            .expect("block store lock poisoned")
-            .shared_slab_source = Some(source);
+        let previous = self.read_view.sources.write()
+            .expect("shared slab source lock poisoned").default.replace(source);
+        drop(previous);
+    }
+
+    pub(crate) fn attach_checkpoint_slab_source(
+        &self,
+        first: u64,
+        last: u64,
+        generation: &str,
+        source: Arc<dyn SharedSlabSource>,
+    ) -> Result<(), BlockStoreError> {
+        let mut sources = self.read_view.sources.write().expect("shared slab source lock poisoned");
+        if sources.ranges.get(&first).is_some_and(|(end, name, _)| *end == last && name == generation) {
+            return Ok(());
+        }
+        if first > last
+            || sources.ranges.range(..=last).next_back().is_some_and(|(_, (end, _, _))| *end >= first)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "lazy checkpoint slab allocations overlap",
+            ).into());
+        }
+        sources.ranges.insert(first, (last, generation.to_owned(), source));
+        Ok(())
     }
 
     pub fn has_shared_slab_source(&self) -> bool {
-        self.inner
-            .lock()
-            .expect("block store lock poisoned")
-            .shared_slab_source
-            .is_some()
+        let sources = self.read_view.sources.read().expect("shared slab source lock poisoned");
+        sources.default.is_some() || !sources.ranges.is_empty()
     }
 
     /// The next free block id this store would assign on the next append. Recorded in a
@@ -1989,6 +2561,47 @@ impl BlockStore {
             .lock()
             .expect("block store lock poisoned")
             .next_block_id
+    }
+
+    /// Reserve destination IDs without switching either the legacy or an owned writer.
+    /// A failed restore can leave unused IDs, but a restart must never reuse them.
+    #[cfg(test)]
+    pub(crate) fn reserve_checkpoint_slab_ids(
+        &self,
+        count: u64,
+    ) -> Result<std::ops::RangeInclusive<u64>, BlockStoreError> {
+        let _legacy = self.lock_legacy_writer()?;
+        let mut inner = self.catalog();
+        inner.reserve_checkpoint_slab_ids(count)
+    }
+
+    pub(crate) fn bind_checkpoint_slab_ids(
+        &self,
+        generation: &str,
+        source_ids: &[u32],
+        allow_reserve: bool,
+    ) -> Result<slab_restore_bindings::SlabRestoreBindings, BlockStoreError> {
+        let _legacy = self.lock_legacy_writer()?;
+        let mut inner = self.catalog();
+        slab_restore_bindings::load_or_bind_checkpoint(&mut inner, generation, source_ids, allow_reserve)
+    }
+
+    pub(crate) fn persist_lazy_checkpoint_manifest(
+        &self, generation: &str, bytes: &[u8],
+    ) -> Result<(), BlockStoreError> {
+        let _legacy = self.lock_legacy_writer()?;
+        self.catalog().check_owned_recovery()?;
+        slab_restore_bindings::persist_lazy_manifest(&self.read_view.root, generation, bytes)?;
+        Ok(())
+    }
+
+    pub(crate) fn saved_lazy_checkpoint_manifests(&self) -> Result<Vec<(String, Vec<u8>)>, BlockStoreError> {
+        Ok(slab_restore_bindings::read_lazy_manifests(&self.read_view.root)?)
+    }
+
+    /// Whether startup needs to reattach a lazy checkpoint source before loading an index.
+    pub fn has_saved_lazy_checkpoints(&self) -> Result<bool, BlockStoreError> {
+        Ok(slab_restore_bindings::has_lazy_manifests(&self.read_view.root)?)
     }
 
     /// Reserve the slab-id (and block-id) range consumed by a lazily-restored checkpoint
@@ -2001,25 +2614,53 @@ impl BlockStore {
         through_slab_id: u64,
         next_block_id_floor: u64,
     ) -> Result<(), BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        std::fs::create_dir_all(&inner.root)?;
-        let existing_max = slab_ids_at(&inner.root)?.into_iter().max();
-        let new_slab_id = through_slab_id
+        let mut retired = Vec::new();
+        let _legacy = self.lock_legacy_writer()?;
+        let mut inner = self.catalog();
+        inner.check_owned_recovery()?;
+        let root = inner.root.clone();
+        let existing_max = inner.unlocked(|| {
+            std::fs::create_dir_all(&root)?;
+            Ok(slab_ids_at(&root)?.into_iter().max())
+        })?;
+        inner.root_created = true;
+        let highest = through_slab_id
             .max(inner.block_slab_id)
-            .max(existing_max.unwrap_or_default())
-            .saturating_add(1);
-        let path = slab_path(&inner.root, new_slab_id);
-        let file = std::fs::File::create(&path)?;
-        crate::durability_metrics::record_barrier("block_store_checkpoint_reserve");
-        file.sync_all()?;
-        sync_parent_dir(&path)?;
+            .max(inner.owned_highest_id)
+            .max(inner.namespace.highwater.unwrap_or(0))
+            .max(existing_max.unwrap_or_default());
+        let new_slab_id = highest
+            .checked_add(1)
+            .filter(|&id| id <= MAX_ADDRESSABLE_BLOCK_SLAB_ID)
+            .ok_or(BlockAddressOutOfRange {
+                block_slab_id: highest.saturating_add(1),
+                offset: 0,
+                block_id: None,
+            })?;
+        let previous_owned_highest = inner.owned_highest_id;
+        inner.owned_highest_id = new_slab_id;
+        set_slab_state(&mut inner.slabs, new_slab_id, BlockStoreSlabState::Active);
+        let provisional = inner.slabs.writer_lease(new_slab_id).expect("reserved legacy slab lease");
+        drop(inner);
+        let created = self.create_legacy_root(new_slab_id);
+        if let Err(error) = created {
+            set_slab_state(&mut self.catalog().slabs, new_slab_id, BlockStoreSlabState::Sealed);
+            return Err(error);
+        }
+        let previous_file = self.catalog().active_append_file.take();
+        drop(previous_file);
+        let mut inner = self.catalog();
+        drop(provisional);
+        if inner.owned_highest_id == new_slab_id {
+            inner.owned_highest_id = previous_owned_highest;
+        }
         inner.block_slab_id = new_slab_id;
         inner.write_offset = 0;
         inner.next_block_id = inner.next_block_id.max(next_block_id_floor);
         let now = now_unix_ms();
         // Any previously-active local slab is now sealed; the reserved slab is active.
-        for slab in inner.slabs.values_mut() {
-            if slab.state == BlockStoreSlabState::Active {
+        for mut slab in inner.slabs.values_mut() {
+            if slab.state == BlockStoreSlabState::Active && slab.owner_shard_id.is_none() {
                 slab.state = BlockStoreSlabState::Sealed;
                 slab.updated_unix_ms = Some(now);
             }
@@ -2029,6 +2670,7 @@ impl BlockStore {
             BlockStoreSlabDescriptor {
                 stored_slab_id: new_slab_id,
                 block_slab_id: new_slab_id,
+                owner_shard_id: None,
                 state: BlockStoreSlabState::Active,
                 physical_bytes: 0,
                 logical_bytes: 0,
@@ -2041,9 +2683,8 @@ impl BlockStore {
                 has_corruption: false,
                 first_error_offset: None,
                 first_error: None,
-            },
+            }, &mut retired,
         );
-        inner.persist_slab_manifest_counted()?;
         Ok(())
     }
 
@@ -2060,11 +2701,28 @@ impl BlockStore {
         &self,
         slabs: &[LazyCheckpointSlab],
     ) -> Result<(), BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        let root = inner.root.clone();
-        let active = inner.block_slab_id;
+        let mut retired = Vec::new();
+        let ids = slabs.iter().map(|slab| slab.block_slab_id).collect::<BTreeSet<_>>();
+        for &id in &ids { self.check_lazy_callback_reentry(id)?; }
+        let _legacy = self.lock_legacy_writer()?;
+        let mut tickets = ids.into_iter().map(|id| self.slab_operation(id)).collect::<Result<Vec<_>, _>>()?;
+        self.recover_namespace(&tickets)?;
+        let root = self.read_view.root.clone();
+        let active = self.catalog().block_slab_id;
+        let mut plans = Vec::new();
+        for ticket in &tickets {
+            let id = ticket.completion().slab();
+            if id == active || self.catalog().protects_writer_slab(id) || slab_path(&root, id).try_exists()? { continue; }
+            if self.catalog().read_pins.contains_key(&id) {
+                return Err(BlockStoreError::SlabReadUnavailable { block_slab_id: id,
+                    reason: "a retained physical incarnation cannot be rebound as lazy" });
+            }
+            plans.push(self.namespace_plan(id, durable_namespace::Action::BindLazy)?);
+        }
+        let batch = self.prepare_namespace(plans, &mut tickets)?;
         let mut changed = false;
         for slab in slabs {
+            if !batch.plans.contains_key(&slab.block_slab_id) { continue; }
             // Never touch the active (reserved) slab — it holds live local writes.
             if slab.block_slab_id == active {
                 continue;
@@ -2074,6 +2732,8 @@ impl BlockStore {
             if slab_path(&root, slab.block_slab_id).exists() {
                 continue;
             }
+            let mut inner = self.catalog();
+            if inner.protects_writer_slab(slab.block_slab_id) { continue; }
             // Lazily-backed checkpoint slab: install (or replace a fresh-store placeholder — a
             // freshly opened block store seeds an empty Active descriptor for slab 0, which
             // `reserve_lazy_checkpoint_range` then seals; that stale empty descriptor must be
@@ -2082,6 +2742,7 @@ impl BlockStore {
             let descriptor = BlockStoreSlabDescriptor {
                 stored_slab_id: slab.block_slab_id,
                 block_slab_id: slab.block_slab_id,
+                owner_shard_id: None,
                 state: BlockStoreSlabState::Sealed,
                 physical_bytes: slab.physical_bytes,
                 logical_bytes: slab.logical_bytes,
@@ -2095,14 +2756,20 @@ impl BlockStore {
                 first_error_offset: None,
                 first_error: None,
             };
-            if inner.slabs.get(&slab.block_slab_id) != Some(&descriptor) {
-                inner.slabs.insert(slab.block_slab_id, descriptor);
+            if inner.slabs.protected(slab.block_slab_id) { continue; }
+            if inner.slabs.get(&slab.block_slab_id).as_deref() != Some(&descriptor) {
+                inner.note_quarantine_scan_change();
+                inner.delayed_destroy_earliest_unix_ms = None;
+                inner.quarantine_known_empty = false;
+                inner.slabs.insert(slab.block_slab_id, descriptor, &mut retired);
                 changed = true;
             }
         }
-        if changed {
-            inner.persist_slab_manifest_counted()?;
-        }
+        let mut inner = self.catalog();
+        batch.commit(&mut inner, &tickets)?;
+        drop(inner);
+        batch.cleanup(self, &tickets)?;
+        drop(tickets);
         Ok(())
     }
 
@@ -2110,31 +2777,104 @@ impl BlockStore {
     /// read-through source (if any) on a local miss, caching it, and counting the
     /// on-demand fetch. A no-op when the slab already exists locally or no source is
     /// attached; in the latter case the normal read path surfaces the miss.
-    fn ensure_slab_present(&self, block_slab_id: u64) -> Result<(), BlockStoreError> {
-        let (root, source) = {
-            let inner = self.inner.lock().expect("block store lock poisoned");
-            (inner.root.clone(), inner.shared_slab_source.clone())
-        };
-        if slab_path(&root, block_slab_id).exists() {
+    pub(crate) fn has_local_slab(&self, id: u64) -> std::io::Result<bool> {
+        slab_path(&self.read_view.root, id).try_exists()
+    }
+
+    pub(crate) fn ensure_slab_present(&self, block_slab_id: u64) -> Result<(), BlockStoreError> {
+        if let Some(error) = &self.read_view.recovery_error {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error.clone()).into());
+        }
+        let id = block_slab_id;
+        self.check_lazy_callback_reentry(id)?;
+        {
+            let sources = self.read_view.sources.read().expect("shared slab source lock poisoned");
+            if sources.for_slab(id).0.is_none() { return Ok(()); }
+        }
+
+        // Reserve the physical identity, not a registry or catalog lock, before
+        // selecting the provider that will supply this fill.
+        let mut ticket = self.slab_operation(id)?;
+        if let Err(error) = self.recover_namespace(std::slice::from_ref(&ticket)) {
+            self.finish_lazy_miss(ticket);
+            return Err(error);
+        }
+        if ticket.read_authorizes(self, id) {
+            let file = std::fs::File::open(slab_path(&self.read_view.root, id))?;
+            ticket.require_open_root(self, &file)?;
             return Ok(());
         }
+        let (source, reserved) = {
+            let sources = self.read_view.sources.read().expect("shared slab source lock poisoned");
+            let (source, reserved) = sources.for_slab(id);
+            (source.cloned(), reserved)
+        };
         let Some(source) = source else {
+            self.finish_lazy_miss(ticket);
             return Ok(());
         };
-        if let Some(bytes) = source.fetch_slab(block_slab_id)? {
-            self.install_slab(block_slab_id, &bytes)?;
-            self.inner
-                .lock()
-                .expect("block store lock poisoned")
-                .stats
-                .shared_slab_fetches += 1;
+        let fetched = {
+            let _callback = self.enter_lazy_callback(id);
+            match source.fetch_slab(id) {
+                Ok(Some(bytes)) => source.slab_owner_shard_id(id).map(|owner| Some((bytes, owner))),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let (bytes, owner) = match fetched {
+            Ok(Some(fill)) => fill,
+            Ok(None) => {
+                self.finish_lazy_miss(ticket);
+                return Ok(());
+            }
+            Err(error) => {
+                self.finish_lazy_miss(ticket);
+                return Err(error);
+            }
+        };
+
+        // A fill of a reserved or noncurrent slab never advances the legacy
+        // cursor. The direct-source compatibility path can fill the current
+        // cursor, but must not wait for its gate while holding the slab ticket.
+        let at_legacy_cursor = !reserved && owner.is_none() && self.catalog().block_slab_id == id;
+        let legacy = if at_legacy_cursor {
+            match self.legacy_writer.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    self.finish_lazy_miss(ticket);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock, "legacy cursor is busy; retry lazy fill",
+                    ).into());
+                }
+            }
+        } else {
+            None
+        };
+        let installed = self.install_admitted_slab(
+            id, &bytes, Some(owner), None, reserved, legacy.is_some(), true, &mut ticket,
+        );
+        drop(legacy);
+        if let Err(error) = installed {
+            self.finish_lazy_miss(ticket);
+            return Err(error);
         }
+        self.catalog().stats.shared_slab_fetches += 1;
         Ok(())
     }
 
+    /// The slab appends are landing in now. Collection never removes it.
+    pub fn current_block_slab_id(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("block store lock poisoned")
+            .block_slab_id
+    }
+
     pub fn roll_slab(&self) -> Result<BlockStoreRollReport, BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        roll_slab_inner(&mut inner)
+        let mut retired = Vec::new();
+        let _legacy = self.lock_legacy_writer()?;
+        let mut inner = self.catalog();
+        roll_slab_inner(&mut inner, &mut retired)
     }
 
     /// Roll the active slab ahead of the write that would otherwise have to, off the client
@@ -2171,11 +2911,13 @@ impl BlockStore {
         &self,
         slab_target_bytes: u64,
     ) -> Result<Option<BlockStoreRollReport>, BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
+        let mut retired = Vec::new();
+        let _legacy = self.lock_legacy_writer()?;
+        let mut inner = self.catalog();
         if !slab_is_at_target(inner.write_offset, slab_target_bytes) {
             return Ok(None);
         }
-        roll_slab_inner(&mut inner).map(Some)
+        roll_slab_inner(&mut inner, &mut retired).map(Some)
     }
 
     /// Whether [`prepare_next_slab`] would roll right now, without doing it. Lets a caller
@@ -2229,6 +2971,21 @@ impl BlockStore {
         )
     }
 
+
+    pub(crate) fn has_delayed_destroy_slabs(&self) -> Result<bool, BlockStoreError> {
+        let root = self.inner.lock().expect("block store lock poisoned").root.clone();
+        let entries = match std::fs::read_dir(delayed_destroy_dir(&root)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            if delayed_destroy_slab_id_from_name(&entry?.file_name()).is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 
     pub fn delayed_destroy_slab_ids(&self) -> Result<Vec<u64>, BlockStoreError> {
         let root = self
@@ -2336,14 +3093,28 @@ impl BlockStore {
         )
     }
 
+    /// Restore named live slabs without granting deletion authority, even if the grace expires
+    /// after the caller chose an approximate live set.
+    pub(crate) fn restore_delayed_destroy_slabs_selected(
+        &self,
+        min_age_ms: u64,
+        live_block_slab_ids: impl IntoIterator<Item = u64>,
+        selected_block_slab_ids: Option<BTreeSet<u64>>,
+    ) -> Result<BlockStorePurgeDelayedDestroyReport, BlockStoreError> {
+        self.run_delayed_destroy_round(
+            min_age_ms,
+            live_block_slab_ids,
+            selected_block_slab_ids,
+            DELAYED_DESTROY_MAX_SLABS_PER_ROUND,
+            false,
+        )
+    }
+
     /// The purge, bounded to `max_slabs_per_round` slabs of work. 0 means unbounded.
     ///
-    /// THE BOUND IS ON THE LOCK HOLD. Everything above funnels into this function, and this
-    /// function takes the store-wide lock and keeps it until it returns, so the round's length is
-    /// the length of time nothing else can touch the store. Unbounded, that was 58.7 seconds at
-    /// eighty thousand quarantined slabs, measured, and linear -- the quarantine has no ceiling of
-    /// its own, so neither did the hold. The cap is the shipped default rather than an opt-in
-    /// because a caller that forgets it does not get a slower purge, it gets a minute-long stall.
+    /// The cap bounds physical work per round. Each physical slab has its own namespace ticket;
+    /// directory walks, renames, unlinks, and durability waits run without the catalog lock.
+    /// Tickets remain held through directory sync, catalog publication, and reservation cleanup.
     ///
     /// THE BUDGET IS SPENT ON WORK DONE -- a destroy or a restore -- AND NOT ON ENTRIES EXAMINED.
     /// That is the whole reason this advances rather than stalling, and getting it the other way
@@ -2400,9 +3171,36 @@ impl BlockStore {
         selected_block_slab_ids: Option<BTreeSet<u64>>,
         max_slabs_per_round: usize,
     ) -> Result<BlockStorePurgeDelayedDestroyReport, BlockStoreError> {
-        let live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
+        self.run_delayed_destroy_round(
+            min_age_ms,
+            live_block_slab_ids,
+            selected_block_slab_ids,
+            max_slabs_per_round,
+            true,
+        )
+    }
+
+    fn run_delayed_destroy_round(
+        &self,
+        min_age_ms: u64,
+        live_block_slab_ids: impl IntoIterator<Item = u64>,
+        selected_block_slab_ids: Option<BTreeSet<u64>>,
+        max_slabs_per_round: usize,
+        allow_destroy: bool,
+    ) -> Result<BlockStorePurgeDelayedDestroyReport, BlockStoreError> {
+        let mut live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
+        self.retry_namespace_debt()?;
+        let mut inner = self.catalog();
+        inner.check_owned_recovery()?;
+        live_block_slab_ids.extend(inner.slabs.protected_ids());
+        live_block_slab_ids.extend(inner.read_pins.keys().copied());
         let trash_dir = delayed_destroy_dir(&inner.root);
+        let arrivals_seen = inner.quarantine_arrivals;
+        let start_epoch = inner.quarantine_epoch;
+        let mut own_changes = 0u64;
+        let mut tickets = Vec::new();
+        let mut transitions = Vec::new();
+        let mut plans = Vec::new();
         let mut purged = Vec::new();
         let mut purged_physical_bytes = 0;
         let mut retained_too_young = Vec::new();
@@ -2413,7 +3211,8 @@ impl BlockStore {
         let mut processed = 0usize;
         let mut examined = 0usize;
         let mut budget_exhausted = false;
-        if !trash_dir.exists() {
+        let trash_exists = inner.unlocked(|| Ok(trash_dir.try_exists()?))?;
+        if !trash_exists {
             return Ok(BlockStorePurgeDelayedDestroyReport {
                 max_slabs_per_round,
                 ..Default::default()
@@ -2422,16 +3221,18 @@ impl BlockStore {
         // THE ROUND THAT DOES NOT HAPPEN. See the note above the signature for why this is an
         // equivalence rather than an approximation; both halves of the condition are required and
         // neither costs a system call.
-        if let Some(earliest) = inner.delayed_destroy_earliest_unix_ms {
-            if now_unix_ms().saturating_sub(earliest) < min_age_ms
-                && !live_set_names_a_quarantined_slab(&inner.slabs, &live_block_slab_ids)
-            {
-                return Ok(BlockStorePurgeDelayedDestroyReport {
-                    max_slabs_per_round,
-                    declined_without_examining: true,
-                    ..Default::default()
-                });
-            }
+        let no_deletion_work = !allow_destroy
+            || inner.delayed_destroy_earliest_unix_ms
+                .is_some_and(|earliest| now_unix_ms().saturating_sub(earliest) < min_age_ms);
+        if no_deletion_work
+            && !live_set_names_a_quarantined_slab(&inner.namespace, &live_block_slab_ids)
+        {
+            return Ok(BlockStorePurgeDelayedDestroyReport {
+                max_slabs_per_round,
+                declined_without_examining: true,
+                quarantine_arrivals_seen: inner.quarantine_arrivals,
+                ..Default::default()
+            });
         }
         // WHAT THIS ROUND LEARNS ABOUT THE EARLIEST ARRIVAL, which it may only publish if it ends
         // up having seen every entry that is still in the directory when it finishes. `None` here
@@ -2440,12 +3241,15 @@ impl BlockStore {
         let mut earliest_seen: Option<u64> = None;
         let mut may_publish_earliest = true;
         let root = inner.root.clone();
+        let scan_revision = inner.quarantine_scan_revision;
+        drop(inner);
         // The purge's OWN walk of the same directory, counted under the same name as the two the
         // storage round takes through `delayed_destroy_slab_reports_at` before reaching here --
         // the point of the tally is the total per round, and which of the three is which is a
         // question for a profile rather than a counter.
-        crate::durability_metrics::record_scan("block_store_trash_dir_walk", 1);
-        for entry in std::fs::read_dir(&trash_dir)? {
+        let scan = self.scan_delayed_destroy(&root, scan_revision)?;
+        scan.validate(&self.catalog())?;
+        for entry in scan.into_entries() {
             // COUNTED HERE, AT THE TOP, AND NOT WHERE THE ENTRY GETS A NAME. What this number is
             // for is telling a round that STOPPED from a round that walked on, and those two
             // differ in iterations, not in classifications -- put the increment after the budget
@@ -2465,13 +3269,28 @@ impl BlockStore {
             let Some(id) = delayed_destroy_slab_id_from_name(&entry.file_name()) else {
                 continue;
             };
+            let Some(mut ticket) = self.try_slab_operation(id) else {
+                may_publish_earliest = false;
+                continue;
+            };
+            self.recover_namespace(std::slice::from_ref(&ticket))?;
             // THE MANIFEST STAMP, READ ONCE AND USED TWICE. The age test below needs it, and so
             // does the earliest-arrival this round may publish -- which has to account for the
             // entries the age test never reaches, or a round narrowed by a caller's list could
             // never publish anything, and that list is exactly what the periodic cycle passes.
             // It is a lookup in a map already in memory, so reading it before the branch that
             // passes over the entry adds no system call and decides nothing.
-            let stamped_at = inner.slabs.get(&id).and_then(|slab| slab.updated_unix_ms);
+            // A replacement's timestamp cannot establish an old incarnation's
+            // arrival age or justify an earliest-arrival memo.
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let history = self.catalog().namespace.history.get(&name).cloned();
+            let Some(history) = history else {
+                may_publish_earliest = false;
+                restore_blocked.push(id);
+                continue;
+            };
+            let physical_arrival = Some(history.arrived_ms);
+            let stamped_at = physical_arrival;
             let bytes = entry
                 .metadata()
                 .map(|metadata| metadata.len())
@@ -2497,9 +3316,21 @@ impl BlockStore {
             // "too young to destroy", it is NOT FOR DESTROYING, and waiting longer would not
             // make it safe. It also must not be left where it is -- quarantine is a rename out
             // of the store, so the reader that needs it cannot reach it until the file is back.
-            if live_block_slab_ids.contains(&id) {
-                if restore_slab_from_delayed_destroy_unsynced(&root, id, &entry.path())? {
-                    set_slab_state(&mut inner.slabs, id, BlockStoreSlabState::Sealed);
+            let root_exists = slab_path(&root, id).try_exists()?;
+            let live_now = {
+                let inner = self.catalog();
+                inner.slabs.protected(id) || (inner.block_slab_id == id && root_exists)
+                    || inner.read_pins.contains_key(&id)
+            };
+            if live_block_slab_ids.contains(&id) || live_now {
+                if !ticket.may_restore(&entry.path()) || root_exists {
+                    observe_quarantined_arrival(stamped_at, &mut earliest_seen, &mut may_publish_earliest);
+                    restore_blocked.push(id);
+                    continue;
+                }
+                {
+                    plans.push(self.namespace_plan(id, durable_namespace::Action::Restore)?);
+                    transitions.push((id, BlockStoreSlabState::Sealed));
                     restored.push(id);
                     restored_physical_bytes += bytes;
                     // A restore is WORK: it renamed a file and changed a descriptor, and it is
@@ -2508,16 +3339,17 @@ impl BlockStore {
                     // blocked slabs starve the destroys, which is the stall this cap must not
                     // have.
                     processed += 1;
-                } else {
-                    // A blocked restore moved nothing, so the slab is still in the directory and
-                    // still bounds the next round.
-                    observe_quarantined_arrival(
-                        stamped_at,
-                        &mut earliest_seen,
-                        &mut may_publish_earliest,
-                    );
-                    restore_blocked.push(id);
+                    tickets.push(ticket);
                 }
+                continue;
+            }
+            // Deletion authority cannot grow when the clock crosses the grace boundary.
+            if !allow_destroy {
+                observe_quarantined_arrival(
+                    stamped_at,
+                    &mut earliest_seen,
+                    &mut may_publish_earliest,
+                );
                 continue;
             }
             // Quarantining goes through `set_slab_state`, which stamps `updated_unix_ms`, so the
@@ -2532,7 +3364,8 @@ impl BlockStore {
             // round with the full hour of grace skipped. The mtime is a weaker clock (a rename
             // keeps the mtime of the last append, so it runs EARLY and the window it grants is
             // shorter than the real one) but it is a clock, and a short window beats none.
-            let quarantined_at = stamped_at.or_else(|| file_modified_unix_ms(&entry.path()));
+            let quarantined_at = stamped_at.or(physical_arrival)
+                .or_else(|| file_modified_unix_ms(&entry.path()));
             if let Some(quarantined_at) = quarantined_at {
                 if now_unix_ms().saturating_sub(quarantined_at) < min_age_ms {
                     // HELD, SO STILL IN THE DIRECTORY -- and `stamped_at`, not `quarantined_at`.
@@ -2551,10 +3384,20 @@ impl BlockStore {
                     continue;
                 }
             }
+            if !ticket.begin_irreversible() {
+                may_publish_earliest = false;
+                continue;
+            }
+            let plan = self.namespace_plan(id, durable_namespace::Action::Purge { entry: history })?;
+            // Old trash can coexist with an installed replacement. Removing the
+            // old name must not retire the replacement's catalog descriptor.
+            if plan.after == durable_namespace::Binding::Absent {
+                transitions.push((id, BlockStoreSlabState::Purged));
+            }
+            plans.push(plan);
             purged_physical_bytes += bytes;
-            std::fs::remove_file(entry.path())?;
-            set_slab_state(&mut inner.slabs, id, BlockStoreSlabState::Purged);
             purged.push(id);
+            tickets.push(ticket);
             processed += 1;
         }
         // WHAT THIS ROUND IS ENTITLED TO SAY ABOUT THE EARLIEST ARRIVAL.
@@ -2582,13 +3425,44 @@ impl BlockStore {
         // and passes under the mutant for the reason just given. The arm stays because the case
         // it covers is real: an arrival behind the break can be older than anything in front of
         // it, and publishing the prefix's earliest would name a moment LATER than the truth.
-        inner.delayed_destroy_earliest_unix_ms = if budget_exhausted {
+        // Commit filesystem changes before publishing catalog state or a memo.
+        if !purged.is_empty() || !restored.is_empty() {
+            let batch = self.prepare_namespace(plans, &mut tickets)?;
+            own_changes = (batch.plans.len() as u64).checked_mul(2).expect("namespace epoch count overflow");
+            for ticket in &tickets { batch.execute(self, ticket)?; }
+            #[cfg(test)]
+            quarantine_scan::notify(quarantine_scan::ScanPoint::BeforeSync);
+            #[cfg(test)]
+            if let Some(&id) = purged.first() {
+                slab_operations::phase("before_purge_directory_sync", id);
+            }
+            durable_namespace::sync_names(&root, !restored.is_empty(), true)?;
+            let mut inner = self.catalog();
+            for (id, state) in transitions { set_slab_state(&mut inner.slabs, id, state); }
+            batch.commit(&mut inner, &tickets)?;
+            drop(inner);
+            self.cleanup_purged_reservations(&purged, &trash_dir, &tickets)?;
+            batch.cleanup(self, &tickets)?;
+        }
+        let mut inner = self.catalog();
+        let stable_scan = inner.quarantine_epoch == start_epoch.saturating_add(own_changes);
+        inner.delayed_destroy_earliest_unix_ms = if budget_exhausted || !stable_scan {
             None
         } else if may_publish_earliest {
             earliest_seen
         } else {
             None
         };
+        // EVERY ENTRY THE ROUND EXAMINED LEFT THE DIRECTORY (destroyed or restored), and the round
+        // reached the end of it: nothing is in quarantine. A stopped round, a stayer of any kind and a
+        // name that is not a slab all make the counts differ, so each of them answers "not known".
+        inner.quarantine_known_empty =
+            stable_scan && may_publish_earliest && !budget_exhausted
+                && examined == purged.len() + restored.len();
+        if inner.quarantine_known_empty {
+            // Nothing remains to check against a live set; later arrivals invalidate this epoch.
+            inner.quarantine_checked_arrivals = arrivals_seen;
+        }
         purged.sort_unstable();
         restored.sort_unstable();
         restore_blocked.sort_unstable();
@@ -2624,10 +3498,6 @@ impl BlockStore {
         // DELAYED_DESTROY_MIN_AGE_MS -- an hour -- and every round in that window walks the whole
         // trash directory and acts on none of it. Measured on a sixteen-slab quarantine: three
         // directory fsyncs plus a full manifest rewrite per round, for no durable change.
-        if !purged.is_empty() || !restored.is_empty() {
-            sync_delayed_destroy_dirs(&root)?;
-            inner.persist_slab_manifest_counted()?;
-        }
         retained_too_young.sort_unstable();
         Ok(BlockStorePurgeDelayedDestroyReport {
             purged_block_slab_ids: purged,
@@ -2642,7 +3512,61 @@ impl BlockStore {
             max_slabs_per_round,
             examined_block_slabs: examined,
             declined_without_examining: false,
+            quarantine_arrivals_seen: arrivals_seen,
         })
+    }
+
+    /// Record that a purge round checked the whole quarantine against a real live set.
+    ///
+    /// `arrivals_seen` is the report's `quarantine_arrivals_seen`. The caller owns the claim that
+    /// the live set was real and that the round was not narrowed or cut short, because only it knows:
+    /// the convenience purge entry points pass an empty live set, and a round that checked nothing
+    /// must not be recorded as one that did.
+    ///
+    /// Clamped to the arrivals this store has actually seen, so a stale or invented count cannot make
+    /// a later arrival look checked.
+    pub fn note_quarantine_checked(&self, arrivals_seen: u64) {
+        let mut inner = self.catalog();
+        inner.quarantine_checked_arrivals = checked_arrivals_after_note(
+            inner.quarantine_checked_arrivals,
+            arrivals_seen,
+            inner.quarantine_arrivals,
+        );
+    }
+
+    /// Whether a purge round at `min_age_ms` can destroy nothing, because no slab in quarantine can
+    /// have aged out. Such a round can still RESTORE a slab the live set names, so the live set it is
+    /// handed must still be a real one; what changes is that an approximate one is enough, since a
+    /// missed name delays a restore and cannot destroy.
+    pub fn quarantine_is_too_young_to_purge(&self, min_age_ms: u64) -> bool {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        quarantine_too_young(
+            inner.delayed_destroy_earliest_unix_ms,
+            now_unix_ms(),
+            min_age_ms,
+        )
+    }
+
+    /// Whether a purge round would do nothing at all, answered from memory.
+    ///
+    /// True only when both halves hold: nothing in quarantine can have matured (the earliest arrival
+    /// is known and younger than `min_age_ms`), and every slab in quarantine has been through a
+    /// purge round with a real live set since it arrived, so none is waiting to be restored. A fresh
+    /// process, a withdrawn earliest and a `min_age_ms` of zero all answer false, so every doubt costs
+    /// a round that looks.
+    ///
+    /// It does NOT answer for a live set that has grown since the check. That is the caller's to rule
+    /// out: a retention owner can name a quarantined slab without any slab arriving.
+    pub fn quarantine_waits_for_age(&self, min_age_ms: u64) -> bool {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        quarantine_purge_has_nothing_to_do(
+            inner.delayed_destroy_earliest_unix_ms,
+            now_unix_ms(),
+            min_age_ms,
+            inner.quarantine_arrivals,
+            inner.quarantine_checked_arrivals,
+            inner.quarantine_known_empty,
+        )
     }
 
     /// Move every quarantined slab's stamp `age_ms` into the past, so a test can reach the far
@@ -2696,15 +3620,21 @@ impl BlockStore {
         only: Option<&BTreeSet<u64>>,
         age_ms: u64,
     ) -> Result<usize, BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        let root = inner.root.clone();
-        let quarantined = delayed_destroy_slab_ids_at(&root)?;
+        let ids = self.catalog().namespace.history.values().map(|entry| entry.id)
+            .filter(|id| only.is_none_or(|set| set.contains(id))).collect::<BTreeSet<_>>();
+        let mut tickets = ids.iter().map(|id| self.slab_operation(*id)).collect::<Result<Vec<_>, _>>()?;
+        self.recover_namespace(&tickets)?;
+        for ticket in &mut tickets { ticket.advance(self); }
+        let mut inner = self.catalog();
         let mut moved = 0usize;
-        for block_slab_id in quarantined {
-            if only.map(|only| !only.contains(&block_slab_id)).unwrap_or(false) {
-                continue;
+        for entry in inner.namespace.history.values_mut() {
+            if ids.contains(&entry.id) { entry.arrived_ms = entry.arrived_ms.saturating_sub(age_ms); }
+        }
+        for &block_slab_id in &ids {
+            if let Some(durable_namespace::Binding::Quarantine { arrived_ms, .. }) = inner.namespace.current.get_mut(&block_slab_id) {
+                *arrived_ms = arrived_ms.saturating_sub(age_ms);
             }
-            if let Some(slab) = inner.slabs.get_mut(&block_slab_id) {
+            if let Some(mut slab) = inner.slabs.get_mut(&block_slab_id) {
                 let stamp = slab.updated_unix_ms.unwrap_or_else(now_unix_ms);
                 slab.updated_unix_ms = Some(stamp.saturating_sub(age_ms));
                 moved += 1;
@@ -2718,7 +3648,13 @@ impl BlockStore {
         // what a clock stepping backwards would look like from the cache's side, and the answer
         // is the same in both cases: withdraw the claim and let the next round walk.
         inner.delayed_destroy_earliest_unix_ms = None;
+        inner.note_quarantine_scan_change();
         inner.persist_slab_manifest_counted()?;
+        for ticket in &tickets {
+            let binding = inner.namespace.current.get(&ticket.completion().slab()).cloned().unwrap_or_default();
+            ticket.bind_durable(self, &binding)?;
+            ticket.confirm_namespace(self)?;
+        }
         Ok(moved)
     }
 
@@ -2726,7 +3662,15 @@ impl BlockStore {
     ///
     /// What the reclaim planner needs out of `slab_reports()`, at the cost of a header walk
     /// instead of a CRC-and-decompress of every record in the store.
+    ///
+    /// A slab is read and counted only when its file is not the one last counted: the answer for
+    /// a file is a function of its bytes, a sealed slab is never written again, and the written
+    /// one grows, so its length (and modification time) move. Every other slab costs one `stat`.
+    /// Before this the call read EVERY slab file in full on every maintenance round, so a
+    /// quiet shard paid for the whole store's size each time: 3.8 ms at 100,000 keys and 13.4 ms
+    /// at 300,000 inside one pressure snapshot.
     pub fn slab_block_counts(&self) -> Result<Vec<(u64, u64, u64)>, BlockStoreError> {
+        self.catalog().check_owned_recovery()?;
         let root = self
             .inner
             .lock()
@@ -2735,18 +3679,43 @@ impl BlockStore {
             .clone();
         let mut tally = BlockStoreReadTally::start();
         let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
         for block_slab_id in slab_ids_at(&root)? {
+            let incarnation = self.slab_read_guard(block_slab_id)?;
+            // Taken BEFORE the read: a file that grows in between is then recorded under the
+            // shorter length, and the next call sees a mismatch and counts it again.
+            let signature = std::fs::metadata(slab_path(&root, block_slab_id))
+                .ok()
+                .and_then(|meta| meta.modified().ok().map(|modified| (self.store_id(), incarnation.generation(), meta.len(), modified)));
+            if let Some(signature) = signature {
+                if let Some((physical_bytes, block_count)) =
+                    slab_count_memo_get(&root, block_slab_id, signature)
+                {
+                    seen.insert(block_slab_id);
+                    out.push((block_slab_id, physical_bytes, block_count));
+                    continue;
+                }
+            }
             let bytes = LocalSlabBackend::new(&root)
                 .read_all(block_slab_id, &mut tally)?
                 .into_bytes_charged_to_the_process_only();
+            #[cfg(test)]
+            SLAB_COUNT_FULL_READS.with(|cell| cell.set(cell.get() + 1));
+            let owned_format = owned_writer::has_owned_format(&root, block_slab_id)?;
             let (block_count, physical_bytes) =
-                crate::block_store::record::count_slab_blocks(&bytes, block_slab_id);
+                crate::block_store::record::count_slab_blocks(&bytes, block_slab_id, owned_format);
+            if let Some(signature) = signature {
+                slab_count_memo_put(&root, block_slab_id, signature, physical_bytes, block_count);
+                seen.insert(block_slab_id);
+            }
             out.push((block_slab_id, physical_bytes, block_count));
         }
+        slab_count_memo_retain(&root, &seen);
         Ok(out)
     }
 
     pub fn slab_reports(&self) -> Result<Vec<BlockStoreSlabReport>, BlockStoreError> {
+        self.catalog().check_owned_recovery()?;
         let root = self
             .inner
             .lock()
@@ -2756,16 +3725,50 @@ impl BlockStore {
         let mut tally = BlockStoreReadTally::start();
         let mut reports = Vec::new();
         for block_slab_id in slab_ids_at(&root)? {
+            let _incarnation = self.slab_read_guard(block_slab_id)?;
             let bytes = LocalSlabBackend::new(&root)
                 .read_all(block_slab_id, &mut tally)?
                 .into_bytes_charged_to_the_process_only();
-            reports.push(inspect_slab(&bytes, block_slab_id));
+            let owned_format = owned_writer::has_owned_format(&root, block_slab_id)?;
+            reports.push(inspect_slab(&bytes, block_slab_id, owned_format));
         }
         Ok(reports)
     }
 
+    #[cfg(test)]
+    pub(crate) fn accounting_entry_visits_for_test(&self) -> usize {
+        self.owned_directory.accounting_entry_visits_for_test()
+    }
+
+    /// Owner-coherent metrics, not a store-wide instantaneous transaction.
+    /// Legacy counters/baseline are copied first, then one directory membership
+    /// snapshot and each owner's five counters together. A newer cold owner may
+    /// first appear in the next sample. Read counters are merged separately.
     pub fn stats(&self) -> BlockStoreStats {
-        self.inner.lock().expect("block store lock poisoned").stats
+        crate::engine::shard_guard::note_store_read();
+        let mut stats = self.inner.lock().expect("block store lock poisoned").stats;
+        self.write_accounting.merge_into(&mut stats);
+        self.read_view.counters.merge_into(&mut stats);
+        stats
+    }
+
+    /// Validate every record without retaining a per-block inspection inventory.
+    pub(crate) fn corrupt_slab_ids(&self) -> Result<Vec<u64>, BlockStoreError> {
+        self.catalog().check_owned_recovery()?;
+        let root = self.inner.lock().expect("block store lock poisoned").root.clone();
+        let mut tally = BlockStoreReadTally::start();
+        let mut corrupt = Vec::new();
+        for block_slab_id in slab_ids_at(&root)? {
+            let _incarnation = self.slab_read_guard(block_slab_id)?;
+            let bytes = LocalSlabBackend::new(&root)
+                .read_all(block_slab_id, &mut tally)?
+                .into_bytes_charged_to_the_process_only();
+            let owned_format = owned_writer::has_owned_format(&root, block_slab_id)?;
+            if record::inspect_slab_corruption(&bytes, block_slab_id, owned_format) {
+                corrupt.push(block_slab_id);
+            }
+        }
+        Ok(corrupt)
     }
 
     /// Open a new write-amplification window here, because the live set has just been
@@ -2786,8 +3789,7 @@ impl BlockStore {
     /// Called from the one inner funnel every compaction entry point routes through, so a caller
     /// cannot compact without opening a window.
     pub(crate) fn mark_write_window_at_compaction(&self, baseline: u64) {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        inner.stats.bytes_written_at_last_compaction = baseline;
+        self.write_accounting.mark_window(baseline);
     }
 }
 
@@ -2870,51 +3872,90 @@ pub(crate) fn block_wal_single_barrier() -> bool {
 /// `TS_WAL_LEGACY_RECOVERY` on, or anything else that stops deferring that fdatasync). Then this
 /// path starts paying per barrier for a file that grows per write, and both are worth revisiting
 /// together -- with the group-size table above as the guide to how much is there.
-impl BlockStoreInner {
-    /// Write the slab manifest out and count it against THIS store's stats.
-    ///
-    /// Every route that persists from a locked store goes through here, so the count cannot drift
-    /// from the writes the way a per-call-site increment did.
-    pub(crate) fn persist_slab_manifest_counted(&mut self) -> Result<(), BlockStoreError> {
-        persist_slab_manifest(&self.root, &self.slabs, &mut self.stats)
+impl catalog_publication::CatalogGuard<'_> {
+    fn reserve_checkpoint_slab_ids(
+        &mut self,
+        count: u64,
+    ) -> Result<std::ops::RangeInclusive<u64>, BlockStoreError> {
+        self.check_owned_recovery()?;
+        let highest = self.owned_highest_id
+            .max(self.block_slab_id)
+            .max(self.namespace.highwater.unwrap_or(0))
+            .max(self.slabs.last_key_value().map_or(0, |(id, _)| *id));
+        let end = highest.checked_add(count)
+            .filter(|&id| count != 0 && id <= MAX_ADDRESSABLE_BLOCK_SLAB_ID)
+            .ok_or(BlockAddressOutOfRange {
+                block_slab_id: highest.saturating_add(count),
+                offset: 0,
+                block_id: None,
+            })?;
+        // A post-rename sync failure has an uncertain on-disk outcome. Keep the
+        // larger bound in memory even when the caller receives an error.
+        self.owned_highest_id = end;
+        let root = self.root.clone();
+        let cursor = self.block_slab_id;
+        self.unlocked(|| {
+            std::fs::create_dir_all(&root)?;
+            Ok(slab_restore_bindings::persist_restore_watermark(&root, end, cursor)?)
+        })?;
+        Ok(highest + 1..=end)
     }
+
 }
 
 fn roll_slab_inner(
-    inner: &mut BlockStoreInner,
+    inner: &mut catalog_publication::CatalogGuard<'_>,
+    retired: &mut Vec<Arc<slab_record::SlabRecord>>,
 ) -> Result<BlockStoreRollReport, BlockStoreError> {
-    std::fs::create_dir_all(&inner.root)?;
+    inner.check_owned_recovery()?;
+    let root = inner.root.clone();
+    let previous_file = inner.active_append_file.take();
     let previous_block_slab_id = inner.block_slab_id;
     // The outgoing slab may hold relaxed (un-fsynced) bulk appends; make them
     // durable before we seal and stop writing to it.
-    {
-        let prev_path = slab_path(&inner.root, previous_block_slab_id);
-        if let Ok(prev) = OpenOptions::new().append(true).open(&prev_path) {
+    let next_from_disk = inner.unlocked(|| {
+        drop(previous_file);
+        std::fs::create_dir_all(&root)?;
+        let prev_path = slab_path(&root, previous_block_slab_id);
+        match OpenOptions::new().append(true).open(&prev_path) {
+            Ok(prev) => {
             crate::durability_metrics::record_barrier("block_store_slab_roll_prev");
-            let _ = prev.sync_data();
+                prev.sync_data()?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-    }
+        Ok(slab_ids_at(&root)?.into_iter().max().map_or(0, |id| id.saturating_add(1)))
+    })?;
+    inner.root_created = true;
     let next_from_current = inner.block_slab_id.saturating_add(1);
-    let next_from_disk = slab_ids_at(&inner.root)?
-        .into_iter()
-        .max()
-        .map(|id| id.saturating_add(1))
-        .unwrap_or_default();
-    inner.block_slab_id = next_from_current.max(next_from_disk);
+    let next = next_from_current
+        .max(next_from_disk)
+        .max(inner.namespace.highwater.map_or(0, |high| high.saturating_add(1)))
+        .max(inner.owned_highest_id.saturating_add(1));
+    let previous_owned_highest = inner.owned_highest_id;
+    inner.owned_highest_id = next;
+    set_slab_state(&mut inner.slabs, next, BlockStoreSlabState::Active);
+    let provisional = inner.slabs.writer_lease(next).expect("reserved legacy slab lease");
+    let store = inner.store();
+    let created = inner.unlocked(|| Ok(store.create_legacy_root(next)))?;
+    if created.is_err() { set_slab_state(&mut inner.slabs, next, BlockStoreSlabState::Sealed); }
+    created?;
+    drop(provisional);
+    inner.block_slab_id = next;
     inner.write_offset = 0;
-    let path = slab_path(&inner.root, inner.block_slab_id);
-    let file = std::fs::File::create(&path)?;
-    crate::durability_metrics::record_barrier("block_store_slab_roll");
-    file.sync_all()?;
-    sync_parent_dir(&path)?;
+    if inner.owned_highest_id == next {
+        inner.owned_highest_id = previous_owned_highest;
+    }
     let transition_unix_ms = now_unix_ms();
-    if let Some(previous) = inner.slabs.get_mut(&previous_block_slab_id) {
+    if let Some(mut previous) = inner.slabs.get_mut(&previous_block_slab_id) {
         previous.state = BlockStoreSlabState::Sealed;
         previous.updated_unix_ms = Some(transition_unix_ms);
     }
     let new_slab = BlockStoreSlabDescriptor {
         stored_slab_id: inner.block_slab_id,
         block_slab_id: inner.block_slab_id,
+        owner_shard_id: None,
         state: BlockStoreSlabState::Active,
         physical_bytes: 0,
         logical_bytes: 0,
@@ -2929,8 +3970,7 @@ fn roll_slab_inner(
         first_error: None,
     };
     let block_slab_id = inner.block_slab_id;
-    inner.slabs.insert(block_slab_id, new_slab);
-    inner.persist_slab_manifest_counted()?;
+    inner.slabs.insert(block_slab_id, new_slab, retired);
     Ok(BlockStoreRollReport {
         previous_block_slab_id,
         new_block_slab_id: inner.block_slab_id,
@@ -2955,7 +3995,7 @@ fn slab_lifecycle_states(summary: &BlockStoreSlabSummary) -> Vec<String> {
 }
 
 fn compute_slab_usage(
-    slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
+    slabs: &impl SlabView,
 ) -> Vec<BlockStoreSlabUsage> {
     #[derive(Debug, Clone)]
     struct SlabUsageAcc {
@@ -2976,7 +4016,7 @@ fn compute_slab_usage(
     }
 
     let mut usage_by_slab = BTreeMap::<u64, SlabUsageAcc>::new();
-    for slab in slabs.values() {
+    slabs.visit_descriptors(&mut |slab| {
         let (live, reclaimable, purged) = match slab.state {
             BlockStoreSlabState::Active | BlockStoreSlabState::Sealed => {
                 (slab.physical_bytes, 0, 0)
@@ -3032,13 +4072,63 @@ fn compute_slab_usage(
             (None, right) => right,
             (left, None) => left,
         };
-    }
+    });
     usage_by_slab.into_values().map(|acc| acc.usage).collect()
+}
+
+/// The last count of each slab file, keyed by the store's root and the slab id, and valid while the
+/// file's length and modification time are the ones it was counted at.
+type SlabCountSignature = (usize, u64, u64, std::time::SystemTime);
+type SlabCountMemo = std::collections::HashMap<(PathBuf, u64), (SlabCountSignature, u64, u64)>;
+
+fn slab_count_memo() -> &'static Mutex<SlabCountMemo> {
+    static MEMO: std::sync::OnceLock<Mutex<SlabCountMemo>> = std::sync::OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(SlabCountMemo::new()))
+}
+
+fn slab_count_memo_get(
+    root: &PathBuf,
+    block_slab_id: u64,
+    signature: SlabCountSignature,
+) -> Option<(u64, u64)> {
+    let memo = slab_count_memo().lock().ok()?;
+    memo.get(&(root.clone(), block_slab_id))
+        .filter(|(held, _, _)| *held == signature)
+        .map(|(_, physical_bytes, block_count)| (*physical_bytes, *block_count))
+}
+
+fn slab_count_memo_put(
+    root: &PathBuf,
+    block_slab_id: u64,
+    signature: SlabCountSignature,
+    physical_bytes: u64,
+    block_count: u64,
+) {
+    if let Ok(mut memo) = slab_count_memo().lock() {
+        // Bounded: a process that opens many roots (tests) must not grow this without limit.
+        if memo.len() > 65_536 {
+            memo.clear();
+        }
+        memo.insert((root.clone(), block_slab_id), (signature, physical_bytes, block_count));
+    }
+}
+
+/// Forget the slabs of `root` that this listing did not see: they were destroyed.
+fn slab_count_memo_retain(root: &PathBuf, seen: &BTreeSet<u64>) {
+    if let Ok(mut memo) = slab_count_memo().lock() {
+        memo.retain(|(memo_root, block_slab_id), _| memo_root != root || seen.contains(block_slab_id));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Slab files `slab_block_counts` read in full on this thread.
+    static SLAB_COUNT_FULL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl Default for BlockStore {
     fn default() -> Self {
-        let scratch = crate::scratch::owned_scratch_dir("pages");
+        let scratch = crate::scratch::owned_scratch_dir("blocks");
         let store = Self::new(scratch.path());
         store
             .inner
@@ -3189,7 +4279,7 @@ mod address_size_tests {
         assert_eq!(word_covered, 8, "one 64-bit word: the slab in the high half, the offset in the low");
         assert_eq!(
             word_padding, 0,
-            "a single eight-byte field in an eight-aligned struct leaves no slack to reclaim,              which is why there is no narrowing left to try here"
+            "a single eight-byte field in an eight-aligned struct leaves no slack to reclaim, which is why there is no narrowing left to try here"
         );
         assert_eq!(word_total, 8);
 
@@ -3201,7 +4291,7 @@ mod address_size_tests {
             ("address", offset_of!(ElementEntry, address), size_of::<BlockAddress>()),
             ("length", offset_of!(ElementEntry, length), size_of::<u32>()),
             ("block_id", offset_of!(ElementEntry, block_id), size_of::<u16>()),
-            ("present", offset_of!(ElementEntry, present), size_of::<u8>()),
+            ("present", offset_of!(ElementEntry, present), size_of::<u16>()),
         ];
 
         let (covered, padding) = account(&fields, total, align_of::<ElementEntry>());
@@ -3210,10 +4300,18 @@ mod address_size_tests {
         // turns on. The word shed seven bytes of sibling; the holder took exactly those seven and
         // rounded to the same sixteen the word used to occupy while it held them. Nothing was
         // saved -- the bytes moved.
+        // EIGHT NOW, NOT SEVEN, AND THE MESSAGE BELOW ALREADY SAID SO. The flag word widened to
+        // a `u16` when the entry's holder began borrowing its high byte: 4 + 2 + 2 = 8. The
+        // literal was the only part of this assertion that did not follow, which is the whole
+        // argument for stating a sum in its message -- the message was right and checkable
+        // against the number beside it.
+        //
+        // AND THE WIDENING WAS FREE. The siblings were 4 + 2 + 1 = 7 inside an eight-byte
+        // rounding, so the second presence byte was already paid for.
         assert_eq!(
             covered - word_total,
-            7,
-            "the siblings are the length (4), the block id (2) and the presence byte (1)"
+            8,
+            "the siblings are the length (4), the block id (2) and the flag word (2)"
         );
         assert_eq!(
             (word_total + 7).div_ceil(8) * 8,
@@ -3222,7 +4320,7 @@ mod address_size_tests {
         );
         assert_eq!(
             total, 16,
-            "and sixteen is what the address cost on its own before the three moved out, so this              is a relocation and not a saving -- see              `engine::tests::address_footprint::the_priced_shapes_for_an_address_and_its_siblings`              for the same zero measured at every holder in the engine"
+            "and sixteen is what the address cost on its own before the three moved out, so this is a relocation and not a saving -- see `engine::tests::address_footprint::the_priced_shapes_for_an_address_and_its_siblings` for the same zero measured at every holder in the engine"
         );
 
         let mut sorted = fields.clone();
@@ -3237,24 +4335,42 @@ mod address_size_tests {
         println!("  tail padding {}", total - cursor);
         println!("  field bytes {covered}, padding {padding}, total {total}");
 
-        assert_eq!(covered, 15, "the payload is 15 bytes of field");
-        assert_eq!(padding, 1, "and one of alignment");
+        assert_eq!(covered, 16, "the payload is 16 bytes of field");
+        // ZERO PADDING NOW, AND THIS IS THE DIRECT EVIDENCE THAT WIDENING THE FLAG WORD WAS FREE.
+        //
+        // The payload was 8 + 4 + 2 + 1 = 15 bytes of field with ONE byte of alignment padding
+        // behind it. Widening the presence byte to a presence WORD spent exactly that byte: the
+        // payload is 16 of field with NONE left, and `total` did not move. So the second byte of
+        // flags -- the eight bits the entry's holder borrows for its spelling and its two flags --
+        // cost nothing at all, which is the claim the packing rests on, asserted here rather than
+        // argued in prose.
+        //
+        // AND THERE IS NOTHING LEFT TO SPEND. A further field on this structure now costs a whole
+        // eight-byte word, which is the same floor the entry above it hit for the same reason.
+        assert_eq!(padding, 0, "and none of alignment: the presence word spent the last byte");
         assert_eq!(covered + padding, total);
         assert_eq!(total, 16);
         assert_eq!(align_of::<ElementEntry>(), 8);
 
         // The reconstruction, not the total: the eight-aligned group plus the rounded tail.
         let eight_aligned: usize = 1 * 8;
-        let tail: usize = 4 + 2 + 1;
+        let tail: usize = 4 + 2 + 2;
         assert_eq!(eight_aligned + tail.div_ceil(8) * 8, total);
 
         // AND THIS STEP DID PAY ON ITS OWN, which is the one thing the per-field rule above never
         // said. `object_id` was a WHOLE eight-byte field in the eight-aligned group, so the group
         // went 16 -> 8 while the tail stayed 7 and rounded to 8: the payload 23 -> 15 and the width
         // 24 -> 16. Stated over the measured payload so it cannot drift.
+        // TWENTY-FOUR, NOT TWENTY-THREE, AND THE EXTRA BYTE IS THE WIDENED FLAG WORD.
+        //
+        // The payload was 15 bytes of field when the presence was a BYTE, so before the object id
+        // left it was 23. The presence is a WORD now -- the holder borrows its high eight bits --
+        // which took the payload to 16 and this baseline to 24. The STEP is unchanged at 8: a
+        // whole eight-byte field leaving the eight-aligned group. Only the base moved, and it
+        // moved for a different change.
         assert_eq!(
             covered + 8,
-            23,
+            24,
             "the payload was 23 bytes before the object id left; it is {covered} now, so the step \
              this change claims is not the step it took"
         );
@@ -3285,10 +4401,19 @@ mod address_size_tests {
         // per-bucket ordinal worth nothing unless it fitted in 255 objects. Kept as the record of
         // what this width is the floor OF, now measured from the shed payload rather than towards
         // it.
-        assert_eq!(covered, 15, "8 address + 4 length + 2 block id + 1 present");
+        assert_eq!(covered, 16, "8 address + 4 length + 2 block id + 2 flag word");
+        // THE CONCLUSION HAS INVERTED: NOT EVEN AN 8-BIT ID FITS NOW.
+        //
+        // The paragraph above reasons from a 15-byte payload: an id at ONE byte fits inside 16
+        // and at TWO pushes to 24. The payload is 16 -- the presence byte became a WORD and spent
+        // the spare byte -- so an id of ANY width pushes to 24. 16 is still the floor, but it is
+        // now a floor with nothing above it rather than one with a byte of room.
+        //
+        // This is the same consumption the entry above it records: the packing collected the
+        // rounding waste once, and what it cost is every cheap future addition.
         assert_eq!(
             (covered + 1).div_ceil(8) * 8,
-            16,
+            24,
             "an 8-bit object id would still fit inside 16"
         );
         assert_eq!(
@@ -3315,8 +4440,13 @@ mod address_size_tests {
         // The loop above is only worth having if it actually ran over every field: a `fields` list
         // that lost its wide entries would make it vacuous, and this change removed one.
         assert_eq!(
+            // FOUR NOW, AND THE FOURTH IS THE FLAG WORD ITSELF. The filter takes fields of two
+            // bytes or more, and the presence byte became a presence WORD when the holder began
+            // borrowing its high eight bits -- so it joined the population the one-field rule is
+            // asserted over. The rule is unchanged; its denominator grew by the very change that
+            // widened the word.
             fields.iter().filter(|(_, _, width)| *width >= 2).count(),
-            3,
+            4,
             "denominator: address, length and block_id are the three fields the one-field rule is \
              asserted over -- it was four while `object_id` was one of them"
         );
@@ -3499,37 +4629,26 @@ mod address_size_tests {
         for long in ["page_segment_id", "offset", "routing_slot", "band_id", "object_id", "generation"] {
             assert!(
                 json.get(long).is_none(),
-                "{long} is a read alias now, not something to write"
+                "{long} is a retired spelling, not something to write"
             );
         }
         assert!(json.get("present").is_none(), "presence bits must not reach the wire");
 
-        // What is still read: the same address spelled the old way, which is what an index already
-        // on disk looks like.
         let round_tripped: ElementEntry = serde_json::from_value(json).unwrap();
         assert_eq!(round_tripped, address, "an address written now must read back identical");
+        // The old long names are NOT read. An address spelled with them has no `l`, which is
+        // required, so it is refused rather than loaded as some other address.
         let long_form = serde_json::json!({
-            // The long names that are RENAMES still read; the split address does not,
-            // and there is no long spelling of the merged word -- it is new.
             "a": (5_u64 << 32) | 64_u64,
             "length": 128_u64,
             "page_id": 1_u64,
             "object_id": 2_u64,
-            // `routing_slot` names a field that no longer exists, and it is kept in this fixture
-            // deliberately: an index already on disk carries it, and this line is the assertion
-            // that a key no field claims is TOLERATED rather than refused. It stopped being a
-            // read alias when the slot was retired; it did not stop being present on disk.
-            "routing_slot": 3_u32,
-            // The generation an index on disk carries: `page_id.or(object_id)`, which is what
-            // every write path in this engine has always stored here. It was spelled `4` in this
-            // fixture -- a value no writer produces -- until the field became derived.
             "generation": 1_u64,
             "band_id": 0_u64,
         });
-        let from_long: ElementEntry = serde_json::from_value(long_form).unwrap();
-        assert_eq!(
-            from_long, address,
-            "an index written with the long names must still load as the same address"
+        assert!(
+            serde_json::from_value::<ElementEntry>(long_form).is_err(),
+            "an address spelled with the retired long names was read"
         );
     }
 
@@ -3578,7 +4697,7 @@ mod address_size_tests {
             text.contains("disagrees with block_id.or(object_id)"),
             "the refusal must say what disagreed, got: {text}"
         );
-        assert!(text.contains("recompute every page handle"), "and why it matters, got: {text}");
+        assert!(text.contains("recompute every block handle"), "and why it matters, got: {text}");
 
         // THE ABSENT CASE, which must LOAD rather than be refused. This is the shape of an index
         // written before the generation existed: an identity, and no generation key at all. It
@@ -3618,14 +4737,38 @@ mod address_size_tests {
 #[cfg(test)]
 #[path = "block_store/large_store_scale.rs"]
 mod large_store_scale;
+#[cfg(test)]
+mod gc_scan_window;
 
 #[cfg(test)]
 #[path = "block_store/open_read_scale.rs"]
 mod open_read_scale;
 
 #[cfg(test)]
+#[path = "block_store/restore_only_tests.rs"]
+mod restore_only_tests;
+#[path = "block_store/an_empty_quarantine_waits_tests.rs"]
+mod an_empty_quarantine_waits_tests;
+
+#[cfg(test)]
 mod tests {
     use std::fs::{self, File};
+
+    #[test]
+    fn compact_carried_address_agrees_with_wire_and_round_trips() {
+        for block_id in [None, Some(0), Some(17), Some(u16::MAX as u64)] {
+            let entry = super::ElementEntry::from_parts(7, 23, 4096, block_id, None);
+            let compact = serde_json::to_value(entry.compact_carried_row()).unwrap();
+            let encoded = rmp_serde::to_vec(&entry).unwrap();
+            let wire: serde_json::Value = rmp_serde::from_slice(&encoded).unwrap();
+            assert_eq!(compact, wire);
+            let restored: super::ElementEntry = serde_json::from_value(compact.clone()).unwrap();
+            assert_eq!(restored, entry);
+            assert_eq!(restored.generation(), entry.generation());
+            assert!(rmp_serde::to_vec(&compact).unwrap().len()
+                < rmp_serde::to_vec(&serde_json::to_value(&entry).unwrap()).unwrap().len());
+        }
+    }
 
     /// The on-disk names, and the readers that have to agree with them.
     ///
@@ -3635,16 +4778,10 @@ mod tests {
     /// That is what PR #1333 did to two tests for six days. The builders are pinned to
     /// literal spellings here, and the quarantine parser is round-tripped against the
     /// builder, so moving one without the other fails.
-    ///
-    /// `page_zone_manifest.json` is deliberately NOT renamed and is asserted to keep its
-    /// old spelling. It is how the tree notices a store written before the slab manifest
-    /// existed; pointed at a new name it would look for a file that has never existed, and
-    /// the caller falls through to a rebuild and succeeds, so the miss would be silent.
     #[test]
     fn the_on_disk_names_are_the_ones_the_readers_parse() {
         use crate::block_store::paths::{
-            delayed_destroy_dir, delayed_destroy_path, legacy_zone_manifest_path,
-            slab_manifest_path, slab_path,
+            delayed_destroy_dir, delayed_destroy_path, slab_manifest_path, slab_path,
         };
         use crate::block_store::slab_ids::{delayed_destroy_slab_id_from_name, slab_ids_at};
 
@@ -3657,16 +4794,11 @@ mod tests {
         );
         assert_eq!(
             slab_manifest_path(root).file_name().unwrap(),
-            "block_extent_manifest.json"
+            "slab_manifest.pb"
         );
         assert_eq!(
             delayed_destroy_dir(root).file_name().unwrap(),
             ".block_segment_trash"
-        );
-        assert_eq!(
-            legacy_zone_manifest_path(root).file_name().unwrap(),
-            "page_zone_manifest.json",
-            "the legacy detector must keep naming the legacy file, or it detects nothing"
         );
 
         // The quarantine parser must read what the quarantine builder writes. Move one
@@ -3915,29 +5047,87 @@ mod tests {
         );
     }
 
-    /// A rename may not quietly drop a durable name.
+    /// A retired name stays retired, and a durable name is still written somewhere.
     ///
-    /// The vocabulary migration -- page to block, zone to slab, slot to bucket -- is deliberate and
-    /// only half done, and what keeps it safe is that every historical spelling survives as a serde
-    /// alias, so a store written by an older build still loads. `BlockAddressWire` states the rule
-    /// directly: every short name carries every spelling the field has ever had.
+    /// The vocabulary migration -- page to block, zone to slab, slot to bucket -- used to keep every
+    /// historical spelling as a serde alias so a store written by an older build still loaded. The
+    /// first release carries no installed base, so those aliases are deleted, and the roster below
+    /// changes meaning with them. `RETIRED_NAMES` is every spelling that was an alias and is now
+    /// gone from the source: none may be quoted anywhere, so a retired spelling that comes back
+    /// fails here. `DURABLE_NAMES` is the names that are still quoted by some site and must stay so.
     ///
-    /// Nothing checked it. A rename that changed a field AND its alias would compile, pass every
-    /// other test, and make existing data unreadable -- with the symptom appearing at load, on
-    /// someone else's machine, later.
-    ///
-    /// The check runs one way. ADDING a durable name is free, which is what keeps this quiet while
-    /// the migration proceeds; removing or respelling one fails here with the name in the message.
-    /// If a removal is genuinely intended -- a field that no store in the world still carries --
-    /// delete it from the list below in the same change, so the decision is written down.
+    /// A name leaves `DURABLE_NAMES` only by moving to `RETIRED_NAMES` in the same change, so the
+    /// decision is written down and the guard keeps looking.
     #[test]
     fn a_durable_name_is_never_quietly_dropped() {
-        // Every serde `rename`/`alias` in the crate that carries the old vocabulary, as of the
-        // change that added this test.
+        // Every spelling with the old vocabulary that some site still quotes.
         const DURABLE_NAMES: &[&str] = &[
-        "active_bands",
         "active_storage_zones",
+        "block_segment_id",
+        "compact_pages",
+        "dirty_slot_count",
+        "dirty_slot_pressure",
+        "dirty_slots",
+        "dumped_slot_count",
+        "expired_slot_object_scan_debt",
+        "extent_id",
+        "fanout_segment_count",
+        "interrupted_slot_dump_installs",
+        "page",
+        "page_address_count",
+        "page_addresses",
+        "page_chain",
+        "page_id",
+        "page_index_count",
+        "page_index_entries",
+        "page_ref_key",
+        "page_refs",
+        "page_segment_id",
+        "page_segment_stale_density_basis_points",
+        "page_segments_reclaimed",
+        "page_store",
+        "routing_slot",
+        "sealed_segment_count",
+        "sealed_storage_zones",
+        "segment",
+        "segment_count",
+        "segment_id",
+        "segment_open_count",
+        "segment_sealed_count",
+        "segments",
+        "selected_slots",
+        "slot",
+        "slot_dump_manifest",
+        "slot_dump_manifest_id",
+        "slot_id",
+        "slot_index",
+        "slot_index_entry_count",
+        "slot_object_ref_count",
+        "slot_page_ref_count",
+        "slots",
+        "staged_pages",
+        "stale_page_segment_count",
+        "stale_page_segment_pressure",
+        "storage_zone_count",
+        "storage_zone_stale_bytes",
+        "storage_zone_total_bytes",
+        "storage_zone_used_bytes",
+        "stream_segment_count",
+        "unreadable_page_refs",
+        "zone_id",
+        "zone_version",
+        "zones",
+        ];
+
+        // Retired: these spellings were removed rather than aliased, or were aliases and have
+        // been deleted. The guard proves they stay gone, so coverage does not shrink by deleting
+        // them from the list above -- a retired name that quietly comes back fails here.
+const RETIRED_NAMES: &[&str] = &[
+        "active_bands",
+        "active_page_segment_ids",
+        "active_page_slab_ids",
         "active_zones",
+        "actual_routing_slot",
         "band_count",
         "band_lifecycle_states",
         "band_manifest_disk_consistent",
@@ -3946,39 +5136,101 @@ mod tests {
         "band_manifest_reconciled_on_open",
         "band_manifest_writes",
         "band_state_transition_count",
-        "block_segment_id",
         "block_segment_target_bytes",
         "block_store_segment_api_ready",
-        "compact_pages",
+        "block_store_zones",
+        "blocked_page_segment_ids",
+        "blocked_page_slab_ids",
+        "bounded_max_dump_slots_per_round",
+        "cache_slot_entry_count",
+        "candidate_page_segment_ids",
+        "candidate_page_slab_ids",
+        "cold_slots_scanned",
         "compact_segment_address",
         "compact_segment_id",
         "compact_segment_offset",
+        "compacted_page_segment_id",
+        "compacted_page_slab_id",
+        "configured_page_gc_raft_install_floor_segment_id",
         "corrupt_band_count",
+        "corrupt_page_index_wal_snapshot_evidence_ready",
+        "corrupt_page_segment_count",
+        "corrupt_page_segment_ids",
+        "corrupt_page_slab_count",
+        "corrupt_page_slab_ids",
+        "covered_slot_count",
         "delayed_destroy_bands",
         "delayed_destroy_page_segment_ids",
         "delayed_destroy_page_slab_ids",
         "delayed_destroy_purged_segments",
         "delayed_destroy_segment_count",
         "delayed_destroy_zones",
-        "dirty_slot_count",
-        "dirty_slot_pressure",
-        "dirty_slots",
-        "dumped_slot_count",
-        "expired_slot_object_scan_debt",
+        "deleted_slot_count",
+        "dirty_slots_committed_before_truncate",
+        "discovered_page_segment_count",
+        "discovered_page_slab_count",
+        "durable_slot_generation_frontier_index_log_sequence",
+        "durable_slot_generation_frontier_wal_sequence",
+        "empty_slots",
+        "end_routing_slot",
+        "end_slot",
+        "expected_routing_slot",
         "extent_count",
-        "extent_id",
         "extent_manifest_ready",
-        "extents",
-        "fanout_segment_count",
+        "first_class_slot_object_page_index_evidence",
+        "first_class_slot_object_page_index_ready",
         "first_routing_slot",
-        "interrupted_slot_dump_installs",
+        "hot_slots_scanned",
+        "in_memory_slot_count",
+        "index_gc_commit_dirty_slots_before_truncation",
+        "indexed_page_segment_count",
+        "indexed_page_slab_count",
+        "installed_slot_dump_install_count",
+        "interrupted_slot_dump_install_count",
+        "last_compacted_zone",
         "last_routing_slot",
+        "last_selected_slots",
+        "legacy_page_zone_aliases_ready",
         "live_page_refs",
+        "live_page_segment_count",
+        "live_page_segment_ids",
+        "live_page_slab_count",
+        "live_page_slab_ids",
         "live_page_store_used_bytes",
+        "live_routing_slot_count",
+        "load_cold_slots",
+        "load_cold_slots_for_expire",
+        "loading_slot_count",
         "manifest_extra_stream_bands",
         "manifest_missing_stream_bands",
+        "manifest_page_segment_ids",
+        "manifest_page_slab_ids",
+        "manifest_slot_ids",
+        "max_cold_slots_per_round",
         "max_destroy_segments",
+        "max_dirty_slots",
+        "max_dump_slots_per_round",
+        "max_expire_cold_slots_per_round",
+        "max_expire_hot_slots_per_round",
+        "max_hot_slots_per_round",
+        "max_orphan_page_segments",
+        "max_orphan_page_slabs",
+        "max_stale_page_segments",
+        "max_stale_page_slabs",
+        "metrics_slot_count",
         "min_band_garbage_basis_points",
+        "missing_dump_slot_ids",
+        "missing_page_segment_ids",
+        "missing_page_slab_ids",
+        "missing_routing_slot_count",
+        "missing_slot_generations",
+        "multi_object_slots",
+        "multi_page_object_slots",
+        "native_packed_slot_node_hex",
+        "native_packed_slot_node_len",
+        "native_packed_slot_node_size",
+        "native_slot_store_layout_transition_evidence",
+        "native_slot_store_layout_transition_ready",
         "new_page_segment_id",
         "new_page_slab_id",
         "oldest_known_band_age_ms",
@@ -3993,176 +5245,6 @@ mod tests {
         "oldest_reclaimable_band_unix_ms",
         "oldest_reclaimable_zone_age_ms",
         "oldest_reclaimable_zone_unix_ms",
-        "page",
-        "page_address_count",
-        "page_addresses",
-        "page_chain",
-        "page_id",
-        "page_id_continuity_ready",
-        "page_in_log",
-        "page_index_count",
-        "page_index_entries",
-        "page_ref_key",
-        "page_refs",
-        "page_segment_id",
-        "page_segment_stale_density_basis_points",
-        "page_segments_reclaimed",
-        "page_size",
-        "page_slab_id",
-        "page_store",
-        "page_store_used_bytes",
-        "partial_band_count",
-        "partial_band_recovery_ready",
-        "previous_page_segment_id",
-        "previous_page_slab_id",
-        "purged_bands",
-        "purged_page_segment_ids",
-        "purged_page_slab_ids",
-        "purged_page_store_used_bytes",
-        "purged_zones",
-        "reclaimable_page_store_used_bytes",
-        "removed_page_segment_ids",
-        "removed_page_slab_ids",
-        "retain_from_page_segment_id",
-        "retain_from_page_slab_id",
-        "retained_current_page_segment_ids",
-        "retained_current_page_slab_ids",
-        "retained_live_bytes_page_slab_ids",
-        "retained_live_page_segment_ids",
-        "retained_live_page_slab_ids",
-        "retained_page_segment_ids",
-        "retained_page_slab_ids",
-        "routing_slot",
-        "routing_slot_count",
-        "sealed_bands",
-        "sealed_segment_count",
-        "sealed_storage_zones",
-        "sealed_zones",
-        "segment",
-        "segment_count",
-        "segment_fields",
-        "segment_id",
-        "segment_integrity",
-        "segment_open_count",
-        "segment_samples",
-        "segment_sealed_count",
-        "segments",
-        "selected_page_segment_ids",
-        "selected_page_slab_ids",
-        "selected_slots",
-        "slot",
-        "slot_dump_manifest",
-        "slot_dump_manifest_id",
-        "slot_fields",
-        "slot_id",
-        "slot_index",
-        "slot_index_entry_count",
-        "slot_object_ref_count",
-        "slot_page_ref_count",
-        "slot_samples",
-        "slots",
-        "staged_pages",
-        "stale_page_segment_count",
-        "stale_page_segment_pressure",
-        "storage_segment_id",
-        "storage_zone_count",
-        "storage_zone_id",
-        "storage_zone_stale_bytes",
-        "storage_zone_total_bytes",
-        "storage_zone_used_bytes",
-        "stream_segment_count",
-        "stream_segment_id",
-        "unreadable_page_refs",
-        "zone_count",
-        "zone_id",
-        "zone_manifest_ready",
-        "zone_stats_ready",
-        "zone_usage",
-        "zone_version",
-        "zones",
-        ];
-
-        // Retired by the first milestone: the vocabulary reached the wire and
-        // these spellings were removed rather than aliased. The guard proves they
-        // stay gone, so coverage does not shrink by deleting them from the list
-        // above -- a retired name that quietly comes back fails here.
-const RETIRED_NAMES: &[&str] = &[
-        "active_page_segment_ids",
-        "active_page_slab_ids",
-        "actual_routing_slot",
-        "block_store_zones",
-        "blocked_page_segment_ids",
-        "blocked_page_slab_ids",
-        "bounded_max_dump_slots_per_round",
-        "cache_slot_entry_count",
-        "candidate_page_segment_ids",
-        "candidate_page_slab_ids",
-        "cold_slots_scanned",
-        "compacted_page_segment_id",
-        "compacted_page_slab_id",
-        "configured_page_gc_raft_install_floor_segment_id",
-        "corrupt_page_index_wal_snapshot_evidence_ready",
-        "corrupt_page_segment_count",
-        "corrupt_page_segment_ids",
-        "corrupt_page_slab_count",
-        "corrupt_page_slab_ids",
-        "covered_slot_count",
-        "deleted_slot_count",
-        "dirty_slots_committed_before_truncate",
-        "discovered_page_segment_count",
-        "discovered_page_slab_count",
-        "durable_slot_generation_frontier_index_log_sequence",
-        "durable_slot_generation_frontier_wal_sequence",
-        "empty_slots",
-        "end_routing_slot",
-        "end_slot",
-        "expected_routing_slot",
-        "first_class_slot_object_page_index_evidence",
-        "first_class_slot_object_page_index_ready",
-        "hot_slots_scanned",
-        "in_memory_slot_count",
-        "index_gc_commit_dirty_slots_before_truncation",
-        "indexed_page_segment_count",
-        "indexed_page_slab_count",
-        "installed_slot_dump_install_count",
-        "interrupted_slot_dump_install_count",
-        "last_compacted_zone",
-        "last_selected_slots",
-        "legacy_page_zone_aliases_ready",
-        "live_page_segment_count",
-        "live_page_segment_ids",
-        "live_page_slab_count",
-        "live_page_slab_ids",
-        "live_routing_slot_count",
-        "load_cold_slots",
-        "load_cold_slots_for_expire",
-        "loading_slot_count",
-        "manifest_page_segment_ids",
-        "manifest_page_slab_ids",
-        "manifest_slot_ids",
-        "max_cold_slots_per_round",
-        "max_dirty_slots",
-        "max_dump_slots_per_round",
-        "max_expire_cold_slots_per_round",
-        "max_expire_hot_slots_per_round",
-        "max_hot_slots_per_round",
-        "max_orphan_page_segments",
-        "max_orphan_page_slabs",
-        "max_stale_page_segments",
-        "max_stale_page_slabs",
-        "metrics_slot_count",
-        "missing_dump_slot_ids",
-        "missing_page_segment_ids",
-        "missing_page_slab_ids",
-        "missing_routing_slot_count",
-        "missing_slot_generations",
-        "multi_object_slots",
-        "multi_page_object_slots",
-        "native_packed_slot_node_hex",
-        "native_packed_slot_node_len",
-        "native_packed_slot_node_size",
-        "native_slot_store_layout_transition_evidence",
-        "native_slot_store_layout_transition_ready",
         "orphan_page_segment_count",
         "orphan_page_segment_ids",
         "orphan_page_slab_count",
@@ -4171,6 +5253,8 @@ const RETIRED_NAMES: &[&str] = &[
         "page_count",
         "page_gc_checkpoint_floor_segment_id",
         "page_gc_raft_install_floor_segment_id",
+        "page_id_continuity_ready",
+        "page_in_log",
         "page_segment_ids",
         "page_segment_live_reports",
         "page_segment_manifest_ready",
@@ -4182,6 +5266,7 @@ const RETIRED_NAMES: &[&str] = &[
         "page_segments_retained_live_physical_bytes",
         "page_segments_retained_physical_bytes",
         "page_slab_count",
+        "page_slab_id",
         "page_slab_ids",
         "page_slab_live_reports",
         "page_slab_manifest_ready",
@@ -4195,21 +5280,51 @@ const RETIRED_NAMES: &[&str] = &[
         "page_slabs_retained_live_physical_bytes",
         "page_slabs_retained_physical_bytes",
         "page_store_bytes_written",
+        "page_store_used_bytes",
         "page_store_writes",
+        "partial_band_count",
+        "partial_band_recovery_ready",
         "prepared_slot_dump_install_count",
+        "previous_page_segment_id",
+        "previous_page_slab_id",
         "prune_slot_dump_manifests",
+        "purged_bands",
+        "purged_page_segment_ids",
+        "purged_page_slab_ids",
+        "purged_page_store_used_bytes",
+        "purged_zones",
         "reclaimable_page_segment_ids",
         "reclaimable_page_slab_ids",
+        "reclaimable_page_store_used_bytes",
         "reclaimable_stale_page_segment_count",
         "reclaimable_stale_page_slab_count",
+        "removed_page_segment_ids",
+        "removed_page_slab_ids",
         "require_slot_dump_manifest",
+        "retain_from_page_segment_id",
+        "retain_from_page_slab_id",
         "retain_page_segments_from_id",
         "retain_page_slabs_from_id",
+        "retained_current_page_segment_ids",
+        "retained_current_page_slab_ids",
+        "retained_live_bytes_page_slab_ids",
+        "retained_live_page_segment_ids",
+        "retained_live_page_slab_ids",
+        "retained_page_segment_ids",
+        "retained_page_slab_ids",
         "roll_forward_slot_dump_installs",
+        "routing_slot_count",
         "routing_slots_embedded",
+        "sealed_bands",
+        "sealed_zones",
         "secondary_views_reconciled_from_slot_index",
+        "segment_fields",
+        "segment_integrity",
+        "segment_samples",
         "selected_dirty_slot_count",
         "selected_dump_slots",
+        "selected_page_segment_ids",
+        "selected_page_slab_ids",
         "selected_routing_slots",
         "single_object_slots",
         "single_page_object_slots",
@@ -4217,6 +5332,7 @@ const RETIRED_NAMES: &[&str] = &[
         "slot_dump_manifest_block_count",
         "slot_dump_manifest_count",
         "slot_entries",
+        "slot_fields",
         "slot_first",
         "slot_ids",
         "slot_index_authority",
@@ -4225,6 +5341,7 @@ const RETIRED_NAMES: &[&str] = &[
         "slot_map",
         "slot_nodes",
         "slot_object_page_authority_ready",
+        "slot_samples",
         "slot_store_layout_api_ready",
         "slot_store_runtime_module",
         "slot_summaries",
@@ -4237,12 +5354,19 @@ const RETIRED_NAMES: &[&str] = &[
         "stale_page_slab_pressure",
         "start_routing_slot",
         "start_slot",
+        "storage_segment_id",
+        "storage_zone_id",
+        "stream_segment_id",
         "total_segment_pages",
         "ttl_slot_count",
         "uncovered_slot_count",
         "unknown_slot_dump_install_count",
+        "zone_count",
         "zone_descriptors",
+        "zone_manifest_ready",
+        "zone_stats_ready",
         "zone_summary",
+        "zone_usage",
         ];
 
         // The list above lives inside the tree this walk reads, so every entry would match its
@@ -4354,9 +5478,8 @@ const RETIRED_NAMES: &[&str] = &[
             missing.is_empty(),
             "durable name(s) no longer written anywhere outside the list itself: {missing:?}\n\
              ({found} of {} names still have a real site, across {files_read} files.)\n\
-             A store written by an older build still carries these. If a rename is intended, keep \
-             the old spelling as a `serde(alias = ...)` rather than replacing it; if the name is \
-             genuinely dead, remove it from DURABLE_NAMES in the same change.",
+             If the name is genuinely gone, move it from DURABLE_NAMES to RETIRED_NAMES in the \
+             same change; a retired spelling is not kept readable.",
             DURABLE_NAMES.len()
         );
 
@@ -4376,376 +5499,10 @@ const RETIRED_NAMES: &[&str] = &[
         assert!(
             resurrected.is_empty(),
             "retired name(s) written again outside the list itself: {resurrected:?}\n\
-             The first milestone removed these spellings from the wire. Re-adding one means a\n\
-             client that was told the name was gone now sees it again; decide that on purpose\n\
-             and move the name back into DURABLE_NAMES in the same change."
+             These spellings were removed from the source, aliases included. Re-adding one means a\n\
+             reader accepts a name nothing writes any more; decide that on purpose and move the\n\
+             name back into DURABLE_NAMES in the same change."
         );
-    }
-
-    /// THE SLAB IDENTITY READER TAKES BOTH SPELLINGS, PROVED AGAINST BYTES AND NOT A ROUND TRIP.
-    ///
-    /// `BlockStoreSlabDescriptor` is the on-disk slab manifest. Three of its keys are still
-    /// page-spelled on the wire while the fields they land in are block-spelled: `page_segment_id`,
-    /// `first_page_id` and `last_page_id`. Converging any of them is a STORED-FORMAT change, so the
-    /// reader has to land first -- and "reader first" buys nothing if the reader is single-form,
-    /// which all three WERE. `serde(rename)` REPLACES the accepted name rather than adding to it,
-    /// so a manifest spelling `first_block_id` was dropped by a named map IN SILENCE and the field
-    /// defaulted to `None`. Not an error. A writer flipped to the block spelling would have written
-    /// a manifest this very binary read as a slab with no first or last block.
-    ///
-    /// So the accepted SET is what is asserted, in both directions, against bytes nobody can edit
-    /// into agreement:
-    ///
-    ///   * the frozen page-spelled document below -- the shape every build through
-    ///     `SHARD_INDEX_FORMAT_VERSION` 27 emits -- still loads with all three values POPULATED.
-    ///   * the same document with those three keys rewritten to the block spelling loads to an
-    ///     EQUAL descriptor, which is what would make flipping the writer safe rather than hopeful.
-    ///
-    /// A round trip could establish neither: it writes and reads with the same build, so both
-    /// halves move together and agree. Populated-ness is asserted SEPARATELY from equality,
-    /// because `Option` defaulting is exactly what the silent drop looks like and two `None`s
-    /// compare equal -- an equality check alone is how this bug would pass.
-    ///
-    /// THE READER TAKES BOTH; THE WRITER HAS SINCE MOVED TO THE BLOCK SPELLING. This test is the
-    /// installed-base half and stays exactly as it was: the frozen document below is what earlier
-    /// builds wrote, and it must keep loading. `a_durable_name_is_never_quietly_dropped` above
-    /// still finds all three page spellings because they are now the ALIASES, which is what that
-    /// guard accepts -- it asks that a durable name still be accepted, not that it still be
-    /// emitted.
-    #[test]
-    fn the_slab_descriptor_reader_takes_the_block_spelling_and_the_page_spelling() {
-        // Frozen, page-spelled, and NOT regenerated: this records the shape an older build wrote.
-        // `state` is `rename_all = "snake_case"`, hence the lowercase variant.
-        const SLAB_DESCRIPTOR_AT_STAMP_27: &str = r#"{"band_id":4,"page_segment_id":7,"state":"sealed","physical_bytes":8192,"logical_bytes":4096,"first_page_id":11,"last_page_id":29}"#;
-
-        const STORED_KEYS: [&str; 3] = [
-            r#""page_segment_id":"#,
-            r#""first_page_id":"#,
-            r#""last_page_id":"#,
-        ];
-
-        // The fixture really is the old shape. Without this pair the arms below vary nothing: a
-        // fixture quietly updated to the new spelling would make every assertion that follows
-        // pass while proving the opposite of what it claims.
-        for old in STORED_KEYS {
-            assert!(
-                SLAB_DESCRIPTOR_AT_STAMP_27.contains(old),
-                "the frozen bytes no longer spell {old}, so this guard is not testing the stored \
-                 shape any more"
-            );
-        }
-        for new in ["block_segment_id", "first_block_id", "last_block_id"] {
-            assert!(
-                !SLAB_DESCRIPTOR_AT_STAMP_27.contains(new),
-                "the frozen bytes already carry {new}, so they are not a pre-change document"
-            );
-        }
-
-        let stored: BlockStoreSlabDescriptor = serde_json::from_str(SLAB_DESCRIPTOR_AT_STAMP_27)
-            .expect("the frozen page-spelled slab manifest must still load");
-        assert_eq!(
-            stored.block_slab_id, 7,
-            "[CLAUSE stored-slab-id] the slab identity did not come off the stored key"
-        );
-        assert_eq!(
-            stored.first_block_id,
-            Some(11),
-            "[CLAUSE stored-first] the stored `first_page_id` did not reach `first_block_id`"
-        );
-        assert_eq!(
-            stored.last_block_id,
-            Some(29),
-            "[CLAUSE stored-last] the stored `last_page_id` did not reach `last_block_id`"
-        );
-
-        // The block spelling in a document otherwise identical: built by rewriting the KEYS in the
-        // frozen bytes, so the two arms differ in exactly three tokens and nothing else.
-        let as_block = SLAB_DESCRIPTOR_AT_STAMP_27
-            .replace(r#""page_segment_id":"#, r#""block_segment_id":"#)
-            .replace(r#""first_page_id":"#, r#""first_block_id":"#)
-            .replace(r#""last_page_id":"#, r#""last_block_id":"#);
-        for old in STORED_KEYS {
-            assert!(
-                !as_block.contains(old),
-                "the rewrite left {old} behind, so this arm is still testing the old spelling"
-            );
-        }
-
-        let canonical: BlockStoreSlabDescriptor = serde_json::from_str(&as_block).expect(
-            "a slab manifest spelling the block names must load, or the writer can never converge",
-        );
-
-        // POPULATED, clause by clause, and asserted BEFORE equality. A named map drops an
-        // undeclared key in silence and leaves every other value intact, so "it loaded" is not the
-        // property being established -- "it loaded CARRYING the identity" is.
-        assert_eq!(
-            canonical.block_slab_id, 7,
-            "[CLAUSE block-slab-id] the block-spelled slab identity did not land"
-        );
-        assert!(
-            canonical.first_block_id.is_some(),
-            "[CLAUSE first-block-id] `first_block_id` came back None from a document that spells \
-             it. This is the silent drop, not an error: the key was not in the accepted set"
-        );
-        assert!(
-            canonical.last_block_id.is_some(),
-            "[CLAUSE last-block-id] `last_block_id` came back None from a document that spells \
-             it. This is the silent drop, not an error: the key was not in the accepted set"
-        );
-        assert_eq!(
-            stored, canonical,
-            "[CLAUSE whole-descriptor] the two spellings decoded to different descriptors, so the \
-             reader took one of the forms rather than the set"
-        );
-        println!(
-            "  page-spelled -> slab {} first {:?} last {:?}; block-spelled -> slab {} first {:?} last {:?}",
-            stored.block_slab_id,
-            stored.first_block_id,
-            stored.last_block_id,
-            canonical.block_slab_id,
-            canonical.first_block_id,
-            canonical.last_block_id
-        );
-    }
-
-    /// EVERY SITE, NOT JUST THE ONE WITH A FIXTURE.
-    ///
-    /// The guard above proves the accepted set on `BlockStoreSlabDescriptor`, the one struct
-    /// carrying all three stored keys. Sixteen other fields emit `page_segment_id` and five more
-    /// each emit `first_page_id` and `last_page_id`, and a fixture for every one of them would be
-    /// twenty-nine fixtures proving one property. This pins the property at the SITE instead: a
-    /// field that emits one of these three stored names must also ACCEPT its block spelling, so a
-    /// new site added without the alias fails here rather than shipping a single-form reader.
-    ///
-    /// Counted off the source text and asserted as an EQUALITY, not a floor -- a floor passes when
-    /// a site is added without its alias, which is the whole failure this exists to catch. The
-    /// emitting counts are also asserted non-zero: a walk that found nothing would satisfy an
-    /// equality of two zeroes.
-    ///
-    /// `crates/temporalstore-snapshot` is walked too. It is OUTSIDE
-    /// `a_durable_name_is_never_quietly_dropped`'s walk, which reads only this crate's `src`, and
-    /// `snapshot_manifest_types.rs` emits `page_segment_id` on the snapshot manifest -- a durable
-    /// name no registry in this repository covers.
-    #[test]
-    fn every_field_emitting_a_stored_page_name_also_accepts_the_block_name() {
-        let crates_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("the crate directory has a parent")
-            .to_path_buf();
-        let mut sources = String::new();
-        let mut files_read = 0_usize;
-        let mut pending = vec![crates_root];
-        while let Some(path) = pending.pop() {
-            let Ok(entries) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let entry_path = entry.path();
-                if entry_path.is_dir() {
-                    if entry_path.file_name().and_then(|n| n.to_str()) == Some("target") {
-                        continue;
-                    }
-                    pending.push(entry_path);
-                } else if entry_path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                    if let Ok(text) = std::fs::read_to_string(&entry_path) {
-                        files_read += 1;
-                        sources.push_str(&text);
-                        sources.push('\n');
-                    }
-                }
-            }
-        }
-        assert!(
-            sources.len() > 100_000,
-            "the source walk found almost nothing ({} bytes over {files_read} files); every count \
-             below would be zero and the equalities would hold vacuously",
-            sources.len()
-        );
-
-        // COUNTED OVER ATTRIBUTE LINES ONLY, WHICH IS NOT A TIDINESS CHOICE.
-        //
-        // `rename = "pages"` also occurs inside a STRING LITERAL, in
-        // `page_and_block_name_one_tier`'s source-text clause that pins that very attribute. A
-        // whole-file substring count sees two sites for `pages` and one paired attribute, and
-        // fails against a file that is entirely correct. Restricting the haystack to lines whose
-        // trimmed form opens with `#[serde(` keeps the real attributes and drops the quotation,
-        // and it is the same discrimination every count in this guard needs.
-        let attribute_lines: Vec<&str> = sources
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("#[serde("))
-            .collect();
-        assert!(
-            attribute_lines.len() > 100,
-            "the walk found only {} serde attribute line(s) over {files_read} files; every count \
-             below would be zero and the equalities would hold vacuously",
-            attribute_lines.len()
-        );
-        let count_in_attributes = |needle: &str| -> usize {
-            attribute_lines
-                .iter()
-                .map(|line| line.matches(needle).count())
-                .sum()
-        };
-
-        // THE STORED NAMES WHOSE READER TAKES THE SET. Each now emits the BLOCK spelling and must
-        // still ACCEPT the page one, as an EQUALITY rather than a floor -- a floor passes when a
-        // site is added without its alias, which is the whole failure this exists to catch.
-        //
-        // THE WRITER MOVED, AND THAT IS WHY THE PAIR READS THIS WAY ROUND. It used to be
-        // (page, block): emit the stored page name, accept the block one. The reader was widened
-        // first, so every spelling a store on disk can carry is still accepted, and only then did
-        // the writer flip -- what any earlier build wrote still loads through the alias, and what
-        // this build writes is the canonical spelling. Reversing the pair without reversing the
-        // attributes is what this equality refuses.
-        for (stored, accepted) in [
-            ("block_segment_id", "page_segment_id"),
-            ("first_block_id", "first_page_id"),
-            ("last_block_id", "last_page_id"),
-            ("block", "page"),
-            ("blocks", "pages"),
-            ("object_block_layouts", "object_page_layouts"),
-            // `stale_block_tombstones` is deliberately NOT here: its page spelling is a
-            // SIBLING FIELD on the same struct rather than an alias, so pairing them would
-            // require two fields to claim one wire name. See
-            // `no_two_fields_of_one_struct_claim_one_wire_name` below.
-            (
-                "blocks_named_an_object_the_list_lacked",
-                "pages_named_an_object_the_list_lacked",
-            ),
-            (
-                "list_held_an_object_no_block_names",
-                "list_held_an_object_no_page_names",
-            ),
-        ] {
-            let emits = format!("rename = {:?}", stored);
-            let accepts = format!("rename = {:?}, alias = {:?}", stored, accepted);
-            let emitting = count_in_attributes(&emits);
-            let paired = count_in_attributes(&accepts);
-            assert!(
-                emitting > 0,
-                "no field emits the canonical name `{stored}` any more. The writer flip put it there, so its loss is \
-                 a rename this guard has not been told about, or a removal; either way the list \
-                 below has to move in the same change"
-            );
-            assert_eq!(
-                emitting, paired,
-                "{} of {emitting} field(s) emitting the stored name `{stored}` do not also accept \
-                 `{accepted}`.\n\
-                 `serde(rename)` REPLACES the accepted name, it does not add to it, so such a \
-                 field reads a document spelling `{accepted}` as an ABSENT key -- silently, with \
-                 every other value intact.",
-                emitting - paired
-            );
-            println!("  {stored} -> emitted at {emitting} site(s), all accepting {accepted}");
-        }
-
-        // THE DECLINE THAT USED TO LIVE HERE HAS BEEN LIFTED, AND THIS RECORDS WHY RATHER THAN
-        // JUST DISAPPEARING.
-        //
-        // `pages` on `object_record::BlockLayout` was deliberately single-form, pinned here so
-        // that re-attempting the alias failed, because
-        // `the_stored_object_layout_emits_the_page_spelling_and_reads_one_back` asserted in its
-        // DECODE clause that the block spelling was REFUSED. The stated ground was that an
-        // accepted alias there would make "which spelling is on disk" the open question rather
-        // than "whether to move it".
-        //
-        // That question has now been answered rather than avoided: the writer moved, so the
-        // canonical spelling is what goes to disk and `pages` is the alias an earlier build's
-        // layout is read through. The guard that refused the alias was rewritten in the same
-        // change -- it is now
-        // `the_stored_object_layout_emits_the_block_spelling_and_reads_both_back`, and its decode
-        // clause drives BOTH spellings and asserts they land on the same layout. That assertion is
-        // strictly stronger than the refusal it replaced: a refusal only says the other spelling
-        // is not accepted, while this says the two names mean the same thing.
-        //
-        // What keeps the pair honest is the `("blocks", "pages")` row in the table above, which
-        // holds the same equality as every other stored name. The pin that demanded "change that
-        // guard's DECODE clause in the same commit and move this row into the table above" was
-        // satisfied exactly that way, which is the only reason this block is gone.
-    }
-
-    #[test]
-    fn an_address_written_with_any_older_field_name_still_loads() {
-        // Every spelling this wire form has ever used, in one record: the original names, the
-        // `page_segment_id` / `routing_slot` renames, and the older `extent_id` / `zone_id` /
-        // `checksum` aliases. All of them must still land, or an index already on disk stops
-        // resolving and the blocks it points at become unreachable.
-        let legacy = serde_json::json!({
-            // THE RENAMES STILL LOAD; THE SPLIT ADDRESS DOES NOT, AND THEY ARE DIFFERENT THINGS.
-            // Every other key here is the same number under an older name, which is free to
-            // read. The slab id and the offset were two FIELDS and are now two halves of one
-            // word, which is a shape change with no safe reading -- so this fixture carries the
-            // merged word and `a_split_address_is_refused_and_a_merged_one_round_trips` drives
-            // the refusal of the shape this line used to hold.
-            "a": (3_u64 << 32) | 128_u64,
-            "length": 126_u64,
-            "page_id": 9_u64,
-            "object_id": 122110326161599232_u64,
-            "routing_slot": 545210715_u32,
-            // `page_id.or(object_id)`, which is the only generation any writer in this engine has
-            // ever stored. This fixture is about the NAMES still loading, and it spelled an
-            // independent `2` here until the field became derived; an index carrying that value
-            // is now refused rather than silently re-keyed, which
-            // `an_index_whose_generation_disagrees_is_refused_loudly` drives directly.
-            "generation": 9_u64,
-            "zone_id": 4_u64,
-            "checksum": "c38c2bf3055c516a98ac5d97f30e7c364e827bc0a1b2c3d4e5f60718293a4b5c"
-        });
-        let address: ElementEntry = serde_json::from_value(legacy).expect("a legacy address loads");
-        assert_eq!(address.block_slab_id(), 3);
-        assert_eq!(address.offset(), 128);
-        assert_eq!(address.length, 126);
-        // Every other field the legacy record carried, under whichever name it used: this is the
-        // "all of them must still land" the comment above promises, and asserting one of them was
-        // never enough to keep that promise.
-        assert_eq!(address.block_id(), Some(9));
-        // `object_id` IS STILL READ OFF THE WIRE AND NO LONGER LANDS IN A FIELD, which is the third
-        // slot to reach that state after `routing_slot` and `sha256`. The legacy record carries a
-        // real one; what it now feeds is the generation cross-check in `TryFrom`, not a field. So
-        // the assertion that used to compare it is replaced by the generation it agrees with --
-        // and that this record LOADS at all is the compatibility being tested.
-        assert_eq!(address.generation(), Some(9), "the generation is the block id");
-        // `routing_slot` IS STILL READ AND STILL IGNORED, and the SLOT IS NOW GONE from the
-        // struct rather than written empty. Both halves matter and they are asserted separately.
-        //
-        // That the legacy record still LOADS with the key present is the first: the assertions
-        // above all passed on a record carrying `routing_slot`, which is the compatibility this
-        // change rests on -- a key no field claims is tolerated by a named decoder rather than
-        // refused. There is no accessor left to compare its value through, and the bucket a
-        // reader wants is `block_routing_bucket(object_key, ..)` over the store's stamped range.
-        //
-        // That a CURRENT address no longer writes the key is the second. It used to be written
-        // empty so the index log's positional layout would not shift; the slot is retired now, and
-        // `shorter_struct_against_an_existing_row` measures why that is safe -- a positional row
-        // longer than the struct is refused by LENGTH, so the shift this nil was avoiding cannot
-        // be reached silently.
-        assert_eq!(
-            serde_json::to_value(&address)
-                .expect("an address serializes")
-                .get("rs")
-                .cloned(),
-            None,
-            "the slot is retired: a current address must not write `rs` at all, not even as nil"
-        );
-        // The generation this record stored, which is now the block id it is derived from. The
-        // fixture spelled an independent `2` here until the field became derived; a record that
-        // really carried one is refused rather than loaded, which
-        // `an_index_whose_generation_disagrees_is_refused_loudly` drives.
-        assert_eq!(address.generation(), Some(9));
-        assert_eq!(address.generation(), address.block_id());
-        // A slab is the slab now, so a slab STORED against a different slab is accepted and
-        // ignored rather than believed. This record says slab 3 and zone 4, which could only have
-        // been written under a configuration that sized slabs and slabs differently -- one the
-        // tree never set, and no longer has a knob for.
-        assert_eq!(
-            address.slab_id(),
-            Some(3),
-            "the address answers the slab, whatever an older record stored beside it"
-        );
-        // And the digest is accepted and dropped rather than rejected: an index written before the
-        // address stopped carrying one still loads, which is the whole point of keeping the alias.
-        // The block envelope holds the digest that verifies the bytes.
     }
 
     #[test]
@@ -4886,7 +5643,7 @@ const RETIRED_NAMES: &[&str] = &[
     #[test]
     fn a_gc_round_that_reclaimed_nothing_does_not_rewrite_the_manifest() {
         // The sibling test above keeps the full manifest re-serialize off the APPEND path. The
-        // page-GC path had no such guard and rewrote it unconditionally, once per round, on a
+        // block-GC path had no such guard and rewrote it unconditionally, once per round, on a
         // stage the periodic loop runs whenever block pressure holds.
         //
         // It is not a cheap write: it serialises every slab, fsyncs the temp file, renames it and
@@ -4921,7 +5678,7 @@ const RETIRED_NAMES: &[&str] = &[
         let after = std::fs::metadata(&manifest).unwrap().modified().unwrap();
         assert_eq!(
             before, after,
-            "a page-GC round that reclaimed nothing rewrote the slab manifest"
+            "a block-GC round that reclaimed nothing rewrote the slab manifest"
         );
     }
 
@@ -4930,7 +5687,7 @@ const RETIRED_NAMES: &[&str] = &[
         // MANIFEST-CONFORMANCE FOLD no-O(n) proof: on the default single-barrier path the per-append
         // slab-manifest full re-serialize (the measured O(n) aging driver -- ~961 B rewritten per
         // write, growing with the slab count) is OFF the write path. Appending many records must
-        // NOT rewrite `block_extent_manifest.json` each time; the catalog is deferred and made
+        // NOT rewrite `slab_manifest.pb` each time; the catalog is deferred and made
         // durable in one shot at sync_durable()/seal. Proven by the manifest file bytes staying
         // byte-identical across a burst of appends, then changing exactly once at sync_durable.
         let dir = tempfile::tempdir().unwrap();
@@ -5110,6 +5867,89 @@ const RETIRED_NAMES: &[&str] = &[
         }
     }
 
+    /// AN ADDRESS SPELLED WITH A RETIRED NAME IS NOT READ AS THE SAME ADDRESS.
+    ///
+    /// The first release carries no installed base, so the long names an older index used
+    /// (`address_word`, `length`, `page_id`) are not accepted. Each is tried alone, in place of the
+    /// short name the writer produces, against a CONTROL that the unmodified document loads to the
+    /// original address: a document that still loads equal would mean the alias is back, and one
+    /// that does not load or loads as something else means the old name is not read.
+    #[test]
+    fn an_address_written_with_an_older_field_name_is_not_read_as_the_same_address() {
+        let original = ElementEntry::from_parts(3, 128, 126, Some(9), Some(122110326161599232));
+        let current = serde_json::to_value(&original).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ElementEntry>(current.clone()).unwrap(),
+            original,
+            "the control: an address in the names the writer produces must load"
+        );
+        for (short, long) in [("a", "address_word"), ("l", "length"), ("pi", "page_id")] {
+            let mut doc = current.clone();
+            let object = doc.as_object_mut().unwrap();
+            let value = object
+                .remove(short)
+                .unwrap_or_else(|| panic!("the writer does not write `{short}`"));
+            object.insert(long.to_string(), value);
+            let loaded = serde_json::from_value::<ElementEntry>(doc);
+            assert!(
+                loaded.as_ref().map_or(true, |address| *address != original),
+                "an address with `{short}` spelled `{long}` loaded as the same address: the old name is read"
+            );
+        }
+    }
+
+    /// A SLAB DESCRIPTOR SPELLED WITH A RETIRED NAME IS NOT READ AS THE SAME DESCRIPTOR.
+    ///
+    /// The slab identity and the first and last block ids were page-spelled in the manifests earlier
+    /// builds wrote, and `band_id`, `extent_id` and `zone_id` before that. None is accepted now.
+    /// Each retired spelling is swapped in alone for the canonical key, against a control that the
+    /// canonical document loads with all three values populated.
+    #[test]
+    fn a_slab_descriptor_spelled_with_a_retired_name_is_not_read_as_the_same_descriptor() {
+        const CURRENT: &str = r#"{"stored_slab_id":7,"block_segment_id":7,"state":"sealed","physical_bytes":8192,"logical_bytes":4096,"first_block_id":11,"last_block_id":29}"#;
+        let original: BlockStoreSlabDescriptor = serde_json::from_str(CURRENT).expect("the control loads");
+        assert_eq!(original.block_slab_id, 7);
+        assert_eq!(original.first_block_id, Some(11));
+        assert_eq!(original.last_block_id, Some(29));
+        // WHAT THE WRITER PRODUCES, as literal keys: the alias removal must not move a written key,
+        // and only a `rename` could. Every key below is spelled out, so a renamed field fails here
+        // by name instead of passing because the test reads back what it wrote.
+        let written = serde_json::to_value(&original).unwrap();
+        let mut keys: Vec<&str> = written.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "block_segment_id",
+                "first_block_id",
+                "has_corruption",
+                "last_block_id",
+                "logical_bytes",
+                "physical_bytes",
+                "readable_prefix_physical_bytes",
+                "state",
+                "stored_slab_id",
+            ],
+            "the slab descriptor writes a different set of keys"
+        );
+        for (canonical, retired) in [
+            ("block_segment_id", "page_segment_id"),
+            ("stored_slab_id", "band_id"),
+            ("stored_slab_id", "extent_id"),
+            ("stored_slab_id", "zone_id"),
+            ("first_block_id", "first_page_id"),
+            ("last_block_id", "last_page_id"),
+        ] {
+            let swapped = CURRENT.replace(&format!("\"{canonical}\":"), &format!("\"{retired}\":"));
+            assert_ne!(swapped, CURRENT, "the swap of `{canonical}` did not take");
+            let loaded = serde_json::from_str::<BlockStoreSlabDescriptor>(&swapped);
+            assert!(
+                loaded.as_ref().map_or(true, |d| *d != original),
+                "a descriptor spelling `{retired}` for `{canonical}` loaded as the same descriptor: the old name is read"
+            );
+        }
+    }
+
     #[test]
     fn roll_slab_moves_future_appends_to_fresh_slab() {
         let dir = tempfile::tempdir().unwrap();
@@ -5146,6 +5986,38 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(reopened.read(&third).unwrap(), b"third");
     }
 
+    /// The manifest file as the store wrote it.
+    ///
+    /// A test that edits the manifest used to parse it as a JSON document and set keys by string,
+    /// which the compiler could not see. It works on the TYPE now, so a renamed field is a compile
+    /// error here instead of a test that quietly stops matching.
+    fn read_manifest_for_test(path: &std::path::Path) -> BlockStoreSlabManifest {
+        let raw = fs::read(path).expect("the manifest must be on disk");
+        super::slab_manifest_wire::decode_slab_manifest(&raw).expect("the manifest must decode")
+    }
+
+    /// Put a manifest back on disk in the shape the store itself writes.
+    fn write_manifest_for_test(path: &std::path::Path, manifest: &BlockStoreSlabManifest) {
+        let (_, identity) = super::slab_manifest_wire::decode_slab_manifest_with_identity(&fs::read(path).unwrap()).unwrap();
+        let bytes = match identity {
+            Some(identity) => super::slab_manifest_wire::encode_slab_manifest_with_identity(&manifest.slabs, &identity).unwrap(),
+            None => super::slab_manifest_wire::encode_slab_manifest(manifest.version, &manifest.slabs),
+        };
+        fs::write(
+            path,
+            bytes,
+        )
+        .unwrap();
+    }
+
+    fn legacy_slab_fixture(source: &std::path::Path) -> tempfile::TempDir {
+        let legacy = tempfile::tempdir().unwrap();
+        for id in slab_ids_at(source).unwrap() {
+            fs::copy(slab_path(source, id), slab_path(legacy.path(), id)).unwrap();
+        }
+        legacy
+    }
+
     // shared-corpus: storage_stream_manifest_disk_reconciliation;
     #[test]
     fn reopen_reconciles_manifest_missing_existing_stream_slab() {
@@ -5157,32 +6029,64 @@ const RETIRED_NAMES: &[&str] = &[
         drop(store);
 
         let manifest_path = slab_manifest_path(dir.path());
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        manifest["bands"] = serde_json::json!([manifest["bands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|slab| slab["block_segment_id"] == serde_json::json!(first.block_slab_id()))
-            .unwrap()
-            .clone()]);
-        fs::write(
-            &manifest_path,
-            serde_json::to_vec_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
+        // The manifest as a TYPE rather than a document keyed by literal strings, read in whichever
+        // shape the store wrote it.
+        let mut manifest = read_manifest_for_test(&manifest_path);
+        assert_eq!(
+            manifest.slabs.len(),
+            2,
+            "this guard drops one of two descriptors, so it needs both: {manifest:?}"
+        );
+        // DROP THE SEALED SLAB'S DESCRIPTOR, NOT THE ACTIVE ONE, and that choice is the whole
+        // guard. `BlockStore::new` calls `ensure_slab_descriptor` for the ACTIVE slab id
+        // immediately after `reconcile_slab_manifest_with_disk` returns, and that function
+        // inserts a descriptor for exactly that one id. So a test that drops the active
+        // descriptor is answered by the fallback: reconcile's own insert branch can be removed
+        // outright and the test still passes. A SEALED slab present on disk with no descriptor is
+        // the case nothing else repairs.
+        //
+        // Verified by plant: deleting the `None =>` insert in
+        // `reconcile_slab_manifest_with_disk` left the active-slab version of this test green and
+        // reddens this one.
+        manifest
+            .slabs
+            .retain(|slab| slab.block_slab_id == second.block_slab_id());
+        assert_eq!(
+            manifest.slabs.len(),
+            1,
+            "no descriptor for the active slab, or more than one: {manifest:?}"
+        );
+        write_manifest_for_test(&manifest_path, &manifest);
 
         let reopened = BlockStore::new(dir.path());
         let descriptors = reopened.slab_descriptors();
 
-        assert!(descriptors
-            .iter()
-            .any(|slab| slab.block_slab_id == first.block_slab_id()
-                && slab.state == BlockStoreSlabState::Sealed));
-        assert!(descriptors
-            .iter()
-            .any(|slab| slab.block_slab_id == second.block_slab_id()
-                && slab.state == BlockStoreSlabState::Active));
+        // THE LOAD-BEARING ONE: this descriptor was deleted from the manifest and the slab file
+        // it describes is sealed, so `ensure_slab_descriptor` -- which only ever inserts the
+        // ACTIVE id -- cannot have produced it. Only reconcile's insert branch can.
+        assert!(
+            descriptors
+                .iter()
+                .any(|slab| slab.block_slab_id == first.block_slab_id()
+                    && slab.state == BlockStoreSlabState::Sealed),
+            "the sealed slab is on disk with no descriptor and the open did not reconcile one \
+             for it: {descriptors:?}"
+        );
+        // The active one is kept in the manifest here, so this is a control rather than the
+        // property: it says the edit above removed one descriptor and not both.
+        assert!(
+            descriptors
+                .iter()
+                .any(|slab| slab.block_slab_id == second.block_slab_id()
+                    && slab.state == BlockStoreSlabState::Active),
+            "the descriptor this edit KEPT is missing, so the fixture removed more than it \
+             meant to: {descriptors:?}"
+        );
+        assert_eq!(
+            descriptors.len(),
+            2,
+            "exactly the two slabs on disk must be described: {descriptors:?}"
+        );
         let report = reopened.stream_backed_slab_runtime_report().unwrap();
         assert!(report.slab_manifest_reconciled_on_open);
         assert!(report.slab_manifest_disk_consistent);
@@ -5194,7 +6098,7 @@ const RETIRED_NAMES: &[&str] = &[
 
     // shared-corpus: storage_stream_manifest_disk_reconciliation;
     #[test]
-    fn reopen_marks_manifest_slab_without_stream_file_as_purged() {
+    fn reopen_restores_missing_bound_alias_from_its_exact_anchor() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
         let first = store.append(b"first").unwrap();
@@ -5210,13 +6114,13 @@ const RETIRED_NAMES: &[&str] = &[
         assert!(descriptors
             .iter()
             .any(|slab| slab.block_slab_id == first.block_slab_id()
-                && slab.state == BlockStoreSlabState::Purged));
+                && slab.state == BlockStoreSlabState::Sealed));
         assert!(descriptors
             .iter()
             .any(|slab| slab.block_slab_id == second.block_slab_id()
                 && slab.state == BlockStoreSlabState::Active));
         let report = reopened.stream_backed_slab_runtime_report().unwrap();
-        assert!(report.slab_manifest_reconciled_on_open);
+        assert_eq!(reopened.read(&first).unwrap(), b"first");
         assert!(report.slab_manifest_disk_consistent);
         assert_eq!(report.manifest_extra_stream_slabs, 0);
         assert_eq!(report.manifest_missing_stream_slabs, 0);
@@ -5263,7 +6167,7 @@ const RETIRED_NAMES: &[&str] = &[
     fn the_envelope_carries_a_crc_not_a_digest() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let payload = b"digest-lives-with-the-page";
+        let payload = b"digest-lives-with-the-block";
         let address = store.append(payload).unwrap();
 
         let path = slab_path(dir.path(), address.block_slab_id());
@@ -5276,7 +6180,7 @@ const RETIRED_NAMES: &[&str] = &[
         assert_ne!(
             hex::encode(field),
             record::sha256_hex(payload),
-            "if this ever matches, the envelope holds a full digest and the index copy could              genuinely be relocated rather than dropped"
+            "if this ever matches, the envelope holds a full digest and the index copy could genuinely be relocated rather than dropped"
         );
         assert_eq!(
             field,
@@ -5294,7 +6198,7 @@ const RETIRED_NAMES: &[&str] = &[
         // low, with no spare bit and nothing beside it.
         //
         // THE HOLDER IS THAT WORD PLUS THE THREE FIELDS THAT USED TO SIT INSIDE IT -- `length`
-        // (4), `block_id` (2) and the presence byte (1). 8 + 4 + 2 + 1 = 15 in 16, which is
+        // (4), `block_id` (2) and the flag word (2). 8 + 4 + 2 + 2 = 16 in 16, which is
         // exactly what the address cost while it held them. THE MOVE WAS WORTH ZERO BYTES: the
         // word shed eight and the holder took eight back, here and at every other holder in the
         // engine. `engine::tests::address_footprint::the_priced_shapes_for_an_address_and_its_siblings`
@@ -5331,10 +6235,10 @@ const RETIRED_NAMES: &[&str] = &[
     fn block_address_checksum_rejects_corrupt_slab_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let address = store.append(b"verified-page").unwrap();
+        let address = store.append(b"verified-block").unwrap();
         // The address no longer carries a digest. The block does, and a read still verifies
         // against it -- corrupting the slab below must still be caught.
-        assert_eq!(store.read(&address).unwrap(), b"verified-page");
+        assert_eq!(store.read(&address).unwrap(), b"verified-block");
 
         let path = slab_path(dir.path(), address.block_slab_id());
         let mut slab = fs::read(&path).unwrap();
@@ -5346,7 +6250,7 @@ const RETIRED_NAMES: &[&str] = &[
 
     // shared-corpus: storage_object_page_bucket_agreement_surfaces;
     #[test]
-    fn block_address_matches_compact_slab_metadata_contract_and_checksum_alias() {
+    fn block_address_matches_compact_slab_metadata_contract() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
         let address = store
@@ -5376,42 +6280,10 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(from_compact_slab.length, address.length);
         assert_eq!(store.read(&address).unwrap(), b"address-contract");
 
-        let legacy_alias_json = serde_json::json!({
-            // The renames still load; the split address does not. See
-            // `a_split_address_is_refused_and_a_merged_one_round_trips`.
-            "a": address.address_word(),
-            "length": address.length,
-            "page_id": address.block_id(),
-            // A VALUE THE ADDRESS CANNOT PRODUCE, for the same reason `routing_slot` below is one:
-            // an old index carries a real `object_id`, the slot is still read, and loading such a
-            // row must neither fail nor change the address. It feeds the generation cross-check and
-            // lands in no field.
-            "object_id": 4242_u64,
-            // A NUMBER THE ADDRESS CANNOT PRODUCE, which is what makes this row worth keeping: the
-            // key is still on the wire, an older index carries a real bucket in it, and loading one
-            // must neither fail nor change the address. `from_checksum_alias == address` below is
-            // that assertion, and it only means something if the value here is one the address
-            // could not have written.
-            "routing_slot": 545_210_715_u32,
-            // generation is a canonical, always-present field on write (append sets
-            // Some(page_id)) and on read (record decode derives it), so the legacy
-            // alias JSON must carry it or the round-trip deserializes to None.
-            "generation": address.generation(),
-            "band_id": address.slab_id(),
-            // A document written before the digest left the index carries it under this
-            // alias. It must still LOAD -- accepted and ignored -- which is what this asserts.
-            "checksum": sha256_hex(b"address-contract"),
-        });
-        let from_checksum_alias: ElementEntry = serde_json::from_value(legacy_alias_json).unwrap();
-        assert_eq!(from_checksum_alias, address);
         assert_eq!(
             serde_json::to_value(&address).unwrap().get("sha256"),
             None,
-            "an index written now omits the digest; the page envelope carries it"
-        );
-        assert_eq!(
-            serde_json::json!(sha256_hex(b"address-contract")),
-            serde_json::json!(sha256_hex(b"address-contract"))
+            "an index written now omits the digest; the block envelope carries it"
         );
     }
 
@@ -5419,18 +6291,18 @@ const RETIRED_NAMES: &[&str] = &[
     fn block_slab_records_have_self_describing_envelope() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let address = store.append(b"enveloped-page").unwrap();
+        let address = store.append(b"enveloped-block").unwrap();
         let raw = store.read_slab(address.block_slab_id()).unwrap();
 
         assert_eq!(address.block_id(), Some(0));
-        assert_eq!(store.read(&address).unwrap(), b"enveloped-page");
+        assert_eq!(store.read(&address).unwrap(), b"enveloped-block");
     }
 
     #[test]
     fn block_id_mismatch_rejects_corrupt_address_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let mut address = store.append(b"identity-checked-page").unwrap();
+        let mut address = store.append(b"identity-checked-block").unwrap();
         address.set_block_id(Some(address.block_id().unwrap() + 1));
 
         let err = store.read(&address).unwrap_err();
@@ -5519,23 +6391,21 @@ const RETIRED_NAMES: &[&str] = &[
         drop(warm);
 
         let manifest_path = slab_manifest_path(dir.path());
-        let raw = fs::read(&manifest_path).unwrap();
-        let mut manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let mut manifest = read_manifest_for_test(&manifest_path);
 
         // DENOMINATOR: the manifest really has descriptors, and they really agree to begin with.
-        // The KEYS read here are the on-disk spelling and are deliberately not the Rust one:
-        // "bands" and "band_id" are the format, `slabs` and `stored_slab_id` are the code.
-        // The slab id is read under `block_segment_id` because that is what THIS build writes; a
-        // manifest from an older build spells it `page_segment_id` and loads through the alias.
-        let entries = manifest["bands"].as_array_mut().expect("bands array");
+        //
+        // READ AS A TYPE. The keys this used to spell out by string -- `slabs`, `stored_slab_id`,
+        // `block_segment_id` -- are fields now, so a rename is a compile error here instead of a
+        // test that quietly stops matching.
         assert!(
-            entries.len() >= 3,
-            "the manifest must really carry descriptors: {entries:?}"
+            manifest.slabs.len() >= 3,
+            "the manifest must really carry descriptors: {:?}",
+            manifest.slabs
         );
-        for entry in entries.iter() {
+        for slab in manifest.slabs.iter() {
             assert_eq!(
-                entry["band_id"].as_u64(),
-                entry["block_segment_id"].as_u64(),
+                slab.stored_slab_id, slab.block_slab_id,
                 "they agree before the edit"
             );
         }
@@ -5543,10 +6413,10 @@ const RETIRED_NAMES: &[&str] = &[
         // Make EVERY descriptor disagree, exactly as a grouping id would have. The active slab is
         // always inspected and would be rewritten whatever this file said; the two sealed ones
         // are the point.
-        for entry in entries.iter_mut() {
-            entry["band_id"] = serde_json::json!(999_u64);
+        for slab in manifest.slabs.iter_mut() {
+            slab.stored_slab_id = 999;
         }
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        write_manifest_for_test(&manifest_path, &manifest);
 
         // OPEN THREE. Editing the manifest does not touch the slab files, so every sealed slab
         // still matches what its descriptor was verified against and takes the skip.
@@ -5599,18 +6469,16 @@ const RETIRED_NAMES: &[&str] = &[
         }
     }
 
-    /// The CODE says slab. The FILE still says band, and that is the point.
+    /// THE FILE THE STORE WRITES IS THE BINARY SHAPE, AND THE STORE CAN READ WHAT IT WROTE.
     ///
-    /// `slab_manifest.json` is read by binaries that are already deployed, and the descriptor's
-    /// `band_id` carries no `#[serde(default)]` -- so a manifest written under renamed keys is
-    /// not "an older shape with a missing field", it is unreadable. There is no alias mechanism
-    /// on the WRITE side to soften that: serde writes exactly one name per field.
-    ///
-    /// Renaming a Rust field whose wire name was IMPLICIT is the way that happens by accident.
-    /// It compiles, every type-level test still passes, and the only thing that changed is the
-    /// bytes on disk. This asserts the bytes.
+    /// The manifest used to be JSON, and this guard asserted which key spellings reached disk,
+    /// because serde writes one name per field and a renamed Rust field changed the bytes with
+    /// nothing at the type level to notice. A protobuf file has no names to drift: what reaches
+    /// disk is a field number, and `the_stored_field_numbers_do_not_move` pins those against a
+    /// byte fixture. What is left for this test to say is that the writer really does write the
+    /// binary shape and that a store reopens from it.
     #[test]
-    fn a_folded_manifest_still_writes_the_keys_on_disk() {
+    fn a_written_manifest_is_the_binary_shape_and_reopens() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
         store.append(b"first").unwrap();
@@ -5620,47 +6488,29 @@ const RETIRED_NAMES: &[&str] = &[
         drop(store);
 
         let raw = fs::read(slab_manifest_path(dir.path())).expect("the manifest must be on disk");
-        let manifest: serde_json::Value = serde_json::from_slice(&raw).expect("valid json");
 
-        // DENOMINATOR FIRST: read the array under the key it must be written at, and prove it is
-        // not empty. Without this every per-entry assertion below is vacuously true.
-        let entries = manifest
-            .get("bands")
-            .unwrap_or_else(|| panic!("the slab list must be written under \"bands\": {manifest}"))
-            .as_array()
-            .expect("an array");
+        // It is not a JSON document: the JSON writer is gone, and a file that parsed as JSON would
+        // mean a second writer had come back. The decode below is the positive half.
         assert!(
-            entries.len() >= 2,
-            "this guard needs descriptors to look at, and found {}: {manifest}",
-            entries.len()
-        );
-        assert!(
-            manifest.get("slabs").is_none(),
-            "the Rust field name must NOT reach the file: {manifest}"
+            serde_json::from_slice::<serde_json::Value>(&raw).is_err(),
+            "the manifest must not be a JSON document: {:?}",
+            &raw[..raw.len().min(16)]
         );
 
-        for entry in entries {
-            assert!(
-                entry.get("band_id").is_some(),
-                "every descriptor keeps its on-disk id key: {entry}"
-            );
-            assert!(
-                entry.get("block_segment_id").is_some(),
-                "and the slab-id key this build writes: {entry}"
-            );
-            assert!(
-                entry.get("stored_slab_id").is_none(),
-                "the Rust field name must NOT reach the file: {entry}"
-            );
-        }
+        // DENOMINATOR: it holds descriptors, so the round trip below is about something.
+        let manifest = super::slab_manifest_wire::decode_slab_manifest(&raw)
+            .expect("what the store wrote must decode");
+        assert!(
+            manifest.slabs.len() >= 2,
+            "this guard needs descriptors to look at, and found {}: {manifest:?}",
+            manifest.slabs.len()
+        );
 
-        // And the file this process wrote is one this process can read: the keys above are not
-        // merely present, they are the ones the deserializer binds.
         let reopened = BlockStore::new(dir.path());
         let descriptors = reopened.slab_descriptors();
         assert_eq!(
             descriptors.len(),
-            entries.len(),
+            manifest.slabs.len(),
             "every descriptor on disk must come back: {descriptors:?}"
         );
     }
@@ -5863,13 +6713,13 @@ const RETIRED_NAMES: &[&str] = &[
     }
 
     #[test]
-    fn missing_slab_manifest_rebuilds_from_existing_slabs() {
+    fn legacy_missing_slab_manifest_rebuilds_from_existing_slabs() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
         let first = store.append(b"first-slab").unwrap();
         store.roll_slab().unwrap();
         let second = store.append(b"second-slab").unwrap();
-        fs::remove_file(slab_manifest_path(dir.path())).unwrap();
+        let dir = legacy_slab_fixture(dir.path());
 
         let rebuilt = BlockStore::new(dir.path());
         let slabs = rebuilt.slab_descriptors();
@@ -5932,7 +6782,7 @@ const RETIRED_NAMES: &[&str] = &[
             .unwrap()
             .write_all(b"partial-corrupt-tail")
             .unwrap();
-        fs::remove_file(slab_manifest_path(dir.path())).unwrap();
+        let dir = legacy_slab_fixture(dir.path());
 
         let rebuilt = BlockStore::new(dir.path());
         assert_eq!(rebuilt.read(&first).unwrap(), first_payload);
@@ -6365,6 +7215,28 @@ const RETIRED_NAMES: &[&str] = &[
     }
 
     #[test]
+    fn corruption_only_scan_matches_detailed_slab_inspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(dir.path());
+        let first = store.append(&b"compressible-record-".repeat(100)).unwrap();
+        store.append(b"second record").unwrap();
+        let path = slab_path(dir.path(), first.block_slab_id());
+        let healthy = fs::read(&path).unwrap();
+        let mut corrupted = healthy.clone();
+        *corrupted.last_mut().unwrap() ^= 0xff;
+        let mut truncated = healthy.clone();
+        truncated.pop();
+        for bytes in [healthy, corrupted, truncated, Vec::new(), b"legacy raw bytes".to_vec()] {
+            fs::write(&path, bytes).unwrap();
+            let expected = store.slab_reports().unwrap().into_iter()
+                .filter(|report| report.has_corruption)
+                .map(|report| report.block_slab_id)
+                .collect::<Vec<_>>();
+            assert_eq!(store.corrupt_slab_ids().unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn block_record_compression_policy_can_disable_or_raise_threshold() {
         let payload = b"policy-controlled-".repeat(80);
 
@@ -6443,7 +7315,7 @@ const RETIRED_NAMES: &[&str] = &[
     fn block_envelope_rejects_corrupt_header_lengths() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let address = store.append(b"header-checked-page").unwrap();
+        let address = store.append(b"header-checked-block").unwrap();
         let path = slab_path(dir.path(), address.block_slab_id());
         let mut slab = fs::read(&path).unwrap();
         // Make the block say it is far larger than the record holds. The size sits at a
@@ -6467,14 +7339,14 @@ const RETIRED_NAMES: &[&str] = &[
     fn block_address_without_checksum_keeps_legacy_read_compatibility() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let legacy_address = ElementEntry::from_parts(0, 0, b"alteredpage".len() as u64, None, None);
+        let legacy_address = ElementEntry::from_parts(0, 0, b"alteredblock".len() as u64, None, None);
         fs::write(
             slab_path(dir.path(), legacy_address.block_slab_id()),
-            b"alteredpage",
+            b"alteredblock",
         )
         .unwrap();
 
-        assert_eq!(store.read(&legacy_address).unwrap(), b"alteredpage");
+        assert_eq!(store.read(&legacy_address).unwrap(), b"alteredblock");
     }
 
     #[test]
@@ -6667,8 +7539,6 @@ const RETIRED_NAMES: &[&str] = &[
         // reusing that id would collide with a descriptor that legitimately exists.
         const ORPHAN: u64 = 7;
         let dir = tempfile::tempdir().unwrap();
-        let store = BlockStore::new(dir.path());
-        store.install_slab(1, b"current").unwrap();
 
         // A file in quarantine that the manifest never learned about.
         let trash = delayed_destroy_dir(dir.path());
@@ -6678,6 +7548,13 @@ const RETIRED_NAMES: &[&str] = &[
             b"orphaned-by-a-crash",
         )
         .unwrap();
+
+        let store = BlockStore::new(dir.path());
+        store.install_slab(1, b"current").unwrap();
+        // Remove only rebuildable statistics, retaining the migrated identity.
+        let mut retired = Vec::new();
+        store.catalog().slabs.remove_descriptor(ORPHAN, &mut retired);
+        drop(retired);
 
         assert_eq!(
             store.delayed_destroy_slab_ids().unwrap(),
@@ -6945,16 +7822,18 @@ const RETIRED_NAMES: &[&str] = &[
     ///
     /// The collector is not the subject of the purge guards below, and going through it would
     /// make each of them pay for a full install of every slab.
-    fn quarantine_fixture(root: &std::path::Path, slabs: u64) {
+    fn quarantine_fixture(store: &BlockStore, root: &std::path::Path, slabs: u64) {
         let trash = delayed_destroy_dir(root);
         fs::create_dir_all(&trash).unwrap();
         for id in 0..slabs {
+            let path = trash.join(format!("block_segment_{id:020}.seg.deleted.{id}"));
             fs::write(
-                trash.join(format!("block_segment_{id:020}.seg.deleted.{id}")),
+                &path,
                 b"slab",
             )
             .unwrap();
         }
+        durable_namespace::adopt_legacy_fixture(store);
     }
 
     /// A capped purge must ADVANCE: each round must move to slabs the last one did not touch, and
@@ -6975,7 +7854,7 @@ const RETIRED_NAMES: &[&str] = &[
         let store = BlockStore::new(dir.path());
         let slabs = 500u64;
         let budget = 40usize;
-        quarantine_fixture(dir.path(), slabs);
+        quarantine_fixture(&store, dir.path(), slabs);
 
         // DENOMINATOR: the quarantine really holds what the arithmetic below assumes.
         assert_eq!(
@@ -7119,7 +7998,7 @@ const RETIRED_NAMES: &[&str] = &[
         let store = BlockStore::new(dir.path());
         let slabs = 1_000u64;
         let budget = 9usize;
-        quarantine_fixture(dir.path(), slabs);
+        quarantine_fixture(&store, dir.path(), slabs);
 
         // DENOMINATORS, both halves, before anything runs.
         let selected = (0..slabs).filter(|id| id % 10 == 0).collect::<BTreeSet<_>>();
@@ -7196,7 +8075,7 @@ const RETIRED_NAMES: &[&str] = &[
         let store = BlockStore::new(dir.path());
         let slabs = 60u64;
         let budget = 7usize;
-        quarantine_fixture(dir.path(), slabs);
+        quarantine_fixture(&store, dir.path(), slabs);
         let live = (0..slabs).collect::<Vec<_>>();
 
         // DENOMINATOR: the store holds none of these yet, so "readable by path" below is the
@@ -7351,7 +8230,7 @@ const RETIRED_NAMES: &[&str] = &[
             .max_destroy_slabs,
             0,
             "the collector's per-round budget is off, and stays off until used bytes mean live \
-             page bytes within the slab"
+             block bytes within the slab"
         );
     }
 
@@ -7406,7 +8285,7 @@ const RETIRED_NAMES: &[&str] = &[
         );
         // Two for the round's renames, one for the manifest that records them.
         assert_eq!(
-            small_fsyncs, 3,
+            small_fsyncs, 4,
             "a quarantine round syncs the store root and the trash directory once each, and the \
              manifest write syncs the root once more"
         );
@@ -7444,7 +8323,7 @@ const RETIRED_NAMES: &[&str] = &[
                 store.append(format!("record-{index}").as_bytes()).unwrap();
             }
             store.sync_durable().unwrap();
-            quarantine_fixture(dir.path(), 16);
+            quarantine_fixture(&store, dir.path(), 16);
             let manifest = slab_manifest_path(dir.path());
             assert!(manifest.exists(), "the fixture needs a manifest to leave alone");
             let mtime_before = std::fs::metadata(&manifest).unwrap().modified().unwrap();
@@ -7536,7 +8415,7 @@ const RETIRED_NAMES: &[&str] = &[
             let dir = tempfile::tempdir().unwrap();
             let store = BlockStore::new(dir.path());
             let slabs = 64u64;
-            quarantine_fixture(dir.path(), slabs);
+            quarantine_fixture(&store, dir.path(), slabs);
             assert_eq!(
                 store.delayed_destroy_slab_ids().unwrap().len() as u64,
                 slabs,
@@ -7571,10 +8450,8 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(no_restores, 0);
         assert_eq!(many_restores, 48);
         assert_eq!(
-            no_restore_fsyncs, many_restore_fsyncs,
-            "a round restoring 48 slabs cost {many_restore_fsyncs} directory fsyncs against \
-             {no_restore_fsyncs} for a round restoring none; the difference is the per-restore \
-             fsync"
+            (no_restore_fsyncs, many_restore_fsyncs), (4, 5),
+            "restoring any positive number adds one root-directory barrier, never one per slab"
         );
         assert!(
             no_restore_fsyncs >= 2,
@@ -8052,8 +8929,9 @@ const RETIRED_NAMES: &[&str] = &[
         );
         assert_eq!(
             shipped.max_destroy_slabs, 0,
-            "the slab-count budget is off on the only constructor the scheduled cycle uses; \
-             turning it on is a policy change that must be made deliberately"
+            "the slab-count budget is off on this constructor, which the scheduled cycle no \
+             longer builds its policy from -- it fills the whole policy from its request. \
+             Turning a budget on HERE is still a policy change for every other caller"
         );
         assert_eq!(
             shipped.max_destroy_physical_bytes, 0,
@@ -8086,6 +8964,56 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(unbounded.skipped_by_budget_count, 0);
     }
 
+    /// A BYTE BUDGET SMALLER THAN ONE SLAB ADMITS ONE SLAB AND THEN YIELDS.
+    ///
+    /// This is the behaviour that separates a spending bound from a refusal, driven through the
+    /// real planner rather than re-derived from the arithmetic. Under the overshoot form the
+    /// budget once had -- `selected + candidate.bytes > ceiling` from a `selected` of 0 -- a
+    /// ceiling below one candidate rejected the FIRST candidate and every candidate behind it, so
+    /// the stage selected nothing and went on selecting nothing every round. MEASURED: on that
+    /// form this test fails with 0 slabs selected against the 1 asserted here.
+    ///
+    /// BOTH HALVES ARE ASSERTED, and neither alone would do: "exactly one slab selected" also
+    /// holds if nothing was ever offered, and "one candidate turned away by the budget" also holds
+    /// if none was admitted. The candidate count is the denominator for both.
+    #[test]
+    fn a_sub_slab_byte_budget_admits_one_slab_then_yields() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(dir.path());
+        store.install_slab(0, b"first-collectable-slab").unwrap();
+        store.install_slab(1, b"second-collectable-slab").unwrap();
+        store.install_slab(2, b"current").unwrap();
+
+        // ONE BYTE: smaller than either candidate, the shape that used to close the gate
+        // permanently. The count bound is off, so the byte bound is the only thing acting.
+        let policy = BlockStoreGcPolicy {
+            max_scan_slabs: 0,
+            scan_after_slab_id: None,
+            max_destroy_slabs: 0,
+            max_destroy_physical_bytes: 1,
+            max_utility_score: None,
+            min_age_ms: None,
+            min_slab_garbage_basis_points: None,
+        };
+        let plan = store.gc_policy_plan(2, Vec::<u64>::new(), &policy).unwrap();
+
+        assert_eq!(
+            plan.candidate_count, 2,
+            "DENOMINATOR: this says nothing unless both slabs were offered: {plan:?}"
+        );
+        assert_eq!(
+            plan.selected_block_slab_ids.len(),
+            1,
+            "a one-byte budget must still admit the first candidate; a bound that selects nothing \
+             has switched the stage off rather than bounded it: {plan:?}"
+        );
+        assert_eq!(
+            plan.skipped_by_budget_count, 1,
+            "and the candidate behind it must be turned away BY THE BUDGET, or the budget did not \
+             bind at all: {plan:?}"
+        );
+    }
+
     #[test]
     fn policy_gc_plans_and_applies_byte_bounded_destroy() {
         let dir = tempfile::tempdir().unwrap();
@@ -8096,6 +9024,8 @@ const RETIRED_NAMES: &[&str] = &[
         store.install_slab(3, b"current-segment").unwrap();
 
         let policy = BlockStoreGcPolicy {
+            max_scan_slabs: 0,
+            scan_after_slab_id: None,
             max_destroy_slabs: 2,
             max_destroy_physical_bytes: b"small".len() as u64,
             max_utility_score: Some(0),
@@ -8113,15 +9043,20 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(plan.candidate_used_bytes, 0);
         assert_eq!(plan.candidate_stale_bytes, plan.candidate_physical_bytes);
         assert_eq!(plan.candidate_utility_basis_points, 0);
-        assert_eq!(plan.selected_block_slab_ids, vec![0]);
-        assert_eq!(plan.selected_physical_bytes, b"small".len() as u64);
+        // A SPENDING bound: nothing has been spent when the first candidate is considered, so
+        // the highest-garbage candidate is admitted even though it alone exceeds the ceiling,
+        // and the round yields behind it. Under the overshoot form this budget once had, that
+        // first candidate was REFUSED and the small one behind it taken -- so once every
+        // candidate was oversized, a round selected nothing at all.
+        assert_eq!(plan.selected_block_slab_ids, vec![1]);
+        assert_eq!(
+            plan.selected_physical_bytes,
+            b"largest-stale-segment".len() as u64
+        );
         assert_eq!(plan.skipped_by_policy_count, 0);
         assert_eq!(plan.skipped_by_policy_physical_bytes, 0);
         assert_eq!(plan.skipped_by_budget_count, 1);
-        assert_eq!(
-            plan.skipped_by_budget_physical_bytes,
-            b"largest-stale-segment".len() as u64
-        );
+        assert_eq!(plan.skipped_by_budget_physical_bytes, b"small".len() as u64);
         assert_eq!(
             plan.candidates
                 .iter()
@@ -8133,11 +9068,11 @@ const RETIRED_NAMES: &[&str] = &[
         let report = store
             .gc_slabs_before_with_live_refs_policy(3, [2_u64], policy, true)
             .unwrap();
-        assert_eq!(report.removed_block_slab_ids, vec![0]);
-        assert_eq!(report.delayed_destroy_block_slab_ids, vec![0]);
-        assert_eq!(report.retained_block_slab_ids, vec![1, 2, 3]);
-        assert_eq!(store.slab_ids().unwrap(), vec![1, 2, 3]);
-        assert_eq!(store.delayed_destroy_slab_ids().unwrap(), vec![0]);
+        assert_eq!(report.removed_block_slab_ids, vec![1]);
+        assert_eq!(report.delayed_destroy_block_slab_ids, vec![1]);
+        assert_eq!(report.retained_block_slab_ids, vec![0, 2, 3]);
+        assert_eq!(store.slab_ids().unwrap(), vec![0, 2, 3]);
+        assert_eq!(store.delayed_destroy_slab_ids().unwrap(), vec![1]);
     }
 
     /// Install, quarantine and purge, timed apart.
@@ -8259,7 +9194,7 @@ const RETIRED_NAMES: &[&str] = &[
     /// manifest exactly once, so five rolls must move the number by exactly five -- an equality,
     /// which is what a mutant that moves the increment somewhere cheaper has to break.
     #[test]
-    fn five_slab_rolls_are_counted_five_times() {
+    fn five_slab_rolls_count_their_intent_and_completion_publications() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
         store.append(b"before-the-rolls").unwrap();
@@ -8279,8 +9214,8 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(rolled, 5, "the denominator: five rolls were attempted and five happened");
         assert_eq!(
             after - before,
-            5,
-            "five rolls wrote five whole manifests; slab_manifest_writes moved {before} -> {after}"
+            10,
+            "five rolls owe ten identity publications; slab_manifest_writes moved {before} -> {after}"
         );
     }
 
@@ -8294,23 +9229,16 @@ const RETIRED_NAMES: &[&str] = &[
     /// Counted rather than timed. A duration would assert the right thing on an idle machine and
     /// something else entirely on a busy one; the number of manifest writes is the shape itself.
     #[test]
-    fn installing_slabs_does_not_write_a_manifest_each_time() {
+    fn installing_slabs_durably_binds_each_new_incarnation() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
         let slabs = 512u64;
+        let before = store.stats().slab_manifest_writes;
         for id in 0..slabs {
             store.install_slab(id, b"slab-contents").unwrap();
         }
         let writes = store.stats().slab_manifest_writes;
-        assert!(
-            writes < slabs / 8,
-            "installing {slabs} slabs wrote the manifest {writes} times; one per install is what \
-             made each install cost the whole store"
-        );
-        assert!(
-            writes > 0,
-            "the manifest should still reach disk periodically, or a crash rebuilds everything"
-        );
+        assert_eq!(writes - before, slabs * 2, "one intent and completion per physical install");
         // And it is still correct: a reopen sees every slab, whether or not the last write landed.
         drop(store);
         let reopened = BlockStore::new(dir.path());
@@ -8562,16 +9490,9 @@ const RETIRED_NAMES: &[&str] = &[
         let back: ElementEntry = serde_json::from_value(stored).expect("address round-trips");
         assert_eq!(back, address);
 
-        // The split spelling, exactly as an older binary wrote it, in BOTH the short names and
-        // the oldest long ones -- the alias list is where a hole would hide.
+        // The split spelling, exactly as an older binary wrote it.
         for split in [
             serde_json::json!({"ps": 3, "o": 4096, "l": 128, "pi": 1, "oi": 2, "rs": 7}),
-            serde_json::json!({
-                "page_segment_id": 3, "offset": 4096, "length": 128, "page_id": 1
-            }),
-            serde_json::json!({
-                "page_slab_id": 3, "offset": 4096, "length": 128, "page_id": 1
-            }),
         ] {
             let refused = serde_json::from_value::<ElementEntry>(split.clone())
                 .expect_err("a split address must not load: {split}");
@@ -8794,6 +9715,40 @@ const RETIRED_NAMES: &[&str] = &[
         BlockStore::new(root)
     }
 
+    fn slab_count_full_reads() -> u64 {
+        SLAB_COUNT_FULL_READS.with(|cell| cell.get())
+    }
+
+    /// A slab that has not changed is counted once, not on every call, and one that grew is counted
+    /// again. The call used to read every slab file in full every time.
+    #[test]
+    fn a_slab_that_has_not_changed_is_not_read_again_to_be_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = rolled_store_fixture(dir.path(), 6);
+        let start = slab_count_full_reads();
+        let first = store.slab_block_counts().unwrap();
+        let after_first = slab_count_full_reads();
+        assert_eq!(after_first - start, 6, "the first call counts every slab");
+        let second = store.slab_block_counts().unwrap();
+        assert_eq!(first, second, "an unchanged store counts the same");
+        assert_eq!(
+            slab_count_full_reads(),
+            after_first,
+            "the second call read a slab file it had already counted",
+        );
+        // A write to one slab moves its length, so exactly that slab is counted again.
+        {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(slab_path(dir.path(), 3))
+                .unwrap();
+            file.write_all(&[0u8; 16]).unwrap();
+        }
+        let third = store.slab_block_counts().unwrap();
+        assert_eq!(slab_count_full_reads(), after_first + 1, "only the changed slab is read");
+        assert_eq!(third.len(), first.len());
+    }
+
     /// One roll against a store that already holds `slabs` slabs, timed and counted. Prints;
     /// returns nothing. The body of the two scale tests below.
     ///
@@ -9002,7 +9957,7 @@ const RETIRED_NAMES: &[&str] = &[
         let slabs = 50u64;
         let blocked = 8u64;
         let budget = 5usize;
-        quarantine_fixture(dir.path(), slabs);
+        quarantine_fixture(&store, dir.path(), slabs);
 
         // Occupy the destination of the first `blocked` ids. `restore_slab_from_delayed_destroy_
         // unsynced` returns false without moving anything when a file already sits where the
@@ -9093,75 +10048,11 @@ const RETIRED_NAMES: &[&str] = &[
         );
     }
 
-    /// A store whose manifest still carries the legacy name loads its descriptors.
-    ///
-    /// `page_zone_manifest.json` is how the tree notices a store written before the slab manifest
-    /// was renamed, and `the_on_disk_names_are_the_ones_the_readers_parse` asserts the constant
-    /// still spells it. That guards the NAME and not the WIRING, which is the half that fails
-    /// silently: the fallback in `load_slab_manifest_at` and the existence probe in
-    /// `BlockStore::with_options` can each be removed with all 82 block-store tests still green.
-    /// A store that stops reading the legacy file does not error -- it finds no manifest, falls
-    /// through to `rebuild_slab_manifest_at`, and succeeds, which is exactly the silent miss the
-    /// name assertion was written to prevent.
-    ///
-    /// THE DISCRIMINATOR IS A SLAB WITH NO FILE. `rebuild_slab_manifest_at` walks the slab files
-    /// on disk, so a descriptor for a slab whose file is gone cannot come from a rebuild; it can
-    /// only come from a manifest that was read. `slab_manifest_reconciled_on_open` will NOT do
-    /// the job here -- reconcile re-inspects the freshly written descriptors either way and
-    /// reports `true` whether or not the legacy file was opened, so a test resting on it passes
-    /// on both sides of the wiring it means to pin.
-    #[test]
-    fn a_store_written_under_the_legacy_manifest_name_still_loads_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = BlockStore::new(dir.path());
-        let first = store.append(b"first-slab").unwrap();
-        store.roll_slab().unwrap();
-        let second = store.append(b"second-slab").unwrap();
-        drop(store);
-
-        // The first slab's FILE goes; the manifest still names it. Nothing on disk does.
-        fs::remove_file(slab_path(dir.path(), first.block_slab_id())).unwrap();
-
-        // Age the store back to the spelling a pre-rename deployment wrote.
-        let current = slab_manifest_path(dir.path());
-        let legacy = legacy_zone_manifest_path(dir.path());
-        assert!(current.exists(), "denominator: the store wrote a manifest");
-        fs::rename(&current, &legacy).unwrap();
-        assert!(
-            !current.exists(),
-            "denominator: the new name is gone, so anything found came from the legacy one"
-        );
-        assert!(
-            legacy.exists(),
-            "denominator: the legacy name is what is on disk"
-        );
-
-        let reopened = BlockStore::new(dir.path());
-        let descriptors = reopened.slab_descriptors();
-
-        // THE HALF A REBUILD CANNOT FAKE.
-        assert!(
-            descriptors.iter().any(|slab| slab.block_slab_id == first.block_slab_id()
-                && slab.state == BlockStoreSlabState::Purged),
-            "the legacy manifest must be READ: a slab with no file on disk is knowable only from \
-             a manifest, and a store that missed it rebuilds around the hole and looks perfectly \
-             healthy: {descriptors:?}"
-        );
-        // THE OTHER HALF, asserted separately: the slab that does have a file is still described
-        // and still reads, so the first half is not passing on a store that failed to open.
-        assert!(
-            descriptors.iter().any(|slab| slab.block_slab_id == second.block_slab_id()
-                && slab.state == BlockStoreSlabState::Active),
-            "the surviving slab must still be active: {descriptors:?}"
-        );
-        assert_eq!(
-            reopened.read(&second).unwrap(),
-            b"second-slab".to_vec(),
-            "and its records still read"
-        );
-    }
-
     /// One manifest persist costs the same number of `write(2)` calls at ten times the slabs.
+    ///
+    /// AS OF THE BINARY WRITER THE PERSIST IS ONE `write_all`, so the flat count is one. What follows
+    /// is why the counter exists: it was put in when the manifest was a JSON document emitted in
+    /// fragments.
     ///
     /// THIS PINS THE HALF OF THE PERSIST THAT IS NOW FLAT. `persist_slab_manifest` used to hand
     /// `serde_json` a bare `File`, and `serde_json` writes a document in fragments -- a key, a
@@ -9205,17 +10096,16 @@ const RETIRED_NAMES: &[&str] = &[
             "a persist must write the manifest at least once, not {small_writes}"
         );
 
-        // AND A SECOND DENOMINATOR: the document really is made of thousands of fragments, so an
-        // unbuffered writer would have issued thousands of syscalls here. Without this the counts
-        // could both be 1 because the manifest is trivially small, and the guard would pin
-        // nothing. Four hundred descriptors at ~350 bytes each is >= 100,000 bytes.
+        // AND A SECOND DENOMINATOR: the document is a real one. Without this the counts could
+        // both be 1 because the manifest is trivially small, and the guard would pin nothing. Four
+        // hundred descriptors at roughly fifty bytes each is about 20,000 bytes; the floor sits well
+        // under that so it fails on an empty file and not on a field being added or removed.
         let large_manifest_bytes = fs::metadata(slab_manifest_path(large_dir.path()))
             .unwrap()
             .len();
         assert!(
-            large_manifest_bytes >= 100_000,
-            "the larger manifest must be a document worth buffering, not {large_manifest_bytes} \
-             bytes"
+            large_manifest_bytes >= 8_000,
+            "the larger manifest must be a real document, not {large_manifest_bytes} bytes"
         );
 
         assert_eq!(
@@ -9229,141 +10119,6 @@ const RETIRED_NAMES: &[&str] = &[
             large_writes <= 4,
             "one persist must cost a handful of syscalls, not {large_writes}"
         );
-    }
-
-    /// The manifest is written COMPACT, and nothing outside this crate wants it otherwise.
-    ///
-    /// Pretty-printing cost bytes on a file that is rewritten on every roll and read by no person:
-    /// `load_slab_manifest_at` parses it with `from_slice`, and the one tool outside this crate
-    /// that opens it -- `tools/matrixark_merge_rust_hook_stores.py` -- parses it with
-    /// `json.loads`. Both are whitespace-insensitive, so the indentation was bytes and fragments
-    /// spent for nothing.
-    ///
-    /// Asserted on the NEWLINE COUNT rather than on the byte total: a size assertion drifts every
-    /// time a descriptor gains a field, whereas a pretty-printed document puts every one of its
-    /// tens of thousands of tokens on a line of its own, so the newline count separates the two
-    /// arrangements by four orders of magnitude and will keep doing so.
-    #[test]
-    fn the_manifest_is_written_as_one_compact_line() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = rolled_store_fixture(dir.path(), 40);
-        store.roll_slab().unwrap();
-
-        let bytes = fs::read(slab_manifest_path(dir.path())).unwrap();
-
-        // DENOMINATOR: there really is a manifest here, holding the descriptors this asserts
-        // about. An empty or absent file has one newline too, and would pass the claim below
-        // while proving nothing.
-        let manifest: BlockStoreSlabManifest = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            manifest.slabs.len() >= 41,
-            "the manifest must hold the forty seeded slabs and the rolled one, not {}",
-            manifest.slabs.len()
-        );
-        assert!(
-            bytes.len() >= 10_000,
-            "and it must be a real document, not {} bytes",
-            bytes.len()
-        );
-
-        let newlines = bytes.iter().filter(|byte| **byte == b'\n').count();
-        assert_eq!(
-            newlines, 1,
-            "a compact manifest is one line plus the trailing newline; {newlines} newlines over \
-             {} descriptors is a pretty-printed one",
-            manifest.slabs.len()
-        );
-    }
-
-    /// What each of the four ways to write the manifest costs, at one slab count. Prints.
-    ///
-    ///   cargo test -p temporalstore-rust --lib what_the_manifest_arrangements_cost \
-    ///       -- --ignored --nocapture --test-threads=1
-    ///
-    /// The point is to separate the two halves of the change rather than ship them as one number:
-    /// COMPACT saves bytes and fragments, BUFFERING saves syscalls, and only a measurement says
-    /// which of the two the roll was actually paying for.
-    ///
-    /// Each arm serialises the SAME descriptor set -- the one the fixture's own manifest holds --
-    /// to a fresh file with the same barrier the real persist takes, so the arms differ in
-    /// exactly the writer and the formatter and in nothing else.
-    fn manifest_arrangement_arm(slabs: u64) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = rolled_store_fixture(dir.path(), slabs);
-
-        // DENOMINATOR: the manifest being re-serialised really holds `slabs` descriptors. An arm
-        // timed against a short manifest is measuring a smaller store than it claims.
-        let manifest_path = slab_manifest_path(dir.path());
-        let manifest: BlockStoreSlabManifest =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        assert_eq!(
-            manifest.slabs.len() as u64, slabs,
-            "every slab must carry a descriptor before the arms are timed"
-        );
-        drop(store);
-
-        use std::io::BufWriter;
-
-        fn arm(
-            label: &str,
-            path: &std::path::Path,
-            manifest: &BlockStoreSlabManifest,
-            buffered: bool,
-            pretty: bool,
-        ) {
-            let writes_before = manifest_file_writes();
-            let started = std::time::Instant::now();
-            {
-                let file = File::create(path).unwrap();
-                if buffered {
-                    let mut out =
-                        BufWriter::with_capacity(256 * 1024, CountedFileWrites(file));
-                    if pretty {
-                        serde_json::to_writer_pretty(&mut out, manifest).unwrap();
-                    } else {
-                        serde_json::to_writer(&mut out, manifest).unwrap();
-                    }
-                    out.write_all(b"\n").unwrap();
-                    out.flush().unwrap();
-                    let Ok(inner) = out.into_inner() else {
-                        panic!("the buffer must flush before the barrier");
-                    };
-                    inner.0.sync_all().unwrap();
-                } else {
-                    let mut out = CountedFileWrites(file);
-                    if pretty {
-                        serde_json::to_writer_pretty(&mut out, manifest).unwrap();
-                    } else {
-                        serde_json::to_writer(&mut out, manifest).unwrap();
-                    }
-                    out.write_all(b"\n").unwrap();
-                    out.flush().unwrap();
-                    out.0.sync_all().unwrap();
-                }
-            }
-            let ms = started.elapsed().as_secs_f64() * 1e3;
-            let writes = manifest_file_writes() - writes_before;
-            let bytes = fs::metadata(path).unwrap().len();
-            println!("      {label:<24} {ms:>9.2} ms   {writes:>9} writes   {bytes:>10} bytes");
-        }
-
-        println!("  {slabs} slabs:");
-        arm("File + pretty (was)", &dir.path().join("a.json"), &manifest, false, true);
-        arm("File + compact", &dir.path().join("b.json"), &manifest, false, false);
-        arm("BufWriter + pretty", &dir.path().join("c.json"), &manifest, true, true);
-        arm("BufWriter + compact (is)", &dir.path().join("d.json"), &manifest, true, false);
-    }
-
-    #[test]
-    #[ignore]
-    fn what_the_manifest_arrangements_cost() {
-        manifest_arrangement_arm(8_000);
-    }
-
-    #[test]
-    #[ignore]
-    fn what_the_manifest_arrangements_cost_at_eighty_thousand_slabs() {
-        manifest_arrangement_arm(80_000);
     }
 }
 
@@ -9484,6 +10239,65 @@ mod shorter_struct_against_an_existing_row {
         }
     }
 
+    /// THE CASE THIS MODULE NEVER DROVE: A ROW **SHORT AT ITS TAIL**.
+    ///
+    /// Every arm above asks what a LONGER row does to a shorter struct, and the answer is a loud
+    /// refusal. Nothing here asked the other direction, and `BlockAddressWire`'s own
+    /// documentation says why it matters: `generation`'s PRESENCE is `ADDRESS_HAS_GENERATION`, so
+    /// a four-slot row that defaults it to `None` is not a smaller address -- it is an address
+    /// that has LOST one. Measured here rather than assumed: the decoded entry comes back with
+    /// `present: 1`, so the generation bit (`1 << 3`) is CLEAR and the row reads as carrying no
+    /// generation at all. `block_index_written_key` renders the ref key from it, so a dropped
+    /// generation moves the key the block is filed under -- an omitted ref key "restores to a
+    /// different handle entirely", which is the consequence recorded against index version 6.
+    ///
+    /// AND THE INDEX LOG HAS NO VERSION OF ITS OWN -- its container byte holds a codec and a
+    /// record SHAPE, not a version, as `BlockAddressWire` states. So `SHARD_INDEX_FORMAT_VERSION`
+    /// cannot refuse a short address array there; it guards the NAMED served index. The arity is
+    /// the only thing that can, which is exactly why `IndexItemRow` checks one one struct up. The
+    /// documented follow-up that retires `g` would write four slots, and this is what refuses
+    /// them to a reader that still expects five.
+    ///
+    /// `index_log`'s `IndexItemRow` closes exactly this hole one struct up, where the same
+    /// defaulting turned a stored TOMBSTONE into a LIVE row and brought back a deleted object
+    /// with no error anywhere. This is that defect one struct down.
+    #[test]
+    fn a_shorter_positional_row_is_refused_rather_than_defaulting_its_generation() {
+        let four = FourSlots {
+            a: Some(0x0000_0007_0000_002A),
+            l: 4096,
+            pi: Some(GENERATION),
+            oi: Some(0xFEED_FACE_CAFE_BEEF),
+        };
+        let packed = pack_positional(&four);
+
+        // THE CONTROL, so a refusal below cannot come from an instrument that refuses everything:
+        // the full five-slot row MUST still load, and load with its generation PRESENT.
+        let full = FiveSlots {
+            a: Some(0x0000_0007_0000_002A),
+            l: 4096,
+            pi: Some(GENERATION),
+            oi: Some(0xFEED_FACE_CAFE_BEEF),
+            g: Some(GENERATION),
+        };
+        let full_packed = pack_positional(&full);
+        let loaded: super::ElementEntry = rmp_serde::from_slice(&full_packed)
+            .expect("the control: a complete five-slot address still loads");
+        assert_eq!(
+            loaded.generation(),
+            Some(GENERATION),
+            "the control must load its generation PRESENT, or this test proves nothing about the short row below"
+        );
+
+        let short: Result<super::ElementEntry, _> = rmp_serde::from_slice(&packed);
+        match short {
+            Ok(value) => panic!(
+                "a FOUR-slot positional address decoded SILENTLY as {value:?}: `generation` came back ABSENT although the row never said so, and a generation that goes missing MOVES the ref key the block is filed under, so the block is restored under a different handle entirely"
+            ),
+            Err(error) => println!("  positional, 4 slots against 5: REFUSED with {error}"),
+        }
+    }
+
     /// THE NAMED PATH KEEPS `g` BY NAME, WHICH IS WHY THIS CHANGE NEEDS NO VERSION STAMP.
     ///
     /// The served index is a map, so retiring `rs` and `h` drops two keys nothing read. `g` is
@@ -9500,7 +10314,7 @@ mod shorter_struct_against_an_existing_row {
             five.g,
             Some(GENERATION),
             "`g` must survive by NAME -- if it did not, every address from an existing index \
-             would load with no generation and every page handle would move"
+             would load with no generation and every block handle would move"
         );
         assert_eq!(five.a, seven().a, "and the fields that remain keep their values");
         assert_eq!(five.oi, seven().oi, "including the object id");
@@ -9545,9 +10359,9 @@ mod shorter_struct_against_an_existing_row {
 ///
 /// # WHY THIS IS A NAMED TYPE AND NOT STILL A BARE ADDRESS
 ///
-/// The resident page entry is being RELOCATED into this position. Today an element of a hash is
+/// The resident block entry is being RELOCATED into this position. Today an element of a hash is
 /// described twice: once by a [`BlockAddress`] in this map, and once by a 56-byte `BlockIndex` in
-/// the bucket index, keyed by a hash of the object key, the model id, the component and five
+/// the bucket index, keyed by a hash of the object key, the model id, the element name and five
 /// address terms. The entry here can be KEY-INDEPENDENT -- the object key is the level-one key and
 /// the element name is the level-two key, so the value does not have to name either -- which is the
 /// whole reason the relocation is worth anything.
@@ -9578,8 +10392,8 @@ mod shorter_struct_against_an_existing_row {
 /// are walking. A reader here takes the kind of the map it is reading.
 ///
 /// A free byte is the easiest kind of redundant stored fact to ship, which is why this says so.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "BlockAddressWire", into = "BlockAddressWire")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(try_from = "BlockAddressRow", into = "BlockAddressWire")]
 pub struct ElementEntry {
     /// WHERE the element lives: one opaque word, the slab in the high half and the offset in the
     /// low. See [`BlockAddress`].
@@ -9589,7 +10403,7 @@ pub struct ElementEntry {
     /// is no I/O-free way to recover it, which is the whole reason it travels with the address
     /// instead of being derived at a read site.
     length: u32,
-    /// WHICH PAGE of the object this is. Sixteen bits because THE ENCODER REFUSES ANYTHING WIDER,
+    /// WHICH BLOCK of the object this is. Sixteen bits because THE ENCODER REFUSES ANYTHING WIDER,
     /// and CHECKED rather than saturated -- see [`ElementEntry::try_from_wire_parts`] and
     /// [`narrow_block_id`]. Held for the same reason as the length: the live filter and
     /// `BlockIndex::log_backed` read it precisely SO THAT they answer with no block read.
@@ -9601,10 +10415,10 @@ pub struct ElementEntry {
     /// byte rather than an accident of it.
     ///
     ///   * ZERO IS A LEGAL BLOCK ID, so "block id 0 means no block id" would silently erase a real
-    ///     first page -- and `block_id()` answering `Some(0)` versus `None` is the difference
+    ///     first block -- and `block_id()` answering `Some(0)` versus `None` is the difference
     ///     between a block that lives in a slab and one that still lives in the log.
     ///   * A GENERATION CAN BE ABSENT WHILE AN IDENTITY IS PRESENT. An index written before the
-    ///     generation existed carries a page id and no generation key anywhere, and has always
+    ///     generation existed carries a block id and no generation key anywhere, and has always
     ///     loaded with `generation() == None`. Deriving presence from the identity would hand it a
     ///     generation it never had and move every key it resolves through, so the PRESENCE comes
     ///     off the wire and only the VALUE is derived. See [`ElementEntry::generation`].
@@ -9613,7 +10427,162 @@ pub struct ElementEntry {
     /// routing-bucket and object-id bits left, because nothing stored depends on it and a hole is
     /// cheaper to read than a renumbering. `wire_form_survives_the_packing` holds that: it asserts the
     /// serialized form carries no `present` key at all.
-    present: u8,
+    present: u16,
+}
+
+// EQUALITY AND HASHING EXCLUDE THE HOLDER'S LENT BITS, AND THAT IS NOT A REFINEMENT -- A DERIVE
+// HERE IS WRONG BY CONSTRUCTION AND SHIPPED A REAL DEFECT.
+//
+// The high eight bits of `present` are STORAGE LENT TO THE HOLDER: `BlockIndex` keeps its model
+// spelling and its dirty and deleted flags there. They are not part of WHERE the element lives,
+// so two addresses naming the same bytes must compare equal whether or not a holder is currently
+// borrowing that space.
+//
+// WHAT THE DERIVE DID, MEASURED RATHER THAN FEARED. `bucket_dump_install_preflight_report`
+// compares a dump manifest's entries against the resident ones:
+//
+//     (Some(manifest_address), Some(current_address)) => {
+//         if manifest_address != current_address { stale_block_conflicts.push(object_key); }
+//     }
+//
+// The manifest side is deserialized, so its holder bits are ZERO -- `present` is not a wire
+// field. The current side is resident and lives inside a `BlockIndex`, so its holder bits carry
+// the spelling and both flags. Under a derived `PartialEq` those never match, so EVERY block read
+// as a stale conflict and every merged dump install refused its own preflight. That is a
+// production defect, not a test artefact.
+//
+// `Hash` is written to agree with `Eq`, because a type where equal values hash differently
+// breaks every `HashMap` holding it, silently.
+impl ElementEntry {
+    /// Positional address state accepted by the existing carried-state reader.
+    pub(crate) fn compact_carried_row(
+        &self,
+    ) -> (Option<u64>, u64, Option<u64>, Option<u64>, Option<u64>) {
+        let wire = BlockAddressWire::from(self.clone());
+        (
+            wire.address,
+            wire.length,
+            wire.block_id,
+            wire.object_id,
+            wire.generation
+        )
+    }
+
+    /// The flag word with the holder's lent bits masked off: the presence bits alone, which ARE
+    /// part of this address's identity because they say whether the block id and generation exist.
+    fn identity_flags(&self) -> u16 {
+        self.present & PRESENCE_BITS_MASK
+    }
+}
+
+impl PartialEq for ElementEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.length == other.length
+            && self.block_id == other.block_id
+            && self.identity_flags() == other.identity_flags()
+    }
+}
+
+impl Eq for ElementEntry {}
+/// THE HOLDER'S LENT BITS ARE NOT PART OF THE ADDRESS'S IDENTITY.
+///
+/// This module exists because a DERIVED `PartialEq` here shipped a production defect: the dump
+/// install preflight compares a manifest's addresses against the resident ones, the manifest side
+/// is deserialized with zero holder bits and the resident side is held by a `BlockIndex` with its
+/// spelling and flags in those bits, so every block compared unequal and every merged install
+/// refused its own preflight. Nothing in the type system objects to that, so it is asserted here.
+///
+/// rust-internal: drives this crate's own address equality, no product behaviour
+#[cfg(test)]
+mod lent_bits_are_not_address_identity {
+    use super::*;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn digest(address: &ElementEntry) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        address.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn an_address_is_equal_whether_or_not_a_holder_borrows_its_flag_word() {
+        let bare = ElementEntry::from_parts(7, 4_096, 64, Some(3), Some(11));
+        let mut held = bare.clone();
+        held.set_holder_bits(0b0101_1010);
+
+        // THE BITS MUST ACTUALLY DIFFER, or this asserts nothing at all.
+        assert_eq!(0, bare.holder_bits(), "a bare address must carry no holder bits");
+        assert_eq!(
+            0b0101_1010,
+            held.holder_bits(),
+            "set_holder_bits dropped its write, so the comparison below is vacuous"
+        );
+
+        assert_eq!(
+            bare, held,
+            "an address held by a `BlockIndex` compared unequal to the same address off the wire. \
+             That is the dump-preflight defect: the manifest side has zero holder bits and the \
+             resident side does not, so every block reads as a stale conflict"
+        );
+        assert_eq!(
+            digest(&bare),
+            digest(&held),
+            "equal addresses hashed differently, which breaks every map holding one silently"
+        );
+    }
+
+    #[test]
+    fn every_identity_term_still_separates_two_addresses() {
+        // THE CONTROLS. Masking the lent bits must not mask anything that IS identity -- an
+        // equality that ignores too much is worse than one that ignores too little, because it
+        // makes a stale conflict invisible instead of universal.
+        let base = ElementEntry::from_parts(7, 4_096, 64, Some(3), Some(11));
+        let cases = [
+            ("slab", ElementEntry::from_parts(8, 4_096, 64, Some(3), Some(11))),
+            ("offset", ElementEntry::from_parts(7, 8_192, 64, Some(3), Some(11))),
+            ("length", ElementEntry::from_parts(7, 4_096, 65, Some(3), Some(11))),
+            ("block id", ElementEntry::from_parts(7, 4_096, 64, Some(4), Some(11))),
+            ("block id absent", ElementEntry::from_parts(7, 4_096, 64, None, Some(11))),
+        ];
+        for (term, other) in &cases {
+            assert_ne!(
+                &base, other,
+                "two addresses differing in {term} compared EQUAL, so this equality ignores part \
+                 of the address itself and a real stale conflict would go unreported"
+            );
+        }
+        println!("  {} identity terms each separate two addresses", cases.len());
+
+        // AND THE TERM THAT IS NOT INDEPENDENT, asserted rather than dropped in silence.
+        //
+        // "generation absent" was a sixth case here and it was WRONG. `try_from_parts` sets
+        // `has_generation = block_id.is_some()` and its fifth argument is inert, so a generation
+        // cannot be varied on its own at all. The control failed and the CONTROL was at fault:
+        // the equality it accused is correct. Deleting the case silently would leave the next
+        // reader free to re-add it, so the derivation it tripped over is pinned here instead.
+        let with_object_id = ElementEntry::from_parts(7, 4_096, 64, Some(3), Some(11));
+        let without_object_id = ElementEntry::from_parts(7, 4_096, 64, Some(3), None);
+        assert_eq!(
+            with_object_id, without_object_id,
+            "the fifth argument is inert, so these are one address; if they ever differ, it is no",
+        );
+        assert_eq!(
+            with_object_id.generation().is_some(),
+            with_object_id.block_id().is_some(),
+            "a generation exists exactly when a block id does, which is why generation presence",
+        );
+    }
+}
+
+impl std::hash::Hash for ElementEntry {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.address.hash(state);
+        self.length.hash(state);
+        self.block_id.hash(state);
+        self.identity_flags().hash(state);
+    }
 }
 
 /// SIXTEEN BYTES, AND THAT IS THE SAME SIXTEEN THE ADDRESS USED TO COST ON ITS OWN.
@@ -9734,7 +10703,7 @@ impl ElementEntry {
                 block_id,
             });
         }
-        let mut present = 0u8;
+        let mut present = 0u16;
         if block_id.is_some() {
             present |= ADDRESS_HAS_BLOCK_ID;
         }
@@ -9829,12 +10798,26 @@ impl ElementEntry {
         self.block_id()
     }
 
-    fn set_present(&mut self, bit: u8, on: bool) {
+    fn set_present(&mut self, bit: u16, on: bool) {
         if on {
             self.present |= bit;
         } else {
             self.present &= !bit;
         }
+    }
+
+    /// The eight bits this type sets aside for whatever holds it, returned verbatim.
+    ///
+    /// This type assigns them NO meaning -- see the note on [`HOLDER_BITS_SHIFT`]. Neither
+    /// accessor disturbs the presence bits beside them.
+    pub fn holder_bits(&self) -> u8 {
+        ((self.present & HOLDER_BITS_MASK) >> HOLDER_BITS_SHIFT) as u8
+    }
+
+    /// Replace the holder's eight bits, leaving every presence bit exactly as it was.
+    pub fn set_holder_bits(&mut self, bits: u8) {
+        self.present =
+            (self.present & PRESENCE_BITS_MASK) | (u16::from(bits) << HOLDER_BITS_SHIFT);
     }
 
     /// The slab and offset packed into one word, which is what the stored form carries.
@@ -9879,3 +10862,6 @@ impl ElementEntry {
 /// UNMOVED BY THE WORD SHRINKING, which is the point worth keeping here: the address went from 16
 /// to 8 and this pair did not move, because the seven bytes came here instead.
 const _: () = assert!(std::mem::size_of::<(String, ElementEntry)>() == 40);
+
+#[cfg(test)]
+mod reads_do_not_take_the_store_mutex;

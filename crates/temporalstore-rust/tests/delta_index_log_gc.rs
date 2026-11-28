@@ -42,7 +42,7 @@ fn root(tag: &str) -> PathBuf {
 }
 
 fn build(root: &Path) -> TemporalEngine {
-    for sub in ["cache", "pages", "indexes"] {
+    for sub in ["cache", "blocks", "indexes"] {
         fs::create_dir_all(root.join(sub)).expect("create engine dir");
     }
     TemporalEngine::with_local_dirs(4096, root.join("cache"), root.join("blocks"), root.join("indexes"))
@@ -137,6 +137,10 @@ fn dir_listing(dir: &Path) -> Vec<String> {
 
 #[test]
 fn crash_before_any_dump_reconstructs_from_full_delta_log() {
+    // Asserts an artefact of the two-copy placement (a block segment on disk, a per-write index-log
+    // delta, an advancing index-log sequence). The single-copy placement has none of them by design,
+    // and has its own crash tests in `engine/tests/sync_value_once.rs`.
+    std::env::set_var("TS_SYNC_VALUE_ONCE", "0");
     // No dump ever happens: the base is absent, so the whole write history has to come back
     // from the log. On the default path that is the WAL replay, with the index-log deltas
     // written beside it and not read -- see the note at the top of this file.

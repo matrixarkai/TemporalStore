@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,6 @@ const LEXICAL_SCORE_SATURATION: i64 = 1_000;
 /// remain rankable (never a flat 0) instead of collapsing to recency order.
 const LEXICAL_MATCH_MICROS: i64 = 500_000;
 
-
 /// Map a raw lexical-relevance score into the same micros scale cosine similarity
 /// uses (`context_embedding_similarity_micros`), so lexical and cosine node scores
 /// merge into one ranking. 0 stays 0 (no overlap => not surfaced by lexical).
@@ -40,38 +40,45 @@ fn lexical_score_to_micros(raw: u32) -> i64 {
     raw.saturating_mul(LEXICAL_MATCH_MICROS) / LEXICAL_SCORE_SATURATION
 }
 
-#[path = "context_workflow/context_query_scoring.rs"]
-mod query;
-mod embed_drainer;
-#[path = "context_workflow/context_workflow_resource.rs"]
-mod resource;
+fn context_evidence_score(semantic_score: Option<i64>, lexical_score: i64) -> i64 {
+    // Preserve both signals before bounded selection. Taking only their maximum
+    // discards a lexical match whenever cosine happens to be slightly larger.
+    semantic_score.unwrap_or_default().max(0).saturating_add(lexical_score)
+}
+
 #[path = "context_workflow/context_workflow_benchmark.rs"]
 mod benchmark;
-mod model_provider;
+mod embed_drainer;
 #[path = "context_workflow/context_workflow_ingest.rs"]
 mod ingest;
+pub mod ingest_wire;
+pub mod memory_wire;
+mod model_provider;
+#[path = "context_workflow/context_query_scoring.rs"]
+mod query;
 #[path = "context_workflow/context_workflow_reports.rs"]
 mod reports;
+#[path = "context_workflow/context_workflow_resource.rs"]
+mod resource;
 #[path = "context_workflow/context_workflow_skill.rs"]
 mod skill;
 
-pub use resource::{
-    parse_context_resource, update_context_resource_lifecycle,
-};
-pub use benchmark::{run_context_pipeline_benchmark, run_context_pipeline_benchmark_sweep};
 pub(crate) use benchmark::*;
-pub use reports::*;
+pub use benchmark::{run_context_pipeline_benchmark, run_context_pipeline_benchmark_sweep};
+pub use embed_drainer::{
+    drain_embedding_dirty_once, embed_drainer_config_from_env, embed_drainer_enabled,
+    run_embed_drainer_loop, EmbedDrainReport, EmbedDrainerConfig,
+};
 pub use ingest::{
+    ingest_context_without_inference,
     ingest_extract_context, ingest_extract_context_with_l1_gate, ingest_resource_skill_context,
     validate_resource_skill_secondary_indexes,
 };
 pub(crate) use model_provider::*;
 pub use model_provider::{context_backfill_embeddings, context_provider_from_env};
 pub use query::context_embedding_ref_hash;
-pub use embed_drainer::{
-    drain_embedding_dirty_once, embed_drainer_config_from_env, embed_drainer_enabled,
-    run_embed_drainer_loop, EmbedDrainReport, EmbedDrainerConfig,
-};
+pub use reports::*;
+pub use resource::{parse_context_resource, update_context_resource_lifecycle};
 pub use skill::{
     context_skill_registry_from_parsed, parse_context_skill_markdown,
     select_context_skills_for_retrieval, update_context_skill_registry,
@@ -84,14 +91,184 @@ use self::resource::{
 };
 
 use crate::engine::TemporalEngine;
-use crate::http::{post_json_with_options_and_headers, HttpRequestOptions};
-use crate::types::{
-    context_model_descriptors, context_node_summary_vector_enabled, Command, CommandResponse,
-    ContextAuditRef, ContextChildRef, CONTEXT_SUMMARY_LEVEL_L1,
-    ContextCompressionEvent, ContextEntity, ContextEvent, ContextIndexRef,
-    ContextModelDescriptor, ContextNode, ContextPackAudit, ContextSummary,
-    ContextDirtyNode, ExecuteRequest, ShardId, Status,
+use crate::http::{
+    post_json_streaming_with_options_and_headers, post_json_with_options_and_headers,
+    HttpRequestOptions,
 };
+use crate::llm_context::{
+    score_prepared_embedding_candidate_exact, score_prepared_embedding_candidates_exact,
+    EmbeddingBatch, EmbeddingChannel, EmbeddingKey, EmbeddingVector, PreparedEmbeddingQuery,
+};
+use crate::types::{
+    context_model_descriptors, context_node_summary_vector_enabled, BatchExecuteRequest, Command,
+    CommandResponse, ContextAuditRef, ContextChildRef, ContextCompressionEvent, ContextDirtyNode,
+    ContextEntity, ContextEvent, ContextIndexRef, ContextModelDescriptor, ContextNode,
+    ContextPackAudit, ContextSummary, ExecuteRequest, ShardId, Status, CONTEXT_SUMMARY_LEVEL_L1,
+};
+
+const CONTEXT_SCOPE_NODE_INDEX_NAME: &str = "scope_node_recent";
+const CONTEXT_SCOPE_NODE_INDEX_VALUE_HASH: u64 = 1;
+const CONTEXT_SCOPE_NODE_INDEX_TIME_CEILING_MS: u64 = 10_000_000_000_000;
+pub const CONTEXT_SCOPE_NODE_CANDIDATE_LIMIT: usize = 1000;
+
+fn context_scope_node_index_time(event_time_ms: u64) -> u64 {
+    CONTEXT_SCOPE_NODE_INDEX_TIME_CEILING_MS
+        .saturating_sub(
+            event_time_ms.min(CONTEXT_SCOPE_NODE_INDEX_TIME_CEILING_MS.saturating_sub(1)),
+        )
+        .max(1)
+}
+
+/// Register a node in both the bounded retrieval index and complete maintenance ledger.
+pub fn remember_context_scope_node(
+    engine: &TemporalEngine,
+    shard_id: ShardId,
+    tenant_hash: u64,
+    index_ref: &ContextIndexRef,
+) -> bool {
+    if index_ref.primary_node_hash == 0 {
+        return false;
+    }
+    let candidate_written = engine
+        .execute(ExecuteRequest {
+            shard_id,
+            command: Command::ContextWriteIndexRef {
+                tenant_hash,
+                index_name: CONTEXT_SCOPE_NODE_INDEX_NAME.to_string(),
+                index_value_hash: CONTEXT_SCOPE_NODE_INDEX_VALUE_HASH,
+                scope_hash: 0,
+                event_time_ms: context_scope_node_index_time(index_ref.primary_event_time_ms),
+                index_ref: index_ref.clone(),
+            },
+        })
+        .status
+        .ok;
+    let ledger_written = engine
+        .execute(ExecuteRequest {
+            shard_id,
+            command: Command::SetAdd {
+                key: context_scope_all_nodes_key(tenant_hash),
+                member: index_ref.primary_node_hash.to_le_bytes().to_vec(),
+            },
+        })
+        .status
+        .ok;
+    candidate_written && ledger_written
+}
+
+/// Load the newest candidate nodes for one scope without scanning context records.
+pub fn context_scope_nodes(
+    engine: &TemporalEngine,
+    shard_id: ShardId,
+    tenant_hash: u64,
+) -> Vec<u64> {
+    let response = engine.execute(ExecuteRequest {
+        shard_id,
+        command: Command::ContextQueryIndex {
+            tenant_hash,
+            index_name: CONTEXT_SCOPE_NODE_INDEX_NAME.to_string(),
+            index_value_hash: CONTEXT_SCOPE_NODE_INDEX_VALUE_HASH,
+            scope_hash: 0,
+            start_time_ms: 0,
+            end_time_ms: CONTEXT_SCOPE_NODE_INDEX_TIME_CEILING_MS,
+            limit: Some(CONTEXT_SCOPE_NODE_CANDIDATE_LIMIT),
+        },
+    });
+    let mut nodes = match response.response {
+        CommandResponse::ContextIndexRefs { refs, .. } => refs
+            .into_iter()
+            .map(|index_ref| index_ref.primary_node_hash)
+            .filter(|node_hash| *node_hash != 0)
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    nodes.sort_unstable();
+    nodes.dedup();
+    nodes
+}
+
+fn context_scope_all_nodes_key(tenant_hash: u64) -> String {
+    format!("ctx:scope_nodes:{tenant_hash}")
+}
+
+/// Load every durable node registered for one scope for maintenance work.
+pub fn context_scope_all_nodes(
+    engine: &TemporalEngine,
+    shard_id: ShardId,
+    tenant_hash: u64,
+) -> Vec<u64> {
+    let response = engine.execute(ExecuteRequest {
+        shard_id,
+        command: Command::SetMembers {
+            key: context_scope_all_nodes_key(tenant_hash),
+        },
+    });
+    let mut nodes = match response.response {
+        CommandResponse::Members { members } => members
+            .into_iter()
+            .filter_map(|member| {
+                let bytes: [u8; 8] = member.try_into().ok()?;
+                let node_hash = u64::from_le_bytes(bytes);
+                (node_hash != 0).then_some(node_hash)
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    nodes.sort_unstable();
+    nodes.dedup();
+    nodes
+}
+
+fn context_scope_catalog_key(catalog_hash: u64) -> String {
+    format!("ctx:scope_catalog:{catalog_hash}")
+}
+
+/// Register a durable scope name for user-level enumeration and maintenance.
+pub fn remember_context_scope(
+    engine: &TemporalEngine,
+    shard_id: ShardId,
+    catalog_hash: u64,
+    scope: &str,
+) -> bool {
+    if scope.trim().is_empty() {
+        return false;
+    }
+    engine
+        .execute(ExecuteRequest {
+            shard_id,
+            command: Command::SetAdd {
+                key: context_scope_catalog_key(catalog_hash),
+                member: scope.as_bytes().to_vec(),
+            },
+        })
+        .status
+        .ok
+}
+
+/// List durable scope names without relying on a process-local sidecar.
+pub fn context_scopes(
+    engine: &TemporalEngine,
+    shard_id: ShardId,
+    catalog_hash: u64,
+) -> Vec<String> {
+    let response = engine.execute(ExecuteRequest {
+        shard_id,
+        command: Command::SetMembers {
+            key: context_scope_catalog_key(catalog_hash),
+        },
+    });
+    let mut scopes = match response.response {
+        CommandResponse::Members { members } => members
+            .into_iter()
+            .filter_map(|member| String::from_utf8(member).ok())
+            .filter(|scope| !scope.trim().is_empty())
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    scopes.sort_unstable();
+    scopes.dedup();
+    scopes
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,6 +294,7 @@ pub enum ContextSourceKind {
 pub enum ContextProviderKind {
     Mock,
     OpenAiCompatible,
+    Ollama,
 }
 
 impl Default for ContextProviderKind {
@@ -151,6 +329,16 @@ pub struct ContextModelProviderConfig {
     pub mock_mode: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextExtractedEntity {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+}
+
 impl Default for ContextModelProviderConfig {
     fn default() -> Self {
         Self {
@@ -178,8 +366,15 @@ pub struct ContextExtractRequest {
     pub title: String,
     pub body: String,
     pub timestamp_ms: u64,
-    #[serde(default)]
+    #[serde(default = "inherited_context_source_provider")]
     pub provider: ContextModelProviderConfig,
+}
+
+fn inherited_context_source_provider() -> ContextModelProviderConfig {
+    ContextModelProviderConfig {
+        provider_name: String::new(),
+        ..ContextModelProviderConfig::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,12 +412,24 @@ impl Default for ContextEmbeddingGenerationReport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextExtractedFact {
+    pub entity_hash: u64,
+    pub kind: String,
+    pub name: String,
+    pub value: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextExtractReport {
     pub status: Status,
     pub provider: ContextModelProviderConfig,
     #[serde(default)]
     pub embedding_generation: ContextEmbeddingGenerationReport,
+    #[serde(default)]
+    pub extracted_entity_count: usize,
+    #[serde(skip)]
+    pub facts: Vec<ContextExtractedFact>,
     pub node: ContextNode,
     pub event: ContextEvent,
     pub index_ref: ContextIndexRef,
@@ -742,7 +949,6 @@ pub struct ContextResourceSkillIngestRequest {
 pub struct ContextResourceSkillModelFanoutReport {
     pub node_count: usize,
     pub event_count: usize,
-    #[serde(alias = "segment_count")]
     pub slab_count: usize,
     pub entity_count: usize,
     pub child_ref_count: usize,
@@ -1062,6 +1268,9 @@ pub struct ContextRetrieveRequest {
     pub current_agent_scope_key: String,
     #[serde(default)]
     pub provider: ContextModelProviderConfig,
+    /// Include candidate lineage and fanout details in the response.
+    #[serde(default)]
+    pub include_debug: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1070,9 +1279,9 @@ pub struct ContextRetrieveReport {
     pub blocks: Vec<ContextBlock>,
     pub node_count: usize,
     pub event_count: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "context_query_debug_is_default")]
     pub query_understanding_debug: ContextQueryUnderstandingDebug,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "context_fanout_plan_is_default")]
     pub fanout_plan: ContextFanoutPlanReport,
     #[serde(default)]
     pub parity: ContextPipelineParityEvidence,
@@ -1151,6 +1360,14 @@ pub struct ContextQueryUnderstandingDebug {
     pub selected_refs: Vec<ContextSelectedRefDebug>,
     #[serde(default)]
     pub injection_ordering: Vec<ContextInjectionOrderingDebug>,
+}
+
+fn context_query_debug_is_default(value: &ContextQueryUnderstandingDebug) -> bool {
+    value == &ContextQueryUnderstandingDebug::default()
+}
+
+fn context_fanout_plan_is_default(value: &ContextFanoutPlanReport) -> bool {
+    value == &ContextFanoutPlanReport::default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1261,6 +1478,8 @@ pub struct ContextInjectionOrderingDebug {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextBlock {
+    #[serde(default)]
+    pub record_type: String,
     pub uri: String,
     pub tier: ContextTier,
     pub node_hash: u64,
@@ -1268,6 +1487,66 @@ pub struct ContextBlock {
     pub text: String,
     pub estimated_tokens: u32,
     pub source_ref: String,
+}
+
+#[derive(Debug)]
+struct RankedContextBlock {
+    score: i64,
+    block: ContextBlock,
+}
+
+impl PartialEq for RankedContextBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedContextBlock {}
+
+impl PartialOrd for RankedContextBlock {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedContextBlock {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| self.block.event_time_ms.cmp(&other.block.event_time_ms))
+            // A smaller stable URI wins an otherwise exact tie.
+            .then_with(|| other.block.uri.cmp(&self.block.uri))
+    }
+}
+
+fn retain_ranked_context_block(
+    candidates: &mut BinaryHeap<Reverse<RankedContextBlock>>,
+    candidate: RankedContextBlock,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    if candidates.len() < limit {
+        candidates.push(Reverse(candidate));
+    } else if candidates
+        .peek()
+        .is_some_and(|Reverse(worst)| candidate > *worst)
+    {
+        candidates.pop();
+        candidates.push(Reverse(candidate));
+    }
+}
+
+fn take_ranked_context_blocks(
+    candidates: BinaryHeap<Reverse<RankedContextBlock>>,
+) -> Vec<RankedContextBlock> {
+    let mut candidates = candidates
+        .into_iter()
+        .map(|Reverse(candidate)| candidate)
+        .collect::<Vec<_>>();
+    candidates.sort_unstable_by(|left, right| right.cmp(left));
+    candidates
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1475,6 +1754,114 @@ pub struct ContextWorkflowPolicyReport {
     pub sanitized_text: String,
 }
 
+pub(crate) enum ContextEmbeddingRows {
+    Owned(EmbeddingBatch),
+    Shared {
+        batch: Arc<EmbeddingBatch>,
+        input_rows: Arc<[usize]>,
+        row_offset: usize,
+    },
+}
+
+impl ContextEmbeddingRows {
+    fn get_row(&self, index: usize) -> Option<&[f32]> {
+        match self {
+            Self::Owned(batch) => batch.get_row(index),
+            Self::Shared {
+                batch,
+                input_rows,
+                row_offset,
+            } => input_rows
+                .get(row_offset.saturating_add(index))
+                .and_then(|row| batch.get_row(*row)),
+        }
+    }
+}
+
+pub(crate) struct ContextEmbeddingOutcome {
+    rows: ContextEmbeddingRows,
+    report: ContextEmbeddingGenerationReport,
+    deferred: bool,
+}
+
+impl ContextEmbeddingOutcome {
+    fn owned(
+        batch: EmbeddingBatch,
+        report: ContextEmbeddingGenerationReport,
+        deferred: bool,
+    ) -> Self {
+        Self {
+            rows: ContextEmbeddingRows::Owned(batch),
+            report,
+            deferred,
+        }
+    }
+
+    pub(crate) fn shared(
+        batch: Arc<EmbeddingBatch>,
+        input_rows: Arc<[usize]>,
+        row_offset: usize,
+        report: ContextEmbeddingGenerationReport,
+        deferred: bool,
+    ) -> Self {
+        Self {
+            rows: ContextEmbeddingRows::Shared {
+                batch,
+                input_rows,
+                row_offset,
+            },
+            report,
+            deferred,
+        }
+    }
+}
+
+pub(crate) struct ContextCompactEmbeddingOutcome {
+    rows: EmbeddingBatch,
+    input_rows: Vec<usize>,
+    report: ContextEmbeddingGenerationReport,
+    deferred: bool,
+}
+
+pub(crate) fn context_prepared_embeddings_with_fallback(
+    provider: &ContextModelProviderConfig,
+    unique_inputs: &[(&str, u64, u32, &str)],
+    input_rows: Vec<usize>,
+) -> ContextCompactEmbeddingOutcome {
+    let embed_outcome =
+        context_embeddings_for_prepared_unique(provider, unique_inputs, input_rows.len()).or_else(
+            |status| {
+                let Some(fallback) = provider.fallback_provider.as_deref() else {
+                    return Err(status);
+                };
+                let fallback = normalize_provider(fallback.clone());
+                context_embeddings_for_prepared_unique(&fallback, unique_inputs, input_rows.len())
+                    .map(|(vectors, mut report)| {
+                        report.fallback_used = true;
+                        report.provider_name = format!(
+                            "{}+fallback:{}",
+                            provider.provider_name, report.provider_name
+                        );
+                        (vectors, report)
+                    })
+            },
+        );
+    match embed_outcome {
+        Ok((rows, report)) => ContextCompactEmbeddingOutcome {
+            rows,
+            input_rows,
+            report,
+            deferred: false,
+        },
+        Err(_) => ContextCompactEmbeddingOutcome {
+            rows: EmbeddingBatch::default(),
+            input_rows: Vec::new(),
+            report: ContextEmbeddingGenerationReport::default(),
+            deferred: true,
+        },
+    }
+}
+
 /// Single-source extraction (codex-hook path). Gates L1 by source richness so
 /// thin events do not pay for the richer L1 tier.
 pub fn extract_context(
@@ -1494,89 +1881,246 @@ pub(crate) fn extract_context_gated(
     request: ContextExtractRequest,
     gate_l1: bool,
 ) -> ContextExtractReport {
-    let provider = normalize_provider(request.provider.clone());
-    let summaries = match context_summaries_for_extract(&provider, &request) {
+    let summaries = match context_extract_summaries_with_fallback(&request) {
         Ok(summaries) => summaries,
+        Err(report) => return report,
+    };
+    extract_context_gated_prepared(engine, request, gate_l1, summaries, None)
+}
+
+pub(crate) fn context_extract_summaries_with_fallback(
+    request: &ContextExtractRequest,
+) -> Result<ContextExtractSummaries, ContextExtractReport> {
+    context_extract_summaries_with_fallback_batch(&[request])
+        .pop()
+        .expect("single summary request returns one result")
+}
+
+pub(crate) fn context_extract_summaries_with_fallback_batch(
+    requests: &[&ContextExtractRequest],
+) -> Vec<Result<ContextExtractSummaries, ContextExtractReport>> {
+    let Some(first) = requests.first() else {
+        return Vec::new();
+    };
+    let provider = normalize_provider(first.provider.clone());
+    let mut results = context_summaries_for_extract_batch(&provider, requests);
+    let failed_indexes = results
+        .iter()
+        .enumerate()
+        .filter_map(|(index, result)| result.is_err().then_some(index))
+        .collect::<Vec<_>>();
+
+    if !failed_indexes.is_empty() {
+        if let Some(fallback) = provider.fallback_provider.as_deref() {
+            let fallback = normalize_provider(fallback.clone());
+            let failed_requests = failed_indexes
+                .iter()
+                .map(|index| requests[*index])
+                .collect::<Vec<_>>();
+            let fallback_results = context_summaries_for_extract_batch(&fallback, &failed_requests);
+            for (index, fallback_result) in failed_indexes.iter().zip(fallback_results) {
+                results[*index] = fallback_result.map(|mut summaries| {
+                    summaries.provider = fallback.clone();
+                    summaries.provider.provider_name = format!(
+                        "{}+fallback:{}",
+                        provider.provider_name, summaries.provider.provider_name
+                    );
+                    summaries
+                });
+            }
+        }
+    }
+
+    results
+        .into_iter()
+        .zip(requests)
+        .map(|(result, request)| {
+            result.map_err(|status| {
+                empty_extract_report(
+                    status,
+                    provider.clone(),
+                    request.tenant_hash,
+                    request.timestamp_ms,
+                )
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn context_embeddings_with_fallback(
+    provider: &ContextModelProviderConfig,
+    embedding_inputs: &[(&str, u64, u32, &str)],
+) -> ContextEmbeddingOutcome {
+    let embed_outcome = match context_embeddings_for_extract(provider, embedding_inputs) {
+        Ok(value) => Ok(value),
         Err(status) => {
             if let Some(fallback) = provider.fallback_provider.as_deref() {
                 let fallback = normalize_provider(fallback.clone());
-                match context_summaries_for_extract(&fallback, &request) {
-                    Ok(mut summaries) => {
-                        summaries.provider = fallback;
-                        summaries.provider.provider_name = format!(
+                context_embeddings_for_extract(&fallback, embedding_inputs).map(
+                    |(vectors, mut report)| {
+                        report.fallback_used = true;
+                        report.provider_name = format!(
                             "{}+fallback:{}",
-                            provider.provider_name, summaries.provider.provider_name
+                            provider.provider_name, report.provider_name
                         );
-                        summaries
-                    }
-                    Err(fallback_status) => {
-                        return empty_extract_report(
-                            fallback_status,
-                            provider,
-                            request.tenant_hash,
-                            request.timestamp_ms,
-                        );
-                    }
-                }
+                        (vectors, report)
+                    },
+                )
             } else {
-                return empty_extract_report(
-                    status,
-                    provider,
-                    request.tenant_hash,
-                    request.timestamp_ms,
-                );
+                Err(status)
             }
         }
     };
+    match embed_outcome {
+        Ok((vectors, report)) => ContextEmbeddingOutcome::owned(vectors, report, false),
+        Err(_) => ContextEmbeddingOutcome::owned(
+            EmbeddingBatch::default(),
+            ContextEmbeddingGenerationReport::default(),
+            true,
+        ),
+    }
+}
+
+pub(crate) struct PreparedContextExtract {
+    pub report: ContextExtractReport,
+    pub commands: Vec<Command>,
+}
+
+fn persist_prepared_context_extract(
+    engine: &TemporalEngine,
+    shard_id: ShardId,
+    mut prepared: PreparedContextExtract,
+) -> ContextExtractReport {
+    if !prepared.report.status.ok || prepared.commands.is_empty() {
+        return prepared.report;
+    }
+    let command_count = prepared.commands.len();
+    let response = engine.batch_execute_durable(BatchExecuteRequest {
+        shard_id,
+        commands: prepared.commands,
+    });
+    let failure = if !response.status.ok {
+        Some(response.status)
+    } else if response.responses.len() != command_count {
+        Some(Status::error(
+            "context_extract_batch_incomplete",
+            format!(
+                "context extraction expected {command_count} command responses but received {}",
+                response.responses.len()
+            ),
+        ))
+    } else {
+        response
+            .responses
+            .into_iter()
+            .find_map(|response| (!response.status.ok).then_some(response.status))
+    };
+    if let Some(status) = failure {
+        prepared.report.status = status;
+    }
+    prepared.report
+}
+
+pub(crate) fn extract_context_gated_prepared(
+    engine: &TemporalEngine,
+    request: ContextExtractRequest,
+    gate_l1: bool,
+    summaries: ContextExtractSummaries,
+    embedding_outcome: Option<ContextEmbeddingOutcome>,
+) -> ContextExtractReport {
+    let shard_id = request.shard_id;
+    persist_prepared_context_extract(
+        engine,
+        shard_id,
+        prepare_context_gated_prepared(request, gate_l1, summaries, embedding_outcome),
+    )
+}
+
+/// Stable node identity shared by extraction and candidate routing.
+pub fn context_source_node_hash(
+    tenant_hash: u64,
+    source_kind: ContextSourceKind,
+    source_id: &str,
+) -> u64 {
+    stable_hash64(&format!("{tenant_hash}:{}:{source_id}", source_kind as u8))
+}
+
+pub(crate) fn prepare_context_gated_prepared(
+    request: ContextExtractRequest,
+    gate_l1: bool,
+    summaries: ContextExtractSummaries,
+    embedding_outcome: Option<ContextEmbeddingOutcome>,
+) -> PreparedContextExtract {
+    let node_hash = context_source_node_hash(
+        request.tenant_hash,
+        request.source_kind,
+        &request.source_id,
+    );
+    let event_id_hash = context_event_id_hash(&request.source_id, &request.body);
+    prepare_context_gated_prepared_with_ids(
+        request,
+        gate_l1,
+        summaries,
+        embedding_outcome,
+        node_hash,
+        event_id_hash,
+    )
+}
+
+pub(crate) fn prepare_context_gated_prepared_with_ids(
+    request: ContextExtractRequest,
+    gate_l1: bool,
+    summaries: ContextExtractSummaries,
+    embedding_outcome: Option<ContextEmbeddingOutcome>,
+    node_hash: u64,
+    event_id_hash: u64,
+) -> PreparedContextExtract {
+    let extracted_entities = summaries.entities;
     let provider = summaries.provider;
     if !summaries.status.ok {
-        return ContextExtractReport {
-            status: summaries.status,
-            provider,
-            embedding_generation: ContextEmbeddingGenerationReport::default(),
-            node: empty_node(),
-            event: empty_event(),
-            index_ref: ContextIndexRef {
-                primary_node_hash: 0,
-                primary_event_time_ms: 0,
-                event_id_hash: 0,
+        return PreparedContextExtract {
+            commands: Vec::new(),
+            report: ContextExtractReport {
+                status: summaries.status,
+                provider,
+                embedding_generation: ContextEmbeddingGenerationReport::default(),
+                extracted_entity_count: 0,
+                facts: Vec::new(),
+                node: empty_node(),
+                event: empty_event(),
+                index_ref: ContextIndexRef {
+                    primary_node_hash: 0,
+                    primary_event_time_ms: 0,
+                    event_id_hash: 0,
+                },
+                dirty_marker: ContextDirtyNode {
+                    node_hash: 0,
+                    first_event_time_ms: request.timestamp_ms,
+                    last_event_time_ms: request.timestamp_ms,
+                    reason: 0,
+                    propagate_depth: 0,
+                    mark_count: 0,
+                },
+                source_ref: request.source_id,
+                related_node_hashes: Vec::new(),
+                summary_refs: Vec::new(),
+                compact_summary_ref: String::new(),
+                node_uri: String::new(),
+                event_uri: String::new(),
+                l0: String::new(),
+                l1: String::new(),
+                l2_ref: String::new(),
             },
-            dirty_marker: ContextDirtyNode {
-                node_hash: 0,
-                first_event_time_ms: request.timestamp_ms,
-                last_event_time_ms: request.timestamp_ms,
-                reason: 0,
-                propagate_depth: 0,
-                mark_count: 0,
-            },
-            source_ref: String::new(),
-            related_node_hashes: Vec::new(),
-            summary_refs: Vec::new(),
-            compact_summary_ref: String::new(),
-            node_uri: String::new(),
-            event_uri: String::new(),
-            l0: String::new(),
-            l1: String::new(),
-            l2_ref: String::new(),
         };
     }
 
-    let node_hash = stable_hash64(&format!(
-        "{}:{}:{}",
-        request.tenant_hash, request.source_kind as u8, request.source_id
-    ));
-    let event_id_hash = stable_hash64(&format!("event:{}:{}", request.source_id, request.body));
     let timestamp_ms = request.timestamp_ms.max(1);
     let l0 = summaries.l0;
     // Emit L1 when not gating (bulk ingest) or when the source is rich enough to
     // warrant the richer, more expensive L1 tier. Thin gated nodes keep only L0
     // (no l1_ref, no l1 summary, no l1 embedding) -- the frugal path.
     let emit_l1 = !gate_l1 || context_source_warrants_l1(&request.body);
-    let l1 = if emit_l1 {
-        summaries.l1
-    } else {
-        String::new()
-    };
+    let l1 = if emit_l1 { summaries.l1 } else { String::new() };
     let l2_ref = summaries.l2_ref;
     let mut node = ContextNode {
         node_hash,
@@ -1613,6 +2157,7 @@ pub(crate) fn extract_context_gated(
             related_node_hashes: Vec::new(),
             compact_attrs: Vec::new(),
             vector: Vec::new(),
+            embedding_model_hash: 0,
         },
     );
     let index_ref = ContextIndexRef {
@@ -1627,7 +2172,7 @@ pub(crate) fn extract_context_gated(
     let dirty_marker = ContextDirtyNode {
         node_hash,
         first_event_time_ms: timestamp_ms,
-            last_event_time_ms: timestamp_ms,
+        last_event_time_ms: timestamp_ms,
         reason: 1,
         propagate_depth: 1,
         mark_count: 1,
@@ -1671,54 +2216,37 @@ pub(crate) fn extract_context_gated(
     //
     // When L1 is emitted, the string the node embeds is the string the level-2 summary embeds --
     // both are `l1`. It goes to the provider ONCE and the single vector that comes back is handed
-    // to every owner of it. Listing it twice made the batch carry the same text in two slots, and
-    // `context_embeddings_for_extract` maps inputs to vectors one for one with no dedupe, so a
-    // real OpenAI-compatible provider was asked to encode it twice on every rich ingest and billed
-    // for both. Embedding is the slowest part of an ingest; the second copy bought a vector that
-    // was already in hand.
+    // to every owner of it. Batch ingestion preserves that ownership with compact row mappings,
+    // so repeated source text also occupies one temporary vector instead of one copy per owner.
     //
-    // So the batch is two texts whether or not L1 is emitted: the text the node is searched by,
-    // and the event body.
+    // The batch starts with the node and event texts, followed by one bounded entity value per
+    // extracted entity. The provider still receives one request and can deduplicate repeated text.
     let node_embedding_text = if emit_l1 { l1.as_str() } else { l0.as_str() };
-    let embedding_inputs: Vec<(&str, u64, u32, &str)> = vec![
+    let mut embedding_inputs: Vec<(&str, u64, u32, &str)> =
+        Vec::with_capacity(2usize.saturating_add(extracted_entities.len()));
+    embedding_inputs.extend([
         ("node_text", node_hash, 1, node_embedding_text),
         ("event_text", event_id_hash, 3, request.body.as_str()),
-    ];
+    ]);
+    embedding_inputs.extend(extracted_entities.iter().map(|entity| {
+        (
+            "entity_state",
+            context_extracted_entity_hash(entity),
+            4,
+            entity.value.as_str(),
+        )
+    }));
     // Compute embeddings, trying the fallback provider on error. On total failure
     // the behavior depends on `context_embed_defer_on_failure()`: the default is to
     // DEFER (persist the node/event/summaries without vectors and mark the node
     // embedding-dirty so the async drainer attaches vectors later, keeping it
     // lexically rankable meanwhile); the fail-closed path aborts the extract.
-    let embed_outcome = match context_embeddings_for_extract(&provider, &embedding_inputs) {
-        Ok(value) => Ok(value),
-        Err(status) => {
-            if let Some(fallback) = provider.fallback_provider.as_deref() {
-                let fallback = normalize_provider(fallback.clone());
-                context_embeddings_for_extract(&fallback, &embedding_inputs).map(
-                    |(vectors, mut report)| {
-                        report.fallback_used = true;
-                        report.provider_name = format!(
-                            "{}+fallback:{}",
-                            provider.provider_name, report.provider_name
-                        );
-                        (vectors, report)
-                    },
-                )
-            } else {
-                Err(status)
-            }
-        }
-    };
-    let (embedding_vectors, embedding_generation, embedding_deferred) = match embed_outcome {
-        Ok((vectors, report)) => (vectors, report, false),
-        Err(status) => {
-            // `MATRIXARK_EMBED_DEFER_ON_FAILURE=0` used to abort the whole extract here and
-            // persist nothing. It defaulted on and nothing set it, so the extraction has always
-            // been kept: the node, event and summaries persist, the node is marked
-            // embedding-dirty for the drainer, and lexical scoring keeps it rankable meanwhile.
-            (Vec::new(), ContextEmbeddingGenerationReport::default(), true)
-        }
-    };
+    let ContextEmbeddingOutcome {
+        rows: embedding_vectors,
+        report: embedding_generation,
+        deferred: embedding_deferred,
+    } = embedding_outcome
+        .unwrap_or_else(|| context_embeddings_with_fallback(&provider, &embedding_inputs));
 
     // The vectors live on their owners and nowhere else: the summaries, the event and the node
     // each carry their own. The separate ContextEmbedding rows this used to also write were
@@ -1728,6 +2256,17 @@ pub(crate) fn extract_context_gated(
     // Left empty when embedding was deferred (provider failure): the node is marked
     // embedding-dirty and the async drainer attaches vectors later, so an empty vector here
     // means "not yet", never "none". skip_serializing_if keeps that costing nothing on disk.
+    let embedding_model_hash = if embedding_deferred {
+        0
+    } else {
+        // An embedding fallback can differ from the provider used for summaries.
+        let model = if embedding_generation.embedding_model.is_empty() {
+            &provider.embedding_model
+        } else {
+            &embedding_generation.embedding_model
+        };
+        context_embedding_model_hash(model)
+    };
     if !embedding_deferred {
         // embedding_inputs order is node text then event text, so the vectors line up with their
         // owners: index 0 is whatever the node was embedded from -- taken by the node, the L0
@@ -1738,28 +2277,27 @@ pub(crate) fn extract_context_gated(
         // every owner that takes a vector. The summaries need it as much as the node does: the
         // retrieve pass scores an L1 summary vector too, and an unstamped one cannot be told
         // apart from one the encoder in use wrote.
-        let embedding_model_hash = context_embedding_model_hash(&provider.embedding_model);
-        if let Some(vector) = embedding_vectors.first() {
+        if let Some(vector) = embedding_vectors.get_row(0) {
             // The level-1 summary carries its own vector because that is the only place a
             // summary's vector lives -- the embedding fold moved vectors off separate rows and
             // onto the records that own them. Retrieval does not read it yet (it takes L0 from
             // node.vector and only ever queries level 2 for summary vectors), and dropping the
             // write on that basis is the exact mistake
             // context_extract_stores_embedding_vectors_on_the_records_themselves exists to catch.
-            summary_l0.vector = vector.clone();
+            summary_l0.vector = vector.to_vec();
             summary_l0.embedding_model_hash = embedding_model_hash;
             // The node itself carries its L0 vector too: the traversal scores children from
             // node.vector first, and without this the happy path would leave it empty on every
             // fresh ingest -- only the drainer's deferred path would ever fill it, so the
             // fallback to the separate record could never be retired.
-            node.vector = vector.clone();
+            node.vector = vector.to_vec();
             node.embedding_model_hash = embedding_model_hash;
             node.embedding_updated_at_ms = timestamp_ms;
         }
-        if let (Some(summary), Some(vector)) = (summary_l1.as_mut(), embedding_vectors.first()) {
+        if let (Some(summary), Some(vector)) = (summary_l1.as_mut(), embedding_vectors.get_row(0)) {
             // Index 0, not a slot of its own: this summary's text IS `l1`, and `l1` is what the
             // node was embedded from, so the vector it wants is the one already returned.
-            summary.vector = vector.clone();
+            summary.vector = vector.to_vec();
             // The one summary vector retrieval actually scores: level 2 is the only level the
             // retrieve pass queries for vectors, so this stamp is what the guard there reads.
             summary.embedding_model_hash = embedding_model_hash;
@@ -1768,15 +2306,16 @@ pub(crate) fn extract_context_gated(
             // every later summary write; setting it here as well is what stops the node written
             // moments ago from being read back and rewritten by the summary upsert that follows.
             if context_node_summary_vector_enabled() {
-                node.summary_vector = vector.clone();
+                node.summary_vector = vector.to_vec();
                 node.summary_vector_valid_from_ms = summary.valid_from_ms;
                 node.summary_vector_model_hash = summary.embedding_model_hash;
             }
         }
         // The event is at index 1 either way, because the node now contributes exactly one text
         // to the batch whether or not L1 was emitted.
-        if let Some(vector) = embedding_vectors.get(1) {
-            event.vector = vector.clone();
+        if let Some(vector) = embedding_vectors.get_row(1) {
+            event.vector = vector.to_vec();
+            event.embedding_model_hash = embedding_model_hash;
         }
     }
 
@@ -1817,57 +2356,75 @@ pub(crate) fn extract_context_gated(
         commands.push(Command::ContextMarkEmbeddingDirty {
             tenant_hash: request.tenant_hash,
             node_hash,
-                event_time_ms: timestamp_ms,
-                reason: EMBEDDING_DIRTY_REASON_LIVE_FAILURE,
-                propagate_depth: 0,
+            event_time_ms: timestamp_ms,
+            reason: EMBEDDING_DIRTY_REASON_LIVE_FAILURE,
+            propagate_depth: 0,
             clear: false,
         });
     }
-    // Embedding upserts (empty when deferred).
-    for command in commands {
-        let response = engine.execute_durable(ExecuteRequest {
-            shard_id: request.shard_id,
-            command,
-        });
-        if !response.status.ok {
-            return ContextExtractReport {
-                status: response.status,
-                provider: provider.clone(),
-                embedding_generation: embedding_generation.clone(),
-                node,
-                event,
-                index_ref,
-                dirty_marker,
-                source_ref: request.source_id.clone(),
-                related_node_hashes: vec![node_hash],
-                summary_refs,
-                compact_summary_ref: l1.clone(),
-                node_uri: context_node_uri(request.tenant_hash, node_hash),
-                event_uri: context_event_uri(request.tenant_hash, node_hash, timestamp_ms),
-                l0,
-                l1,
-                l2_ref,
-            };
-        }
-    }
-
-    ContextExtractReport {
-        status: Status::ok(),
-        provider,
-        embedding_generation,
-        node,
-        event,
-        index_ref,
-        dirty_marker,
-        source_ref: request.source_id,
-        related_node_hashes: vec![node_hash],
-        summary_refs,
-        compact_summary_ref: l1.clone(),
-        node_uri: context_node_uri(request.tenant_hash, node_hash),
-        event_uri: context_event_uri(request.tenant_hash, node_hash, timestamp_ms),
-        l0,
-        l1,
-        l2_ref,
+    let extracted_entity_count = extracted_entities.len();
+    let facts = extracted_entities.iter().map(|entity| ContextExtractedFact {
+        entity_hash: context_extracted_entity_hash(entity), kind: entity.kind.clone(),
+        name: entity.name.clone(), value: entity.value.clone(),
+    }).collect();
+    commands.extend(
+        extracted_entities
+            .into_iter()
+            .enumerate()
+            .map(|(index, entity)| {
+                let entity_hash = context_extracted_entity_hash(&entity);
+                let vector = if embedding_deferred {
+                    Vec::new()
+                } else {
+                    embedding_vectors
+                        .get_row(index.saturating_add(2))
+                        .map(<[f32]>::to_vec)
+                        .unwrap_or_default()
+                };
+                Command::ContextUpsertEntity {
+                    tenant_hash: request.tenant_hash,
+                    entity: ContextEntity {
+                        entity_hash,
+                        node_hash,
+                        entity_type: context_extracted_entity_type(&entity.kind),
+                        name: entity.name,
+                        value: entity.value,
+                        updated_at_ms: timestamp_ms,
+                        valid_from_ms: timestamp_ms,
+                        confidence: 0.9,
+                        source_event_hashes: vec![event_id_hash],
+                        embedding_model_hash: if vector.is_empty() {
+                            0
+                        } else {
+                            embedding_model_hash
+                        },
+                        vector,
+                    },
+                }
+            }),
+    );
+    PreparedContextExtract {
+        commands,
+        report: ContextExtractReport {
+            status: Status::ok(),
+            provider,
+            embedding_generation,
+            extracted_entity_count,
+            facts,
+            node,
+            event,
+            index_ref,
+            dirty_marker,
+            source_ref: request.source_id,
+            related_node_hashes: vec![node_hash],
+            summary_refs,
+            compact_summary_ref: l1.clone(),
+            node_uri: context_node_uri(request.tenant_hash, node_hash),
+            event_uri: context_event_uri(request.tenant_hash, node_hash, timestamp_ms),
+            l0,
+            l1,
+            l2_ref,
+        },
     }
 }
 
@@ -1875,41 +2432,63 @@ pub fn retrieve_context(
     engine: &TemporalEngine,
     request: ContextRetrieveRequest,
 ) -> ContextRetrieveReport {
+    retrieve_context_candidates(engine, request, false)
+}
+
+/// Retrieve only from the supplied node set, including when that set is empty.
+pub fn retrieve_context_from_nodes(
+    engine: &TemporalEngine,
+    request: ContextRetrieveRequest,
+) -> ContextRetrieveReport {
+    retrieve_context_candidates(engine, request, true)
+}
+
+fn retrieve_context_candidates(
+    engine: &TemporalEngine,
+    mut request: ContextRetrieveRequest,
+    restrict_nodes: bool,
+) -> ContextRetrieveReport {
     let mut blocks = Vec::new();
     let mut node_count = 0usize;
     let mut event_count = 0usize;
     let query_plan = context_query_plan(&request.query);
-    let mut query_understanding_debug =
-        context_query_understanding_debug_for_plan(&request, &query_plan);
-    let mut fanout_plan = ContextFanoutPlanReport {
-        strategy: "hierarchical_summary_secondary_index_node_resource_colocation".to_string(),
-        current_agent_default_boost: if request.prefer_current_agent {
-            125
-        } else {
-            100
-        },
-        peer_agent_default_boost: 100,
-        prefer_current_agent_configured: request.prefer_current_agent,
-        peer_agent_demoted_by_default: false,
-        secondary_index_filter_group_count: query_understanding_debug
-            .filter_group_summary
-            .secondary_index_group_count,
-        ..ContextFanoutPlanReport::default()
+    let include_debug = request.include_debug;
+    let mut query_understanding_debug = if include_debug {
+        context_query_understanding_debug_for_plan(&request, &query_plan)
+    } else {
+        ContextQueryUnderstandingDebug::default()
+    };
+    let mut fanout_plan = if include_debug {
+        ContextFanoutPlanReport {
+            strategy: "hierarchical_summary_secondary_index_node_resource_colocation".to_string(),
+            current_agent_default_boost: if request.prefer_current_agent {
+                125
+            } else {
+                100
+            },
+            peer_agent_default_boost: 100,
+            prefer_current_agent_configured: request.prefer_current_agent,
+            peer_agent_demoted_by_default: false,
+            secondary_index_filter_group_count: query_understanding_debug
+                .filter_group_summary
+                .secondary_index_group_count,
+            ..ContextFanoutPlanReport::default()
+        }
+    } else {
+        ContextFanoutPlanReport::default()
     };
     let tiers = if request.tiers.is_empty() {
         default_tiers()
     } else {
-        request.tiers.clone()
+        std::mem::take(&mut request.tiers)
     };
     let include_l0 = tiers.contains(&ContextTier::L0);
     let include_l1 = tiers.contains(&ContextTier::L1);
     let include_l2 = tiers.contains(&ContextTier::L2);
-    let mut node_hashes = if request.node_hashes.is_empty() {
+    let mut node_hashes = std::mem::take(&mut request.node_hashes);
+    if restrict_nodes && node_hashes.is_empty() {
         return ContextRetrieveReport {
-            status: Status::error(
-                "node_hash_required",
-                "context retrieval requires at least one node hash in this local workflow",
-            ),
+            status: Status::ok(),
             blocks,
             node_count,
             event_count,
@@ -1917,12 +2496,10 @@ pub fn retrieve_context(
             fanout_plan,
             parity: context_pipeline_parity_evidence(),
         };
-    } else {
-        request.node_hashes.clone()
-    };
-    fanout_plan.namespace_node_candidates = node_hashes.len();
+    }
     let retrieval_provider = normalize_provider(request.provider.clone());
-    let query_embedding = match context_query_embedding(&retrieval_provider, &request.query) {
+    let query_embedding = match context_query_embedding_shared(&retrieval_provider, &request.query)
+    {
         Ok(vector) => vector,
         Err(status) => {
             return ContextRetrieveReport {
@@ -1936,6 +2513,7 @@ pub fn retrieve_context(
             };
         }
     };
+    let prepared_query_embedding = PreparedEmbeddingQuery::new(&query_embedding).ok();
     // The encoder that produced the query vector, read from the RAW request rather than the
     // normalized provider: normalisation substitutes a mock sentinel for an absent
     // embedding_model, and hashing that would conflict with everything a real ingest wrote,
@@ -1943,14 +2521,71 @@ pub fn retrieve_context(
     // encoder is unknown, and unknown never conflicts.
     let active_embedding_model_hash =
         context_embedding_model_hash(request.provider.embedding_model.trim());
-    let mut summary_scores_by_node = BTreeMap::<u64, (i64, usize)>::new();
+    // A caller may omit node ids and let the compact embedding index provide a bounded
+    // tenant-wide candidate set. Text is not hydrated until after this selection.
+    if !restrict_nodes && node_hashes.is_empty() {
+        let candidate_limit = request
+            .max_summary_nodes
+            .max(request.max_event_nodes)
+            .max(request.max_events)
+            .max(1)
+            .saturating_mul(4)
+            .min(128);
+        if let Some(prepared_query) = prepared_query_embedding {
+            if let Ok(hits) = engine.search_context_embeddings(
+                EmbeddingChannel::Node,
+                request.tenant_hash,
+                active_embedding_model_hash,
+                prepared_query,
+                candidate_limit,
+            ) {
+                node_hashes.extend(hits.into_iter().map(|hit| hit.key.item_id));
+            }
+        }
+    }
+    // Candidate builders can reach the same node through more than one index. Preserve the
+    // first occurrence, but never fetch, quantize, score, or expand that node twice.
+    let mut seen_node_hashes = HashSet::with_capacity(node_hashes.len());
+    node_hashes.retain(|node_hash| seen_node_hashes.insert(*node_hash));
+    // The durable recency index bounds cold storage reads. The compact hot index may know older
+    // nodes that are stronger semantic matches, so let a small number re-enter as candidates.
+    // Their cached scores are not final: the normal node fetch and rerank below still apply.
+    if !restrict_nodes && node_hashes.len() >= CONTEXT_SCOPE_NODE_CANDIDATE_LIMIT {
+        let hot_candidate_limit = request
+            .max_summary_nodes
+            .max(request.max_event_nodes)
+            .max(request.max_events)
+            .max(1)
+            .saturating_mul(4)
+            .min(128);
+        if let Some(prepared_query) = prepared_query_embedding {
+            if let Ok(hits) = engine.search_context_embeddings(
+                EmbeddingChannel::Node,
+                request.tenant_hash,
+                active_embedding_model_hash,
+                prepared_query,
+                hot_candidate_limit,
+            ) {
+                node_hashes.extend(
+                    hits.into_iter()
+                        .map(|hit| hit.key.item_id)
+                        .filter(|node_hash| seen_node_hashes.insert(*node_hash)),
+                );
+            }
+        }
+    }
+    drop(seen_node_hashes);
+    fanout_plan.namespace_node_candidates = node_hashes.len();
+    let mut summary_scores_by_node = HashMap::<u64, (i64, usize)>::with_capacity(node_hashes.len());
+    let initial_candidate_capacity = node_hashes.len().min(CONTEXT_EMBEDDING_QUERY_CHUNK);
+    let mut prefetched_nodes = HashMap::<u64, ContextNode>::new();
     // node_l0 comes from the node records themselves: the vector lives on the node, which is
     // addressable by the hash already in hand -- no one-way ref hash to reconstruct, and no
     // separate rows left to fall back to. A node carrying no vector is simply un-embedded and
     // is handed to the hybrid lexical pass below, exactly like before it was embedded. Chunked
     // because a single oversized command is rejected outright, not truncated, and an unscored
     // node silently collapses to the lexical/recency fallback.
-    let mut l0_row_fallback: Vec<u64> = Vec::new();
+    let mut l0_row_fallback_nodes = 0usize;
     let mut width_conflict_nodes = 0usize;
     let mut model_conflict_nodes = 0usize;
     // The point in time the L1 summary vectors are wanted as of, hoisted because the node pass
@@ -1960,35 +2595,90 @@ pub fn retrieve_context(
     // Candidates whose summary vector the node fetch did NOT supply, and which therefore still
     // need the per-node summary lookup. Every candidate is on this list until its node carries a
     // copy, so a store written before the copy existed behaves exactly as it does today.
-    let mut summary_lookup_nodes: Vec<u64> = Vec::new();
-    for chunk in node_hashes.chunks(CONTEXT_EMBEDDING_QUERY_CHUNK) {
-        if chunk.is_empty() {
+    let mut summary_lookup_nodes = Vec::<u64>::new();
+    // A current-state query can use a fully warm pair directly. Historical queries still read
+    // every row because the compact index deliberately carries no summary-validity timestamp.
+    let cold_node_hashes = if request.end_time_ms == u64::MAX {
+        let mut cold = Vec::new();
+        for candidate_chunk in node_hashes.chunks(CONTEXT_EMBEDDING_QUERY_CHUNK) {
+            if let Some(prepared_query) = prepared_query_embedding {
+                let _ = engine.visit_context_embedding_candidate_ids(
+                    EmbeddingChannel::Summary,
+                    request.tenant_hash,
+                    active_embedding_model_hash,
+                    prepared_query,
+                    candidate_chunk.iter().copied(),
+                    |summary_hit| {
+                        // Count zero marks a summary-only warm hit until the node channel joins it.
+                        let scores = summary_scores_by_node
+                            .entry(summary_hit.key.item_id)
+                            .or_default();
+                        scores.0 = scores.0.max((summary_hit.score * 1_000_000.0) as i64);
+                    },
+                );
+                let _ = engine.visit_context_embedding_candidate_ids(
+                    EmbeddingChannel::Node,
+                    request.tenant_hash,
+                    active_embedding_model_hash,
+                    prepared_query,
+                    candidate_chunk.iter().copied(),
+                    |node_hit| {
+                        let Some(scores) = summary_scores_by_node.get_mut(&node_hit.key.item_id)
+                        else {
+                            return;
+                        };
+                        scores.0 = scores.0.max((node_hit.score * 1_000_000.0) as i64);
+                        scores.1 = 2;
+                    },
+                );
+            }
+            for node_hash in candidate_chunk {
+                let needs_storage = summary_scores_by_node
+                    .get(node_hash)
+                    .is_none_or(|(_, score_count)| *score_count < 2);
+                if needs_storage {
+                    // Do not let a partial warm hit inflate the durable-row score count below.
+                    summary_scores_by_node.remove(node_hash);
+                    cold.push(*node_hash);
+                }
+            }
+        }
+        Some(cold)
+    } else {
+        None
+    };
+    let storage_candidates = cold_node_hashes.as_deref().unwrap_or(&node_hashes);
+    let mut lexical_fallback_nodes = Vec::new();
+    for candidate_chunk in storage_candidates.chunks(CONTEXT_EMBEDDING_QUERY_CHUNK) {
+        if candidate_chunk.is_empty() {
             continue;
         }
         let response = engine.execute(ExecuteRequest {
             shard_id: request.shard_id,
-            command: Command::ContextGetNodes {
+            command: Command::ContextQueryNodeVectorProjections {
                 tenant_hash: request.tenant_hash,
-                node_hashes: chunk.to_vec(),
+                node_hashes: candidate_chunk.to_vec(),
             },
         });
-        let mut returned = BTreeSet::new();
-        if let CommandResponse::ContextNodes { nodes } = response.response {
-            for node in nodes {
-                returned.insert(node.node_hash);
-                // The node's own copy of its L1 summary vector, when it has one that covers this
-                // query's point in time. Taking it here is the whole saving: this fetch was going
-                // to happen anyway, and the second per-candidate pass below now has nothing to
-                // ask for. A node without a usable copy joins `summary_lookup_nodes` and is
-                // scored by that pass exactly as before.
-                match node.summary_vector_as_of(summary_as_of_ms) {
+        let projections = match response.response {
+            CommandResponse::ContextNodeVectorProjections { projections } => projections,
+            _ => Vec::new(),
+        };
+        {
+            let mut node_rows = BTreeMap::<(u64, usize), Vec<EmbeddingVector<'_>>>::new();
+            let mut summary_rows = BTreeMap::<(u64, usize), Vec<EmbeddingVector<'_>>>::new();
+            for projection in &projections {
+                // Use the node's compact L1 vector copy when it covers this query's point in
+                // time. A node without a usable copy joins `summary_lookup_nodes` and is scored
+                // by that pass exactly as before.
+                match projection.summary_vector_as_of(summary_as_of_ms) {
                     Some(summary_vector) => {
                         if context_embedding_width_conflicts(&query_embedding, summary_vector) {
                             // Same reasoning as everywhere else here: skip without recording, so
                             // the score count stays at zero and the lexical pass still owns it.
                             width_conflict_nodes = width_conflict_nodes.saturating_add(1);
                         } else if context_embedding_model_conflicts(
-                            node.summary_vector_model_hash,
+                            projection.summary_vector_model_hash,
                             active_embedding_model_hash,
                         ) {
                             // Declined here rather than sent to the lookup below. The lookup
@@ -1997,24 +2687,35 @@ pub fn retrieve_context(
                             // said.
                             model_conflict_nodes = model_conflict_nodes.saturating_add(1);
                         } else {
-                            let score = context_embedding_similarity_micros(
-                                &query_embedding,
-                                summary_vector,
-                            );
-                            let entry = summary_scores_by_node.entry(node.node_hash).or_default();
-                            entry.0 = entry.0.max(score);
-                            entry.1 = entry.1.saturating_add(1);
+                            summary_rows
+                                .entry((projection.summary_vector_model_hash, summary_vector.len()))
+                                .or_default()
+                                .push(EmbeddingVector {
+                                    key: EmbeddingKey {
+                                        tenant_id: request.tenant_hash,
+                                        owner_id: 0,
+                                        item_id: projection.node_hash,
+                                    },
+                                    values: summary_vector,
+                                });
                         }
                     }
-                    None => summary_lookup_nodes.push(node.node_hash),
+                    None => {
+                        if summary_lookup_nodes.is_empty() {
+                            summary_lookup_nodes.reserve(initial_candidate_capacity);
+                        }
+                        summary_lookup_nodes.push(projection.node_hash);
+                    }
                 }
-                if node.vector.is_empty() {
-                    l0_row_fallback.push(node.node_hash);
-                } else if context_embedding_width_conflicts(&query_embedding, &node.vector) {
+                if projection.vector.is_empty() {
+                    l0_row_fallback_nodes = l0_row_fallback_nodes.saturating_add(1);
+                    lexical_fallback_nodes.push(projection.node_hash);
+                } else if context_embedding_width_conflicts(&query_embedding, &projection.vector) {
                     width_conflict_nodes = width_conflict_nodes.saturating_add(1);
-                    l0_row_fallback.push(node.node_hash);
+                    l0_row_fallback_nodes = l0_row_fallback_nodes.saturating_add(1);
+                    lexical_fallback_nodes.push(projection.node_hash);
                 } else if context_embedding_model_conflicts(
-                    node.embedding_model_hash,
+                    projection.embedding_model_hash,
                     active_embedding_model_hash,
                 ) {
                     // Same width, different encoder: no length mismatch and no error, so this
@@ -2026,35 +2727,122 @@ pub fn retrieve_context(
                     // score value, so a zero would mark the node scored and strand it at the
                     // bottom of the ranking with no second chance.
                     model_conflict_nodes = model_conflict_nodes.saturating_add(1);
-                    l0_row_fallback.push(node.node_hash);
+                    l0_row_fallback_nodes = l0_row_fallback_nodes.saturating_add(1);
+                    lexical_fallback_nodes.push(projection.node_hash);
                 } else {
-                    let score =
-                        context_embedding_similarity_micros(&query_embedding, &node.vector);
-                    let entry = summary_scores_by_node.entry(node.node_hash).or_default();
-                    entry.0 = entry.0.max(score);
-                    entry.1 = entry.1.saturating_add(1);
+                    node_rows
+                        .entry((projection.embedding_model_hash, projection.vector.len()))
+                        .or_default()
+                        .push(EmbeddingVector {
+                            key: EmbeddingKey {
+                                tenant_id: request.tenant_hash,
+                                owner_id: 0,
+                                item_id: projection.node_hash,
+                            },
+                            values: &projection.vector,
+                        });
+                }
+            }
+            for ((model_hash, _), rows) in &node_rows {
+                let _ = engine.cache_missing_context_embeddings(
+                    EmbeddingChannel::Node,
+                    *model_hash,
+                    rows,
+                );
+            }
+            for ((model_hash, _), rows) in &summary_rows {
+                let _ = engine.cache_missing_context_embeddings(
+                    EmbeddingChannel::Summary,
+                    *model_hash,
+                    rows,
+                );
+            }
+            for (channel, rows_by_space) in [
+                (EmbeddingChannel::Node, &node_rows),
+                (EmbeddingChannel::Summary, &summary_rows),
+            ] {
+                if let Some(prepared_query) = prepared_query_embedding {
+                    let _ = engine.visit_context_embedding_candidate_ids(
+                        channel,
+                        request.tenant_hash,
+                        active_embedding_model_hash,
+                        prepared_query,
+                        rows_by_space.values().flatten().map(|row| row.key.item_id),
+                        |hit| {
+                            let scores = summary_scores_by_node.entry(hit.key.item_id).or_default();
+                            scores.0 = scores.0.max((hit.score * 1_000_000.0) as i64);
+                            scores.1 = scores.1.saturating_add(1);
+                        },
+                    );
                 }
             }
         }
+        // The projection loader preserves request order while omitting missing nodes. Walk both
+        // ordered lists once instead of allocating a hash set and hashing every id twice.
+        let mut returned = projections
+            .iter()
+            .map(|projection| projection.node_hash)
+            .peekable();
         // A node the engine did not return cannot carry a vector either.
-        for node_hash in chunk {
-            if !returned.contains(node_hash) {
-                l0_row_fallback.push(*node_hash);
-                // ...and it cannot have supplied a summary vector copy either, so it keeps the
-                // lookup it has always had. A node record can be missing while its summaries are
-                // not: the summary series lives in its own keyspace.
-                summary_lookup_nodes.push(*node_hash);
+        for node_hash in candidate_chunk {
+            if returned
+                .peek()
+                .is_some_and(|returned_hash| *returned_hash == *node_hash)
+            {
+                returned.next();
+                continue;
+            }
+            l0_row_fallback_nodes = l0_row_fallback_nodes.saturating_add(1);
+            // ...and it cannot have supplied a summary vector copy either, so it keeps the
+            // lookup it has always had. A node record can be missing while its summaries are
+            // not: the summary series lives in its own keyspace.
+            if summary_lookup_nodes.is_empty() {
+                summary_lookup_nodes.reserve(initial_candidate_capacity);
+            }
+            summary_lookup_nodes.push(*node_hash);
+        }
+        debug_assert!(returned.next().is_none());
+    }
+    // Score fallback text while each storage chunk is live, then release the full nodes. Only
+    // the bounded metadata/rerank set below needs to retain ContextNode strings and vectors.
+    let mut scoring_text = String::new();
+    for chunk in lexical_fallback_nodes.chunks(CONTEXT_EMBEDDING_QUERY_CHUNK) {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: request.shard_id,
+            command: Command::ContextGetNodes {
+                tenant_hash: request.tenant_hash,
+                node_hashes: chunk.to_vec(),
+            },
+        });
+        if let CommandResponse::ContextNodes { nodes } = response.response {
+            for node in nodes {
+                if summary_scores_by_node
+                    .get(&node.node_hash)
+                    .is_none_or(|(_, found)| *found == 0)
+                {
+                    scoring_text.clear();
+                    scoring_text.push_str(&node.canonical_name);
+                    scoring_text.push(' ');
+                    scoring_text.push_str(&node.l0);
+                    scoring_text.push(' ');
+                    scoring_text.push_str(&node.l1_ref);
+                    summary_scores_by_node.entry(node.node_hash).or_default().0 =
+                        lexical_score_to_micros(context_relevance_score_plan(
+                            &query_plan,
+                            &scoring_text,
+                        ));
+                }
             }
         }
     }
-    // Diagnostic only now: candidates whose node carries no vector at all (un-embedded).
-    fanout_plan.l0_row_fallback_nodes = l0_row_fallback.len();
+    // Count only: retrieval never reads these identities after handing them to lexical scoring.
+    fanout_plan.l0_row_fallback_nodes = l0_row_fallback_nodes;
     // node_l1 comes from the L1 summaries' own vectors -- the summary record owns them, and it is
     // addressable by the node hash already in hand. Level 2 here is the summary-record level for
     // L1 (ContextQuerySummaries uses 1 = L0, 2 = L1).
     //
     // Only for the candidates the node fetch could not answer for. Each one costs a formatted
-    // object key, a walk of that node's summary series, a page read and the decode of a whole
+    // object key, a walk of that node's summary series, a block read and the decode of a whole
     // ContextSummary -- text and all -- to keep one field, so the list being empty is the point
     // rather than a happy accident.
     fanout_plan.summary_lookup_nodes = summary_lookup_nodes.len();
@@ -2072,7 +2860,8 @@ pub fn retrieve_context(
             },
         });
         if let CommandResponse::ContextSummaryVectors { vectors } = response.response {
-            for entry in vectors {
+            let mut summary_rows = BTreeMap::<(u64, usize), Vec<EmbeddingVector<'_>>>::new();
+            for entry in &vectors {
                 if context_embedding_width_conflicts(&query_embedding, &entry.vector) {
                     // Same reasoning as the node pass: skip entirely rather than record a zero,
                     // so the count stays at zero and the lexical pass still owns this node.
@@ -2092,13 +2881,151 @@ pub fn retrieve_context(
                     model_conflict_nodes = model_conflict_nodes.saturating_add(1);
                     continue;
                 }
-                let score =
-                    context_embedding_similarity_micros(&query_embedding, &entry.vector);
-                let scores = summary_scores_by_node.entry(entry.node_hash).or_default();
-                scores.0 = scores.0.max(score);
-                scores.1 = scores.1.saturating_add(1);
+                summary_rows
+                    .entry((entry.embedding_model_hash, entry.vector.len()))
+                    .or_default()
+                    .push(EmbeddingVector {
+                        key: EmbeddingKey {
+                            tenant_id: request.tenant_hash,
+                            owner_id: 0,
+                            item_id: entry.node_hash,
+                        },
+                        values: &entry.vector,
+                    });
+            }
+            for ((model_hash, _), rows) in summary_rows {
+                // These durable rows are already decoded as f32 values. Score them once in that
+                // form for this query, then warm the compact cache for later retrievals.
+                if let Some(prepared_query) = prepared_query_embedding {
+                    if let Ok(hits) =
+                        score_prepared_embedding_candidates_exact(prepared_query, &rows)
+                    {
+                        for hit in hits {
+                            let scores = summary_scores_by_node.entry(hit.key.item_id).or_default();
+                            scores.0 = scores.0.max((hit.score * 1_000_000.0) as i64);
+                            scores.1 = scores.1.saturating_add(1);
+                        }
+                    }
+                }
+                let _ = engine.cache_missing_context_embeddings(
+                    EmbeddingChannel::Summary,
+                    model_hash,
+                    &rows,
+                );
             }
         }
+    }
+    let ranked_embedding_node_count = summary_scores_by_node.len();
+    let rerank_limit = request
+        .max_summary_nodes
+        .max(1)
+        .saturating_mul(4)
+        .min(64)
+        .min(ranked_embedding_node_count);
+    let metadata_prefetch_limit = request
+        .max_summary_nodes
+        .max(1)
+        .saturating_mul(4)
+        .max(rerank_limit)
+        .min(ranked_embedding_node_count);
+    let mut ranked_embedding_node_heap = BinaryHeap::with_capacity(metadata_prefetch_limit);
+    for (&node_hash, &(score, _)) in &summary_scores_by_node {
+        let candidate = (Reverse(score), node_hash);
+        if ranked_embedding_node_heap.len() < metadata_prefetch_limit {
+            ranked_embedding_node_heap.push(candidate);
+        } else if ranked_embedding_node_heap
+            .peek()
+            .is_some_and(|worst| candidate < *worst)
+        {
+            ranked_embedding_node_heap.pop();
+            ranked_embedding_node_heap.push(candidate);
+        }
+    }
+    let mut ranked_embedding_nodes = ranked_embedding_node_heap.into_vec();
+    ranked_embedding_nodes.sort_unstable();
+    let missing_prefetch_nodes = ranked_embedding_nodes
+        .iter()
+        .take(metadata_prefetch_limit)
+        .filter_map(|(_, node_hash)| {
+            (!prefetched_nodes.contains_key(node_hash)).then_some(*node_hash)
+        })
+        .collect::<Vec<_>>();
+    prefetched_nodes.reserve(missing_prefetch_nodes.len());
+    for chunk in missing_prefetch_nodes.chunks(CONTEXT_EMBEDDING_QUERY_CHUNK) {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: request.shard_id,
+            command: Command::ContextGetNodes {
+                tenant_hash: request.tenant_hash,
+                node_hashes: chunk.to_vec(),
+            },
+        });
+        if let CommandResponse::ContextNodes { nodes } = response.response {
+            for node in nodes {
+                prefetched_nodes.insert(node.node_hash, node);
+            }
+        }
+    }
+    let rerank_nodes = ranked_embedding_nodes
+        .iter()
+        .take(rerank_limit)
+        .map(|(_, node_hash)| *node_hash)
+        .collect::<Vec<_>>();
+    let mut exact_node_rows = Vec::with_capacity(rerank_nodes.len());
+    let mut exact_summary_rows = Vec::with_capacity(rerank_nodes.len());
+    for node_hash in &rerank_nodes {
+        let Some(node) = prefetched_nodes.get(node_hash) else {
+            continue;
+        };
+        if !node.vector.is_empty()
+            && !context_embedding_width_conflicts(&query_embedding, &node.vector)
+            && !context_embedding_model_conflicts(
+                node.embedding_model_hash,
+                active_embedding_model_hash,
+            )
+        {
+            exact_node_rows.push(EmbeddingVector {
+                key: EmbeddingKey {
+                    tenant_id: request.tenant_hash,
+                    owner_id: 0,
+                    item_id: *node_hash,
+                },
+                values: &node.vector,
+            });
+        }
+        if let Some(vector) = node.summary_vector_as_of(summary_as_of_ms) {
+            if !context_embedding_width_conflicts(&query_embedding, vector)
+                && !context_embedding_model_conflicts(
+                    node.summary_vector_model_hash,
+                    active_embedding_model_hash,
+                )
+            {
+                exact_summary_rows.push(EmbeddingVector {
+                    key: EmbeddingKey {
+                        tenant_id: request.tenant_hash,
+                        owner_id: 0,
+                        item_id: *node_hash,
+                    },
+                    values: vector,
+                });
+            }
+        }
+    }
+    let mut exact_scores_by_node = HashMap::<u64, (i64, usize)>::new();
+    for rows in [&exact_node_rows, &exact_summary_rows] {
+        if let Some(prepared_query) = prepared_query_embedding {
+            if let Ok(hits) = score_prepared_embedding_candidates_exact(prepared_query, rows) {
+                for hit in hits {
+                    let score = exact_scores_by_node.entry(hit.key.item_id).or_default();
+                    score.0 = score.0.max((hit.score * 1_000_000.0) as i64);
+                    score.1 = score.1.saturating_add(1);
+                }
+            }
+        }
+    }
+    for (node_hash, exact) in exact_scores_by_node {
+        let score = summary_scores_by_node.entry(node_hash).or_default();
+        score.0 = exact.0;
+        score.1 = score.1.max(exact.1);
     }
     // Set after BOTH vector passes -- the node pass and the summary pass each contribute, and the
     // node pass alone would under-report.
@@ -2107,227 +3034,254 @@ pub fn retrieve_context(
     // Hybrid lexical fallback: nodes with NO stored summary embedding used to score
     // a flat 0 here (missing-embedding -> unwrap_or_default), so a freshly
     // bulk-loaded (un-embedded) store collapsed to recency order and lost focused
-    // recall. Instead, load those un-embedded candidates and score them by
-    // query/text lexical overlap, normalized into the same micros scale as cosine.
+    // recall. Instead, fetch only those un-embedded/conflicting candidates and score their text
+    // with lexical overlap normalized into the same micros scale as cosine.
     // Embedded nodes keep their cosine score untouched, so when every node is
     // embedded this pass does nothing and behavior is identical to before.
-    let mut prefetched_nodes = BTreeMap::<u64, ContextNode>::new();
-    let mut lexical_scores_by_node = BTreeMap::<u64, i64>::new();
     // Every retrieve does this. `MATRIXARK_CONTEXT_HYBRID_LEXICAL` could skip it and
     // defaulted on; nothing set it, so a node with no stored summary embedding has
     // always been scored by lexical overlap rather than left at a flat 0.
-    let unembedded: Vec<u64> = node_hashes
-        .iter()
-        .copied()
-        .filter(|node_hash| {
-            summary_scores_by_node
-                .get(node_hash)
-                .map(|(_, found)| *found == 0)
-                .unwrap_or(true)
-        })
-        .collect();
-    if !unembedded.is_empty() {
-        for chunk in unembedded.chunks(CONTEXT_EMBEDDING_QUERY_CHUNK) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let nodes_response = engine.execute(ExecuteRequest {
-                shard_id: request.shard_id,
-                command: Command::ContextGetNodes {
-                    tenant_hash: request.tenant_hash,
-                    node_hashes: chunk.to_vec(),
-                },
-            });
-            if let CommandResponse::ContextNodes { nodes } = nodes_response.response {
-                for node in nodes {
-                    let text = format!("{} {} {}", node.canonical_name, node.l0, node.l1_ref);
-                    let lexical = context_relevance_score_plan(&query_plan, &text);
-                    lexical_scores_by_node
-                        .insert(node.node_hash, lexical_score_to_micros(lexical));
-                    prefetched_nodes.insert(node.node_hash, node);
-                }
-            }
-        }
-    }
-    let mut summary_scores = node_hashes
-        .iter()
-        .map(|node_hash| {
-            let (best_score, found) = summary_scores_by_node
-                .get(node_hash)
-                .copied()
-                .unwrap_or_default();
-            // Embedded node (found > 0): cosine score, exactly as before. Otherwise
-            // fall back to the hybrid lexical score (0 when there was no overlap or
-            // hybrid is disabled) so un-embedded nodes are still rankable.
-            let best_score = if found > 0 {
-                best_score
-            } else {
-                lexical_scores_by_node
-                    .get(node_hash)
-                    .copied()
-                    .unwrap_or(best_score)
-            };
-            (*node_hash, best_score, found, 0u32, 0u64)
-        })
-        .collect::<Vec<_>>();
-    summary_scores.sort_by_key(|(node_hash, score, found, summary_score, freshness_ms)| {
-        (
-            Reverse(*score),
-            Reverse(*found),
-            Reverse(*summary_score),
-            Reverse(*freshness_ms),
-            *node_hash,
-        )
-    });
+    let summary_candidate_count = node_hashes.len();
     let summary_node_limit = request
         .max_summary_nodes
         .max(1)
-        .min(summary_scores.len().max(1));
+        .min(summary_candidate_count.max(1));
+    let mut debug_summary_scores =
+        include_debug.then(|| Vec::with_capacity(summary_candidate_count));
+    let mut serving_summary_scores =
+        (!include_debug).then(|| BinaryHeap::with_capacity(summary_node_limit));
+    // Metadata is already bounded by the prefetch budget. Apply every available
+    // ranking signal before the smaller summary heap can discard its source.
+    for node_hash in &node_hashes {
+        let (mut best_score, found) = summary_scores_by_node
+            .get(node_hash)
+            .copied()
+            .unwrap_or_default();
+        // Embedded node (found > 0): cosine score, exactly as before. Otherwise fall back to
+        // lexical overlap so un-embedded nodes remain rankable. One reusable buffer avoids an
+        // allocation per row.
+        if found == 0 {
+            if let Some(node) = prefetched_nodes.get(node_hash) {
+                scoring_text.clear();
+                scoring_text.push_str(&node.canonical_name);
+                scoring_text.push(' ');
+                scoring_text.push_str(&node.l0);
+                scoring_text.push(' ');
+                scoring_text.push_str(&node.l1_ref);
+                best_score = lexical_score_to_micros(context_relevance_score_plan(
+                    &query_plan,
+                    &scoring_text,
+                ));
+            }
+        }
+        let (summary_score, freshness_ms, agent_scope_boost) =
+            if let Some(node) = prefetched_nodes.get(node_hash) {
+                scoring_text.clear();
+                scoring_text.push_str(&node.l0);
+                scoring_text.push(' ');
+                scoring_text.push_str(&node.l1_ref);
+                let summary_score = context_relevance_score_plan(&query_plan, &scoring_text);
+                let agent_scope_boost = if request.prefer_current_agent
+                    && context_record_scope_matches(
+                        &node.raw_metadata_ref,
+                        &request.current_agent_scope_key,
+                    ) {
+                    125_000i64
+                } else {
+                    0i64
+                };
+                (summary_score, node.last_event_time_ms, agent_scope_boost)
+            } else {
+                (0, 0, 0)
+            };
+        best_score = best_score
+            .saturating_add((summary_score as i64).saturating_mul(1_000))
+            .saturating_add(agent_scope_boost);
+        let candidate = (
+            Reverse(best_score),
+            Reverse(found),
+            Reverse(summary_score),
+            Reverse(freshness_ms),
+            *node_hash,
+        );
+        if let Some(summary_scores) = debug_summary_scores.as_mut() {
+            summary_scores.push(candidate);
+        } else if let Some(summary_scores) = serving_summary_scores.as_mut() {
+            if summary_scores.len() < summary_node_limit {
+                summary_scores.push(candidate);
+            } else if summary_scores
+                .peek()
+                .is_some_and(|worst| candidate < *worst)
+            {
+                summary_scores.pop();
+                summary_scores.push(candidate);
+            }
+        }
+    }
+    let mut summary_scores = debug_summary_scores
+        .unwrap_or_else(|| serving_summary_scores.unwrap_or_default().into_vec());
+    summary_scores.sort_unstable();
     let query_aware_event_limit = request.max_events.max(1);
     let event_node_limit = request
         .max_event_nodes
         .max(1)
         .min(summary_node_limit.max(1))
         .min(query_aware_event_limit);
-    let rerank_node_limit = summary_node_limit.min(summary_scores.len());
-    let rerank_node_hashes = summary_scores
-        .iter()
-        .take(rerank_node_limit)
-        .map(|(node_hash, _, _, _, _)| *node_hash)
-        .collect::<Vec<_>>();
-    let rerank_nodes = if rerank_node_hashes.is_empty() {
-        Vec::new()
-    } else {
-        let nodes_response = engine.execute(ExecuteRequest {
-            shard_id: request.shard_id,
-            command: Command::ContextGetNodes {
-                tenant_hash: request.tenant_hash,
-                node_hashes: rerank_node_hashes,
-            },
-        });
-        match nodes_response.response {
-            CommandResponse::ContextNodes { nodes } => nodes,
-            _ => Vec::new(),
-        }
-    };
-    for node in rerank_nodes {
-        let node_hash = node.node_hash;
-        if let Some(score) = summary_scores
-            .iter_mut()
-            .find(|(candidate_hash, _, _, _, _)| *candidate_hash == node_hash)
-        {
-            let summary_text = format!("{} {}", node.l0, node.l1_ref);
-            let summary_score = context_relevance_score_plan(&query_plan, &summary_text);
-            let freshness_ms = node.last_event_time_ms;
-            let agent_scope_boost = if request.prefer_current_agent
-                && context_record_scope_matches(
-                    &node.raw_metadata_ref,
-                    &request.current_agent_scope_key,
-                ) {
-                125_000i64
-            } else {
-                0i64
-            };
-            score.1 = score
-                .1
-                .saturating_add((summary_score as i64).saturating_mul(1_000))
-                .saturating_add(agent_scope_boost);
-            score.3 = summary_score;
-            score.4 = freshness_ms;
-        }
-        prefetched_nodes.insert(node_hash, node);
-    }
-    summary_scores.sort_by_key(|(node_hash, score, found, summary_score, freshness_ms)| {
-        (
-            Reverse(*score),
-            Reverse(*found),
-            Reverse(*summary_score),
-            Reverse(*freshness_ms),
-            *node_hash,
-        )
-    });
     node_hashes = summary_scores
         .iter()
         .take(summary_node_limit)
-        .map(|(node_hash, _, _, _, _)| *node_hash)
+        .map(|(_, _, _, _, node_hash)| *node_hash)
         .collect();
-    let event_node_hashes = node_hashes
-        .iter()
-        .copied()
-        .take(event_node_limit)
-        .collect::<Vec<_>>();
+    let event_node_count = event_node_limit.min(node_hashes.len());
     let event_pack_budget = request.max_events.max(1);
     let event_overfetch = std::env::var("MATRIXARK_CONTEXT_EVENT_QUERY_OVERFETCH")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(2);
-    let skipped_node_hashes = summary_scores
-        .iter()
-        .skip(event_node_limit)
-        .map(|(node_hash, _, _, _, _)| *node_hash)
-        .collect::<Vec<_>>();
-    fanout_plan.summary_candidate_nodes = summary_scores.len();
+    let event_scan_cap = std::env::var("MATRIXARK_CONTEXT_EVENT_SCAN_CAP")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(64);
+    // `u64::MAX` is the public open-ended query convention, while the durable timeline reserves
+    // low bits for event disambiguation. Clamp only the storage query; ranking still sees the
+    // caller's original end time.
+    let event_query_end_time_ms = request
+        .end_time_ms
+        .min(u64::MAX / crate::engine::constants::CONTEXT_TIMELINE_FANOUT);
+    let skipped_node_count = summary_candidate_count.saturating_sub(event_node_limit);
+    fanout_plan.summary_candidate_nodes = summary_candidate_count;
     fanout_plan.summary_selected_nodes = node_hashes.len();
-    fanout_plan.event_expanded_nodes = event_node_hashes.len();
-    fanout_plan.skipped_node_count = skipped_node_hashes.len();
-    fanout_plan.summary_lookup_batches = usize::from(!summary_scores.is_empty());
+    fanout_plan.event_expanded_nodes = event_node_count;
+    fanout_plan.skipped_node_count = skipped_node_count;
+    fanout_plan.summary_lookup_batches = usize::from(summary_candidate_count > 0);
     fanout_plan.event_query_budget = if include_l2 { event_pack_budget } else { 0 };
-    fanout_plan.event_query_node_count = event_node_hashes.len();
-    fanout_plan.selected_node_hashes = node_hashes.clone();
-    fanout_plan.skipped_node_hashes = skipped_node_hashes;
-    fanout_plan.locality_keys = event_node_hashes
-        .iter()
-        .map(|node_hash| format!("tenant:{}:node:{node_hash}", request.tenant_hash))
-        .collect();
+    fanout_plan.event_query_node_count = event_node_count;
+    if include_debug {
+        fanout_plan.selected_node_hashes = node_hashes.clone();
+        fanout_plan.skipped_node_hashes = summary_scores
+            .iter()
+            .skip(event_node_limit)
+            .map(|(_, _, _, _, node_hash)| *node_hash)
+            .collect();
+        fanout_plan.locality_keys = node_hashes
+            .iter()
+            .take(event_node_count)
+            .map(|node_hash| format!("tenant:{}:node:{node_hash}", request.tenant_hash))
+            .collect();
+    }
     fanout_plan.fanout_reduced =
         fanout_plan.event_expanded_nodes < fanout_plan.namespace_node_candidates;
-    query_understanding_debug.tree_traversal_summary.enabled = true;
-    query_understanding_debug
-        .tree_traversal_summary
-        .fallback_to_flat = false;
-    query_understanding_debug
-        .tree_traversal_summary
-        .summary_embedding_candidate_count = summary_scores.len();
-    query_understanding_debug
-        .tree_traversal_summary
-        .summary_embedding_selected_count = summary_scores
-        .iter()
-        .filter(|(_, _, found, _, _)| *found > 0)
-        .count();
-    query_understanding_debug
-        .tree_traversal_summary
-        .summary_embedding_lookup_batches = usize::from(!summary_scores.is_empty());
-    query_understanding_debug
-        .tree_traversal_summary
-        .query_embedding_dimension = query_embedding.len();
-    query_understanding_debug
-        .tree_traversal_summary
-        .query_embedding_provider = retrieval_provider.provider_name.clone();
-    query_understanding_debug
-        .tree_traversal_summary
-        .namespace_node_candidates = fanout_plan.namespace_node_candidates;
-    query_understanding_debug
-        .tree_traversal_summary
-        .event_expanded_node_count = fanout_plan.event_expanded_nodes;
-    query_understanding_debug
-        .tree_traversal_summary
-        .skipped_node_count = fanout_plan.skipped_node_count;
-    query_understanding_debug
-        .tree_traversal_summary
-        .summary_embeddings = summary_scores
-        .iter()
-        .map(|(node_hash, score, found, summary_score, freshness_ms)| {
-            format!(
-                "node:{node_hash}:score:{score}:refs:{found}:summary_score:{summary_score}:last_event:{freshness_ms}"
+    if include_debug {
+        query_understanding_debug.tree_traversal_summary.enabled = true;
+        query_understanding_debug
+            .tree_traversal_summary
+            .fallback_to_flat = false;
+        query_understanding_debug
+            .tree_traversal_summary
+            .summary_embedding_candidate_count = summary_candidate_count;
+        query_understanding_debug
+            .tree_traversal_summary
+            .summary_embedding_selected_count = summary_scores
+            .iter()
+            .filter(|(_, Reverse(found), _, _, _)| *found > 0)
+            .count();
+        query_understanding_debug
+            .tree_traversal_summary
+            .summary_embedding_lookup_batches = usize::from(summary_candidate_count > 0);
+        query_understanding_debug
+            .tree_traversal_summary
+            .query_embedding_dimension = query_embedding.len();
+        query_understanding_debug
+            .tree_traversal_summary
+            .query_embedding_provider = retrieval_provider.provider_name.clone();
+        query_understanding_debug
+            .tree_traversal_summary
+            .namespace_node_candidates = fanout_plan.namespace_node_candidates;
+        query_understanding_debug
+            .tree_traversal_summary
+            .event_expanded_node_count = fanout_plan.event_expanded_nodes;
+        query_understanding_debug
+            .tree_traversal_summary
+            .skipped_node_count = fanout_plan.skipped_node_count;
+        query_understanding_debug
+            .tree_traversal_summary
+            .summary_embeddings = summary_scores
+            .iter()
+            .map(
+                |(
+                    Reverse(score),
+                    Reverse(found),
+                    Reverse(summary_score),
+                    Reverse(freshness_ms),
+                    node_hash,
+                )| {
+                    format!(
+                        "node:{node_hash}:score:{score}:refs:{found}:summary_score:{summary_score}:last_event:{freshness_ms}"
+                    )
+                },
             )
-        })
-        .collect();
+            .collect();
+    }
 
-    let event_node_set = event_node_hashes.iter().copied().collect::<BTreeSet<_>>();
     let mut event_query_returned_count = 0usize;
     let mut event_node_index = 0usize;
-    for node_hash in node_hashes.iter().copied() {
+    // Expand entities only after embedding selection has bounded the node set.
+    let entity_candidate_budget = request.max_events.max(1).saturating_mul(4).min(256);
+    let entity_result_limit = request.max_events.max(1).min(32);
+    let event_candidate_budget = event_pack_budget
+        .saturating_mul(event_overfetch)
+        .max(event_pack_budget)
+        .min(256);
+    let selected_nodes = node_hashes.iter().copied().collect::<HashSet<_>>();
+    let mut hot_entity_ids_by_node = HashMap::<u64, Vec<u64>>::new();
+    let mut hot_event_ids_by_node = HashMap::<u64, Vec<u64>>::new();
+    if let Some(prepared_query) = prepared_query_embedding {
+        if include_l1 {
+            if let Ok(hits) = engine.search_context_embeddings_for_owners(
+                EmbeddingChannel::Entity,
+                request.tenant_hash,
+                active_embedding_model_hash,
+                prepared_query,
+                entity_candidate_budget,
+                &selected_nodes,
+            ) {
+                for hit in hits {
+                    hot_entity_ids_by_node
+                        .entry(hit.key.owner_id)
+                        .or_default()
+                        .push(hit.key.item_id);
+                }
+            }
+        }
+        if include_l2 {
+            if let Ok(hits) = engine.search_context_embeddings_for_owners(
+                EmbeddingChannel::Event,
+                request.tenant_hash,
+                active_embedding_model_hash,
+                prepared_query,
+                event_candidate_budget,
+                &selected_nodes,
+            ) {
+                for hit in hits {
+                    hot_event_ids_by_node
+                        .entry(hit.key.owner_id)
+                        .or_default()
+                        .push(hit.key.item_id);
+                }
+            }
+        }
+    }
+    let use_hot_entity_candidates = !hot_entity_ids_by_node.is_empty();
+    let use_hot_event_candidates = !hot_event_ids_by_node.is_empty();
+    let selected_node_count = node_hashes.len().max(1);
+    let mut entity_candidate_count = 0usize;
+    let mut entity_candidates = BinaryHeap::with_capacity(entity_result_limit.saturating_add(1));
+    let mut event_candidates = BinaryHeap::with_capacity(event_pack_budget.saturating_add(1));
+    let mut ranked_scores_by_uri =
+        HashMap::with_capacity(entity_result_limit.saturating_add(event_pack_budget));
+    for (selected_node_index, node_hash) in node_hashes.iter().copied().enumerate() {
         let mut node_source_ref = String::new();
         let cached_node = prefetched_nodes.remove(&node_hash).or_else(|| {
             let node_response = engine.execute(ExecuteRequest {
@@ -2346,9 +3300,12 @@ pub fn retrieve_context(
         });
         if let Some(node) = cached_node {
             node_count += 1;
-            node_source_ref = node.raw_metadata_ref.clone();
+            if include_l2 {
+                node_source_ref = node.raw_metadata_ref.clone();
+            }
             if include_l0 {
                 blocks.push(ContextBlock {
+                    record_type: "matched_chunk".to_string(),
                     uri: format!("{}/l0", context_node_uri(request.tenant_hash, node_hash)),
                     tier: ContextTier::L0,
                     node_hash,
@@ -2360,6 +3317,7 @@ pub fn retrieve_context(
             }
             if include_l1 {
                 blocks.push(ContextBlock {
+                    record_type: "matched_chunk".to_string(),
                     uri: format!("{}/l1", context_node_uri(request.tenant_hash, node_hash)),
                     tier: ContextTier::L1,
                     node_hash,
@@ -2371,30 +3329,126 @@ pub fn retrieve_context(
             }
         }
 
-        if include_l2 && event_count < event_pack_budget && event_node_set.contains(&node_hash) {
-            let remaining_budget = event_pack_budget.saturating_sub(event_count).max(1);
-            let remaining_nodes = event_node_hashes
-                .len()
-                .saturating_sub(event_node_index)
+        if include_l1
+            && entity_candidate_count < entity_candidate_budget
+            && (!use_hot_entity_candidates || hot_entity_ids_by_node.contains_key(&node_hash))
+        {
+            let remaining = entity_candidate_budget.saturating_sub(entity_candidate_count);
+            let remaining_nodes = selected_node_count
+                .saturating_sub(selected_node_index)
                 .max(1);
+            let per_node_limit = remaining.div_ceil(remaining_nodes).max(1);
+            let entity_hashes = hot_entity_ids_by_node
+                .get(&node_hash)
+                .cloned()
+                .unwrap_or_default();
+            let response = engine.execute(ExecuteRequest {
+                shard_id: request.shard_id,
+                command: Command::ContextQueryEntities {
+                    tenant_hash: request.tenant_hash,
+                    node_hash,
+                    limit: Some(if entity_hashes.is_empty() {
+                        per_node_limit
+                    } else {
+                        entity_hashes.len().min(per_node_limit)
+                    }),
+                    entity_hashes,
+                },
+            });
+            if let CommandResponse::ContextEntities { entities, .. } = response.response {
+                for entity in entities {
+                    if entity_candidate_count >= entity_candidate_budget {
+                        break;
+                    }
+                    let text = if entity.value.trim().is_empty() {
+                        entity.name
+                    } else {
+                        format!("{}: {}", entity.name, entity.value)
+                    };
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    entity_candidate_count = entity_candidate_count.saturating_add(1);
+                    let semantic_score = prepared_query_embedding
+                        .filter(|_| {
+                            !entity.vector.is_empty()
+                                && !context_embedding_width_conflicts(
+                                    &query_embedding,
+                                    &entity.vector,
+                                )
+                                && !context_embedding_model_conflicts(
+                                    entity.embedding_model_hash,
+                                    active_embedding_model_hash,
+                                )
+                        })
+                        .and_then(|query| {
+                            score_prepared_embedding_candidate_exact(
+                                query,
+                                EmbeddingVector {
+                                    key: EmbeddingKey {
+                                        tenant_id: request.tenant_hash,
+                                        owner_id: entity.node_hash,
+                                        item_id: entity.entity_hash,
+                                    },
+                                    values: &entity.vector,
+                                },
+                            )
+                            .ok()
+                        })
+                        .map(|hit| (hit.score * 1_000_000.0) as i64);
+                    let lexical_score =
+                        lexical_score_to_micros(context_relevance_score_plan(&query_plan, &text));
+                    let score = context_evidence_score(semantic_score, lexical_score);
+                    let source_ref = format!("entity:{:016x}", entity.entity_hash);
+                    let uri = format!(
+                        "context://tenant/{:016x}/entity/{:016x}",
+                        request.tenant_hash, entity.entity_hash
+                    );
+                    let estimated_tokens = estimate_tokens(&text);
+                    retain_ranked_context_block(
+                        &mut entity_candidates,
+                        RankedContextBlock {
+                            score,
+                            block: ContextBlock {
+                                record_type: "entity".to_string(),
+                                uri,
+                                tier: ContextTier::L1,
+                                node_hash: entity.node_hash,
+                                event_time_ms: entity.updated_at_ms,
+                                estimated_tokens,
+                                source_ref,
+                                text,
+                            },
+                        },
+                        entity_result_limit,
+                    );
+                }
+            }
+        }
+
+        if include_l2 && selected_node_index < event_node_count {
+            let remaining_nodes = event_node_count.saturating_sub(event_node_index).max(1);
             event_node_index = event_node_index.saturating_add(1);
-            let per_node_event_limit = remaining_budget
+            let remaining_candidate_budget = event_candidate_budget
+                .saturating_sub(event_query_returned_count.min(event_candidate_budget))
+                .max(1);
+            let per_node_event_limit = remaining_candidate_budget
                 .div_ceil(remaining_nodes)
                 .max(1)
-                .saturating_mul(event_overfetch)
-                .min(event_pack_budget);
-            let event_scan_cap = std::env::var("MATRIXARK_CONTEXT_EVENT_SCAN_CAP")
-                .ok()
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .filter(|value| *value > 0)
-                .unwrap_or(64);
-            let events_response = engine.execute(ExecuteRequest {
-                shard_id: request.shard_id,
-                command: Command::ContextQueryEvents {
+                .min(event_candidate_budget);
+            let event_ids = hot_event_ids_by_node
+                .get(&node_hash)
+                .cloned()
+                .unwrap_or_default();
+            if use_hot_event_candidates && event_ids.is_empty() {
+                continue;
+            }
+            let command = if event_ids.is_empty() {
+                Command::ContextQueryEvents {
                     tenant_hash: request.tenant_hash,
                     node_hash,
                     start_time_ms: request.start_time_ms,
-                    end_time_ms: request.end_time_ms,
+                    end_time_ms: event_query_end_time_ms,
                     limit: Some(per_node_event_limit),
                     max_scan: Some(event_scan_cap),
                     current_valid_only: false,
@@ -2403,63 +3457,147 @@ pub fn retrieve_context(
                     statuses: Vec::new(),
                     min_confidence: request.min_confidence,
                     min_importance: request.min_importance,
-                },
+                }
+            } else {
+                Command::ContextQueryEventsByIds {
+                    tenant_hash: request.tenant_hash,
+                    node_hash,
+                    limit: Some(event_ids.len().min(per_node_event_limit)),
+                    event_id_hashes: event_ids,
+                }
+            };
+            let events_response = engine.execute(ExecuteRequest {
+                shard_id: request.shard_id,
+                command,
             });
             if let CommandResponse::ContextEvents { events, .. } = events_response.response {
                 event_query_returned_count =
                     event_query_returned_count.saturating_add(events.len());
                 for event in events {
-                    if event_count >= event_pack_budget {
-                        break;
+                    let event_time_ms = event.primary_time_ms();
+                    if event_time_ms < request.start_time_ms
+                        || event_time_ms > event_query_end_time_ms
+                        || event.confidence < request.min_confidence
+                        || event.importance < request.min_importance
+                    {
+                        continue;
                     }
-                    let passes_prefilter = context_query_matches_plan(&query_plan, &event.text);
-                    context_query_debug_record_candidate(
-                        &mut query_understanding_debug,
-                        request.tenant_hash,
-                        node_hash,
-                        &event,
-                        passes_prefilter,
-                    );
+                    let lexical_match = context_query_matches_plan(&query_plan, &event.text);
+                    let semantic_score = prepared_query_embedding
+                        .filter(|_| {
+                            !event.vector.is_empty()
+                                && !context_embedding_width_conflicts(
+                                    &query_embedding,
+                                    &event.vector,
+                                )
+                                && !context_embedding_model_conflicts(
+                                    event.embedding_model_hash,
+                                    active_embedding_model_hash,
+                                )
+                        })
+                        .and_then(|query| {
+                            score_prepared_embedding_candidate_exact(
+                                query,
+                                EmbeddingVector {
+                                    key: EmbeddingKey {
+                                        tenant_id: request.tenant_hash,
+                                        owner_id: node_hash,
+                                        item_id: event.event_id_hash,
+                                    },
+                                    values: &event.vector,
+                                },
+                            )
+                            .ok()
+                        })
+                        .map(|hit| (hit.score * 1_000_000.0) as i64);
+                    let passes_prefilter =
+                        lexical_match || semantic_score.is_some_and(|score| score > 0);
+                    if include_debug {
+                        context_query_debug_record_candidate(
+                            &mut query_understanding_debug,
+                            request.tenant_hash,
+                            node_hash,
+                            &event,
+                            passes_prefilter,
+                        );
+                    }
                     if !passes_prefilter {
                         continue;
                     }
-                    event_count += 1;
                     let source_ref = if event.source_ref.is_empty() {
                         node_source_ref.clone()
                     } else {
-                        event.source_ref.clone()
+                        event.source_ref
                     };
-                    blocks.push(ContextBlock {
-                        uri: context_event_uri(request.tenant_hash, node_hash, event.event_time_ms),
-                        tier: ContextTier::L2,
-                        node_hash,
-                        event_time_ms: event.event_time_ms,
-                        text: event.text,
-                        estimated_tokens: estimate_tokens(&source_ref),
-                        source_ref,
-                    });
+                    let lexical_score = lexical_score_to_micros(context_relevance_score_plan(
+                        &query_plan,
+                        &event.text,
+                    ));
+                    let score = context_evidence_score(semantic_score, lexical_score);
+                    let uri =
+                        context_event_uri(request.tenant_hash, node_hash, event.event_time_ms);
+                    let estimated_tokens = estimate_tokens(&event.text);
+                    retain_ranked_context_block(
+                        &mut event_candidates,
+                        RankedContextBlock {
+                            score,
+                            block: ContextBlock {
+                                record_type: "raw_message".to_string(),
+                                uri,
+                                tier: ContextTier::L2,
+                                node_hash,
+                                event_time_ms: event.event_time_ms,
+                                text: event.text,
+                                estimated_tokens,
+                                source_ref,
+                            },
+                        },
+                        event_pack_budget,
+                    );
                 }
             }
         }
     }
     fanout_plan.event_query_returned_count = event_query_returned_count;
 
+    for candidate in take_ranked_context_blocks(event_candidates) {
+        event_count = event_count.saturating_add(1);
+        ranked_scores_by_uri.insert(candidate.block.uri.clone(), candidate.score);
+        blocks.push(candidate.block);
+    }
+    for candidate in take_ranked_context_blocks(entity_candidates) {
+        ranked_scores_by_uri.insert(candidate.block.uri.clone(), candidate.score);
+        blocks.push(candidate.block);
+    }
+
     blocks.sort_by_cached_key(|block| {
         (
-            Reverse(context_relevance_score_plan(&query_plan, &block.text)),
+            Reverse(
+                ranked_scores_by_uri
+                    .get(&block.uri)
+                    .copied()
+                    .unwrap_or_else(|| lexical_score_to_micros(context_relevance_score_plan(
+                        &query_plan,
+                        &block.text,
+                    ))),
+            ),
             tier_rank(block.tier),
             Reverse(block.event_time_ms),
             block.uri.clone(),
         )
     });
     dedupe_context_blocks_by_source_ref(&mut blocks);
-    context_query_debug_finalize(
-        &mut query_understanding_debug,
-        &query_plan,
-        &blocks,
-        node_count,
-        tiers.as_slice(),
-    );
+    if include_debug {
+        context_query_debug_finalize(
+            &mut query_understanding_debug,
+            &query_plan,
+            &blocks,
+            node_count,
+            tiers.as_slice(),
+        );
+    } else {
+        fanout_plan = ContextFanoutPlanReport::default();
+    }
     ContextRetrieveReport {
         status: Status::ok(),
         blocks,
@@ -2476,10 +3614,11 @@ fn dedupe_context_blocks_by_source_ref(blocks: &mut Vec<ContextBlock>) {
     let mut deduped = Vec::<ContextBlock>::with_capacity(blocks.len());
     for block in blocks.drain(..) {
         let key = if block.source_ref.trim().is_empty() {
-            format!("uri:{}", block.uri)
+            format!("{}:uri:{}", block.record_type, block.uri)
         } else {
             format!(
-                "source:{}:{}",
+                "{}:source:{}:{}",
+                block.record_type,
                 block.node_hash,
                 block.source_ref.trim().to_ascii_lowercase()
             )
@@ -2621,11 +3760,14 @@ fn normalize_provider(mut provider: ContextModelProviderConfig) -> ContextModelP
     provider
 }
 
-fn context_sentences(body: &str) -> Vec<&str> {
+fn context_sentence_iter(body: &str) -> impl Iterator<Item = &str> {
     body.split(['.', '\n', '!', '?'])
         .map(str::trim)
         .filter(|sentence| !sentence.is_empty())
-        .collect()
+}
+
+fn context_sentences(body: &str) -> Vec<&str> {
+    context_sentence_iter(body).collect()
 }
 
 /// Whether a source carries enough to justify the (more expensive) richer L1
@@ -2633,7 +3775,7 @@ fn context_sentences(body: &str) -> Vec<&str> {
 /// internal `node_l1_generation_policy` (>=3 events / >=180 tokens); at
 /// extract time sentences stand in for events.
 pub(crate) fn context_source_warrants_l1(body: &str) -> bool {
-    context_sentences(body).len() >= 3 || body.split_whitespace().count() >= 180
+    context_sentence_iter(body).take(3).count() >= 3 || body.split_whitespace().nth(179).is_some()
 }
 
 /// L0: the short routing/preview summary (the required
@@ -2641,8 +3783,7 @@ pub(crate) fn context_source_warrants_l1(body: &str) -> bool {
 /// just enough to route and recall. L1 is a strict superset that carries more
 /// content; raw event evidence lives in the separate L2 tier.
 fn summarize_l0(title: &str, body: &str) -> String {
-    let lead = context_sentences(body)
-        .into_iter()
+    let lead = context_sentence_iter(body)
         .next()
         .unwrap_or_else(|| body.trim());
     truncate_words(&format!("{title}: {lead}"), 18)
@@ -2650,8 +3791,17 @@ fn summarize_l0(title: &str, body: &str) -> String {
 
 /// Rank a sentence by how much concrete detail it carries: figures, proper
 /// nouns, and temporal/correction markers are what queries actually target.
+fn contains_ascii_case_insensitive(value: &str, marker: &str) -> bool {
+    if marker.is_empty() {
+        return true;
+    }
+    value
+        .as_bytes()
+        .windows(marker.len())
+        .any(|candidate| candidate.eq_ignore_ascii_case(marker.as_bytes()))
+}
+
 fn context_fact_score(sentence: &str) -> i32 {
-    let lower = sentence.to_ascii_lowercase();
     let mut score = 0;
     if sentence.chars().any(|ch| ch.is_ascii_digit()) {
         score += 3;
@@ -2659,7 +3809,11 @@ fn context_fact_score(sentence: &str) -> i32 {
     score += sentence
         .split_whitespace()
         .skip(1)
-        .filter(|word| word.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()))
+        .filter(|word| {
+            word.chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+        })
         .count() as i32;
     for marker in [
         "now",
@@ -2677,7 +3831,7 @@ fn context_fact_score(sentence: &str) -> i32 {
         "after",
         "before",
     ] {
-        if lower.contains(marker) {
+        if contains_ascii_case_insensitive(sentence, marker) {
             score += 2;
         }
     }
@@ -2691,20 +3845,25 @@ fn context_fact_score(sentence: &str) -> i32 {
 /// the same facts: L1 always adds detail on top of L0. Raw event evidence stays
 /// in the separate L2 tier.
 fn summarize_l1(kind: ContextSourceKind, title: &str, body: &str) -> String {
-    let sentences = context_sentences(body);
-    let lead = sentences.first().copied();
-    let mut ranked = sentences
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(index, sentence)| (context_fact_score(sentence), index, *sentence))
-        .collect::<Vec<_>>();
-    ranked.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    let mut sentences = context_sentence_iter(body);
+    let lead = sentences.next();
+    let mut ranked: Vec<(i32, &str)> = Vec::with_capacity(7);
+    for sentence in sentences {
+        let score = context_fact_score(sentence);
+        // Later ties stay after earlier sentences, matching the full stable ranking.
+        let position = ranked.iter().position(|held| score > held.0).unwrap_or(ranked.len());
+        if position < 7 {
+            if ranked.len() == 7 {
+                ranked.pop();
+            }
+            ranked.insert(position, (score, sentence));
+        }
+    }
     let mut facts = Vec::new();
     if let Some(lead) = lead {
         facts.push(truncate_words(lead, 32));
     }
-    for (_, _, sentence) in ranked.into_iter().take(7) {
+    for (_, sentence) in ranked {
         facts.push(truncate_words(sentence, 32));
     }
     format!(
@@ -2714,13 +3873,32 @@ fn summarize_l1(kind: ContextSourceKind, title: &str, body: &str) -> String {
 }
 
 fn truncate_words(value: &str, limit: usize) -> String {
-    let words = value.split_whitespace().take(limit).collect::<Vec<_>>();
-    words.join(" ")
+    let words = value.split_whitespace().take(limit);
+    let (word_bytes, word_count) = words.clone().fold((0usize, 0usize), |totals, word| {
+        (
+            totals.0.saturating_add(word.len()),
+            totals.1.saturating_add(1),
+        )
+    });
+    if word_count == 0 {
+        return String::new();
+    }
+    let mut truncated =
+        String::with_capacity(word_bytes.saturating_add(word_count.saturating_sub(1)));
+    for (index, word) in words.enumerate() {
+        if index > 0 {
+            truncated.push(' ');
+        }
+        truncated.push_str(word);
+    }
+    truncated
 }
 
 fn context_importance(body: &str) -> f32 {
-    let lower = body.to_ascii_lowercase();
-    if lower.contains("incident") || lower.contains("customer") || lower.contains("risk") {
+    if ["incident", "customer", "risk"]
+        .iter()
+        .any(|marker| contains_ascii_case_insensitive(body, marker))
+    {
         0.9
     } else {
         0.5
@@ -2736,6 +3914,28 @@ fn source_kind_code(kind: ContextSourceKind) -> u32 {
         ContextSourceKind::Incident => 5,
         ContextSourceKind::UserEvent => 6,
     }
+}
+
+fn context_extracted_entity_type(kind: &str) -> u32 {
+    match kind {
+        "person" => 1,
+        "organization" => 2,
+        "project" => 3,
+        "preference" => 4,
+        "decision" => 5,
+        "constraint" => 6,
+        "task" => 7,
+        "fact" => 8,
+        _ => 0,
+    }
+}
+
+pub(crate) fn context_extracted_entity_hash(entity: &ContextExtractedEntity) -> u64 {
+    stable_hash64(&format!(
+        "{}:{}",
+        entity.kind,
+        entity.name.to_ascii_lowercase()
+    ))
 }
 
 fn context_node_uri(tenant_hash: u64, node_hash: u64) -> String {
@@ -2794,6 +3994,7 @@ fn empty_event() -> ContextEvent {
         related_node_hashes: Vec::new(),
         compact_attrs: Vec::new(),
         vector: Vec::new(),
+        embedding_model_hash: 0,
     }
 }
 
@@ -2815,6 +4016,8 @@ fn empty_extract_report(
         status,
         provider,
         embedding_generation,
+        extracted_entity_count: 0,
+        facts: Vec::new(),
         node: empty_node(),
         event: empty_event(),
         index_ref: ContextIndexRef {
@@ -3002,6 +4205,7 @@ fn default_allowed_context_provider_kinds() -> Vec<ContextProviderKind> {
     vec![
         ContextProviderKind::Mock,
         ContextProviderKind::OpenAiCompatible,
+        ContextProviderKind::Ollama,
     ]
 }
 

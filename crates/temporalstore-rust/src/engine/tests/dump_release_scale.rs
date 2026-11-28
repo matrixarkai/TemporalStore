@@ -76,10 +76,9 @@
 //! `backpressure` appears only on the ingestion-stream and writeback paths, `shed` only in a
 //! comment about follower divergence, and `throttle`, `slow_down`, `over_limit`, `too_many`,
 //! `admission_control` and any spelling of dump-lag appear nowhere in the dump path at all. The
-//! one mechanism that reacts to the dump falling behind is `TS_WAL_RESIDENT_BLOCKS` (default
-//! 4,096), and it reacts by making the WRITER do more work -- a sweep that materializes the
-//! oldest log-resident pages, taken on the write path after the ack. It bounds a set; it does not
-//! slow, refuse or report anything.
+//! optional `TS_WAL_RESIDENT_BLOCKS` policy makes the WRITER relocate old log-backed blocks.
+//! It is unset by default: locations are index metadata, not cache-resident payloads. Explicit
+//! relocation still runs on the write path, but is not a byte-based cache or admission policy.
 //!
 //! THE WRITE-AHEAD LOG HALF USED TO RELEASE NOTHING, AND SAID SO IN THE SAME WORDS AS SUCCESS.
 //! At both corpus sizes the dump's WAL reclaim reported `0 -> 0 bytes, 0 records` against a log
@@ -184,32 +183,51 @@ const SHIPPED_GAP_BYTES: u64 = 1024 * 1024;
 /// arm has to show, so it refuses a regime change while tolerating the creep.
 ///
 /// Re-measured across a base change that was expected to move these counts and did not: turning
-/// one index entry a page on by default (#2117) left every arm's cost, base index and released
+/// one index entry a block on by default (#2117) left every arm's cost, base index and released
 /// figure identical to the byte, the model error at 0.3224% and the decline at 0.9663x, with the
 /// fitted intercept 35,292 B against 35,291 B -- one byte, the small-arm drift arriving in the
 /// fit.
 const AFFINE_MODEL_BAND: f64 = 0.03;
-/// Band on the fitted FIXED term, as a share of what a dump costs at SMALL. Measured 3.764%
-/// (about 35,291 B of 937,638 B).
+/// RE-DERIVED when the stale-version JSON arm of `serialize_index` was deleted (the served index is
+/// always msgpack now), and the claim changed with it. Read this before moving either band.
 ///
-/// This is the term that makes the cost affine rather than proportional, so the FLOOR is what
-/// refuses a cost that has become proportional and the CEILING refuses a fixed term big enough to
-/// mean the dump had stopped writing the whole store. It is the same claim as the decline band
-/// below, counted once at the cost and once at the ratio: a 1% fixed term declines 0.9912x over
-/// this corpus step and a 10% one declines 0.9102x. The 0.28% drift on the large arm moves this
-/// share by about 0.30 of a percentage point, so the floor clears that by 9x and the ceiling by
-/// 21x.
-const FIXED_TERM_SHARE_FLOOR: f64 = 0.01;
-const FIXED_TERM_SHARE_CEILING: f64 = 0.10;
-/// Band on the PROPORTIONAL arm's written-per-byte-released, large over small. Measured 0.9663x.
+/// WHAT THE OLD BANDS WERE FITTED TO. They were measured on a store that had just been loaded and
+/// not yet stamped, which `serialize_index` answered by writing compressed JSON. That image is
+/// SUBLINEAR in the store -- the compressor finds more to share the more it is given -- so the dump
+/// cost had a large positive fixed term (7.757% of a dump at SMALL) and the proportional arm
+/// declined 0.9304x, and a band of 1%..10% and 0.90..0.995 was the right size for it. The same
+/// fixture on a STAMPED shard (what production has after its first flush) never saw that image:
+/// it measured -0.37% and 1.0035x on clean main before this change, outside both bands. The bands
+/// described a regime production was not in.
 ///
-/// This arm was asserted FLAT to within 1% until 2026-10-06, which is false about a correct
-/// store: an affine cost over a proportional release DECLINES as the fixed term is amortised. The
-/// CEILING is therefore the live edge here -- it is what refuses flatness -- and the FLOOR refuses
-/// a climb, which is the control's original job. Only the large arm's numerator moves this ratio,
-/// at 0.28%, and the measured value sits 2.87% below the ceiling -- about 10.6x that drift.
-const PROPORTIONAL_DECLINE_FLOOR: f64 = 0.90;
-const PROPORTIONAL_DECLINE_CEILING: f64 = 0.995;
+/// WHAT A DUMP COSTS NOW, over 10 complete runs on this tree: one msgpack image of the store,
+/// 38.51..38.52 B per record held, with a fixed term of -3,178..-3,714 B, which is
+/// -0.345%..-0.403% of what a dump costs at SMALL; the proportional arm climbs 1.0033..1.0038x;
+/// the held-out model error is 0.517..0.542%. That is a cost PROPORTIONAL to the store, with a
+/// drift of about a third of a percent upward across a ten-fold corpus. There is no fixed term to
+/// amortise any more, and the claim "the cost is affine with a positive fixed term" cannot be made
+/// about it.
+///
+/// WHAT THE BANDS CLAIM NOW. That a dump's cost is still a per-record term plus nothing much:
+/// within +-2% of a dump at SMALL as a fixed term, and a proportional arm that moves by no more than
+/// -1%..+2% over the corpus step. Each edge refuses a different change. A fixed term ABOVE the
+/// ceiling is a per-dump overhead that was not there (a second copy of something, a header that
+/// grew); one BELOW the floor, and a proportional arm above its ceiling, are a cost per record that
+/// rises with the size of the store -- the early shape of a quadratic. A proportional arm BELOW its
+/// floor is a fixed term big enough to be amortised, the shape this guard used to require.
+///
+/// WHAT IT NO LONGER CLAIMS. It does not claim the dump amortises anything. The #2121 intent --
+/// refuse a dump whose cost is proportional to the store -- is not something this guard can hold
+/// for a whole-image msgpack dump, because that cost IS proportional; what is held instead is that
+/// it is not WORSE than proportional beyond the margin above. The margin is about 5x the values
+/// measured and 6x the 0.30-point drift a large arm has been seen to add, so it is not tight: a
+/// super-proportional term under about 2% over this step passes.
+const FIXED_TERM_SHARE_FLOOR: f64 = -0.02;
+const FIXED_TERM_SHARE_CEILING: f64 = 0.02;
+/// Band on the PROPORTIONAL arm's written-per-byte-released, large over small. Measured
+/// 1.0033..1.0038x over 10 runs; see the note above for what each edge refuses.
+const PROPORTIONAL_DECLINE_FLOOR: f64 = 0.99;
+const PROPORTIONAL_DECLINE_CEILING: f64 = 1.02;
 
 /// Set the rolling threshold for THIS THREAD and put it back on drop, panic included.
 struct RollingThreshold;
@@ -221,6 +239,17 @@ impl Drop for RollingThreshold {
 fn roll_at(bytes: u64) -> RollingThreshold {
     crate::index_log::set_index_log_segment_bytes_for_test(Some(bytes));
     RollingThreshold
+}
+
+fn wal_roll_at(bytes: u64) -> impl Drop {
+    struct ResetWalRoll;
+    impl Drop for ResetWalRoll {
+        fn drop(&mut self) {
+            crate::wal::set_wal_segment_bytes_for_test(None);
+        }
+    }
+    crate::wal::set_wal_segment_bytes_for_test(Some(bytes));
+    ResetWalRoll
 }
 
 /// The kernel's own count of bytes THIS THREAD has written, from outside every book the engine
@@ -242,11 +271,34 @@ fn bytes_written_now() -> Option<u64> {
     None
 }
 
-/// Every file under `root`, by path, with its length and mtime.
+/// The directory under a store root that belongs to the block cache's own embedded database.
+///
+/// THE ONE DIRECTORY THIS TEST'S FILE ACCOUNTING DOES NOT LOOK AT. The cache database runs its own
+/// background threads, and its info log (`cache/rocksdb-cache-blocks/LOG`) gains a few KB whenever
+/// one of them flushes a memtable or dumps statistics. Measured with a per-file tree diff: in one
+/// run `LOG` went 30,611 -> 33,888 B inside a measured dump, which put 33,888 B of "changed file"
+/// into the books against bytes the measuring thread never wrote and failed the residual below
+/// with -33,888; the other arms of that run, and every arm of the runs beside it, had no `cache/`
+/// entry in the diff at all. Two earlier runs failed the same assertion with -33,523 and -33,524,
+/// the same size, and were not diffed.
+///
+/// Leaving it out does not weaken the residual, because the residual is
+/// `bytes THIS THREAD wrote - bytes in changed files`: a background thread's write is in neither
+/// side's honest total, and a byte the MEASURING thread wrote under here would appear on the kernel
+/// side with nothing to match it and fail the residual as a POSITIVE number. Both halves are
+/// pinned by `a_byte_the_measuring_thread_writes_under_the_cache_dir_is_still_a_residual`.
+const BACKGROUND_DB_DIR: &str = "cache";
+
+/// Every file under `root`, by path, with its length and mtime -- except the block cache's own
+/// database directory, see `BACKGROUND_DB_DIR`.
 fn tree_snapshot(root: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
     let mut out = BTreeMap::new();
+    let background_db = root.join(BACKGROUND_DB_DIR);
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if dir == background_db {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -416,6 +468,9 @@ struct DumpAtSize {
     pieces_after: usize,
     wal_released: u64,
     wal_records_removed: usize,
+    wal_segments_dropped: usize,
+    wal_segment_bytes_dropped: u64,
+    wal_bytes_copied: u64,
     /// Whether the sweep errored. Its `Result` is dropped with `.ok()`, so without this the
     /// three fields above are defaults that read exactly like a reading.
     wal_sweep_failed: bool,
@@ -517,8 +572,12 @@ fn measure_dump(dir: &Path, corpus: usize, suffix: usize) -> DumpAtSize {
             .saturating_sub(report.index_log_bytes_after),
         index_log_records_removed: report.index_log_records_removed,
         pieces_after: store.piece_count(SHARD),
-        wal_released: report.wal_bytes_before.saturating_sub(report.wal_bytes_after),
+        wal_released: report.wal_bytes_before.saturating_sub(report.wal_bytes_after)
+            .saturating_add(report.wal_segment_bytes_dropped),
         wal_records_removed: report.wal_records_removed,
+        wal_segments_dropped: report.wal_segments_dropped,
+        wal_segment_bytes_dropped: report.wal_segment_bytes_dropped,
+        wal_bytes_copied: report.wal_bytes_copied,
         wal_sweep_failed: report.wal_sweep_failed,
     }
 }
@@ -579,7 +638,7 @@ fn show(tag: &str, measured: &DumpAtSize) {
         measured.piece_paths,
     );
     eprintln!(
-        "DUMP {tag} corpus={} | RELEASE index_log={} B in {} records, pieces {}->{} | WAL {} B in {} records (log held {} records, {} B) | written per byte released {:.4}",
+        "DUMP {tag} corpus={} | RELEASE index_log={} B in {} records, pieces {}->{} | WAL {} B, active records removed {}, whole segments {} ({} B), copied {} B (log held {} records, {} B) | written per byte released {:.4}",
         measured.corpus,
         measured.index_log_released,
         measured.index_log_records_removed,
@@ -587,6 +646,9 @@ fn show(tag: &str, measured: &DumpAtSize) {
         measured.pieces_after,
         measured.wal_released,
         measured.wal_records_removed,
+        measured.wal_segments_dropped,
+        measured.wal_segment_bytes_dropped,
+        measured.wal_bytes_copied,
         measured.wal_records_before,
         measured.wal_bytes_on_disk_before,
         measured.written_per_byte_released(),
@@ -832,9 +894,10 @@ fn what_a_dump_costs_and_releases_at_two_corpus_sizes() {
     assert!(
         fixed_term_share > FIXED_TERM_SHARE_FLOOR && fixed_term_share < FIXED_TERM_SHARE_CEILING,
         "AFFINE: the fitted fixed term is {fixed_term:.0} B, {:.3}% of the {} B a dump costs at \
-         {:.0} records held, outside {:.1}%..{:.1}%. This is the term that makes the cost AFFINE \
-         rather than proportional: at zero the control arm below would be exactly FLAT, and the \
-         only reason it declines is that this term is being amortised over a larger release",
+         {:.0} records held, outside {:.1}%..{:.1}%. A dump writes one msgpack image of the store, \
+         so this term is expected near zero (measured -0.36%..-0.40%). Above the ceiling a dump \
+         has gained a per-dump overhead; below the floor its cost per record is rising with the \
+         size of the store",
         fixed_term_share * 100.0,
         small_proportional.kernel_bytes_written,
         records_held(small_proportional),
@@ -842,21 +905,14 @@ fn what_a_dump_costs_and_releases_at_two_corpus_sizes() {
         FIXED_TERM_SHARE_CEILING * 100.0
     );
 
-    // CONTROL ARM, restated 2026-10-06. It asserted this arm was FLAT to within 1%, which is
-    // false about a correct store, and it was the only failure left in this suite.
+    // CONTROL ARM, re-derived with the bands above. With the release grown in proportion to the
+    // store, a dump that costs a per-record term and nothing else writes the same number of bytes
+    // per byte released at both sizes: the ratio is ~1. It was 0.9304x while a dump carried a large
+    // positive fixed term that a larger release amortised, and that term went with the JSON image.
     //
-    // An AFFINE cost over a PROPORTIONAL release is not flat. The per-record term cancels against
-    // the release and what is left is the fixed term divided by a release ten times larger, so
-    // the ratio FALLS a little as that term is amortised -- by the amount the fitted share above
-    // accounts for, 0.9663x measured against 0.9912x at a 1% fixed term and 0.9102x at a 10% one.
-    // The band and the share band are one claim counted twice, once at the cost and once here.
-    //
-    // The control still does the job it was written for. The SUBJECT climbs 8.242x and this arm
-    // does not climb at all, and that contrast is what makes the climb the CADENCE rather than
-    // this test's apparatus: if BOTH arms climbed, the measurement would be saying something
-    // about the fixture. Both edges are load-bearing -- the CEILING refuses a flat arm, which is
-    // what a cost proportional to the store with no fixed term would produce, and the FLOOR
-    // refuses a climb.
+    // The control still does the job it was written for. The SUBJECT arm climbs 8.57x and this arm
+    // does not climb: that contrast is what makes the climb the CADENCE rather than this test's
+    // apparatus. If BOTH arms climbed, the measurement would be saying something about the fixture.
     let proportional_decline = proportional_ratio_large / proportional_ratio_small;
     assert!(
         proportional_decline > PROPORTIONAL_DECLINE_FLOOR
@@ -864,9 +920,9 @@ fn what_a_dump_costs_and_releases_at_two_corpus_sizes() {
         "CONTROL: with the release grown in proportion to the store, a dump wrote \
          {proportional_ratio_small:.4} bytes per byte released at {} records and \
          {proportional_ratio_large:.4} at {} -- {proportional_decline:.4}x, outside {:.3}..{:.3}. \
-         Above the ceiling this arm has gone FLAT, which would say a dump's cost had become \
-         proportional to the store with no fixed term left to amortise; below the floor it is \
-         moving with the corpus, and the fixed arm's climb is then not the cadence",
+         Above the ceiling a dump's cost per record is rising with the size of the store; below the \
+         floor a fixed term large enough to be amortised has come back, and the fixed arm's climb \
+         is then no longer only the cadence",
         small_proportional.corpus,
         large_proportional.corpus,
         PROPORTIONAL_DECLINE_FLOOR,
@@ -913,6 +969,81 @@ fn what_a_dump_costs_and_releases_at_two_corpus_sizes() {
 ///
 /// rust-internal: prices the engine's own reclaim reporting, no product behaviour
 #[test]
+fn catalog_segment_reclaim_matches_removed_files_and_restores_keys() {
+    const RECORDS: usize = 1_200;
+    let _rolling = roll_at(ROLL_BYTES);
+    let _slab_values = crate::engine::value_once_in_test(false);
+    let _wal_rolling = wal_roll_at(64 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = release_engine(dir.path());
+    for index in 0..RECORDS {
+        assert!(engine.execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringSet {
+                key: format!("segment-{index:08}"),
+                value: format!("payload-{index:08}-{}", "x".repeat(96)).into_bytes(),
+            },
+        }).status.ok);
+    }
+    let wal = engine.write_ahead_log_store();
+    let wal_root = wal.info(SHARD).unwrap().path.parent().unwrap().to_path_buf();
+    let before = crate::wal::wal_piece_extents_for_test(&wal_root, SHARD)
+        .into_iter().map(|(path, _, _, _)| {
+            let bytes = path.metadata().unwrap().len();
+            (path, bytes)
+        }).collect::<std::collections::BTreeMap<_, _>>();
+    assert!(before.len() > 1, "the fixture must contain rolled WAL segments");
+    let report = engine.dump_and_reclaim_index_logs_with_min_reclaimable(SHARD, 0).unwrap();
+    assert!(!report.wal_sweep_failed);
+    assert_eq!(report.wal_retention_floor, None, "all values were written to slabs");
+    let removed = before.iter().filter(|(path, _)| !path.exists()).collect::<Vec<_>>();
+    assert!(!removed.is_empty(), "the fixture must physically unlink a segment");
+    assert_eq!(report.wal_segments_dropped, removed.len());
+    let removed_bytes: u64 = removed.iter().map(|(_, bytes)| **bytes).sum();
+    assert_eq!(report.wal_segment_bytes_dropped, removed_bytes);
+    let before_bytes: u64 = before.values().sum();
+    let after_bytes: u64 = crate::wal::wal_piece_extents_for_test(&wal_root, SHARD)
+        .iter().map(|(path, _, _, _)| path.metadata().unwrap().len()).sum();
+    assert_eq!(before_bytes - after_bytes,
+        report.wal_bytes_before.saturating_sub(report.wal_bytes_after)
+            + report.wal_segment_bytes_dropped);
+    if report.wal_rewrite_skipped {
+        assert_eq!(report.wal_bytes_before, report.wal_bytes_after);
+        assert_eq!(report.wal_bytes_copied, 0);
+    } else {
+        assert!(report.wal_bytes_copied > 0, "the active file still retains the last record");
+    }
+    println!("CATALOG_RECLAIM records={RECORDS} active_records_removed={} segments={} segment_bytes={} copied_bytes={} rewrite_skipped={}",
+        report.wal_records_removed, report.wal_segments_dropped,
+        report.wal_segment_bytes_dropped, report.wal_bytes_copied, report.wal_rewrite_skipped);
+
+    let mut old_shape = serde_json::to_value(&report).unwrap();
+    for field in ["wal_segments_dropped", "wal_segment_bytes_dropped", "wal_bytes_copied", "wal_rewrite_skipped"] {
+        old_shape.as_object_mut().unwrap().remove(field);
+    }
+    let decoded: crate::engine::reports::CatalogDumpReclaimReport = serde_json::from_value(old_shape).unwrap();
+    assert_eq!((decoded.wal_segments_dropped, decoded.wal_segment_bytes_dropped, decoded.wal_bytes_copied), (0, 0, 0));
+    assert!(!decoded.wal_rewrite_skipped);
+    drop(wal);
+    drop(engine);
+    let restored = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join("restart-cache"),
+        dir.path().join("blocks"), dir.path().join("indexes"),
+    );
+    restored.load_shard(SHARD);
+    for index in 0..RECORDS {
+        let got = restored.execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringGet { key: format!("segment-{index:08}") },
+        });
+        assert!(got.status.ok, "{index}: {:?}", got.status);
+        assert_eq!(got.response, CommandResponse::Bytes {
+            value: Some(format!("payload-{index:08}-{}", "x".repeat(96)).into_bytes()),
+        });
+    }
+}
+
+#[test]
 fn a_dump_reports_the_same_write_ahead_log_release_whether_or_not_one_happened() {
     const CONTROL_RECORDS: usize = 1_200;
     let _rolling = roll_at(ROLL_BYTES);
@@ -936,28 +1067,51 @@ fn a_dump_reports_the_same_write_ahead_log_release_whether_or_not_one_happened()
         .expect("APPARATUS: the empty-shard dump did not complete");
 
     let control_dir = tempfile::tempdir().expect("tempdir");
+    let _control_wal_rolling = wal_roll_at(8 * 1024);
     let control = release_engine(control_dir.path());
+    let _slab_values = crate::engine::value_once_in_test(false);
     seed_one_at_a_time(&control, 0, CONTROL_RECORDS);
+    // Give reclamation obsolete records in sealed pieces, not only live payloads or padding.
+    for index in 0..CONTROL_RECORDS {
+        let reply = control.execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringSet {
+                key: format!("k-{index:08}"), value: vec![b'w'; VALUE_LEN],
+            },
+        });
+        assert!(reply.status.ok, "overwrite failed: {:?}", reply.status);
+    }
     let control_wal = control.write_ahead_log_store();
-    let control_records_before = control_wal.info(SHARD).map(|info| info.records).unwrap_or(0);
+    let (control_records, truncated) = control_wal.scan_bounded(SHARD, 0, u64::MAX, 16 << 20).unwrap();
+    assert!(!truncated);
+    let control_records_before = control_records.len();
+    assert_eq!(control_records_before, 2 * CONTROL_RECORDS);
     let control_report = control
         .dump_and_reclaim_index_logs_with_min_reclaimable(SHARD, 0)
         .expect("APPARATUS: the control dump did not complete");
+    let (control_records, truncated) = control_wal.scan_bounded(SHARD, 0, u64::MAX, 16 << 20).unwrap();
+    assert!(!truncated);
+    let control_records_after = control_records.len();
     let control_released = control_report
         .wal_bytes_before
-        .saturating_sub(control_report.wal_bytes_after);
+        .saturating_sub(control_report.wal_bytes_after)
+        .saturating_add(control_report.wal_segment_bytes_dropped);
+    assert_eq!(control_report.wal_retention_floor, None,
+        "the release control must not depend on WAL-only values");
 
     eprintln!(
-        "\nDUMP WAL batched corpus={} log held {} records in {} B, dump released {} B in {} records",
+        "\nDUMP WAL batched corpus={} log held {} records in {} B, dump released {} B, active records removed {}, whole segments {}",
         batched.corpus,
         batched.wal_records_before,
         batched.wal_bytes_on_disk_before,
         batched.wal_released,
         batched.wal_records_removed,
+        batched.wal_segments_dropped,
     );
     eprintln!(
-        "DUMP WAL control one-command-at-a-time records={CONTROL_RECORDS} log held {control_records_before} records, dump released {control_released} B in {} records",
+        "DUMP WAL control one-command-at-a-time records={CONTROL_RECORDS} log held {control_records_before} records, dump released {control_released} B, active records removed {}, whole segments {}",
         control_report.wal_records_removed,
+        control_report.wal_segments_dropped,
     );
     eprintln!(
         "DUMP WAL empty shard: log held {empty_wal_records} records, dump released {} B in {} records (before={} after={})",
@@ -975,12 +1129,36 @@ fn a_dump_reports_the_same_write_ahead_log_release_whether_or_not_one_happened()
         "CONTROL: the control log held no records, so its release proves nothing"
     );
     assert!(
-        control_released > 0 && control_report.wal_records_removed > 0,
+        control_released > 0
+            && control_records_after < control_records_before
+            && (control_report.wal_records_removed > 0 || control_report.wal_segments_dropped > 0),
         "CONTROL: a dump against a log written one command at a time released {control_released} B \
-         in {} records -- this arm exists to prove a non-zero WAL release is expressible here, and \
+         in {} active records and {} whole segments -- this arm exists to prove a non-zero WAL release is expressible here, and \
          without it the subject arm's zero says nothing",
-        control_report.wal_records_removed
+        control_report.wal_records_removed,
+        control_report.wal_segments_dropped
     );
+    assert!(!control_report.wal_sweep_failed);
+    assert!(control_report.wal_segments_dropped > 0);
+    assert!(control_report.wal_segment_bytes_dropped > 0);
+    control.cache.invalidate_shard(SHARD).unwrap();
+    for index in 0..CONTROL_RECORDS {
+        let reply = control.execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringGet { key: format!("k-{index:08}") },
+        });
+        assert!(reply.status.ok);
+        assert_eq!(reply.response, CommandResponse::Bytes { value: Some(vec![b'w'; VALUE_LEN]) });
+    }
+    assert_eq!(empty_report.wal_segments_dropped, 0);
+    assert_eq!(empty_report.wal_segment_bytes_dropped, 0);
+    let mut old_json = serde_json::to_value(&control_report).unwrap();
+    old_json.as_object_mut().unwrap().remove("wal_segments_dropped");
+    old_json.as_object_mut().unwrap().remove("wal_segment_bytes_dropped");
+    let old: crate::engine::reports::CatalogDumpReclaimReport = serde_json::from_value(old_json).unwrap();
+    assert_eq!(old.wal_segments_dropped, 0);
+    assert_eq!(old.wal_segment_bytes_dropped, 0);
+    assert_eq!(old.wal_bytes_before, control_report.wal_bytes_before);
     // SUBJECT. This arm reported 0 B in 0 records when it was written, and the assertion here
     // said so. The cause was found -- the reclaim walk stripped a trailing delimiter off a
     // binary frame, which declares its own length, so a payload ending in `0x0A` read one byte
@@ -988,12 +1166,13 @@ fn a_dump_reports_the_same_write_ahead_log_release_whether_or_not_one_happened()
     // Inverted rather than loosened, per the note this assertion used to carry: the arm still
     // has to say something, and what it says now is that the batch path releases.
     assert!(
-        batched.wal_released > 0 && batched.wal_records_removed > 0,
-        "SUBJECT: the dump released {} B in {} records from a log holding {} records in {} bytes. \
+        batched.wal_released > 0 && (batched.wal_records_removed > 0 || batched.wal_segments_dropped > 0),
+        "SUBJECT: the dump released {} B in {} active records and {} whole segments from a log holding {} records in {} bytes. \
          A batch-written log reclaims now; a zero here is that defect returning, not a log with \
          nothing to give -- the fixture assertions above have already shown it holds records",
         batched.wal_released,
         batched.wal_records_removed,
+        batched.wal_segments_dropped,
         batched.wal_records_before,
         batched.wal_bytes_on_disk_before
     );
@@ -1007,7 +1186,9 @@ fn a_dump_reports_the_same_write_ahead_log_release_whether_or_not_one_happened()
     );
     let empty_released = empty_report
         .wal_bytes_before
-        .saturating_sub(empty_report.wal_bytes_after);
+        .saturating_sub(empty_report.wal_bytes_after)
+        .saturating_add(empty_report.wal_segment_bytes_dropped);
+    assert_eq!((empty_report.wal_segments_dropped, empty_report.wal_segment_bytes_dropped, empty_report.wal_bytes_copied), (0, 0, 0));
     assert_ne!(
         (batched.wal_released, batched.wal_records_removed),
         (empty_released, empty_report.wal_records_removed),
@@ -2236,4 +2417,66 @@ fn every_production_dump_cadence_check_reads_the_store_for_its_threshold() {
             && PERSISTENCE.contains("crate::index_log::INDEX_DUMP_BASE_FRACTION_DIVISOR"),
         "engine/engine_persistence.rs no longer applies the relative term at all"
     );
+}
+
+/// THE EXCLUSION ABOVE MUST NOT HIDE A WRITE THE DUMP MAKES.
+///
+/// Two halves, because "left it out" can fail two ways. A background thread's write under
+/// `cache/` must reach NEITHER side of the residual -- not the files, not this thread's kernel
+/// count -- and a write by the MEASURING thread under `cache/` must reach the kernel side alone and
+/// so leave a residual equal to its size. The third case is the control that the residual still
+/// reads zero when this thread writes into a directory that IS accounted.
+#[test]
+fn a_byte_the_measuring_thread_writes_under_the_cache_dir_is_still_a_residual() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = dir.path().join(BACKGROUND_DB_DIR).join("rocksdb-cache-blocks");
+    let indexes = dir.path().join("indexes");
+    std::fs::create_dir_all(&cache).expect("cache dir");
+    std::fs::create_dir_all(&indexes).expect("indexes dir");
+
+    // Case 1: ANOTHER thread writes 3,000 B into the cache dir while the span is open.
+    let before = tree_snapshot(dir.path());
+    let wchar_before = bytes_written_now().expect("APPARATUS: no wchar line");
+    let background = cache.join("LOG");
+    std::thread::spawn(move || std::fs::write(background, vec![b'x'; 3_000]).expect("write"))
+        .join()
+        .expect("background writer");
+    let wchar_after = bytes_written_now().expect("APPARATUS: no wchar line");
+    let after = tree_snapshot(dir.path());
+    assert!(
+        changed_files(&before, &after).is_empty(),
+        "a file the cache database's thread wrote reached the books: {:?}",
+        changed_files(&before, &after)
+    );
+    assert_eq!(
+        wchar_after - wchar_before,
+        0,
+        "another thread's write reached this thread's kernel count"
+    );
+
+    // Case 2: THIS thread writes 5,000 B into the cache dir. The files do not see it; the kernel
+    // does; the residual is the whole write.
+    let before = tree_snapshot(dir.path());
+    let wchar_before = bytes_written_now().expect("APPARATUS: no wchar line");
+    std::fs::write(cache.join("written-by-the-dump"), vec![b'y'; 5_000]).expect("write");
+    let wchar_after = bytes_written_now().expect("APPARATUS: no wchar line");
+    let after = tree_snapshot(dir.path());
+    let attributed: u64 = changed_files(&before, &after).iter().map(|(_, len)| *len).sum();
+    assert_eq!(attributed, 0, "the cache dir is meant to be outside the file accounting");
+    assert_eq!(
+        (wchar_after - wchar_before) as i64 - attributed as i64,
+        5_000,
+        "a byte the measuring thread wrote under the cache dir must stay a residual, or the \
+         exclusion has hidden a write a dump could make"
+    );
+
+    // Case 3 (control): the same write into an ACCOUNTED directory leaves residual zero.
+    let before = tree_snapshot(dir.path());
+    let wchar_before = bytes_written_now().expect("APPARATUS: no wchar line");
+    std::fs::write(indexes.join("shard-1.index.json"), vec![b'z'; 5_000]).expect("write");
+    let wchar_after = bytes_written_now().expect("APPARATUS: no wchar line");
+    let after = tree_snapshot(dir.path());
+    let attributed: u64 = changed_files(&before, &after).iter().map(|(_, len)| *len).sum();
+    assert_eq!(attributed, 5_000, "denominator: an accounted write must be seen");
+    assert_eq!((wchar_after - wchar_before) as i64 - attributed as i64, 0);
 }

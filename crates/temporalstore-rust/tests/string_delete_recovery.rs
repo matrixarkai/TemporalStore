@@ -16,7 +16,7 @@
 //! **It fails**, and `StringDelete` is a fifth kind:
 //!
 //!     wal_replay_outcome_refused: WAL replay could not install a recorded string outcome at
-//!     sequence 3 ... (address UNRESOLVED, component missing)
+//!     sequence 3 ... (address UNRESOLVED, element name missing)
 //!
 //! A FIRST VERSION OF THIS TEST PASSED, and it was wrong. It called `unload_shard` before
 //! reopening, which flushes the index, so the reopened engine read a base that already had the
@@ -40,7 +40,7 @@ fn unique_root(name: &str) -> PathBuf {
 }
 
 fn new_engine(root: &PathBuf) -> TemporalEngine {
-    for sub in ["cache", "pages", "indexes"] {
+    for sub in ["cache", "blocks", "indexes"] {
         std::fs::create_dir_all(root.join(sub)).expect("create engine dir");
     }
     let engine = TemporalEngine::with_local_dirs(

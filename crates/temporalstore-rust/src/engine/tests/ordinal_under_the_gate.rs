@@ -8,15 +8,15 @@
 //! `container_block_ordinal` assigns a container element its POSITION, and an overwrite of the same
 //! element must reuse that position rather than take a new one --
 //! `container_block_ordinal::an_overwrite_keeps_the_members_ordinal_rather_than_climbing` pins that
-//! for the ungated path. The mechanism is an identity branch: the walk looks for a page already
-//! filed under this element's component and, finding one, returns the ordinal that page holds.
+//! for the ungated path. The mechanism is an identity branch: the walk looks for a block already
+//! filed under this element's element name and, finding one, returns the ordinal that block holds.
 //!
 //! # WHY THE GATE BREAKS IT, AND WHY NO EXISTING TEST SEES THAT
 //!
-//! Under one entry per page the entry carries NO component, so
-//! `page.component.as_deref() == Some(component)` never matches and the walk falls through to
+//! Under one entry per block the entry carries NO element name, so
+//! `block.element_name.as_deref() == Some(element_name)` never matches and the walk falls through to
 //! `highest + 1`. Every rewrite of one member then takes a fresh ordinal, which is a fresh
-//! `block_id`, which is a fresh ADDRESS -- so a member rewritten five times leaves five pages
+//! `block_id`, which is a fresh ADDRESS -- so a member rewritten five times leaves five blocks
 //! instead of overwriting one.
 //!
 //! The existing guard cannot see this: it reads no environment variable, so it runs with the gate
@@ -25,8 +25,8 @@
 //!
 //! # WHERE THE ORDINAL COMES FROM INSTEAD
 //!
-//! Not from a page read -- `container_block_ordinal` is handed the index and nothing that could
-//! fetch a page, and adding a fetch to a write path inside a footprint change is the scope drift
+//! Not from a block read -- `container_block_ordinal` is handed the index and nothing that could
+//! fetch a block, and adding a fetch to a write path inside a footprint change is the scope drift
 //! this series has already declined once.
 //!
 //! It comes from the RESIDENT MAP, which is keyed by the element and whose value carries the
@@ -62,71 +62,69 @@ fn load_on(engine: &TemporalEngine) {
     assert!(response.status.ok, "load failed: {:?}", response.status);
 }
 
-/// Distinct page addresses, and the block ids on them, for one set object.
+/// Distinct block addresses, and the block ids on them, for one set object.
 fn blocks_and_ordinals(engine: &TemporalEngine, object_key: &str) -> (usize, Vec<u64>) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 loaded");
-    let keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-        &shard.bucket_index.object_block_lookup,
-    );
-    let mut blocks = std::collections::BTreeSet::new();
-    let mut ordinals = std::collections::BTreeSet::new();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.model_id.as_str() != "set"
-                || !keys
-                    .live_identity(bucket.routing_bucket, *handle)
-                    .is_some_and(|(_, named)| &**named == object_key)
-                || block.deleted
-            {
-                continue;
-            }
-            blocks.insert((
-                block.address.block_slab_id(),
-                block.address.offset(),
-                block.address.length(),
-            ));
-            if let Some(block_id) = block.address.block_id() {
-                ordinals.insert(block_id);
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 loaded");
+        let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+        let mut blocks = std::collections::BTreeSet::new();
+        let mut ordinals = std::collections::BTreeSet::new();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.model_id().as_str() != "set"
+                    || !keys
+                        .live_identity(bucket.routing_bucket, *handle)
+                        .is_some_and(|(_, named)| &**named == object_key)
+                    || block.deleted()
+                {
+                    continue;
+                }
+                blocks.insert((
+                    block.address.block_slab_id(),
+                    block.address.offset(),
+                    block.address.length(),
+                ));
+                if let Some(block_id) = block.address.block_id() {
+                    ordinals.insert(block_id);
+                }
             }
         }
-    }
-    (blocks.len(), ordinals.into_iter().collect())
+        (blocks.len(), ordinals.into_iter().collect())
+    })
 }
 
-/// Every live set entry of this object, as (component, slab, offset, length, block_id), so a
+/// Every live set entry of this object, as (element name, slab, offset, length, block_id), so a
 /// surprising entry count can be read rather than guessed at.
 fn entry_rows(engine: &TemporalEngine, object_key: &str) -> Vec<String> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 loaded");
-    // `identity_of` RATHER THAN THE LIVE INVERSION, because this listing is the one that
-    // includes tombstones -- its rows print `deleted=` -- and a deleted page is named by the
-    // bucket's removal row instead of by the object lookup.
-    let keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-        &shard.bucket_index.object_block_lookup,
-    );
-    let mut rows = Vec::new();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.model_id.as_str() != "set"
-                || !keys
-                    .identity_of(bucket, *handle, block)
-                    .is_some_and(|beside| &**beside.object_key == object_key)
-            {
-                continue;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 loaded");
+        // `identity_of` RATHER THAN THE LIVE INVERSION, because this listing is the one that
+        // includes tombstones -- its rows print `deleted=` -- and a deleted block is named by the
+        // bucket's removal row instead of by the object lookup.
+        let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+        let mut rows = Vec::new();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.model_id().as_str() != "set"
+                    || !keys
+                        .identity_of(bucket, *handle, block)
+                        .is_some_and(|beside| &**beside.object_key == object_key)
+                {
+                    continue;
+                }
+                rows.push(format!(
+                    "deleted={} element name=None slab={} off={} len={} block_id={:?}",
+                    block.deleted(),
+                    block.address.block_slab_id(),
+                    block.address.offset(),
+                    block.address.length(),
+                    block.address.block_id()
+                ));
             }
-            rows.push(format!(
-                "deleted={} component=None slab={} off={} len={} block_id={:?}",
-                block.deleted,
-                block.address.block_slab_id(),
-                block.address.offset(),
-                block.address.length(),
-                block.address.block_id()
-            ));
         }
-    }
-    rows.sort();
-    rows
+        rows.sort();
+        rows
+    })
 }
 
 /// Rewrite ONE member `REWRITES` times under `gate_on`, and report what the index holds after.
@@ -155,9 +153,10 @@ fn rewrites_under(gate_on: bool) -> (usize, Vec<u64>, usize, Vec<String>) {
     // How many members the resident map holds, so a row cannot be read as correct because the
     // object vanished.
     let resident = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1 loaded");
-        shard.sets.get("ord/set").map(|m| m.len()).unwrap_or(0)
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1 loaded");
+            shard.bucket_index.sets.get("ord/set").map(|m| m.len()).unwrap_or(0)
+        })
     };
     let rows_detail = entry_rows(&engine, "ord/set");
     drop(engine);
@@ -188,7 +187,7 @@ fn an_overwrite_keeps_the_members_ordinal_under_either_projection() {
         );
         assert!(
             *blocks > 0,
-            "gate {label}: no page is filed for the object at all, so the count below compares \
+            "gate {label}: no block is filed for the object at all, so the count below compares \
              absences"
         );
     }
@@ -196,35 +195,35 @@ fn an_overwrite_keeps_the_members_ordinal_under_either_projection() {
     // THE ORDINAL DOES NOT CLIMB, ON EITHER ARM, AND THAT IS WHAT THIS STEP FIXES.
     //
     // An overwrite is the same element in the same position. Under the gate the entry carries no
-    // component, so `container_block_ordinal`'s identity branch cannot find the member's own
-    // previous page and falls through to `highest + 1` -- measured before the fix as ordinals
-    // [0, 1]. The position now comes from `shard.sets[key][member].block_id()`: the map that is
+    // element name, so `container_block_ordinal`'s identity branch cannot find the member's own
+    // previous block and falls through to `highest + 1` -- measured before the fix as ordinals
+    // [0, 1]. The position now comes from `shard.bucket_index.sets[key][member].block_id()`: the map that is
     // keyed by the member, holding the address it currently occupies, which IS its position.
-    // Authoritative rather than derived, and no page read.
+    // Authoritative rather than derived, and no block read.
     for (label, _blocks, ordinals, _resident) in &rows {
         assert_eq!(
             vec![0u64],
             *ordinals,
             "gate {label}: one member rewritten {REWRITES} times holds ordinals {ordinals:?}. An \
              overwrite must reuse the member's position; a climbing ordinal is a fresh block id, a \
-             fresh address, and therefore a fresh page"
+             fresh address, and therefore a fresh block"
         );
     }
 
     // THE ENTRY COUNTS, AND THE GATED ONE HAS CHANGED -- IT IS NOW ONE ON BOTH ARMS.
     //
-    // This engine APPENDS a page per write; it does not modify one in place. The ungated path
+    // This engine APPENDS a block per write; it does not modify one in place. The ungated path
     // always held ONE entry because its replacement is scoped BY THE ELEMENT -- the write unnames
-    // the element's own previous page.
+    // the element's own previous block.
     //
-    // THIS SAID A PAGE-NAMED ENTRY CANNOT CARRY THAT SCOPE, and that was true of a supersede keyed
+    // THIS SAID A BLOCK-NAMED ENTRY CANNOT CARRY THAT SCOPE, and that was true of a supersede keyed
     // on the address the write LANDS at: a rewrite lands at a new address, matches no existing
-    // entry, and leaves the previous one behind as a stale live entry over a dead page. It was
+    // entry, and leaves the previous one behind as a stale live entry over a dead block. It was
     // asserted here as `> 1` and described as a transient the next derivation heals.
     //
-    // THE WRITE PATH CARRIES THE SCOPE NOW. The filer is told which page the write REPLACES -- the
+    // THE WRITE PATH CARRIES THE SCOPE NOW. The filer is told which block the write REPLACES -- the
     // element's previous address, read from the resident map, which is keyed by the element and so
-    // still holds it at filing time -- and retires that page's entry when no sibling is left on
+    // still holds it at filing time -- and retires that block's entry when no sibling is left on
     // it. So the gated arm leaves ONE entry, the same as the ungated one, and the transient does
     // not exist to be healed. Asserted as an exact count in both rows, because `> 1` was satisfied
     // by exactly the stranding the change removes and would now be satisfied by nothing at all.
@@ -235,8 +234,8 @@ fn an_overwrite_keeps_the_members_ordinal_under_either_projection() {
     );
     assert_eq!(
         1, rows[1].1,
-        "gate on: {} entries where one live page should leave one. More than one means the \
-         supersede did not retire the page this rewrite vacated -- a live entry over a page no \
+        "gate on: {} entries where one live block should leave one. More than one means the \
+         supersede did not retire the block this rewrite vacated -- a live entry over a block no \
          element is on, which under this gate is a claim of membership",
         rows[1].1
     );
@@ -245,8 +244,8 @@ fn an_overwrite_keeps_the_members_ordinal_under_either_projection() {
 /// AND A DERIVATION DROPS AN ENTRY NO ELEMENT CARRIES, WHICH THE SERIES STILL RESTS ON.
 ///
 /// The projection reads the resident map, which holds only the CURRENT address of each element, so
-/// an entry naming a page no element is on is not emitted again. That property is what makes one
-/// entry per live page reachable by a derivation at all.
+/// an entry naming a block no element is on is not emitted again. That property is what makes one
+/// entry per live block reachable by a derivation at all.
 ///
 /// # THE STALE ENTRY IS PLANTED NOW, BECAUSE THE WRITE PATH NO LONGER PRODUCES ONE
 ///
@@ -256,9 +255,9 @@ fn an_overwrite_keeps_the_members_ordinal_under_either_projection() {
 /// there being more than one entry first.
 ///
 /// THAT FLOOR IS NOW UNREACHABLE, and that is the point rather than a problem: the filer is told
-/// which page a rewrite REPLACES and retires it, so five rewrites leave ONE entry and there is no
+/// which block a rewrite REPLACES and retires it, so five rewrites leave ONE entry and there is no
 /// transient left to heal. Restated rather than deleted, because the derivation's property is not
-/// about how the stale entry got there -- a compaction that relocates pages, a fold of a delta
+/// about how the stale entry got there -- a compaction that relocates blocks, a fold of a delta
 /// written by an older binary, and a bug in some future filer all produce the same state. So the
 /// entry is planted directly, at an address no element holds, and the derivation is asked the same
 /// question about it.
@@ -294,52 +293,51 @@ fn a_derivation_drops_the_entry_no_element_carries_any_more() {
         written.len()
     );
 
-    // PLANT: one more live entry for the same object, over a page the resident map does not name.
+    // PLANT: one more live entry for the same object, over a block the resident map does not name.
     {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard 1 loaded");
-        let (start, end) = shard.routing_range();
-        let routing_bucket =
-            crate::engine::block_routing_bucket("heal/set", start, end);
-        let orphan = crate::block_store::ElementEntry::from_parts(
-            4_096, 8_192, 48, Some(7), None,
-        );
-        let planted_key: std::sync::Arc<str> = std::sync::Arc::from("heal/set");
-        let block = crate::engine::state::BlockIndex {
-            model_id: crate::engine::storage_bucket_internals::stored_model_kind("set"),
-            address: orphan,
-            dirty: false,
-            deleted: false,
-        };
-        // AND THE PLANT FILES THE OBJECT LOOKUP TOO, WHICH IT HAD TO START DOING.
-        //
-        // `BucketNode::insert_block` files the BUCKET's page index and nothing else -- it is handed
-        // a `BlockSlabLiveIndex` and never sees the `CoreIndex` -- so a plant that stopped there
-        // left a page the shard's object lookup does not name. While the entry carried its own
-        // copy of the identity that cost nothing: every walk read the key off the page. The walks
-        // read it from BESIDE the page now, so an unfiled page is one they cannot attribute, and
-        // `entry_rows` counted ONE where this test asserts two.
-        //
-        // IT IS THE PLANT THAT WAS WRONG, NOT THE WALK. The write path files both halves -- the
-        // obligation `fold_delta_block_items` carries a note about -- so a plant that files one is
-        // planting a state this engine does not produce, and the test would have been measuring
-        // that instead of the stale entry it is about.
-        let handle = crate::engine::state::block_index_handle(&planted_key, &block);
-        let bucket = shard
-            .bucket_index
-            .bucket_map
-            .get_mut(&routing_bucket)
-            .expect("the object's bucket exists after the writes above");
-        let assigned =
-            bucket.insert_block(&planted_key, block.clone(), &mut shard.bucket_index.block_slab_live);
-        assert_eq!(
-            handle, assigned,
-            "the handle the bucket filed the plant under is not the one composed from the \
-             identity beside it, so the lookup row below would name a position the page is not at"
-        );
-        shard
-            .bucket_index
-            .insert_object_block_lookup(routing_bucket, assigned, &planted_key, &block);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard 1 loaded");
+            let (start, end) = shard.routing_range();
+            let routing_bucket =
+                crate::engine::block_routing_bucket("heal/set", start, end);
+            let orphan = crate::block_store::ElementEntry::from_parts(
+                4_096, 8_192, 48, Some(7), None,
+            );
+            let planted_key: std::sync::Arc<str> = std::sync::Arc::from("heal/set");
+            let block = crate::engine::state::BlockIndex::new(crate::engine::storage_bucket_internals::stored_model_kind("set"), orphan, false, false);
+            // AND THE PLANT FILES THE OBJECT LOOKUP TOO, WHICH IT HAD TO START DOING.
+            //
+            // `BucketNode::insert_block` files the BUCKET's block index and nothing else -- it is handed
+            // a `BlockSlabLiveIndex` and never sees the `CoreIndex` -- so a plant that stopped there
+            // left a block the shard's object lookup does not name. While the entry carried its own
+            // copy of the identity that cost nothing: every walk read the key off the block. The walks
+            // read it from BESIDE the block now, so an unfiled block is one they cannot attribute, and
+            // `entry_rows` counted ONE where this test asserts two.
+            //
+            // IT IS THE PLANT THAT WAS WRONG, NOT THE WALK. The write path files both halves -- the
+            // obligation `fold_delta_block_items` carries a note about -- so a plant that files one is
+            // planting a state this engine does not produce, and the test would have been measuring
+            // that instead of the stale entry it is about.
+            let handle = crate::engine::state::block_index_handle(&planted_key, &block);
+            let mut bucket = shard
+                .bucket_index
+                .bucket_map
+                .get_mut(&routing_bucket)
+                .expect("the object's bucket exists after the writes above");
+            let assigned =
+                bucket.insert_block(&planted_key, block.clone(), &mut shard.bucket_index.block_slab_live);
+            assert_eq!(
+                handle, assigned,
+                "the handle the bucket filed the plant under is not the one composed from the \
+                 identity beside it, so the lookup row below would name a position the block is not at"
+            );
+            // The guard reports the dirty flag when it is dropped, so its borrow of the bucket map ends
+            // here rather than at the last use.
+            drop(bucket);
+            shard
+                .bucket_index
+                .insert_object_block_lookup(routing_bucket, assigned, &planted_key, &block);
+        })
     }
 
     let before = entry_rows(&engine, "heal/set");
@@ -354,10 +352,11 @@ fn a_derivation_drops_the_entry_no_element_carries_any_more() {
     );
 
     {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard 1 loaded");
-        let (start, end) = shard.routing_range();
-        crate::engine::storage_bucket_internals::rebuild_bucket_first_index(1, shard, start, end);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard 1 loaded");
+            let (start, end) = shard.routing_range();
+            crate::engine::storage_bucket_internals::rebuild_bucket_first_index(1, shard, start, end);
+        })
     }
 
     let after = entry_rows(&engine, "heal/set");
@@ -370,9 +369,10 @@ fn a_derivation_drops_the_entry_no_element_carries_any_more() {
     }
 
     let resident = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1 loaded");
-        shard.sets.get("heal/set").map(|m| m.len()).unwrap_or(0)
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1 loaded");
+            shard.bucket_index.sets.get("heal/set").map(|m| m.len()).unwrap_or(0)
+        })
     };
 
     assert_eq!(
@@ -383,16 +383,16 @@ fn a_derivation_drops_the_entry_no_element_carries_any_more() {
     assert_eq!(
         1,
         after.len(),
-        "after the derivation {} entr(ies) remain where one live page should leave one. A stale \
-         entry naming a page no element carries is supposed to be dropped by the derivation, \
+        "after the derivation {} entr(ies) remain where one live block should leave one. A stale \
+         entry naming a block no element carries is supposed to be dropped by the derivation, \
          because the projection reads the resident map and the resident map holds only the \
          current address",
         after.len()
     );
     assert!(
-        after[0].contains("component=None"),
+        after[0].contains("element name=None"),
         "the surviving entry is {:?}, which still names an element. Under the gate the derivation \
-         files one entry per page and a page needs no element name",
+         files one entry per block and a block needs no element name",
         after[0]
     );
 }
@@ -406,23 +406,23 @@ fn a_derivation_drops_the_entry_no_element_carries_any_more() {
 // set/list/hash that rewrites an element IN PLACE under its own identity: `HSET` on a field that
 // already exists keeps the field and takes a new address, over and over, for as long as the key
 // lives. The address-keyed lookup the fix relies on
-// (`shard.hashes.get(&key).and_then(|fields| fields.get(&field))`) has to report THIS write's own
+// (`shard.bucket_index.hashes.get(&key).and_then(|fields| fields.get(&field))`) has to report THIS write's own
 // field's CURRENT address, not a stale one left by an earlier write to a different field of the
 // same object.
 //
 // # WHY THESE TESTS PLANT RATHER THAN JUST SETTING THE ENV VAR AND WRITING
 //
 // `index_entry_names_a_block` is the single authority deciding whether an entry is filed with NO
-// component, and today it answers `true` only for `set` and `list` (`storage_bucket_internals.rs`)
+// element name, and today it answers `true` only for `set` and `list` (`storage_bucket_internals.rs`)
 // -- hash is deliberately NOT in that list yet; widening it is a later, separate step. So setting
-// `TS_CONTAINER_ONE_ENTRY_A_PAGE` alone does NOT make a `HashSet` write a component-less entry:
+// `TS_CONTAINER_ONE_ENTRY_A_PAGE` alone does NOT make a `HashSet` write an element-name-less entry:
 // the filing path still writes `Some(field)` for hash regardless of the env var, and a test that
 // only sets the var and writes would pass or fail IDENTICALLY whether or not the gated branches
 // below exist -- which would make it a placebo, not a guard.
 //
 // So these tests plant the state hash's own entries will be in once that later step lands, the
 // same technique `hash_read_union_divergence.rs` already uses to drive `HashGetAll`'s union: strip
-// `component` off the field's own live entry directly, then exercise the gated branches (which key
+// `element_name` off the field's own live entry directly, then exercise the gated branches (which key
 // on the RAW gate, `container_index_files_one_entry_a_page`, not on the kind allow-list) against
 // that planted state. That is also why the ordinal test re-plants before every round: each write
 // still files a fresh `Some(field)`-named entry regardless of the env var, because the filing path
@@ -441,50 +441,49 @@ fn a_derivation_drops_the_entry_no_element_carries_any_more() {
 /// object granularity rather than filtered to one field, so a planted entry the filing path failed
 /// to retire would show up as a second ordinal rather than being filtered out of sight.
 fn live_ordinals_hash(engine: &TemporalEngine, object_key: &str) -> Vec<u64> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 loaded");
-    let keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-        &shard.bucket_index.object_block_lookup,
-    );
-    let mut ordinals = std::collections::BTreeSet::new();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.model_id.as_str() != "hash"
-                || !keys
-                    .live_identity(bucket.routing_bucket, *handle)
-                    .is_some_and(|(_, named)| &**named == object_key)
-                || block.deleted
-            {
-                continue;
-            }
-            if let Some(block_id) = block.address.block_id() {
-                ordinals.insert(block_id);
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 loaded");
+        let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+        let mut ordinals = std::collections::BTreeSet::new();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.model_id().as_str() != "hash"
+                    || !keys
+                        .live_identity(bucket.routing_bucket, *handle)
+                        .is_some_and(|(_, named)| &**named == object_key)
+                    || block.deleted()
+                {
+                    continue;
+                }
+                if let Some(block_id) = block.address.block_id() {
+                    ordinals.insert(block_id);
+                }
             }
         }
-    }
-    ordinals.into_iter().collect()
+        ordinals.into_iter().collect()
+    })
 }
 
 
 /// THE DISCRIMINATING TEST FOR THE HASH ORDINAL FIX: writes a field, overwrites it, and checks the
-/// ordinal did not advance -- against an entry planted component-less, which is the one state
+/// ordinal did not advance -- against an entry planted element-name-less, which is the one state
 /// `container_block_ordinal`'s identity branch cannot match.
 ///
 /// # WHAT ACTUALLY CLIMBS, CORRECTED AGAINST A FIRST WRONG READING
 ///
-/// A first reading of this expected stale pages to PILE UP under the gate, the way `SetAdd`'s own
+/// A first reading of this expected stale blocks to PILE UP under the gate, the way `SetAdd`'s own
 /// gated arm documents them doing. Driven, that is not what happens here: hash retires a field's
-/// previous page by the ADDRESS the resident map held for it before the overwrite, which has
-/// nothing to do with `component`, so there is still only ONE live page after every round, planted
+/// previous block by the ADDRESS the resident map held for it before the overwrite, which has
+/// nothing to do with `element_name`, so there is still only ONE live block after every round, planted
 /// or not -- measured while writing this test as `ordinals=[0]`, never `[0, 1]`. What climbs is
-/// that ONE page's own position: with the component stripped, `container_block_ordinal`'s identity
-/// branch cannot match the single live page it is itself looking at, so `highest` is read off it
+/// that ONE block's own position: with the element name stripped, `container_block_ordinal`'s identity
+/// branch cannot match the single live block it is itself looking at, so `highest` is read off it
 /// anyway and the next write is handed `highest + 1` instead of reusing it -- `[0]`, then `[1]`,
 /// then `[2]`, climbing round over round rather than piling up. With the gated branch, every round
-/// reads `[0]`: the position comes from `shard.hashes[key][field].block_id()` instead, which is
-/// authoritative and needs no page read.
+/// reads `[0]`: the position comes from `shard.bucket_index.hashes[key][field].block_id()` instead, which is
+/// authoritative and needs no block read.
 #[test]
-fn an_overwrite_of_a_component_less_hash_entry_reuses_its_ordinal() {
+fn an_overwrite_of_an_element_name_less_hash_entry_reuses_its_ordinal() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
     load_on(&engine);
@@ -510,7 +509,7 @@ fn an_overwrite_of_a_component_less_hash_entry_reuses_its_ordinal() {
          overwrite of a known starting position"
     );
 
-    println!("\n=== one hash field, planted component=None, overwritten {REWRITES} times ===");
+    println!("\n=== one hash field, planted element name=None, overwritten {REWRITES} times ===");
     println!("  round=seed  ordinals={after_seed:?}");
 
     for round in 0..REWRITES {
@@ -542,40 +541,40 @@ fn an_overwrite_of_a_component_less_hash_entry_reuses_its_ordinal() {
         assert_eq!(
             vec![0u64],
             ordinals,
-            "round {round}: after planting component=None on the field's own live entry and \
+            "round {round}: after planting element name=None on the field's own live entry and \
              overwriting the field, the live ordinal(s) are {ordinals:?}. An overwrite must reuse \
              the field's position; a climbing ordinal is a fresh block id, a fresh address, and \
-             therefore a fresh page"
+             therefore a fresh block"
         );
     }
 }
 
-/// THE READ-SIDE COMPANION: a component-less entry must not hide a present field from `HashGet`,
+/// THE READ-SIDE COMPANION: an element-name-less entry must not hide a present field from `HashGet`,
 /// must not make `HashLen` disagree with the resident map, and must not make `HashIncrBy` read a
 /// miss and silently restart the counter at zero.
 ///
 /// # WHY TWO FIELDS, AND WHY NEITHER IS THE ONE REWRITTEN
 ///
-/// A FIRST DRAFT of this test wrote ONE field, stripped its only entry's component, and read it
+/// A FIRST DRAFT of this test wrote ONE field, stripped its only entry's element name, and read it
 /// straight back -- and `HashGet` answered correctly even against the UNFIXED code. That was not
 /// the fix working: a SECOND draft then rewrote that one field across several rounds, expecting
-/// stale pages to accumulate the way the ordinal test's own history does. They do not -- driven
-/// and checked directly: hash retires the field's PREVIOUS page by the address the resident map
-/// held before the overwrite, which has nothing to do with `component`, so there is never more
-/// than one live page per field regardless of what this test plants onto it. (That is also the
-/// corrected reading behind the ordinal test above: its climbing block id is ONE live page's
+/// stale blocks to accumulate the way the ordinal test's own history does. They do not -- driven
+/// and checked directly: hash retires the field's PREVIOUS block by the address the resident map
+/// held before the overwrite, which has nothing to do with `element_name`, so there is never more
+/// than one live block per field regardless of what this test plants onto it. (That is also the
+/// corrected reading behind the ordinal test above: its climbing block id is ONE live block's
 /// position advancing round over round, not an accumulating pile the way `SetAdd`'s gated arm
 /// leaves one.)
 ///
-/// So a single field, rewritten or not, can never be the thing that makes `component` matter here
-/// -- there is only ever one candidate page, and nothing needs to be disambiguated FROM. What the
-/// brief's mechanism (`bucket_index_block_address` matching `page.component.as_deref() ==
-/// component` on every branch) can only get wrong is choosing AMONG SEVERAL live pages of one
+/// So a single field, rewritten or not, can never be the thing that makes `element_name` matter here
+/// -- there is only ever one candidate block, and nothing needs to be disambiguated FROM. What the
+/// brief's mechanism (`bucket_index_block_address` matching `block.element_name.as_deref() ==
+/// element name` on every branch) can only get wrong is choosing AMONG SEVERAL live blocks of one
 /// object -- which needs several FIELDS, not several rewrites of one. So this plants on one field
 /// of a two-field object and leaves the other untouched, as the thing the stripped field's lookup
 /// could be confused with (or lost beside).
 #[test]
-fn a_component_less_hash_entry_is_still_answered_correctly_by_get_len_and_incrby() {
+fn an_element_name_less_hash_entry_is_still_answered_correctly_by_get_len_and_incrby() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
     load_on(&engine);
@@ -596,18 +595,18 @@ fn a_component_less_hash_entry_is_still_answered_correctly_by_get_len_and_incrby
         assert!(response.status.ok, "seeding `{field}` failed: {response:?}");
     }
 
-    // Strip ONLY `FIELD`'s entry. `SIBLING` is left exactly as written, component intact, so the
-    // object is unambiguously a two-page object and the lookup below has something real to
+    // Strip ONLY `FIELD`'s entry. `SIBLING` is left exactly as written, element name intact, so the
+    // object is unambiguously a two-block object and the lookup below has something real to
     // disambiguate FROM rather than answering by elimination over an object with nothing else on
     // it.
     // NO PLANT IS NEEDED ANY MORE, AND THAT IS WHAT IS ASSERTED INSTEAD.
     //
-    // This stripped the component off `FIELD`'s entry to manufacture the nameless entry the test is
-    // about. Hash is in the page-named set, so the entry is nameless BY CONSTRUCTION and the strip
+    // This stripped the element name off `FIELD`'s entry to manufacture the nameless entry the test is
+    // about. Hash is in the block-named set, so the entry is nameless BY CONSTRUCTION and the strip
     // removes nothing -- measured as "stripped 0 entries, not one". A plant that plants nothing is
     // the shape that makes a guard read as a tree fact while asserting only its own fixture, so it
     // is replaced by the direct statement: this object's entries carry no field name at all, and
-    // `SIBLING` is still a separate page, so the lookup below has something real to disambiguate
+    // `SIBLING` is still a separate block, so the lookup below has something real to disambiguate
     // from rather than answering by elimination.
     assert_eq!(
         0,
@@ -618,34 +617,33 @@ fn a_component_less_hash_entry_is_still_answered_correctly_by_get_len_and_incrby
     );
 
     let live_blocks = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1 loaded");
-        let keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-            &shard.bucket_index.object_block_lookup,
-        );
-        shard
-            .bucket_index
-            .bucket_map
-            .values()
-            .flat_map(|bucket| {
-                bucket
-                    .block_index
-                    .iter()
-                    .map(move |(handle, block)| (bucket.routing_bucket, *handle, block))
-            })
-            .filter(|(routing_bucket, handle, block)| {
-                block.model_id.as_str() == "hash"
-                    && keys
-                        .live_identity(*routing_bucket, *handle)
-                        .is_some_and(|(_, named)| &**named == KEY)
-                    && !block.deleted
-            })
-            .count()
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1 loaded");
+            let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+            shard
+                .bucket_index
+                .bucket_map
+                .values()
+                .flat_map(|bucket| {
+                    bucket
+                        .block_index
+                        .iter()
+                        .map(move |(handle, block)| (bucket.routing_bucket, *handle, block))
+                })
+                .filter(|(routing_bucket, handle, block)| {
+                    block.model_id().as_str() == "hash"
+                        && keys
+                            .live_identity(*routing_bucket, *handle)
+                            .is_some_and(|(_, named)| &**named == KEY)
+                        && !block.deleted()
+                })
+                .count()
+        })
     };
     assert_eq!(
         2, live_blocks,
-        "{live_blocks} live page(s) for a two-field object -- the floor below assumes exactly one \
-         planted (component=None) page and one intact (component=Some(\"{SIBLING}\")) sibling"
+        "{live_blocks} live block(s) for a two-field object -- the floor below assumes exactly one \
+         planted (element name=None) block and one intact (element name=Some(\"{SIBLING}\")) sibling"
     );
 
     let get = engine.execute(ExecuteRequest {
@@ -660,7 +658,7 @@ fn a_component_less_hash_entry_is_still_answered_correctly_by_get_len_and_incrby
         CommandResponse::Bytes { value } => assert_eq!(
             Some(b"41".to_vec()),
             value,
-            "HashGet answered {value:?} for `{FIELD}`, whose only entry is component-less, beside \
+            "HashGet answered {value:?} for `{FIELD}`, whose only entry is element-name-less, beside \
              an intact sibling entry for `{SIBLING}`; the gated branch did not reach the resident \
              map"
         ),
@@ -694,7 +692,7 @@ fn a_component_less_hash_entry_is_still_answered_correctly_by_get_len_and_incrby
     match incr.response {
         CommandResponse::Integer { value } => assert_eq!(
             42, value,
-            "HashIncrBy answered {value}, not 42; a miss through the component-less entry \
+            "HashIncrBy answered {value}, not 42; a miss through the element-name-less entry \
              restarts the counter at zero instead of reading the present value `41`"
         ),
         other => panic!("expected Integer, got {other:?}"),
@@ -707,38 +705,37 @@ fn a_component_less_hash_entry_is_still_answered_correctly_by_get_len_and_incrby
 /// collapse the entry is nameless already, so the honest statement is a count of named ones -- and
 /// a count of zero over an object that HAS entries is a stronger claim than a plant that lands.
 fn named_hash_entries(engine: &TemporalEngine, key: &str) -> usize {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 loaded");
-    let keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-        &shard.bucket_index.object_block_lookup,
-    );
-    shard
-        .bucket_index
-        .bucket_map
-        .values()
-        .flat_map(|bucket| {
-            bucket
-                .block_index
-                .iter()
-                .map(move |(handle, block)| (bucket.routing_bucket, *handle, block))
-        })
-        .filter(|(routing_bucket, handle, block)| {
-            // THE `component.is_some()` TERM IS GONE and this counter is structurally zero. An
-            // entry has no element name, so "how many hash entries name a field" has one answer
-            // for every fixture. It is left as a counter rather than deleted because the arms
-            // below PRINT it as a denominator beside the ordinal they are really about; each of
-            // those is restated at its own assertion.
-            //
-            // THE OBJECT TERM IS KEPT AND NOW ASKS THE LOOKUP, in the same shape as the three
-            // other walks in this file. It decides nothing while `false` stands beside it, and
-            // it is kept exactly so that this walk does not read as a different kind of walk
-            // from its siblings if the `false` ever comes out.
-            !block.deleted
-                && block.model_id.as_str() == "hash"
-                && keys
-                    .live_identity(*routing_bucket, *handle)
-                    .is_some_and(|(_, named)| &**named == key)
-                && false
-        })
-        .count()
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 loaded");
+        let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+        shard
+            .bucket_index
+            .bucket_map
+            .values()
+            .flat_map(|bucket| {
+                bucket
+                    .block_index
+                    .iter()
+                    .map(move |(handle, block)| (bucket.routing_bucket, *handle, block))
+            })
+            .filter(|(routing_bucket, handle, block)| {
+                // THE `element_name.is_some()` TERM IS GONE and this counter is structurally zero. An
+                // entry has no element name, so "how many hash entries name a field" has one answer
+                // for every fixture. It is left as a counter rather than deleted because the arms
+                // below PRINT it as a denominator beside the ordinal they are really about; each of
+                // those is restated at its own assertion.
+                //
+                // THE OBJECT TERM IS KEPT AND NOW ASKS THE LOOKUP, in the same shape as the three
+                // other walks in this file. It decides nothing while `false` stands beside it, and
+                // it is kept exactly so that this walk does not read as a different kind of walk
+                // from its siblings if the `false` ever comes out.
+                !block.deleted()
+                    && block.model_id().as_str() == "hash"
+                    && keys
+                        .live_identity(*routing_bucket, *handle)
+                        .is_some_and(|(_, named)| &**named == key)
+                    && false
+            })
+            .count()
+    })
 }

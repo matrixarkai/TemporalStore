@@ -65,8 +65,8 @@ fn object_index_arm(index: &ObjectIndex) -> &'static str {
 }
 
 /// THREE ARMS STILL, AND THE MIDDLE ONE IS NOW A POINTER RATHER THAN AN INLINE ENTRY. A bucket
-/// holding one page still has a representation of its own, so the ladder this is checked against is
-/// the shared [`expected_arm`]; what changed is that the single-page arm costs eight bytes in the
+/// holding one block still has a representation of its own, so the ladder this is checked against is
+/// the shared [`expected_arm`]; what changed is that the single-block arm costs eight bytes in the
 /// node instead of the width of a whole entry.
 fn block_index_map_arm(map: &BlockIndexMap) -> &'static str {
     match map {
@@ -84,18 +84,13 @@ fn dirty_key_set_arm(set: &crate::engine::state::DirtyKeySet) -> &'static str {
     }
 }
 
-// The `component: Option<&str>` parameter this took was DEAD and is gone: it was accepted and
+// The `element_name: Option<&str>` parameter this took was DEAD and is gone: it was accepted and
 // never mentioned in the `BlockIndex` below, because the field it used to fill came off the entry.
 // Two call sites were passing a value that decided nothing.
 fn probe_block(object: &str, slot: u64) -> (Arc<str>, BlockIndex) {
     (
         Arc::from(object),
-        BlockIndex {
-            model_id: crate::engine::storage_bucket_internals::StoredModelKind::String,
-            address: ElementEntry::from_parts(1, slot * 64, 64, Some(slot), Some(slot)),
-            dirty: false,
-            deleted: false,
-        },
+        BlockIndex::new(crate::engine::storage_bucket_internals::StoredModelKind::String, ElementEntry::from_parts(1, slot * 64, 64, Some(slot), Some(slot)), false, false),
     )
 }
 /// THE SHRINK QUESTION, on every path that can shrink.
@@ -164,7 +159,7 @@ fn every_inline_shape_collapses_back_on_a_fill_and_drain() {
             handles.push(map.insert(&object_key, entry, &mut live));
         }
         if map.len() != FILL as usize {
-            failures.push(format!("BlockIndexMap filled to {} pages, not {FILL}", map.len()));
+            failures.push(format!("BlockIndexMap filled to {} blocks, not {FILL}", map.len()));
         }
         let mut remaining = FILL as usize;
         while remaining > 0 {
@@ -174,14 +169,14 @@ fn every_inline_shape_collapses_back_on_a_fill_and_drain() {
             let want = expected_arm(remaining);
             let got = block_index_map_arm(&map);
             if got != want {
-                failures.push(format!("BlockIndexMap at {remaining} pages is {got}, expected {want}"));
+                failures.push(format!("BlockIndexMap at {remaining} blocks is {got}, expected {want}"));
             }
         }
     }
 
-    // --- BlockIndexMap: the retain() path, which is the OTHER way pages leave a bucket. ---
-    // One page at a time, so the one-entry tail is visited exactly as the removal drain visits it.
-    // BOTH of the page index's collapses matter and both are on this ladder: at one entry the list
+    // --- BlockIndexMap: the retain() path, which is the OTHER way blocks leave a bucket. ---
+    // One block at a time, so the one-entry tail is visited exactly as the removal drain visits it.
+    // BOTH of the block index's collapses matter and both are on this ladder: at one entry the list
     // becomes a box, and at zero the box goes too.
     {
         let mut live = crate::engine::state::BlockSlabLiveIndex::default();
@@ -201,13 +196,13 @@ fn every_inline_shape_collapses_back_on_a_fill_and_drain() {
             let got = block_index_map_arm(&map);
             if got != want {
                 failures.push(format!(
-                    "BlockIndexMap after a retain leaving {remaining} pages is {got}, expected {want}"
+                    "BlockIndexMap after a retain leaving {remaining} blocks is {got}, expected {want}"
                 ));
             }
         }
     }
 
-    // TWO `ComponentList` DRAIN PATHS STOOD HERE AND THE TYPE IS GONE. They filled the list past
+    // TWO `ElementNameList` DRAIN PATHS STOOD HERE AND THE TYPE IS GONE. They filled the list past
     // its inline arm and drained it one entry at a time -- once from the tail, once from the FRONT,
     // "which a tail-only collapse gets wrong" -- checking at every step that the arm matched
     // `expected_arm(len)`, and that the survivor of a front-drain was the right entry rather than
@@ -254,7 +249,7 @@ fn every_inline_shape_collapses_back_on_a_fill_and_drain() {
 
     // Denominator. Four paths drain `FILL` entries one at a time and the `clear()` path
     // contributes one state, so a complete run visits exactly 4 * FILL + 1 of them. It was SIX
-    // until the two `ComponentList` paths went with their type. A rewrite that stopped filling
+    // until the two `ElementNameList` paths went with their type. A rewrite that stopped filling
     // would satisfy every assertion above by never making one.
     const DRAIN_STATES: usize = 4 * FILL as usize + 1;
     assert_eq!(
@@ -288,7 +283,7 @@ fn expected_arm(len: usize) -> &'static str {
 /// # THE OLD SAFETY ARGUMENT WAS RETIRED BY THE COLLAPSE, AND SAYING SO IS THE POINT
 ///
 /// This used to read: "Nothing anywhere removes a SINGLE ref: a ref leaves only when its whole
-/// `ComponentBlocks` leaves, through `ComponentList::remove`, which drops the `BlockRefs` entire.
+/// `ElementNameBlocks` leaves, through `ElementNameList::remove`, which drops the `BlockRefs` entire.
 /// So a `Many` that could collapse never arises", and it promised "This fails if a per-ref removal
 /// appears". A per-ref removal does appear -- `CoreIndex::remove_object_block_lookup_ref` calls
 /// `BlockRefs::remove` -- and this test would not have caught it, because what it asserts is the
@@ -382,44 +377,45 @@ fn every_dirty_bucket_holds_its_one_key_inline() {
     });
     assert!(response.status.ok, "seed must ack: {:?}", response.status);
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let dirty = shard.dirty_objects.len();
-    let buckets = shard.dirty_objects.bucket_ids().count();
-    let (empty, one, many) = shard.dirty_objects.bucket_arms();
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+        let dirty = shard.dirty_objects.len();
+        let buckets = shard.dirty_objects.bucket_ids().count();
+        let (empty, one, many) = shard.dirty_objects.bucket_arms();
 
-    // Denominator first. A shard that left nothing dirty satisfies every assertion below by
-    // holding no buckets at all, and reads exactly like a shard holding all of them inline.
-    assert_eq!(
-        KEYS, dirty,
-        "denominator: the write path must have marked every key dirty"
-    );
-    assert!(
-        buckets > 0,
-        "denominator: {dirty} dirty keys must live in at least one bucket"
-    );
-    assert_eq!(
-        buckets,
-        empty + one + many,
-        "the arm census must cover every dirty bucket"
-    );
-    println!(
-        "{dirty} dirty keys over {buckets} buckets: Empty {empty}, One {one}, Many {many} \
-         ({:.1}% inline)",
-        100.0 * one as f64 / buckets as f64
-    );
-    assert_eq!(
-        0, empty,
-        "a dirty bucket whose set emptied must be dropped from the map, not kept as an Empty arm"
-    );
-    // Not "most": EVERY one. The write path routes one key to one bucket, so a bucket in `Many`
-    // means either the routing changed or the collapse stopped firing, and both are worth a
-    // failure rather than a percentage.
-    assert_eq!(
-        buckets, one,
-        "{many} of {buckets} dirty buckets hold a B-tree node to carry a single key; each costs \
-         192 live bytes where the inline arm costs 16"
-    );
+        // Denominator first. A shard that left nothing dirty satisfies every assertion below by
+        // holding no buckets at all, and reads exactly like a shard holding all of them inline.
+        assert_eq!(
+            KEYS, dirty,
+            "denominator: the write path must have marked every key dirty"
+        );
+        assert!(
+            buckets > 0,
+            "denominator: {dirty} dirty keys must live in at least one bucket"
+        );
+        assert_eq!(
+            buckets,
+            empty + one + many,
+            "the arm census must cover every dirty bucket"
+        );
+        println!(
+            "{dirty} dirty keys over {buckets} buckets: Empty {empty}, One {one}, Many {many} \
+             ({:.1}% inline)",
+            100.0 * one as f64 / buckets as f64
+        );
+        assert_eq!(
+            0, empty,
+            "a dirty bucket whose set emptied must be dropped from the map, not kept as an Empty arm"
+        );
+        // Not "most": EVERY one. The write path routes one key to one bucket, so a bucket in `Many`
+        // means either the routing changed or the collapse stopped firing, and both are worth a
+        // failure rather than a percentage.
+        assert_eq!(
+            buckets, one,
+            "{many} of {buckets} dirty buckets hold a B-tree node to carry a single key; each costs \
+             192 live bytes where the inline arm costs 16"
+        );
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -563,8 +559,8 @@ fn walk_bucket_index_strings(
         for (_handle, _block) in bucket.block_index.iter() {
             // THE ENTRY'S OWN KEY LINE IS GONE AND THE TOTAL DID NOT MOVE, which is the one case
             // in this change where that is true rather than argued. It read
-            // `arc_str_bytes(seen, &page.object_key)`, and `seen` is shared with the lookup walk
-            // twenty lines below -- the page's `Arc` and the lookup's were THE SAME ALLOCATION,
+            // `arc_str_bytes(seen, &block.object_key)`, and `seen` is shared with the lookup walk
+            // twenty lines below -- the block's `Arc` and the lookup's were THE SAME ALLOCATION,
             // so whichever reached it first charged it and the other found it already seen. With
             // the entry holding no key, the lookup is simply the one that reaches it.
             //
@@ -573,8 +569,25 @@ fn walk_bucket_index_strings(
             // does, and is still counted -- once, which is the point of the walk.
             // The ENTRY holds no element name either, and neither does the LOOKUP any more: the
             // level that held one is deleted, so there is no third shared allocation anywhere on
-            // this path. The loop that used to sum component names was identically zero before it
+            // this path. The loop that used to sum element names was identically zero before it
             // was removed, because every name was already `None`.
+        }
+    }
+    // THE OBJECT MAP IS WHERE THE KEY ALLOCATION LIVES NOW, AND WITHOUT THIS WALK THE CENSUS
+    // REPORTED ZERO FOR IT.
+    //
+    // This walked the lookup alone, which was the only structure keyed by the object key. The
+    // refs are in each object's slot now, so a shard of strings has an EMPTY lookup -- and the
+    // key-character row read 0.0 B/key while every key was still allocated and held. That is the
+    // worst failure mode an instrument has: not a wrong number, a MISSING one, and it flattered
+    // the very change it was measuring by about 32 B/key.
+    //
+    // `seen` dedupes by DATA POINTER across both walks, so a key held by a slot row and by the
+    // lookup is charged once -- which is the same guarantee this walk has always made about the
+    // block entry and the lookup sharing one allocation.
+    for table in bucket_index.objects.values() {
+        for object_key in table.keys() {
+            bytes += arc_str_bytes(seen, object_key);
         }
     }
     for (model_id, object_key, _refs) in bucket_index.object_block_lookup.iter() {
@@ -589,7 +602,7 @@ fn walk_bucket_index_strings(
 ///
 /// `DirtyObjectIndex::insert` builds `Arc::from(object_key)` from the `&str` it is handed. Its two
 /// inner maps share that one allocation with each other -- that sharing is documented and is why
-/// the second index is cheap -- but nothing hands it the `Arc<str>` the page index already holds
+/// the second index is cheap -- but nothing hands it the `Arc<str>` the block index already holds
 /// for the same object. Whether that matters is a COUNT, not a reading: this returns the bytes, the
 /// number of distinct allocations, and how many of them the bucket index turned out to be sharing.
 /// The key characters `strings` owns that the bucket index does not already hold.
@@ -645,7 +658,7 @@ fn dirty_arc_payload_bytes(shard: &crate::engine::state::ShardState) -> (u64, us
             // THE BUCKET INDEX ALREADY CHARGED THIS ALLOCATION. `total` sums this figure
             // with the bucket index's, so the bytes belong to exactly one of them or one
             // buffer is billed twice. Counted as shared and NOT billed. Before the dirty
-            // index adopted the page index's handles this branch never ran and the two
+            // index adopted the block index's handles this branch never ran and the two
             // rows WERE additive, which is what the flipped assertion below now pins.
             shared += 1;
             seen.insert(ptr);
@@ -721,280 +734,281 @@ fn what_a_live_key_costs_in_the_index_at_two_corpus_sizes() {
         let engine = probe_engine(dir.path());
         probe_seed(&engine, strings_n, series_keys, series_points, 0);
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+        let (live_keys, total, live_addresses, breakdown) = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
 
-        // --- Denominators FIRST, every one asserted non-empty. ---
-        let string_keys = shard.strings().len();
-        let series_map_keys = shard.features().len();
-        let live_keys = string_keys + series_map_keys;
-        let feature_points: usize = shard.features().values().map(|s| s.len()).sum();
-        let bucket_blocks: usize = shard
-            .bucket_index
-            .bucket_map
-            .values()
-            .map(|b| b.block_index.len())
-            .sum();
-        let live_addresses = string_keys + feature_points;
+            // --- Denominators FIRST, every one asserted non-empty. ---
+            let string_keys = shard.strings().len();
+            let series_map_keys = shard.features().len();
+            let live_keys = string_keys + series_map_keys;
+            let feature_points: usize = shard.features().values().map(|s| s.len()).sum();
+            let bucket_blocks: usize = shard
+                .bucket_index
+                .bucket_map
+                .values()
+                .map(|b| b.block_index.len())
+                .sum();
+            let live_addresses = string_keys + feature_points;
 
-        assert_eq!(strings_n, string_keys, "denominator: the string map holds every key seeded");
-        assert_eq!(series_keys, series_map_keys, "denominator: the feature map holds every series seeded");
-        assert_eq!(
-            series_keys * series_points,
-            feature_points,
-            "denominator: the feature series hold every point seeded"
-        );
-        assert!(
-            bucket_blocks > 0,
-            "denominator: the bucket index must hold pages, or its footprint is a zero that means \
-             nothing"
-        );
-        assert!(
-            !shard.bucket_index.object_block_lookup.is_empty(),
-            "denominator: the object lookup must be populated, or its footprint is a zero that \
-             means nothing"
-        );
-
-        // --- Footprint, structure by structure. ---
-        let strings_bytes = deep_heap_bytes(shard.strings());
-        let features_bytes = deep_heap_bytes(shard.features());
-        let bucket_map_bytes = deep_heap_bytes(&shard.bucket_index.bucket_map);
-        let lookup_bytes = deep_heap_bytes(&shard.bucket_index.object_block_lookup);
-        let expiry_bytes =
-            deep_heap_bytes(shard.expires_at_ms()) + deep_heap_bytes(&shard.expiry_by_deadline);
-        let core_rest_bytes = deep_heap_bytes(&shard.bucket_index)
-            .saturating_sub(bucket_map_bytes)
-            .saturating_sub(lookup_bytes);
-        let dirty_bytes = deep_heap_bytes(&shard.dirty_objects);
-        let recency_bytes = deep_heap_bytes(&shard.bucket_recency);
-        let other_model_bytes = deep_heap_bytes(&shard.hashes)
-            + deep_heap_bytes(&shard.sets)
-            + deep_heap_bytes(&shard.zsets)
-            + deep_heap_bytes(&shard.lists)
-            + deep_heap_bytes(&shard.seen)
-            + deep_heap_bytes(&shard.buckets);
-        // THE COMPATIBILITY FIELD IS NO LONGER PRICED, BECAUSE IT NO LONGER EXISTS. It used to be
-        // added here rather than assumed away -- `whole_bytes` below clones the whole shard and
-        // would count it whether this line did or not, so a breakdown that silently omitted a
-        // field would disagree with that total the first time its drain stopped working. That
-        // reasoning is why the term was here and why nothing replaces it: there is no field left
-        // for the total to count.
-        let context_bytes = deep_heap_bytes(shard.context_nodes())
-            + deep_heap_bytes(shard.context_events())
-            + deep_heap_bytes(&shard.context_event_timeline)
-            + deep_heap_bytes(shard.context_indexes())
-            + deep_heap_bytes(shard.context_audits())
-            + deep_heap_bytes(shard.context_entities())
-            + deep_heap_bytes(shard.context_children())
-            + deep_heap_bytes(shard.context_summaries())
-            + deep_heap_bytes(shard.context_compressions());
-        let whole_bytes = deep_heap_bytes(shard);
-        let (arc_bytes, arc_count) = arc_payload_bytes(&shard.bucket_index);
-        let (dirty_arc_bytes, dirty_arc_count, dirty_arc_shared) =
-            dirty_arc_payload_bytes(shard);
-
-        let named = strings_bytes
-            + features_bytes
-            + bucket_map_bytes
-            + lookup_bytes
-            + core_rest_bytes
-            + expiry_bytes
-            + dirty_bytes
-            + recency_bytes
-            + other_model_bytes
-            + context_bytes;
-        let other = whole_bytes.saturating_sub(named);
-        let total = whole_bytes + arc_bytes + dirty_arc_bytes;
-
-        println!("=== {label}: {live_keys} live keys, {live_addresses} live addresses ===");
-        println!(
-            "  strings {string_keys}, feature series {series_map_keys} x {series_points} points, \
-             bucket-index pages {bucket_blocks}, distinct shared strings {arc_count}"
-        );
-        println!(
-            "  dirty index: {} keys, {} buckets, {dirty_arc_count} distinct Arc<str>, \
-             {dirty_arc_shared} of them shared with the bucket index",
-            shard.dirty_objects.len(),
-            shard.dirty_objects.bucket_ids().count()
-        );
-        let rows: Vec<(String, u64)> = vec![
-            ("strings HashMap<ModelKey, ElementEntry>".to_string(), strings_bytes),
-            ("features HashMap<String, BTreeMap<..>>".to_string(), features_bytes),
-            ("other model maps (hashes/sets/zsets/..)".to_string(), other_model_bytes),
-            ("context maps (nine of them)".to_string(), context_bytes),
-            ("bucket_index.bucket_map".to_string(), bucket_map_bytes),
-            ("bucket_index.object_block_lookup".to_string(), lookup_bytes),
-            ("bucket_index, the rest of CoreIndex".to_string(), core_rest_bytes),
-            ("dirty_objects DirtyObjectIndex".to_string(), dirty_bytes),
-            ("bucket_recency HashMap<u32, u64>".to_string(), recency_bytes),
-            ("expiry indexes (both)".to_string(), expiry_bytes),
-            ("everything else on ShardState".to_string(), other),
-            ("bucket-index Arc<str> payloads (once each)".to_string(), arc_bytes),
-            ("dirty-index Arc<str> payloads (once each)".to_string(), dirty_arc_bytes),
-        ];
-        let mut breakdown: Vec<(String, f64)> = Vec::new();
-        for (name, bytes) in &rows {
-            let bpk = *bytes as f64 / live_keys as f64;
-            println!(
-                "    {name:<42} {:>12} B   {:>9.1} B/key   {:>5.1}% of index",
-                bytes,
-                bpk,
-                100.0 * *bytes as f64 / total as f64
+            assert_eq!(strings_n, string_keys, "denominator: the string map holds every key seeded");
+            assert_eq!(series_keys, series_map_keys, "denominator: the feature map holds every series seeded");
+            assert_eq!(
+                series_keys * series_points,
+                feature_points,
+                "denominator: the feature series hold every point seeded"
             );
-            breakdown.push((name.clone(), bpk));
-        }
-        println!(
-            "    {:<42} {:>12} B   {:>9.1} B/key   {:>9.1} B/address",
-            "TOTAL live heap the shard index holds",
-            total,
-            total as f64 / live_keys as f64,
-            total as f64 / live_addresses as f64
-        );
+            assert!(
+                bucket_blocks > 0,
+                "denominator: the bucket index must hold blocks, or its footprint is a zero that means \
+                 nothing"
+            );
+            assert!(
+                !shard.bucket_index.object_block_lookup.is_empty(),
+                "denominator: the object lookup must be populated, or its footprint is a zero that \
+                 means nothing"
+            );
 
-        // --- Occupancy, which is what a container's cost per byte STORED turns on. ---
-        println!("  occupancy across the per-kind maps:");
-        series_occupancy(shard.features()).report("features");
-        series_occupancy(shard.context_events()).report("context_events");
-        series_occupancy(shard.context_indexes()).report("context_indexes");
-        series_occupancy(shard.context_audits()).report("context_audits");
-        series_occupancy(shard.context_entities()).report("context_entities");
+            // --- Footprint, structure by structure. ---
+            let strings_bytes = deep_heap_bytes(shard.strings());
+            let features_bytes = deep_heap_bytes(shard.features());
+            let bucket_map_bytes = deep_heap_bytes(&shard.bucket_index.bucket_map);
+            let lookup_bytes = deep_heap_bytes(&shard.bucket_index.object_block_lookup);
+            let expiry_bytes =
+                deep_heap_bytes(shard.expires_at_ms()) + deep_heap_bytes(&shard.expiry_by_deadline);
+            let core_rest_bytes = deep_heap_bytes(&shard.bucket_index)
+                .saturating_sub(bucket_map_bytes)
+                .saturating_sub(lookup_bytes);
+            let dirty_bytes = deep_heap_bytes(&shard.dirty_objects);
+            let recency_bytes = deep_heap_bytes(&shard.bucket_recency);
+            let other_model_bytes = deep_heap_bytes(&shard.bucket_index.hashes)
+                + deep_heap_bytes(&shard.bucket_index.sets)
+                + deep_heap_bytes(&shard.bucket_index.zsets)
+                + deep_heap_bytes(&shard.bucket_index.lists)
+                + deep_heap_bytes(&shard.seen)
+                + deep_heap_bytes(&shard.buckets);
+            // THE COMPATIBILITY FIELD IS NO LONGER PRICED, BECAUSE IT NO LONGER EXISTS. It used to be
+            // added here rather than assumed away -- `whole_bytes` below clones the whole shard and
+            // would count it whether this line did or not, so a breakdown that silently omitted a
+            // field would disagree with that total the first time its drain stopped working. That
+            // reasoning is why the term was here and why nothing replaces it: there is no field left
+            // for the total to count.
+            let context_bytes = deep_heap_bytes(shard.context_nodes())
+                + deep_heap_bytes(shard.context_events())
+                + deep_heap_bytes(&shard.context_event_timeline)
+                + deep_heap_bytes(shard.context_indexes())
+                + deep_heap_bytes(shard.context_audits())
+                + deep_heap_bytes(shard.context_entities())
+                + deep_heap_bytes(shard.context_children())
+                + deep_heap_bytes(shard.context_summaries())
+                + deep_heap_bytes(shard.context_compressions());
+            let whole_bytes = deep_heap_bytes(shard);
+            let (arc_bytes, arc_count) = arc_payload_bytes(&shard.bucket_index);
+            let (dirty_arc_bytes, dirty_arc_count, dirty_arc_shared) =
+                dirty_arc_payload_bytes(shard);
 
-        let mut blocks_per_bucket = Occupancy::default();
-        let mut objects_per_bucket = Occupancy::default();
-        for bucket in shard.bucket_index.bucket_map.values() {
-            blocks_per_bucket.observe(bucket.block_index.len());
-            objects_per_bucket.observe(bucket.object_index.object_count());
-        }
-        blocks_per_bucket.report("pages per bucket");
-        objects_per_bucket.report("objects per bucket");
+            let named = strings_bytes
+                + features_bytes
+                + bucket_map_bytes
+                + lookup_bytes
+                + core_rest_bytes
+                + expiry_bytes
+                + dirty_bytes
+                + recency_bytes
+                + other_model_bytes
+                + context_bytes;
+            let other = whole_bytes.saturating_sub(named);
+            let total = whole_bytes + arc_bytes + dirty_arc_bytes;
+
+            println!("=== {label}: {live_keys} live keys, {live_addresses} live addresses ===");
+            println!(
+                "  strings {string_keys}, feature series {series_map_keys} x {series_points} points, \
+                 bucket-index blocks {bucket_blocks}, distinct shared strings {arc_count}"
+            );
+            println!(
+                "  dirty index: {} keys, {} buckets, {dirty_arc_count} distinct Arc<str>, \
+                 {dirty_arc_shared} of them shared with the bucket index",
+                shard.dirty_objects.len(),
+                shard.dirty_objects.bucket_ids().count()
+            );
+            let rows: Vec<(String, u64)> = vec![
+                ("strings HashMap<ModelKey, ElementEntry>".to_string(), strings_bytes),
+                ("features HashMap<String, BTreeMap<..>>".to_string(), features_bytes),
+                ("other model maps (hashes/sets/zsets/..)".to_string(), other_model_bytes),
+                ("context maps (nine of them)".to_string(), context_bytes),
+                ("bucket_index.bucket_map".to_string(), bucket_map_bytes),
+                ("bucket_index.object_block_lookup".to_string(), lookup_bytes),
+                ("bucket_index, the rest of CoreIndex".to_string(), core_rest_bytes),
+                ("dirty_objects DirtyObjectIndex".to_string(), dirty_bytes),
+                ("bucket_recency HashMap<u32, u64>".to_string(), recency_bytes),
+                ("expiry indexes (both)".to_string(), expiry_bytes),
+                ("everything else on ShardState".to_string(), other),
+                ("bucket-index Arc<str> payloads (once each)".to_string(), arc_bytes),
+                ("dirty-index Arc<str> payloads (once each)".to_string(), dirty_arc_bytes),
+            ];
+            let mut breakdown: Vec<(String, f64)> = Vec::new();
+            for (name, bytes) in &rows {
+                let bpk = *bytes as f64 / live_keys as f64;
+                println!(
+                    "    {name:<42} {:>12} B   {:>9.1} B/key   {:>5.1}% of index",
+                    bytes,
+                    bpk,
+                    100.0 * *bytes as f64 / total as f64
+                );
+                breakdown.push((name.clone(), bpk));
+            }
+            println!(
+                "    {:<42} {:>12} B   {:>9.1} B/key   {:>9.1} B/address",
+                "TOTAL live heap the shard index holds",
+                total,
+                total as f64 / live_keys as f64,
+                total as f64 / live_addresses as f64
+            );
+
+            // --- Occupancy, which is what a container's cost per byte STORED turns on. ---
+            println!("  occupancy across the per-kind maps:");
+            series_occupancy(shard.features()).report("features");
+            series_occupancy(shard.context_events()).report("context_events");
+            series_occupancy(shard.context_indexes()).report("context_indexes");
+            series_occupancy(shard.context_audits()).report("context_audits");
+            series_occupancy(shard.context_entities()).report("context_entities");
+
+            let mut blocks_per_bucket = Occupancy::default();
+            let mut objects_per_bucket = Occupancy::default();
+            for bucket in shard.bucket_index.bucket_map.values() {
+                blocks_per_bucket.observe(bucket.block_index.len());
+                objects_per_bucket.observe(bucket.object_index.object_count());
+            }
+            blocks_per_bucket.report("blocks per bucket");
+            objects_per_bucket.report("objects per bucket");
 
 
-        // --- Which ARM each shape is actually in, across the whole shard. ---
-        let mut block_arms = [0usize; 3];
-        let mut object_arms = [0usize; 3];
-        for bucket in shard.bucket_index.bucket_map.values() {
-            block_arms[arm_slot(block_index_map_arm(&bucket.block_index))] += 1;
-            object_arms[arm_slot(object_index_arm(&bucket.object_index))] += 1;
-        }
-        // THE `by_component` ARM CENSUS IS GONE AND ITS ONLY REACHABLE BUCKET SAYS WHY. It counted
-        // `ComponentList`'s Empty/One/Many across the shard, and `Empty` was unreachable through
-        // the producer -- every remover drops an object from the lookup the moment it holds
-        // nothing -- while `Many` needed a second component. So it read `[0, n, 0]` by
-        // construction for every corpus. The `ref_arms` census beside it is the one with content,
-        // and it now reads the object's own slot.
-        let mut ref_arms = [0usize; 2];
-        for (_model, _key, refs) in shard.bucket_index.object_block_lookup.iter() {
-            ref_arms[match refs {
-                BlockRefs::One(_) => 0,
-                BlockRefs::Many(_) => 1,
-            }] += 1;
-        }
-        println!(
-            "  arms Empty/One/Many: block_index {block_arms:?} over {} buckets; object_index \
-             {object_arms:?}; lookup refs One/Many {ref_arms:?}",
-            shard.bucket_index.bucket_map.len()
-        );
+            // --- Which ARM each shape is actually in, across the whole shard. ---
+            let mut block_arms = [0usize; 3];
+            let mut object_arms = [0usize; 3];
+            for bucket in shard.bucket_index.bucket_map.values() {
+                block_arms[arm_slot(block_index_map_arm(&bucket.block_index))] += 1;
+                object_arms[arm_slot(object_index_arm(&bucket.object_index))] += 1;
+            }
+            // THE `by_element_name` ARM CENSUS IS GONE AND ITS ONLY REACHABLE BUCKET SAYS WHY. It counted
+            // `ElementNameList`'s Empty/One/Many across the shard, and `Empty` was unreachable through
+            // the producer -- every remover drops an object from the lookup the moment it holds
+            // nothing -- while `Many` needed a second element name. So it read `[0, n, 0]` by
+            // construction for every corpus. The `ref_arms` census beside it is the one with content,
+            // and it now reads the object's own slot.
+            let mut ref_arms = [0usize; 2];
+            for (_model, _key, refs) in shard.bucket_index.object_block_lookup.iter() {
+                ref_arms[match refs {
+                    BlockRefs::One(_) => 0,
+                    BlockRefs::Many(_) => 1,
+                }] += 1;
+            }
+            println!(
+                "  arms Empty/One/Many: block_index {block_arms:?} over {} buckets; object_index \
+                 {object_arms:?}; lookup refs One/Many {ref_arms:?}",
+                shard.bucket_index.bucket_map.len()
+            );
 
-        // --- WHAT AN INTEGER-ADDRESSED OBJECT LOOKUP WOULD MOVE, PRICED THROUGH THIS CORPUS.
-        //
-        // The three candidate entry widths are pinned beside `ObjectBlockLookup`. What a width pin
-        // cannot say is what a byte of FIELD costs once it sits inside a B-tree node, and that is
-        // the whole difference between the pinned eight bytes and the figure below. A leaf holds
-        // eleven entries beside its parent pointer, so one entry's full-leaf cost is arithmetic;
-        // the measured cost divided by it is this corpus' slack, and a field byte removed comes
-        // back at that factor and no better.
-        //
-        // IT ALSO NAMES THE OUTER LEVEL'S DENOMINATOR, because "two nested trees" invites the
-        // reading that both levels are per-object. `model_count` is one entry per stored kind for
-        // the whole shard; the object count is the other figure; the two are printed together so
-        // the ratio is not left to be inferred.
-        let lookup_objects = shard.bucket_index.object_block_lookup.len();
-        let lookup_models = shard.bucket_index.object_block_lookup.model_count();
-        assert!(
-            lookup_objects > 0,
-            "denominator: the object lookup holds no object at {label}, so its per-object figure \
-             is a zero that means nothing"
-        );
-        assert!(
-            lookup_models > 0 && lookup_models < lookup_objects,
-            "denominator: the lookup reports {lookup_models} model levels over {lookup_objects} \
-             objects at {label} -- the outer level is one entry per stored kind, so these two \
-             being equal would mean the per-object tree is the OUTER one and every figure below \
-             is divided by the wrong count"
-        );
-        const BTREE_LEAF_CAPACITY: f64 = 11.0;
-        const BTREE_LEAF_HEADER: f64 = 16.0;
-        let full_leaf = |key: f64, value: f64| {
-            (BTREE_LEAF_HEADER + BTREE_LEAF_CAPACITY * (key + value)) / BTREE_LEAF_CAPACITY
-        };
-        let lookup_today_full = full_leaf(16.0, 24.0);
-        let lookup_id_full = full_leaf(8.0, 24.0);
-        let lookup_id_keyed_full = full_leaf(8.0, 40.0);
-        let lookup_per_object = lookup_bytes as f64 / lookup_objects as f64;
-        let lookup_slack = lookup_per_object / lookup_today_full;
-        let arc_per_key = arc_bytes as f64 / live_keys as f64;
-        println!(
-            "  object lookup, {lookup_objects} objects under {lookup_models} model levels: \
-             {lookup_per_object:.1} B/OBJECT measured against {lookup_today_full:.1} B/object at a \
-             full leaf -- slack {lookup_slack:.2}x, so {:.1} B/object of it is empty node slot",
-            lookup_per_object - lookup_today_full
-        );
-        println!(
-            "    integer-addressed, object key DROPPED: {:.1} B/object at this slack -- {:.1} \
-             B/object back, plus the {arc_per_key:.1} B/KEY of key payload the index would stop \
-             holding. This is the arm the encoder forbids: it writes no object key.",
-            lookup_id_full * lookup_slack,
-            lookup_per_object - lookup_id_full * lookup_slack,
-        );
-        println!(
-            "    integer-addressed, object key KEPT:    {:.1} B/object at this slack -- {:.1} \
-             B/object WORSE than today, and this is the only arm every reader of the inversion \
-             can be served from",
-            lookup_id_keyed_full * lookup_slack,
-            lookup_id_keyed_full * lookup_slack - lookup_per_object,
-        );
+            // --- WHAT AN INTEGER-ADDRESSED OBJECT LOOKUP WOULD MOVE, PRICED THROUGH THIS CORPUS.
+            //
+            // The three candidate entry widths are pinned beside `ObjectBlockLookup`. What a width pin
+            // cannot say is what a byte of FIELD costs once it sits inside a B-tree node, and that is
+            // the whole difference between the pinned eight bytes and the figure below. A leaf holds
+            // eleven entries beside its parent pointer, so one entry's full-leaf cost is arithmetic;
+            // the measured cost divided by it is this corpus' slack, and a field byte removed comes
+            // back at that factor and no better.
+            //
+            // IT ALSO NAMES THE OUTER LEVEL'S DENOMINATOR, because "two nested trees" invites the
+            // reading that both levels are per-object. `model_count` is one entry per stored kind for
+            // the whole shard; the object count is the other figure; the two are printed together so
+            // the ratio is not left to be inferred.
+            let lookup_objects = shard.bucket_index.object_block_lookup.len();
+            let lookup_models = shard.bucket_index.object_block_lookup.model_count();
+            assert!(
+                lookup_objects > 0,
+                "denominator: the object lookup holds no object at {label}, so its per-object figure \
+                 is a zero that means nothing"
+            );
+            assert!(
+                lookup_models > 0 && lookup_models < lookup_objects,
+                "denominator: the lookup reports {lookup_models} model levels over {lookup_objects} \
+                 objects at {label} -- the outer level is one entry per stored kind, so these two \
+                 being equal would mean the per-object tree is the OUTER one and every figure below \
+                 is divided by the wrong count"
+            );
+            const BTREE_LEAF_CAPACITY: f64 = 11.0;
+            const BTREE_LEAF_HEADER: f64 = 16.0;
+            let full_leaf = |key: f64, value: f64| {
+                (BTREE_LEAF_HEADER + BTREE_LEAF_CAPACITY * (key + value)) / BTREE_LEAF_CAPACITY
+            };
+            let lookup_today_full = full_leaf(16.0, 24.0);
+            let lookup_id_full = full_leaf(8.0, 24.0);
+            let lookup_id_keyed_full = full_leaf(8.0, 40.0);
+            let lookup_per_object = lookup_bytes as f64 / lookup_objects as f64;
+            let lookup_slack = lookup_per_object / lookup_today_full;
+            let arc_per_key = arc_bytes as f64 / live_keys as f64;
+            println!(
+                "  object lookup, {lookup_objects} objects under {lookup_models} model levels: \
+                 {lookup_per_object:.1} B/OBJECT measured against {lookup_today_full:.1} B/object at a \
+                 full leaf -- slack {lookup_slack:.2}x, so {:.1} B/object of it is empty node slot",
+                lookup_per_object - lookup_today_full
+            );
+            println!(
+                "    integer-addressed, object key DROPPED: {:.1} B/object at this slack -- {:.1} \
+                 B/object back, plus the {arc_per_key:.1} B/KEY of key payload the index would stop \
+                 holding. This is the arm the encoder forbids: it writes no object key.",
+                lookup_id_full * lookup_slack,
+                lookup_per_object - lookup_id_full * lookup_slack,
+            );
+            println!(
+                "    integer-addressed, object key KEPT:    {:.1} B/object at this slack -- {:.1} \
+                 B/object WORSE than today, and this is the only arm every reader of the inversion \
+                 can be served from",
+                lookup_id_keyed_full * lookup_slack,
+                lookup_id_keyed_full * lookup_slack - lookup_per_object,
+            );
 
-        // --- THE SHARED-ALLOCATION QUESTION, ASSERTED RATHER THAN PRINTED.
-        //
-        // The two key-payload lines above are the bucket index's and the dirty index's, each
-        // counted ONCE. Whether they ADD turns on whether they are the same allocations: if they
-        // were, dropping the key from one holder would free none of those bytes, because the other
-        // would still own them. `DirtyObjectIndex::insert` takes a `&str` and builds its own
-        // `Arc::from`, so they are distinct -- and that is asserted here rather than read off the
-        // source, because the size of every saving claimed for dropping a key depends on it.
-        assert_eq!(
-            dirty_arc_count, dirty_arc_shared,
-            "{dirty_arc_shared} of the dirty index's {dirty_arc_count} key allocations are the same allocation the bucket index holds at {label}, and EVERY ONE OF THEM SHOULD BE. This assertion read `0 == dirty_arc_shared` and pinned the opposite, because `mark_object_dirty` asks the lookup for a handle BEFORE the object's first page is filed, so the allocating arm always won and `insert_inner`'s early return never reconsidered. `DirtyObjectIndex::adopt_shared_key`, called once the page IS filed, closes that. A shortfall here means the adoption stopped running and a second copy of every key is back."
-        );
+            // --- THE SHARED-ALLOCATION QUESTION, ASSERTED RATHER THAN PRINTED.
+            //
+            // The two key-payload lines above are the bucket index's and the dirty index's, each
+            // counted ONCE. Whether they ADD turns on whether they are the same allocations: if they
+            // were, dropping the key from one holder would free none of those bytes, because the other
+            // would still own them. `DirtyObjectIndex::insert` takes a `&str` and builds its own
+            // `Arc::from`, so they are distinct -- and that is asserted here rather than read off the
+            // source, because the size of every saving claimed for dropping a key depends on it.
+            assert_eq!(
+                dirty_arc_count, dirty_arc_shared,
+                "{dirty_arc_shared} of the dirty index's {dirty_arc_count} key allocations are the same allocation the bucket index holds at {label}, and EVERY ONE OF THEM SHOULD BE. This assertion read `0 == dirty_arc_shared` and pinned the opposite, because `mark_object_dirty` asks the lookup for a handle BEFORE the object's first block is filed, so the allocating arm always won and `insert_inner`'s early return never reconsidered. `DirtyObjectIndex::adopt_shared_key`, called once the block IS filed, closes that. A shortfall here means the adoption stopped running and a second copy of every key is back."
+            );
 
-        // THE ONE FIGURE HERE THAT IS ASSERTED RATHER THAN REPORTED.
-        //
-        // Everything else in this probe is a measurement, deliberately: a per-key cost pinned to a
-        // number would fail on the next unrelated field added to `ShardState`, and a guard that
-        // fails for the wrong reason gets discounted. This one is different because it prices a
-        // SHAPE. `by_bucket` held a `BTreeSet` per dirty object, which is a 192-byte node to carry
-        // a 16-byte pointer; measured, that was 277.6 B/key at 80,000 records and 279.3 at 8,000,
-        // making the dirty index 26% of the whole shard index. Inline it is 85.6 and 87.3. The
-        // ceiling sits between the two, so a regression to the set fails and ordinary drift does
-        // not.
-        let dirty_per_key = dirty_bytes as f64 / live_keys as f64;
-        assert!(
-            dirty_per_key < 150.0,
-            "the dirty index costs {dirty_per_key:.1} B/key at {label}; inline it measured 85.6 \
-             and as a BTreeSet per bucket it measured 277.6, so this has regressed to the set"
-        );
+            // THE ONE FIGURE HERE THAT IS ASSERTED RATHER THAN REPORTED.
+            //
+            // Everything else in this probe is a measurement, deliberately: a per-key cost pinned to a
+            // number would fail on the next unrelated field added to `ShardState`, and a guard that
+            // fails for the wrong reason gets discounted. This one is different because it prices a
+            // SHAPE. `by_bucket` held a `BTreeSet` per dirty object, which is a 192-byte node to carry
+            // a 16-byte pointer; measured, that was 277.6 B/key at 80,000 records and 279.3 at 8,000,
+            // making the dirty index 26% of the whole shard index. Inline it is 85.6 and 87.3. The
+            // ceiling sits between the two, so a regression to the set fails and ordinary drift does
+            // not.
+            let dirty_per_key = dirty_bytes as f64 / live_keys as f64;
+            assert!(
+                dirty_per_key < 150.0,
+                "the dirty index costs {dirty_per_key:.1} B/key at {label}; inline it measured 85.6 \
+                 and as a BTreeSet per bucket it measured 277.6, so this has regressed to the set"
+            );
 
-        // --- IS ANY OF THIS CLONED PER OPERATION? ---
-        //
-        // A structure copied whole on every write is the scale hazard that a footprint figure
-        // cannot see: the index is the same size either way, and the cost only appears as
-        // allocations that grow with the corpus. So it is measured the way a growth question has
-        // to be -- the SAME operation on two shards ten times apart. Allocations per write that
-        // are flat mean nothing shard-sized is being copied; allocations that track the corpus
-        // mean something is.
-        //
-        // Counted, not timed, and on a WARM shard so the first-write reconcile is not in the span.
-        drop(shards);
+            // --- IS ANY OF THIS CLONED PER OPERATION? ---
+            //
+            // A structure copied whole on every write is the scale hazard that a footprint figure
+            // cannot see: the index is the same size either way, and the cost only appears as
+            // allocations that grow with the corpus. So it is measured the way a growth question has
+            // to be -- the SAME operation on two shards ten times apart. Allocations per write that
+            // are flat mean nothing shard-sized is being copied; allocations that track the corpus
+            // mean something is.
+            //
+            // Counted, not timed, and on a WARM shard so the first-write reconcile is not in the span.
+            (live_keys, total, live_addresses, breakdown)
+        });
         const PROBE_WRITES: usize = 200;
         let warm = engine.execute(ExecuteRequest {
             shard_id: 1,
@@ -1198,7 +1212,6 @@ fn probe_seed(
 /// exactly one key. That is the LEGACY range. #1973 made 0..1023 the shipped default, where keys
 /// share nodes and the per-bucket costs amortise. The two ranges are different regimes, not
 /// different fixtures, which is why this exists beside the other loader rather than replacing it.
-#[cfg(feature = "alloc-probe")]
 fn probe_engine_on(dir: &std::path::Path, end_routing_bucket: u32) -> Arc<TemporalEngine> {
     let engine = Arc::new(TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
@@ -1267,9 +1280,8 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
         let engine = probe_engine_on(dir.path(), SHIPPED_END);
         probe_seed(&engine, strings_n, series_keys, series_points, 0);
 
-        let (total, per_key, per_address, live_keys, buckets) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let (total, per_key, per_address, live_keys, buckets) = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
 
             // --- Denominators FIRST, asserted, because a zero divides into anything. ---
             let string_keys = shard.strings().len();
@@ -1289,7 +1301,7 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
                 series_keys, series_map_keys,
                 "denominator: the feature map holds every series seeded"
             );
-            assert!(bucket_blocks > 0, "denominator: the bucket index must hold pages");
+            assert!(bucket_blocks > 0, "denominator: the bucket index must hold blocks");
             assert!(
                 bucket_count > 0 && bucket_count <= (SHIPPED_END as usize + 1),
                 "denominator: {bucket_count} buckets is not a 0..{SHIPPED_END} population -- the \\
@@ -1322,7 +1334,7 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
 
             println!(
                 "=== {label} on 0..{SHIPPED_END}: {live_keys} live keys, {live_addresses} live \\
-                 addresses, {bucket_count} buckets, {bucket_blocks} pages ==="
+                 addresses, {bucket_count} buckets, {bucket_blocks} blocks ==="
             );
             println!(
                 "  distinct shared strings: bucket index {arc_count}, dirty index {dirty_arc_count}"
@@ -1362,7 +1374,7 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
                 objects_per_bucket.observe(bucket.object_index.object_count());
             }
             println!("  what a bucket actually holds on this range:");
-            blocks_per_bucket.report("pages per bucket");
+            blocks_per_bucket.report("blocks per bucket");
             objects_per_bucket.report("objects per bucket");
 
             (
@@ -1372,7 +1384,7 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
                 live_keys,
                 bucket_count,
             )
-        };
+        });
         let _ = total;
         totals.push((label, per_key, per_address));
 
@@ -1399,17 +1411,15 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
              would prove nothing"
         );
 
-        let bucket_map_before = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            deep_heap_bytes(&shards.get(&1).expect("shard").bucket_index.bucket_map)
-        };
+        let bucket_map_before = engine.shards.with_state(1, |shard_state| {
+            deep_heap_bytes(&shard_state.expect("shard").bucket_index.bucket_map)
+        });
         let resident_before = engine.bucket_index_resident_bytes(1);
         let (released_buckets, released_blocks, refused) =
             engine.release_all_releasable_bucket_index_blocks(1);
-        let bucket_map_after = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            deep_heap_bytes(&shards.get(&1).expect("shard").bucket_index.bucket_map)
-        };
+        let bucket_map_after = engine.shards.with_state(1, |shard_state| {
+            deep_heap_bytes(&shard_state.expect("shard").bucket_index.bucket_map)
+        });
         let resident_after = engine.bucket_index_resident_bytes(1);
 
         let readable_after = probe_keys
@@ -1429,7 +1439,7 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
 
         println!(
             "  RELEASE on {label}: {released_buckets} of {buckets} buckets released, \\
-             {released_blocks} pages, {refused} refused"
+             {released_blocks} blocks, {refused} refused"
         );
         println!(
             "    bucket_map heap  {bucket_map_before} -> {bucket_map_after} B  \
@@ -1445,7 +1455,7 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
         );
         println!(
             "    modelled resident {resident_before} -> {resident_after} B (this one is \
-             pages * size_of::<BlockIndex>(), a MODEL, printed beside the measured figure on purpose)"
+             blocks * size_of::<BlockIndex>(), a MODEL, printed beside the measured figure on purpose)"
         );
         println!(
             "    reads after release: {readable_after} of {} still answer",
@@ -1456,7 +1466,7 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
             probe_keys.len(),
             readable_after,
             "a release made {} of {} keys unreadable -- releasing is only free if the next read \\
-             loads the pages back from the model maps",
+             loads the blocks back from the model maps",
             probe_keys.len() - readable_after,
             probe_keys.len()
         );
@@ -1498,7 +1508,7 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
 ///
 /// READS MUST STILL ANSWER, and that is asserted rather than printed. A release that recovers memory
 /// and breaks a read is not a win, and the whole claim about releasing is that the node stays
-/// routable and the next read loads its pages back from the model maps.
+/// routable and the next read loads its blocks back from the model maps.
 ///
 /// rust-internal: measures this crate's own resident structures, no product behaviour
 #[test]
@@ -1531,23 +1541,24 @@ fn what_a_dump_then_release_recovers_on_the_shipped_routing_range() {
 
     // A snapshot of every row the release could plausibly move, plus the denominators.
     let snapshot = |engine: &TemporalEngine| -> (u64, u64, u64, u64, usize, usize, usize, usize) {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        (
-            deep_heap_bytes(&shard.bucket_index.bucket_map),
-            deep_heap_bytes(&shard.bucket_index.object_block_lookup),
-            deep_heap_bytes(&shard.dirty_objects),
-            deep_heap_bytes(shard),
-            shard.strings().len() + shard.features().len(),
-            shard.bucket_index.bucket_map.values().count(),
-            shard
-                .bucket_index
-                .bucket_map
-                .values()
-                .map(|b| b.block_index.len())
-                .sum(),
-            shard.bucket_index.released_buckets.len(),
-        )
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            (
+                deep_heap_bytes(&shard.bucket_index.bucket_map),
+                deep_heap_bytes(&shard.bucket_index.object_block_lookup),
+                deep_heap_bytes(&shard.dirty_objects),
+                deep_heap_bytes(shard),
+                shard.strings().len() + shard.features().len(),
+                shard.bucket_index.bucket_map.values().count(),
+                shard
+                    .bucket_index
+                    .bucket_map
+                    .values()
+                    .map(|b| b.block_index.len())
+                    .sum(),
+                shard.bucket_index.released_buckets.len(),
+            )
+        })
     };
 
     let (bm0, lk0, dr0, whole0, keys, buckets0, pages0, released0) = snapshot(&engine);
@@ -1561,7 +1572,7 @@ fn what_a_dump_then_release_recovers_on_the_shipped_routing_range() {
         "denominator: {buckets0} buckets is not a 0..{SHIPPED_END} population"
     );
     assert!(buckets0 < keys, "denominator: one bucket per key means this is the LEGACY range");
-    assert!(pages0 > 0, "denominator: no pages means no block lists to release");
+    assert!(pages0 > 0, "denominator: no blocks means no block lists to release");
     assert_eq!(0, released0, "denominator: the fixture starts with nothing released");
     assert_eq!(
         probe_keys.len(),
@@ -1569,7 +1580,7 @@ fn what_a_dump_then_release_recovers_on_the_shipped_routing_range() {
         "the fixture cannot read its own keys BEFORE the sequence, so a read afterwards proves nothing"
     );
     println!(
-        "=== before: {keys} keys, {buckets0} buckets, {pages0} pages, {released0} released ==="
+        "=== before: {keys} keys, {buckets0} buckets, {pages0} blocks, {released0} released ==="
     );
     println!(
         "  bucket_map {bm0} B ({:.1} B/key), object_block_lookup {lk0} B ({:.1} B/key), \
@@ -1587,7 +1598,7 @@ fn what_a_dump_then_release_recovers_on_the_shipped_routing_range() {
     let resident1 = engine.bucket_index_resident_bytes(1);
     let read1 = readable(&engine);
 
-    println!("=== after dump+release: {buckets1} buckets, {pages1} pages, {released1} released ===");
+    println!("=== after dump+release: {buckets1} buckets, {pages1} blocks, {released1} released ===");
     let row = |name: &str, before: u64, after: u64| {
         println!(
             "  {name:<28} {before:>10} -> {after:>10} B   recovered {:>10} B  {:>8.1} B/key  {:>6.1}%",
@@ -1601,10 +1612,10 @@ fn what_a_dump_then_release_recovers_on_the_shipped_routing_range() {
     row("dirty_objects", dr0, dr1);
     row("whole ShardState", whole0, whole1);
     println!(
-        "  modelled resident {resident0} -> {resident1} B (pages * size_of::<BlockIndex>(), a MODEL)"
+        "  modelled resident {resident0} -> {resident1} B (blocks * size_of::<BlockIndex>(), a MODEL)"
     );
     println!(
-        "  pages {pages0} -> {pages1}, buckets {buckets0} -> {buckets1}, keys {keys} -> {keys1}"
+        "  blocks {pages0} -> {pages1}, buckets {buckets0} -> {buckets1}, keys {keys} -> {keys1}"
     );
     println!("  reads: {read0} of {} before, {read1} after", probe_keys.len());
 
@@ -1613,7 +1624,7 @@ fn what_a_dump_then_release_recovers_on_the_shipped_routing_range() {
         probe_keys.len(),
         read1,
         "a dump-then-release made {} of {} keys unreadable. Releasing is only free if the node stays \
-         routable and the next read loads its pages back from the model maps -- this is the failure \
+         routable and the next read loads its blocks back from the model maps -- this is the failure \
          that would make any recovery figure above worthless",
         probe_keys.len() - read1,
         probe_keys.len()
@@ -1646,7 +1657,7 @@ fn what_a_dump_then_release_recovers_on_the_shipped_routing_range() {
     );
     assert!(
         pages1 < pages0,
-        "the page count did not fall ({pages0} -> {pages1}), so no block list was emptied"
+        "the block count did not fall ({pages0} -> {pages1}), so no block list was emptied"
     );
     // The headline figure, floored well below what it measures so a regression is visible but noise
     // is not. Measured 55.7% of the whole ShardState clone at 80,000 records.
@@ -1695,8 +1706,8 @@ fn deep_heap_columns<T: Clone>(value: &T) -> (u64, u64) {
 /// `unit` is carried as text and printed, rather than left to the reader, because this campaign has
 /// published three non-comparable per-key numbers already. A term divided by the wrong denominator
 /// is not an approximation, it is a different measurement: the B-tree container divides by BUCKETS
-/// and the block list divides by PAGES, and on one of the two routing ranges measured below those
-/// are the same number -- which is exactly how a per-bucket cost gets quoted as a per-page cost.
+/// and the block list divides by BLOCKS, and on one of the two routing ranges measured below those
+/// are the same number -- which is exactly how a per-bucket cost gets quoted as a per-block cost.
 #[cfg(feature = "alloc-probe")]
 struct BucketMapTerm {
     name: &'static str,
@@ -1719,11 +1730,11 @@ struct BucketMapDecomposition {
     single_block_buckets: usize,
     multi_block_buckets: usize,
     blocks_in_list_arm: usize,
-    /// Slots the page lists have RESERVED, which a clone cannot see.
+    /// Slots the block lists have RESERVED, which a clone cannot see.
     ///
     /// A `Vec` clones to its LENGTH, so every figure the clone probe reports omits spare capacity
     /// outright. That omission is not neutral here: the production resident-byte model charges the
-    /// page list at `capacity * size_of::<(u64, BlockIndex)>()`, so the number an eviction gate
+    /// block list at `capacity * size_of::<(u64, BlockIndex)>()`, so the number an eviction gate
     /// reads and the number this probe reports are measuring different quantities whenever the two
     /// diverge. This is the term that says by how much.
     list_capacity: usize,
@@ -1842,14 +1853,14 @@ fn decompose_bucket_map(map: &crate::engine::state::BucketMap) -> BucketMapDecom
             req: boxed_block_req,
             chunk: boxed_block_chunk,
             count: single_block_buckets,
-            unit: "single-page buckets",
+            unit: "single-block buckets",
         },
         BucketMapTerm {
             name: "block_index Many: Vec<(u64, BlockIndex)>",
             req: block_list_req,
             chunk: block_list_chunk,
             count: blocks_in_list_arm,
-            unit: "pages in a list",
+            unit: "blocks in a list",
         },
         BucketMapTerm {
             name: "object_index Many: Box<ObjectSlots>",
@@ -1897,24 +1908,24 @@ fn decompose_bucket_map(map: &crate::engine::state::BucketMap) -> BucketMapDecom
 /// # THE QUESTION THIS ANSWERS, AND THE DENOMINATOR TRAP IT WALKS INTO
 ///
 /// `what_a_live_key_costs_in_the_index_at_two_corpus_sizes` prices `bucket_map` at 185.6 B/key over
-/// 40,040 keys, and that fixture holds 40,080 pages -- so the same figure reads as 185 B per PAGE,
-/// and a page entry is 24 bytes wide. That looks like 160 bytes of overhead nothing can account for.
+/// 40,040 keys, and that fixture holds 40,080 blocks -- so the same figure reads as 185 B per BLOCK,
+/// and a block entry is 24 bytes wide. That looks like 160 bytes of overhead nothing can account for.
 ///
 /// It is not, and the reason is the third denominator nobody divided by. That probe loads on the
 /// LEGACY whole-u32 routing range, where every key gets a bucket of its own by construction -- so
-/// keys, pages and BUCKETS are all the same number, and a per-BUCKET cost is indistinguishable from
-/// a per-page cost in every column. The container is a `BTreeMap<u32, BucketNode>` holding a
+/// keys, blocks and BUCKETS are all the same number, and a per-BUCKET cost is indistinguishable from
+/// a per-block cost in every column. The container is a `BTreeMap<u32, BucketNode>` holding a
 /// 96-byte node INLINE in its arrays; divided by buckets that is a bucket cost, and divided by
-/// pages on that fixture it is the same arithmetic wearing a different name.
+/// blocks on that fixture it is the same arithmetic wearing a different name.
 ///
 /// So this measures both ranges and prints every term against its OWN denominator, plus the same
-/// term normalised per page and per bucket so the two can be read side by side.
+/// term normalised per block and per bucket so the two can be read side by side.
 ///
 /// # THE REGIME CONTROL
 ///
 /// The two ranges must actually BE two regimes, or the comparison says nothing. That is asserted,
-/// not assumed: the shipped range must hold materially fewer buckets than pages while the legacy
-/// range must hold about one bucket per page. A fixture where both came out alike would make every
+/// not assumed: the shipped range must hold materially fewer buckets than blocks while the legacy
+/// range must hold about one bucket per block. A fixture where both came out alike would make every
 /// conclusion below an artefact of one population measured twice.
 ///
 /// rust-internal: measures this crate's own resident structures, no product behaviour
@@ -1942,173 +1953,173 @@ fn what_the_bucket_map_footprint_is_made_of_on_both_routing_ranges() {
         };
         probe_seed(&engine, strings_n, series_keys, series_points, 0);
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
 
-        let live_keys = shard.strings().len() + shard.features().len();
-        assert_eq!(
-            strings_n,
-            shard.strings().len(),
-            "denominator: the string map must hold every key seeded at {label}"
-        );
-
-        let d = decompose_bucket_map(&shard.bucket_index.bucket_map);
-
-        // --- DENOMINATORS FIRST, each asserted populated. A zero here reads as "free". ---
-        assert!(d.buckets > 0, "denominator: {label} produced no buckets");
-        assert!(d.blocks > 0, "denominator: {label} produced no pages");
-        assert!(d.objects > 0, "denominator: {label} produced no objects");
-
-        // --- The container floor: the tree holds every key and value INLINE, so it cannot be
-        // --- cheaper than their widths. This is what fails if the emptied-tree trick stops
-        // --- measuring the container.
-        let inline_floor = d.buckets as u64
-            * (std::mem::size_of::<crate::engine::state::BucketNode>()
-                + std::mem::size_of::<u32>()) as u64;
-        let container = d.terms[0].req;
-        assert!(
-            container >= inline_floor,
-            "the B-tree container charged {container} B for {} buckets, below the {inline_floor} B \
-             its own key and value widths occupy inline -- the container term is not measuring the \
-             container",
-            d.buckets
-        );
-
-        println!("=== {label} ===");
-        println!(
-            "  DENOMINATORS: {live_keys} live keys, {} pages, {} buckets, {} objects, {} object \
-             slots, {} tombstone rows in {} buckets",
-            d.blocks, d.buckets, d.objects, d.slots, d.tombstone_rows, d.tombstone_buckets
-        );
-        println!(
-            "  arms: {} single-page buckets, {} list buckets holding {} pages, {} multi-object \
-             buckets",
-            d.single_block_buckets, d.multi_block_buckets, d.blocks_in_list_arm, d.multi_object_buckets
-        );
-        println!(
-            "  pages per bucket {:.2}, keys per bucket {:.2}",
-            d.blocks as f64 / d.buckets as f64,
-            live_keys as f64 / d.buckets as f64
-        );
-        println!(
-            "  bucket_map TOTAL {} B requested, {} B in chunks   ({:.1} B/page, {:.1} B/bucket, \
-             {:.1} B/key -- three different denominators, all printed)",
-            d.total_req,
-            d.total_chunk,
-            d.total_req as f64 / d.blocks as f64,
-            d.total_req as f64 / d.buckets as f64,
-            d.total_req as f64 / live_keys as f64
-        );
-        println!(
-            "  {:<46} {:>11} {:>11}  {:>9} {:<22} {:>9} {:>9} | {:>9} {:>9}",
-            "TERM",
-            "B req",
-            "B chunk",
-            "over",
-            "(its denominator)",
-            "B/unit",
-            "chunk",
-            "B/page",
-            "B/bucket"
-        );
-        let mut summed_req = 0u64;
-        let mut summed_chunk = 0u64;
-        for term in &d.terms {
-            summed_req += term.req;
-            summed_chunk += term.chunk;
-            let per_unit = if term.count == 0 {
-                f64::NAN
-            } else {
-                term.req as f64 / term.count as f64
-            };
-            let per_unit_chunk = if term.count == 0 {
-                f64::NAN
-            } else {
-                term.chunk as f64 / term.count as f64
-            };
-            println!(
-                "  {:<46} {:>11} {:>11}  {:>9} {:<22} {:>9.1} {:>9.1} | {:>9.1} {:>9.1}",
-                term.name,
-                term.req,
-                term.chunk,
-                term.count,
-                term.unit,
-                per_unit,
-                per_unit_chunk,
-                term.req as f64 / d.blocks as f64,
-                term.req as f64 / d.buckets as f64
+            let live_keys = shard.strings().len() + shard.features().len();
+            assert_eq!(
+                strings_n,
+                shard.strings().len(),
+                "denominator: the string map must hold every key seeded at {label}"
             );
-        }
-        // --- WHAT THE CLONE CANNOT SEE, AND WHICH DIRECTION IT ERRS IN. ---
-        //
-        // Reported rather than folded into a term above, because it is a DIFFERENT measurement: the
-        // rows above are what the structure holds, and this is what it has reserved and not filled.
-        // The production model `bucket_index_resident_bytes` charges the page list at its CAPACITY,
-        // so the two numbers answer different questions and the band between them belongs in the
-        // open rather than inside either one.
-        let pair = std::mem::size_of::<(u64, BlockIndex)>();
-        let spare_slots = d.list_capacity.saturating_sub(d.blocks_in_list_arm);
-        println!(
-            "  spare page-list capacity: {} slots for {} pages = {spare_slots} spare, {} B \
-             the clone cannot see ({:.1} B/page, {:.2}x on the list term)",
-            d.list_capacity,
-            d.blocks_in_list_arm,
-            spare_slots * pair,
-            (spare_slots * pair) as f64 / d.blocks as f64,
-            if d.blocks_in_list_arm == 0 {
-                f64::NAN
-            } else {
-                d.list_capacity as f64 / d.blocks_in_list_arm as f64
+
+            let d = decompose_bucket_map(&shard.bucket_index.bucket_map);
+
+            // --- DENOMINATORS FIRST, each asserted populated. A zero here reads as "free". ---
+            assert!(d.buckets > 0, "denominator: {label} produced no buckets");
+            assert!(d.blocks > 0, "denominator: {label} produced no blocks");
+            assert!(d.objects > 0, "denominator: {label} produced no objects");
+
+            // --- The container floor: the tree holds every key and value INLINE, so it cannot be
+            // --- cheaper than their widths. This is what fails if the emptied-tree trick stops
+            // --- measuring the container.
+            let inline_floor = d.buckets as u64
+                * (std::mem::size_of::<crate::engine::state::BucketNode>()
+                    + std::mem::size_of::<u32>()) as u64;
+            let container = d.terms[0].req;
+            assert!(
+                container >= inline_floor,
+                "the B-tree container charged {container} B for {} buckets, below the {inline_floor} B \
+                 its own key and value widths occupy inline -- the container term is not measuring the \
+                 container",
+                d.buckets
+            );
+
+            println!("=== {label} ===");
+            println!(
+                "  DENOMINATORS: {live_keys} live keys, {} blocks, {} buckets, {} objects, {} object \
+                 slots, {} tombstone rows in {} buckets",
+                d.blocks, d.buckets, d.objects, d.slots, d.tombstone_rows, d.tombstone_buckets
+            );
+            println!(
+                "  arms: {} single-block buckets, {} list buckets holding {} blocks, {} multi-object \
+                 buckets",
+                d.single_block_buckets, d.multi_block_buckets, d.blocks_in_list_arm, d.multi_object_buckets
+            );
+            println!(
+                "  blocks per bucket {:.2}, keys per bucket {:.2}",
+                d.blocks as f64 / d.buckets as f64,
+                live_keys as f64 / d.buckets as f64
+            );
+            println!(
+                "  bucket_map TOTAL {} B requested, {} B in chunks   ({:.1} B/block, {:.1} B/bucket, \
+                 {:.1} B/key -- three different denominators, all printed)",
+                d.total_req,
+                d.total_chunk,
+                d.total_req as f64 / d.blocks as f64,
+                d.total_req as f64 / d.buckets as f64,
+                d.total_req as f64 / live_keys as f64
+            );
+            println!(
+                "  {:<46} {:>11} {:>11}  {:>9} {:<22} {:>9} {:>9} | {:>9} {:>9}",
+                "TERM",
+                "B req",
+                "B chunk",
+                "over",
+                "(its denominator)",
+                "B/unit",
+                "chunk",
+                "B/page",
+                "B/bucket"
+            );
+            let mut summed_req = 0u64;
+            let mut summed_chunk = 0u64;
+            for term in &d.terms {
+                summed_req += term.req;
+                summed_chunk += term.chunk;
+                let per_unit = if term.count == 0 {
+                    f64::NAN
+                } else {
+                    term.req as f64 / term.count as f64
+                };
+                let per_unit_chunk = if term.count == 0 {
+                    f64::NAN
+                } else {
+                    term.chunk as f64 / term.count as f64
+                };
+                println!(
+                    "  {:<46} {:>11} {:>11}  {:>9} {:<22} {:>9.1} {:>9.1} | {:>9.1} {:>9.1}",
+                    term.name,
+                    term.req,
+                    term.chunk,
+                    term.count,
+                    term.unit,
+                    per_unit,
+                    per_unit_chunk,
+                    term.req as f64 / d.blocks as f64,
+                    term.req as f64 / d.buckets as f64
+                );
             }
-        );
+            // --- WHAT THE CLONE CANNOT SEE, AND WHICH DIRECTION IT ERRS IN. ---
+            //
+            // Reported rather than folded into a term above, because it is a DIFFERENT measurement: the
+            // rows above are what the structure holds, and this is what it has reserved and not filled.
+            // The production model `bucket_index_resident_bytes` charges the block list at its CAPACITY,
+            // so the two numbers answer different questions and the band between them belongs in the
+            // open rather than inside either one.
+            let pair = std::mem::size_of::<(u64, BlockIndex)>();
+            let spare_slots = d.list_capacity.saturating_sub(d.blocks_in_list_arm);
+            println!(
+                "  spare block-list capacity: {} slots for {} blocks = {spare_slots} spare, {} B \
+                 the clone cannot see ({:.1} B/block, {:.2}x on the list term)",
+                d.list_capacity,
+                d.blocks_in_list_arm,
+                spare_slots * pair,
+                (spare_slots * pair) as f64 / d.blocks as f64,
+                if d.blocks_in_list_arm == 0 {
+                    f64::NAN
+                } else {
+                    d.list_capacity as f64 / d.blocks_in_list_arm as f64
+                }
+            );
 
-        let residual_req = d.total_req as i64 - summed_req as i64;
-        let residual_chunk = d.total_chunk as i64 - summed_chunk as i64;
-        println!(
-            "  {:<46} {:>11} {:>11}   <- total minus the named terms",
-            "RESIDUAL (unnamed)", residual_req, residual_chunk
-        );
+            let residual_req = d.total_req as i64 - summed_req as i64;
+            let residual_chunk = d.total_chunk as i64 - summed_chunk as i64;
+            println!(
+                "  {:<46} {:>11} {:>11}   <- total minus the named terms",
+                "RESIDUAL (unnamed)", residual_req, residual_chunk
+            );
 
-        // --- DO THE TERMS SUM TO THE TOTAL? This is the check on the decomposition itself. ---
-        //
-        // A decomposition whose terms do not reconstruct the total is a list of numbers, not a
-        // breakdown, and the term that is wrong cannot be identified from the list. Floored at 1%
-        // rather than at zero only because the container is measured independently rather than
-        // subtracted; a real omission is a whole structure and would be far larger than this.
-        assert!(
-            residual_req.unsigned_abs() * 100 <= d.total_req,
-            "the named terms reconstruct {summed_req} of {} B at {label}, leaving {residual_req} B \
-             unaccounted -- that is a structure nothing above names, not rounding",
-            d.total_req
-        );
+            // --- DO THE TERMS SUM TO THE TOTAL? This is the check on the decomposition itself. ---
+            //
+            // A decomposition whose terms do not reconstruct the total is a list of numbers, not a
+            // breakdown, and the term that is wrong cannot be identified from the list. Floored at 1%
+            // rather than at zero only because the container is measured independently rather than
+            // subtracted; a real omission is a whole structure and would be far larger than this.
+            assert!(
+                residual_req.unsigned_abs() * 100 <= d.total_req,
+                "the named terms reconstruct {summed_req} of {} B at {label}, leaving {residual_req} B \
+                 unaccounted -- that is a structure nothing above names, not rounding",
+                d.total_req
+            );
 
-        per_block_container.push((label, container as f64 / d.blocks as f64));
-        bucket_to_block.push((label, d.buckets as f64 / d.blocks as f64));
-        drop(shards);
+            per_block_container.push((label, container as f64 / d.blocks as f64));
+            bucket_to_block.push((label, d.buckets as f64 / d.blocks as f64));
+        });
     }
 
     // --- THE REGIME CONTROL. Both ranges must have been measured, and they must differ. ---
     assert_eq!(4, bucket_to_block.len(), "all four fixtures must have been measured");
-    println!("=== buckets per page, by fixture (THE REGIME CONTROL) ===");
+    println!("=== buckets per block, by fixture (THE REGIME CONTROL) ===");
     for (label, ratio) in &bucket_to_block {
-        println!("  {label:<34} {ratio:.4} buckets per page");
+        println!("  {label:<34} {ratio:.4} buckets per block");
     }
-    println!("=== the container term per PAGE, by fixture ===");
+    println!("=== the container term per BLOCK, by fixture ===");
     for (label, bpp) in &per_block_container {
-        println!("  {label:<34} {bpp:>8.1} B/page");
+        println!("  {label:<34} {bpp:>8.1} B/block");
     }
     // Index 2 is the legacy 80,000-record fixture, index 3 the shipped one.
     let (legacy_label, legacy_ratio) = bucket_to_block[2];
     let (shipped_label, shipped_ratio) = bucket_to_block[3];
     assert!(
         legacy_ratio > 0.5,
-        "{legacy_label} produced {legacy_ratio:.4} buckets per page. The legacy range is supposed \
+        "{legacy_label} produced {legacy_ratio:.4} buckets per block. The legacy range is supposed \
          to give every key a bucket of its own, which is what makes a per-bucket cost read as a \
-         per-page one -- without that this fixture is not the regime the 185 B/page figure came from"
+         per-block one -- without that this fixture is not the regime the 185 B/block figure came from"
     );
     assert!(
         shipped_ratio * 10.0 < legacy_ratio,
-        "{shipped_label} produced {shipped_ratio:.4} buckets per page against {legacy_ratio:.4} on \
+        "{shipped_label} produced {shipped_ratio:.4} buckets per block against {legacy_ratio:.4} on \
          the legacy range. The two must be different regimes or every row above is one population \
          measured twice"
     );
@@ -2138,7 +2149,7 @@ fn what_the_bucket_map_footprint_is_made_of_on_both_routing_ranges() {
 ///   3. WHAT CATCHES IT. Only a comparison against the object key the entry was filed under, which
 ///      is the allocation the route exists to remove. So integer addressing WITH verification pays
 ///      nothing -- it is eight bytes an entry wider than the key-addressed shape it replaces -- and
-///      integer addressing without it can serve another object's pages.
+///      integer addressing without it can serve another object's blocks.
 #[test]
 fn an_integer_addressed_lookup_serves_another_objects_refs() {
     use crate::engine::hashing::{stable_object_hash, stable_object_hash_update};
@@ -2296,25 +2307,43 @@ fn an_integer_addressed_lookup_serves_another_objects_refs() {
 //     entry for this kind at all" exactly, and answers "what does the entry cost" only on average
 //     across a rehash;
 //   * STEADY-STATE, the structure's whole heap over ITS OWN denominator -- `strings` over the
-//     string count, `bucket_map` over the PAGE count, `bucket_recency` over the BUCKET count --
+//     string count, `bucket_map` over the BLOCK count, `bucket_recency` over the BUCKET count --
 //     which is the resident figure including table slack, and is the one to quote.
 //
 // Mixing those two denominators is the error this campaign has already paid for once, so each row
-// prints the denominator it used. A per-page or per-bucket row is meaningless without the bucket
+// prints the denominator it used. A per-block or per-bucket row is meaningless without the bucket
 // count, which is printed in the arm header and asserted to be a 0..1023 population.
 #[cfg(feature = "alloc-probe")]
 fn census_bytes(shard: &crate::engine::state::ShardState) -> Vec<(&'static str, u64)> {
     let bucket_map = deep_heap_bytes(&shard.bucket_index.bucket_map);
     let lookup = deep_heap_bytes(&shard.bucket_index.object_block_lookup);
+    // THE CONSOLIDATED OBJECT MAP IS A FIELD OF THE INDEX NOW, SO IT HAS TO COME OUT OF THE
+    // REMAINDER OR IT IS CHARGED TWICE.
+    //
+    // `core_rest` is "whatever else `CoreIndex` holds", taken as the whole minus the parts named
+    // above it. `objects` moved in from `ShardState`, so without subtracting it the `strings` row
+    // below and this remainder BOTH carry the string table -- measured as `strings` 74.3 and
+    // `core_rest` 74.3 on a string-only corpus, which inflated the numerator by one whole row and
+    // would have been read as the fold costing nothing.
+    let objects_all = deep_heap_bytes(&shard.bucket_index.objects);
     let core_rest = deep_heap_bytes(&shard.bucket_index)
         .saturating_sub(bucket_map)
-        .saturating_sub(lookup);
+        .saturating_sub(lookup)
+        .saturating_sub(objects_all);
+    // AND THE KINDS THE CENSUS DOES NOT NAME GET A ROW OF THEIR OWN, so the parts still sum to the
+    // whole. `strings` and `features` are slices of `objects`; this is the rest of it.
+    let strings_bytes = deep_heap_bytes(shard.strings());
+    let features_bytes = deep_heap_bytes(shard.features());
+    let objects_other = objects_all
+        .saturating_sub(strings_bytes)
+        .saturating_sub(features_bytes);
     let (arc_bytes, _) = arc_payload_bytes(&shard.bucket_index);
     let (dirty_arc_bytes, _, _) = dirty_arc_payload_bytes(shard);
     vec![
-        ("strings", deep_heap_bytes(shard.strings())),
-        ("features", deep_heap_bytes(shard.features())),
-        ("hashes", deep_heap_bytes(&shard.hashes)),
+        ("strings", strings_bytes),
+        ("features", features_bytes),
+        ("objects, the other kinds", objects_other),
+        ("hashes", deep_heap_bytes(&shard.bucket_index.hashes)),
         ("bucket_index.bucket_map", bucket_map),
         ("bucket_index.object_block_lookup", lookup),
         ("bucket_index, the rest of CoreIndex", core_rest),
@@ -2332,9 +2361,10 @@ fn census_bytes(shard: &crate::engine::state::ShardState) -> Vec<(&'static str, 
 /// The census rows, weighed through the shard lock and handed back as owned numbers.
 #[cfg(feature = "alloc-probe")]
 fn snapshot_census(engine: &TemporalEngine) -> Vec<(&'static str, u64)> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    census_bytes(shard)
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+        census_bytes(shard)
+    })
 }
 
 /// Per-structure delta over a cohort of one kind, and the COUNT of structures that moved.
@@ -2411,7 +2441,6 @@ fn seed_strings_from(
     }
 }
 
-#[cfg(feature = "alloc-probe")]
 fn seed_hashes_from(engine: &TemporalEngine, prefix: &str, count: usize, fields: usize) {
     for i in 0..count {
         let commands = (0..fields)
@@ -2501,9 +2530,8 @@ fn how_many_structures_hold_an_entry_for_one_object() {
         probe_seed(&engine, base_strings, base_series, 1_000, 0);
 
         // --- DENOMINATORS FIRST, ASSERTED, because every figure below divides by one. ---
-        let (base_keys, buckets, blocks) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let (base_keys, buckets, blocks) = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
             let keys = shard.strings().len() + shard.features().len();
             let buckets = shard.bucket_index.bucket_map.values().count();
             let blocks: usize =
@@ -2518,7 +2546,7 @@ fn how_many_structures_hold_an_entry_for_one_object() {
                 shard.features().len(),
                 "denominator: the feature map does not hold the base population"
             );
-            assert!(blocks > 0, "denominator: the bucket index must hold pages");
+            assert!(blocks > 0, "denominator: the bucket index must hold blocks");
             assert!(
                 buckets > 0 && buckets <= (SHIPPED_END as usize + 1),
                 "denominator: {buckets} buckets is not a 0..{SHIPPED_END} population -- the fixture \
@@ -2531,10 +2559,10 @@ fn how_many_structures_hold_an_entry_for_one_object() {
                  LEGACY range -- a per-bucket structure would read as a per-key one"
             );
             (keys, buckets, blocks)
-        };
+        });
         println!(
             "=== {arm}-record base on 0..{SHIPPED_END}: {base_keys} live keys, {buckets} BUCKETS, \
-             {blocks} pages (scale {scale}x; every population scales together so the two arms hold \
+             {blocks} blocks (scale {scale}x; every population scales together so the two arms hold \
              the same mix) ==="
         );
 
@@ -2547,17 +2575,15 @@ fn how_many_structures_hold_an_entry_for_one_object() {
 
         // --- CASE 2: the same object WITH a deadline. ---
         let ttl_cohort: usize = 500 * scale;
-        let ttl_before = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            shards.get(&1).expect("shard").expires_at_ms().len()
-        };
+        let ttl_before = engine.shards.with_state(1, |shard_state| {
+            shard_state.expect("shard").expires_at_ms().len()
+        });
         let before = snapshot_census(&engine);
         seed_strings_from(&engine, "t", base_strings + 2_000_000, ttl_cohort, Some(86_400_000));
         let after = snapshot_census(&engine);
-        let ttl_after = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            shards.get(&1).expect("shard").expires_at_ms().len()
-        };
+        let ttl_after = engine.shards.with_state(1, |shard_state| {
+            shard_state.expect("shard").expires_at_ms().len()
+        });
         // NON-VACUITY: a deadline cohort that files no deadline would make the two expiry rows read
         // as free, which is the whole question this case exists to answer.
         assert_eq!(
@@ -2591,13 +2617,12 @@ fn how_many_structures_hold_an_entry_for_one_object() {
         );
 
         // --- THE STEADY-STATE TABLE: every structure over ITS OWN denominator. ---
-        {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
             let rows = census_bytes(shard);
             let strings_n = shard.strings().len();
             let features_n = shard.features().len();
-            let hashes_n = shard.hashes.len();
+            let hashes_n = shard.bucket_index.hashes.len();
             let lookup_n = shard.bucket_index.object_block_lookup.len();
             let dirty_n = shard.dirty_objects.len();
             let recency_n = shard.bucket_recency.len();
@@ -2610,7 +2635,7 @@ fn how_many_structures_hold_an_entry_for_one_object() {
             let live_keys = strings_n + features_n + hashes_n;
             println!(
                 "  --- STEADY STATE, each structure over ITS OWN denominator ({buckets_now} \
-                 buckets, {blocks_now} pages, {strings_n} strings, {features_n} series, {hashes_n} \
+                 buckets, {blocks_now} blocks, {strings_n} strings, {features_n} series, {hashes_n} \
                  containers, {dirty_n} dirty) ---"
             );
             for (name, bytes) in &rows {
@@ -2633,7 +2658,7 @@ fn how_many_structures_hold_an_entry_for_one_object() {
                     if denom == 0 { 0.0 } else { *bytes as f64 / denom as f64 }
                 );
             }
-        }
+        });
 
         // --- CASE 5: CLEAN. The production dump-and-release sequence; negative is handed back. ---
         let probe_keys: Vec<String> = (0..16).map(|i| format!("s{i}")).collect();
@@ -2659,10 +2684,9 @@ fn how_many_structures_hold_an_entry_for_one_object() {
             read_before,
             "the fixture cannot read its own keys BEFORE the dump, so a read afterwards proves nothing"
         );
-        let dirty_count = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            shards.get(&1).expect("shard").dirty_objects.len()
-        };
+        let dirty_count = engine.shards.with_state(1, |shard_state| {
+            shard_state.expect("shard").dirty_objects.len()
+        });
         assert!(
             dirty_count > 0,
             "non-vacuity: nothing is dirty before the dump, so the clean case would recover nothing \
@@ -2712,8 +2736,8 @@ fn how_many_structures_hold_an_entry_for_one_object() {
 ///
 ///   * **per live key** -- one object, one index record. This is the denominator for anything
 ///     charged once per object, a per-record width above all.
-///   * **per live address** -- one stored page. This is the denominator for anything charged once
-///     per page.
+///   * **per live address** -- one stored block. This is the denominator for anything charged once
+///     per block.
 ///
 /// On this fixture they differ by exactly 2x, because half the addresses are series points hanging
 /// off forty keys. Quoting a per-record cost against the per-address figure halves it, and that is
@@ -2731,7 +2755,7 @@ fn how_many_structures_hold_an_entry_for_one_object() {
 ///     REGIME, and a bracket taken on one says nothing about the other.
 ///   * **the bucket count** -- 1,024, asserted exactly. It is the denominator of every per-bucket
 ///     term and it is what separates the two regimes.
-///   * **the corpus** -- 40,000 single-page objects and 40 series of 1,000 points. Asserted at both
+///   * **the corpus** -- 40,000 single-block objects and 40 series of 1,000 points. Asserted at both
 ///     ends, because the per-key figure FALLS as the corpus grows (0.798x across a 10x corpus, so
 ///     per-bucket costs amortise), which makes the corpus size part of the number itself.
 ///
@@ -2881,136 +2905,137 @@ fn the_index_footprint_stays_inside_its_measured_bracket() {
         PINNED_DEADLINES,
     );
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    // NON-VACUITY: the corpus really carries the deadlines it was asked for. Without this, a seed
-    // that silently stopped setting them would quietly restore the old one-sided fixture and every
-    // bound below would be re-derived on a corpus nobody checked.
-    assert_eq!(
-        PINNED_DEADLINES,
-        shard.expires_at_ms().len(),
-        "the fixture seeded {PINNED_DEADLINES} deadlines and the shard holds {}; the bracket's          whole reason for carrying them is that this map is not empty",
-        shard.expires_at_ms().len()
-    );
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+        // NON-VACUITY: the corpus really carries the deadlines it was asked for. Without this, a seed
+        // that silently stopped setting them would quietly restore the old one-sided fixture and every
+        // bound below would be re-derived on a corpus nobody checked.
+        assert_eq!(
+            PINNED_DEADLINES,
+            shard.expires_at_ms().len(),
+            "the fixture seeded {PINNED_DEADLINES} deadlines and the shard holds {}; the bracket's whole reason for carrying them is that this map is not empty",
+            shard.expires_at_ms().len()
+        );
 
-    // --- THE POPULATION, PINNED. Each of these is a denominator or a regime control, and every
-    // --- one of them is asserted before a single ratio is written.
-    let string_keys = shard.strings().len();
-    let series_map_keys = shard.features().len();
-    let feature_points: usize = shard.features().values().map(|s| s.len()).sum();
-    let bucket_count = shard.bucket_index.bucket_map.values().count();
-    let bucket_blocks: usize = shard
-        .bucket_index
-        .bucket_map
-        .values()
-        .map(|b| b.block_index.len())
-        .sum();
+        // --- THE POPULATION, PINNED. Each of these is a denominator or a regime control, and every
+        // --- one of them is asserted before a single ratio is written.
+        let string_keys = shard.strings().len();
+        let series_map_keys = shard.features().len();
+        let feature_points: usize = shard.features().values().map(|s| s.len()).sum();
+        let bucket_count = shard.bucket_index.bucket_map.values().count();
+        let bucket_blocks: usize = shard
+            .bucket_index
+            .bucket_map
+            .values()
+            .map(|b| b.block_index.len())
+            .sum();
 
-    assert_eq!(
-        PINNED_STRINGS, string_keys,
-        "the fixture seeded {PINNED_STRINGS} single-page objects and the string map holds \
-         {string_keys} -- the corpus is part of the bracket, so a figure taken over a different \
-         one is not comparable to it"
-    );
-    assert_eq!(
-        PINNED_SERIES, series_map_keys,
-        "the fixture seeded {PINNED_SERIES} series and the feature map holds {series_map_keys}"
-    );
-    assert_eq!(
-        PINNED_SERIES * PINNED_POINTS,
-        feature_points,
-        "the fixture seeded {} series points and the feature maps hold {feature_points}",
-        PINNED_SERIES * PINNED_POINTS
-    );
-    assert_eq!(
-        PINNED_BUCKETS, bucket_count,
-        "the bracket was taken over {PINNED_BUCKETS} buckets and this fixture produced \
-         {bucket_count} -- every per-bucket term divides by this, so the bracket does not apply"
-    );
-    // THE REGIME CONTROL. On the legacy range buckets and keys are the same number and the whole
-    // figure reads 48% higher. A fixture that drifted onto that range would sail past the ceiling
-    // for a reason that has nothing to do with any structure's cost.
-    assert!(
-        bucket_count < string_keys + series_map_keys,
-        "{bucket_count} buckets for {} keys is one bucket per key, which is the LEGACY range -- \
-         this bracket is only valid on the shipped 0..{SHIPPED_END}",
-        string_keys + series_map_keys
-    );
-    assert!(bucket_blocks > 0, "denominator: the bucket index holds no pages");
+        assert_eq!(
+            PINNED_STRINGS, string_keys,
+            "the fixture seeded {PINNED_STRINGS} single-block objects and the string map holds \
+             {string_keys} -- the corpus is part of the bracket, so a figure taken over a different \
+             one is not comparable to it"
+        );
+        assert_eq!(
+            PINNED_SERIES, series_map_keys,
+            "the fixture seeded {PINNED_SERIES} series and the feature map holds {series_map_keys}"
+        );
+        assert_eq!(
+            PINNED_SERIES * PINNED_POINTS,
+            feature_points,
+            "the fixture seeded {} series points and the feature maps hold {feature_points}",
+            PINNED_SERIES * PINNED_POINTS
+        );
+        assert_eq!(
+            PINNED_BUCKETS, bucket_count,
+            "the bracket was taken over {PINNED_BUCKETS} buckets and this fixture produced \
+             {bucket_count} -- every per-bucket term divides by this, so the bracket does not apply"
+        );
+        // THE REGIME CONTROL. On the legacy range buckets and keys are the same number and the whole
+        // figure reads 48% higher. A fixture that drifted onto that range would sail past the ceiling
+        // for a reason that has nothing to do with any structure's cost.
+        assert!(
+            bucket_count < string_keys + series_map_keys,
+            "{bucket_count} buckets for {} keys is one bucket per key, which is the LEGACY range -- \
+             this bracket is only valid on the shipped 0..{SHIPPED_END}",
+            string_keys + series_map_keys
+        );
+        assert!(bucket_blocks > 0, "denominator: the bucket index holds no blocks");
 
-    // --- THE NUMERATOR: the whole live heap the shard index holds. The clone counts shared
-    // --- payloads ONCE, so the two `Arc` terms are added back explicitly rather than being
-    // --- double-counted or dropped.
-    let whole_bytes = deep_heap_bytes(shard);
-    let (arc_bytes, _arc_count) = arc_payload_bytes(&shard.bucket_index);
-    let (dirty_arc_bytes, _dirty_arc_count, _shared) = dirty_arc_payload_bytes(shard);
-    let total_index_heap_bytes = whole_bytes + arc_bytes + dirty_arc_bytes;
-    assert!(
-        total_index_heap_bytes > 0,
-        "numerator: the index measured as costing nothing, which is a broken measurement and not a \
-         free index"
-    );
+        // --- THE NUMERATOR: the whole live heap the shard index holds. The clone counts shared
+        // --- payloads ONCE, so the two `Arc` terms are added back explicitly rather than being
+        // --- double-counted or dropped.
+        let whole_bytes = deep_heap_bytes(shard);
+        let (arc_bytes, _arc_count) = arc_payload_bytes(&shard.bucket_index);
+        let (dirty_arc_bytes, _dirty_arc_count, _shared) = dirty_arc_payload_bytes(shard);
+        let total_index_heap_bytes = whole_bytes + arc_bytes + dirty_arc_bytes;
+        assert!(
+            total_index_heap_bytes > 0,
+            "numerator: the index measured as costing nothing, which is a broken measurement and not a \
+             free index"
+        );
 
-    // --- THE TWO RATIOS. Numerator and denominator are named ON THE LINE that divides them,
-    // --- because every wrong figure this campaign has published was a denominator question.
-    //
-    // numerator: total live index heap, bytes. denominator: LIVE KEYS -- one per object, which is
-    // 40,000 single-page objects plus 40 series maps. This is the denominator for a per-record cost.
-    let live_keys = string_keys + series_map_keys;
-    let bytes_per_live_key = total_index_heap_bytes as f64 / live_keys as f64;
-    //
-    // numerator: the SAME total live index heap, bytes. denominator: LIVE ADDRESSES -- one per
-    // stored page, which is 40,000 object pages plus 40,000 series points. This is the denominator
-    // for a per-page cost, and it is 2x the key count on this fixture, so the two ratios are not
-    // interchangeable and neither is derived from the other.
-    let live_addresses = string_keys + feature_points;
-    let bytes_per_live_address = total_index_heap_bytes as f64 / live_addresses as f64;
+        // --- THE TWO RATIOS. Numerator and denominator are named ON THE LINE that divides them,
+        // --- because every wrong figure this campaign has published was a denominator question.
+        //
+        // numerator: total live index heap, bytes. denominator: LIVE KEYS -- one per object, which is
+        // 40,000 single-block objects plus 40 series maps. This is the denominator for a per-record cost.
+        let live_keys = string_keys + series_map_keys;
+        let bytes_per_live_key = total_index_heap_bytes as f64 / live_keys as f64;
+        //
+        // numerator: the SAME total live index heap, bytes. denominator: LIVE ADDRESSES -- one per
+        // stored block, which is 40,000 object blocks plus 40,000 series points. This is the denominator
+        // for a per-block cost, and it is 2x the key count on this fixture, so the two ratios are not
+        // interchangeable and neither is derived from the other.
+        let live_addresses = string_keys + feature_points;
+        let bytes_per_live_address = total_index_heap_bytes as f64 / live_addresses as f64;
 
-    println!(
-        "=== footprint bracket on 0..{SHIPPED_END}: {total_index_heap_bytes} B over {live_keys} \
-         live keys and {live_addresses} live addresses, {bucket_count} buckets, {bucket_blocks} \
-         pages ==="
-    );
-    println!("  {bytes_per_live_key:.1} B/key   (bracket {FLOOR_B_PER_KEY}..={CEILING_B_PER_KEY})");
-    println!(
-        "  {bytes_per_live_address:.1} B/address   (bracket {FLOOR_B_PER_ADDRESS}..=\
-         {CEILING_B_PER_ADDRESS})"
-    );
+        println!(
+            "=== footprint bracket on 0..{SHIPPED_END}: {total_index_heap_bytes} B over {live_keys} \
+             live keys and {live_addresses} live addresses, {bucket_count} buckets, {bucket_blocks} \
+             blocks ==="
+        );
+        println!("  {bytes_per_live_key:.1} B/key   (bracket {FLOOR_B_PER_KEY}..={CEILING_B_PER_KEY})");
+        println!(
+            "  {bytes_per_live_address:.1} B/address   (bracket {FLOOR_B_PER_ADDRESS}..=\
+             {CEILING_B_PER_ADDRESS})"
+        );
 
-    // --- THE CEILING: a regression. Named with the denominator, so the figure in the message can
-    // --- be compared to the right thing.
-    assert!(
-        bytes_per_live_key <= CEILING_B_PER_KEY,
-        "the shard index now costs {bytes_per_live_key:.1} B per live key \
-         ({total_index_heap_bytes} B over {live_keys} keys), above the {CEILING_B_PER_KEY} B/key \
-         ceiling. Either the change pays for itself somewhere this does not measure -- say where \
-         -- or the footprint regressed"
-    );
-    assert!(
-        bytes_per_live_address <= CEILING_B_PER_ADDRESS,
-        "the shard index now costs {bytes_per_live_address:.1} B per live address \
-         ({total_index_heap_bytes} B over {live_addresses} addresses), above the \
-         {CEILING_B_PER_ADDRESS} B/address ceiling"
-    );
+        // --- THE CEILING: a regression. Named with the denominator, so the figure in the message can
+        // --- be compared to the right thing.
+        assert!(
+            bytes_per_live_key <= CEILING_B_PER_KEY,
+            "the shard index now costs {bytes_per_live_key:.1} B per live key \
+             ({total_index_heap_bytes} B over {live_keys} keys), above the {CEILING_B_PER_KEY} B/key \
+             ceiling. Either the change pays for itself somewhere this does not measure -- say where \
+             -- or the footprint regressed"
+        );
+        assert!(
+            bytes_per_live_address <= CEILING_B_PER_ADDRESS,
+            "the shard index now costs {bytes_per_live_address:.1} B per live address \
+             ({total_index_heap_bytes} B over {live_addresses} addresses), above the \
+             {CEILING_B_PER_ADDRESS} B/address ceiling"
+        );
 
-    // --- THE FLOOR: either a win that has to be recorded, or a measurement that stopped
-    // --- measuring. The message has to say both, because the number cannot tell them apart.
-    assert!(
-        bytes_per_live_key >= FLOOR_B_PER_KEY,
-        "the shard index now costs {bytes_per_live_key:.1} B per live key \
-         ({total_index_heap_bytes} B over {live_keys} keys), BELOW the {FLOOR_B_PER_KEY} B/key \
-         floor. Two things look like this and they are not the same: a real saving, which should \
-         move both bounds down and publish the new figure; or a structure that went empty or \
-         stopped being reached, which measures as cheap because this counts what a CLONE \
-         allocates. Establish which before lowering anything"
-    );
-    assert!(
-        bytes_per_live_address >= FLOOR_B_PER_ADDRESS,
-        "the shard index now costs {bytes_per_live_address:.1} B per live address \
-         ({total_index_heap_bytes} B over {live_addresses} addresses), BELOW the \
-         {FLOOR_B_PER_ADDRESS} B/address floor -- a saving to be recorded, or a term that stopped \
-         being measured"
-    );
+        // --- THE FLOOR: either a win that has to be recorded, or a measurement that stopped
+        // --- measuring. The message has to say both, because the number cannot tell them apart.
+        assert!(
+            bytes_per_live_key >= FLOOR_B_PER_KEY,
+            "the shard index now costs {bytes_per_live_key:.1} B per live key \
+             ({total_index_heap_bytes} B over {live_keys} keys), BELOW the {FLOOR_B_PER_KEY} B/key \
+             floor. Two things look like this and they are not the same: a real saving, which should \
+             move both bounds down and publish the new figure; or a structure that went empty or \
+             stopped being reached, which measures as cheap because this counts what a CLONE \
+             allocates. Establish which before lowering anything"
+        );
+        assert!(
+            bytes_per_live_address >= FLOOR_B_PER_ADDRESS,
+            "the shard index now costs {bytes_per_live_address:.1} B per live address \
+             ({total_index_heap_bytes} B over {live_addresses} addresses), BELOW the \
+             {FLOOR_B_PER_ADDRESS} B/address floor -- a saving to be recorded, or a term that stopped \
+             being measured"
+        );
+    })
 }
 
 // =================================================================================================
@@ -3095,78 +3120,79 @@ fn what_the_deadline_merge_would_trade() {
     let engine = probe_engine_on(dir.path(), 1023);
     probe_seed(&engine, STRINGS, SERIES, POINTS, DEADLINES);
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
 
-    // NON-VACUITY, BOTH WAYS. A corpus with no deadlines prices the recoverable half at zero and
-    // reads as "the merge recovers nothing"; a corpus where every key has one prices it at its
-    // maximum and reads as "the merge always wins". Neither is this fixture, and the assertions say
-    // which it is before any figure is taken.
-    assert_eq!(
-        DEADLINES,
-        shard.expires_at_ms().len(),
-        "the fixture seeded {DEADLINES} deadlines and the keyed map holds {}",
-        shard.expires_at_ms().len()
-    );
-    assert_eq!(
-        DEADLINES,
-        shard.expiry_by_deadline.len(),
-        "the two deadline maps disagree on their length, so one of them is not being maintained \
-         and neither figure below is about the state this prices"
-    );
-    assert!(
-        shard.strings().len() > DEADLINES,
-        "every key carries a deadline in this fixture, so the asymmetry this measures -- paying on \
-         all keys, recovering on some -- is not present and the break-even below is meaningless"
-    );
+        // NON-VACUITY, BOTH WAYS. A corpus with no deadlines prices the recoverable half at zero and
+        // reads as "the merge recovers nothing"; a corpus where every key has one prices it at its
+        // maximum and reads as "the merge always wins". Neither is this fixture, and the assertions say
+        // which it is before any figure is taken.
+        assert_eq!(
+            DEADLINES,
+            shard.expires_at_ms().len(),
+            "the fixture seeded {DEADLINES} deadlines and the keyed map holds {}",
+            shard.expires_at_ms().len()
+        );
+        assert_eq!(
+            DEADLINES,
+            shard.expiry_by_deadline.len(),
+            "the two deadline maps disagree on their length, so one of them is not being maintained \
+             and neither figure below is about the state this prices"
+        );
+        assert!(
+            shard.strings().len() > DEADLINES,
+            "every key carries a deadline in this fixture, so the asymmetry this measures -- paying on \
+             all keys, recovering on some -- is not present and the break-even below is meaningless"
+        );
 
-    let keyed_b = deep_heap_bytes(shard.expires_at_ms());
-    let ordered_b = deep_heap_bytes(&shard.expiry_by_deadline);
-    let keys = shard.strings().len();
+        let keyed_b = deep_heap_bytes(shard.expires_at_ms());
+        let ordered_b = deep_heap_bytes(&shard.expiry_by_deadline);
+        let keys = shard.strings().len();
 
-    let recoverable_per_deadline = keyed_b as f64 / DEADLINES as f64;
-    let cost_b = (STRING_TABLE_CAPACITY * SLOT_WIDENING_B) as f64;
-    let recovered_b = keyed_b as f64;
-    let net_b = recovered_b - cost_b;
-    let break_even_deadlines = cost_b / recoverable_per_deadline;
+        let recoverable_per_deadline = keyed_b as f64 / DEADLINES as f64;
+        let cost_b = (STRING_TABLE_CAPACITY * SLOT_WIDENING_B) as f64;
+        let recovered_b = keyed_b as f64;
+        let net_b = recovered_b - cost_b;
+        let break_even_deadlines = cost_b / recoverable_per_deadline;
 
-    println!("\n=== what a deadline costs, and which half a slot can take ===");
-    println!("  corpus: {keys} string keys, {DEADLINES} of them with a deadline");
-    println!(
-        "  expires_at_ms      (RECOVERABLE) {keyed_b:>10} B   {:>7.1} B per deadline",
-        recoverable_per_deadline
-    );
-    println!(
-        "  expiry_by_deadline (MUST STAY)   {ordered_b:>10} B   {:>7.1} B per deadline",
-        ordered_b as f64 / DEADLINES as f64
-    );
-    println!("\n=== the trade, at this deadline share ===");
-    println!(
-        "  paid:      {cost_b:>10.0} B   = {STRING_TABLE_CAPACITY} slots x {SLOT_WIDENING_B} B, on EVERY key"
-    );
-    println!("  recovered: {recovered_b:>10.0} B   = the keyed half, on {DEADLINES} keys");
-    println!(
-        "  net:       {net_b:>+10.0} B   ({:+.1} B/key over {keys} keys)",
-        net_b / keys as f64
-    );
-    println!(
-        "\n  break-even: {break_even_deadlines:.0} deadlines, which is {:.1}% of {keys} keys",
-        100.0 * break_even_deadlines / keys as f64
-    );
-    println!(
-        "  so the merge pays for itself only where more than {:.1}% of objects carry a deadline.",
-        100.0 * break_even_deadlines / keys as f64
-    );
+        println!("\n=== what a deadline costs, and which half a slot can take ===");
+        println!("  corpus: {keys} string keys, {DEADLINES} of them with a deadline");
+        println!(
+            "  expires_at_ms      (RECOVERABLE) {keyed_b:>10} B   {:>7.1} B per deadline",
+            recoverable_per_deadline
+        );
+        println!(
+            "  expiry_by_deadline (MUST STAY)   {ordered_b:>10} B   {:>7.1} B per deadline",
+            ordered_b as f64 / DEADLINES as f64
+        );
+        println!("\n=== the trade, at this deadline share ===");
+        println!(
+            "  paid:      {cost_b:>10.0} B   = {STRING_TABLE_CAPACITY} slots x {SLOT_WIDENING_B} B, on EVERY key"
+        );
+        println!("  recovered: {recovered_b:>10.0} B   = the keyed half, on {DEADLINES} keys");
+        println!(
+            "  net:       {net_b:>+10.0} B   ({:+.1} B/key over {keys} keys)",
+            net_b / keys as f64
+        );
+        println!(
+            "\n  break-even: {break_even_deadlines:.0} deadlines, which is {:.1}% of {keys} keys",
+            100.0 * break_even_deadlines / keys as f64
+        );
+        println!(
+            "  so the merge pays for itself only where more than {:.1}% of objects carry a deadline.",
+            100.0 * break_even_deadlines / keys as f64
+        );
 
-    // THE ONE SHAPE CLAIM: the ordered half is not a rounding error. If it ever became negligible
-    // the trade would be worth revisiting, because then the unrecoverable term would not matter.
-    assert!(
-        ordered_b * 3 > keyed_b,
-        "the ordered index is {ordered_b} B against the recoverable {keyed_b} B -- under a third of \
-         it. The term this measurement treats as UNRECOVERABLE has stopped being material next to \
-         the one it blocks, so the merge's arithmetic should be re-derived rather than read off \
-         this probe"
-    );
+        // THE ONE SHAPE CLAIM: the ordered half is not a rounding error. If it ever became negligible
+        // the trade would be worth revisiting, because then the unrecoverable term would not matter.
+        assert!(
+            ordered_b * 3 > keyed_b,
+            "the ordered index is {ordered_b} B against the recoverable {keyed_b} B -- under a third of \
+             it. The term this measurement treats as UNRECOVERABLE has stopped being material next to \
+             the one it blocks, so the merge's arithmetic should be re-derived rather than read off \
+             this probe"
+        );
+    })
 }
 
 /// Does any OTHER resident map hold its own copy of the key characters?
@@ -3201,63 +3227,64 @@ fn which_resident_maps_hold_their_own_key_characters() {
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("loaded shard");
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("loaded shard");
 
-    // Every allocation the bucket index holds, by pointer.
-    let mut bucket: HashSet<usize> = HashSet::new();
-    walk_bucket_index_strings(&shard.bucket_index, &mut bucket);
+        // Every allocation the bucket index holds, by pointer.
+        let mut bucket: HashSet<usize> = HashSet::new();
+        walk_bucket_index_strings(&shard.bucket_index, &mut bucket);
 
-    // `strings` is keyed by ModelKey = Arc<str>. Are those the same allocations?
-    let mut strings_total = 0usize;
-    let mut strings_shared = 0usize;
-    let mut seen: HashSet<usize> = HashSet::new();
-    for key in shard.strings().keys() {
-        let ptr = key.as_ptr() as usize;
-        if !seen.insert(ptr) {
-            continue;
-        }
-        strings_total += 1;
-        if bucket.contains(&ptr) {
-            strings_shared += 1;
-        }
-    }
-
-    let dirty_shared = {
-        let mut shared = 0usize;
+        // `strings` is keyed by ModelKey = Arc<str>. Are those the same allocations?
+        let mut strings_total = 0usize;
+        let mut strings_shared = 0usize;
         let mut seen: HashSet<usize> = HashSet::new();
-        for key in shard.dirty_objects.iter() {
+        for key in shard.strings().keys() {
             let ptr = key.as_ptr() as usize;
-            if seen.insert(ptr) && bucket.contains(&ptr) {
-                shared += 1;
+            if !seen.insert(ptr) {
+                continue;
+            }
+            strings_total += 1;
+            if bucket.contains(&ptr) {
+                strings_shared += 1;
             }
         }
-        shared
-    };
 
-    println!();
-    println!("  {RECORDS} string writes on the shipped routing range");
-    println!("  bucket index holds            {} distinct key allocations", bucket.len());
-    println!("  strings                       {strings_total} distinct, {strings_shared} shared with the bucket index");
-    println!("  dirty index                   {dirty_shared} shared with the bucket index");
-    println!();
-    if strings_shared == strings_total && strings_total > 0 {
-        println!("  -> `strings` shares every key: there is ONE copy and the probe's total is right.");
-    } else {
-        let own = strings_total - strings_shared;
-        println!("  -> `strings` holds {own} allocations of its OWN, so the characters exist");
-        println!("     {} times and the per-key total above is MISSING those bytes.",
-                 1 + usize::from(own > 0));
-    }
+        let dirty_shared = {
+            let mut shared = 0usize;
+            let mut seen: HashSet<usize> = HashSet::new();
+            for key in shard.dirty_objects.iter() {
+                let ptr = key.as_ptr() as usize;
+                if seen.insert(ptr) && bucket.contains(&ptr) {
+                    shared += 1;
+                }
+            }
+            shared
+        };
 
-    // The dirty index's sharing is already guarded elsewhere; assert it here too so this test
-    // fails loudly if the adoption regresses, rather than quietly reporting a different subject.
-    assert!(dirty_shared > 0, "the dirty index shares nothing -- the key adoption has regressed");
-    assert_eq!(RECORDS, strings_total, "strings should hold one key per record");
-    assert_eq!(
-        strings_total, strings_shared,
-        "{strings_shared} of `strings`' {strings_total} key allocations are the same allocation          the bucket index holds, and EVERY ONE SHOULD BE. Five of its six insert sites used to          spell `key.as_str().into()`, allocating a second copy of characters the page index          already held; `ShardState::adopt_strings_key`, called once the page IS filed, closes          that. A shortfall here means the adoption stopped running and the duplicate is back --          and it will NOT show up in the per-key total, because a clone-based probe cannot see an          `Arc` payload."
-    );
+        println!();
+        println!("  {RECORDS} string writes on the shipped routing range");
+        println!("  bucket index holds            {} distinct key allocations", bucket.len());
+        println!("  strings                       {strings_total} distinct, {strings_shared} shared with the bucket index");
+        println!("  dirty index                   {dirty_shared} shared with the bucket index");
+        println!();
+        if strings_shared == strings_total && strings_total > 0 {
+            println!("  -> `strings` shares every key: there is ONE copy and the probe's total is right.");
+        } else {
+            let own = strings_total - strings_shared;
+            println!("  -> `strings` holds {own} allocations of its OWN, so the characters exist");
+            println!("     {} times and the per-key total above is MISSING those bytes.",
+                     1 + usize::from(own > 0));
+        }
+
+        // The dirty index's sharing is already guarded elsewhere; assert it here too so this test
+        // fails loudly if the adoption regresses, rather than quietly reporting a different subject.
+        assert!(dirty_shared > 0, "the dirty index shares nothing -- the key adoption has regressed");
+        assert_eq!(RECORDS, strings_total, "strings should hold one key per record");
+        assert_eq!(
+            strings_total, strings_shared,
+            "{strings_shared} of `strings`' {strings_total} key allocations are the same allocation the bucket index holds, and EVERY ONE SHOULD BE. Five of its six insert sites used to spell `key.as_str().into()`, allocating a second copy of characters the page index already held; `ShardState::adopt_strings_key`, called once the page IS filed, closes that. A shortfall here means the adoption stopped running and the duplicate is back -- and it will NOT show up in the per-key total, because a clone-based probe cannot see an `Arc` payload."
+        );
+    })
 }
 
 /// How many times a CONTEXT key's characters exist, across the maps a context write touches.
@@ -3301,6 +3328,7 @@ fn how_many_times_a_context_keys_characters_exist() {
                     related_node_hashes: Vec::new(),
                     compact_attrs: Vec::new(),
                     vector: Vec::new(),
+                    embedding_model_hash: 0,
                 }),
                 first_write_only: false,
                 cold_storage: false,
@@ -3334,193 +3362,194 @@ fn how_many_times_a_context_keys_characters_exist() {
         }
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("loaded shard");
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("loaded shard");
 
-    // Every String-keyed map a context write can touch, by name, with the key TEXTS it holds.
-    let holders: Vec<(&str, Vec<&str>)> = vec![
-        ("context_events (Arc-keyed)", shard.context_events().keys().map(|k| &**k).collect()),
-        ("context_event_timeline (Arc-keyed)", shard.context_event_timeline.keys().map(|k| &**k).collect()),
-        ("context_indexes", shard.context_indexes().keys().map(|k| &**k).collect()),
-        ("context_audits", shard.context_audits().keys().map(|k| &**k).collect()),
-        // NO KEY CHARACTERS AT ALL NOW, which is the point of this row rather than a gap in
-        // it. This map was the family's largest character holder -- 800 keys and 14,000
-        // characters at 400 events, 52% of every key character counted here -- and the one
-        // String-keyed map among them, so it could never share an allocation with anything.
-        // Its key is `DirtyMark` now: the tenant, the node and a flavour, 24 bytes inline and
-        // nothing on the heap. An empty text list is therefore the correct report, and the
-        // assertion below pins it so a reversion shows up as characters reappearing.
-        ("context_dirty_index (no key characters)", Vec::new()),
-        ("context_entities", shard.context_entities().keys().map(|k| &**k).collect()),
-        ("context_children", shard.context_children().keys().map(|k| &**k).collect()),
-        ("context_summaries", shard.context_summaries().keys().map(|k| &**k).collect()),
-        ("context_compressions", shard.context_compressions().keys().map(|k| &**k).collect()),
-        ("context_compression_watermark (Arc-keyed)", shard.context_compression_watermark().keys().map(|k| &**k).collect()),
-        ("context_nodes (Arc-keyed)", shard.context_nodes().keys().map(|k| &**k).collect()),
-    ];
+        // Every String-keyed map a context write can touch, by name, with the key TEXTS it holds.
+        let holders: Vec<(&str, Vec<&str>)> = vec![
+            ("context_events (Arc-keyed)", shard.context_events().keys().map(|k| &**k).collect()),
+            ("context_event_timeline (Arc-keyed)", shard.context_event_timeline.keys().map(|k| &**k).collect()),
+            ("context_indexes", shard.context_indexes().keys().map(|k| &**k).collect()),
+            ("context_audits", shard.context_audits().keys().map(|k| &**k).collect()),
+            // NO KEY CHARACTERS AT ALL NOW, which is the point of this row rather than a gap in
+            // it. This map was the family's largest character holder -- 800 keys and 14,000
+            // characters at 400 events, 52% of every key character counted here -- and the one
+            // String-keyed map among them, so it could never share an allocation with anything.
+            // Its key is `DirtyMark` now: the tenant, the node and a flavour, 24 bytes inline and
+            // nothing on the heap. An empty text list is therefore the correct report, and the
+            // assertion below pins it so a reversion shows up as characters reappearing.
+            ("context_dirty_index (no key characters)", Vec::new()),
+            ("context_entities", shard.context_entities().keys().map(|k| &**k).collect()),
+            ("context_children", shard.context_children().keys().map(|k| &**k).collect()),
+            ("context_summaries", shard.context_summaries().keys().map(|k| &**k).collect()),
+            ("context_compressions", shard.context_compressions().keys().map(|k| &**k).collect()),
+            ("context_compression_watermark (Arc-keyed)", shard.context_compression_watermark().keys().map(|k| &**k).collect()),
+            ("context_nodes (Arc-keyed)", shard.context_nodes().keys().map(|k| &**k).collect()),
+        ];
 
-    let mut copies: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut holders_of: std::collections::HashMap<&str, Vec<&str>> =
-        std::collections::HashMap::new();
-    let mut characters = 0usize;
-    println!();
-    println!("  {EVENTS} context events written");
-    println!("  map                                keys   chars held");
-    for (name, keys) in &holders {
-        let chars: usize = keys.iter().map(|k| k.len()).sum();
-        if !keys.is_empty() {
-            characters += chars;
-        }
-        println!("  {name:34} {:>5}   {chars:>9}", keys.len());
-        for k in keys {
-            *copies.entry(k).or_insert(0) += 1;
-            holders_of.entry(k).or_insert_with(Vec::new).push(*name);
-        }
-    }
-    let distinct = copies.len();
-    // KEYS THAT EXIST IN EXACTLY ONE MAP CANNOT BE SHARED WITH ANYTHING, and that is the end of
-    // the one-copy road rather than a gap in it. A key is shareable only if some OTHER structure
-    // holds the same characters; the dirty keys carry their own prefixes (`ctx:dirty:`,
-    // `ctx:embdirty:`), no other map is keyed by them, and they are never written to the block
-    // store so the page index does not hold them either. One holder, one allocation, nothing to
-    // adopt.
-    let single_holder = copies.values().filter(|n| **n == 1).count();
-    let total_entries: usize = holders.iter().map(|(_, k)| k.len()).sum();
-    let mut by_count: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-    for n in copies.values() {
-        *by_count.entry(*n).or_insert(0) += 1;
-    }
-    println!();
-    println!("  distinct key texts: {distinct}; total map entries: {total_entries}");
-    println!("  key texts held by exactly ONE map: {single_holder} -- nothing to share with");
-    for (n, how_many) in &by_count {
-        println!("    {how_many} key texts exist in {n} map(s)");
-    }
-    println!("  characters held across all of them: {characters} B");
-    if distinct > 0 {
-        println!(
-            "  so {:.2} copies per distinct key, {:.1} B/key of characters",
-            total_entries as f64 / distinct as f64,
-            characters as f64 / distinct as f64
-        );
-    }
-    println!();
-    println!("  The rows marked Arc-keyed CAN hold one allocation between them, which is what");
-    println!("  the count below measures. A String-keyed row cannot: each of its entries owns");
-    println!("  its own characters no matter what any other map holds.");
-
-    // AND NOW BY ALLOCATION, WHICH IS A DIFFERENT QUESTION. The count above is a count of map
-    // ENTRIES per distinct key TEXT, so it cannot tell two maps holding ONE allocation from two
-    // maps holding two equal copies -- and that difference is the entire point of keying these two
-    // by `ModelKey`. Contents cannot tell them apart; pointers can.
-    let mut bucket: HashSet<usize> = HashSet::new();
-    walk_bucket_index_strings(&shard.bucket_index, &mut bucket);
-    let event_series_allocations: HashSet<usize> = shard
-        .context_events()
-        .keys()
-        .map(|k| k.as_ptr() as usize)
-        .collect();
-    let mut timeline_total = 0usize;
-    let mut shared_with_series = 0usize;
-    let mut shared_with_bucket = 0usize;
-    for key in shard.context_event_timeline.keys() {
-        let ptr = key.as_ptr() as usize;
-        timeline_total += 1;
-        if event_series_allocations.contains(&ptr) {
-            shared_with_series += 1;
-        }
-        if bucket.contains(&ptr) {
-            shared_with_bucket += 1;
-        }
-    }
-    println!();
-    println!("  BY ALLOCATION, not by text:");
-    println!("    time index keys                   {timeline_total:>5}");
-    println!("    same allocation as the series map {shared_with_series:>5}");
-    println!("    same allocation as bucket index   {shared_with_bucket:>5}");
-
-    // IS THERE A THIRD COPY AT ALL? A zero on the line above is AMBIGUOUS, and the two readings
-    // need different work: the page index might hold an equal-but-distinct copy of this key, or it
-    // might not hold the key yet at all. An adoption route exists only in the first case. Asking
-    // the lookup directly is the only way to tell, so ask it.
-    let mut lookup_holds = 0usize;
-    let mut lookup_distinct = 0usize;
-    for key in shard.context_event_timeline.keys() {
-        if let Some(canonical) = shard
-            .bucket_index
-            .object_block_lookup
-            .any_shared_object_key(&**key)
-        {
-            lookup_holds += 1;
-            if canonical.as_ptr() as usize != key.as_ptr() as usize {
-                lookup_distinct += 1;
+        let mut copies: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut holders_of: std::collections::HashMap<&str, Vec<&str>> =
+            std::collections::HashMap::new();
+        let mut characters = 0usize;
+        println!();
+        println!("  {EVENTS} context events written");
+        println!("  map                                keys   chars held");
+        for (name, keys) in &holders {
+            let chars: usize = keys.iter().map(|k| k.len()).sum();
+            if !keys.is_empty() {
+                characters += chars;
+            }
+            println!("  {name:34} {:>5}   {chars:>9}", keys.len());
+            for k in keys {
+                *copies.entry(k).or_insert(0) += 1;
+                holders_of.entry(k).or_insert_with(Vec::new).push(*name);
             }
         }
-    }
-    println!("    page index holds the key          {lookup_holds:>5}");
-    println!("    ... as a DISTINCT allocation      {lookup_distinct:>5}");
-    println!(
-        "    adoption: {} calls, {} found no handle, {} moved",
-        crate::engine::state::CONTEXT_EVENT_ADOPT_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-        crate::engine::state::CONTEXT_EVENT_ADOPT_NO_HANDLE
-            .load(std::sync::atomic::Ordering::Relaxed),
-        crate::engine::state::CONTEXT_EVENT_ADOPT_MOVED.load(std::sync::atomic::Ordering::Relaxed),
-    );
+        let distinct = copies.len();
+        // KEYS THAT EXIST IN EXACTLY ONE MAP CANNOT BE SHARED WITH ANYTHING, and that is the end of
+        // the one-copy road rather than a gap in it. A key is shareable only if some OTHER structure
+        // holds the same characters; the dirty keys carry their own prefixes (`ctx:dirty:`,
+        // `ctx:embdirty:`), no other map is keyed by them, and they are never written to the block
+        // store so the block index does not hold them either. One holder, one allocation, nothing to
+        // adopt.
+        let single_holder = copies.values().filter(|n| **n == 1).count();
+        let total_entries: usize = holders.iter().map(|(_, k)| k.len()).sum();
+        let mut by_count: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        for n in copies.values() {
+            *by_count.entry(*n).or_insert(0) += 1;
+        }
+        println!();
+        println!("  distinct key texts: {distinct}; total map entries: {total_entries}");
+        println!("  key texts held by exactly ONE map: {single_holder} -- nothing to share with");
+        for (n, how_many) in &by_count {
+            println!("    {how_many} key texts exist in {n} map(s)");
+        }
+        println!("  characters held across all of them: {characters} B");
+        if distinct > 0 {
+            println!(
+                "  so {:.2} copies per distinct key, {:.1} B/key of characters",
+                total_entries as f64 / distinct as f64,
+                characters as f64 / distinct as f64
+            );
+        }
+        println!();
+        println!("  The rows marked Arc-keyed CAN hold one allocation between them, which is what");
+        println!("  the count below measures. A String-keyed row cannot: each of its entries owns");
+        println!("  its own characters no matter what any other map holds.");
 
-    // ASSERTED IN BOTH DIRECTIONS, because one direction alone is not informative. "The pair
-    // shares one allocation" was ALREADY true while a second, equal allocation sat in the page
-    // index -- so it passing says nothing about the page index. The second assertion is the one
-    // that catches a leftover copy: no key the lookup holds may be a DISTINCT allocation.
-    //
-    // The adoption counters are printed and deliberately NOT asserted: they are process-global,
-    // so another test running in the same binary can move them, and a count that another test can
-    // change cannot carry a verdict about this one.
-    assert_eq!(
-        timeline_total, shared_with_bucket,
-        "{shared_with_bucket} of the time index's {timeline_total} key allocations are the same          allocation the PAGE INDEX holds, and every one should be. The pair files its maps during          execution, when the lookup does not yet hold the key, so the adoption after the bucket          index is filed is what closes it. A shortfall means that adoption stopped running or          moved to a point before the handle exists -- which is how it failed the first time, on          400 of 400 writes."
-    );
-    assert_eq!(
-        0, lookup_distinct,
-        "{lookup_distinct} of the keys the page index holds are a DISTINCT allocation from the          one the event maps hold, and none should be. This is the assertion that a passing          pair-sharing check cannot make: the pair shared one allocation while a second equal copy          sat in the lookup, and only comparing against the lookup finds it."
-    );
-    assert_eq!(
-        timeline_total, shared_with_series,
-        "{shared_with_series} of the time index's {timeline_total} key allocations are the same \
-         allocation the event series map holds, and EVERY ONE SHOULD BE: both maps are filed at one \
-         site from one handle. A shortfall means some caller went back to minting its own key, which \
-         puts a second copy of every event key's characters back -- and it will NOT show up in the \
-         per-key total, because a clone-based probe cannot see an `Arc` payload."
-    );
+        // AND NOW BY ALLOCATION, WHICH IS A DIFFERENT QUESTION. The count above is a count of map
+        // ENTRIES per distinct key TEXT, so it cannot tell two maps holding ONE allocation from two
+        // maps holding two equal copies -- and that difference is the entire point of keying these two
+        // by `ModelKey`. Contents cannot tell them apart; pointers can.
+        let mut bucket: HashSet<usize> = HashSet::new();
+        walk_bucket_index_strings(&shard.bucket_index, &mut bucket);
+        let event_series_allocations: HashSet<usize> = shard
+            .context_events()
+            .keys()
+            .map(|k| k.as_ptr() as usize)
+            .collect();
+        let mut timeline_total = 0usize;
+        let mut shared_with_series = 0usize;
+        let mut shared_with_bucket = 0usize;
+        for key in shard.context_event_timeline.keys() {
+            let ptr = key.as_ptr() as usize;
+            timeline_total += 1;
+            if event_series_allocations.contains(&ptr) {
+                shared_with_series += 1;
+            }
+            if bucket.contains(&ptr) {
+                shared_with_bucket += 1;
+            }
+        }
+        println!();
+        println!("  BY ALLOCATION, not by text:");
+        println!("    time index keys                   {timeline_total:>5}");
+        println!("    same allocation as the series map {shared_with_series:>5}");
+        println!("    same allocation as bucket index   {shared_with_bucket:>5}");
 
-    // THE GUARD THAT KEEPS ONE-COPY TRUE AS MAPS ARE ADDED.
-    //
-    // A key is shareable only when some OTHER structure holds the same characters, so the rule is
-    // NOT "every map should be `Arc`-keyed". The 800 dirty keys above live in exactly one map and
-    // have nothing to share with, which is why `context_dirty_index` keeping its `String` key
-    // costs nothing at all. The rule is: if a key text is held by MORE THAN ONE map, every holder
-    // must be able to share, or those characters exist twice -- and no clone-based byte probe will
-    // say so, because cloning an `Arc` is a refcount bump.
-    //
-    // So this fails when a `String`-keyed map starts holding a key another map already holds,
-    // which is exactly how a duplicate gets reintroduced after the adoption work.
-    let mut unshareable_duplicates: Vec<(&str, Vec<&str>)> = holders_of
-        .iter()
-        .filter(|(_, holders)| holders.len() > 1)
-        .filter(|(_, holders)| holders.iter().any(|name| !name.contains("Arc-keyed")))
-        .map(|(key, holders)| (*key, holders.clone()))
-        .collect();
-    unshareable_duplicates.sort();
-    assert!(
-        unshareable_duplicates.is_empty(),
-        "{} key texts are held by several maps where at least one CANNOT share, so those          characters exist more than once: {:?}. Either the new holder takes a `ModelKey` and joins          `adopt_object_key_allocations`, or it should not be keyed by the object key at all.",
-        unshareable_duplicates.len(),
-        &unshareable_duplicates[..unshareable_duplicates.len().min(4)]
-    );
+        // IS THERE A THIRD COPY AT ALL? A zero on the line above is AMBIGUOUS, and the two readings
+        // need different work: the block index might hold an equal-but-distinct copy of this key, or it
+        // might not hold the key yet at all. An adoption route exists only in the first case. Asking
+        // the lookup directly is the only way to tell, so ask it.
+        let mut lookup_holds = 0usize;
+        let mut lookup_distinct = 0usize;
+        for key in shard.context_event_timeline.keys() {
+            if let Some(canonical) = shard
+                .bucket_index
+                .object_block_lookup
+                .any_shared_object_key(&**key)
+            {
+                lookup_holds += 1;
+                if canonical.as_ptr() as usize != key.as_ptr() as usize {
+                    lookup_distinct += 1;
+                }
+            }
+        }
+        println!("    block index holds the key          {lookup_holds:>5}");
+        println!("    ... as a DISTINCT allocation      {lookup_distinct:>5}");
+        println!(
+            "    adoption: {} calls, {} found no handle, {} moved",
+            crate::engine::state::CONTEXT_EVENT_ADOPT_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            crate::engine::state::CONTEXT_EVENT_ADOPT_NO_HANDLE
+                .load(std::sync::atomic::Ordering::Relaxed),
+            crate::engine::state::CONTEXT_EVENT_ADOPT_MOVED.load(std::sync::atomic::Ordering::Relaxed),
+        );
 
-    assert!(
-        distinct > 0,
-        "no context keys landed -- the write path did not populate these maps"
-    );
+        // ASSERTED IN BOTH DIRECTIONS, because one direction alone is not informative. "The pair
+        // shares one allocation" was ALREADY true while a second, equal allocation sat in the block
+        // index -- so it passing says nothing about the block index. The second assertion is the one
+        // that catches a leftover copy: no key the lookup holds may be a DISTINCT allocation.
+        //
+        // The adoption counters are printed and deliberately NOT asserted: they are process-global,
+        // so another test running in the same binary can move them, and a count that another test can
+        // change cannot carry a verdict about this one.
+        assert_eq!(
+            timeline_total, shared_with_bucket,
+            "{shared_with_bucket} of the time index's {timeline_total} key allocations are the same allocation the BLOCK INDEX holds, and every one should be. The pair files its maps during execution, when the lookup does not yet hold the key, so the adoption after the bucket index is filed is what closes it. A shortfall means that adoption stopped running or moved to a point before the handle exists -- which is how it failed the first time, on 400 of 400 writes."
+        );
+        assert_eq!(
+            0, lookup_distinct,
+            "{lookup_distinct} of the keys the block index holds are a DISTINCT allocation from the one the event maps hold, and none should be. This is the assertion that a passing pair-sharing check cannot make: the pair shared one allocation while a second equal copy sat in the lookup, and only comparing against the lookup finds it."
+        );
+        assert_eq!(
+            timeline_total, shared_with_series,
+            "{shared_with_series} of the time index's {timeline_total} key allocations are the same \
+             allocation the event series map holds, and EVERY ONE SHOULD BE: both maps are filed at one \
+             site from one handle. A shortfall means some caller went back to minting its own key, which \
+             puts a second copy of every event key's characters back -- and it will NOT show up in the \
+             per-key total, because a clone-based probe cannot see an `Arc` payload."
+        );
+
+        // THE GUARD THAT KEEPS ONE-COPY TRUE AS MAPS ARE ADDED.
+        //
+        // A key is shareable only when some OTHER structure holds the same characters, so the rule is
+        // NOT "every map should be `Arc`-keyed". The 800 dirty keys above live in exactly one map and
+        // have nothing to share with, which is why `context_dirty_index` keeping its `String` key
+        // costs nothing at all. The rule is: if a key text is held by MORE THAN ONE map, every holder
+        // must be able to share, or those characters exist twice -- and no clone-based byte probe will
+        // say so, because cloning an `Arc` is a refcount bump.
+        //
+        // So this fails when a `String`-keyed map starts holding a key another map already holds,
+        // which is exactly how a duplicate gets reintroduced after the adoption work.
+        let mut unshareable_duplicates: Vec<(&str, Vec<&str>)> = holders_of
+            .iter()
+            .filter(|(_, holders)| holders.len() > 1)
+            .filter(|(_, holders)| holders.iter().any(|name| !name.contains("Arc-keyed")))
+            .map(|(key, holders)| (*key, holders.clone()))
+            .collect();
+        unshareable_duplicates.sort();
+        assert!(
+            unshareable_duplicates.is_empty(),
+            "{} key texts are held by several maps where at least one CANNOT share, so those characters exist more than once: {:?}. Either the new holder takes a `ModelKey` and joins `adopt_object_key_allocations`, or it should not be keyed by the object key at all.",
+            unshareable_duplicates.len(),
+            &unshareable_duplicates[..unshareable_duplicates.len().min(4)]
+        );
+
+        assert!(
+            distinct > 0,
+            "no context keys landed -- the write path did not populate these maps"
+        );
+    })
 }
 
 /// WHAT A PER-SHARD RESIDENT BOUND RECOVERS, AND THAT ITS SIGNAL IS THIS SHARD'S OWN BYTES.
@@ -3575,23 +3604,24 @@ fn what_a_per_shard_resident_bound_recovers() {
             .count()
     };
     let snapshot = |engine: &TemporalEngine| -> (u64, u64, u64, u64, usize, usize, usize, usize) {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        (
-            deep_heap_bytes(&shard.bucket_index.bucket_map),
-            deep_heap_bytes(&shard.bucket_index.object_block_lookup),
-            deep_heap_bytes(&shard.dirty_objects),
-            deep_heap_bytes(shard),
-            shard.strings().len() + shard.features().len(),
-            shard.bucket_index.bucket_map.values().count(),
-            shard
-                .bucket_index
-                .bucket_map
-                .values()
-                .map(|b| b.block_index.len())
-                .sum(),
-            shard.bucket_index.released_buckets.len(),
-        )
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            (
+                deep_heap_bytes(&shard.bucket_index.bucket_map),
+                deep_heap_bytes(&shard.bucket_index.object_block_lookup),
+                deep_heap_bytes(&shard.dirty_objects),
+                deep_heap_bytes(shard),
+                shard.strings().len() + shard.features().len(),
+                shard.bucket_index.bucket_map.values().count(),
+                shard
+                    .bucket_index
+                    .bucket_map
+                    .values()
+                    .map(|b| b.block_index.len())
+                    .sum(),
+                shard.bucket_index.released_buckets.len(),
+            )
+        })
     };
 
     // THE WHOLE-INDEX TOTAL, COMPUTED THE WAY THE COMPOSITION PROBE COMPUTES IT, so the figure
@@ -3599,12 +3629,13 @@ fn what_a_per_shard_resident_bound_recovers() {
     // items from a number taken in another run. Same three terms, same helpers: the whole
     // `ShardState` plus each side's `Arc<str>` payloads counted once each.
     let index_total = |engine: &TemporalEngine| -> (u64, u64, u64, u64) {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let whole = deep_heap_bytes(shard);
-        let (arc, _n) = arc_payload_bytes(&shard.bucket_index);
-        let (dirty_arc, _m, _s) = dirty_arc_payload_bytes(shard);
-        (whole + arc + dirty_arc, whole, arc, dirty_arc)
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            let whole = deep_heap_bytes(shard);
+            let (arc, _n) = arc_payload_bytes(&shard.bucket_index);
+            let (dirty_arc, _m, _s) = dirty_arc_payload_bytes(shard);
+            (whole + arc + dirty_arc, whole, arc, dirty_arc)
+        })
     };
     // Strings hold one address each and each series holds its points. The model maps keep every
     // address across a release, so this denominator does not move with the bound.
@@ -3621,20 +3652,21 @@ fn what_a_per_shard_resident_bound_recovers() {
     // (its map, its object lookup and the rest of `CoreIndex`), the dirty index, the recency row,
     // and the key payloads each side holds once.
     let index_only = |engine: &TemporalEngine| -> (u64, u64, u64, u64, u64) {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let bucket_index = deep_heap_bytes(&shard.bucket_index);
-        let dirty = deep_heap_bytes(&shard.dirty_objects);
-        let recency = deep_heap_bytes(&shard.bucket_recency);
-        let (arc, _n) = arc_payload_bytes(&shard.bucket_index);
-        let (dirty_arc, _m, _s) = dirty_arc_payload_bytes(shard);
-        (
-            bucket_index + dirty + recency + arc + dirty_arc,
-            bucket_index,
-            dirty,
-            recency,
-            arc + dirty_arc,
-        )
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            let bucket_index = deep_heap_bytes(&shard.bucket_index);
+            let dirty = deep_heap_bytes(&shard.dirty_objects);
+            let recency = deep_heap_bytes(&shard.bucket_recency);
+            let (arc, _n) = arc_payload_bytes(&shard.bucket_index);
+            let (dirty_arc, _m, _s) = dirty_arc_payload_bytes(shard);
+            (
+                bucket_index + dirty + recency + arc + dirty_arc,
+                bucket_index,
+                dirty,
+                recency,
+                arc + dirty_arc,
+            )
+        })
     };
 
     let (bm0, lk0, dr0, whole0, keys, buckets0, pages0, released0) = snapshot(&engine);
@@ -3649,7 +3681,7 @@ fn what_a_per_shard_resident_bound_recovers() {
     assert_eq!(probe_keys.len(), read0, "the fixture cannot read its own keys BEFORE the sequence");
     assert!(resident0 > 0, "denominator: a zero resident figure cannot be bounded");
 
-    println!("=== before: {keys} keys, {buckets0} buckets, {pages0} pages ===");
+    println!("=== before: {keys} keys, {buckets0} buckets, {pages0} blocks ===");
     println!("  this shard's own index resident bytes: {resident0}");
 
     // --- CONTROL 1: a bound of zero is disabled and walks nothing. ---
@@ -3697,7 +3729,7 @@ fn what_a_per_shard_resident_bound_recovers() {
     let resident1 = engine.bucket_index_resident_bytes(1);
     let read1 = readable(&engine);
 
-    println!("=== after the bound fired: {buckets1} buckets, {pages1} pages, {released1} released ===");
+    println!("=== after the bound fired: {buckets1} buckets, {pages1} blocks, {released1} released ===");
     let row = |name: &str, before: u64, after: u64| {
         println!(
             "  {name:<28} {before:>10} -> {after:>10} B   recovered {:>10} B  {:>8.1} B/key  {:>6.1}%",
@@ -3711,7 +3743,7 @@ fn what_a_per_shard_resident_bound_recovers() {
     row("dirty_objects", dr0, dr1);
     row("whole ShardState", whole0, whole1);
     println!("  modelled resident {resident0} -> {resident1} B, bound was {bound} B");
-    println!("  pages {pages0} -> {pages1}, buckets {buckets0} -> {buckets1}, keys {keys} -> {keys1}");
+    println!("  blocks {pages0} -> {pages1}, buckets {buckets0} -> {buckets1}, keys {keys} -> {keys1}");
     println!("  reads: {read0} of {} before, {read1} after", probe_keys.len());
 
     // --- THE RE-MEASURED WHOLE-INDEX TOTAL, which is the figure that answers "how big is the
@@ -3759,7 +3791,7 @@ fn what_a_per_shard_resident_bound_recovers() {
 
     assert!(
         total1 < total0,
-        "the whole-index total did not fall ({total0} -> {total1}), so the per-term recoveries          above did not add up to anything at the index level"
+        "the whole-index total did not fall ({total0} -> {total1}), so the per-term recoveries above did not add up to anything at the index level"
     );
 
     // --- CORRECTNESS, NOT NEGOTIABLE. ---
@@ -3940,14 +3972,14 @@ fn where_the_string_maps_bytes_go_and_whether_a_btree_would_be_smaller() {
     assert!(hash_bytes > 0 && tree_bytes > 0, "a zero figure cannot be compared");
 }
 
-/// WHAT ONE KEY WITH ONE PAGE COSTS, which is the denominator a per-key index figure uses.
+/// WHAT ONE KEY WITH ONE BLOCK COSTS, which is the denominator a per-key index figure uses.
 ///
 /// Every figure in this file so far is taken on a fixture that seeds 40,000 strings AND 40 series
 /// of 1,000 points -- about TWO stored addresses per live key. A per-key index cost measured there
-/// is not comparable to one measured on a corpus of single-page objects, because half the addresses
+/// is not comparable to one measured on a corpus of single-block objects, because half the addresses
 /// belong to forty keys. The honest matched measurement is one address per key, and this is it.
 ///
-/// No feature series at all, so every live key owns exactly one page: `live_keys == pages`, which
+/// No feature series at all, so every live key owns exactly one block: `live_keys == blocks`, which
 /// is asserted rather than assumed because the whole figure divides by it.
 ///
 /// # WHICH SURFACE, AND WHAT THE FIGURE HAS DONE
@@ -3987,7 +4019,7 @@ fn where_the_string_maps_bytes_go_and_whether_a_btree_would_be_smaller() {
 ///
 /// WHAT THE EIGHT BYTES BUY is the owned-element array that lets one map hold the kinds that have
 /// several elements per object. An object with exactly one element carries the pointer and leaves
-/// it `None`, so on a corpus of single-page objects -- this one -- the eight bytes are paid and
+/// it `None`, so on a corpus of single-block objects -- this one -- the eight bytes are paid and
 /// nothing hangs off them, and the table's own slack turns the eight into thirteen.
 ///
 /// IT IS STILL RUN BY NOTHING. This test is `#[ignore]`d and behind `alloc-probe`, so the bounds
@@ -4000,7 +4032,7 @@ fn where_the_string_maps_bytes_go_and_whether_a_btree_would_be_smaller() {
 ///   cargo test --features alloc-probe -p temporalstore-rust --lib what_one_key_with_one_block_costs -- --ignored --nocapture
 #[test]
 #[cfg(feature = "alloc-probe")]
-#[ignore = "seeds 40,000 single-page records then bounds the index; run by name"]
+#[ignore = "seeds 40,000 single-block records then bounds the index; run by name"]
 fn what_one_key_with_one_block_costs() {
     const SHIPPED_END: u32 = 1023;
     const KEYS: usize = 40_000;
@@ -4027,18 +4059,19 @@ fn what_one_key_with_one_block_costs() {
             .count()
     };
     let total = |engine: &TemporalEngine| -> (u64, usize, usize) {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let whole = deep_heap_bytes(shard);
-        let (arc, _n) = arc_payload_bytes(&shard.bucket_index);
-        let (dirty_arc, _m, _s) = dirty_arc_payload_bytes(shard);
-        let blocks: usize = shard
-            .bucket_index
-            .bucket_map
-            .values()
-            .map(|b| b.block_index.len())
-            .sum();
-        (whole + arc + dirty_arc, shard.strings().len(), blocks)
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            let whole = deep_heap_bytes(shard);
+            let (arc, _n) = arc_payload_bytes(&shard.bucket_index);
+            let (dirty_arc, _m, _s) = dirty_arc_payload_bytes(shard);
+            let blocks: usize = shard
+                .bucket_index
+                .bucket_map
+                .values()
+                .map(|b| b.block_index.len())
+                .sum();
+            (whole + arc + dirty_arc, shard.strings().len(), blocks)
+        })
     };
 
     let (before, keys0, pages0) = total(&engine);
@@ -4047,20 +4080,13 @@ fn what_one_key_with_one_block_costs() {
     assert_eq!(KEYS, keys0, "denominator: the fixture did not seed the corpus it reports");
     assert_eq!(
         keys0, pages0,
-        "denominator: {pages0} pages over {keys0} keys is not one page per key, so this is not the \
-         single-page regime it claims to measure"
+        "denominator: {pages0} blocks over {keys0} keys is not one block per key, so this is not the \
+         single-block regime it claims to measure"
     );
     assert_eq!(probe_keys.len(), read0, "the fixture cannot read its own keys before the bound");
     assert_eq!(
         0,
-        engine
-            .shards
-            .read()
-            .expect("engine lock poisoned")
-            .get(&1)
-            .expect("shard")
-            .features()
-            .len(),
+        engine.shards.with_state(1, |state| state.expect("shard").features().len()),
         "denominator: a feature series would put a second address on some key"
     );
 
@@ -4073,9 +4099,9 @@ fn what_one_key_with_one_block_costs() {
     let read1 = readable(&engine);
 
     println!();
-    println!("  ONE KEY, ONE PAGE -- {keys0} keys, {pages0} pages before, {pages1} after");
+    println!("  ONE KEY, ONE BLOCK -- {keys0} keys, {pages0} blocks before, {pages1} after");
     println!(
-        "    before   {before:>10} B   {:>6.1} B/key   (= B/page, one page a key)",
+        "    before   {before:>10} B   {:>6.1} B/key   (= B/block, one block a key)",
         before as f64 / keys0 as f64
     );
     println!(
@@ -4164,7 +4190,7 @@ fn what_one_key_with_one_block_costs() {
             .unwrap_or_else(|| panic!("the census has no {owed} row"));
         assert!(
             bytes > 0,
-            "the {owed} row is 0 B on a 40,000-key single-page shard, so this census is weighing \
+            "the {owed} row is 0 B on a 40,000-key single-block shard, so this census is weighing \
              something other than the index this test reports"
         );
     }
@@ -4188,7 +4214,7 @@ fn what_one_key_with_one_block_costs() {
     let after_per_key = after as f64 / keys0 as f64;
     assert!(
         after_per_key < 95.0,
-        "one key with one page costs {after_per_key:.1} B of RESIDENT index after the bound \
+        "one key with one block costs {after_per_key:.1} B of RESIDENT index after the bound \
          fires, over the 95 B bound. The per-structure table printed above says which structure \
          moved -- take the bound down with it rather than up to meet it"
     );
@@ -4220,7 +4246,7 @@ fn what_one_key_with_one_block_costs() {
 /// two readings -- so this runs the default cycle, untouched, and records the verdict.
 ///
 /// THE DEFAULT IS A CAP, NOT A SCHEDULE. It bounds the resident index at 64 MiB a shard. A
-/// 40,000-key single-page shard holds about 1.4 MB of it, so the default DECLINES here, and that
+/// 40,000-key single-block shard holds about 1.4 MB of it, so the default DECLINES here, and that
 /// is correct: a cap that fired at 2% of its limit would be a thrash, not a bound. The figure a
 /// deployment at this size sees is therefore the unbounded one, and an operator wanting the
 /// bounded figure sets the limit below that shard's own resident index.
@@ -4231,7 +4257,7 @@ fn what_one_key_with_one_block_costs() {
 /// rust-internal: measures this crate's own resident structures, no product behaviour
 #[test]
 #[cfg(feature = "alloc-probe")]
-#[ignore = "seeds 40,000 single-page records and runs the default cycle; run by name"]
+#[ignore = "seeds 40,000 single-block records and runs the default cycle; run by name"]
 fn what_the_default_configuration_does_to_a_forty_thousand_key_shard() {
     const SHIPPED_END: u32 = 1023;
     const KEYS: usize = 40_000;
@@ -4241,11 +4267,12 @@ fn what_the_default_configuration_does_to_a_forty_thousand_key_shard() {
     probe_seed(&engine, KEYS, 0, 0, 0);
 
     let total = |engine: &TemporalEngine| -> u64 {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let (arc, _n) = arc_payload_bytes(&shard.bucket_index);
-        let (dirty_arc, _m, _s) = dirty_arc_payload_bytes(shard);
-        deep_heap_bytes(shard) + arc + dirty_arc
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            let (arc, _n) = arc_payload_bytes(&shard.bucket_index);
+            let (dirty_arc, _m, _s) = dirty_arc_payload_bytes(shard);
+            deep_heap_bytes(shard) + arc + dirty_arc
+        })
     };
 
     let defaults = crate::engine::reports::StorageManagerCycleRequest::default();
@@ -4254,7 +4281,7 @@ fn what_the_default_configuration_does_to_a_forty_thousand_key_shard() {
     let before = total(&engine);
 
     println!();
-    println!("  DEFAULT CONFIGURATION on a {KEYS}-key single-page shard:");
+    println!("  DEFAULT CONFIGURATION on a {KEYS}-key single-block shard:");
     println!("    default index_resident_limit_bytes : {limit} B ({} MiB)", limit / (1024 * 1024));
     println!("    this shard's own resident index    : {resident} B");
     println!(
@@ -4382,126 +4409,127 @@ fn why_there_are_many_per_key_maps_and_not_one() {
         }
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("loaded shard");
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("loaded shard");
 
-    // Every per-key map a non-context write can land in, with the key TEXTS it holds.
-    // EACH KEY CARRIES ITS DATA POINTER, which is what makes this check representation-agnostic.
-    // A `String` key and an `Arc<str>` key both expose the address of their characters, so "do
-    // these two maps hold ONE allocation or two equal ones" is answerable without knowing, or
-    // maintaining a list of, which maps are keyed by what. An allowlist of map names goes stale
-    // the moment a map is converted; a pointer does not.
-    let holders: Vec<(&str, Vec<(&str, usize)>)> = vec![
-        ("strings", shard.strings().keys().map(|k| (&**k, k.as_ptr() as usize)).collect()),
-        ("features", shard.features().keys().map(|k| (&**k, k.as_ptr() as usize)).collect()),
-        (
-            "control_state",
-            shard.control_state().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
-        ),
-        (
-            "control_state_selection",
-            shard
-                .control_state_selection
-                .keys()
-                .map(|k| (&**k, k.as_ptr() as usize))
-                .collect(),
-        ),
-        (
-            "control_state_uuid",
-            shard.control_state_uuid().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
-        ),
-        (
-            "control_state_rollups",
-            shard.control_state_rollups().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
-        ),
-        (
-            "feature_values",
-            shard.feature_values().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
-        ),
-        (
-            "feature_rollups",
-            shard.feature_rollups().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
-        ),
-        ("seen", shard.seen.keys().map(|k| (&**k, k.as_ptr() as usize)).collect()),
-        ("buckets", shard.buckets.keys().map(|k| (&**k, k.as_ptr() as usize)).collect()),
-        (
-            "expires_at_ms",
-            shard.expires_at_ms().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
-        ),
-    ];
+        // Every per-key map a non-context write can land in, with the key TEXTS it holds.
+        // EACH KEY CARRIES ITS DATA POINTER, which is what makes this check representation-agnostic.
+        // A `String` key and an `Arc<str>` key both expose the address of their characters, so "do
+        // these two maps hold ONE allocation or two equal ones" is answerable without knowing, or
+        // maintaining a list of, which maps are keyed by what. An allowlist of map names goes stale
+        // the moment a map is converted; a pointer does not.
+        let holders: Vec<(&str, Vec<(&str, usize)>)> = vec![
+            ("strings", shard.strings().keys().map(|k| (&**k, k.as_ptr() as usize)).collect()),
+            ("features", shard.features().keys().map(|k| (&**k, k.as_ptr() as usize)).collect()),
+            (
+                "control_state",
+                shard.control_state().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
+            ),
+            (
+                "control_state_selection",
+                shard
+                    .control_state_selection
+                    .keys()
+                    .map(|k| (&**k, k.as_ptr() as usize))
+                    .collect(),
+            ),
+            (
+                "control_state_uuid",
+                shard.control_state_uuid().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
+            ),
+            (
+                "control_state_rollups",
+                shard.control_state_rollups().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
+            ),
+            (
+                "feature_values",
+                shard.feature_values().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
+            ),
+            (
+                "feature_rollups",
+                shard.feature_rollups().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
+            ),
+            ("seen", shard.seen.keys().map(|k| (&**k, k.as_ptr() as usize)).collect()),
+            ("buckets", shard.buckets.keys().map(|k| (&**k, k.as_ptr() as usize)).collect()),
+            (
+                "expires_at_ms",
+                shard.expires_at_ms().keys().map(|k| (&**k, k.as_ptr() as usize)).collect(),
+            ),
+        ];
 
-    let mut holders_of: std::collections::BTreeMap<&str, Vec<(&str, usize)>> =
-        std::collections::BTreeMap::new();
-    println!();
-    println!("  {KEYS} raw keys, each written through seven commands across every writable per-key map");
-    println!("  map                            keys");
-    for (name, keys) in &holders {
-        println!("  {name:30} {:>5}", keys.len());
-        for (text, ptr) in keys {
-            holders_of.entry(text).or_default().push((*name, *ptr));
+        let mut holders_of: std::collections::BTreeMap<&str, Vec<(&str, usize)>> =
+            std::collections::BTreeMap::new();
+        println!();
+        println!("  {KEYS} raw keys, each written through seven commands across every writable per-key map");
+        println!("  map                            keys");
+        for (name, keys) in &holders {
+            println!("  {name:30} {:>5}", keys.len());
+            for (text, ptr) in keys {
+                holders_of.entry(text).or_default().push((*name, *ptr));
+            }
         }
-    }
 
-    let mut by_holders: std::collections::BTreeMap<usize, usize> =
-        std::collections::BTreeMap::new();
-    for maps in holders_of.values() {
-        *by_holders.entry(maps.len()).or_insert(0) += 1;
-    }
-    println!();
-    println!("  distinct key texts: {}", holders_of.len());
-    for (n, how_many) in &by_holders {
-        println!("    {how_many} texts are held by {n} map(s)");
-    }
-    let shareable: usize = holders_of.values().filter(|m| m.len() > 1).count();
-    println!("  texts held by MORE THAN ONE map -- the only consolidation candidates: {shareable}");
-    println!();
-    println!("  a sample of the texts one raw key turns into:");
-    for (text, maps) in holders_of.iter().filter(|(t, _)| t.contains("k0000")) {
-        println!("    {text:38} <- {maps:?}");
-    }
-    println!();
-    println!(
-        "  widths: ElementEntry {} B, ObjectRecord {} B, ObjectSlot {} B -- so folding a key that",
-        std::mem::size_of::<ElementEntry>(),
-        std::mem::size_of::<crate::engine::object_record::ObjectRecord>(),
-        std::mem::size_of::<crate::engine::object_record::ObjectSlot>()
-    );
-    println!("  lives in ONE map into the consolidated map makes it larger, not smaller.");
+        let mut by_holders: std::collections::BTreeMap<usize, usize> =
+            std::collections::BTreeMap::new();
+        for maps in holders_of.values() {
+            *by_holders.entry(maps.len()).or_insert(0) += 1;
+        }
+        println!();
+        println!("  distinct key texts: {}", holders_of.len());
+        for (n, how_many) in &by_holders {
+            println!("    {how_many} texts are held by {n} map(s)");
+        }
+        let shareable: usize = holders_of.values().filter(|m| m.len() > 1).count();
+        println!("  texts held by MORE THAN ONE map -- the only consolidation candidates: {shareable}");
+        println!();
+        println!("  a sample of the texts one raw key turns into:");
+        for (text, maps) in holders_of.iter().filter(|(t, _)| t.contains("k0000")) {
+            println!("    {text:38} <- {maps:?}");
+        }
+        println!();
+        println!(
+            "  widths: ElementEntry {} B, ObjectRecord {} B, ObjectSlot {} B -- so folding a key that",
+            std::mem::size_of::<ElementEntry>(),
+            std::mem::size_of::<crate::engine::object_record::ObjectRecord>(),
+            std::mem::size_of::<crate::engine::object_record::ObjectSlot>()
+        );
+        println!("  lives in ONE map into the consolidated map makes it larger, not smaller.");
 
-    // THE GUARD: one key text, one allocation, whatever holds it.
-    //
-    // Measured by POINTER, so it cannot be satisfied by two maps holding equal copies. Any text
-    // whose holders report more than one distinct address has its characters stored once per
-    // address, and a clone-based byte probe will never say so, because cloning an `Arc` is a
-    // refcount bump.
-    let mut duplicated: Vec<(&str, Vec<(&str, usize)>)> = holders_of
-        .iter()
-        .filter(|(_, held)| {
-            held.iter().map(|(_, ptr)| *ptr).collect::<std::collections::HashSet<_>>().len() > 1
-        })
-        .map(|(text, held)| (*text, held.clone()))
-        .collect();
-    duplicated.sort();
-    println!();
-    println!(
-        "  by ALLOCATION: {} of {} texts are stored more than once",
-        duplicated.len(),
-        holders_of.len()
-    );
-    assert!(
-        duplicated.is_empty(),
-        "{} key texts are stored more than once -- the holders report different addresses for the          same characters: {:?}. A map holding a key another map already holds must take a          `ModelKey` and join `adopt_object_key_allocations`.",
-        duplicated.len(),
-        &duplicated[..duplicated.len().min(3)]
-    );
+        // THE GUARD: one key text, one allocation, whatever holds it.
+        //
+        // Measured by POINTER, so it cannot be satisfied by two maps holding equal copies. Any text
+        // whose holders report more than one distinct address has its characters stored once per
+        // address, and a clone-based byte probe will never say so, because cloning an `Arc` is a
+        // refcount bump.
+        let mut duplicated: Vec<(&str, Vec<(&str, usize)>)> = holders_of
+            .iter()
+            .filter(|(_, held)| {
+                held.iter().map(|(_, ptr)| *ptr).collect::<std::collections::HashSet<_>>().len() > 1
+            })
+            .map(|(text, held)| (*text, held.clone()))
+            .collect();
+        duplicated.sort();
+        println!();
+        println!(
+            "  by ALLOCATION: {} of {} texts are stored more than once",
+            duplicated.len(),
+            holders_of.len()
+        );
+        assert!(
+            duplicated.is_empty(),
+            "{} key texts are stored more than once -- the holders report different addresses for the same characters: {:?}. A map holding a key another map already holds must take a `ModelKey` and join `adopt_object_key_allocations`.",
+            duplicated.len(),
+            &duplicated[..duplicated.len().min(3)]
+        );
 
-    assert!(!holders_of.is_empty(), "no keys landed -- the write path populated nothing");
-    assert!(
-        std::mem::size_of::<crate::engine::object_record::ObjectSlot>()
-            > std::mem::size_of::<ElementEntry>(),
-        "the consolidated slot is no longer wider than a bare address, so the arithmetic above \
-         changed and the conclusion has to be re-derived"
-    );
+        assert!(!holders_of.is_empty(), "no keys landed -- the write path populated nothing");
+        assert!(
+            std::mem::size_of::<crate::engine::object_record::ObjectSlot>()
+                > std::mem::size_of::<ElementEntry>(),
+            "the consolidated slot is no longer wider than a bare address, so the arithmetic above \
+             changed and the conclusion has to be re-derived"
+        );
+    })
 }
 
 /// WHAT CONSOLIDATING THE THREE HOLDERS OF A RAW KEY WOULD COST, AND AT WHAT OVERLAP IT PAYS.
@@ -4509,7 +4537,7 @@ fn why_there_are_many_per_key_maps_and_not_one() {
 /// `why_there_are_many_per_key_maps_and_not_one` shows a raw key landing in `strings`, `features`
 /// and `control_state_selection`. The obvious next move is one entry per key instead of three, and
 /// the obvious place is the consolidated map -- except that `ObjectRecord` is 24 bytes carrying a
-/// deadline word and a page-address word, and nothing else. It cannot hold an 8-byte series or a
+/// deadline word and a block-address word, and nothing else. It cannot hold an 8-byte series or a
 /// 40-byte selection value: those maps are DOMAIN-valued, not address-valued, so they cannot fold
 /// into `ObjectSlot` without widening it.
 ///
@@ -4656,7 +4684,7 @@ fn what_consolidating_three_holders_would_cost() {
 /// So the change has two arms, and a single average would hide one of them:
 ///
 ///   * raw half: the inline key field goes 24 -> 16 bytes AND the characters stop being a second
-///     allocation, because the handle is the one the page index already owns;
+///     allocation, because the handle is the one the block index already owns;
 ///   * decorated half: the inline field still goes 24 -> 16, but the characters are STILL one
 ///     allocation, now with two counter words ahead of them.
 ///
@@ -4691,7 +4719,7 @@ fn what_consolidating_three_holders_would_cost() {
 ///
 /// `deep_heap_bytes` measures by CLONING, and cloning an `Arc` is a refcount bump -- so it cannot
 /// see an `Arc` payload at all. For the shared arm that happens to be right, because those
-/// characters genuinely belong to the page index rather than to this map. For the DECORATED arm it
+/// characters genuinely belong to the block index rather than to this map. For the DECORATED arm it
 /// is wrong in the direction that flatters the change: that map owns its `Arc` outright, and a
 /// clone probe would report its characters as free. So every arm here is built under the counting
 /// allocator instead, with the key texts materialised OUTSIDE the probe, so each arm is charged
@@ -4731,7 +4759,7 @@ fn what_a_shared_control_state_key_costs_on_each_half() {
         let raw_texts: Vec<String> = (0..KEYS).map(|i| pad(format!("k{i:07}"))).collect();
         let dec_texts: Vec<String> =
             raw_texts.iter().map(|k| format!("control_state:h:{k}")).collect();
-        // The handles the page index owns. The shared arm borrows from here, which is what
+        // The handles the block index owns. The shared arm borrows from here, which is what
         // adoption does -- so these characters are not charged to the map under test, exactly as
         // they are not charged in the engine.
         let handles: Vec<std::sync::Arc<str>> =
@@ -5056,42 +5084,43 @@ fn what_a_whole_shard_live_block_walk_allocates_per_entry() {
         }
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
 
-    let probe = Probe::start();
-    let entries = crate::engine::storage_bucket_internals::collect_model_live_block_entries(shard);
-    let counts = probe.stop();
-    let walked = entries.len();
-    std::hint::black_box(&entries);
+        let probe = Probe::start();
+        let entries = crate::engine::storage_bucket_internals::collect_model_live_block_entries(shard);
+        let counts = probe.stop();
+        let walked = entries.len();
+        std::hint::black_box(&entries);
 
-    println!();
-    println!("  {KEYS} keys written across three kinds");
-    println!("  live block entries the walk produced: {walked}");
-    println!("  allocations: {}", counts.allocs);
-    println!("  bytes (chunk): {}", counts.chunk_bytes);
-    if walked > 0 {
-        println!("    per entry: {:.2} allocations", counts.allocs as f64 / walked as f64);
-        println!(
-            "    per entry: {:.1} bytes",
-            counts.chunk_bytes as f64 / walked as f64
+        println!();
+        println!("  {KEYS} keys written across three kinds");
+        println!("  live block entries the walk produced: {walked}");
+        println!("  allocations: {}", counts.allocs);
+        println!("  bytes (chunk): {}", counts.chunk_bytes);
+        if walked > 0 {
+            println!("    per entry: {:.2} allocations", counts.allocs as f64 / walked as f64);
+            println!(
+                "    per entry: {:.1} bytes",
+                counts.chunk_bytes as f64 / walked as f64
+            );
+            // What the key alone would stop costing: the String and the Arc built from it. The figure
+            // to compare a fifteen-arm change against.
+            println!(
+                "    of which the key's two allocations are at most {:.1} bytes per entry",
+                (2 * (16 + "walked-000000".len())) as f64
+            );
+        }
+
+        assert!(
+            walked > 0,
+            "the walk produced no entries, so this measures nothing about a whole-shard walk"
         );
-        // What the key alone would stop costing: the String and the Arc built from it. The figure
-        // to compare a fifteen-arm change against.
-        println!(
-            "    of which the key's two allocations are at most {:.1} bytes per entry",
-            (2 * (16 + "walked-000000".len())) as f64
+        assert!(
+            counts.allocs > 0,
+            "the walk allocated nothing, which cannot be right for {walked} entries"
         );
-    }
-
-    assert!(
-        walked > 0,
-        "the walk produced no entries, so this measures nothing about a whole-shard walk"
-    );
-    assert!(
-        counts.allocs > 0,
-        "the walk allocated nothing, which cannot be right for {walked} entries"
-    );
+    })
 }
 
 /// WHAT THE COMPOSED ENTITY KEY COSTS THE WALK, AND WHETHER A HANDLE IS THE ONLY WAY TO FIX IT.
@@ -5176,8 +5205,8 @@ fn what_the_composed_entity_key_costs_the_walk() {
 /// WHICH ARM THE LAST ALLOCATION PER ENTRY BELONGS TO, MEASURED PER ARM INSTEAD OF GUESSED.
 ///
 /// The whole-shard walk sits at 1.00 allocations per entry and I have now been wrong TWICE about
-/// what that one is. I said it was the component's intermediate `String` -- it is not, because
-/// every container kind converges on the page and no live arm emits a component at all. I ruled out
+/// what that one is. I said it was the element name's intermediate `String` -- it is not, because
+/// every container kind converges on the block and no live arm emits an element name at all. I ruled out
 /// the `ElementEntry` clone by reading, which is right as far as it goes: that type is all inline
 /// fields.
 ///
@@ -5187,10 +5216,10 @@ fn what_the_composed_entity_key_costs_the_walk() {
 ///
 /// What the arms do differently, and therefore what the comparison can separate:
 ///
-///   strings    one entry per object, key lent, no component, no inner collection
+///   strings    one entry per object, key lent, no element name, no inner collection
 ///   features   goes through `visit_timestamped_series`, which builds a collection of unique
 ///              addresses per series before emitting
-///   hashes     goes through `emit_one_entry_a_block`, which builds a `BTreeSet` of pages per key
+///   hashes     goes through `emit_one_entry_a_block`, which builds a `BTreeSet` of blocks per key
 ///              to dedup them
 ///
 /// So if the residual is per-SERIES rather than per-entry, the arms with an inner collection will
@@ -5257,7 +5286,7 @@ fn which_arm_the_last_allocation_per_entry_belongs_to() {
     let hashes_only = {
         let mut shard = crate::engine::state::ShardState::default();
         for i in 0..KEYS {
-            shard.hashes.insert_element_for_test(
+            shard.bucket_index.hashes.insert_element_for_test(
                 &format!("h-{i:06}"),
                 std::sync::Arc::from("field"),
                 address(i),
@@ -5294,7 +5323,7 @@ fn which_arm_the_last_allocation_per_entry_belongs_to() {
     println!();
     println!("  MEASURED: strings 0.01, hashes 1.01, features 2.01. The mixed walk's 1.00 is the");
     println!("  average of those three and nothing else -- (0.01 + 2.01 + 1.01) / 3 = 1.01.");
-    println!("  strings pays NOTHING: its key is lent, it has no component and nothing nested.");
+    println!("  strings pays NOTHING: its key is lent, it has no element name and nothing nested.");
     println!("  hashes pays once, for `emit_one_entry_a_block`'s dedup set per key.");
     println!("  features pays TWICE, and `unique_timestamped_kv_block_addresses` is why:");
     println!("      .collect::<HashSet<_>>().into_iter().collect::<Vec<_>>()");
@@ -5336,7 +5365,7 @@ fn which_arm_the_last_allocation_per_entry_belongs_to() {
 /// CONSECUTIVE duplicates, and entries differing in `block_id` compare Equal under that sort, so a
 /// stable sort can order them `A, B, A` and the second `A` survives.
 ///
-/// So the fixture below is exactly that arrangement: two entries naming one page and differing in
+/// So the fixture below is exactly that arrangement: two entries naming one block and differing in
 /// their block id, with a repeat of the first. A correct dedup returns TWO entries; a `dedup()`
 /// after that sort returns three.
 ///
@@ -5348,14 +5377,14 @@ fn the_series_dedup_keeps_one_of_each_distinct_entry() {
     use crate::engine::storage_reporting::unique_timestamped_kv_block_addresses;
     use crate::engine::timestamped_series::OwnedTimestampedSeries;
 
-    // One page -- same slab, offset and length -- carrying two different block ids, and the first
+    // One block -- same slab, offset and length -- carrying two different block ids, and the first
     // id seen again at a later timestamp. Under the sort these three compare Equal to each other,
     // which is the whole point.
     let block_a_id5 = ElementEntry::from_parts(7, 4_096, 64, Some(5), None);
     let block_a_id9 = ElementEntry::from_parts(7, 4_096, 64, Some(9), None);
     assert_ne!(
         block_a_id5, block_a_id9,
-        "the fixture needs two DISTINCT entries on one page, or it tests nothing"
+        "the fixture needs two DISTINCT entries on one block, or it tests nothing"
     );
 
     let mut series = OwnedTimestampedSeries::default();
@@ -5507,8 +5536,8 @@ fn what_interning_the_composed_entity_key_would_trade() {
 /// `Vec<(String, ElementEntry)>`, so each object owns a `String` per field. A `status` field across
 /// ten thousand objects is ten thousand copies of one short name.
 ///
-/// The index side already shares them. `intern_shared` draws component names from `kind_pool`, and
-/// its own doc explains why the pool is CAPPED at 64: "a component name is not [bounded] -- it
+/// The index side already shares them. `intern_shared` draws element names from `kind_pool`, and
+/// its own doc explains why the pool is CAPPED at 64: "a element name is not [bounded] -- it
 /// comes from the caller -- and the cap is what makes sharing it safe anyway: past the cap a name
 /// still works, it just allocates as it did before." So the mechanism and the safety argument both
 /// exist; only the model side does not use them.
@@ -5551,7 +5580,7 @@ fn what_repeated_field_names_cost_the_model_maps() {
         probe.stop()
     };
 
-    // SHARED, the way the index already shares a component: one handle per distinct name, taken
+    // SHARED, the way the index already shares an element name: one handle per distinct name, taken
     // from a pool, and every object holding a clone of it.
     let shared = {
         let probe = Probe::start();
@@ -5653,7 +5682,7 @@ fn what_repeated_field_names_cost_the_model_maps() {
 /// distinct names of ten to sixteen characters, 38.4 bytes saved per field. That is the right
 /// shape for the Redis-compatible surface and the wrong one for the dominant arm, and
 /// `hash_field_map`'s own module doc says why: `write_context_node` is the one producer of a
-/// context-node page and it files that page under the single constant `CONTEXT_NODE_FIELD`
+/// context-node block and it files that block under the single constant `CONTEXT_NODE_FIELD`
 /// (`"meta"`), so the fields-per-hash histogram was p50 = p90 = p99 = MAX = 1 at both 4,000 and
 /// 40,000 nodes, with a single distinct occupancy at 100% of keys.
 ///
@@ -5673,9 +5702,9 @@ fn what_repeated_field_names_cost_the_model_maps() {
 ///
 /// The four sites that install a hash element were read rather than assumed, and the wide arm is
 /// worse than this probe's own `owned` column says. All three Redis-surface sites pass
-/// `Some(field.clone())` as the bucket-index COMPONENT and `field.clone()` again as the map's
+/// `Some(field.clone())` as the bucket-index ELEMENT NAME and `field.clone()` again as the map's
 /// element -- the same characters allocated twice per write, one of which this probe does not
-/// even count. The context-node site borrows the constant for the component and allocates it
+/// even count. The context-node site borrows the constant for the element name and allocates it
 /// once for the element. A single interned handle serves both positions at every site.
 ///
 /// rust-internal: measures this crates own resident structures, no product behaviour
@@ -5712,7 +5741,7 @@ fn what_the_one_constant_field_name_costs_at_the_shape_the_product_writes() {
         probe.stop()
     };
 
-    // POOLED, the way `bucket_index.kind_pool` already shares a component name: one handle per
+    // POOLED, the way `bucket_index.kind_pool` already shares a element name: one handle per
     // distinct name for the whole shard, every entry holding a clone of it. The pool itself is
     // measured INSIDE the probe, so its cost is charged here and not hidden.
     let pooled = |names: &[&str]| {
@@ -5786,16 +5815,16 @@ fn what_the_one_constant_field_name_costs_at_the_shape_the_product_writes() {
 
     println!();
     println!("  THE MECHANISM IS ALREADY IN THE CRATE, which is what makes this a conversion");
-    println!("  rather than a design: `bucket_index.kind_pool` interns COMPONENT names through");
+    println!("  rather than a design: `bucket_index.kind_pool` interns ELEMENT NAMES through");
     println!("  `intern_shared`, and `install_element` takes `&mut ShardState`, so the pool is");
     println!("  reachable from the write site without a new lock, a static, or a pool per");
     println!("  object -- which were the three routes a per-map pool was refused for.");
     println!();
-    println!("  AND THE FIELD NAME IS THE COMPONENT, READ AT ALL FOUR WRITE SITES RATHER THAN");
+    println!("  AND THE FIELD NAME IS THE ELEMENT NAME, READ AT ALL FOUR WRITE SITES RATHER THAN");
     println!("  ASSUMED. The three Redis-surface sites in `execute_on_shard` pass");
-    println!("  `Some(field.clone())` as the component AND `field.clone()` as the element: the");
+    println!("  `Some(field.clone())` as the element name AND `field.clone()` as the element: the");
     println!("  same characters, allocated TWICE per write. The context-node site passes");
-    println!("  `CONTEXT_NODE_FIELD` borrowed for the component and its `.to_string()` for the");
+    println!("  `CONTEXT_NODE_FIELD` borrowed for the element name and its `.to_string()` for the");
     println!("  element -- one allocation per write of a four-byte constant. So the narrow arm");
     println!("  pays once per object and the wide arm twice per field, and one interned handle");
     println!("  serves both positions at every site.");
@@ -5807,7 +5836,7 @@ fn what_the_one_constant_field_name_costs_at_the_shape_the_product_writes() {
 ///
 /// The per-structure probes in this file build a container and measure it. That answers what a
 /// shape costs; it cannot answer whether a saving reaches a caller. A field name is now a shared
-/// handle, the element position takes it from `kind_pool`, and the bucket index's COMPONENT
+/// handle, the element position takes it from `kind_pool`, and the bucket index's ELEMENT NAME
 /// position was being cloned from an owned parameter that nothing read afterwards -- three changes
 /// whose combined effect on a real write is not the sum of three synthetic probes.
 ///
@@ -5872,11 +5901,11 @@ fn what_one_hash_field_write_allocates() {
     }
     let counts = probe.stop();
 
-    // AND A SECOND ARM, ON THE PATH THAT ACTUALLY ROUTES THROUGH `stage_component_outcome`.
+    // AND A SECOND ARM, ON THE PATH THAT ACTUALLY ROUTES THROUGH `stage_element_name_outcome`.
     //
-    // The hash write does not: `install_element` moves its owned component into the bucket-index
+    // The hash write does not: `install_element` moves its owned element name into the bucket-index
     // filing and `install_element_staged_only` stages through `stage_outcome_attested`. The four
-    // callers of `stage_component_outcome` are `ControlStateIncrement`, `ControlStateChangeAdd`,
+    // callers of `stage_element_name_outcome` are `ControlStateIncrement`, `ControlStateChangeAdd`,
     // `ControlStateSelectionSet` and `ContextUpsertEntity`. That is worth measuring separately,
     // because a figure taken on the wrong path reads as a refutation of a change that is simply
     // somewhere else -- which is exactly what the first run of this probe did.
@@ -5905,7 +5934,7 @@ fn what_one_hash_field_write_allocates() {
     }
     let counter_counts = counter_probe.stop();
     println!();
-    println!("  {OBJECTS} control-state increments (through stage_component_outcome), warmed first");
+    println!("  {OBJECTS} control-state increments (through stage_element_name_outcome), warmed first");
     println!("    allocations      : {}", counter_counts.allocs);
     println!(
         "    allocations/write: {:.2}",
@@ -5930,14 +5959,13 @@ fn what_one_hash_field_write_allocates() {
     println!("    bytes/write      : {:.1}", counts.chunk_bytes as f64 / writes as f64);
 
     // DENOMINATOR, asserted: the writes have to have landed, or the figure is of nothing.
-    let (objects_held, fields_held) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let (objects_held, fields_held) = engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
         (
-            shard.hashes.len(),
-            shard.hashes.iter().map(|(_, f)| f.len()).sum::<usize>(),
+            shard.bucket_index.hashes.len(),
+            shard.bucket_index.hashes.iter().map(|(_, f)| f.len()).sum::<usize>(),
         )
-    };
+    });
     println!("    objects held     : {objects_held}");
     println!("    fields held      : {fields_held}");
     assert_eq!(
@@ -5963,17 +5991,16 @@ fn what_one_hash_field_write_allocates() {
     // invariant the shared handle bought, restated here because a per-write figure that quietly
     // included a name allocation per write would look like a regression in this probe and read as
     // noise.
-    let distinct_name_allocations = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let distinct_name_allocations = engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
         let mut addresses = std::collections::HashSet::new();
-        for (_, fields) in shard.hashes.iter() {
+        for (_, fields) in shard.bucket_index.hashes.iter() {
             for name in fields.keys() {
                 addresses.insert(name.as_ptr() as usize);
             }
         }
         addresses.len()
-    };
+    });
     println!("    distinct field-name allocations: {distinct_name_allocations} for {FIELDS} names");
     assert_eq!(
         FIELDS, distinct_name_allocations,
@@ -5996,7 +6023,7 @@ fn what_one_hash_field_write_allocates() {
 /// # WHAT IS AND IS NOT IN THE FIGURE
 ///
 /// This drives `FeatureAppend` through the engine, so the number is the whole write path -- the
-/// block append, the index, the staged outcome, the page filing -- and not one container's growth.
+/// block append, the index, the staged outcome, the block filing -- and not one container's growth.
 /// It is NOT an A/B against anything: it is the current cost, recorded so a later change has a
 /// before.
 ///
@@ -6053,11 +6080,10 @@ fn what_one_append_costs_at_two_series_lengths() {
             append(&key, T0 + (warm_to + index) as u64);
         }
         let counts = probe.stop();
-        let points = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let points = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
             shard.features().get(&key[..]).map(|s| s.len()).unwrap_or(0)
-        };
+        });
         rows.push((warm_to, counts.allocs, counts.chunk_bytes, points));
     }
 
@@ -6125,7 +6151,7 @@ fn what_one_append_costs_at_two_series_lengths() {
 /// # WHY THIS IS ASKED SEPARATELY FROM THE FEATURE APPEND
 ///
 /// `what_one_append_costs_at_two_series_lengths` found a feature append restating the whole series
-/// per append, because `command_upsert_components` answered `None` for features and the caller
+/// per append, because `command_upsert_element_names` answered `None` for features and the caller
 /// then wrote a whole-object snapshot record. `ContextWriteEvent` sits in that same `None` bucket,
 /// and a context node's event series is the structure most likely to be LONG in use -- a node
 /// accumulates events for as long as it is alive.
@@ -6133,8 +6159,8 @@ fn what_one_append_costs_at_two_series_lengths() {
 /// But it is NOT the same arm and must not be assumed to behave the same way. A context event
 /// writes TWO resident structures per append (the event series keyed by event id, and
 /// `context_event_timeline` keyed by timeline key), it can fire auto compression, and its index
-/// entry is keyed by the event id while its page is keyed by the timeline key -- which is why
-/// `timestamped_component` takes an identity at all. So this measures the arm rather than
+/// entry is keyed by the event id while its block is keyed by the timeline key -- which is why
+/// `timestamped_element_name` takes an identity at all. So this measures the arm rather than
 /// inferring it from the feature result.
 ///
 /// # THE ARMS
@@ -6152,17 +6178,17 @@ fn what_one_append_costs_at_two_series_lengths() {
 ///
 /// The allocation count does not move. So `ContextWriteEvent` is NOT carrying the defect the
 /// feature append had, even though it sits in the same `None` bucket of
-/// `command_upsert_components` and `command_object_keys` does name its key, which is what sends
+/// `command_upsert_element_names` and `command_object_keys` does name its key, which is what sends
 /// it down the whole-object-record path. Whatever that record costs here, it is not one
 /// allocation per event already held: at 3,200 events the feature append was spending 9,830
 /// allocations and 3.27 MB per append, and this spends 122 and 62 KB.
 ///
-/// GOING AHEAD AND DECLARING ITS COMPONENTS WOULD HAVE BEEN A CHANGE WITH NO MEASURED PAYOFF,
+/// GOING AHEAD AND DECLARING ITS ELEMENT NAMES WOULD HAVE BEEN A CHANGE WITH NO MEASURED PAYOFF,
 /// and it is not a safe one. The arm normalises the event before writing:
 /// `normalize_context_event_storage_keys` fills `event_time_ms` from `resolve_now_ms()` and
-/// `event_id_hash` from a hash of the text when either arrives as 0. The component for a context
-/// event is `timestamped_component(timeline_key, Some(event_id_hash))`, and the timeline key is
-/// derived from the time -- so for any caller that omits either field, a component derived from
+/// `event_id_hash` from a hash of the text when either arrives as 0. The element name for a context
+/// event is `timestamped_element_name(timeline_key, Some(event_id_hash))`, and the timeline key is
+/// derived from the time -- so for any caller that omits either field, an element name derived from
 /// the command names an entry that does not exist, while the entry that does exist goes unnamed.
 /// That is a correctness hazard, not a slow path, and it was worth finding before the change
 /// rather than after.
@@ -6213,6 +6239,7 @@ fn what_one_context_event_append_costs_at_two_series_lengths() {
         related_node_hashes: Vec::new(),
         compact_attrs: Vec::new(),
         vector: Vec::new(),
+        embedding_model_hash: 0,
     };
 
     let mut rows: Vec<(usize, u64, u64, usize)> = Vec::new();
@@ -6243,15 +6270,14 @@ fn what_one_context_event_append_costs_at_two_series_lengths() {
 
         // The series length the appends actually saw, READ BACK rather than assumed: auto
         // compression can fold a window, and a fold would make `length` a fiction.
-        let held = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let held = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
             let object_key = crate::engine::context::context_event_key(7, 11);
             shard
                 .context_events()
                 .get(&*object_key)
                 .map_or(0, |series| series.len())
-        };
+        });
         rows.push((length, counts.allocs, counts.chunk_bytes, held));
     }
 
@@ -6286,7 +6312,7 @@ fn what_one_context_event_append_costs_at_two_series_lengths() {
         println!("    THE APPEND TRACKS THE SERIES: writing one event to a node costs the entries");
         println!("    already on it, one allocation at a time, so a long-lived node gets steadily");
         println!("    more expensive to append to -- the shape the feature append had before it");
-        println!("    declared its upsert components.");
+        println!("    declared its upsert element names.");
     } else if byte_ratio > 2.0 {
         println!("    NOT THE SERIES TERM. The allocation count is FLAT in the node's length, so");
         println!("    this arm is not restating one entry per event held. The bytes still climb,");
@@ -6319,7 +6345,7 @@ fn what_one_context_event_append_costs_at_two_series_lengths() {
 /// # WHY THIS IS MEASURED AT THE FUNCTION AND NOT ONLY AT THE APPEND
 ///
 /// `next_block_index_for_object` answers one question -- the lowest block ordinal this object may
-/// safely use next -- and it is called on every write that adds a page. An append probe can only
+/// safely use next -- and it is called on every write that adds a block. An append probe can only
 /// say that the append got cheaper; it cannot say this is why. Calling the function directly, at
 /// two shard sizes an octave apart, says whether its cost is sized by the SHARD (which has
 /// nothing to do with the question) or by the OBJECT (which is the question).
@@ -6328,7 +6354,7 @@ fn what_one_context_event_append_costs_at_two_series_lengths() {
 ///
 /// It built `BlockKeysByPosition::from_lookup` over the ENTIRE object lookup -- two `HashMap`s,
 /// one insert per block ref of every object in the shard -- and then walked the bucket's whole
-/// page index asking `identity_of` for each page, to choose one integer. Both terms sized by the
+/// block index asking `identity_of` for each block, to choose one integer. Both terms sized by the
 /// shard, neither by the object. Measured by this arm on the parent commit, after the bucket bug
 /// below was fixed:
 ///
@@ -6347,7 +6373,7 @@ fn what_one_context_event_append_costs_at_two_series_lengths() {
 ///
 /// This probe's first version derived the routing bucket as `block_routing_bucket(&key, 0,
 /// DEFAULT_END_ROUTING_BUCKET)`, which is not the range the shard files under. So it asked about a
-/// bucket holding none of the object's pages: the call answered ordinal 0 for a 400-block object
+/// bucket holding none of the object's blocks: the call answered ordinal 0 for a 400-block object
 /// and allocated nothing, and the arm printed 0.0 bytes per call both BEFORE and AFTER the change
 /// it exists to measure. A cost probe aimed at the wrong question reports the cheapest possible
 /// answer, which reads exactly like a win. The bucket now comes out of the object's own filing,
@@ -6398,50 +6424,51 @@ fn what_choosing_the_next_block_ordinal_costs() {
             assert!(response.status.ok, "seed {index}: {:?}", response.status);
         }
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        // THE BUCKET IS READ OUT OF THE OBJECT'S OWN FILING, NOT RECOMPUTED.
-        //
-        // This first spelled it `block_routing_bucket(&key, 0, DEFAULT_END_ROUTING_BUCKET)`, and
-        // the shard does not use that range -- so the call was asked about a bucket the object is
-        // not in, answered ordinal 0 for a 400-block object, and allocated nothing doing it. A
-        // cost probe that asks the wrong question measures the cheapest possible answer and reads
-        // as a win: the arm reported 0.0 bytes per call BEFORE and AFTER the change it was written
-        // to measure, which the answer assertion below is what caught.
-        let refs = shard
-            .bucket_index
-            .object_block_refs("feature", &key)
-            .map(|refs| refs.as_slice().to_vec())
-            .unwrap_or_default();
-        assert!(
-            !refs.is_empty(),
-            "the lookup holds no block ref for the {blocks}-block object this arm seeded, so there              is nothing for the ordinal allocator to find and any cost it reports is the cost of              answering about an object that is not there"
-        );
-        let routing_bucket = refs[0].routing_bucket;
-        // Warmed once outside the window, so what is measured is the steady-state answer and not
-        // a first-touch of anything the call reaches.
-        let warm = crate::engine::state::next_block_index_for_object(
-            &shard.bucket_index,
-            routing_bucket,
-            "feature",
-            &key,
-        );
-        let probe = Probe::start();
-        let mut last = 0;
-        for _ in 0..CALLS {
-            last = crate::engine::state::next_block_index_for_object(
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            // THE BUCKET IS READ OUT OF THE OBJECT'S OWN FILING, NOT RECOMPUTED.
+            //
+            // This first spelled it `block_routing_bucket(&key, 0, DEFAULT_END_ROUTING_BUCKET)`, and
+            // the shard does not use that range -- so the call was asked about a bucket the object is
+            // not in, answered ordinal 0 for a 400-block object, and allocated nothing doing it. A
+            // cost probe that asks the wrong question measures the cheapest possible answer and reads
+            // as a win: the arm reported 0.0 bytes per call BEFORE and AFTER the change it was written
+            // to measure, which the answer assertion below is what caught.
+            let refs = shard
+                .bucket_index
+                .object_block_refs("feature", &key)
+                .map(|refs| refs.as_slice().to_vec())
+                .unwrap_or_default();
+            assert!(
+                !refs.is_empty(),
+                "the lookup holds no block ref for the {blocks}-block object this arm seeded, so there is nothing for the ordinal allocator to find and any cost it reports is the cost of answering about an object that is not there"
+            );
+            let routing_bucket = refs[0].routing_bucket;
+            // Warmed once outside the window, so what is measured is the steady-state answer and not
+            // a first-touch of anything the call reaches.
+            let warm = crate::engine::state::next_block_index_for_object(
                 &shard.bucket_index,
                 routing_bucket,
                 "feature",
                 &key,
             );
-        }
-        let counts = probe.stop();
-        assert_eq!(
-            warm, last,
-            "the call is not deterministic across {CALLS} invocations on an unchanging shard"
-        );
-        rows.push((blocks, counts.allocs, counts.chunk_bytes, last));
+            let probe = Probe::start();
+            let mut last = 0;
+            for _ in 0..CALLS {
+                last = crate::engine::state::next_block_index_for_object(
+                    &shard.bucket_index,
+                    routing_bucket,
+                    "feature",
+                    &key,
+                );
+            }
+            let counts = probe.stop();
+            assert_eq!(
+                warm, last,
+                "the call is not deterministic across {CALLS} invocations on an unchanging shard"
+            );
+            rows.push((blocks, counts.allocs, counts.chunk_bytes, last));
+        });
     }
 
     println!();
@@ -6464,7 +6491,7 @@ fn what_choosing_the_next_block_ordinal_costs() {
     println!();
     println!("    BEFORE, measured by this same arm on the parent commit: 16.0 allocs and");
     println!("    59,648 B/call at 400 blocks, 22.0 and 475,584 B/call at 3,200 -- a shard-wide");
-    println!("    position map plus a walk of the bucket's whole page index, to choose one");
+    println!("    position map plus a walk of the bucket's whole block index, to choose one");
     println!("    integer. Both commits answer 400 and 3,200, so the answer did not move.");
 
     // --- THE ANSWER FIRST. A cheap call that answers wrongly is worse than an expensive one. ---
@@ -6518,7 +6545,7 @@ fn what_choosing_the_next_block_ordinal_costs() {
 /// # WHAT IT FOUND
 ///
 /// Run after #2232 (the append stopped snapshotting its series), #2234 (the ordinal allocator
-/// stopped asking the whole shard) and #2238 (its declared component actually builds an item).
+/// stopped asking the whole shard) and #2238 (its declared element name actually builds an item).
 /// The figures the run prints are the attribution of the ~134 KB those three left behind; read
 /// them rather than this sentence, because the point of the arm is that the split is measured.
 ///
@@ -6578,11 +6605,10 @@ fn is_the_appends_cost_the_series_or_the_shard() {
         let counts = probe.stop();
         // The blocks the shard actually holds, read back rather than assumed: the arms are only
         // a cross if C's shard really is the size B's is.
-        let blocks = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let blocks = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
             shard.bucket_index.object_block_lookup.iter().map(|(_, _, refs)| refs.len()).sum()
-        };
+        });
         (counts.allocs, counts.chunk_bytes, blocks)
     };
 
@@ -6642,7 +6668,7 @@ fn is_the_appends_cost_the_series_or_the_shard() {
 /// feature path. They are on the path EVERY block-backed write takes: the dirty mark in
 /// `push_object_dirty_onto_its_existing_blocks`, which every write calls once per touched object,
 /// and the publish step's bucket derivation in `sync_bucket_index_object_blocks_with_mode`, which
-/// every kind reaches. Both were sized by the object's page count, so any object with many pages
+/// every kind reaches. Both were sized by the object's block count, so any object with many blocks
 /// paid them -- a long feature series was just the easiest one to grow.
 ///
 /// If that reading is right, a set with 3,200 members should show the same shape as a feature
@@ -6668,10 +6694,10 @@ fn is_the_appends_cost_the_series_or_the_shard() {
 ///     key_states        2,976 B/add
 ///     items_and_dirty     992
 ///     append_delta        318
-///     components          176
+///     element names          176
 ///     push_dirty            0      <- 51,952 on the feature path before #2239
 ///
-/// The dirty mark is free now for a 3,200-page object whatever kind it is, so that fix was on the
+/// The dirty mark is free now for a 3,200-block object whatever kind it is, so that fix was on the
 /// shared path as claimed rather than specific to the feature arm.
 ///
 /// AND THAT ACCOUNTS FOR ONLY ~4.5 KB OF 60 KB. The rest -- about 55.7 KB -- is spent inside the
@@ -6681,7 +6707,7 @@ fn is_the_appends_cost_the_series_or_the_shard() {
 /// the collection and neither allocates, so neither is the figure above:
 /// `resident_highest_block_id`, which takes a max over every member's address to choose an
 /// ordinal (O(members) per add, so O(members squared) to fill), and
-/// `block_an_element_vacates`, which the filer consults when an index entry names a page.
+/// `block_an_element_vacates`, which the filer consults when an index entry names a block.
 ///
 /// WRITTEN DOWN RATHER THAN ACTED ON, because "it is on the shared path so it must generalise"
 /// was the reasoning this probe existed to check, and it was half right. The same caution applies
@@ -6733,11 +6759,10 @@ fn what_one_set_add_costs_at_two_collection_sizes() {
         let counts = probe.stop();
 
         // The membership the adds actually saw, read back rather than assumed.
-        let held = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
-            shard.sets.get(key.as_str()).map_or(0, |members| members.len())
-        };
+        let held = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            shard.bucket_index.sets.get(key.as_str()).map_or(0, |members| members.len())
+        });
         rows.push((members, counts.allocs, counts.chunk_bytes, held));
     }
 
@@ -7112,6 +7137,7 @@ fn which_series_maps_the_grouped_shape_would_help() {
                     related_node_hashes: Vec::new(),
                     compact_attrs: Vec::new(),
                     vector: Vec::new(),
+                    embedding_model_hash: 0,
                 }),
                 indexes: ContextExtractedEventIndexes {
                     scope_hash: 3_001,
@@ -7135,95 +7161,96 @@ fn which_series_maps_the_grouped_shape_would_help() {
         );
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
 
-    // Weigh one map against a grouped index holding the same triples.
-    // GENERIC OVER THE SERIES TYPE, because the six maps no longer agree on one. `context_indexes`
-    // holds the owned sorted array after the conversion this arm argued for; the other five still
-    // hold a B-tree a key. Weighing them through the shared trait is what keeps the rows
-    // comparable -- each row is still "what this map resides as" against "what the grouped shape
-    // would cost for the same triples", which is the question, and the answer for a converted map
-    // is simply measured against its new resident form.
-    fn weigh<S>(
-        label: &str,
-        map: &std::collections::HashMap<std::sync::Arc<str>, S>,
-    ) -> (Occupancy, u64, u64)
-    where
-        S: crate::engine::timestamped_series::TimestampedSeries + Clone,
-    {
-        let mut occ = Occupancy::default();
-        let mut grouped = GroupedSeriesIndex::new();
-        for (key, series) in map.iter() {
-            occ.observe(series.len());
-            for (at, address) in series.points() {
-                grouped.insert(key, at, address.clone());
+        // Weigh one map against a grouped index holding the same triples.
+        // GENERIC OVER THE SERIES TYPE, because the six maps no longer agree on one. `context_indexes`
+        // holds the owned sorted array after the conversion this arm argued for; the other five still
+        // hold a B-tree a key. Weighing them through the shared trait is what keeps the rows
+        // comparable -- each row is still "what this map resides as" against "what the grouped shape
+        // would cost for the same triples", which is the question, and the answer for a converted map
+        // is simply measured against its new resident form.
+        fn weigh<S>(
+            label: &str,
+            map: &std::collections::HashMap<std::sync::Arc<str>, S>,
+        ) -> (Occupancy, u64, u64)
+        where
+            S: crate::engine::timestamped_series::TimestampedSeries + Clone,
+        {
+            let mut occ = Occupancy::default();
+            let mut grouped = GroupedSeriesIndex::new();
+            for (key, series) in map.iter() {
+                occ.observe(series.len());
+                for (at, address) in series.points() {
+                    grouped.insert(key, at, address.clone());
+                }
             }
-        }
-        grouped.rebucket(0, crate::DEFAULT_END_ROUTING_BUCKET);
+            grouped.rebucket(0, crate::DEFAULT_END_ROUTING_BUCKET);
 
-        let shipped_bytes = deep_heap_bytes(map);
-        let grouped_bytes = deep_heap_bytes(&grouped);
-        // AN EMPTY MAP PRINTS NO RATIO. This arm's fixture drives the extracted-event index
-        // fan-out, which fills `context_indexes` and leaves the other five untouched -- so a
-        // "0.00x" against them would read as "measured, no benefit" when nothing was measured.
-        // That is the same mistake as a test filter matching nothing and reporting ok.
-        if occ.containers == 0 {
+            let shipped_bytes = deep_heap_bytes(map);
+            let grouped_bytes = deep_heap_bytes(&grouped);
+            // AN EMPTY MAP PRINTS NO RATIO. This arm's fixture drives the extracted-event index
+            // fan-out, which fills `context_indexes` and leaves the other five untouched -- so a
+            // "0.00x" against them would read as "measured, no benefit" when nothing was measured.
+            // That is the same mistake as a test filter matching nothing and reporting ok.
+            if occ.containers == 0 {
+                println!(
+                    "    {label:<22}      -- not exercised by this fixture, so nothing is claimed for it"
+                );
+                return (occ, shipped_bytes, grouped_bytes);
+            }
+            let entries = occ.entries.max(1);
+            let mean = occ.entries as f64 / occ.containers.max(1) as f64;
             println!(
-                "    {label:<22}      -- not exercised by this fixture, so nothing is claimed for it"
+                "    {label:<22} {:>6} keys {:>7} points  mean {mean:>6.1}   {:>8.1} -> {:>8.1} B/point  {:>5.2}x",
+                occ.containers,
+                occ.entries,
+                shipped_bytes as f64 / entries as f64,
+                grouped_bytes as f64 / entries as f64,
+                shipped_bytes as f64 / grouped_bytes.max(1) as f64,
             );
-            return (occ, shipped_bytes, grouped_bytes);
+            (occ, shipped_bytes, grouped_bytes)
         }
-        let entries = occ.entries.max(1);
-        let mean = occ.entries as f64 / occ.containers.max(1) as f64;
-        println!(
-            "    {label:<22} {:>6} keys {:>7} points  mean {mean:>6.1}   {:>8.1} -> {:>8.1} B/point  {:>5.2}x",
-            occ.containers,
-            occ.entries,
-            shipped_bytes as f64 / entries as f64,
-            grouped_bytes as f64 / entries as f64,
-            shipped_bytes as f64 / grouped_bytes.max(1) as f64,
+
+        println!();
+        println!("  {EVENTS} extracted events, one unique entity and one shared per event");
+        println!("    map                      keys    points       mean      shipped -> grouped      ratio");
+        let (index_occ, index_shipped, index_grouped) = weigh("context_indexes", shard.context_indexes());
+        let _ = weigh("context_audits", shard.context_audits());
+        let _ = weigh("context_entities", shard.context_entities());
+        let _ = weigh("context_children", shard.context_children());
+        let _ = weigh("context_summaries", shard.context_summaries());
+        let _ = weigh("context_compressions", shard.context_compressions());
+
+        println!();
+        println!("  context_indexes occupancy, which is the distribution that decides the answer:");
+        index_occ.report("context_indexes");
+
+        // --- DENOMINATOR: the map this conclusion is about has to have been built, or every figure
+        // --- above is a division by a fixture that did nothing.
+        assert!(
+            index_occ.containers > 100,
+            "context_indexes holds only {} keys after {EVENTS} extracted events, so the index fan-out \
+             did not happen and the comparison above is of an empty container",
+            index_occ.containers
         );
-        (occ, shipped_bytes, grouped_bytes)
-    }
-
-    println!();
-    println!("  {EVENTS} extracted events, one unique entity and one shared per event");
-    println!("    map                      keys    points       mean      shipped -> grouped      ratio");
-    let (index_occ, index_shipped, index_grouped) = weigh("context_indexes", shard.context_indexes());
-    let _ = weigh("context_audits", shard.context_audits());
-    let _ = weigh("context_entities", shard.context_entities());
-    let _ = weigh("context_children", shard.context_children());
-    let _ = weigh("context_summaries", shard.context_summaries());
-    let _ = weigh("context_compressions", shard.context_compressions());
-
-    println!();
-    println!("  context_indexes occupancy, which is the distribution that decides the answer:");
-    index_occ.report("context_indexes");
-
-    // --- DENOMINATOR: the map this conclusion is about has to have been built, or every figure
-    // --- above is a division by a fixture that did nothing.
-    assert!(
-        index_occ.containers > 100,
-        "context_indexes holds only {} keys after {EVENTS} extracted events, so the index fan-out \
-         did not happen and the comparison above is of an empty container",
-        index_occ.containers
-    );
-    assert!(
-        index_occ.entries as u64 >= EVENTS,
-        "context_indexes holds {} points for {EVENTS} events; each event is meant to write several \
-         index entries, so the fixture is not producing the fan-out this measures",
-        index_occ.entries
-    );
-    // --- AND THE VERDICT, stated as an assertion so a change in the answer is a failure rather
-    // --- than a line of output nobody re-reads. The bimodal mix is what makes this interesting:
-    // --- most keys are sparse, so the per-key saving dominates even though most points are not.
-    assert!(
-        index_shipped > index_grouped,
-        "on the real key distribution the grouped shape costs MORE for context_indexes \
-         ({index_grouped} bytes against {index_shipped}), so it is not the tenant to convert \
-         first and the choice has to be re-read against the occupancy printed above."
-    );
+        assert!(
+            index_occ.entries as u64 >= EVENTS,
+            "context_indexes holds {} points for {EVENTS} events; each event is meant to write several \
+             index entries, so the fixture is not producing the fan-out this measures",
+            index_occ.entries
+        );
+        // --- AND THE VERDICT, stated as an assertion so a change in the answer is a failure rather
+        // --- than a line of output nobody re-reads. The bimodal mix is what makes this interesting:
+        // --- most keys are sparse, so the per-key saving dominates even though most points are not.
+        assert!(
+            index_shipped > index_grouped,
+            "on the real key distribution the grouped shape costs MORE for context_indexes \
+             ({index_grouped} bytes against {index_shipped}), so it is not the tenant to convert \
+             first and the choice has to be re-read against the occupancy printed above."
+        );
+    })
 }
 
 /// WHAT THE CONVERSION ACTUALLY SAVED ON `context_indexes`, WEIGHED ON ITS REAL DISTRIBUTION.
@@ -7309,6 +7336,7 @@ fn what_the_context_index_map_costs_now_it_holds_the_array() {
                     related_node_hashes: Vec::new(),
                     compact_attrs: Vec::new(),
                     vector: Vec::new(),
+                    embedding_model_hash: 0,
                 }),
                 indexes: ContextExtractedEventIndexes {
                     scope_hash: 3_001,
@@ -7332,96 +7360,97 @@ fn what_the_context_index_map_costs_now_it_holds_the_array() {
         );
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
 
-    // The container that ships, and the one it replaced, holding identical content.
-    let mut occ = Occupancy::default();
-    let mut as_btrees: HashMap<std::sync::Arc<str>, BTreeMap<u64, crate::block_store::ElementEntry>> =
-        HashMap::with_capacity(shard.context_indexes().len());
-    for (key, series) in shard.context_indexes().iter() {
-        occ.observe(series.len());
-        as_btrees.insert(key.clone(), series.to_btree());
-    }
+        // The container that ships, and the one it replaced, holding identical content.
+        let mut occ = Occupancy::default();
+        let mut as_btrees: HashMap<std::sync::Arc<str>, BTreeMap<u64, crate::block_store::ElementEntry>> =
+            HashMap::with_capacity(shard.context_indexes().len());
+        for (key, series) in shard.context_indexes().iter() {
+            occ.observe(series.len());
+            as_btrees.insert(key.clone(), series.to_btree());
+        }
 
-    let array_bytes = deep_heap_bytes(shard.context_indexes());
-    let btree_bytes = deep_heap_bytes(&as_btrees);
-    let points = occ.entries.max(1);
-    let keys = occ.containers.max(1);
+        let array_bytes = deep_heap_bytes(shard.context_indexes());
+        let btree_bytes = deep_heap_bytes(&as_btrees);
+        let points = occ.entries.max(1);
+        let keys = occ.containers.max(1);
 
-    println!();
-    println!("  context_indexes after {EVENTS} extracted events: {keys} keys, {points} points");
-    println!(
-        "    B-tree a key (was)  {:>10} B   {:>7.1} B/point   {:>7.1} B/key",
-        btree_bytes,
-        btree_bytes as f64 / points as f64,
-        btree_bytes as f64 / keys as f64,
-    );
-    println!(
-        "    owned array (now)   {:>10} B   {:>7.1} B/point   {:>7.1} B/key",
-        array_bytes,
-        array_bytes as f64 / points as f64,
-        array_bytes as f64 / keys as f64,
-    );
-    // THE PACKED REBUILD IS THE CONSERVATIVE SIDE, and the engine-built figure the real one. See
-    // the two-before-figures section above; `ENGINE_BUILT_B_PER_POINT` is the measurement the arm
-    // that chose this map recorded, on this same fixture, before the conversion.
-    const ENGINE_BUILT_B_PER_POINT: f64 = 101.9;
-    let array_per_point = array_bytes as f64 / points as f64;
-    let packed_per_point = btree_bytes as f64 / points as f64;
-    println!(
-        "    landed, against the packed rebuild above: {:.2}x smaller, {:+.1}%",
-        btree_bytes as f64 / array_bytes.max(1) as f64,
-        100.0 * (array_bytes as f64 - btree_bytes as f64) / btree_bytes as f64,
-    );
-    println!(
-        "    landed, against the {ENGINE_BUILT_B_PER_POINT} B/point the ENGINE built: {:.2}x \
-smaller, {:+.1}%",
-        ENGINE_BUILT_B_PER_POINT / array_per_point,
-        100.0 * (array_per_point - ENGINE_BUILT_B_PER_POINT) / ENGINE_BUILT_B_PER_POINT,
-    );
-    // --- AND THE ORDERING OF THE TWO IS GUARDED, because the whole reason both are printed is the
-    // --- claim that a `collect` rebuild packs tighter than the engine's ascending inserts. If that
-    // --- stops being true the range is upside down and the conservative figure is not conservative.
-    assert!(
-        packed_per_point < ENGINE_BUILT_B_PER_POINT,
-        "the packed rebuild costs {packed_per_point:.1} B/point against the {ENGINE_BUILT_B_PER_POINT} \
-the engine's own build order produced, so the rebuild is no longer the conservative side and the \
-range printed above is inverted"
-    );
-    println!();
-    occ.report("context_indexes");
+        println!();
+        println!("  context_indexes after {EVENTS} extracted events: {keys} keys, {points} points");
+        println!(
+            "    B-tree a key (was)  {:>10} B   {:>7.1} B/point   {:>7.1} B/key",
+            btree_bytes,
+            btree_bytes as f64 / points as f64,
+            btree_bytes as f64 / keys as f64,
+        );
+        println!(
+            "    owned array (now)   {:>10} B   {:>7.1} B/point   {:>7.1} B/key",
+            array_bytes,
+            array_bytes as f64 / points as f64,
+            array_bytes as f64 / keys as f64,
+        );
+        // THE PACKED REBUILD IS THE CONSERVATIVE SIDE, and the engine-built figure the real one. See
+        // the two-before-figures section above; `ENGINE_BUILT_B_PER_POINT` is the measurement the arm
+        // that chose this map recorded, on this same fixture, before the conversion.
+        const ENGINE_BUILT_B_PER_POINT: f64 = 101.9;
+        let array_per_point = array_bytes as f64 / points as f64;
+        let packed_per_point = btree_bytes as f64 / points as f64;
+        println!(
+            "    landed, against the packed rebuild above: {:.2}x smaller, {:+.1}%",
+            btree_bytes as f64 / array_bytes.max(1) as f64,
+            100.0 * (array_bytes as f64 - btree_bytes as f64) / btree_bytes as f64,
+        );
+        println!(
+            "    landed, against the {ENGINE_BUILT_B_PER_POINT} B/point the ENGINE built: {:.2}x \
+    smaller, {:+.1}%",
+            ENGINE_BUILT_B_PER_POINT / array_per_point,
+            100.0 * (array_per_point - ENGINE_BUILT_B_PER_POINT) / ENGINE_BUILT_B_PER_POINT,
+        );
+        // --- AND THE ORDERING OF THE TWO IS GUARDED, because the whole reason both are printed is the
+        // --- claim that a `collect` rebuild packs tighter than the engine's ascending inserts. If that
+        // --- stops being true the range is upside down and the conservative figure is not conservative.
+        assert!(
+            packed_per_point < ENGINE_BUILT_B_PER_POINT,
+            "the packed rebuild costs {packed_per_point:.1} B/point against the {ENGINE_BUILT_B_PER_POINT} \
+    the engine's own build order produced, so the rebuild is no longer the conservative side and the \
+    range printed above is inverted"
+        );
+        println!();
+        occ.report("context_indexes");
 
-    // --- DENOMINATORS FIRST: this conclusion is a ratio over a map the fixture had to fill, and an
-    // --- empty map would divide into a confident figure meaning nothing.
-    assert!(
-        occ.containers > 100,
-        "context_indexes holds only {} keys after {EVENTS} extracted events, so the index fan-out \
-         did not happen and both figures above are of an empty container",
-        occ.containers
-    );
-    assert!(
-        occ.entries as u64 >= EVENTS,
-        "context_indexes holds {} points for {EVENTS} events; each event writes several index \
-         entries, so the fixture is not producing the fan-out this measures",
-        occ.entries
-    );
-    // --- AND THE CONTENT IS THE SAME CONTENT, so the comparison is of representations and not of
-    // --- two different sets of points. Without this a fold that silently dropped points would
-    // --- report as a footprint win.
-    let btree_points: usize = as_btrees.values().map(BTreeMap::len).sum();
-    assert_eq!(
-        btree_points, occ.entries,
-        "the B-tree rebuild holds {btree_points} points against the array's {}, so the two sides \
-         do not hold identical content and the ratio is not a comparison of representations",
-        occ.entries
-    );
-    // --- THE VERDICT, asserted so a regression fails instead of scrolling past.
-    assert!(
-        array_bytes < btree_bytes,
-        "the owned array costs {array_bytes} bytes against the B-tree's {btree_bytes} on this \
-         map's real distribution, so the conversion did not pay and the occupancy above has moved"
-    );
+        // --- DENOMINATORS FIRST: this conclusion is a ratio over a map the fixture had to fill, and an
+        // --- empty map would divide into a confident figure meaning nothing.
+        assert!(
+            occ.containers > 100,
+            "context_indexes holds only {} keys after {EVENTS} extracted events, so the index fan-out \
+             did not happen and both figures above are of an empty container",
+            occ.containers
+        );
+        assert!(
+            occ.entries as u64 >= EVENTS,
+            "context_indexes holds {} points for {EVENTS} events; each event writes several index \
+             entries, so the fixture is not producing the fan-out this measures",
+            occ.entries
+        );
+        // --- AND THE CONTENT IS THE SAME CONTENT, so the comparison is of representations and not of
+        // --- two different sets of points. Without this a fold that silently dropped points would
+        // --- report as a footprint win.
+        let btree_points: usize = as_btrees.values().map(BTreeMap::len).sum();
+        assert_eq!(
+            btree_points, occ.entries,
+            "the B-tree rebuild holds {btree_points} points against the array's {}, so the two sides \
+             do not hold identical content and the ratio is not a comparison of representations",
+            occ.entries
+        );
+        // --- THE VERDICT, asserted so a regression fails instead of scrolling past.
+        assert!(
+            array_bytes < btree_bytes,
+            "the owned array costs {array_bytes} bytes against the B-tree's {btree_bytes} on this \
+             map's real distribution, so the conversion did not pay and the occupancy above has moved"
+        );
+    })
 }
 
 /// WHAT THE FOUR CONVERTED CONTEXT SERIES MAPS COST, EACH WEIGHED AGAINST THE B-TREE IT REPLACED.
@@ -7566,105 +7595,106 @@ fn what_the_four_converted_context_maps_cost() {
         }
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
 
-    // GENERIC OVER THE SERIES TYPE, because the four maps no longer share one: `context_children`
-    // lives in the consolidated map and its value is an `ObjectSlot`. An array literal of calls
-    // forces a single type parameter across its arms, which is what made this generic rather than
-    // four separate calls.
-    fn weigh<S>(
-        label: &str,
-        map: &HashMap<std::sync::Arc<str>, S>,
-    ) -> (Occupancy, u64, u64, usize)
-    where
-        S: crate::engine::timestamped_series::TimestampedSeries + Clone,
-    {
-        let mut occ = Occupancy::default();
-        let mut rebuilt: HashMap<std::sync::Arc<str>, BTreeMap<u64, crate::block_store::ElementEntry>> =
-            HashMap::with_capacity(map.len());
-        for (key, series) in map.iter() {
-            occ.observe(series.len());
-            // THROUGH THE TRAIT, not an inherent `to_btree`: a generic function cannot call one,
-            // and both representations answer `points()` identically -- which is the property this
-            // comparison rests on in any case.
-            rebuilt.insert(
-                key.clone(),
-                series
-                    .points()
-                    .map(|(at, address)| (at, address.clone()))
-                    .collect(),
+        // GENERIC OVER THE SERIES TYPE, because the four maps no longer share one: `context_children`
+        // lives in the consolidated map and its value is an `ObjectSlot`. An array literal of calls
+        // forces a single type parameter across its arms, which is what made this generic rather than
+        // four separate calls.
+        fn weigh<S>(
+            label: &str,
+            map: &HashMap<std::sync::Arc<str>, S>,
+        ) -> (Occupancy, u64, u64, usize)
+        where
+            S: crate::engine::timestamped_series::TimestampedSeries + Clone,
+        {
+            let mut occ = Occupancy::default();
+            let mut rebuilt: HashMap<std::sync::Arc<str>, BTreeMap<u64, crate::block_store::ElementEntry>> =
+                HashMap::with_capacity(map.len());
+            for (key, series) in map.iter() {
+                occ.observe(series.len());
+                // THROUGH THE TRAIT, not an inherent `to_btree`: a generic function cannot call one,
+                // and both representations answer `points()` identically -- which is the property this
+                // comparison rests on in any case.
+                rebuilt.insert(
+                    key.clone(),
+                    series
+                        .points()
+                        .map(|(at, address)| (at, address.clone()))
+                        .collect(),
+                );
+            }
+            let array_bytes = deep_heap_bytes(map);
+            let btree_bytes = deep_heap_bytes(&rebuilt);
+            let rebuilt_points: usize = rebuilt.values().map(BTreeMap::len).sum();
+            if occ.containers == 0 {
+                println!("    {label:<22}      -- not exercised by this fixture, so nothing is claimed for it");
+                return (occ, array_bytes, btree_bytes, rebuilt_points);
+            }
+            let points = occ.entries.max(1);
+            println!(
+                "    {label:<22} {:>6} keys {:>7} pts  mean {:>5.2}   {:>7.1} -> {:>7.1} B/pt   {:>5.2}x",
+                occ.containers,
+                occ.entries,
+                occ.entries as f64 / occ.containers.max(1) as f64,
+                btree_bytes as f64 / points as f64,
+                array_bytes as f64 / points as f64,
+                btree_bytes as f64 / array_bytes.max(1) as f64,
             );
+            (occ, array_bytes, btree_bytes, rebuilt_points)
         }
-        let array_bytes = deep_heap_bytes(map);
-        let btree_bytes = deep_heap_bytes(&rebuilt);
-        let rebuilt_points: usize = rebuilt.values().map(BTreeMap::len).sum();
-        if occ.containers == 0 {
-            println!("    {label:<22}      -- not exercised by this fixture, so nothing is claimed for it");
-            return (occ, array_bytes, btree_bytes, rebuilt_points);
+
+        println!();
+        println!("  {NODES} nodes x {POINTS} points, per kind");
+        println!("    map                      keys     points      mean       B-tree -> array      ratio");
+        let arms = [
+            ("context_audits", weigh("context_audits", shard.context_audits())),
+            ("context_children", weigh("context_children", shard.context_children())),
+            ("context_summaries", weigh("context_summaries", shard.context_summaries())),
+            (
+                "context_compressions",
+                weigh("context_compressions", shard.context_compressions()),
+            ),
+        ];
+
+        let mut total_array = 0u64;
+        let mut total_btree = 0u64;
+        for (name, (occ, array_bytes, btree_bytes, rebuilt_points)) in &arms {
+            // --- DENOMINATOR PER ARM: a map the fixture did not fill divides into a confident figure
+            // --- meaning nothing, and four arms make that four chances to publish one.
+            assert!(
+                occ.containers > 100,
+                "{name} holds only {} keys after {NODES} nodes, so this kind's writes are not landing \
+                 in it and its row above is a measurement of an empty container",
+                occ.containers
+            );
+            // --- AND THE TWO SIDES HOLD THE SAME CONTENT, so the ratio compares representations. A
+            // --- fold that dropped points would otherwise report as a footprint win.
+            assert_eq!(
+                *rebuilt_points, occ.entries,
+                "{name}: the B-tree rebuild holds {rebuilt_points} points against the array's {}, so \
+                 the two sides are not the same content",
+                occ.entries
+            );
+            assert!(
+                array_bytes < btree_bytes,
+                "{name}: the array costs {array_bytes} bytes against the B-tree's {btree_bytes} at an \
+                 occupancy of {:.2}, so this conversion did not pay and the curve it rests on has moved",
+                occ.entries as f64 / occ.containers.max(1) as f64
+            );
+            total_array += array_bytes;
+            total_btree += btree_bytes;
         }
-        let points = occ.entries.max(1);
+
+        println!();
         println!(
-            "    {label:<22} {:>6} keys {:>7} pts  mean {:>5.2}   {:>7.1} -> {:>7.1} B/pt   {:>5.2}x",
-            occ.containers,
-            occ.entries,
-            occ.entries as f64 / occ.containers.max(1) as f64,
-            btree_bytes as f64 / points as f64,
-            array_bytes as f64 / points as f64,
-            btree_bytes as f64 / array_bytes.max(1) as f64,
+            "  all four: {total_btree} B as B-trees -> {total_array} B as arrays, {:.2}x smaller, {:+.1}%",
+            total_btree as f64 / total_array.max(1) as f64,
+            100.0 * (total_array as f64 - total_btree as f64) / total_btree as f64,
         );
-        (occ, array_bytes, btree_bytes, rebuilt_points)
-    }
-
-    println!();
-    println!("  {NODES} nodes x {POINTS} points, per kind");
-    println!("    map                      keys     points      mean       B-tree -> array      ratio");
-    let arms = [
-        ("context_audits", weigh("context_audits", shard.context_audits())),
-        ("context_children", weigh("context_children", shard.context_children())),
-        ("context_summaries", weigh("context_summaries", shard.context_summaries())),
-        (
-            "context_compressions",
-            weigh("context_compressions", shard.context_compressions()),
-        ),
-    ];
-
-    let mut total_array = 0u64;
-    let mut total_btree = 0u64;
-    for (name, (occ, array_bytes, btree_bytes, rebuilt_points)) in &arms {
-        // --- DENOMINATOR PER ARM: a map the fixture did not fill divides into a confident figure
-        // --- meaning nothing, and four arms make that four chances to publish one.
-        assert!(
-            occ.containers > 100,
-            "{name} holds only {} keys after {NODES} nodes, so this kind's writes are not landing \
-             in it and its row above is a measurement of an empty container",
-            occ.containers
-        );
-        // --- AND THE TWO SIDES HOLD THE SAME CONTENT, so the ratio compares representations. A
-        // --- fold that dropped points would otherwise report as a footprint win.
-        assert_eq!(
-            *rebuilt_points, occ.entries,
-            "{name}: the B-tree rebuild holds {rebuilt_points} points against the array's {}, so \
-             the two sides are not the same content",
-            occ.entries
-        );
-        assert!(
-            array_bytes < btree_bytes,
-            "{name}: the array costs {array_bytes} bytes against the B-tree's {btree_bytes} at an \
-             occupancy of {:.2}, so this conversion did not pay and the curve it rests on has moved",
-            occ.entries as f64 / occ.containers.max(1) as f64
-        );
-        total_array += array_bytes;
-        total_btree += btree_bytes;
-    }
-
-    println!();
-    println!(
-        "  all four: {total_btree} B as B-trees -> {total_array} B as arrays, {:.2}x smaller, {:+.1}%",
-        total_btree as f64 / total_array.max(1) as f64,
-        100.0 * (total_array as f64 - total_btree as f64) / total_btree as f64,
-    );
-    println!("  (a floor: the rebuilt B-tree packs its nodes where the engine's inserts leave them half empty)");
+        println!("  (a floor: the rebuilt B-tree packs its nodes where the engine's inserts leave them half empty)");
+    })
 }
 
 /// WHAT ONE READ OF A SHARD'S STATS ALLOCATES, AT TWO CORPUS SIZES.
@@ -7685,20 +7715,20 @@ fn what_the_four_converted_context_maps_cost() {
 ///
 /// VARYING THE CORPUS IS THE WHOLE POINT, because a single rung cannot tell a fixed cost from a
 /// linear one -- a series that varied the wrong dimension has hidden exactly this before. The
-/// denominator asserted below is that the pages the walk reads actually accumulated.
+/// denominator asserted below is that the blocks the walk reads actually accumulated.
 ///
 /// # WHAT IT FOUND, AND THE TWO CANDIDATES IT CLEARED
 ///
-///     corpus   live pages   allocs   alloc_bytes   bytes/page
+///     corpus   live blocks   allocs   alloc_bytes   bytes/block
 ///         40           40      377        220745       5518.6
 ///        320          320     2645        776311       2426.0
 ///
-///       of which, at 320 pages:  slab summary + block store stats       0 B
+///       of which, at 320 blocks:  slab summary + block store stats       0 B
 ///                                object_manager_stats                4,112 B
 ///                                the rest of `shard_stats`         772,199 B   (99.5%)
 ///
-/// ONE STATS READ ALLOCATES THREE QUARTERS OF A MEGABYTE over a 320-page store, and it is paid again
-/// on every read. The shape is not flat -- 220,745 B over 40 pages against 776,311 over 320 -- so a
+/// ONE STATS READ ALLOCATES THREE QUARTERS OF A MEGABYTE over a 320-block store, and it is paid again
+/// on every read. The shape is not flat -- 220,745 B over 40 blocks against 776,311 over 320 -- so a
 /// share of it follows what the store holds.
 ///
 /// BOTH OF THE OBVIOUS SUSPECTS ARE INNOCENT, which is why they are named here rather than left for
@@ -7710,10 +7740,10 @@ fn what_the_four_converted_context_maps_cost() {
 ///     which looked like the whole-index walk -- is 4,112 B of 776,311, or 0.5%.
 ///
 /// AND A FIX THAT MEASURED ZERO IS WORTH MORE THAN THE BYTES IT SAVED. The arm of
-/// `object_manager_stats` that counts live pages built a `Vec` of every page's reference to take its
+/// `object_manager_stats` that counts live blocks built a `Vec` of every block's reference to take its
 /// `.len()`, which is an allocation that buys nothing; removing it moved this probe's figure by
 /// **zero bytes**, because that arm is only taken when `object_block_lookup` is EMPTY and a store
-/// with pages never takes it. The change stands because the allocation is pointless at any size, but
+/// with blocks never takes it. The change stands because the allocation is pointless at any size, but
 /// the lesson is the probe's: a per-read cost nobody had measured was about to be "fixed" by a line
 /// that does not execute.
 ///
@@ -7728,7 +7758,7 @@ fn what_the_four_converted_context_maps_cost() {
 ///     look. A `BTreeSet` collect buffers its iterator before building the tree; the sums walk keys
 ///     and allocate nothing. Skipped in the two cases where the set cannot change the answer.
 ///
-/// THE READ IS NOW FLAT: 1,137 B at 40 pages and 1,137 B at 320, where it began at 220,745 and
+/// THE READ IS NOW FLAT: 1,137 B at 40 blocks and 1,137 B at 320, where it began at 220,745 and
 /// 776,311. Flat is the property that matters -- a scheduled read whose cost follows the store is
 /// the thing that cannot be left in place -- and it is why the assertion below is about growth.
 ///
@@ -7749,7 +7779,7 @@ fn what_one_stats_read_allocates() {
     use crate::types::{Command, ExecuteRequest};
 
     println!();
-    println!("  corpus   live pages   allocs   alloc_bytes   bytes/page");
+    println!("  corpus   live blocks   allocs   alloc_bytes   bytes/block");
 
     let mut measured: Vec<(usize, usize, u64, u64)> = Vec::new();
     let mut scan_counts: Vec<(usize, usize, u64, u64)> = Vec::new();
@@ -7767,16 +7797,15 @@ fn what_one_stats_read_allocates() {
             assert!(response.status.ok, "corpus write {index}: {:?}", response.status);
         }
 
-        let live_blocks: usize = {
-            let shards = engine.shards.read().expect("shards lock poisoned");
-            let shard = shards.get(&1).expect("shard 1 loaded");
+        let live_blocks: usize = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard 1 loaded");
             shard
                 .bucket_index
                 .bucket_map
                 .values()
                 .map(|bucket| bucket.block_index.len())
                 .sum()
-        };
+        });
 
         // WARM FIRST, so a one-off initialisation inside the stats path is not charged to the
         // measurement and read as a per-call cost.
@@ -7801,14 +7830,13 @@ fn what_one_stats_read_allocates() {
 
         // SPLIT IN THREE, because the first version of this probe removed an allocation from the
         // stats path and the figure did not move by one byte -- the line was in an arm a store with
-        // pages never takes. A total that cannot be attributed invites exactly that kind of fix.
+        // blocks never takes. A total that cannot be attributed invites exactly that kind of fix.
         let slab_probe = crate::alloc_probe::Probe::start();
         let _ = engine.block_store.slab_summary();
         let _ = engine.block_store.stats();
         let slab_bytes = slab_probe.stop().alloc_bytes;
-        let om_bytes = {
-            let shards = engine.shards.read().expect("shards lock poisoned");
-            let shard = shards.get(&1).expect("shard 1 loaded");
+        let om_bytes = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard 1 loaded");
             let om_probe = crate::alloc_probe::Probe::start();
             let _ = crate::engine::object_manager_stats_for_test(
                 shard,
@@ -7816,7 +7844,7 @@ fn what_one_stats_read_allocates() {
                 crate::DEFAULT_END_ROUTING_BUCKET,
             );
             om_probe.stop().alloc_bytes
-        };
+        });
         // THE THREE SUB-REPORTS `shard_stats` EMBEDS, priced one at a time. The two bucket-index
         // byte functions are excluded deliberately: both bodies only sum, so neither can allocate,
         // and a row of zeroes for them would suggest the probe had tested something.
@@ -7853,28 +7881,26 @@ fn what_one_stats_read_allocates() {
             let _ = engine.wal_store.probe_all_segment_bytes(1);
             probe.stop().alloc_bytes
         };
-        let index_bytes = {
-            let shards = engine.shards.read().expect("shards lock poisoned");
-            let shard = shards.get(&1).expect("shard 1 loaded");
+        let index_bytes = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard 1 loaded");
             let probe = crate::alloc_probe::Probe::start();
             let _ = crate::engine::storage_bucket_internals::bucket_index_resident_bytes(shard);
             let _ = crate::engine::storage_bucket_internals::bucket_index_node_bytes(shard);
             probe.stop().alloc_bytes
-        };
+        });
         // THE TWO HALVES OF `object_manager_stats`, priced apart. The per-map sums look like the
         // cost and this fixture writes only strings, so twelve of the thirteen maps they walk are
         // empty -- which is exactly the kind of thing that has to be measured rather than reasoned
         // about, because three earlier guesses at a cost in this function were wrong.
-        let (sums_bytes, dirty_set_bytes) = {
-            let shards = engine.shards.read().expect("shards lock poisoned");
-            let shard = shards.get(&1).expect("shard 1 loaded");
+        let (sums_bytes, dirty_set_bytes) = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard 1 loaded");
             let sums = {
                 let probe = crate::alloc_probe::Probe::start();
                 let total = shard.strings().len()
-                    + shard.hashes.values().map(|fields| fields.len()).sum::<usize>()
-                    + shard.sets.values().map(std::collections::BTreeMap::len).sum::<usize>()
-                    + shard.lists.values().map(std::collections::BTreeMap::len).sum::<usize>()
-                    + shard.zsets.values().map(std::collections::BTreeMap::len).sum::<usize>()
+                    + shard.bucket_index.hashes.values().map(|fields| fields.len()).sum::<usize>()
+                    + shard.bucket_index.sets.values().map(std::collections::BTreeMap::len).sum::<usize>()
+                    + shard.bucket_index.lists.values().map(std::collections::BTreeMap::len).sum::<usize>()
+                    + shard.bucket_index.zsets.values().map(std::collections::BTreeMap::len).sum::<usize>()
                     + shard.features().values().map(|series| series.len()).sum::<usize>()
                     + shard.context_nodes().len();
                 let counted = probe.stop().alloc_bytes;
@@ -7898,7 +7924,7 @@ fn what_one_stats_read_allocates() {
                 counted
             };
             (sums, dirty_set)
-        };
+        });
 
         println!(
             "  {rung:>6}   {live_blocks:>10}   {:>6}   {:>11}   {:>10.1}   scanned {scanned}",
@@ -7939,12 +7965,12 @@ cached_last_sequence {wal_cached_bytes} B  -> the two disk reads cost {} B",
         scan_counts.push((rung, live_blocks, scans_after.saturating_sub(scans_before), wal_bytes));
     }
 
-    // --- DENOMINATOR: the walk this prices reads live pages, so the corpus has to have produced
+    // --- DENOMINATOR: the walk this prices reads live blocks, so the corpus has to have produced
     // --- them. Two rungs that both held nothing would print a flat zero and read as "free".
     for (rung, blocks, _, _) in &measured {
         assert!(
             *blocks >= *rung,
-            "corpus {rung} left only {blocks} live pages, so the walk had nothing to read and the \
+            "corpus {rung} left only {blocks} live blocks, so the walk had nothing to read and the \
              figures above are not measurements of it"
         );
     }
@@ -7953,12 +7979,12 @@ cached_last_sequence {wal_cached_bytes} B  -> the two disk reads cost {} B",
     let (_, large_blocks, _, large_bytes) = measured[1];
     println!();
     println!(
-        "  pages x{:.1}  ->  alloc_bytes x{:.1}",
+        "  blocks x{:.1}  ->  alloc_bytes x{:.1}",
         large_blocks as f64 / small_blocks.max(1) as f64,
         large_bytes as f64 / small_bytes.max(1) as f64,
     );
-    println!("  a ratio near the page ratio means one stats read costs the store's size, every read.");
-    println!("  measured at x3.5 for x8.0 pages: a large fixed part, and a part that follows the store.");
+    println!("  a ratio near the block ratio means one stats read costs the store's size, every read.");
+    println!("  measured at x3.5 for x8.0 blocks: a large fixed part, and a part that follows the store.");
 
     // --- NO BOUND ASSERTED ON THE LEVEL. 776 KB a read is a finding, not a budget, and the share of
     // --- it that follows the store is not yet attributed to a line -- so a threshold here would
@@ -7976,7 +8002,7 @@ cached_last_sequence {wal_cached_bytes} B  -> the two disk reads cost {} B",
     // --- term that scales.
     assert!(
         (large_bytes as f64) < (small_bytes as f64) * 1.5,
-        "one stats read allocated {small_bytes} B over {small_blocks} pages and {large_bytes} B over \
+        "one stats read allocated {small_bytes} B over {small_blocks} blocks and {large_bytes} B over \
          {large_blocks} -- it is following the store again. `shard_stats` is what a node answers a \
          stats request with, so a term that scales is paid on every read: check whether a full-file \
          log scan or a per-bucket collect has come back onto the path."
@@ -7990,7 +8016,7 @@ cached_last_sequence {wal_cached_bytes} B  -> the two disk reads cost {} B",
         assert_eq!(
             *scans, 0,
             "a warm stats read ran {scans} full-file WAL scan(s) at corpus {rung}. That scan is \
-             99.3% of what this read used to allocate -- 771,062 of 776,311 bytes over a 320-page \
+             99.3% of what this read used to allocate -- 771,062 of 776,311 bytes over a 320-block \
              store -- and `shard_stats` is what a node answers a stats request with, so it is paid \
              again on every read. Use `stats_without_rescan`, which takes the sequence from the \
              cache the append path maintains and scans only on a miss."
@@ -8167,9 +8193,8 @@ fn the_published_amplification_ratios_are_the_ratio_they_name() {
     // unnoticed, because the slab-granular denominator cannot fall under rewrite.
     // `the_live_denominator_must_fall_when_a_key_is_overwritten` separates the two; this pins the
     // arithmetic against the right one so that arm is not the only thing holding it.
-    let index_live_bytes = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let index_live_bytes = engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
         let live = &shard.bucket_index.block_slab_live;
         assert!(
             live.is_ready(),
@@ -8177,7 +8202,7 @@ fn the_published_amplification_ratios_are_the_ratio_they_name() {
              construction and the identity below would be vacuous"
         );
         live.iter().map(|(_, tally)| tally.bytes).sum::<u64>()
-    };
+    });
     if index_live_bytes > 0 {
         let expected_live = store.bytes_written.saturating_mul(1_000_000) / index_live_bytes;
         assert_eq!(
@@ -8395,7 +8420,7 @@ fn the_amplification_set_in_the_published_format() {
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
 
-    // READ EVERY KEY BACK BEFORE MEASURING THE MEMORY SIDE. The page cache populates on READS,
+    // READ EVERY KEY BACK BEFORE MEASURING THE MEMORY SIDE. The block cache populates on READS,
     // not on writes, so a payload resident figure taken after a write-only workload is zero -- and
     // a zero numerator makes the quadrant vacuous rather than small. The symmetry assertion below
     // is what caught that: the first version of this arm reported 0 ppm for payload memory and
@@ -8433,11 +8458,10 @@ fn the_amplification_set_in_the_published_format() {
 
     // THE INDEX'S LOGICAL SIZE is its encoded image: that is what the log exists to reproduce, so
     // it is the denominator for both of the index's ratios.
-    let index_image = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let index_image = engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
         crate::engine::encode_index_bytes(shard).len() as u64
-    };
+    });
     // WHAT THE INDEX OCCUPIES ON DISK, by stat rather than by model: the image file plus the
     // index log that has accumulated since it was written. The log is not a copy of the image --
     // it is the delta ahead of it -- and it is real occupancy. Measured the same way the payload's
@@ -8473,11 +8497,10 @@ fn the_amplification_set_in_the_published_format() {
         let wal_bytes: u64 = files.iter().filter(|(r, _)| is_wal(r)).map(|(_, l)| *l).sum();
         (index_bytes, wal_bytes, files)
     };
-    let index_resident = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let index_resident = engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
         deep_heap_bytes(shard)
-    };
+    });
 
     println!();
     println!("  {KEYS} keys x {VALUE} B, one shard");
@@ -8485,7 +8508,7 @@ fn the_amplification_set_in_the_published_format() {
     println!("    physical written  {physical_written:>12} B");
     println!("    physical resident {physical_resident:>12} B");
     println!("    live              {live:>12} B");
-    println!("    payload resident  {payload_resident:>12} B   (the page cache)");
+    println!("    payload resident  {payload_resident:>12} B   (the block cache)");
     println!("    index image       {index_image:>12} B");
     println!("    index resident    {index_resident:>12} B");
     println!("    index log written {:>12} B", log.bytes_written);
@@ -8517,7 +8540,7 @@ fn the_amplification_set_in_the_published_format() {
     println!("    space_amplification_ppm (memory) {payload_space_memory:>9}  ({:.3}x)   cache resident / live", as_x(payload_space_memory));
     // AGAINST LOGICAL TOO, because the `live` denominator the format prescribes carries the same
     // compression conflation the logical-write ratio does: `live` is counted on disk AFTER
-    // compression and the cache holds pages UNCOMPRESSED, so the headline figure multiplies the
+    // compression and the cache holds blocks UNCOMPRESSED, so the headline figure multiplies the
     // cache's own overhead by the compression factor. Both are printed; the first is the format's.
     let payload_cache_over_logical = ppm(payload_resident, logical_written);
     println!(
@@ -8745,6 +8768,7 @@ fn what_persisting_the_event_and_index_series_costs_the_stored_index() {
                     related_node_hashes: Vec::new(),
                     compact_attrs: Vec::new(),
                     vector: Vec::new(),
+                    embedding_model_hash: 0,
                 }),
                 indexes: ContextExtractedEventIndexes {
                     scope_hash: 3_001,
@@ -8761,9 +8785,8 @@ fn what_persisting_the_event_and_index_series_costs_the_stored_index() {
         assert!(response.status.ok, "event {index}: {:?}", response.status);
     }
 
-    let (with_bytes, without_bytes, event_points, index_points, event_keys, index_keys) = {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard is loaded");
+    let (with_bytes, without_bytes, event_points, index_points, event_keys, index_keys) = engine.shards.with_state_mut(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
 
         let event_keys = shard.context_events().len();
         let index_keys = shard.context_indexes().len();
@@ -8779,12 +8802,21 @@ fn what_persisting_the_event_and_index_series_costs_the_stored_index() {
             .sum();
         assert!(
             event_points > 0 && index_points > 0,
-            "the fixture wrote {event_points} event points and {index_points} index points; a              zero on either side makes the difference below a measurement of nothing"
+            "the fixture wrote {event_points} event points and {index_points} index points; a zero on either side makes the difference below a measurement of nothing"
         );
 
         let with_bytes = crate::engine::encode_index_bytes(shard).len();
-        shard.objects.remove(&StoredModelKind::ContextEvent);
-        shard.objects.remove(&StoredModelKind::ContextIndex);
+        // THE REFS SPILL BEFORE THE TABLE GOES. Each object's refs live in its slot row, so
+        // removing the kind's table takes the only record of where that kind's blocks are with it
+        // -- and `serialize_block_index` then REFUSES the index rather than writing a block that
+        // names no object, which is how this arm first reported the fold. Spilling them into the
+        // lookup keeps every block nameable and moves no written byte, because the refs are not
+        // written from either home. The measurement below is unchanged: it is the difference the
+        // ROWS make to the stored image.
+        shard.bucket_index.spill_refs_to_lookup(StoredModelKind::ContextEvent);
+        shard.bucket_index.spill_refs_to_lookup(StoredModelKind::ContextIndex);
+        shard.bucket_index.objects.remove(&StoredModelKind::ContextEvent);
+        shard.bucket_index.objects.remove(&StoredModelKind::ContextIndex);
         let without_bytes = crate::engine::encode_index_bytes(shard).len();
         (
             with_bytes,
@@ -8794,7 +8826,7 @@ fn what_persisting_the_event_and_index_series_costs_the_stored_index() {
             event_keys,
             index_keys,
         )
-    };
+    });
 
     let added = with_bytes.saturating_sub(without_bytes);
     let points = (event_points + index_points).max(1);
@@ -8816,7 +8848,7 @@ fn what_persisting_the_event_and_index_series_costs_the_stored_index() {
     // change would have shipped silently.
     assert!(
         added > 0,
-        "the stored index is no larger with the two kinds than without ({with_bytes} against          {without_bytes}), so they are not being persisted and the durability this change claims          does not exist"
+        "the stored index is no larger with the two kinds than without ({with_bytes} against {without_bytes}), so they are not being persisted and the durability this change claims does not exist"
     );
 }
 
@@ -8964,7 +8996,7 @@ fn what_consolidating_five_holders_would_cost() {
 /// `what_consolidating_five_holders_would_cost` prices a union of five `Option` members -- 128
 /// bytes wide, crossover 75.7% -- and that is a design the tree does not use. `ObjectRecord` is a
 /// FIXED 24 bytes: a deadline word that is a value or a handle, an address word that is a value or
-/// a handle, a page size, sixteen flag bits and a model id. An absent attribute is a CLEARED BIT,
+/// a handle, a block size, sixteen flag bits and a model id. An absent attribute is a CLEARED BIT,
 /// not an empty slot, so a key holding one attribute pays the same 24 bytes as a key holding all of
 /// them -- the sparse arm stops growing with the number of members the design can represent.
 ///
@@ -9087,8 +9119,8 @@ fn what_consolidating_into_a_fixed_node_would_cost() {
 ///
 /// Two claims, because asking the first produced the second.
 ///
-/// ONE: `strings` CANNOT fold. `ObjectRecord` is 24 bytes -- an address word, a page size, sixteen
-/// flag bits, a model id -- and has no field for `ElementEntry::block_id`, the u16 naming which page
+/// ONE: `strings` CANNOT fold. `ObjectRecord` is 24 bytes -- an address word, a block size, sixteen
+/// flag bits, a model id -- and has no field for `ElementEntry::block_id`, the u16 naming which block
 /// of the object an entry is, nor for its generation. 8+8+4+2+1 is 23, padded to 24, so the single
 /// spare byte cannot take a u16, and widening the record would cost the property that makes one node
 /// per key affordable at all. Every entry this fixture writes carries both, so the fold would drop a
@@ -9096,7 +9128,7 @@ fn what_consolidating_into_a_fixed_node_would_cost() {
 ///
 /// TWO: `context_nodes` HAS NO PRODUCTION WRITER. Sixty-four nodes written through
 /// `Command::ContextUpsertNode` leave that map empty, because `write_context_node` frames a node as
-/// a HASH BLOCK -- its own comment says the block "lands in `shard.hashes` under
+/// a HASH BLOCK -- its own comment says the block "lands in `shard.bucket_index.hashes` under
 /// `CONTEXT_NODE_FIELD`" -- and the only `.insert` into `context_nodes` anywhere in the tree is
 /// inside `#[cfg(test)]`.
 ///
@@ -9163,50 +9195,51 @@ fn a_node_is_a_hash_field_and_strings_cannot_fold() {
         assert!(upsert.status.ok, "context node {i}: {:?}", upsert.status);
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
 
-    let string_entries: Vec<ElementEntry> = shard.strings().values().map(|slot| slot.address()).collect();
-    let with_block_id = string_entries.iter().filter(|e| e.block_id().is_some()).count();
-    let with_generation = string_entries.iter().filter(|e| e.generation().is_some()).count();
+        let string_entries: Vec<ElementEntry> = shard.strings().values().map(|slot| slot.address()).collect();
+        let with_block_id = string_entries.iter().filter(|e| e.block_id().is_some()).count();
+        let with_generation = string_entries.iter().filter(|e| e.generation().is_some()).count();
 
-    println!();
-    println!("  widths: ElementEntry {} B, ObjectRecord {} B -- the record has no field for a",
-        std::mem::size_of::<ElementEntry>(),
-        std::mem::size_of::<crate::engine::object_record::ObjectRecord>());
-    println!("  block id or a generation, and its one spare byte cannot take a u16.");
-    println!();
-    println!("  strings:       {:>4} entries, {with_block_id} with a block id, {with_generation} with a generation",
-        string_entries.len());
-    println!("  context_nodes: {:>4} entries after 64 upserts", shard.context_nodes().len());
-    println!("  hashes:        {:>4} keys -- where a node is actually filed", shard.hashes.len());
+        println!();
+        println!("  widths: ElementEntry {} B, ObjectRecord {} B -- the record has no field for a",
+            std::mem::size_of::<ElementEntry>(),
+            std::mem::size_of::<crate::engine::object_record::ObjectRecord>());
+        println!("  block id or a generation, and its one spare byte cannot take a u16.");
+        println!();
+        println!("  strings:       {:>4} entries, {with_block_id} with a block id, {with_generation} with a generation",
+            string_entries.len());
+        println!("  context_nodes: {:>4} entries after 64 upserts", shard.context_nodes().len());
+        println!("  hashes:        {:>4} keys -- where a node is actually filed", shard.bucket_index.hashes.len());
 
-    // CLAIM ONE. The fixture must have written strings, or the counts below are about nothing.
-    assert!(
-        !string_entries.is_empty(),
-        "no string entries landed, so the fold question is not being asked of anything"
-    );
-    assert_eq!(
-        with_block_id,
-        string_entries.len(),
-        "not every string entry carries a block id any more. The fold into a 24-byte record was \
-         refused BECAUSE they all do; if that has changed, re-derive whether the fold is lossless \
-         rather than assuming either answer."
-    );
+        // CLAIM ONE. The fixture must have written strings, or the counts below are about nothing.
+        assert!(
+            !string_entries.is_empty(),
+            "no string entries landed, so the fold question is not being asked of anything"
+        );
+        assert_eq!(
+            with_block_id,
+            string_entries.len(),
+            "not every string entry carries a block id any more. The fold into a 24-byte record was \
+             refused BECAUSE they all do; if that has changed, re-derive whether the fold is lossless \
+             rather than assuming either answer."
+        );
 
-    // CLAIM TWO. Driven: the upserts succeeded above, so an empty map here is where a node is
-    // filed, not whether one was written.
-    assert!(
-        shard.context_nodes().is_empty(),
-        "`context_nodes` gained {} entries from 64 upserts, so a node is no longer filed only as \
-         a hash field and the claim that this map has no production writer is now false",
-        shard.context_nodes().len()
-    );
-    assert!(
-        !shard.hashes.is_empty(),
-        "the hash map is empty after 64 node upserts, so the nodes went somewhere this test does \
-         not name -- and the emptiness of `context_nodes` above proves nothing until this holds"
-    );
+        // CLAIM TWO. Driven: the upserts succeeded above, so an empty map here is where a node is
+        // filed, not whether one was written.
+        assert!(
+            shard.context_nodes().is_empty(),
+            "`context_nodes` gained {} entries from 64 upserts, so a node is no longer filed only as \
+             a hash field and the claim that this map has no production writer is now false",
+            shard.context_nodes().len()
+        );
+        assert!(
+            !shard.bucket_index.hashes.is_empty(),
+            "the hash map is empty after 64 node upserts, so the nodes went somewhere this test does \
+             not name -- and the emptiness of `context_nodes` above proves nothing until this holds"
+        );
+    })
 }
 
 /// WHAT THE LAST MAP-COUNT STEP WOULD COST, PRICED BEFORE IT IS PAID.
@@ -9566,12 +9599,12 @@ fn what_merging_the_key_sharing_maps_would_cost_as_a_record() {
     // stops being more expensive, this arm is measuring something other than what it claims.
     // THE SAVING IS PER-KEY, which is what the doubling check established after being written
     // to show the opposite. The per-key figure must therefore be STABLE across key counts; if it
-    // drifts, the saving has a fixed component and must stop being quoted per key.
+    // drifts, the saving has a fixed element name and must stop being quoted per key.
     assert!(
         (x_delta_per_key - full_delta).abs() < full_delta.abs() * 0.25,
         "the full-overlap saving is quoted PER KEY, so it must hold across key counts -- \
          {full_delta} B/key at {KEYS} keys against {x_delta_per_key} B/key at {KEYS_DOUBLED}. \
-         If these diverge the saving has a fixed component, and a per-key figure overstates it \
+         If these diverge the saving has a fixed element name, and a per-key figure overstates it \
          at small key counts and understates it at large ones."
     );
     assert!(
@@ -9653,12 +9686,11 @@ fn the_live_denominator_must_fall_when_a_key_is_overwritten() {
         }
         let store = engine.block_store.stats();
         let slabs = engine.block_store.slab_summary();
-        let (index_live, ready) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let (index_live, ready) = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
             let live = &shard.bucket_index.block_slab_live;
             (live.iter().map(|(_, tally)| tally.bytes).sum::<u64>(), live.is_ready())
-        };
+        });
         assert!(ready, "round {round}: the per-slab live tally is not ready, so its column is 0 by \
                         construction and the comparison below is vacuous");
         let published = engine.shard_stats(1).expect("a loaded shard reports stats").storage.clone();
@@ -9776,16 +9808,17 @@ fn where_the_resident_index_bytes_go_on_both_routing_ranges() {
             });
             assert!(response.status.ok, "read {index}: {:?}", response.status);
         }
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        assert_eq!(keys, shard.strings().len(), "denominator: the string map must hold every key");
-        Weighed {
-            census: census_bytes(shard),
-            image: crate::engine::encode_index_bytes(shard).len() as u64,
-            resident: deep_heap_bytes(shard),
-            buckets: shard.bucket_index.bucket_map.len(),
-            keys,
-        }
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            assert_eq!(keys, shard.strings().len(), "denominator: the string map must hold every key");
+            Weighed {
+                census: census_bytes(shard),
+                image: crate::engine::encode_index_bytes(shard).len() as u64,
+                resident: deep_heap_bytes(shard),
+                buckets: shard.bucket_index.bucket_map.len(),
+                keys,
+            }
+        })
     };
 
     for (label, end, small_keys, large_keys) in [
@@ -9879,54 +9912,55 @@ fn what_the_per_key_maps_pay_for_table_slack() {
             });
             assert!(response.status.ok, "write {index}: {:?}", response.status);
         }
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
 
-        let strings = shard.strings();
-        let lookup = &shard.bucket_index.object_block_lookup;
-        println!();
-        println!("=== {keys} keys, shipped range ===");
-        println!(
-            "  ModelKey {} B, ObjectSlot {} B -> strings entry {} B",
-            std::mem::size_of::<crate::engine::state::ModelKey>(),
-            std::mem::size_of::<crate::engine::object_record::ObjectSlot>(),
-            std::mem::size_of::<crate::engine::state::ModelKey>()
-                + std::mem::size_of::<crate::engine::object_record::ObjectSlot>()
-        );
-        let entry_width = (std::mem::size_of::<crate::engine::state::ModelKey>()
-            + std::mem::size_of::<crate::engine::object_record::ObjectSlot>())
-            as u64;
-        let measured = deep_heap_bytes(strings);
-        let len = strings.len() as u64;
-        let capacity = strings.capacity() as u64;
-        println!(
-            "  strings            len {len:>6}  capacity {capacity:>6}  load {:>4.0}%   {measured:>9} B  = {:>6.1} B/key  ({:.2}x the {} B entry)",
-            100.0 * len as f64 / capacity as f64,
-            measured as f64 / len as f64,
-            measured as f64 / (len * entry_width) as f64,
-            entry_width
-        );
-        println!(
-            "    the entries' own width is {} B; {} B is table slack and control bytes = {:.1} B/key",
-            len * entry_width,
-            measured.saturating_sub(len * entry_width),
-            measured.saturating_sub(len * entry_width) as f64 / len as f64
-        );
-        println!(
-            "  object_block_lookup len {:>6}            {:>19} B  = {:>6.1} B/key",
-            lookup.len(),
-            deep_heap_bytes(lookup),
-            deep_heap_bytes(lookup) as f64 / len as f64
-        );
-        println!(
-            "  dirty_objects       len {:>6}            {:>19} B  = {:>6.1} B/key",
-            shard.dirty_objects.len(),
-            deep_heap_bytes(&shard.dirty_objects),
-            deep_heap_bytes(&shard.dirty_objects) as f64 / len as f64
-        );
+            let strings = shard.strings();
+            let lookup = &shard.bucket_index.object_block_lookup;
+            println!();
+            println!("=== {keys} keys, shipped range ===");
+            println!(
+                "  ModelKey {} B, ObjectSlot {} B -> strings entry {} B",
+                std::mem::size_of::<crate::engine::state::ModelKey>(),
+                std::mem::size_of::<crate::engine::object_record::ObjectSlot>(),
+                std::mem::size_of::<crate::engine::state::ModelKey>()
+                    + std::mem::size_of::<crate::engine::object_record::ObjectSlot>()
+            );
+            let entry_width = (std::mem::size_of::<crate::engine::state::ModelKey>()
+                + std::mem::size_of::<crate::engine::object_record::ObjectSlot>())
+                as u64;
+            let measured = deep_heap_bytes(strings);
+            let len = strings.len() as u64;
+            let capacity = strings.capacity() as u64;
+            println!(
+                "  strings            len {len:>6}  capacity {capacity:>6}  load {:>4.0}%   {measured:>9} B  = {:>6.1} B/key  ({:.2}x the {} B entry)",
+                100.0 * len as f64 / capacity as f64,
+                measured as f64 / len as f64,
+                measured as f64 / (len * entry_width) as f64,
+                entry_width
+            );
+            println!(
+                "    the entries' own width is {} B; {} B is table slack and control bytes = {:.1} B/key",
+                len * entry_width,
+                measured.saturating_sub(len * entry_width),
+                measured.saturating_sub(len * entry_width) as f64 / len as f64
+            );
+            println!(
+                "  object_block_lookup len {:>6}            {:>19} B  = {:>6.1} B/key",
+                lookup.len(),
+                deep_heap_bytes(lookup),
+                deep_heap_bytes(lookup) as f64 / len as f64
+            );
+            println!(
+                "  dirty_objects       len {:>6}            {:>19} B  = {:>6.1} B/key",
+                shard.dirty_objects.len(),
+                deep_heap_bytes(&shard.dirty_objects),
+                deep_heap_bytes(&shard.dirty_objects) as f64 / len as f64
+            );
 
-        assert_eq!(keys as u64, len, "denominator: the string map must hold every key");
-        assert!(capacity >= len, "a table cannot hold more than it has room for");
+            assert_eq!(keys as u64, len, "denominator: the string map must hold every key");
+            assert!(capacity >= len, "a table cannot hold more than it has room for");
+        });
     }
     println!();
 }
@@ -9982,25 +10016,26 @@ fn the_per_key_index_figure_is_a_sawtooth() {
             });
             assert!(response.status.ok, "write {index}: {:?}", response.status);
         }
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let strings = shard.strings();
-        assert_eq!(keys, strings.len(), "denominator: the string map must hold every key");
-        let capacity = strings.capacity();
-        let string_bytes = deep_heap_bytes(strings);
-        let resident = deep_heap_bytes(shard);
-        let per_key = string_bytes as f64 / keys as f64;
-        println!(
-            "    {:>6} {:>9} {:>5.0}% {:>11} {:>9.1} {:>11} {:>9.1}",
-            keys,
-            capacity,
-            100.0 * keys as f64 / capacity as f64,
-            string_bytes,
-            per_key,
-            resident,
-            resident as f64 / keys as f64
-        );
-        teeth.push((keys, per_key, resident as f64 / keys as f64));
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            let strings = shard.strings();
+            assert_eq!(keys, strings.len(), "denominator: the string map must hold every key");
+            let capacity = strings.capacity();
+            let string_bytes = deep_heap_bytes(strings);
+            let resident = deep_heap_bytes(shard);
+            let per_key = string_bytes as f64 / keys as f64;
+            println!(
+                "    {:>6} {:>9} {:>5.0}% {:>11} {:>9.1} {:>11} {:>9.1}",
+                keys,
+                capacity,
+                100.0 * keys as f64 / capacity as f64,
+                string_bytes,
+                per_key,
+                resident,
+                resident as f64 / keys as f64
+            );
+            teeth.push((keys, per_key, resident as f64 / keys as f64));
+        });
     }
     println!();
 
@@ -10109,25 +10144,23 @@ fn what_a_dump_round_takes_out_of_the_resident_index() {
         assert!(response.status.ok, "read {index}: {:?}", response.status);
     }
 
-    let (before, before_image, before_resident, dirty_before) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let (before, before_image, before_resident, dirty_before) = engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
         (
             census_bytes(shard),
             crate::engine::encode_index_bytes(shard).len() as u64,
             deep_heap_bytes(shard),
             shard.dirty_objects.len(),
         )
-    };
+    });
     assert!(dirty_before > 0, "the fixture left nothing dirty, so a dump recovers nothing and this arm cannot say what is transient");
 
     // THE PRODUCTION LIFECYCLE, every bucket selected, so the dirty flags are cleared the way a
     // deployment clears them.
-    let candidates: Vec<u32> = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let candidates: Vec<u32> = engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
         shard.bucket_index.bucket_map.keys().copied().collect()
-    };
+    });
     assert!(!candidates.is_empty(), "the fixture produced no bucket to dump");
     let lifecycle = engine.apply_storage_lifecycle(crate::engine::reports::StorageLifecycleRequest {
         shard_id: 1,
@@ -10137,16 +10170,15 @@ fn what_a_dump_round_takes_out_of_the_resident_index() {
     });
     std::hint::black_box(&lifecycle);
 
-    let (after, after_image, after_resident, dirty_after) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let (after, after_image, after_resident, dirty_after) = engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
         (
             census_bytes(shard),
             crate::engine::encode_index_bytes(shard).len() as u64,
             deep_heap_bytes(shard),
             shard.dirty_objects.len(),
         )
-    };
+    });
 
     println!();
     println!("  {KEYS} keys x {VALUE} B, shipped range, ACROSS ONE FULL DUMP ROUND");
@@ -10260,11 +10292,10 @@ fn the_amplification_set_at_two_arms_four_times_apart() {
         }
         // THE DUMP, through the production lifecycle, so the dirty index is drained the way a
         // deployment drains it rather than by emptying a field.
-        let candidates: Vec<u32> = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let candidates: Vec<u32> = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
             shard.bucket_index.bucket_map.keys().copied().collect()
-        };
+        });
         assert!(!candidates.is_empty(), "{keys} keys produced no bucket to dump");
         let lifecycle =
             engine.apply_storage_lifecycle(crate::engine::reports::StorageLifecycleRequest {
@@ -10275,24 +10306,25 @@ fn the_amplification_set_at_two_arms_four_times_apart() {
             });
         std::hint::black_box(&lifecycle);
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        assert_eq!(keys, shard.strings().len(), "denominator: the map must hold every key");
-        assert_eq!(
-            0,
-            shard.dirty_objects.len(),
-            "{keys} keys: the dump left the shard dirty, so this is not the steady state"
-        );
-        let (arc_bytes, _) = arc_payload_bytes(&shard.bucket_index);
-        Arm {
-            keys,
-            census: census_bytes(shard),
-            image: crate::engine::encode_index_bytes(shard).len() as u64,
-            clone_resident: deep_heap_bytes(shard),
-            arc_bytes,
-            buckets: shard.bucket_index.bucket_map.len(),
-            capacity: shard.strings().capacity(),
-        }
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            assert_eq!(keys, shard.strings().len(), "denominator: the map must hold every key");
+            assert_eq!(
+                0,
+                shard.dirty_objects.len(),
+                "{keys} keys: the dump left the shard dirty, so this is not the steady state"
+            );
+            let (arc_bytes, _) = arc_payload_bytes(&shard.bucket_index);
+            Arm {
+                keys,
+                census: census_bytes(shard),
+                image: crate::engine::encode_index_bytes(shard).len() as u64,
+                clone_resident: deep_heap_bytes(shard),
+                arc_bytes,
+                buckets: shard.bucket_index.bucket_map.len(),
+                capacity: shard.strings().capacity(),
+            }
+        })
     };
 
     let one = weigh(ONE_X);
@@ -10511,21 +10543,23 @@ fn what_a_release_does_to_the_published_amplification_ratio() {
     probe_seed(&engine, STRINGS, 40, 1_000, 0);
 
     let weigh = |engine: &TemporalEngine| -> State {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let (arc_bytes, _) = arc_payload_bytes(&shard.bucket_index);
-        State {
-            bucket_map: deep_heap_bytes(&shard.bucket_index.bucket_map),
-            lookup: deep_heap_bytes(&shard.bucket_index.object_block_lookup),
-            dirty: deep_heap_bytes(&shard.dirty_objects),
-            clone_resident: deep_heap_bytes(shard),
-            arc_bytes,
-            image: crate::engine::encode_index_bytes(shard).len() as u64,
-            resident_reading: engine.bucket_index_resident_bytes(1),
-            keys: shard.strings().len() + shard.features().len(),
-            buckets: shard.bucket_index.bucket_map.len(),
-            pages: shard.bucket_index.bucket_map.values().map(|b| b.block_index.len()).sum(),
-        }
+        let resident_reading = engine.bucket_index_resident_bytes(1);
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            let (arc_bytes, _) = arc_payload_bytes(&shard.bucket_index);
+            State {
+                bucket_map: deep_heap_bytes(&shard.bucket_index.bucket_map),
+                lookup: deep_heap_bytes(&shard.bucket_index.object_block_lookup),
+                dirty: deep_heap_bytes(&shard.dirty_objects),
+                clone_resident: deep_heap_bytes(shard),
+                arc_bytes,
+                image: crate::engine::encode_index_bytes(shard).len() as u64,
+                resident_reading,
+                keys: shard.strings().len() + shard.features().len(),
+                buckets: shard.bucket_index.bucket_map.len(),
+                pages: shard.bucket_index.bucket_map.values().map(|b| b.block_index.len()).sum(),
+            }
+        })
     };
 
     // Read every seeded string key, and return how many answered with bytes.
@@ -10554,7 +10588,7 @@ fn what_a_release_does_to_the_published_amplification_ratio() {
          plus its series keys -- the corpus is not the one these figures report",
         seeded.keys
     );
-    assert!(seeded.pages > 0, "denominator: no pages means there are no block lists to release");
+    assert!(seeded.pages > 0, "denominator: no blocks means there are no block lists to release");
     assert!(
         seeded.buckets > 0 && seeded.buckets <= (SHIPPED_END as usize + 1),
         "denominator: {} buckets is not a 0..{SHIPPED_END} population",
@@ -10606,7 +10640,7 @@ fn what_a_release_does_to_the_published_amplification_ratio() {
     }
     println!(
         "  {:<26} {:>11} {:>11} {:>11}",
-        "buckets / pages",
+        "buckets / blocks",
         format!("{}/{}", seeded.buckets, seeded.pages),
         format!("{}/{}", released.buckets, released.pages),
         format!("{}/{}", swept.buckets, swept.pages)
@@ -10667,7 +10701,7 @@ fn what_a_release_does_to_the_published_amplification_ratio() {
     assert_eq!(
         STRINGS, answered,
         "{answered} of {STRINGS} keys answered after the release. Releasing is only free if the \
-         node stays routable and the next read loads its pages back, so a shortfall is data loss \
+         node stays routable and the next read loads its blocks back, so a shortfall is data loss \
          wearing a reclaim figure -- and it would invalidate the swept column, which assumes the \
          sweep touched every key."
     );
@@ -10681,7 +10715,7 @@ fn what_a_release_does_to_the_published_amplification_ratio() {
     );
     assert!(
         swept.true_resident() >= released.true_resident(),
-        "the resident numerator FELL across a read sweep ({} -> {}). Reads load pages back, so the \
+        "the resident numerator FELL across a read sweep ({} -> {}). Reads load blocks back, so the \
          swept shard cannot be smaller than the released one -- something else released during the \
          sweep and the put-back column is attributing it to reads.",
         released.true_resident(),
@@ -10729,9 +10763,9 @@ fn what_a_release_does_to_the_published_amplification_ratio() {
 /// # AND IT IS NOT THE REFUSED CHANGE EITHER
 ///
 /// `ObjectBlockLookup`'s doc refuses two things on three pinned grounds
-/// (`an_integer_addressed_lookup_serves_another_objects_refs`): addressing page->object identity by
+/// (`an_integer_addressed_lookup_serves_another_objects_refs`): addressing block->object identity by
 /// a `u64` rather than the object key, and dropping that identity -- which would write an index
-/// whose pages name no object, because `impl Serialize for CoreIndex` composes each page's written
+/// whose blocks name no object, because `impl Serialize for CoreIndex` composes each block's written
 /// key from this map in every build.
 ///
 /// **Relocating the identity into the slot is neither.** It stays keyed by the object key, and the
@@ -10927,8 +10961,8 @@ fn what_folding_the_block_refs_into_the_slot_would_save() {
 /// bucket exists, so it contributes **nothing** to a per-key slope however large it is in absolute
 /// terms. The same is true of `deleted_object_index`, also per bucket.
 ///
-/// So the slope has to live in the terms whose unit grows with the corpus -- the page list, the
-/// single-page box, the multi-object arm -- and those are **payload**, not container. If that is
+/// So the slope has to live in the terms whose unit grows with the corpus -- the block list, the
+/// single-block box, the multi-object arm -- and those are **payload**, not container. If that is
 /// what this measures, then `bucket_map` is not a container-overhead row at all, and the 40.7 B/key
 /// still needed for a 4.0x target cannot be taken from here by tidying a container.
 ///
@@ -10944,7 +10978,7 @@ fn what_folding_the_block_refs_into_the_slot_would_save() {
 ///
 /// # A TERM THIS PROBE CANNOT SEE, NAMED SO THE TOTAL IS NOT READ AS COMPLETE
 ///
-/// A `Vec` clones to its LENGTH, so the page lists' RESERVED capacity is invisible here. The
+/// A `Vec` clones to its LENGTH, so the block lists' RESERVED capacity is invisible here. The
 /// production resident-byte model charges those lists at `capacity * size_of::<(u64, BlockIndex)>()`,
 /// so the number an eviction gate reads and the number this reports are different quantities
 /// whenever a list is not exactly full. `list_capacity` is printed beside the measured bytes for
@@ -10987,11 +11021,10 @@ fn which_term_carries_the_bucket_map_slope() {
         // RELEASES. That emptied the block index outright -- `blocks` read 0, every block term
         // read 0, and the whole slope came back 24.1 B/key against the 55.2 it was meant to
         // decompose. It measured the RELEASED state while claiming to measure the steady one.
-        let candidates: Vec<u32> = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let candidates: Vec<u32> = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
             shard.bucket_index.bucket_map.keys().copied().collect()
-        };
+        });
         assert!(!candidates.is_empty(), "{keys} keys produced no bucket to dump");
         let lifecycle =
             engine.apply_storage_lifecycle(crate::engine::reports::StorageLifecycleRequest {
@@ -11001,21 +11034,22 @@ fn which_term_carries_the_bucket_map_slope() {
                 ..Default::default()
             });
         std::hint::black_box(&lifecycle);
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        assert_eq!(
-            keys,
-            shard.strings().len(),
-            "denominator: the shard holds {} keys, not the {keys} seeded",
-            shard.strings().len()
-        );
-        assert_eq!(
-            0,
-            shard.dirty_objects.len(),
-            "the dump left the shard dirty, so this is not the steady state the other arms read"
-        );
-        let whole = deep_heap_bytes(&shard.bucket_index.bucket_map);
-        (decompose_bucket_map(&shard.bucket_index.bucket_map), whole)
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            assert_eq!(
+                keys,
+                shard.strings().len(),
+                "denominator: the shard holds {} keys, not the {keys} seeded",
+                shard.strings().len()
+            );
+            assert_eq!(
+                0,
+                shard.dirty_objects.len(),
+                "the dump left the shard dirty, so this is not the steady state the other arms read"
+            );
+            let whole = deep_heap_bytes(&shard.bucket_index.bucket_map);
+            (decompose_bucket_map(&shard.bucket_index.bucket_map), whole)
+        })
     };
 
     let (one, whole1) = weigh(ONE_X);
@@ -11073,7 +11107,7 @@ fn which_term_carries_the_bucket_map_slope() {
     println!();
     println!("  whole bucket_map            {whole1:>10} {whole4:>10} {:>10.1}", whole_slope);
     println!("  terms in PER-BUCKET units (saturating)            {saturating_slope:>8.1} B/key");
-    println!("  terms in PER-PAGE / PER-OBJECT units (growing)    {per_key_slope:>8.1} B/key");
+    println!("  terms in PER-BLOCK / PER-OBJECT units (growing)    {per_key_slope:>8.1} B/key");
     let residual = whole_slope - (saturating_slope + per_key_slope);
     println!("  residual, whole minus the named terms             {residual:>8.1} B/key");
     println!();
@@ -11308,109 +11342,1655 @@ fn what_boxing_the_wide_arm_would_save() {
     );
 }
 
-/// WHAT AN ARENA FOR THE KEY CHARACTERS WOULD SAVE, AND WHAT IT CANNOT.
+/// WHAT AN ARENA FOR THE KEY CHARACTERS WOULD SAVE, CHARGED HONESTLY.
 ///
-/// # THE ROW
+/// # THE ROW, AND WHICH OF TWO THINGS IT IS
 ///
-/// `Arc<str>` key characters are **32.0 B/key** marginal at the steady state -- the fourth-largest
-/// row, and the only one not held in a map. `arc_str_bytes` charges
-/// `((16 + len + 7) / 8) * 8`: sixteen bytes of strong and weak count, the characters, rounded to
-/// pointer alignment. A twelve-character key therefore costs **32** to hold **12**.
+/// The `Arc<str>` key characters are **32.0 B/key** marginal at the steady state of
+/// `the_amplification_set_at_two_arms_four_times_apart` -- the fourth-largest row of the resident
+/// index and the only one not held inside a map. That row is **the allocation and nothing else**:
+/// `arc_str_bytes` charges `((16 + len + 7) / 8) * 8`, sixteen bytes of strong and weak count plus
+/// the characters, rounded to pointer alignment. The amplification arm writes `amp-{index:06}`, so
+/// `len` is 10 and the row is `((16 + 10 + 7) / 8) * 8 = 32` bytes to hold ten.
 ///
-/// The characters have to exist somewhere. **The refcount header does not.** One arena holding every
-/// key's bytes, addressed by offset and length, pays the bytes plus a span and no header at all.
-/// This measures both at two corpus sizes and charges the span table against the saving, because a
-/// span per key is the cost the arena adds and leaving it out would overstate the win.
+/// The 16-byte **fat pointer** each holder keeps in its slot is a DIFFERENT row. It lives inside
+/// `strings` (46.9 B/key) and inside `object_block_lookup` (78.4). Emptying the allocation moves
+/// this row; narrowing the handle moves those. Keeping the two apart is most of what this arm is
+/// for, because the figure it replaced did not.
 ///
-/// # WHAT IT CANNOT DO, STATED SO THE FIGURE IS READ AS A CEILING
+/// # WHY THE FIGURE THIS ARM REPLACED OVERSTATED THE SAVING
 ///
-///   * **It needs a raw-entry table and this crate has none.** An 8-byte span cannot hash or
-///     compare without the arena, and std's `HashMap` has no stable raw-entry API; hashbrown is not
-///     a direct dependency. So this is a dependency decision, not a layout change.
-///   * **Reclamation.** An `Arc` refcount frees a key's characters on removal for nothing. An arena
-///     needs compaction to do the same, and a shard that churns keys would fragment it.
-///   * **Sharing already works.** `which_resident_maps_hold_their_own_key_characters` asserts
-///     `strings` shares every key allocation with the bucket index via
-///     `ShardState::adopt_strings_key`, so the header is paid **once per key**, not once per holder.
-///     There is no duplicate left for an arena to collapse -- only the header.
+/// It reported **25.1 B/key** from two arms that each held their keys in a `Vec`: one of
+/// `Arc<str>` at 16 bytes a slot, against one of spans at 8. So a `16 -> 8` HANDLE narrowing sat
+/// inside a figure labelled as the payload row -- one holder's worth of a saving that belongs to
+/// the map rows -- while the arena's `Vec` grew geometrically underneath it, so realloc churn was
+/// netted off the other way. The number was neither of the two figures a reader needs.
+///
+/// This arm charges both sides at the same boundary -- the key payload PLUS one handle slot per
+/// holder -- with every container reserved to its exact length so no figure is a growth artefact,
+/// at the two phase-matched corpus sizes the published figure uses, asserting that each term
+/// AGREES across the 4.0x so that nothing constant is wearing a per-key label.
+///
+/// # THE ARENA'S OWN CAPACITY RUNS THE OTHER WAY, SO IT IS MEASURED TWICE
+///
+/// A buffer reserved to the exact total is the arena's floor. A buffer that GREW -- which is what
+/// a shard filling one does -- holds up to twice its length and charges that capacity as resident.
+/// Both are printed and the saving is taken from the grown one, so the arena is not flattered.
+/// The two corpus sizes stay comparable on the grown arm because they are exactly 4.0x apart and
+/// four is a power of two, so a doubling growth policy lands at the same capacity-over-length
+/// ratio on both.
+///
+/// # AND ONLY HALF OF THE SLOT SAVING IS BEHIND THE SAME GATE AS THE OTHER HALF
+///
+/// Both figures need a raw-entry table, because neither an eight-byte span nor a one-word handle
+/// can `Borrow<str>` (`the_span_keyed_table_the_arena_lever_needs_is_not_a_dependency`). But the
+/// two holders are different containers, and the table only exists for one of them:
+///
+///   * `strings` is a `HashMap`, so `hashbrown::HashTable` is the right shape for its 8 bytes.
+///   * `object_block_lookup` is a `BTreeMap`, which has NO raw-entry API and NO comparator hook
+///     at all. A span-keyed `BTreeMap` would order by arena offset -- insertion order -- and
+///     there is nowhere to hand it the arena so it could order by characters instead. Its 8
+///     bytes need the container changed as well, which this arm does not price.
+///
+/// WHAT IS NOT ESTABLISHED, so it is not quoted as cleared: whether that iteration order is
+/// load-bearing. `BlockKeysByPosition::from_lookup` -- the written-key inversion that refuses an
+/// integer address on ground 2 -- turns out to be order-INSENSITIVE: it builds two `HashMap`s,
+/// keyed by `(routing_bucket, block_ref_key)` and by handle, so each identity lands in one slot
+/// whatever order it is reached in. The other readers were not swept, so that half stays
+/// UNPRICED rather than available.
+///
+/// # THE ARENA'S THREE GROUNDS ARE NOT THE INTEGER ADDRESS'S THREE GROUNDS
+///
+/// `ObjectBlockLookup`'s note refuses a `u64` address on three grounds. A span is not a derived
+/// integer, and two of them miss it: the key is still THERE, reachable through the arena, so the
+/// written-key inversion is intact (ground 2), and an exact address cannot collide the way a
+/// 56-bit-mergeable FNV state can (ground 3). Ground 1, the widths, favours the span. So the
+/// arena is gated on the table and on reclamation, NOT on that refusal -- which is why it is
+/// priced here rather than treated as already settled.
 ///
 /// rust-internal: measures this crate's own structures, no product behaviour
 ///
 ///   cargo test --features alloc-probe -p temporalstore-rust --lib what_an_arena_for_the_key_characters_would_save -- --ignored --nocapture --test-threads=1
 #[test]
 #[cfg(feature = "alloc-probe")]
-#[ignore = "allocates two key corpora twice over under the counting allocator; run by name"]
+#[ignore = "allocates two key corpora several times over under the counting allocator; run by name"]
 fn what_an_arena_for_the_key_characters_would_save() {
     use std::sync::Arc;
 
     const ONE_X: usize = 1_792;
     const FOUR_X: usize = 7_168;
+    /// How many resident structures hold ONE key allocation at the steady state: `strings` and
+    /// `object_block_lookup`. Asserted on the real index by
+    /// `every_resident_key_allocation_has_exactly_the_holders_the_header_is_priced_for`, not
+    /// assumed here.
+    const HOLDERS: usize = 2;
 
-    // The key shape the steady-state arms use, so the 32.0 B/key row is the subject.
-    let key = |i: usize| format!("own-{i:08}");
-
-    let weigh_arcs = |n: usize| -> u64 {
-        let probe = Probe::start();
-        let held: Vec<Arc<str>> = (0..n).map(|i| Arc::from(key(i).as_str())).collect();
-        let bytes = probe.stop().alloc_bytes;
-        std::hint::black_box(&held);
-        bytes
-    };
-    let weigh_arena = |n: usize| -> u64 {
-        let probe = Probe::start();
-        let mut arena: Vec<u8> = Vec::new();
-        let mut spans: Vec<(u32, u16)> = Vec::new();
-        for i in 0..n {
-            let k = key(i);
-            let at = arena.len() as u32;
-            arena.extend_from_slice(k.as_bytes());
-            spans.push((at, k.len() as u16));
-        }
-        let bytes = probe.stop().alloc_bytes;
-        std::hint::black_box((&arena, &spans));
-        bytes
-    };
-
-    let arcs1 = weigh_arcs(ONE_X);
-    let arcs4 = weigh_arcs(FOUR_X);
-    let arena1 = weigh_arena(ONE_X);
-    let arena4 = weigh_arena(FOUR_X);
-    let span = (FOUR_X - ONE_X) as f64;
-
-    let klen = key(0).len();
-    println!();
-    println!("  key length {klen}, so arc_str_bytes charges (({} + {klen} + 7) / 8) * 8 = {}", 16, ((16 + klen + 7) / 8) * 8);
-    println!();
-    println!("  {:<34} {:>11} {:>11} {:>10}", "", "1x (1,792)", "4x (7,168)", "slope B/k");
-    for (name, a, b) in [
-        ("one Arc<str> per key (ships)", arcs1, arcs4),
-        ("one arena plus a span per key", arena1, arena4),
-    ] {
-        println!("  {name:<34} {a:>11} {b:>11} {:>10.1}", (b as i64 - a as i64) as f64 / span);
+    /// An offset into the arena and a length. The whole point of the lever: no header, and eight
+    /// bytes where the fat pointer is sixteen.
+    #[derive(Clone, Copy)]
+    struct Span {
+        at: u32,
+        len: u16,
     }
-    let arcs_slope = (arcs4 - arcs1) as f64 / span;
-    let arena_slope = (arena4 as i64 - arena1 as i64) as f64 / span;
-    let per_key_1x = (arcs1 as f64 - arena1 as f64) / ONE_X as f64;
-    let per_key_4x = (arcs4 as f64 - arena4 as f64) / FOUR_X as f64;
+
+    const _: () = assert!(std::mem::size_of::<Span>() == 8);
+    const _: () = assert!(std::mem::size_of::<Arc<str>>() == 16);
+
+    // The amplification arm's own key shape, so the subject is the 32.0 B/key row and not some
+    // other length. The arm this replaces used a twelve-character key, which rounds to the same
+    // 32 and so reported the same row by luck rather than by construction.
+    let corpus = |n: usize| -> Vec<String> { (0..n).map(|i| format!("amp-{i:06}")).collect() };
+
+    /// One term of the comparison, per key, at one corpus size.
+    struct Term {
+        /// Resident bytes the published model charges.
+        model: f64,
+        /// What the allocator was ASKED for. Equal to the resident figure in every arm below,
+        /// because each reserves its container and so reallocates nothing.
+        request: f64,
+        /// What the allocator SET ASIDE for that request, read back from it.
+        chunk: f64,
+    }
+
+    struct Measured {
+        key_len: usize,
+        /// One `Arc<str>` per key: the 32.0 row.
+        arc_payload: Term,
+        /// One holder's slot table of `Arc<str>`.
+        arc_slots: Term,
+        /// The arena buffer, reserved to the exact total.
+        arena_reserved: Term,
+        /// The arena buffer, grown geometrically -- resident capacity, not request.
+        arena_grown_capacity: f64,
+        /// One holder's slot table of spans.
+        span_slots: Term,
+    }
+
+    let measure = |keys: usize| -> Measured {
+        let keys_text = corpus(keys);
+        let key_len = keys_text[0].len();
+        assert!(
+            keys_text.iter().all(|k| k.len() == key_len),
+            "the key shape must be one fixed length or the per-key payload is an average"
+        );
+        let total: usize = keys_text.iter().map(|k| k.len()).sum();
+        let n = keys as f64;
+
+        // --- THE PAYLOAD. The slot table is reserved OUTSIDE the probe, so this measures the
+        // --- allocations and nothing else.
+        let mut owned: Vec<Arc<str>> = Vec::with_capacity(keys);
+        let probe = Probe::start();
+        for text in &keys_text {
+            owned.push(Arc::<str>::from(text.as_str()));
+        }
+        let payload = probe.stop();
+        let mut model_payload = 0u64;
+        let mut seen: HashSet<usize> = HashSet::new();
+        for arc in &owned {
+            model_payload += arc_str_bytes(&mut seen, arc);
+        }
+        assert_eq!(
+            keys,
+            seen.len(),
+            "{keys} keys produced {} distinct allocations, so the corpus is sharing and the \
+             payload per key is not what this measures",
+            seen.len()
+        );
+
+        // --- ONE HOLDER'S SLOT TABLE OF FAT POINTERS. Reserved inside the probe, so the figure is
+        // --- the buffer and not a growth curve.
+        let probe = Probe::start();
+        let mut arc_slots: Vec<Arc<str>> = Vec::with_capacity(keys);
+        for arc in &owned {
+            arc_slots.push(Arc::clone(arc));
+        }
+        let arc_slot_counts = probe.stop();
+        assert_eq!(
+            1, arc_slot_counts.allocs,
+            "the slot table took {} allocations for {keys} keys, so its {} bytes are a growth \
+             curve rather than its resident width",
+            arc_slot_counts.allocs, arc_slot_counts.alloc_bytes
+        );
+
+        // --- THE ARENA, RESERVED EXACTLY. Its floor.
+        let probe = Probe::start();
+        let mut arena: Vec<u8> = Vec::with_capacity(total);
+        for text in &keys_text {
+            arena.extend_from_slice(text.as_bytes());
+        }
+        let arena_counts = probe.stop();
+        assert_eq!(
+            1, arena_counts.allocs,
+            "the reserved arena took {} allocations, so it is not the floor this arm prints",
+            arena_counts.allocs
+        );
+        assert_eq!(total, arena.capacity(), "a reserved arena must hold exactly what it was given");
+
+        // --- THE ARENA, GROWN. What a shard filling one actually holds, capacity and all.
+        let mut grown: Vec<u8> = Vec::new();
+        let mut spans: Vec<Span> = Vec::with_capacity(keys);
+        for text in &keys_text {
+            let at = grown.len() as u32;
+            grown.extend_from_slice(text.as_bytes());
+            spans.push(Span { at, len: text.len() as u16 });
+        }
+        let grown_capacity = grown.capacity() as f64;
+        assert!(grown.capacity() >= total, "a grown arena cannot hold less than it was given");
+
+        // --- ONE HOLDER'S SLOT TABLE OF SPANS.
+        let probe = Probe::start();
+        let mut span_slots: Vec<Span> = Vec::with_capacity(keys);
+        span_slots.extend_from_slice(&spans);
+        let span_slot_counts = probe.stop();
+        assert_eq!(
+            1, span_slot_counts.allocs,
+            "the span table took {} allocations for {keys} keys, so its {} bytes are a growth \
+             curve rather than its resident width",
+            span_slot_counts.allocs, span_slot_counts.alloc_bytes
+        );
+
+        std::hint::black_box((&owned, &arc_slots, &arena, &grown, &spans, &span_slots));
+
+        Measured {
+            key_len,
+            arc_payload: Term {
+                model: model_payload as f64 / n,
+                request: payload.alloc_bytes as f64 / n,
+                chunk: payload.chunk_bytes as f64 / n,
+            },
+            arc_slots: Term {
+                model: std::mem::size_of::<Arc<str>>() as f64,
+                request: arc_slot_counts.alloc_bytes as f64 / n,
+                chunk: arc_slot_counts.chunk_bytes as f64 / n,
+            },
+            arena_reserved: Term {
+                model: total as f64 / n,
+                request: arena_counts.alloc_bytes as f64 / n,
+                chunk: arena_counts.chunk_bytes as f64 / n,
+            },
+            arena_grown_capacity: grown_capacity / n,
+            span_slots: Term {
+                model: std::mem::size_of::<Span>() as f64,
+                request: span_slot_counts.alloc_bytes as f64 / n,
+                chunk: span_slot_counts.chunk_bytes as f64 / n,
+            },
+        }
+    };
+
+    let one = measure(ONE_X);
+    let four = measure(FOUR_X);
+    assert_eq!(4 * ONE_X, FOUR_X, "the arms must be exactly 4.0x apart");
+    assert_eq!(one.key_len, four.key_len, "both arms must hold the same key shape");
+
+    println!();
+    println!("  THE KEY-CHARACTER ROW, AND WHAT AN ARENA WOULD AND WOULD NOT TAKE OUT OF IT");
+    println!(
+        "  (key shape amp-{{index:06}}, {} characters; {HOLDERS} holders per key allocation)",
+        one.key_len
+    );
     println!();
     println!(
-        "  THE ARENA SAVES {:.1} B/key at 1x, {:.1} at 4x, {:.1} MARGINAL",
-        per_key_1x,
-        per_key_4x,
-        arcs_slope - arena_slope
+        "    {:<42} {:>9} {:>9} {:>9} {:>9}",
+        "term, B/key", "model 1x", "model 4x", "request", "chunk"
     );
-    println!("  (a CEILING: it needs a raw-entry table this crate does not depend on, and arena compaction)");
+    for (name, a, b) in [
+        ("Arc<str> allocation (THE 32.0 ROW)", &one.arc_payload, &four.arc_payload),
+        ("one holder's Arc<str> slot", &one.arc_slots, &four.arc_slots),
+        ("arena buffer, reserved exactly", &one.arena_reserved, &four.arena_reserved),
+        ("one holder's span slot", &one.span_slots, &four.span_slots),
+    ] {
+        println!(
+            "    {name:<42} {:>9.1} {:>9.1} {:>9.1} {:>9.1}",
+            a.model, b.model, a.request, a.chunk
+        );
+    }
+    println!(
+        "    {:<42} {:>9.1} {:>9.1}",
+        "arena buffer, grown (resident capacity)",
+        one.arena_grown_capacity,
+        four.arena_grown_capacity
+    );
     println!();
 
+    // --- EVERY TERM MUST AGREE ACROSS THE 4.0x, or it is a constant divided by keys.
+    for (name, a, b) in [
+        ("Arc<str> allocation", one.arc_payload.model, four.arc_payload.model),
+        ("Arc<str> slot", one.arc_slots.model, four.arc_slots.model),
+        ("arena reserved", one.arena_reserved.model, four.arena_reserved.model),
+        ("span slot", one.span_slots.model, four.span_slots.model),
+        ("arena grown", one.arena_grown_capacity, four.arena_grown_capacity),
+    ] {
+        assert!(
+            (a - b).abs() <= 0.25 * a.abs().max(1.0),
+            "the {name} term reads {a:.1} B/key at {ONE_X} keys and {b:.1} at {FOUR_X}. Those must \
+             agree, or the figure is a constant divided by keys wearing a per-key label."
+        );
+    }
+
+    // --- THE TWO SAVINGS, SEPARATELY, BECAUSE THEY LAND ON DIFFERENT ROWS. Taken from the 4x arm,
+    // --- now that every term is known to agree across the two.
+    let payload_saving = four.arc_payload.model - four.arena_grown_capacity;
+    let slot_saving = (four.arc_slots.model - four.span_slots.model) * HOLDERS as f64;
+    let ships = four.arc_payload.model + four.arc_slots.model * HOLDERS as f64;
+    let arena = four.arena_grown_capacity + four.span_slots.model * HOLDERS as f64;
+    println!("  WHAT EACH SAVING IS, AND WHICH ROW IT COMES OUT OF");
+    println!(
+        "    the payload row (THE 32.0 ROW):   {:.1} -> {:.1}, so {payload_saving:.1} B/key",
+        four.arc_payload.model, four.arena_grown_capacity
+    );
+    println!(
+        "    the holder slots, {HOLDERS} of them:        {:.1} -> {:.1}, so {slot_saving:.1} B/key",
+        four.arc_slots.model * HOLDERS as f64,
+        four.span_slots.model * HOLDERS as f64
+    );
+    println!(
+        "      -- and those {slot_saving:.1} land in `strings` and `object_block_lookup`, NOT here"
+    );
+    println!(
+        "    key identity in total:            {ships:.1} -> {arena:.1}, so {:.1} B/key",
+        ships - arena
+    );
+    println!();
+    println!("    the figure this arm replaced said 25.1, which is neither of the two above:");
+    println!("      it added ONE holder's slot narrowing to the payload saving and then netted");
+    println!("      the arena Vec's realloc churn off the result.");
+    println!();
+
+    // --- THE DECOMPOSITION MUST ADD UP, or the two figures above are not a split of one total.
     assert!(
-        arena_slope < arcs_slope,
-        "the arena cost {arena_slope:.1} B/key marginal against {arcs_slope:.1} for one Arc each. \
-         It must be cheaper -- the saving is the 16-byte refcount header a key no longer carries -- \
-         so if it is not, the span table has eaten the header and this lever does not exist."
+        ((ships - arena) - (payload_saving + slot_saving)).abs() < 0.05,
+        "the total saving {:.3} is not the payload saving {payload_saving:.3} plus the slot saving \
+         {slot_saving:.3}, so the split above is arithmetic over two different quantities",
+        ships - arena
+    );
+    // --- AND THE ARENA CANNOT HOLD LESS THAN THE CHARACTERS, which is the floor that makes the
+    // --- payload saving a ceiling rather than an aspiration.
+    assert!(
+        four.arena_grown_capacity >= four.key_len as f64,
+        "the grown arena reads {:.1} B/key for {} characters a key. It cannot hold less than the \
+         characters, so this figure is wrong rather than good news.",
+        four.arena_grown_capacity,
+        four.key_len
     );
     assert!(
-        (per_key_1x - per_key_4x).abs() <= 0.25 * per_key_1x.abs().max(1.0),
-        "the saving reads {per_key_1x:.1} B/key at {ONE_X} keys and {per_key_4x:.1} at {FOUR_X}. \
-         Those must agree, or the figure is a constant divided by keys wearing a per-key label."
+        payload_saving > 0.0 && slot_saving > 0.0,
+        "a saving came out non-positive (payload {payload_saving:.1}, slots {slot_saving:.1}), so \
+         the lever this arm prices does not exist in the direction it claims"
+    );
+    // --- AND IT MUST BE SMALLER THAN THE FIGURE IT REPLACES, which is the whole correction. 25.1
+    // --- was the payload saving with one holder's slot narrowing folded in; the payload saving on
+    // --- its own is necessarily less than that.
+    assert!(
+        payload_saving < 25.1,
+        "the payload saving reads {payload_saving:.1} B/key, at or above the 25.1 this arm \
+         corrects. 25.1 was the payload saving PLUS one holder's 16 -> 8 slot narrowing, so the \
+         payload term alone must be below it -- if it is not, the two figures are not the \
+         decomposition this arm claims."
+    );
+}
+
+/// WHAT THE SIXTEEN-BYTE REFCOUNT HEADER BUYS, AND WHY REMOVING IT WITHOUT AN ARENA COSTS MORE.
+///
+/// # THE CLAIM THIS ARM KILLS
+///
+/// "The characters have to exist somewhere; the refcount header does not." That reads as though
+/// the header were waste. It is not. It buys **one allocation for every holder**, and the only
+/// header-free representation available to this crate without a new dependency -- `Box<str>` --
+/// cannot share, so each holder owns its own copy.
+///
+/// On the published model that trade is a **wash** at the key shape the index measures:
+/// `((16 + 10 + 7) / 8) * 8 = 32` for one shared allocation, against `((10 + 7) / 8) * 8 = 16`
+/// twice for two owned ones. Zero bytes either way, and a reading that stopped at the model would
+/// have reported a free lever worth nothing and moved on.
+///
+/// On what the allocator ACTUALLY SETS ASIDE it is a **loss at every key length**, because glibc
+/// serves nothing from under a 32-byte chunk: one 26-byte request is a 48-byte chunk, and two
+/// 10-byte requests are two 32-byte chunks. The header-free shape costs **16 B/key more**. This is
+/// the hazard `alloc_probe`'s own note states -- the request counter "UNDER-CHARGES the
+/// out-of-line side, systematically and in the direction that flatters it" -- and `Box<str>` at
+/// two holders is the more out-of-line side.
+///
+/// So the 32.0 row cannot be reduced by deleting the header. It can only be reduced by a
+/// representation that needs no header because it is not a pointer at all, which is the arena
+/// span -- gated on a raw-entry table this crate does not depend on
+/// (`the_span_keyed_table_the_arena_lever_needs_is_not_a_dependency`).
+///
+/// # WHAT IS ASSERTED, AND WHAT WOULD TURN IT RED
+///
+/// The chunk inequality over a length sweep, and the model wash at the fixture's own length. If an
+/// allocator ever serves two small chunks for less than one with a header, this fails and the
+/// header-free shape has become a real cut.
+///
+/// rust-internal: measures this crate's own counters, no product behaviour
+///
+///   cargo test --features alloc-probe -p temporalstore-rust --lib removing_the_refcount_header_without_an_arena_costs_more_than_it_saves -- --ignored --nocapture --test-threads=1
+#[test]
+#[cfg(feature = "alloc-probe")]
+#[ignore = "allocates a key corpus per swept length under the counting allocator; run by name"]
+fn removing_the_refcount_header_without_an_arena_costs_more_than_it_saves() {
+    use std::sync::Arc;
+
+    const KEYS: usize = 4_096;
+    /// The holder count the index has at the steady state, asserted on the real index by
+    /// `every_resident_key_allocation_has_exactly_the_holders_the_header_is_priced_for`.
+    const HOLDERS: usize = 2;
+    /// The amplification arm's own key length, so one row of the sweep is the subject.
+    const SHIPPED_LEN: usize = 10;
+
+    let model = |raw: usize| -> u64 { ((raw + 7) / 8 * 8) as u64 };
+
+    println!();
+    println!("  ONE SHARED Arc<str> AGAINST {HOLDERS} OWNED Box<str>, PER KEY, AT {KEYS} KEYS");
+    println!("  (the model is what `arc_str_bytes` charges; the chunk is read back from glibc)");
+    println!();
+    println!(
+        "    {:>4}  {:>10} {:>10}   {:>10} {:>10}   {:>9} {:>9}",
+        "len", "arc model", "box model", "arc chunk", "box chunk", "d model", "d chunk"
+    );
+
+    let mut rows: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+    for len in [4usize, 8, SHIPPED_LEN, 12, 16, 17, 24, 40, 56] {
+        let keys_text: Vec<String> =
+            (0..KEYS).map(|i| format!("{i:0>width$}", width = len)).collect();
+        assert!(
+            keys_text.iter().all(|k| k.len() == len),
+            "the planted length must hold, or the row is about some other key shape"
+        );
+        let n = KEYS as f64;
+
+        let mut shared: Vec<Arc<str>> = Vec::with_capacity(KEYS);
+        let probe = Probe::start();
+        for text in &keys_text {
+            shared.push(Arc::<str>::from(text.as_str()));
+        }
+        let arc = probe.stop();
+
+        let mut owned: Vec<Vec<Box<str>>> = Vec::with_capacity(HOLDERS);
+        for _ in 0..HOLDERS {
+            owned.push(Vec::with_capacity(KEYS));
+        }
+        let probe = Probe::start();
+        for holder in owned.iter_mut() {
+            for text in &keys_text {
+                holder.push(Box::<str>::from(text.as_str()));
+            }
+        }
+        let boxed = probe.stop();
+
+        assert_eq!(
+            KEYS as u64, arc.allocs,
+            "one shared allocation a key is the premise; {} for {KEYS} keys is not it",
+            arc.allocs
+        );
+        assert_eq!(
+            (HOLDERS * KEYS) as u64,
+            boxed.allocs,
+            "{HOLDERS} owned allocations a key is the premise; {} for {KEYS} keys is not it",
+            boxed.allocs
+        );
+        std::hint::black_box((&shared, &owned));
+
+        let arc_model = model(16 + len) as f64;
+        let box_model = (HOLDERS as u64 * model(len)) as f64;
+        let arc_chunk = arc.chunk_bytes as f64 / n;
+        let box_chunk = boxed.chunk_bytes as f64 / n;
+        println!(
+            "    {len:>4}  {arc_model:>10.1} {box_model:>10.1}   {arc_chunk:>10.1} {box_chunk:>10.1}   {:>9.1} {:>9.1}",
+            box_model - arc_model,
+            box_chunk - arc_chunk
+        );
+        rows.push((len, arc_model, box_model, arc_chunk, box_chunk));
+    }
+    println!();
+    println!("  d is what DROPPING THE HEADER costs: positive means the header-free shape is worse.");
+    println!();
+
+    // --- THE KILLING NUMBER: two chunks cost more than one, at every length in the sweep.
+    for (len, _, _, arc_chunk, box_chunk) in &rows {
+        assert!(
+            box_chunk > arc_chunk,
+            "at {len} characters the header-free shape costs {box_chunk:.1} B/key against \
+             {arc_chunk:.1} for one shared allocation. It was expected to cost MORE at every \
+             length, because glibc serves nothing from under a 32-byte chunk, so {HOLDERS} \
+             allocations cost 64 whatever they hold against 48 for one. If an allocator now \
+             serves the split shape for less, the header IS removable without an arena and this \
+             refusal has expired -- re-price it rather than loosening this assertion."
+        );
+    }
+    // --- AND THE MODEL CALLS IT A WASH AT THE SHIPPED LENGTH, which is why the chunk column is
+    // --- the one that decides. A model-only reading would have found zero and stopped.
+    let (_, arc_model, box_model, _, _) = rows
+        .iter()
+        .find(|(len, _, _, _, _)| *len == SHIPPED_LEN)
+        .copied()
+        .expect("the sweep must include the shipped key length");
+    assert!(
+        (arc_model - box_model).abs() < 0.05,
+        "at {SHIPPED_LEN} characters the model charges {arc_model:.1} for one shared allocation \
+         and {box_model:.1} for {HOLDERS} owned ones. Those were equal when this was measured -- \
+         sixteen header bytes against one extra eight-byte rounding, twice -- and the point of the \
+         chunk column is that a reading which found them equal would have stopped here."
+    );
+}
+
+/// HOW MANY HOLDERS A KEY ALLOCATION HAS, BY KIND -- WHICH IS WHAT DECIDES WHETHER THE
+/// REFCOUNT HEADER CAN GO.
+///
+/// # WHY THIS ARM EXISTS
+///
+/// `every_resident_key_allocation_has_exactly_the_holders_the_header_is_priced_for` below
+/// counts holders on a corpus of `StringSet` writes ONLY, and it went red when the block-refs
+/// fold moved each object's refs out of `object_block_lookup` and into its `ObjectSlot`: the
+/// lookup was the string key's second holder, so the string path dropped to ONE owner and an
+/// `Arc` refcount header with one owner buys nothing.
+///
+/// THAT IS A STATEMENT ABOUT THE STRING PATH, NOT ABOUT `ModelKey`. The fold covers the string
+/// and series kinds; `object_block_lookup` is still populated for the container kinds, so their
+/// keys may still have two holders. And `ModelKey` is ONE alias shared by `strings`,
+/// `context_nodes`, the container maps and more -- `address_footprint` iterates three of them in
+/// a single array precisely because they agree on the key type. So the header can only be
+/// removed by changing that alias, which changes every kind at once.
+///
+/// Hence this arm: seed BOTH a string corpus and a container corpus, and report the holder
+/// count PER KIND rather than pooled. A pooled count over a string-only fixture is what let
+/// the premise move silently in the first place.
+///
+/// # WHAT THIS WALK DOES NOT COVER, AND WHY THAT MATTERS MORE THAN WHAT IT DOES
+///
+/// IT WALKS FIVE STRUCTURES. `engine_storage_state.rs` declares SIXTY-SEVEN `ModelKey`-keyed
+/// maps. This one reaches `strings`, `hashes`, `object_block_lookup`, `context_nodes` and
+/// `dirty_objects`, and never touches `seen`, `buckets`, `control_state_selection`,
+/// `context_event_timeline`, the `u64_ledgers` or the rest.
+///
+/// SO A ONE-HOLDER READING HERE IS NOT A ONE-HOLDER READING FOR `ModelKey`. I drew that
+/// conclusion once and it was wrong: the header can only be removed if EVERY holder of a key
+/// allocation has been counted, and this fixture drives `StringSet` and `HashSet` only, so the
+/// paths that put one key into several maps at once are not exercised at all.
+///
+/// AND THE TREE ALREADY CONTRADICTS THE GENERAL CLAIM. `recorded_map.rs` says of its own
+/// `entries: HashMap<ModelKey, _>`: "All four kinds were measured holding their OWN copy of a
+/// key text four other maps had already agreed on -- eight holders of one text reporting FIVE
+/// allocations, at 8 of 8 keys", in
+/// `which_string_keyed_holders_duplicate_a_key_another_map_holds`. `adopt_key` exists to
+/// produce that sharing, and `object_record.rs` says "The key `Arc` is SHARED" outright. On
+/// those paths the refcount header is paid for exactly as the original refusal said, and
+/// removing it would make them WORSE.
+///
+/// WHAT IT WOULD TAKE to settle the premise: widen this walk to every `ModelKey`-keyed
+/// structure, with a fixture that drives the commands putting one key into several of them.
+/// That is a measurement, not a refactor. For scale, flipping the alias to a header-free
+/// handle produces 113 errors in `--lib` alone, and the alias is not even the whole surface --
+/// `object_block_lookup`, `by_key`, `expires_at_ms` and `filing_by_object_key` spell
+/// `Arc<str>` literally, so flipping `ModelKey` strands them.
+///
+/// WHAT THE ANSWER MEANS FOR THE FIVE STRUCTURES BELOW, decided before the numbers are in so
+/// the reading is not fitted:
+///
+///   * one holder in all five -- which is what a SINGLE-ROLE key looks like, and says nothing
+///     about the header. Settled against it:
+///     `which_string_keyed_holders_duplicate_a_key_another_map_holds` is neither ignored nor
+///     feature-gated, walks EIGHT holders, and asserts `duplicate_holders.is_empty()` -- one
+///     allocation across all eight. A key used as a string AND a series AND a selection AND a
+///     seen-set AND a rate bucket has eight holders of one buffer, so the refcount header is
+///     paid for EIGHT TIMES OVER and a header-free handle would mint eight copies. THE HEADER
+///     LEVER IS REFUSED, and this fixture cannot see why because it gives every key one role;
+///   * container kinds still at TWO -- a blanket change makes THOSE kinds worse, because two
+///     owned allocations cost more than one shared one (and on the chunk counter much more,
+///     since glibc serves nothing under 32 bytes). The lever would then need the string map to
+///     carry a different key type from its siblings, which breaks the shared array that makes
+///     them a class -- a cost to price, not a detail.
+///
+/// rust-internal: measures this crate's own structures, no product behaviour
+///
+///   cargo test --features alloc-probe -p temporalstore-rust --lib how_many_holders_a_key_allocation_has_by_kind -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "seeds a string and a container corpus and dumps both; run by name"]
+fn how_many_holders_a_key_allocation_has_by_kind() {
+    use crate::types::{Command, ExecuteRequest};
+    use std::collections::BTreeMap as Report;
+    use std::collections::HashMap as Counter;
+
+    const STRING_KEYS: usize = 256;
+    const HASH_KEYS: usize = 256;
+    const FIELDS: usize = 4;
+    const SHIPPED_END: u32 = 1023;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = probe_engine_on(dir.path(), SHIPPED_END);
+    for index in 0..STRING_KEYS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: format!("str-{index:06}"),
+                value: vec![b'v'; 256],
+            },
+        });
+        assert!(response.status.ok, "string write {index}: {:?}", response.status);
+    }
+    seed_hashes_from(&engine, "hsh", HASH_KEYS, FIELDS);
+
+    // THE STEADY STATE, through the production lifecycle, so the dirty index is drained and is
+    // not counted as a holder it is not at rest.
+    let candidates: Vec<u32> = engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+        shard.bucket_index.bucket_map.keys().copied().collect()
+    });
+    assert!(!candidates.is_empty(), "the corpus produced no bucket to dump");
+    let lifecycle =
+        engine.apply_storage_lifecycle(crate::engine::reports::StorageLifecycleRequest {
+            shard_id: 1,
+            selected_dump_buckets: candidates.clone(),
+            max_dump_buckets_per_round: candidates.len(),
+            ..Default::default()
+        });
+    std::hint::black_box(&lifecycle);
+
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+
+        // Holders of one key allocation, by DATA pointer -- the identity `arc_str_bytes` uses, so
+        // "the same allocation" means here what it means in the published row.
+        //
+        // THE SLOT ROW IS WALKED TOO, for the reason
+        // `every_resident_key_allocation_has_exactly_the_holders_the_header_is_priced_for` states: it
+        // is where the canonical handle lives, so a walk without it reports the adopters alone.
+        let mut holders: Counter<usize, Vec<&'static str>> = Counter::new();
+        for table in shard.bucket_index.objects.values() {
+            for key in table.keys() {
+                holders.entry(key.as_ptr() as usize).or_default().push("bucket_index.objects");
+            }
+        }
+        for (_model_id, object_key, _refs) in shard.bucket_index.object_block_lookup.iter() {
+            holders.entry(object_key.as_ptr() as usize).or_default().push("object_block_lookup");
+        }
+        for key in shard.strings().keys() {
+            holders.entry(key.as_ptr() as usize).or_default().push("strings");
+        }
+        for key in shard.bucket_index.hashes.keys() {
+            holders.entry(key.as_ptr() as usize).or_default().push("hashes");
+        }
+        for key in shard.context_nodes().keys() {
+            holders.entry(key.as_ptr() as usize).or_default().push("context_nodes");
+        }
+        for key in shard.dirty_objects.iter() {
+            holders.entry(key.as_ptr() as usize).or_default().push("dirty_objects");
+        }
+
+        // Grouped by WHICH holders, not just how many: two allocations with two holders each tell
+        // you nothing about whether the second holder is the same structure in both cases.
+        let mut by_shape: Report<String, usize> = Report::new();
+        for who in holders.values() {
+            let mut names = who.clone();
+            names.sort_unstable();
+            *by_shape.entry(names.join(" + ")).or_insert(0) += 1;
+        }
+
+        println!();
+        println!("  {STRING_KEYS} string keys and {HASH_KEYS} hash keys x {FIELDS} fields, at the steady state");
+        println!();
+        println!("    {:<48} {:>12} {:>8}", "which structures hold the allocation", "allocations", "holders");
+        for (shape, count) in &by_shape {
+            let holders_in_shape = shape.matches(" + ").count() + 1;
+            println!("    {shape:<48} {count:>12} {holders_in_shape:>8}");
+        }
+        println!();
+        println!("    distinct key allocations {}", holders.len());
+        println!();
+        println!("  WHAT THIS DECIDES, AND WHAT IT DOES NOT: the header is paid for wherever a key");
+        println!("  allocation has TWO OR MORE holders. These are FIVE of the sixty-seven");
+        println!("  ModelKey-keyed maps, and every key here has ONE ROLE. A multi-role key has");
+        println!("  EIGHT holders of ONE allocation --");
+        println!("  which_string_keyed_holders_duplicate_a_key_another_map_holds reports EIGHT");
+        println!("  holders over ONE allocation, asserted and not ignored,");
+        println!("  so the header is paid for eight times over and REMOVING IT IS REFUSED.");
+        println!("  TWO OR MORE holders. `ModelKey` is one alias shared by every kind above, so a");
+        println!("  header-free handle is available only if EVERY row here reads one holder.");
+        println!();
+
+        // --- THE FLOOR: both corpora must actually be present, or a row reading "one holder" is a
+        // --- statement about a population that was never written.
+        assert_eq!(
+            STRING_KEYS,
+            shard.strings().len(),
+            "the string map holds {} of {STRING_KEYS} keys, so the string rows below are not about \
+             the corpus this arm seeded",
+            shard.strings().len()
+        );
+        assert!(
+            shard.bucket_index.hashes.len() > 0,
+            "the hash map is empty, so every row below is the string path again and this arm answers \
+             nothing about the container kinds it exists to measure"
+        );
+        assert!(
+            !by_shape.is_empty(),
+            "no allocation had any holder at all, so the walk is reading the wrong structures"
+        );
+    })
+}
+
+/// EVERY RESIDENT KEY ALLOCATION HAS EXACTLY THE HOLDERS THE HEADER IS PRICED FOR.
+///
+/// # WHY THIS IS A TRIPWIRE AND NOT A STATISTIC
+///
+/// The refusal above rests on a COUNT: the sixteen-byte header is paid for because **two** resident
+/// structures hold each key allocation -- `strings` and `object_block_lookup` -- so one allocation
+/// replaces two. At ONE holder the arithmetic inverts and `Box<str>` takes the whole header out for
+/// nothing: 16 B/key on the published model, with no arena, no new dependency and `Borrow<str>`
+/// intact, so every `get(&str)` call site compiles untouched.
+///
+/// So the refusal expires if the holder count ever falls to one, and this asserts the count rather
+/// than the conclusion. A comment saying "two holders" would not fail when a map stops holding the
+/// key.
+///
+/// `which_resident_maps_hold_their_own_key_characters` asserts that `strings` SHARES. This asserts
+/// HOW MANY share, which is the number the price turns on and which that arm does not report.
+///
+/// Taken at the steady state -- after a full dump round through the production lifecycle -- so the
+/// dirty index is drained and is not counted as a third holder it is not at rest.
+///
+/// rust-internal: measures this crate's own structures, no product behaviour
+///
+///   cargo test --features alloc-probe -p temporalstore-rust --lib every_resident_key_allocation_has_exactly_the_holders_the_header_is_priced_for -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "seeds a corpus and dumps it through the production lifecycle; run by name"]
+fn every_resident_key_allocation_has_exactly_the_holders_the_header_is_priced_for() {
+    use crate::types::{Command, ExecuteRequest};
+    use std::collections::HashMap as Counter;
+
+    const KEYS: usize = 1_792;
+    const SHIPPED_END: u32 = 1023;
+    /// HOW MANY HOLDERS A KEY ALLOCATION ACTUALLY HAS, ON A WALK THAT REACHES THE CANONICAL ONE.
+    ///
+    /// TWO. `strings` holds the key, and so does the object's own slot row in
+    /// `bucket_index.objects` -- which is where `CoreIndex::any_shared_object_key` reads the
+    /// canonical handle, and so the holder every other `ModelKey`-keyed map adopts FROM through
+    /// `adopt_object_key_allocations`.
+    ///
+    /// THIS READ ONE UNTIL THE WALK BELOW REACHED THAT ROW, and the number was load-bearing: at
+    /// one holder an `Arc` pays sixteen bytes of strong and weak count for sharing that never
+    /// happens, so this arm's own doc concluded the `Box<str>` refusal had expired. It had not.
+    /// The walk omitted the slot row -- the same omission that once made the key-character census
+    /// read 0.0 B/key while every key was still allocated and held. `walk_bucket_index_strings`
+    /// carries that note: the census was fixed by adding this walk, and the HOLDER arms were not.
+    ///
+    /// At TWO holders one shared allocation replaces two owned ones: a WASH on the published model
+    /// (`32` against `16` twice) and a LOSS of 16 B/key on what the allocator sets aside, because
+    /// glibc serves nothing under a 32-byte chunk. So the header is paid for and the header-free
+    /// lever is CLOSED, not expired. `the_holders_of_a_key_allocation` measures the blind walk and
+    /// this one side by side on one corpus, so the correction is a measurement and not a re-reading.
+    const PRICED_FOR: usize = 2;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = probe_engine_on(dir.path(), SHIPPED_END);
+    for index in 0..KEYS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("amp-{index:06}"), value: vec![b'v'; 256] },
+        });
+        assert!(response.status.ok, "write {index}: {:?}", response.status);
+    }
+    let candidates: Vec<u32> = engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+        shard.bucket_index.bucket_map.keys().copied().collect()
+    });
+    assert!(!candidates.is_empty(), "{KEYS} keys produced no bucket to dump");
+    let lifecycle =
+        engine.apply_storage_lifecycle(crate::engine::reports::StorageLifecycleRequest {
+            shard_id: 1,
+            selected_dump_buckets: candidates.clone(),
+            max_dump_buckets_per_round: candidates.len(),
+            ..Default::default()
+        });
+    std::hint::black_box(&lifecycle);
+
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+        assert_eq!(
+            0,
+            shard.dirty_objects.len(),
+            "the dump left the shard dirty, so this is not the steady state and the dirty index would \
+             be counted as a holder it is not at rest"
+        );
+
+        // Holders of one key allocation, by DATA pointer -- the same identity `arc_str_bytes` uses, so
+        // "the same allocation" means here what it means in the published row.
+        //
+        // THE SLOT ROW IS WALKED FIRST BECAUSE IT IS THE HOLDER THE OTHERS ADOPT FROM, and leaving it
+        // out is what made this arm report one holder. `any_shared_object_key` resolves the canonical
+        // handle out of `objects`, so a walk that skips it counts the adopters and not the owner.
+        let mut holders: Counter<usize, Vec<&'static str>> = Counter::new();
+        for table in shard.bucket_index.objects.values() {
+            for key in table.keys() {
+                holders.entry(key.as_ptr() as usize).or_default().push("bucket_index.objects");
+            }
+        }
+        for (_model_id, object_key, _refs) in shard.bucket_index.object_block_lookup.iter() {
+            holders.entry(object_key.as_ptr() as usize).or_default().push("object_block_lookup");
+        }
+        for key in shard.strings().keys() {
+            holders.entry(key.as_ptr() as usize).or_default().push("strings");
+        }
+        for key in shard.dirty_objects.iter() {
+            holders.entry(key.as_ptr() as usize).or_default().push("dirty_objects");
+        }
+
+        let mut by_count: Counter<usize, usize> = Counter::new();
+        for who in holders.values() {
+            *by_count.entry(who.len()).or_insert(0) += 1;
+        }
+        let mut spread: Vec<(usize, usize)> = by_count.into_iter().collect();
+        spread.sort_unstable();
+
+        println!();
+        println!("  {KEYS} keys at the steady state: how many resident structures hold one allocation");
+        println!();
+        for (count, allocations) in &spread {
+            println!("    {count} holder(s)   {allocations:>7} allocations");
+        }
+        println!();
+        println!("    distinct key allocations {}", holders.len());
+        println!();
+
+        assert_eq!(
+            KEYS,
+            holders.len(),
+            "{KEYS} keys produced {} distinct key allocations. One each is the premise of every figure \
+             in this group -- more means the sharing regressed, and \
+             `which_resident_maps_hold_their_own_key_characters` should have caught it first.",
+            holders.len()
+        );
+        assert_eq!(
+            vec![(PRICED_FOR, KEYS)],
+            spread,
+            "the holder spread is not `{PRICED_FOR} holders for every one of {KEYS} allocations`. \
+             TWO is what makes the refcount header PAID FOR: one shared allocation replaces two \
+             owned ones, a wash on the published model and a 16 B/key loss on what the allocator \
+             sets aside. If this now reads ONE, a structure has stopped holding the key allocation \
+             -- check the slot row walked above is still populated before concluding it, because an \
+             empty structure contributes no holders and reads exactly like a map with nothing to \
+             share. At one holder an `Arc` pays sixteen bytes for sharing that never happens and the \
+             header-free handle opens: re-price it and say so. If it reads more, the header is better \
+             than paid for. Either way re-price rather than loosening this assertion."
+        );
+    })
+}
+
+/// THE SPAN-KEYED TABLE THE ARENA LEVER NEEDS IS NOT A DEPENDENCY OF THIS CRATE.
+///
+/// # THE GATE, AS A FACT THAT CAN FAIL
+///
+/// An eight-byte span cannot `Hash`, `Eq` or `Borrow<str>` without the arena to resolve it, so a
+/// span-keyed map needs a raw-entry table: a lookup that takes a caller-computed hash and a
+/// caller-supplied equality closure. std's `HashMap` has no stable raw-entry API, and `hashbrown`
+/// -- which does, as `HashTable` -- is in `Cargo.lock` only transitively. So the arena is a
+/// DEPENDENCY decision rather than a layout change, and that is the gate the refusal rests on.
+///
+/// # MEASURED 2026-11-02: OPENING THIS GATE COSTS NOTHING, SO THE GATE IS NOT THE DEPENDENCY
+///
+/// The paragraph above frames the arena as a DEPENDENCY decision. `Cargo.lock` says otherwise.
+/// `hashbrown 0.17.1` is ALREADY compiled and linked into the RUNTIME library, through
+/// `temporalstore-rust -> tonic 0.12.3 -> h2 0.4.20 -> indexmap 2.14.2`: `tonic` is a plain
+/// dependency and its `transport` feature pulls hyper and h2. That is a RUNTIME path, not a
+/// build-time one -- the build-time path is `petgraph -> indexmap` via `tonic-build`, and only
+/// version-qualified edges tell the two apart. The lock also holds `hashbrown 0.12.3` by way of
+/// `tower 0.4.13 -> indexmap 1.9.3`, which is too old to carry `HashTable` and is not the one
+/// that matters.
+///
+/// So declaring it is free, PROVIDED the declaration turns defaults off:
+///
+///     hashbrown = { version = "0.17", default-features = false }   adds NOTHING
+///     hashbrown = "0.17"                                           adds foldhash + allocator-api2
+///
+/// `foldhash` and `allocator-api2` are ABSENT from the lock, and that absence is what establishes
+/// that `indexmap` builds hashbrown with defaults OFF -- an enabled optional dependency would
+/// appear there. Cargo unifies semver-compatible requirements, so a `"0.17"` requirement resolves
+/// to the SAME 0.17.1 already locked: nothing new is downloaded, compiled or audited. Licence
+/// `MIT OR Apache-2.0`, an obligation already incurred because the code is already linked. MSRV
+/// `1.85.0`, under the 1.88.0 this repository's gating job pins. And no feature gates
+/// `HashTable` -- `raw-entry` gates the DEPRECATED RawEntry API, not this one -- so
+/// `default-features = false` still carries it. It is the right shape by construction, too:
+/// `HashTable` holds no hasher and takes a caller-supplied hash, which is exactly why a span can
+/// key it while being unable to `Borrow<str>`.
+///
+/// # THE ASSERTION BELOW IS UNCHANGED AND STILL CORRECT. WHAT CHANGES IS WHAT ITS RED MEANS
+///
+/// hashbrown is not a direct dependency today, so this still passes, and it must still go red the
+/// day one is declared. But that red no longer means "a supply-chain decision has been taken".
+/// It means the FREE half of the gate has been taken and the expensive half is what remains: 188
+/// `ModelKey` sites losing `Borrow<str>`, arena compaction under the shard lock at `(1+r)x` live
+/// characters, and only half the slot saving reachable while `object_block_lookup` is a
+/// `BTreeMap` with no comparator hook.
+///
+/// That last one is NOT lifted by folding the refs into the slot, which is the inference to avoid
+/// here: the lookup reads 0.0 B/key on the published arm only because that corpus is STRINGS and
+/// strings have slot rows, which is a property of the CORPUS and not of the structure. It stays
+/// the ref home for every `hash`, `set`, `zset` and `list` object, whose rows live in
+/// `RecordedMap` and are not `ObjectSlot`s at all. Lifting it needs those kinds migrated onto
+/// rows until the lookup's population reaches zero, which the ~76% consolidation crossover gates
+/// -- a PARTIAL migration costs more than none.
+///
+/// **So the arena is a REFACTOR decision, which inverts the framing above.** And it does NOT
+/// reach 4.0x by itself: it takes 20.6 B/key of the 25.0 needed, and the remaining 4.4 has no
+/// identified source.
+///
+/// The slot's `many` field looks like the obvious closer at 9.14 B/key and **must not be summed
+/// with it.** The arithmetic would be sound -- the two are disjoint rows of one census -- but the
+/// 8 bytes are not spendable: `many` has a durable form (`e` of `ObjectSlotWire`) whose
+/// `OwnedElementTenancy` witness is exactly what distinguishes "rebuild this" from "the rows are
+/// gone" for the consolidated-map migration, so deleting it leaves that distinction nowhere to
+/// live. Removing it would also need a kind-dependent row shape, which is the thing
+/// `objects: BTreeMap<StoredModelKind, HashMap<ModelKey, ObjectSlot>>` exists to avoid. It is
+/// priced headroom, pinned as a tripwire by `what_the_slots_owned_element_headroom_costs`
+/// precisely so that nobody spends it.
+///
+/// A gate stated in prose does not fail when it opens. This reads the manifest. If `hashbrown`
+/// ever becomes a direct dependency, the raw-entry table is in reach and the arena lever priced by
+/// `what_an_arena_for_the_key_characters_would_save` is constructible, so this goes red and says so.
+///
+/// Carries both controls, because a scan that silently matches nothing is indistinguishable from
+/// one that found nothing: a POSITIVE control that the file read really is this crate's manifest,
+/// and a NEGATIVE control that the predicate catches a planted declaration.
+///
+/// rust-internal: reads this crate's own manifest, no product behaviour
+///
+/// A BARE NAME WITH `--exact` MATCHES NOTHING AND STILL EXITS 0, so the path is spelled in full:
+///
+///   cargo test -p temporalstore-rust --lib engine::tests::index_bytes_per_key::the_span_keyed_table_the_arena_lever_needs_is_not_a_dependency -- --exact
+#[test]
+fn the_span_keyed_table_the_arena_lever_needs_is_not_a_dependency() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", manifest.display()));
+
+    // POSITIVE CONTROL: the file read is the manifest of THIS crate. Without it, a renamed or
+    // moved manifest would read as "no raw-entry table declared" forever.
+    assert!(
+        text.contains("name = \"temporalstore-rust\""),
+        "{} does not declare this crate, so whatever it says about dependencies is about some \
+         other manifest",
+        manifest.display()
+    );
+
+    let declares = |body: &str| -> bool {
+        body.lines().map(str::trim).any(|line| {
+            !line.starts_with('#')
+                && (line.starts_with("hashbrown ")
+                    || line.starts_with("hashbrown=")
+                    || line.starts_with("hashbrown."))
+        })
+    };
+
+    // NEGATIVE CONTROL: the predicate catches a declaration that IS there.
+    let planted = format!("{text}\nhashbrown = \"0.17\"\n");
+    assert!(
+        declares(&planted),
+        "the predicate cannot see a planted declaration, so its silence on the real manifest \
+         means nothing"
+    );
+
+    assert!(
+        !declares(&text),
+        "a raw-entry table (`HashTable`) is now in reach as a direct dependency of this crate. \
+         That is the gate the key-character refusal rests on: an eight-byte arena span cannot \
+         hash, compare or `Borrow<str>` without one, and std's `HashMap` has no stable raw-entry \
+         API. With the table available, the arena lever priced by \
+         `what_an_arena_for_the_key_characters_would_save` is constructible -- re-price it, and \
+         price arena compaction with it, rather than loosening this assertion."
+    );
+}
+
+/// THE SAVING THE `strings` ROW TURNS ON, WHICH IS A DIFFERENCE AND NOT TWO WIDTHS.
+///
+/// A one-word handle in place of the `Arc<str>` fat pointer takes the `strings` bucket from
+/// `(16 + SLOT) + 1` bytes to `(8 + SLOT) + 1`, where `SLOT` is `size_of::<ObjectSlot>()`. The
+/// saving is EIGHT BYTES PER BUCKET at every slot width, and that difference is the whole of what
+/// this row turns on -- so the difference is what is pinned.
+///
+/// WRITTEN AS TWO LITERALS, THESE PINS WENT STALE AND TOOK THE WHOLE TEST TARGET WITH THEM. They
+/// asserted 40 and 32, which were `16 + 24` and `8 + 24` while the slot was the record plus one
+/// optional pointer. Folding the block refs in added a third field, so the slot became
+/// `24 + size_of::<Option<BlockRefs>>()` and both literals were wrong: two const-evaluation
+/// panics in the LIB TEST target, which does not compile. Nothing in this crate's suite could
+/// run, so every figure these tests check was ungated rather than merely unchecked -- a const
+/// assert that fails to BUILD is louder than a test that fails, and also wider.
+///
+/// A pin written as an arithmetic in the terms its claim depends on fails when the CLAIM breaks.
+/// A pin written as a literal also fails when a NEIGHBOUR moves, and cannot tell the two apart.
+///
+/// THIS IS THE OTHER HALF OF THE KEY-CHARACTER QUESTION, AND IT IS NOT THE 32.0 ROW. The 32.0 row
+/// is the allocation; this is the slot. Both are gated on the same raw-entry table, because the
+/// one-word handle cannot `Borrow<str>` either.
+const _: () = assert!(
+    std::mem::size_of::<(std::sync::Arc<str>, crate::engine::object_record::ObjectSlot)>()
+        - std::mem::size_of::<(u64, crate::engine::object_record::ObjectSlot)>()
+        == 8
+);
+/// AND NEITHER ARM PAYS PADDING FOR THE PAIRING, which is what lets the difference above be read
+/// as the handle's own width. Each tuple is exactly its handle plus the slot.
+const _: () = assert!(
+    std::mem::size_of::<(std::sync::Arc<str>, crate::engine::object_record::ObjectSlot)>()
+        == std::mem::size_of::<std::sync::Arc<str>>()
+            + std::mem::size_of::<crate::engine::object_record::ObjectSlot>()
+);
+/// The one-word-handle arm, eight bytes narrower, which is the whole of the `strings` saving.
+const _: () = assert!(
+    std::mem::size_of::<(u64, crate::engine::object_record::ObjectSlot)>()
+        == 8 + std::mem::size_of::<crate::engine::object_record::ObjectSlot>()
+);
+
+/// WHAT THE ONE-WORD HANDLE COSTS ON THE SIDE NOBODY PRICED: THE LENGTH HAS TO GO SOMEWHERE.
+///
+/// The pins above establish the GROSS saving and are correct: a one-word handle is eight bytes
+/// narrower than an `Arc<str>` fat pointer, so the `strings` bucket goes from `(16 + SLOT) + 1`
+/// to `(8 + SLOT) + 1`. The doc beside them calls that "the whole of what this row turns on".
+/// **It is the whole of the saving and not the whole of the trade.**
+///
+/// `Arc<str>` is a FAT pointer: the data address and the length. The allocation holds the two
+/// refcounts and the characters, which is what `arc_str_bytes` charges as `16 + len` rounded to
+/// a word. A one-word OWNING handle still has to know how long its string is, and the pointer
+/// no longer carries it -- so the length moves INTO the allocation, which becomes
+/// `24 + len`. Eight bytes leave the bucket and eight bytes arrive in the allocation.
+///
+/// # THE TWO MULTIPLIERS ARE DIFFERENT, AND THAT IS THE ENTIRE RESULT
+///
+/// They do not cancel exactly, because the two terms are paid per DIFFERENT thing:
+///
+///   * the bucket is paid once per BUCKET, and hashbrown holds 7/8 load, so the published
+///     1,792-key phase has 2,048 of them -- a multiplier of 2048/1792 = 1.143;
+///   * the allocation is paid once per KEY, because the key text is SHARED: eight holders over
+///     one allocation, asserted by `which_string_keyed_holders_duplicate_a_key_another_map_holds`
+///     and the reason the 32.0 B/key row is one allocation and not eight.
+///
+/// So the net saving is `8 x 1.143 - 8 x 1.000`, and all that survives is the table's own slack
+/// factor. The gross figure overstates the lever by about eight times.
+///
+/// # WHAT THIS DOES AND DOES NOT REFUSE
+///
+/// It refuses the THIN OWNING HANDLE on arithmetic, independently of the raw-entry-table gate
+/// the pins above rest on. That gate is about an eight-byte arena SPAN, which cannot hash,
+/// compare or `Borrow<str>` without the arena; a thin owning pointer CAN do all three, since it
+/// owns its characters and reads its length from the allocation. So the two designs fail for
+/// different reasons and the doc above conflates them: the span needs a table it does not have,
+/// and the thin pointer has nowhere free to put the length. Pricing the arena span is
+/// `what_an_arena_for_the_key_characters_would_save`'s job and its span table is the same
+/// shape of cost.
+///
+/// It does NOT refuse a handle that gets its length for free -- a global length side table, a
+/// bounded inline length stolen from spare bits, or an interning scheme where the length is
+/// implied. If one of those lands, this arm's assertion fails and says to re-price.
+///
+/// rust-internal: measures this crate's own layout, no product behaviour
+///
+///   cargo test -p temporalstore-rust --lib engine::tests::index_bytes_per_key::what_the_one_word_handle_costs_in_the_allocation -- --exact --nocapture
+#[test]
+fn what_the_one_word_handle_costs_in_the_allocation() {
+    use crate::engine::object_record::ObjectSlot;
+    use std::mem::size_of;
+    use std::sync::Arc;
+
+    /// The published 1,792-key phase, which is 7/8 of 2,048 so the table is exactly full.
+    const KEYS: usize = 1_792;
+    const BUCKETS: usize = 2_048;
+
+    // The gross saving, taken as a DIFFERENCE off the live types rather than as a literal.
+    let fat_bucket = size_of::<(Arc<str>, ObjectSlot)>() + 1;
+    let thin_bucket = size_of::<(u64, ObjectSlot)>() + 1;
+    let per_bucket = fat_bucket - thin_bucket;
+
+    // The cost, from the allocation model this file already charges the 32.0 row with:
+    // `arc_str_bytes` is `16 + len` rounded up to a word. A thin owning handle needs the length
+    // in the allocation too, so `24 + len`. Both round the same way, so the delta is exact.
+    let fat_alloc = size_of::<usize>() * 2;
+    let thin_alloc = size_of::<usize>() * 3;
+    let per_alloc = thin_alloc - fat_alloc;
+
+    let saved = per_bucket as f64 * BUCKETS as f64 / KEYS as f64;
+    let cost = per_alloc as f64 * KEYS as f64 / KEYS as f64;
+    let net = saved - cost;
+
+    println!();
+    println!("  one-word handle, both sides, at the published {KEYS}-key phase");
+    println!("    bucket  {fat_bucket} B -> {thin_bucket} B   = -{per_bucket} B per bucket");
+    println!("    alloc   {fat_alloc} B -> {thin_alloc} B header = +{per_alloc} B per key allocation");
+    println!("    {BUCKETS} buckets / {KEYS} keys = {:.3} buckets a key", BUCKETS as f64 / KEYS as f64);
+    println!("    one SHARED allocation a key (eight holders, one allocation)");
+    println!("    GROSS saving {saved:.2} B/key      cost {cost:.2} B/key");
+    println!("    NET          {net:.2} B/key");
+
+    // THE SHAPE OF THE CLAIM: both terms must be the same width, or the cancellation below is a
+    // coincidence of two numbers rather than one word moving from the pointer to the allocation.
+    assert_eq!(
+        per_bucket, per_alloc,
+        "the handle narrows the bucket by {per_bucket} B and widens the allocation by \
+         {per_alloc} B; if those differ, the length is not simply moving and this arithmetic \
+         does not describe the trade"
+    );
+    assert_eq!(
+        size_of::<usize>(),
+        8,
+        "this arithmetic assumes a 64-bit word for the refcounts and the length"
+    );
+
+    // THE REFUSAL. The gross figure is a real saving and the net is what the row actually gains.
+    // Quoting the gross as the lever overstates it by the table's slack factor alone.
+    assert!(
+        net < 2.0,
+        "the one-word handle now nets {net:.2} B/key, not the under-2 this refusal rests on. \
+         Something has changed about where the length lives or how many buckets a key costs, \
+         and the `strings` row should be re-priced with the eight-bytes-a-bucket figure no \
+         longer standing alone"
+    );
+    // AND THE GROSS MUST STILL BE THE EIGHT THE PINS ABOVE ASSERT, or this arm is measuring a
+    // different change from the one they describe.
+    assert_eq!(8, per_bucket, "the gross per-bucket saving moved; the pins above disagree");
+    assert!(
+        saved > 4.0 * net,
+        "the gross {saved:.2} is no longer much larger than the net {net:.2}, so the warning \
+         this arm exists to carry -- do not quote the gross as the lever -- no longer applies"
+    );
+}
+/// WHY THE BLOCK LIST STILL CARRIES AN 8-BYTE HANDLE BESIDE AN ENTRY THAT ALREADY HAS ONE.
+///
+/// The list is `Vec<(u64, BlockIndex)>` -- 32 B an entry, one per key, and the largest term of
+/// the `bucket_map` row. The leading `u64` is `block_index_handle`, a hash over the model
+/// spelling, the object key and five address terms. **It is derivable from the entry**, and the
+/// tree says so: `emit_one_entry_a_block` dedups on `(slab, offset, length)`, and its own doc
+/// states that "no two emitted entries share an address, so no two can share a handle". So the
+/// obvious cut is to drop the handle and key the list by the address the entry already holds,
+/// worth eight bytes a block.
+///
+/// # IT IS A LOSS, AND THE REASON IS THE SECOND HOME
+///
+/// The handle is not only a sort key. It is the DURABLE REF KEY: `BlockLookupRef` is
+/// `{routing_bucket: u32, block_ref_key: u64}` and that `u64` IS the handle, written to disk
+/// inside the lookup's refs. An 8-byte handle is a SURROGATE for a 16-byte `ElementEntry`
+/// address, which is the whole reason it exists. Key the list by the address and the ref has to
+/// carry the address, so the ref widens -- and the two sides are paid at DIFFERENT
+/// MULTIPLIERS:
+///
+///   * the saving is per BLOCK, about 1.056 blocks a key on the published corpus;
+///   * the cost is per BUCKET of the `strings` table, 2,048 buckets for 1,792 keys = 1.143.
+///
+/// The cost is paid at the higher multiplier, so moving eight bytes from the list to the ref
+/// LOSES. Same shape as `what_the_one_word_handle_costs_in_the_allocation`: one width, two
+/// homes, different denominators, and the arithmetic decided by which home is paid more often.
+///
+/// # AND A NARROWER VERSION OF THE IDEA ALREADY CAUSED DATA LOSS
+///
+/// Recorded at `block_index_handle`: dropping `length` from the handle takes it NARROWER than
+/// the dedup, so two entries differing only in length survive the dedup and then collide on one
+/// handle -- and a handle collision returns a DIFFERENT block rather than failing. That is the
+/// 39-of-40 element loss. This arm does not re-measure that; it prices the SAFE version of the
+/// idea, which is the one that looks free.
+///
+/// rust-internal: measures this crate's own layout, no product behaviour
+///
+///   cargo test -p temporalstore-rust --lib engine::tests::index_bytes_per_key::what_keying_the_block_list_by_address_would_cost -- --exact --nocapture
+#[test]
+fn what_keying_the_block_list_by_address_would_cost() {
+    use crate::block_store::ElementEntry;
+    use crate::engine::object_record::{ObjectRecord, ObjectSlot};
+    use crate::engine::state::{BlockIndex, BlockLookupRef, BlockRefs};
+    use std::mem::size_of;
+    use std::sync::Arc;
+
+    /// The published 1,792-key phase: 7/8 of 2,048, so the string table is exactly full.
+    const KEYS: usize = 1_792;
+    const BUCKETS: usize = 2_048;
+    /// Blocks a key on that corpus, from the decomposition arms.
+    const BLOCKS_PER_KEY: f64 = 1.056;
+
+    // --- the mirror: a ref that carries the ADDRESS instead of a surrogate for it ---
+    #[allow(dead_code)]
+    struct WideRef {
+        routing_bucket: u32,
+        address: ElementEntry,
+    }
+    #[allow(dead_code)]
+    enum WideRefs {
+        One(WideRef),
+        Many(Vec<WideRef>),
+    }
+    #[allow(dead_code)]
+    struct WideSlot {
+        record: ObjectRecord,
+        many: Option<Box<Vec<(u64, ElementEntry)>>>,
+        refs: Option<WideRefs>,
+    }
+
+    let today_entry = size_of::<(u64, BlockIndex)>();
+    let address_only = size_of::<BlockIndex>();
+    let saved_per_block = today_entry - address_only;
+
+    let today_bucket = size_of::<(Arc<str>, ObjectSlot)>() + 1;
+    let wide_bucket = size_of::<(Arc<str>, WideSlot)>() + 1;
+    let cost_per_bucket = wide_bucket.saturating_sub(today_bucket);
+
+    let saved = saved_per_block as f64 * BLOCKS_PER_KEY;
+    let cost = cost_per_bucket as f64 * BUCKETS as f64 / KEYS as f64;
+    let net = saved - cost;
+
+    println!();
+    println!("  the handle is {} B standing in for a {} B address", size_of::<u64>(), size_of::<ElementEntry>());
+    println!("  list entry   {today_entry} B -> {address_only} B      = -{saved_per_block} B a BLOCK");
+    println!("  ref          {} B -> {} B", size_of::<BlockLookupRef>(), size_of::<WideRef>());
+  
+    println!("  refs union   {} B -> {} B", size_of::<BlockRefs>(), size_of::<WideRefs>());
+    println!("  slot         {} B -> {} B", size_of::<ObjectSlot>(), size_of::<WideSlot>());
+    println!("  bucket       {today_bucket} B -> {wide_bucket} B      = +{cost_per_bucket} B a BUCKET");
+    println!("  {BLOCKS_PER_KEY} blocks a key, {BUCKETS}/{KEYS} = {:.3} buckets a key", BUCKETS as f64 / KEYS as f64);
+    println!("  saved {saved:.2} B/key    cost {cost:.2} B/key    NET {net:+.2} B/key");
+
+    // THE SURROGATE'S PREMISE: the handle must be NARROWER than the address it stands for, or
+    // it is not a surrogate and this whole argument is about nothing.
+    assert!(
+        size_of::<u64>() < size_of::<ElementEntry>(),
+        "the handle is {} B and the address it stands in for is {} B; if the address were no \
+         wider there would be no reason for a surrogate and this arm measures nothing",
+        size_of::<u64>(),
+        size_of::<ElementEntry>()
+    );
+    // THE SAVING IS REAL. Eight bytes a block is what makes the idea attractive.
+    assert_eq!(
+        8, saved_per_block,
+        "the list entry is {today_entry} B against {address_only} B for the entry alone, so the \
+         handle is not the eight bytes this arm prices"
+    );
+    // AND THE COST IS REAL TOO, or the ref does not widen and the cut would be free.
+    assert!(
+        cost_per_bucket > 0,
+        "a ref carrying the address did not widen the bucket ({today_bucket} -> {wide_bucket}), \
+         so nothing opposes the saving and this refusal does not hold"
+    );
+    // THE VERDICT: a LOSS, because the cost is paid at the higher multiplier.
+    assert!(
+        net < 0.0,
+        "keying the block list by address now NETS {net:+.2} B/key rather than losing. The \
+         multipliers or the widths have moved -- re-price it, because the refusal recorded here \
+         rests on the cost being paid per bucket and the saving per block"
+    );
+}
+/// THE PUBLISHED `strings` FIGURE FOLLOWS FROM THE SLOT'S WIDTH, SO IT IS DERIVED AND CHECKED
+/// HERE RATHER THAN RE-MEASURED BY HAND.
+///
+/// The README publishes the string table's per-key cost at two key counts either side of a table
+/// doubling. That figure is not independent of this crate's layout: the table holds one
+/// `(Arc<str>, ObjectSlot)` per bucket plus hashbrown's control byte, so widening the slot moves
+/// the published number by a predictable amount. This computes it from `size_of` and asserts the
+/// README says the same thing.
+///
+/// WHY THIS TEST EXISTS AT ALL. The figure went stale and nothing caught it. The tests that
+/// MEASURE it print a report and assert nothing, so they are reporters rather than guards; both
+/// are `#[cfg(feature = "alloc-probe")]` and `#[ignore]`, so no default gate builds them and no
+/// CI step runs them; and for a while the lib test target did not compile, so even by name they
+/// could not run. Three independent reasons a number can rot, and the fix for the one that is
+/// DERIVABLE is to derive it in a test that runs by default.
+///
+/// WHAT THIS DOES NOT COVER, said plainly: the resident-index totals in the same README paragraph
+/// depend on every map in `ShardState`, not on one type's width, so they cannot be derived. They
+/// are reported by `where_the_resident_index_bytes_go_on_both_routing_ranges` and
+/// `the_per_key_index_figure_is_a_sawtooth`, which must be run BY NAME with
+/// `--features alloc-probe -- --ignored` after any layout change. This test failing is a signal
+/// to do exactly that.
+#[test]
+fn the_published_string_table_figure_follows_from_the_slot_width() {
+    // One bucket: the handle, the slot, and hashbrown's control byte.
+    let bucket = std::mem::size_of::<std::sync::Arc<str>>()
+        + std::mem::size_of::<crate::engine::object_record::ObjectSlot>()
+        + 1;
+
+    // The two phases the README quotes. hashbrown holds 7/8 load, so a capacity of 1,792 is 2,048
+    // buckets and 3,584 is 4,096, and the table carries a 16-byte header either way. Both totals
+    // are asserted against what the probe actually weighed, so the MODEL is checked before the
+    // figures derived from it are believed -- a derivation that silently stopped matching the
+    // allocator would otherwise publish a tidy wrong number.
+    let at_1792_bytes = 2048 * bucket + 16;
+    let at_1800_bytes = 4096 * bucket + 16;
+    assert_eq!(
+        at_1792_bytes, 133_136,
+        "the modelled string-table size no longer matches what the allocator probe weighed at 1,792 keys; re-run where_the_resident_index_bytes_go_on_both_routing_ranges with --features alloc-probe -- --ignored and reconcile the model before trusting any figure derived from it"
+    );
+    assert_eq!(at_1800_bytes, 266_256, "likewise at 1,800 keys");
+
+    let at_1792 = at_1792_bytes as f64 / 1_792.0;
+    let at_1800 = at_1800_bytes as f64 / 1_800.0;
+
+    // And the README must say so. Reading the file is the point: a figure that lives only in prose
+    // has no other way to fail.
+    let readme = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
+    )
+    .expect("the README must be readable");
+    for value in [at_1792, at_1800] {
+        let text = format!("{value:.1}");
+        assert!(
+            readme.contains(&text),
+            "the README does not publish {text} B/key, which is what the current slot width gives (bucket {bucket} B). The published string-table figures are stale: re-measure with --features alloc-probe -- --ignored and update the README paragraph."
+        );
+    }
+
+    // A ONE-SIDED CHECK WOULD PASS ON A README THAT SAYS NOTHING, so the sawtooth ratio the same
+    // sentence claims is checked too: the table doubles while the key count barely moves.
+    let ratio = at_1800 / at_1792;
+    assert!(
+        (ratio - 1.99).abs() < 0.01,
+        "the doubling no longer gives the 1.99x the README claims, it gives {ratio:.2}x"
+    );
+}
+/// Pinned on its own, because a width pin admits every alignment that divides it.
+const _: () = assert!(
+    std::mem::align_of::<(std::sync::Arc<str>, crate::engine::object_record::ObjectSlot)>() == 8
+);
+
+/// WHAT THE LOOKUP'S SORTED KEY ORDER IS WORTH TO THE PUBLISHED DENOMINATOR.
+///
+/// # THE HALF THIS ARM CLOSES
+///
+/// `what_an_arena_for_the_key_characters_would_save` splits a 36.6 B/key ceiling into 20.6 on the
+/// payload row and 16.0 on the holder slots, and leaves one quarter of it UNPRICED: `strings` is a
+/// `HashMap`, so `hashbrown::HashTable` is the right shape for its 8 bytes, but
+/// `object_block_lookup` is a `BTreeMap` with no raw-entry API and no comparator hook, so its 8
+/// bytes need the container changed as well. That note says the question is whether the iteration
+/// order is load-bearing, and that it was not established. This establishes it.
+///
+/// # THE READERS DO NOT CARE. THE COMPRESSOR DOES.
+///
+/// `ObjectBlockLookup` keeps `by_model` private and exposes exactly two order-revealing methods,
+/// `iter` and `values`. Renaming both and building `--all-targets --features alloc-probe` produced
+/// **24 `E0599` diagnostics**, which is the caller set counted by the compiler rather than by a
+/// grep over a method name. Twenty-two are tests. The two in production are both **commutative**:
+///
+///   * `BlockKeysByPosition::from_lookup` fills two `HashMap`s, keyed by
+///     `(routing_bucket, block_ref_key)` and by handle, so each identity lands in one slot
+///     whatever order it is reached in.
+///   * `object_manager_stats` sums `BlockRefs::len` over `values()`.
+///
+/// So no production READER depends on the order, and the ground-2 refusal of an integer address
+/// (the written-key inversion) does not rest on it either.
+///
+/// **But the served index is ZSTD-COMPRESSED** -- level 3, under both container codecs, the
+/// msgpack default and the JSON one -- and the denominator of the published amplification figure
+/// is `encode_index_bytes(shard).len()`, which is that compressed length. Sorted keys share long
+/// prefixes with their neighbours and land inside the match window; shuffled keys do not. So
+/// swapping the container would move the published ratio **through the compressor**, with nothing
+/// about resident memory changed.
+///
+/// That is the basis-mixing trap this campaign keeps walking into, in its most flattering
+/// direction: the index would look BETTER -- a larger denominator is a smaller ratio -- while the
+/// 8 bytes bought are real and the improvement in the headline is not.
+///
+/// # WHAT THIS MEASURES, AND WHAT IT DELIBERATELY DOES NOT
+///
+/// It isolates the MECHANISM: the same key corpus, the same `rmp_serde` shape, the same zstd
+/// level, differing in NOTHING but the order of the entries. Both arms encode a `Vec<(String,
+/// u64)>`, so the framing bytes are identical between them and the delta is the order alone.
+///
+/// It is NOT the shift in the denominator itself. That would need the real image encoded twice
+/// with the lookup in two orders, which means changing a production container to find out what
+/// changing a production container costs. The isolation bounds the effect and names its sign,
+/// which is what a refusal needs; a reader wanting the exact denominator shift has to build it.
+///
+/// The shuffle is a FIXED-SEED LCG, not a hash. A hash-ordered arm would be seeded per process
+/// and this figure would not reproduce.
+///
+/// rust-internal: measures this crate's own encoder, no product behaviour
+///
+///   cargo test --features alloc-probe -p temporalstore-rust --lib what_the_lookups_sorted_key_order_is_worth_to_the_published_denominator -- --ignored --nocapture --test-threads=1
+#[test]
+#[cfg(feature = "alloc-probe")]
+#[ignore = "compresses two key corpora twice over; run by name"]
+fn what_the_lookups_sorted_key_order_is_worth_to_the_published_denominator() {
+    /// The level `wrap_index_json` and `encode_index_msgpack` both pass to zstd.
+    const LEVEL: i32 = 3;
+    const ONE_X: usize = 1_792;
+    const FOUR_X: usize = 7_168;
+
+    // A fixed-seed LCG, so the shuffled arm is the SAME permutation on every run and on every
+    // machine. Numerical Recipes' constants; the generator is not the subject, reproducibility is.
+    let shuffled_order = |n: usize| -> Vec<usize> {
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut state: u32 = 0x5EED_1234;
+        for index in (1..n).rev() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let pick = (state >> 8) as usize % (index + 1);
+            order.swap(index, pick);
+        }
+        order
+    };
+
+    let measure = |keys: usize| -> (usize, usize, usize) {
+        // The lookup's own key shape, so this is the corpus the 32.0 row is measured on.
+        let entries: Vec<(String, u64)> =
+            (0..keys).map(|i| (format!("amp-{i:06}"), i as u64)).collect();
+
+        let sorted_body = rmp_serde::to_vec(&entries).expect("msgpack encodes the sorted body");
+        let shuffled: Vec<(String, u64)> =
+            shuffled_order(keys).into_iter().map(|i| entries[i].clone()).collect();
+        let shuffled_body =
+            rmp_serde::to_vec(&shuffled).expect("msgpack encodes the shuffled body");
+
+        // THE FRAMING IS IDENTICAL, ASSERTED. Both arms hold the same entries in the same shape,
+        // so the uncompressed bytes must be the same length -- if they are not, the two arms differ
+        // in something besides order and the delta below is not the order's.
+        assert_eq!(
+            sorted_body.len(),
+            shuffled_body.len(),
+            "the two orders encoded to different uncompressed lengths ({} against {}), so they \
+             differ in more than the order and this arm is not measuring the order",
+            sorted_body.len(),
+            shuffled_body.len()
+        );
+
+        let sorted = zstd::stream::encode_all(sorted_body.as_slice(), LEVEL)
+            .expect("zstd compresses the sorted body");
+        let shuffled_out = zstd::stream::encode_all(shuffled_body.as_slice(), LEVEL)
+            .expect("zstd compresses the shuffled body");
+        (sorted_body.len(), sorted.len(), shuffled_out.len())
+    };
+
+    let (raw1, sorted1, shuffled1) = measure(ONE_X);
+    let (raw4, sorted4, shuffled4) = measure(FOUR_X);
+    assert_eq!(4 * ONE_X, FOUR_X, "the arms must be exactly 4.0x apart");
+
+    let per = |bytes: usize, keys: usize| bytes as f64 / keys as f64;
+    println!();
+    println!("  WHAT THE SORTED ORDER IS WORTH TO ZSTD, AT THE LEVEL THE INDEX IS WRITTEN AT");
+    println!("  (level {LEVEL}; same entries, same msgpack shape, only the order differs)");
+    println!();
+    println!(
+        "    {:<34} {:>12} {:>12} {:>10}",
+        "B/key", "1x (1,792)", "4x (7,168)", "delta"
+    );
+    for (name, a, b) in [
+        ("uncompressed body", per(raw1, ONE_X), per(raw4, FOUR_X)),
+        ("zstd, SORTED (what ships)", per(sorted1, ONE_X), per(sorted4, FOUR_X)),
+        ("zstd, SHUFFLED", per(shuffled1, ONE_X), per(shuffled4, FOUR_X)),
+    ] {
+        println!("    {name:<34} {a:>12.2} {b:>12.2} {:>10.2}", b - a);
+    }
+    let cost1 = per(shuffled1, ONE_X) - per(sorted1, ONE_X);
+    let cost4 = per(shuffled4, FOUR_X) - per(sorted4, FOUR_X);
+    println!();
+    println!(
+        "    LOSING THE SORTED ORDER ADDS {cost1:.2} B/key at 1x, {cost4:.2} at 4x \
+         ({:.1}% and {:.1}% of the compressed body)",
+        100.0 * cost1 / per(sorted1, ONE_X),
+        100.0 * cost4 / per(sorted4, FOUR_X)
+    );
+    println!();
+    println!("    THE DENOMINATOR OF THE PUBLISHED RATIO IS THIS COMPRESSED LENGTH, so a container");
+    println!("    swap INFLATES it and so LOWERS the published amplification -- while nothing about");
+    println!("    resident memory has changed. The 8 B/key is real; that improvement is not.");
+    println!();
+
+    // --- AND AGAINST THE REAL DENOMINATOR, MEASURED HERE rather than copied from the arm that
+    // --- publishes it. A figure quoted across arms goes stale; this one cannot.
+    let real_denominator_per_key = {
+        use crate::types::{Command, ExecuteRequest};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = probe_engine_on(dir.path(), 1023);
+        for index in 0..ONE_X {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("amp-{index:06}"),
+                    value: vec![b'v'; 256],
+                },
+            });
+            assert!(response.status.ok, "write {index}: {:?}", response.status);
+        }
+        let candidates: Vec<u32> = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            shard.bucket_index.bucket_map.keys().copied().collect()
+        });
+        let lifecycle =
+            engine.apply_storage_lifecycle(crate::engine::reports::StorageLifecycleRequest {
+                shard_id: 1,
+                selected_dump_buckets: candidates.clone(),
+                max_dump_buckets_per_round: candidates.len(),
+                ..Default::default()
+            });
+        std::hint::black_box(&lifecycle);
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard is loaded");
+            crate::engine::encode_index_bytes(shard).len() as f64 / ONE_X as f64
+        })
+    };
+    assert!(
+        real_denominator_per_key > 0.0,
+        "the encoded image came out empty, so there is no denominator to compare against"
+    );
+    println!("  AGAINST THE REAL DENOMINATOR, MEASURED ON THIS SHARD RATHER THAN QUOTED");
+    println!(
+        "    the whole encoded index is {real_denominator_per_key:.1} B/key at {ONE_X} keys"
+    );
+    println!(
+        "    losing the sorted order adds {cost4:.2} B/key to it, which is {:.1}% of the denominator",
+        100.0 * cost4 / real_denominator_per_key
+    );
+    println!("    a larger denominator is a SMALLER published ratio, so the swap would report an");
+    println!("    improvement it did not make. Price the 8 B/key against an UNCHANGED denominator.");
+    println!();
+
+    // --- THE SIGN, which is the whole refusal: sorted compresses better.
+    assert!(
+        sorted1 < shuffled1 && sorted4 < shuffled4,
+        "the shuffled order compressed to no more than the sorted one ({sorted1} vs {shuffled1} \
+         at {ONE_X}, {sorted4} vs {shuffled4} at {FOUR_X}). The refusal rests on sorted keys \
+         sharing prefixes with their neighbours inside zstd's match window -- if that has stopped \
+         being true at this level and this key shape, a container swap no longer moves the \
+         published denominator and the `object_block_lookup` half of the slot saving is cleared of \
+         this objection. Re-price it rather than loosening this assertion."
+    );
+    // --- AND THE COST MUST AGREE ACROSS THE 4.0x, or it is a constant wearing a per-key label.
+    assert!(
+        (cost1 - cost4).abs() <= 0.25 * cost1.abs().max(0.1),
+        "losing the sorted order costs {cost1:.2} B/key at {ONE_X} keys and {cost4:.2} at \
+         {FOUR_X}. Those must agree, or the figure is a constant divided by keys."
+    );
+    // --- AND BOTH ARMS MUST ACTUALLY COMPRESS, so the comparison is not of two incompressible
+    // --- blobs where the order could not matter either way.
+    assert!(
+        sorted4 * 2 < raw4,
+        "the sorted body compressed {raw4} bytes to {sorted4}, under 2:1. These keys are highly \
+         repetitive, so a poor ratio means the body is not what this arm thinks it is."
+    );
+}
+
+/// WHAT THE CONTAINER KINDS BLOCK REFS COST WHERE THEY LIVE NOW, AND WHAT MOVING THEM COULD SAVE.
+///
+/// # WHY THIS EXISTS BEFORE THE MIGRATION AND NOT AFTER
+///
+/// `what_folding_the_block_refs_into_the_slot_would_save` priced the slot fold BEFORE it was built,
+/// and the fold then landed at the figure it predicted. This is the same step for the kinds that
+/// fold did NOT reach: `hash`, `set`, `zset` and `list`, whose rows live in `RecordedMap` and whose
+/// refs are therefore still served from `object_block_lookup`.
+///
+/// It is wanted now because NOBODY HAS MEASURED WHAT THAT LOOKUP COSTS ON A CORPUS THAT HAS
+/// CONTAINER OBJECTS. The published per-key figure is measured on a string-only corpus, where the
+/// lookup reads 0.0 B/key for the honest reason that every string had its refs adopted into its
+/// slot row. So the value of retiring the lookup is, today, unknown -- and a migration whose saving
+/// is unknown cannot be weighed against what it costs.
+///
+/// # WHAT IT COSTS, WHICH IS THE HALF THAT IS EASY TO FORGET
+///
+/// `object_block_lookup` is `#[serde(default, skip_serializing)]`: it is DERIVED and rebuilt from
+/// what the decode reads, so every byte it holds is RESIDENT and none of it is durable. The row it
+/// would move into is in a DURABLE map. So the trade is not "two structures become one" -- it is
+/// RESIDENT BYTES REMOVED AGAINST DURABLE BYTES ADDED, and `ObjectBlockLookup` own doc declines the
+/// move on exactly that ground: a carrier row in a durable map whose outer iteration feeds the dump
+/// manifest digest changes what a restore validates.
+///
+/// This arm prices the resident side only. It does not price the durable side, and it is not an
+/// argument that the move should happen.
+///
+/// # WHAT IT DOES NOT CLAIM
+///
+/// A CEILING ON THE SAVING, for the same reason the sibling arm gives: the lookup is nested, model
+/// then key, and what a flat per-object home would cost is not priced here. The elements value a
+/// container kind already holds is IDENTICAL under both shapes, so it cancels and is deliberately
+/// absent -- what is weighed is the holder the refs need, not the object.
+///
+/// THE PAID SIDE IS AN UPPER BOUND, not a measurement: a `BlockRefs` moved into an existing value
+/// costs at most its own width, and could cost nothing if it lands in padding that value already
+/// carries. Pricing that needs the real `K::Elements` and is a separate question.
+///
+/// rust-internal: measures this crate own structures, no product behaviour
+///
+///   cargo test --features alloc-probe -p temporalstore-rust --lib what_the_container_kinds_refs_cost_where_they_live -- --ignored --nocapture --test-threads=1
+#[test]
+#[cfg(feature = "alloc-probe")]
+#[ignore = "builds nested maps at two corpus sizes under the counting allocator; run by name"]
+fn what_the_container_kinds_refs_cost_where_they_live() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// 7/8 of 2,048 -- the most a 2,048-bucket table holds, so a hash table here is exactly full.
+    const ONE_X: usize = 1_792;
+    /// 7/8 of 8,192, and exactly 4.0x `ONE_X`, so a per-key figure and a slope must agree.
+    const FOUR_X: usize = 7_168;
+
+    /// THE FOUR KINDS THAT HAVE NO SLOT ROW, named rather than counted, so a kind leaving this
+    /// list has to be deleted from it by hand.
+    const CONTAINER_KINDS: &[&str] = &["hash", "set", "zset", "list"];
+
+    let key = |i: usize| -> Arc<str> { Arc::from(format!("k{i:08}").as_str()) };
+    // The single-block arm, which the corpus is almost entirely made of. 16 B, pinned.
+    let one_ref = || BlockRefs::One(BlockLookupRef { routing_bucket: 7, block_ref_key: 2 });
+
+    // THE SHIPPED SHAPE: nested model -> key -> refs, with the objects spread across the four
+    // container kinds as the write path spreads them. Keys are SHARED with the holder the object
+    // already has, because the adoption puts every holder on one allocation -- so what the lookup
+    // costs over nothing is the key FIELD and the containers, never the characters.
+    let weigh_lookup = |n: usize| -> u64 {
+        let models: Vec<Arc<str>> = CONTAINER_KINDS.iter().map(|k| Arc::from(*k)).collect();
+        let mut lookup: BTreeMap<Arc<str>, BTreeMap<Arc<str>, BlockRefs>> = BTreeMap::new();
+        for i in 0..n {
+            let model = Arc::clone(&models[i % models.len()]);
+            lookup.entry(model).or_default().insert(key(i), one_ref());
+        }
+        let held: usize = lookup.values().map(BTreeMap::len).sum();
+        assert_eq!(
+            n, held,
+            "the lookup must hold every object once, or this weighs a different population than \
+             the per-key divisor claims"
+        );
+        assert_eq!(
+            CONTAINER_KINDS.len(),
+            lookup.len(),
+            "every container kind must be populated, or the nesting cost is measured over fewer \
+             models than ship"
+        );
+        deep_heap_bytes(&lookup)
+    };
+
+    println!();
+    println!("  WIDTHS");
+    for (name, w) in [
+        ("ModelKey (Arc<str>)", std::mem::size_of::<Arc<str>>()),
+        ("BlockRefs (One|Many union)", std::mem::size_of::<BlockRefs>()),
+        ("BlockLookupRef", std::mem::size_of::<BlockLookupRef>()),
+        ("lookup entry: (key, refs)", std::mem::size_of::<(Arc<str>, BlockRefs)>()),
+    ] {
+        println!("    {name:<30} {w:>4} B");
+    }
+
+    let one = weigh_lookup(ONE_X);
+    let four = weigh_lookup(FOUR_X);
+    let one_per = one as f64 / ONE_X as f64;
+    let four_per = four as f64 / FOUR_X as f64;
+    let slope = (four as f64 - one as f64) / (FOUR_X - ONE_X) as f64;
+    let paid = std::mem::size_of::<BlockRefs>() as f64;
+
+    println!();
+    println!("  WHAT THE LOOKUP COSTS FOR CONTAINER OBJECTS (resident, derived, never written)");
+    println!("    {ONE_X:>6} objects: {one:>10} B   {one_per:>8.2} B/object");
+    println!("    {FOUR_X:>6} objects: {four:>10} B   {four_per:>8.2} B/object");
+    println!("    slope between the two arms: {slope:>8.2} B/object");
+    println!();
+    println!("  THE TRADE, BOTH SIDES");
+    println!("    resident removed, at most : {four_per:>8.2} B/object");
+    println!("    durable added, at most    : {paid:>8.2} B/object (a BlockRefs in an existing value)");
+    println!("    net resident saving       : {:>8.2} B/object", four_per - paid);
+    println!();
+
+    // THE SLOPE AND THE PER-KEY FIGURE MUST AGREE, which is the phase discipline the sibling arm
+    // uses: a hashbrown or B-tree cost per key is a step function of n, so two arms in different
+    // phases can differ with nothing to give it away. Both counts are 7/8 of a power of two.
+    let spread = (slope - four_per).abs() / four_per;
+    assert!(
+        spread < 0.25,
+        "the slope ({slope:.2}) and the per-object figure ({four_per:.2}) disagree by {:.1}%, so \
+         one of the two corpus sizes is in a different table phase and neither figure describes \
+         the shipped shape",
+        100.0 * spread
+    );
+    // AND THE SAVING MUST BE POSITIVE TO BE WORTH THE QUESTION AT ALL. If a `BlockRefs` in the row
+    // costs as much as the whole lookup entry, the migration buys nothing resident and the
+    // recorded decline needs no further argument.
+    assert!(
+        four_per > paid,
+        "the lookup costs {four_per:.2} B/object and a row-carried BlockRefs costs {paid:.2}, so \
+         moving them saves nothing resident while the durable cost is paid for no gain"
     );
 }

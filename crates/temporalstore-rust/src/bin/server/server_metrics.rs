@@ -64,6 +64,8 @@ fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
         ("rejected_background", stats.rejected_background_total),
         ("timed_out", stats.timed_out_total),
         ("dump", stats.dump_runs),
+        ("dump_failed", stats.storage_dump_failures),
+        ("expiry_sweep_failed", stats.expiry_sweep_failures),
         ("compaction", stats.compaction_runs),
         ("gc", stats.gc_runs),
         ("storage_manager", stats.storage_manager_runs),
@@ -74,6 +76,56 @@ fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
         out.push_str(&value.to_string());
         out.push('\n');
     }
+    out.push_str("# HELP temporalstore_storage_manager_stage_seconds_total Time spent in each storage manager stage, summed over rounds.
+");
+    out.push_str("# TYPE temporalstore_storage_manager_stage_seconds_total counter
+");
+    out.push_str("# HELP temporalstore_storage_manager_stage_rounds_total Rounds that ran each storage manager stage.
+");
+    out.push_str("# TYPE temporalstore_storage_manager_stage_rounds_total counter
+");
+    out.push_str("# HELP temporalstore_storage_manager_stage_max_seconds Longest single run of each storage manager stage.
+");
+    out.push_str("# TYPE temporalstore_storage_manager_stage_max_seconds gauge
+");
+    for (stage, timing) in &stats.storage_manager_stage_timing {
+        out.push_str(&format!(
+            "temporalstore_storage_manager_stage_seconds_total{{stage=\"{stage}\"}} {}
+",
+            timing.total_us as f64 / 1e6
+        ));
+        out.push_str(&format!(
+            "temporalstore_storage_manager_stage_rounds_total{{stage=\"{stage}\"}} {}
+",
+            timing.rounds_executed
+        ));
+        out.push_str(&format!(
+            "temporalstore_storage_manager_stage_max_seconds{{stage=\"{stage}\"}} {}
+",
+            timing.max_us as f64 / 1e6
+        ));
+    }
+    // Cumulative counts a loop-only server never had: the stage timers above say how long expire
+    // and evict ran, not how much they did. Rate of the first against the rate of writes that
+    // carry a deadline says whether expiry keeps up.
+    out.push_str("# HELP temporalstore_storage_manager_expired_records_total Keys the expire stage has removed.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_expired_records_total counter\n");
+    out.push_str(&format!(
+        "temporalstore_storage_manager_expired_records_total {}\n",
+        stats.expired_records_removed
+    ));
+    out.push_str("# HELP temporalstore_storage_manager_expiry_overdue_keys Keys whose deadline has passed and that the expire stage has not removed yet.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_expiry_overdue_keys gauge\n");
+    out.push_str(&format!(
+        "temporalstore_storage_manager_expiry_overdue_keys {}\n",
+        runtime.engine().expiry_overdue_keys()
+    ));
+    out.push_str("# HELP temporalstore_storage_manager_evict_runs_total Rounds in which the evict stage ran.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_evict_runs_total counter\n");
+    out.push_str(&format!(
+        "temporalstore_storage_manager_evict_runs_total {}\n",
+        stats.storage_manager_evict_runs
+    ));
     out.push_str("# HELP temporalstore_data_node_runtime_queue_depth Current data node runtime queue depth.\n");
     out.push_str("# TYPE temporalstore_data_node_runtime_queue_depth gauge\n");
     out.push_str("temporalstore_data_node_runtime_queue_depth ");
@@ -140,13 +192,60 @@ fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
         out.push_str(&value.to_string());
         out.push('\n');
     }
+    append_storage_manager_loop_metrics(out, &stats);
     if let Some(report) = runtime.last_storage_manager_cycle_report() {
         append_storage_manager_cycle_metrics(out, &report);
     }
 }
 
+/// What the shipped loop reports each round, from the runtime's own counters. The on-demand cycle
+/// report below carries the same backlog signals, but a running server never runs one, so a scrape
+/// could not say how close the log was to the dump gate or what a dump cost.
+fn append_storage_manager_loop_metrics(out: &mut String, stats: &temporalstore_rust::DataNodeRuntimeStats) {
+    out.push_str("# HELP temporalstore_storage_manager_pressure_loop Backlog the periodic loop read on its last round that ran, by signal. A round that does not run (a shard still replaying its log) leaves the value unchanged, and the loop covers every shard in turn, so this is the last shard it ran, not a sum.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_pressure_loop gauge\n");
+    for (signal, value) in [
+        ("wal_bytes", stats.storage_manager_loop_wal_bytes),
+        ("undumped_wal_records", stats.storage_manager_loop_undumped_wal_records),
+        ("dirty_slots", stats.storage_manager_loop_dirty_buckets),
+        ("index_log_bytes", stats.storage_manager_loop_index_log_bytes),
+    ] {
+        out.push_str(&format!(
+            "temporalstore_storage_manager_pressure_loop{{signal=\"{signal}\"}} {value}\n"
+        ));
+    }
+    for (name, help, kind, value) in [
+        (
+            "temporalstore_storage_manager_dump_buckets_total",
+            "Buckets covered by the loop's dumps.",
+            "counter",
+            stats.storage_manager_dump_buckets as f64,
+        ),
+        (
+            "temporalstore_storage_manager_dump_logical_bytes_total",
+            "Logical bytes of the buckets the loop's dumps covered.",
+            "counter",
+            stats.storage_manager_dump_logical_bytes as f64,
+        ),
+        (
+            "temporalstore_storage_manager_dump_seconds_total",
+            "Time inside the loop's dump call, summed over dumps.",
+            "counter",
+            stats.storage_manager_dump_us_total as f64 / 1e6,
+        ),
+        (
+            "temporalstore_storage_manager_dump_max_seconds",
+            "Longest single dump the loop took.",
+            "gauge",
+            stats.storage_manager_dump_us_max as f64 / 1e6,
+        ),
+    ] {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"));
+    }
+}
+
 fn append_storage_manager_cycle_metrics(out: &mut String, report: &StorageManagerCycleReport) {
-    out.push_str("# HELP temporalstore_storage_manager_pressure Last StorageManager pressure snapshot by shard and signal.\n");
+    out.push_str("# HELP temporalstore_storage_manager_pressure Pressure snapshot of the last on-demand storage cycle, by signal. The periodic loop reports its own in temporalstore_storage_manager_pressure_loop.\n");
     out.push_str("# TYPE temporalstore_storage_manager_pressure gauge\n");
     let pressure = &report.pressure_snapshot;
     for (signal, value) in [
@@ -220,6 +319,8 @@ fn append_storage_manager_cycle_metrics(out: &mut String, report: &StorageManage
     out.push_str("# TYPE temporalstore_storage_manager_phase_skipped gauge\n");
     out.push_str("# HELP temporalstore_storage_manager_phase_duration_ms Last StorageManager phase duration.\n");
     out.push_str("# TYPE temporalstore_storage_manager_phase_duration_ms gauge\n");
+    out.push_str("# HELP temporalstore_storage_manager_phase_duration_us Last StorageManager phase duration in microseconds.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_phase_duration_us gauge\n");
     out.push_str("# HELP temporalstore_storage_manager_phase_pressure Last StorageManager phase pressure counters by kind.\n");
     out.push_str("# TYPE temporalstore_storage_manager_phase_pressure gauge\n");
     out.push_str("# HELP temporalstore_storage_manager_phase_work Last StorageManager phase work counters by kind.\n");
@@ -259,6 +360,15 @@ fn append_storage_manager_cycle_metrics(out: &mut String, report: &StorageManage
             report.shard_id,
             &stage.stage,
             stage.duration_ms,
+        );
+        // Beside the millisecond gauge, not instead of it: a sub-millisecond stage reads 0
+        // there, which is why the round could not name the stage that paid.
+        append_storage_manager_phase_value(
+            out,
+            "temporalstore_storage_manager_phase_duration_us",
+            report.shard_id,
+            &stage.stage,
+            stage.duration_us,
         );
         for (kind, value) in [
             ("score", stage.pressure_score),
@@ -496,7 +606,8 @@ fn append_ingestion_metrics(out: &mut String, engine: &TemporalEngine) {
 fn start_heartbeat_loop(
     engine: TemporalEngine,
     runtime: DataNodeRuntime,
-    meta_addr: String,
+    raft_state: Option<ServerRaftState>,
+    meta_control: DatanodeMetadata,
     server_addr: String,
     binary_version: String,
     interval_ms: u64,
@@ -509,7 +620,8 @@ fn start_heartbeat_loop(
         let _ = send_heartbeat(
             &engine,
             &runtime,
-            &meta_addr,
+            raft_state.as_ref(),
+            &meta_control,
             &server_addr,
             &binary_version,
             boot_time_ms,

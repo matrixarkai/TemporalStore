@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! WHY A PAGE ENTRY CARRIES ITS OBJECT'S KEY BESIDE AN ID DERIVED FROM THAT SAME KEY.
+//! WHY A BLOCK ENTRY CARRIES ITS OBJECT'S KEY BESIDE AN ID DERIVED FROM THAT SAME KEY.
 //!
 //! `BlockIndex` holds `object_key: Arc<str>` and `address: BlockAddress`, and the address holds an
 //! `object_id: u64` computed from the key. That reads like the identity stated twice, and #1974
@@ -9,44 +9,44 @@
 //! about thirty sites. This module is the refutation of removing the key, and it exists because the
 //! refutation is NOT the one the shape suggests.
 //!
-//! THE ID DOES NOT NAME AN OBJECT. It names a TRIPLE: the component is folded into it alongside the
-//! kind and the key, so two pages of one object under different components carry DIFFERENT ids and
-//! no page of a multi-component object shares an id with any other. `address_footprint` recorded
-//! that as a note about a fixture ("a component is its own object rather than another block") and
-//! `bucket_fill` recorded it as a property of the page handle. Neither drew the consequence, and the
+//! THE ID DOES NOT NAME AN OBJECT. It names a TRIPLE: the element name is folded into it alongside the
+//! kind and the key, so two blocks of one object under different element names carry DIFFERENT ids and
+//! no block of a multi-element-name object shares an id with any other. `address_footprint` recorded
+//! that as a note about a fixture ("an element name is its own object rather than another block") and
+//! `bucket_fill` recorded it as a property of the block handle. Neither drew the consequence, and the
 //! consequence is what decides this:
 //!
-//!   * A reader that matches a page against a caller's kind AND key AND component could be served
+//!   * A reader that matches a block against a caller's kind AND key AND element name could be served
 //!     by the id. The caller holds all three and `ShardState` holds the shard, so the id is
 //!     computable where the comparison happens. Five readers are of that shape.
-//!   * A reader that is COMPONENT-BLIND cannot. `bucket_index_component_block_addresses` is the
-//!     sharpest: it is the whole-object read path, it asks for EVERY COMPONENT of one key, and its
-//!     caller holds a key and no component list. The ids it would have to match are not derivable
-//!     from what it is given -- computing them needs the components, which are the answer it was
+//!   * A reader that is ELEMENT NAME-BLIND cannot. `bucket_index_element_name_block_addresses` is the
+//!     sharpest: it is the whole-object read path, it asks for EVERY ELEMENT NAME of one key, and its
+//!     caller holds a key and no element name list. The ids it would have to match are not derivable
+//!     from what it is given -- computing them needs the element names, which are the answer it was
 //!     called to produce. That is not a reader missing a parameter. It is a reader asking a question
 //!     the id cannot express.
 //!
 //! AND THE STORED SPELLING IS THE KEY'S CHARACTERS. `block_index_written_key` renders the page
-//! index's own map key through `block_ref_key_from_parts` as `kind:object_key:component:...`, and
+//! index's own map key through `block_ref_key_from_parts` as `kind:object_key:element_name:...`, and
 //! that string is what a dump writes and what the replay log shares. `blocks_per_bucket` pinned the
-//! COMPONENT's place in it -- found by mutation, because dropping a field from that key leaves every
+//! ELEMENT NAME's place in it -- found by mutation, because dropping a field from that key leaves every
 //! key distinct (the addresses differ), so uniqueness, key counts and ordering all still pass. The
 //! object key's place in it was pinned by nothing, and a mutation dropping it would have survived
 //! for exactly the same reason. It is pinned here.
 //!
 //! WHAT IS NOT CLAIMED, because it is only a missing parameter. `release_bucket_blocks` compares a
-//! resident page against one derived from the model maps through `released_block_identity`, whose
-//! own doc excludes `object_id` because "the model map's copy of the same page may not carry it".
+//! resident block against one derived from the model maps through `released_block_identity`, whose
+//! own doc excludes `object_id` because "the model map's copy of the same block may not carry it".
 //! That exclusion is real but it is not a pin on the KEY: `derive_released_block_identities` already
 //! takes the shard, so it could compute the id on the derived side and compare on that. The two
 //! sites in that function that DO need the characters are its lookup probes -- `block_refs_for` and
 //! `remove_object_block_lookup_entry` -- because `ObjectBlockLookup` is character-keyed, per object,
-//! above the component. This distinction is drawn because the campaign has now three times found a
+//! above the element name. This distinction is drawn because the campaign has now three times found a
 //! reader that "cannot be given what it needs" to merely lack an argument.
 //!
 //! AND THE FALLBACK SITES PIN NOTHING HERE. Every
 //! `unwrap_or_else(|| stable_block_object_id(..))` reads its key from the model-map walk or from a
-//! command parameter, never from a page entry -- so `reload_released_bucket` does not read this field
+//! command parameter, never from a block entry -- so `reload_released_bucket` does not read this field
 //! at all. Its one mention is a struct-literal WRITE, fed by
 //! `collect_model_live_block_entries_in_bucket`: the model maps supply the characters and reload uses
 //! them to recompute the id. The "needs no hash fallback to answer" precondition on `BucketNode` is
@@ -54,8 +54,8 @@
 //!
 //! WHAT A HANDLE WOULD COST IS MEASURED ELSEWHERE AND STILL DECLINED.
 //! `a_handle_for_the_object_key_pays_only_above_the_measured_break_even` prices a four-byte index
-//! into a shared table at one entry per distinct object against sixteen bytes a page, and the
-//! break-even is 3.38 pages per object: it PAYS on containers at 100 and LOSES on routed keys at 1
+//! into a shared table at one entry per distinct object against sixteen bytes a block, and the
+//! break-even is 3.38 blocks per object: it PAYS on containers at 100 and LOSES on routed keys at 1
 //! and on a mixed store at 1.98. A handle would satisfy every reader here -- keeping the characters
 //! reachable is what a handle does -- so this module refutes REMOVING the field, not interning it.
 #![allow(clippy::all)]
@@ -71,7 +71,7 @@ use crate::engine::storage_bucket_internals::StoredModelKind;
 /// The range a production shard is loaded on: `TS_SHARD_END_ROUTING_BUCKET=1023` (#1973).
 const OPERATOR_END: u32 = 1023;
 
-/// The kind every fixture here uses. Hash is the kind whose objects carry real components, which is
+/// The kind every fixture here uses. Hash is the kind whose objects carry real element names, which is
 /// the population the whole module is about.
 const FIXTURE_KIND: StoredModelKind = StoredModelKind::Hash;
 
@@ -79,7 +79,7 @@ const FIXTURE_KIND: StoredModelKind = StoredModelKind::Hash;
 /// as a literal at the assertion that checks it.
 const CONTAINER_KEYS: usize = 8;
 const MEMBERS_PER_KEY: usize = 25;
-/// Routed keys for the CONTROL arm, where an object holds exactly one page.
+/// Routed keys for the CONTROL arm, where an object holds exactly one block.
 const ROUTED_KEYS: usize = 200;
 
 // =================================================================================================
@@ -128,8 +128,8 @@ fn ack_batch(engine: &TemporalEngine, commands: Vec<Command>) {
     }
 }
 
-/// Hash containers only: one key, `MEMBERS_PER_KEY` fields, each field its own page and its own
-/// component. The population where the id's granularity and the object's disagree.
+/// Hash containers only: one key, `MEMBERS_PER_KEY` fields, each field its own block and its own
+/// element name. The population where the id's granularity and the object's disagree.
 fn seed_hash_containers(engine: &TemporalEngine) {
     let mut commands = Vec::with_capacity(CONTAINER_KEYS * MEMBERS_PER_KEY);
     for k in 0..CONTAINER_KEYS {
@@ -144,7 +144,7 @@ fn seed_hash_containers(engine: &TemporalEngine) {
     ack_batch(engine, commands);
 }
 
-/// Keys holding exactly one page each: the CONTROL population, where the mechanism predicts no
+/// Keys holding exactly one block each: the CONTROL population, where the mechanism predicts no
 /// effect at all.
 fn seed_routed_strings(engine: &TemporalEngine) {
     ack_batch(
@@ -158,50 +158,44 @@ fn seed_routed_strings(engine: &TemporalEngine) {
     );
 }
 
-/// Every live page in shard 1, as the ids filed under each object key. The denominator for every
+/// Every live block in shard 1, as the ids filed under each object key. The denominator for every
 /// row below.
 fn ids_by_object_key(engine: &TemporalEngine) -> BTreeMap<String, Vec<u64>> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    // THE KEY A PAGE IS FILED UNDER COMES FROM THE LOOKUP BESIDE IT. It is both the grouping
-    // key below and the argument the id is derived from, so there is exactly one source for it
-    // here where there used to be one source read twice off the page.
-    let keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-        &shard.bucket_index.object_block_lookup,
-    );
-    let mut by_key: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.deleted {
-                continue;
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        // THE KEY A BLOCK IS FILED UNDER COMES FROM THE LOOKUP BESIDE IT. It is both the grouping
+        // key below and the argument the id is derived from, so there is exactly one source for it
+        // here where there used to be one source read twice off the block.
+        let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+        let mut by_key: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.deleted() {
+                    continue;
+                }
+                let Some((_, named)) = keys.live_identity(bucket.routing_bucket, *handle) else {
+                    panic!(
+                        "a live block at handle {handle} is named by nothing beside it, so this denominator would be short by one"
+                    )
+                };
+                by_key
+                    .entry(named.to_string())
+                    .or_default()
+                    .push(block.object_id(1, named));
             }
-            let Some((_, named)) = keys.live_identity(bucket.routing_bucket, *handle) else {
-                panic!(
-                    "a live page at handle {handle} is named by nothing beside it, so this                      denominator would be short by one"
-                )
-            };
-            by_key
-                .entry(named.to_string())
-                .or_default()
-                .push(block.object_id(1, named));
         }
-    }
-    by_key
+        by_key
+    })
 }
 
 /// A free-standing entry at a FIXED address, whose object id is the one the engine would compute
 /// for it. Taken from `stable_block_object_id` rather than invented, so a comparison between two of
 /// these is about the field that differs and the id that follows from it.
-fn entry_named(object_key: &str, component: Option<&str>) -> (Arc<str>, BlockIndex) {
+fn entry_named(object_key: &str, element_name: Option<&str>) -> (Arc<str>, BlockIndex) {
     let object_id = stable_block_object_id(1, FIXTURE_KIND.as_str(), object_key);
     (
         Arc::from(object_key),
-        BlockIndex {
-            model_id: FIXTURE_KIND,
-            address: ElementEntry::from_parts(9, 4_096, 96, Some(7), Some(object_id)),
-            dirty: false,
-            deleted: false,
-        },
+        BlockIndex::new(FIXTURE_KIND, ElementEntry::from_parts(9, 4_096, 96, Some(7), Some(object_id)), false, false),
     )
 }
 
@@ -209,57 +203,57 @@ fn entry_named(object_key: &str, component: Option<&str>) -> (Arc<str>, BlockInd
 // 1. THE ID NAMES A TRIPLE, NOT AN OBJECT.
 // =================================================================================================
 
-/// THE ID IS PER (SHARD, KIND, KEY), SO ONE OBJECT KEY HOLDS EXACTLY ONE ID HOWEVER MANY PAGES IT HAS.
+/// THE ID IS PER (SHARD, KIND, KEY), SO ONE OBJECT KEY HOLDS EXACTLY ONE ID HOWEVER MANY BLOCKS IT HAS.
 ///
-/// #1986 recorded the opposite, and this test asserted it: "the object id names a page's triple,
+/// #1986 recorded the opposite, and this test asserted it: "the object id names a block's triple,
 /// not an object". That was a DESCRIPTION OF A DEFECT rather than a property to preserve, and
-/// taking the component out of `stable_block_object_id` is what closes it. The three arms are
+/// taking the element name out of `stable_block_object_id` is what closes it. The three arms are
 /// INVERTED rather than deleted, so each still names the denominator it reads.
 ///
-///   1. FROM THE AUTHORITY. `stable_block_object_id` is asked once per component over one key --
-///      the same loop as before -- and the distinct answers counted. It is now ONE. The component
+///   1. FROM THE AUTHORITY. `stable_block_object_id` is asked once per element name over one key --
+///      the same loop as before -- and the distinct answers counted. It is now ONE. The element name
 ///      count is printed beside it and asserted greater than one, so an arm that stopped
-///      generating components could not report 1 for the wrong reason.
-///   2. OVER A REAL STORE. A hash container's pages are grouped by object key and the ids counted
-///      per key: one key, `MEMBERS_PER_KEY` pages, ONE id.
-///   3. THE CONTROL. A routed string key holds ONE page and its component was already `None`, so
-///      this change is the IDENTITY on it: one page, one id, before and after. That arm asserts
+///      generating element names could not report 1 for the wrong reason.
+///   2. OVER A REAL STORE. A hash container's blocks are grouped by object key and the ids counted
+///      per key: one key, `MEMBERS_PER_KEY` blocks, ONE id.
+///   3. THE CONTROL. A routed string key holds ONE block and its element name was already `None`, so
+///      this change is the IDENTITY on it: one block, one id, before and after. That arm asserts
 ///      the number it always asserted, which is what makes it a control -- if it moved, the
-///      collapse above would be something other than the component leaving the hash.
+///      collapse above would be something other than the element name leaving the hash.
 ///
 /// rust-internal: reads declarations and a seeded store, no product behaviour
 #[test]
 fn the_block_id_names_an_object_so_one_object_key_holds_exactly_one_id() {
     // --- 1. FROM THE AUTHORITY, WITH THE EXPECTATION DERIVED. ---
-    let components: Vec<String> = (0..MEMBERS_PER_KEY).map(|f| format!("f{f}")).collect();
+    let element_names: Vec<String> = (0..MEMBERS_PER_KEY).map(|f| format!("f{f}")).collect();
     assert!(
-        components.len() > 1,
-        "DENOMINATOR: {} component(s) generated. One id out of one component is arithmetic \
+        element_names.len() > 1,
+        "DENOMINATOR: {} element_name(s) generated. One id out of one element name is arithmetic \
          rather than a collapse, and every row below would be vacuous",
-        components.len()
+        element_names.len()
     );
-    // The id no longer TAKES a component, so the component is varied by asking once per
-    // component and counting how many DISTINCT answers come back.
-    let folded: BTreeSet<u64> = components
+    // The id no longer TAKES an element name, so the element name is varied by asking once per
+    // element name and counting how many DISTINCT answers come back.
+    let folded: BTreeSet<u64> = element_names
         .iter()
         .map(|_| stable_block_object_id(1, FIXTURE_KIND.as_str(), "h0"))
         .collect();
     println!(
-        "\n=== stable_block_object_id over ONE key and {} components ===",
-        components.len()
+        "\n=== stable_block_object_id over ONE key and {} element names ===",
+        element_names.len()
     );
     println!(
-        "  distinct ids: {} over {} components",
+        "  distinct ids: {} over {} element names",
         folded.len(),
-        components.len()
+        element_names.len()
     );
     assert_eq!(
         1,
         folded.len(),
-        "one key and {} distinct components produced {} distinct ids, not 1. The component has \
+        "one key and {} distinct element names produced {} distinct ids, not 1. The element name has \
          left the identity, so every element of this key is the SAME object and a \
-         component-blind reader can be served by the id rather than only by the key",
-        components.len(),
+         element-name-blind reader can be served by the id rather than only by the key",
+        element_names.len(),
         folded.len()
     );
     // AND THE TERMS THAT REMAIN STILL SEPARATE, or the assertion above would also pass for a
@@ -270,7 +264,7 @@ fn the_block_id_names_an_object_so_one_object_key_holds_exactly_one_id() {
     assert!(
         only != other_key && only != other_kind,
         "the id collapsed across the KEY or the KIND as well ({only} vs {other_key} vs \
-         {other_kind}), which is a broken derivation rather than a component-free one"
+         {other_kind}), which is a broken derivation rather than an element-name-free one"
     );
 
 
@@ -300,7 +294,7 @@ fn the_block_id_names_an_object_so_one_object_key_holds_exactly_one_id() {
     // THE PRIZE, READ OFF THE SAME POPULATION: rows in `bucket.object_index` per key.
     //
     // `object_index` holds one entry per DISTINCT object id in the bucket, and #2007 measured it
-    // at 0.9983 rows per page. The count below is what it becomes: one row per key, whatever the
+    // at 0.9983 rows per block. The count below is what it becomes: one row per key, whatever the
     // key's element count.
     let mut keys_holding_many_ids = 0usize;
     let mut blocks_total = 0usize;
@@ -308,23 +302,23 @@ fn the_block_id_names_an_object_so_one_object_key_holds_exactly_one_id() {
     for (object_key, ids) in &by_key {
         let distinct: BTreeSet<u64> = ids.iter().copied().collect();
         println!(
-            "  {object_key:<8} pages={:<4} distinct ids={:<4}",
+            "  {object_key:<8} blocks={:<4} distinct ids={:<4}",
             ids.len(),
             distinct.len()
         );
         assert_eq!(
             MEMBERS_PER_KEY,
             ids.len(),
-            "{object_key} holds {} pages, not the {MEMBERS_PER_KEY} the seed wrote -- the container \
+            "{object_key} holds {} blocks, not the {MEMBERS_PER_KEY} the seed wrote -- the container \
              population was not reached",
             ids.len()
         );
         assert_eq!(
             1,
             distinct.len(),
-            "{object_key}'s {} pages carry {} distinct ids, not 1. Every page of one object is an \
+            "{object_key}'s {} blocks carry {} distinct ids, not 1. Every block of one object is an \
              ELEMENT of it and they are supposed to share the object's id; if they do not, the \
-             component is still reaching the hash",
+             element name is still reaching the hash",
             ids.len(),
             distinct.len()
         );
@@ -341,8 +335,8 @@ fn the_block_id_names_an_object_so_one_object_key_holds_exactly_one_id() {
         by_key.len()
     );
     println!(
-        "  TOTAL pages={blocks_total} object-index rows={ids_total} ({:.4} rows per page, was \
-         1.0000 when the id named the page)",
+        "  TOTAL blocks={blocks_total} object-index rows={ids_total} ({:.4} rows per block, was \
+         1.0000 when the id named the block)",
         ids_total as f64 / blocks_total as f64
     );
     assert_eq!(
@@ -354,7 +348,7 @@ fn the_block_id_names_an_object_so_one_object_key_holds_exactly_one_id() {
     );
     assert!(
         blocks_total > ids_total,
-        "DENOMINATOR: {blocks_total} pages and {ids_total} rows. A fixture whose keys held one page \
+        "DENOMINATOR: {blocks_total} blocks and {ids_total} rows. A fixture whose keys held one block \
          each would satisfy every assertion above while measuring nothing"
     );
 
@@ -377,7 +371,7 @@ fn the_block_id_names_an_object_so_one_object_key_holds_exactly_one_id() {
         .count();
     let share = 100.0 * control_many as f64 / control_keys.len().max(1) as f64;
     println!(
-        "\n=== CONTROL: {ROUTED_KEYS} routed string keys, one page each ===\n  keys={} \
+        "\n=== CONTROL: {ROUTED_KEYS} routed string keys, one block each ===\n  keys={} \
          keys holding more than one id={control_many} ({share:.2}%)",
         control_keys.len()
     );
@@ -390,10 +384,10 @@ fn the_block_id_names_an_object_so_one_object_key_holds_exactly_one_id() {
     );
     assert_eq!(
         0, control_many,
-        "{control_many} routed keys hold more than one id. A routed key is one page and its \
-         component was already `None`, so removing the component from the id is the IDENTITY on \
+        "{control_many} routed keys hold more than one id. A routed key is one block and its \
+         element name was already `None`, so removing the element name from the id is the IDENTITY on \
          this population -- this count was zero before the change and must still be zero, or \
-         the collapse measured above is not the component leaving the hash"
+         the collapse measured above is not the element name leaving the hash"
     );
 }
 
@@ -403,14 +397,14 @@ fn the_block_id_names_an_object_so_one_object_key_holds_exactly_one_id() {
 
 /// THE WRITTEN KEY OF A PAGE SPELLS ITS OBJECT KEY, SO AN ID CANNOT RENDER IT.
 ///
-/// `blocks_per_bucket` pinned the COMPONENT's place in this string after a mutation that dropped it
+/// `blocks_per_bucket` pinned the ELEMENT NAME's place in this string after a mutation that dropped it
 /// survived every test in the crate -- dropping any field from the written key leaves every key
 /// DISTINCT, because the addresses differ, so uniqueness, key counts and ordering all still pass.
 /// The object key's place in it was pinned by nothing and the identical mutation would have survived
 /// for the identical reason.
 ///
 /// THE POSITION IS DERIVED FROM THE AUTHORITY rather than restated. `block_ref_key_from_parts`
-/// builds `kind:object_key:component:...`, so the object key is the field after the kind -- and the
+/// builds `kind:object_key:element_name:...`, so the object key is the field after the kind -- and the
 /// precondition that makes that split meaningful, that neither the kind nor the key contains the
 /// separator, is ASSERTED rather than assumed.
 ///
@@ -420,7 +414,7 @@ fn the_written_key_of_a_block_spells_its_object_key_so_an_id_cannot_render_it() 
     let object_key = "container";
     let (block_key, block) = entry_named(object_key, Some("body"));
     let written = crate::engine::state::block_index_written_key(&block_key, &block);
-    println!("\n=== the written key of one page ===\n  {written}");
+    println!("\n=== the written key of one block ===\n  {written}");
 
     // --- THE PRECONDITION FOR SPLITTING IT, ENFORCED RATHER THAN PRINTED. ---
     assert!(
@@ -441,8 +435,8 @@ fn the_written_key_of_a_block_spells_its_object_key_so_an_id_cannot_render_it() 
         Some(object_key),
         fields.next(),
         "the field after the model spelling is not the object key's characters. \
-         `block_ref_key_from_parts` renders `kind:object_key:component:...` and this string is the \
-         page index's own stored map key, shared with the replay log -- so the entry cannot hand it \
+         `block_ref_key_from_parts` renders `kind:object_key:element_name:...` and this string is the \
+         block index's own stored map key, shared with the replay log -- so the entry cannot hand it \
          over without holding those characters: {written:?}"
     );
 
@@ -450,7 +444,7 @@ fn the_written_key_of_a_block_spells_its_object_key_so_an_id_cannot_render_it() 
     let id = block.object_id(1, &block_key);
     assert_ne!(
         0, id,
-        "the fixture page carries no object id, so the comparison below is vacuous"
+        "the fixture block carries no object id, so the comparison below is vacuous"
     );
     assert!(
         !written.contains(&id.to_string()),
@@ -469,19 +463,19 @@ fn the_written_key_of_a_block_spells_its_object_key_so_an_id_cannot_render_it() 
     let (other_object_key, other) = entry_named(other_key, Some("body"));
     let other_written =
         crate::engine::state::block_index_written_key(&other_object_key, &other);
-    println!("  the same page under {other_key:?}\n  {other_written}");
+    println!("  the same block under {other_key:?}\n  {other_written}");
     assert_ne!(
         written, other_written,
-        "two pages at the SAME address under different object keys render the same written key, so \
+        "two blocks at the SAME address under different object keys render the same written key, so \
          the key has stopped reaching the stored spelling"
     );
 
-    // --- AND THE HANDLE MOVES WITH IT, which is what keeps the two from naming different pages. ---
+    // --- AND THE HANDLE MOVES WITH IT, which is what keeps the two from naming different blocks. ---
     let handle = crate::engine::state::block_index_handle(&block_key, &block);
     let other_handle = crate::engine::state::block_index_handle(&other_object_key, &other);
     assert_ne!(
         handle, other_handle,
-        "two pages differing only in their object key hash to one handle {handle}. \
+        "two blocks differing only in their object key hash to one handle {handle}. \
          `block_index_handle`'s contract is to hash exactly the fields `block_index_written_key` \
          renders, and those handles are written to disk inside the lookup's refs"
     );
@@ -491,115 +485,116 @@ fn the_written_key_of_a_block_spells_its_object_key_so_an_id_cannot_render_it() 
 // 3. THE READER THAT REFUTES IT, DRIVEN.
 // =================================================================================================
 
-/// THE WHOLE-OBJECT READ PATH ASKS FOR EVERY COMPONENT OF ONE KEY, AND THE ID CANNOT EXPRESS THAT.
+/// THE WHOLE-OBJECT READ PATH ASKS FOR EVERY ELEMENT NAME OF ONE KEY, AND THE ID CANNOT EXPRESS THAT.
 ///
-/// `bucket_index_component_block_addresses(shard, model_id, object_key)` takes a key and NO
-/// component and returns one pair per component. This drives it over a real container and shows that
-/// the pages it returns resolve to as many distinct ids as there are pages -- so an id-keyed index
-/// could not have answered it: the caller would have to know the components in order to compute the
-/// ids, and the components are what it called to find out.
+/// `bucket_index_element_name_block_addresses(shard, model_id, object_key)` takes a key and NO
+/// element name and returns one pair per element name. This drives it over a real container and shows that
+/// the blocks it returns resolve to as many distinct ids as there are blocks -- so an id-keyed index
+/// could not have answered it: the caller would have to know the element names in order to compute the
+/// ids, and the element names are what it called to find out.
 ///
 /// THE DENOMINATOR IS PRINTED AND THE POPULATION ASSERTED, because this reader driven over an empty
 /// store returns an empty vector and reads exactly like a reader that answered.
 ///
 /// rust-internal: drives one index read over a seeded store
 #[test]
-fn the_whole_object_read_path_asks_for_every_component_of_one_key() {
+fn the_whole_object_read_path_asks_for_every_element_name_of_one_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = identity_engine(dir.path());
     load_operator_shard(&engine);
     seed_hash_containers(&engine);
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
 
-    println!(
-        "\n=== bucket_index_component_block_addresses over {CONTAINER_KEYS} container keys ==="
-    );
-    let mut answered = 0usize;
-    for k in 0..CONTAINER_KEYS {
-        let object_key = format!("h{k}");
-        let pairs = crate::engine::bucket_store::bucket_index_component_block_addresses(
-            shard,
-            FIXTURE_KIND.as_str(),
-            &object_key,
-        );
-        // WHAT SEPARATES THE ELEMENTS OF THE ANSWER IS THE ADDRESS NOW, NOT A NAME.
-        //
-        // This collected the pairs' COMPONENTS and asserted there were `MEMBERS_PER_KEY` distinct
-        // ones -- "the COMPONENT is what separates the elements; if these collapsed too, the reader
-        // would have no way to tell one element of the answer from another". The pair's first slot
-        // is dead on both of `bucket_index_component_block_addresses`'s arms, so that set is now a
-        // single `None` for every key and the assertion could never pass again.
-        //
-        // THE CLAIM IS NOT ABANDONED, IT MOVED TO THE TERM THAT STILL CARRIES IT. The reader is
-        // handed a KEY and answers a page per element; what distinguishes those pages is the
-        // ADDRESS each one is at, and that is counted here instead. It is a claim this can still
-        // get wrong -- a filing that collapsed two elements onto one page, or a reader that
-        // returned the same address twice, drops this count below the member count -- which is
-        // exactly the failure the component set was watching for, observed through the term that
-        // still exists.
-        let separators: BTreeSet<String> = pairs
-            .iter()
-            .map(|(_, address)| format!("{address:?}"))
-            .collect();
-        // THE IDS THESE PAIRS RESOLVE TO. One per KEY now, not one per page -- which is why
-        // the loop below counts them rather than the components: the component set is what the
-        // reader actually answers with, and the id set is what an id-keyed reader would have.
-        let ids: BTreeSet<u64> = pairs
-            .iter()
-            .map(|_| stable_block_object_id(1, FIXTURE_KIND.as_str(), &object_key))
-            .collect();
         println!(
-            "  {object_key:<6} pairs={:<4} distinct addresses={:<4} distinct ids={:<4}",
-            pairs.len(),
-            separators.len(),
-            ids.len()
+            "\n=== bucket_index_element_name_block_addresses over {CONTAINER_KEYS} container keys ==="
         );
-        assert_eq!(
-            MEMBERS_PER_KEY,
-            pairs.len(),
-            "{object_key} answered with {} pairs, not the {MEMBERS_PER_KEY} components the seed \
+        let mut answered = 0usize;
+        for k in 0..CONTAINER_KEYS {
+            let object_key = format!("h{k}");
+            let pairs = crate::engine::bucket_store::bucket_index_element_name_block_addresses(
+                shard,
+                FIXTURE_KIND.as_str(),
+                &object_key,
+            );
+            // WHAT SEPARATES THE ELEMENTS OF THE ANSWER IS THE ADDRESS NOW, NOT A NAME.
+            //
+            // This collected the pairs' ELEMENT NAMES and asserted there were `MEMBERS_PER_KEY` distinct
+            // ones -- "the ELEMENT NAME is what separates the elements; if these collapsed too, the reader
+            // would have no way to tell one element of the answer from another". The pair's first slot
+            // is dead on both of `bucket_index_element_name_block_addresses`'s arms, so that set is now a
+            // single `None` for every key and the assertion could never pass again.
+            //
+            // THE CLAIM IS NOT ABANDONED, IT MOVED TO THE TERM THAT STILL CARRIES IT. The reader is
+            // handed a KEY and answers a block per element; what distinguishes those blocks is the
+            // ADDRESS each one is at, and that is counted here instead. It is a claim this can still
+            // get wrong -- a filing that collapsed two elements onto one block, or a reader that
+            // returned the same address twice, drops this count below the member count -- which is
+            // exactly the failure the element name set was watching for, observed through the term that
+            // still exists.
+            let separators: BTreeSet<String> = pairs
+                .iter()
+                .map(|(_, address)| format!("{address:?}"))
+                .collect();
+            // THE IDS THESE PAIRS RESOLVE TO. One per KEY now, not one per block -- which is why
+            // the loop below counts them rather than the element names: the element name set is what the
+            // reader actually answers with, and the id set is what an id-keyed reader would have.
+            let ids: BTreeSet<u64> = pairs
+                .iter()
+                .map(|_| stable_block_object_id(1, FIXTURE_KIND.as_str(), &object_key))
+                .collect();
+            println!(
+                "  {object_key:<6} pairs={:<4} distinct addresses={:<4} distinct ids={:<4}",
+                pairs.len(),
+                separators.len(),
+                ids.len()
+            );
+            assert_eq!(
+                MEMBERS_PER_KEY,
+                pairs.len(),
+                "{object_key} answered with {} pairs, not the {MEMBERS_PER_KEY} element names the seed \
              wrote. An empty or short answer here reads exactly like a reader that resolved",
-            pairs.len()
-        );
-        // AND THE REASON THIS READER CANNOT BE HANDED AN ID, RESTATED THE OTHER WAY UP.
-        //
-        // It used to be that the id set was as LARGE as the answer and computable only from it.
-        // Since the component left the identity the id set has collapsed to ONE, and the point
-        // stands more strongly: a single number cannot name which of {MEMBERS_PER_KEY} elements
-        // is wanted, so the reader still has to be given the key and answer with components.
-        assert_eq!(
-            1,
-            ids.len(),
-            "{object_key}'s {} pages resolve to {} distinct ids, not 1. Every page of one key is \
+                pairs.len()
+            );
+            // AND THE REASON THIS READER CANNOT BE HANDED AN ID, RESTATED THE OTHER WAY UP.
+            //
+            // It used to be that the id set was as LARGE as the answer and computable only from it.
+            // Since the element name left the identity the id set has collapsed to ONE, and the point
+            // stands more strongly: a single number cannot name which of {MEMBERS_PER_KEY} elements
+            // is wanted, so the reader still has to be given the key and answer with element names.
+            assert_eq!(
+                1,
+                ids.len(),
+                "{object_key}'s {} blocks resolve to {} distinct ids, not 1. Every block of one key is \
              an element of one object now",
-            pairs.len(),
-            ids.len()
-        );
-        assert_eq!(
-            MEMBERS_PER_KEY,
-            separators.len(),
-            "{object_key} answered {} distinct ADDRESSES for {} pages. The address is what \
+                pairs.len(),
+                ids.len()
+            );
+            assert_eq!(
+                MEMBERS_PER_KEY,
+                separators.len(),
+                "{object_key} answered {} distinct ADDRESSES for {} blocks. The address is what \
              separates the elements of this answer now -- if these collapsed, the reader would \
              have no way to tell one element of the answer from another",
-            separators.len(),
-            pairs.len()
-        );
-        assert!(
-            separators.len() > ids.len(),
-            "{object_key}: {} addresses against {} ids. The whole reason this reader takes the KEY \
+                separators.len(),
+                pairs.len()
+            );
+            assert!(
+                separators.len() > ids.len(),
+                "{object_key}: {} addresses against {} ids. The whole reason this reader takes the KEY \
              and not an id is that the id is coarser than the answer",
-            separators.len(),
-            ids.len()
-        );
-        answered += 1;
-    }
-    assert_eq!(
-        CONTAINER_KEYS, answered,
-        "{answered} of {CONTAINER_KEYS} keys were driven through the read path; a loop that \
+                separators.len(),
+                ids.len()
+            );
+            answered += 1;
+        }
+        assert_eq!(
+            CONTAINER_KEYS, answered,
+            "{answered} of {CONTAINER_KEYS} keys were driven through the read path; a loop that \
          examined fewer proves less than it says"
-    );
+        );
+    });
 }
 
 // =================================================================================================
@@ -656,15 +651,23 @@ fn the_entry_is_unchanged_and_the_nodes_duplicated_slot_id_is_worth_nothing() {
         // other way: `field_width` infers `T` from the field it is HANDED, so a row for a field
         // that does not exist does not compile. That is the property this list was built for and
         // this is the second field it has caught leaving.
-        ("model_id", field_width(&sample.model_id), offset_of!(BlockIndex, model_id)),
-        // The `component` row is gone with the field. `field_width` infers from the field it is
+        // THE THREE PACKED FIELDS HAVE NO OFFSETS, WHICH IS WHY THEY ARE NOT LISTED.
+        //
+        // `model_id`, `dirty` and `deleted` are five bits and two bits inside the flag word
+        // `ElementEntry` lends its holder. An offset can only speak about a FIELD, so their rows
+        // are gone rather than moved -- and `offset_of!` of a field that does not exist does not
+        // compile, which is how this table refused the leg that packed them.
+        //
+        // What replaces the check for them is the same kind of claim one level down: that their
+        // bits do not collide and fit the eight borrowed, asserted beside the packed accessors in
+        // `engine_storage_state.rs`. A bit budget is to a packed field what an offset is to a
+        // declared one.
+        // The `element_name` row is gone with the field. `field_width` infers from the field it is
         // handed, so a row for a field that does not exist cannot be written at all -- which is
         // the property this list was built for.
         ("address", field_width(&sample.address), offset_of!(BlockIndex, address)),
-        ("dirty", field_width(&sample.dirty), offset_of!(BlockIndex, dirty)),
-        ("deleted", field_width(&sample.deleted), offset_of!(BlockIndex, deleted)),
     ];
-    println!("\n=== the page entry, field by field at its REAL offset ===");
+    println!("\n=== the block entry, field by field at its REAL offset ===");
     for (name, width, offset) in &widths {
         println!("  {name:<12} {width:>3} B at offset {offset:>3}");
     }

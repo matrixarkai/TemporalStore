@@ -171,23 +171,23 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
 /// What a span of allocation was spent on, in this engine's own terms.
 ///
-/// A PAGE is what a write stores, a SLAB is the file it lands in, a BUCKET is the set of keys a
+/// A BLOCK is what a write stores, a SLAB is the file it lands in, a BUCKET is the set of keys a
 /// routing bucket owns, and an OUTCOME is what a write puts aside for its log record -- the words
 /// this tree already uses for its own parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AllocClass {
     /// The stored value's own bytes: the block-record payload encode, and the copy the in-memory
-    /// page holds on the asynchronous arm. The largest class by bytes after the log record.
+    /// block holds on the asynchronous arm. The largest class by bytes after the log record.
     BlockBytes,
     /// The copy of those same bytes that the write-ahead record CARRIES, so an ack promises the
-    /// page and not only the command that produced it. Separate from `BlockBytes` because a
+    /// block and not only the command that produced it. Separate from `BlockBytes` because a
     /// durability decision put it there and reclaim is what takes it away again.
     CarriedBlock,
-    /// Appending that page to a slab, minus the payload itself: the record header, the framing,
+    /// Appending that block to a slab, minus the payload itself: the record header, the framing,
     /// the address, and what the block store keeps about where it went.
     SlabAppend,
-    /// The per-routing-bucket page index: the bucket node, its page entries, the object-id set,
-    /// and the object/component lookup that resolves a key to its pages. This is the row a store
+    /// The per-routing-bucket block index: the bucket node, its block entries, the object-id set,
+    /// and the object/element name lookup that resolves a key to its blocks. This is the row a store
     /// whose index is outgrowing its data shows it in.
     BucketIndex,
     /// The dirty-object index: which keys a later storage round has to sweep, under which bucket.
@@ -195,12 +195,12 @@ pub enum AllocClass {
     /// sweep that falls behind grows this one and not that one.
     DirtyObjects,
     /// The index outcome a write stages for its log record -- which object, under which kind, and
-    /// where its page landed -- and the buffer those outcomes accumulate in.
+    /// where its block landed -- and the buffer those outcomes accumulate in.
     StagedOutcome,
     /// Encoding the write-ahead record itself. Few allocations and the most bytes of any class:
     /// the record is built as whole buffers, so counting calls alone reports it as nearly free.
     LogRecord,
-    /// The index-log delta a write appends: the items describing the pages it changed, and the
+    /// The index-log delta a write appends: the items describing the blocks it changed, and the
     /// record they are written in.
     IndexLogDelta,
     /// Invalidating the serving cache's entry for a written key. The largest class by allocation
@@ -221,9 +221,8 @@ pub enum AllocClass {
     /// do it. The second class on the READ side, and it exists because that stamp was TWO of
     /// the ten allocations #1952 measured on a warm serving read -- a `Vec<String>` built and
     /// cloned into so that a routing bucket could be derived from a key the command already
-    /// owned. It now visits the keys instead of collecting them, and this row is what says so:
-    /// zero on a read command, and still non-zero on a write, whose keys are synthesised and
-    /// have to be built.
+    /// owned. It now visits borrowed read keys or the owned write-key vector execution already
+    /// needs, and this row is what says both paths stay at zero.
     RecencyStamp,
 }
 
@@ -339,6 +338,8 @@ thread_local! {
 
 #[inline]
 fn charge_class_alloc(size: usize) {
+    #[cfg(all(test, feature = "alloc-probe"))]
+    charge_current_thread_allocation(size);
     let _ = CURRENT_CLASS.try_with(|cell| {
         let slot = cell.get() as usize;
         if slot < CLASS_COUNT {
@@ -366,7 +367,7 @@ fn charge_class_free(size: usize) {
 /// Run `work` with everything it allocates charged to `class`.
 ///
 /// The only way to attribute an allocation, and it is called INSIDE the primitive that owns the
-/// sink. Nesting is allowed and the innermost scope wins, which is what lets the carried-page copy
+/// sink. Nesting is allowed and the innermost scope wins, which is what lets the carried-block copy
 /// be told apart from the slab append it happens inside. Entering the same class twice, nested, is
 /// idempotent.
 ///
@@ -694,6 +695,110 @@ pub struct Probe {
     free_bytes: u64,
 }
 
+#[cfg(all(test, feature = "alloc-probe"))]
+thread_local! {
+    static THREAD_ALLOCATIONS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(all(test, feature = "alloc-probe"))]
+#[inline]
+fn charge_current_thread_allocation(size: usize) {
+    let _ = THREAD_ALLOCATIONS.try_with(|counts| {
+        let (calls, bytes) = counts.get();
+        counts.set((calls.wrapping_add(1), bytes.wrapping_add(size as u64)));
+    });
+}
+
+/// Allocation calls and requested bytes on this thread, for synchronous test operations.
+/// Global counters remain unchanged and still include other threads' work.
+#[cfg(all(test, feature = "alloc-probe"))]
+pub(crate) struct ThreadAllocationProbe {
+    before: (u64, u64),
+    _thread_affine: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(all(test, feature = "alloc-probe"))]
+impl ThreadAllocationProbe {
+    pub(crate) fn start() -> Self {
+        Self {
+            before: THREAD_ALLOCATIONS.with(std::cell::Cell::get),
+            _thread_affine: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn stop(&self) -> u64 {
+        self.stop_with_bytes().0
+    }
+
+    pub(crate) fn stop_with_bytes(&self) -> (u64, u64) {
+        let (calls, bytes) = THREAD_ALLOCATIONS.with(std::cell::Cell::get);
+        (calls.wrapping_sub(self.before.0), bytes.wrapping_sub(self.before.1))
+    }
+}
+
+#[cfg(all(test, feature = "alloc-probe"))]
+mod thread_allocation_tests {
+    use super::ThreadAllocationProbe;
+
+    #[test]
+    fn a_thread_probe_counts_real_allocations_and_nested_scopes() {
+        const PLANTED: u64 = 64;
+        let outer = ThreadAllocationProbe::start();
+        let inner = ThreadAllocationProbe::start();
+        for _ in 0..PLANTED {
+            drop(std::hint::black_box(vec![0x5au8; 128]));
+        }
+        let (inner_calls, inner_bytes) = inner.stop_with_bytes();
+        let outer_calls = outer.stop();
+        assert_eq!(inner_calls, PLANTED);
+        assert_eq!(inner_bytes, PLANTED * 128);
+        assert_eq!(outer_calls, PLANTED);
+        let empty = ThreadAllocationProbe::start();
+        assert_eq!(empty.stop(), 0);
+    }
+
+    #[test]
+    fn a_thread_probe_counts_alloc_alloc_zeroed_and_realloc() {
+        use std::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, realloc, Layout};
+
+        let small = Layout::from_size_align(64, 8).unwrap();
+        let large = Layout::from_size_align(128, 8).unwrap();
+        let probe = ThreadAllocationProbe::start();
+        // All pointers below originate from the global allocator and keep the
+        // original alignment on growth. The old pointer is not used after realloc.
+        let (zeroed, grown) = unsafe {
+            let first = std::hint::black_box(alloc(small));
+            if first.is_null() {
+                handle_alloc_error(small);
+            }
+            first.write_bytes(0x5a, small.size());
+            let zeroed = std::hint::black_box(alloc_zeroed(small));
+            if zeroed.is_null() {
+                dealloc(first, small);
+                handle_alloc_error(small);
+            }
+            let grown = std::hint::black_box(realloc(first, small, large.size()));
+            if grown.is_null() {
+                dealloc(first, small);
+                dealloc(zeroed, small);
+                handle_alloc_error(large);
+            }
+            (zeroed, grown)
+        };
+        let calls = probe.stop();
+        let (was_zeroed, preserved) = unsafe {
+            let was_zeroed = std::slice::from_raw_parts(zeroed, small.size()).iter().all(|b| *b == 0);
+            let preserved = std::slice::from_raw_parts(grown, small.size()).iter().all(|b| *b == 0x5a);
+            dealloc(zeroed, small);
+            dealloc(grown, large);
+            (was_zeroed, preserved)
+        };
+        assert_eq!(calls, 3, "alloc, alloc_zeroed and realloc must each be charged once");
+        assert!(was_zeroed);
+        assert!(preserved);
+    }
+}
+
 impl Probe {
     pub fn start() -> Self {
         Probe {
@@ -720,6 +825,21 @@ impl Probe {
                 .saturating_sub(self.free_bytes),
         }
     }
+}
+
+/// A fixed two-buffer-per-item control, independent of storage reader optimizations.
+#[cfg(all(test, feature = "alloc-probe"))]
+pub(crate) fn owned_buffer_control_allocations(operations: usize, items: usize) -> f64 {
+    assert!(operations > 0);
+    let probe = Probe::start();
+    for _ in 0..operations {
+        for _ in 0..items {
+            let decoded = std::hint::black_box(vec![0u8; 8]);
+            let copied = std::hint::black_box(decoded.clone());
+            std::hint::black_box((&decoded, &copied));
+        }
+    }
+    probe.stop().allocs as f64 / operations as f64
 }
 
 // These assert the counters MOVE, which they only do when this module is actually installed as the

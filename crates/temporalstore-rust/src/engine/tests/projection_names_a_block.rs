@@ -56,34 +56,35 @@ fn member_bytes(index: usize) -> Vec<u8> {
     bytes
 }
 
-/// Distinct live pages, live entries, and tombstoned entries this set object resolves to.
+/// Distinct live blocks, live entries, and tombstoned entries this set object resolves to.
 fn blocks_and_entries(engine: &TemporalEngine, object_key: &str) -> (usize, usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut blocks = std::collections::BTreeSet::new();
-    let mut live = 0usize;
-    let mut tombstoned = 0usize;
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.model_id.as_str() != "set"
-                || &**named.at(bucket.routing_bucket, *handle) != object_key
-            {
-                continue;
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1 loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut blocks = std::collections::BTreeSet::new();
+        let mut live = 0usize;
+        let mut tombstoned = 0usize;
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.model_id().as_str() != "set"
+                    || &**named.at(bucket.routing_bucket, *handle) != object_key
+                {
+                    continue;
+                }
+                if block.deleted() {
+                    tombstoned += 1;
+                    continue;
+                }
+                live += 1;
+                blocks.insert((
+                    block.address.block_slab_id(),
+                    block.address.offset(),
+                    block.address.length(),
+                ));
             }
-            if block.deleted {
-                tombstoned += 1;
-                continue;
-            }
-            live += 1;
-            blocks.insert((
-                block.address.block_slab_id(),
-                block.address.offset(),
-                block.address.length(),
-            ));
         }
-    }
-    (blocks.len(), live, tombstoned)
+        (blocks.len(), live, tombstoned)
+    })
 }
 
 /// Every member the set listing answers with.
@@ -103,10 +104,11 @@ fn listed_members(engine: &TemporalEngine, object_key: &str) -> Vec<Vec<u8>> {
 
 /// Re-derive the whole projection, which is what a compaction sweep does twice.
 fn rederive(engine: &TemporalEngine) {
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&1).expect("shard 1 loaded");
-    let (start, end) = shard.routing_range();
-    crate::engine::storage_bucket_internals::rebuild_bucket_first_index(1, shard, start, end);
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.expect("shard 1 loaded");
+        let (start, end) = shard.routing_range();
+        crate::engine::storage_bucket_internals::rebuild_bucket_first_index(1, shard, start, end);
+    })
 }
 
 #[test]
@@ -206,7 +208,7 @@ fn what_the_projection_emits_per_object_and_that_re_deriving_twice_does_not_move
         // between absences.
         assert!(
             first_blocks > 0 && first_entries > 0,
-            "occupancy {occupancy}: the first re-derivation left {first_blocks} page(s) and \
+            "occupancy {occupancy}: the first re-derivation left {first_blocks} block(s) and \
              {first_entries} entr(ies), so every comparison below holds over nothing"
         );
 
@@ -218,24 +220,24 @@ fn what_the_projection_emits_per_object_and_that_re_deriving_twice_does_not_move
             (first_blocks, first_entries),
             (second_blocks, second_entries),
             "occupancy {occupancy}: re-deriving twice moved the projection -- {first_blocks} \
-             page(s)/{first_entries} entr(ies) then {second_blocks}/{second_entries}. A sweep \
+             block(s)/{first_entries} entr(ies) then {second_blocks}/{second_entries}. A sweep \
              re-derives twice, so a projection that is not idempotent undoes itself mid-sweep"
         );
 
-        // ---- ONE ENTRY PER PAGE, as a direct count rather than as width arithmetic. ----
+        // ---- ONE ENTRY PER BLOCK, as a direct count rather than as width arithmetic. ----
         //
-        // At forty elements on one page this is forty entries against one, per OBJECT. Compared
-        // against the measured page count and not against a literal, so a fixture that folds
+        // At forty elements on one block this is forty entries against one, per OBJECT. Compared
+        // against the measured block count and not against a literal, so a fixture that folds
         // differently cannot make it vacuous.
         assert_eq!(
             second_blocks, second_entries,
             "occupancy {occupancy}: the projection emitted {second_entries} entries for \
-             {second_blocks} page(s). The page IS the identity, so the count must be the page count"
+             {second_blocks} block(s). The block IS the identity, so the count must be the block count"
         );
 
         // AND THE "NONE NAMED" HALF IS STRUCTURAL NOW. This block also asserted `0 == on_named`
-        // from `entries_with_a_component`, whose helper has been deleted with it: `BlockIndex` has
-        // no component field, so the count could only read zero. `engine_storage_state.rs`'s pin is what refuses
+        // from `entries_with_an_element_name`, whose helper has been deleted with it: `BlockIndex` has
+        // no element name field, so the count could only read zero. `engine_storage_state.rs`'s pin is what refuses
         // a name coming back -- 40 with `!= 39 && != 41` and a field sum equal to the width.
 
         // ---- AND THE READ, WHICH IS NOT YET BROUGHT ALONG. ----
@@ -255,8 +257,8 @@ fn what_the_projection_emits_per_object_and_that_re_deriving_twice_does_not_move
         // two keys are what make the two numbers independent readings rather than one cached
         // answer read twice. They used to be labelled ungated and gated; there is no gate, so what
         // they now assert is that two objects of identical shape both list whole. That is still a
-        // claim this can fail -- the listing folds pages by `append_position` and a fold that lost
-        // a page would shorten it -- but it is one claim measured twice, not two.
+        // claim this can fail -- the listing folds blocks by `append_position` and a fold that lost
+        // a block would shorten it -- but it is one claim measured twice, not two.
         assert_eq!(
             occupancy,
             off_listed,
@@ -267,17 +269,17 @@ fn what_the_projection_emits_per_object_and_that_re_deriving_twice_does_not_move
         // ---- anticipated by name.
         //
         // What stood here pinned ZERO, and it was right for every step before this one: the
-        // projection had collapsed the entries to one a page, and nothing had yet taught any
+        // projection had collapsed the entries to one a block, and nothing had yet taught any
         // reader to take an element's identity out of a PAYLOAD. A gated listing therefore
-        // answered empty -- its `None` arm can only be answered by a page that names no element,
-        // and every gated page is framed.
+        // answered empty -- its `None` arm can only be answered by a block that names no element,
+        // and every gated block is framed.
         //
-        // Step eight brought the listing along. It folds the object's pages with
+        // Step eight brought the listing along. It folds the object's blocks with
         // `container_membership::derive_membership`, which orders them by `append_position` and
-        // treats a value and a tombstone as the same kind of statement, so the later page wins.
+        // treats a value and a tombstone as the same kind of statement, so the later block wins.
         // That is the direction that resurrected a removed member when it was tried with a
         // hand-rolled loop, and the two things that make it safe are driven elsewhere: the
-        // tombstone page is reachable from the index, and the fold owns the precedence.
+        // tombstone block is reachable from the index, and the fold owns the precedence.
         //
         // RESTATED, NOT DELETED. Removing it would leave the gated listing with no pin at all,
         // and the property worth holding from here on is the stronger one -- that the gated
@@ -285,8 +287,8 @@ fn what_the_projection_emits_per_object_and_that_re_deriving_twice_does_not_move
         assert_eq!(
             occupancy, on_listed,
             "occupancy {occupancy}: the second object's listing returned {on_listed} of \
-             {occupancy} members. The listing folds the object's pages by `append_position` to \
-             answer this, so a fold that drops a page shortens it"
+             {occupancy} members. The listing folds the object's blocks by `append_position` to \
+             answer this, so a fold that drops a block shortens it"
         );
     }
 }

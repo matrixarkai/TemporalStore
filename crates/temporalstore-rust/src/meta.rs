@@ -287,6 +287,8 @@ pub struct NumaNode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RegisterServerRequest {
     pub server_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_addr: Option<String>,
     #[serde(default)]
     pub node_id: u64,
     #[serde(default)]
@@ -315,7 +317,6 @@ pub struct ServerHeartbeatRequest {
     #[serde(default)]
     pub shard_loads: Vec<ShardLoad>,
     #[serde(default)]
-    #[serde(alias = "partition_loads")]
     pub shard_stat_loads: Vec<ShardStatLoad>,
     #[serde(default)]
     pub runtime_load: ServerRuntimeLoad,
@@ -331,6 +332,17 @@ pub struct ServerHeartbeatResponse {
     pub topology_version: u64,
     #[serde(default)]
     pub server_state: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_budgets: Vec<ShardCacheBudget>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShardCacheBudget {
+    pub shard_id: ShardId,
+    pub table_id: u64,
+    pub load_version: u64,
+    pub raft_term: u64,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -343,7 +355,6 @@ pub struct ShardLoad {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShardStatLoad {
     pub shard_id: ShardId,
-    #[serde(alias = "partition_info")]
     pub shard_stat_info: ShardStatInfo,
 }
 
@@ -373,6 +384,12 @@ pub struct ServerRuntimeLoad {
     pub degraded_reasons: Vec<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DataRaftShardRole {
+    pub term: u64,
+    pub is_leader: bool,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerShardServingState {
     pub shard_id: ShardId,
@@ -396,11 +413,15 @@ pub struct ServerShardServingState {
     pub wal_sequence: u64,
     pub dirty_object_count: u64,
     pub dirty_bucket_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_role: Option<DataRaftShardRole>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerMetaInfo {
     pub server_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_addr: Option<String>,
     pub node_id: u64,
     pub location: String,
     /// The hardware shape this server declared when it registered.
@@ -473,7 +494,6 @@ pub struct ServerMetaInfo {
     pub binary_version: String,
     pub shard_loads: Vec<ShardLoad>,
     #[serde(default)]
-    #[serde(alias = "partition_loads")]
     pub shard_stat_loads: Vec<ShardStatLoad>,
     #[serde(default)]
     pub runtime_load: ServerRuntimeLoad,
@@ -734,6 +754,12 @@ pub struct TableServingOptions {
     /// exactly as they were before -- see `table_decides`.
     #[serde(default)]
     pub set_fields: BTreeSet<String>,
+    /// Whether this table contains reclaimable cache entries.
+    #[serde(default)]
+    pub cache_class: bool,
+    /// Budget for live cache payload bytes across all shards in the table.
+    #[serde(default)]
+    pub cache_budget_bytes: u64,
 }
 
 /// A field of `TableServingOptions`, for naming one without spelling it.
@@ -754,6 +780,8 @@ pub enum TableServingField {
     ContinuousFailedTimeMs,
     IoTimeoutMs,
     ConnectTimeoutMs,
+    CacheClass,
+    CacheBudgetBytes,
 }
 
 impl TableServingField {
@@ -769,6 +797,8 @@ impl TableServingField {
             Self::ContinuousFailedTimeMs => "continuous_failed_time_ms",
             Self::IoTimeoutMs => "io_timeout_ms",
             Self::ConnectTimeoutMs => "connect_timeout_ms",
+            Self::CacheClass => "cache_class",
+            Self::CacheBudgetBytes => "cache_budget_bytes",
         }
     }
 }
@@ -812,6 +842,10 @@ impl TableServingOptions {
             TableServingField::ConnectTimeoutMs => {
                 self.connect_timeout_ms != defaults.connect_timeout_ms
             }
+            TableServingField::CacheClass => self.cache_class != defaults.cache_class,
+            TableServingField::CacheBudgetBytes => {
+                self.cache_budget_bytes != defaults.cache_budget_bytes
+            }
         }
     }
 }
@@ -829,6 +863,8 @@ impl Default for TableServingOptions {
             continuous_failed_time_ms: default_continuous_failed_time_ms(),
             io_timeout_ms: default_table_io_timeout_ms(),
             connect_timeout_ms: default_table_connect_timeout_ms(),
+            cache_class: false,
+            cache_budget_bytes: 0,
             set_fields: BTreeSet::new(),
         }
     }
@@ -856,6 +892,10 @@ pub struct TableServingOptionsPatch {
     pub io_timeout_ms: Option<u64>,
     #[serde(default)]
     pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub cache_class: Option<bool>,
+    #[serde(default)]
+    pub cache_budget_bytes: Option<u64>,
 }
 
 /// How many resources there are, and how many are in each state.
@@ -993,6 +1033,12 @@ pub struct TableMetaInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DataRaftRoute {
+    pub endpoint: Option<ServerEndpoint>,
+    pub load_version: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TableShard {
     pub shard_id: ShardId,
     pub start_bucket: u64,
@@ -1012,11 +1058,15 @@ pub struct TableShard {
     /// existed reads as 0 for the same reason.
     #[serde(default)]
     pub load_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_route: Option<DataRaftRoute>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerEndpoint {
     pub server_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_addr: Option<String>,
     #[serde(default)]
     pub location: String,
 }
@@ -1025,7 +1075,6 @@ pub struct ServerEndpoint {
 pub struct TableTopologyResponse {
     pub status: Status,
     pub table: Option<TableMetaInfo>,
-    #[serde(alias = "partitions")]
     pub shards: Vec<TableShard>,
     pub unchanged: bool,
 }
@@ -1175,12 +1224,12 @@ pub struct ShardListEntry {
 pub struct ListShardsResponse {
     pub status: Status,
     pub shards: Vec<ShardListEntry>,
-    /// Set only when the cap cut the page short. Pass it back as
-    /// `after_shard_id` to continue; absent means this was the last page.
+    /// Set only when the cap cut the block short. Pass it back as
+    /// `after_shard_id` to continue; absent means this was the last block.
     pub next_after_shard_id: Option<ShardId>,
 }
 
-/// Default and hard cap on one page of shards.
+/// Default and hard cap on one block of shards.
 ///
 /// Every other list endpoint returns everything, which is fine for servers,
 /// proxies and tables -- there are tens of those. Shards are the one entity
@@ -1525,42 +1574,85 @@ impl LocalMetaMutationLog {
         if !self.path.exists() {
             return Ok(Vec::new());
         }
-        let text = fs::read_to_string(&self.path)?;
+        // BYTES, NOT A STRING: a framed record's payload is not required to be valid UTF-8, and
+        // `read_to_string` would refuse the whole file for one such record.
+        let data = fs::read(&self.path)?;
         let mut mutations = Vec::new();
-        // Where the last record that parsed ends, including its newline. This is
-        // the only point the file can be safely cut back to.
+        // Where the last record that parsed ends. The only point the file may be cut back to.
         let mut good_end = 0usize;
         let mut offset = 0usize;
-        // Held rather than returned: a line that does not parse is only a torn
-        // tail if nothing follows it. Anything following turns it into an error.
+        // Held rather than returned: a record that does not parse is only a torn tail if nothing
+        // follows it. Anything following turns it into an error.
         let mut unparsed: Option<(usize, String)> = None;
-        for (number, line) in text.split('\n').enumerate() {
-            let line_end = (offset + line.len() + 1).min(text.len());
-            offset += line.len() + 1;
-            if line.trim().is_empty() {
+        let mut number = 0usize;
+
+        while offset < data.len() {
+            // A blank separator is not a record. Bare newlines are what the line format leaves
+            // between records and at the end of the file.
+            if data[offset] == b'\n' || data[offset] == b'\r' {
+                offset += 1;
+                good_end = good_end.max(offset);
                 continue;
             }
+
+            let (consumed, payload) = match crate::log_framing::next_frame(&data[offset..]) {
+                // A WHOLE RECORD whose checksum matched, or an unframed line ending at its
+                // newline. `next_frame` reads all four shapes this log can hold.
+                Ok(Some(frame)) => frame,
+
+                // TORN TAIL. `Ok(None)` is "what remains is shorter than the record it declares"
+                // -- torn mid-varint, torn before the checksum, fewer payload bytes than
+                // declared, or a final line with no terminator. A writer returns only once a sync
+                // covering its bytes completed, so an unacknowledged fragment was never promised
+                // to anyone: it is dropped and REMOVED, not refused.
+                Ok(None) => {
+                    if let Some((bad_number, message)) = unparsed.take() {
+                        return Err(Self::middle_failure(&self.path, bad_number, &message));
+                    }
+                    unparsed = Some((
+                        number,
+                        "the last record is shorter than it declares, so its write did not finish"
+                            .to_string(),
+                    ));
+                    break;
+                }
+
+                // COMMITTED CORRUPTION, AND IT NEVER TRUNCATES.
+                //
+                // A record whose bytes are all present and whose checksum does not match was
+                // WRITTEN COMPLETELY and therefore acknowledged. Property 3 exists to refuse
+                // discarding such a record, and that applies wherever it sits -- so this is a
+                // hard error rather than a tail, and the file is left intact for an operator.
+                //
+                // DECIDING BY POSITION IS NOT AVAILABLE HERE, which is worth stating because it
+                // is the obvious design. To know whether valid records follow a bad one, you must
+                // step over it by its declared length -- the very field a corrupt record gives
+                // you no reason to trust. A SHORT record is the acknowledgement test that works,
+                // and that is `Ok(None)` above; a checksum failure is not a shortness test.
+                Err(err) => {
+                    return Err(Self::damaged_record(&self.path, number, &err.0));
+                }
+            };
+
             if let Some((bad_number, message)) = unparsed.take() {
-                return Err(io::Error::other(format!(
-                    "meta mutation log {}: line {} does not parse and more lines follow it, \
-                     so it is not a torn tail: {}",
-                    self.path.display(),
-                    bad_number + 1,
-                    message
-                )));
+                return Err(Self::middle_failure(&self.path, bad_number, &message));
             }
-            match serde_json::from_str::<MetaMutationRecord>(line) {
+
+            offset += consumed;
+            number += 1;
+            match decode_meta_log_payload(payload) {
                 Ok(record) => {
                     mutations.push(record);
-                    good_end = line_end;
+                    good_end = offset;
                 }
-                Err(err) => unparsed = Some((number, err.to_string())),
+                Err(message) => unparsed = Some((number - 1, message)),
             }
         }
+
         if let Some((number, message)) = unparsed {
             tracing::warn!(
                 path = %self.path.display(),
-                line = number + 1,
+                record = number + 1,
                 recovered = mutations.len(),
                 truncated_to = good_end,
                 error = %message,
@@ -1569,17 +1661,106 @@ impl LocalMetaMutationLog {
             );
             let file = OpenOptions::new().write(true).open(&self.path)?;
             file.set_len(good_end as u64)?;
-            // The cut has to survive the crash that follows it, or the fragment
-            // comes back and the next append splices onto it again.
+            // The cut has to survive the crash that follows it, or the fragment comes back and
+            // the next append splices onto it again.
             crate::durability_metrics::record_barrier("meta_log_truncate");
             file.sync_all()?;
         }
         Ok(mutations)
     }
 
+    fn middle_failure(path: &Path, number: usize, message: &str) -> io::Error {
+        io::Error::other(format!(
+            "meta mutation log {}: record {} does not parse and more records follow it, so it is \
+             not a torn tail: {}",
+            path.display(),
+            number + 1,
+            message
+        ))
+    }
+
+    fn damaged_record(path: &Path, number: usize, message: &str) -> io::Error {
+        io::Error::other(format!(
+            "meta mutation log {}: record {} is complete but its checksum does not match, so it \
+             was written whole and then damaged. It was acknowledged, so it is not dropped: {}",
+            path.display(),
+            number + 1,
+            message
+        ))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// THE META LOG'S RECORD FRAME IS [`crate::log_framing`]'S, NOT ITS OWN.
+///
+/// THIS REPLACES A WORSE REIMPLEMENTATION. The first version of this framing hand-rolled a
+/// magic byte, a `u32` big-endian length and no checksum. Everything it was reaching for already
+/// existed one module away, and in a better form:
+///
+///   * the binary frame is `[0xB3][varint length][CRC32C, four bytes little-endian][payload]`,
+///     and `0xB3` was chosen precisely so no earlier record shape can begin with it -- the text
+///     frames start with `#`, and an unframed record is a JSON document starting with `{`;
+///   * a VARINT length rather than a fixed four bytes, so a small record does not pay for a
+///     large one;
+///   * a CHECKSUM, which a length alone cannot substitute for -- see the policy below;
+///   * and little-endian, which is what the frame's own checksum already used.
+///
+/// THE BYTE ORDER, PRECISELY, because the first version justified itself wrongly in both
+/// directions. The shared store's WAL frame really is `u32` BIG-endian, so matching it was not an
+/// invention. But the local WAL's length is a `u16` LITTLE-endian field inside a fixed block
+/// footer, so there was never one house convention to match. The frame here is the only structure
+/// that is actually the same thing -- a length-prefixed, checksummed record in a log that also
+/// holds JSON lines -- and it is little-endian. Matching the structure beats matching a number
+/// that happens to be four bytes wide somewhere else.
+///
+/// WHY A CHECKSUM IS NOT OPTIONAL ONCE THE PAYLOAD IS BINARY. Newline framing could always
+/// resync by scanning for the next `\n`. A length prefix cannot, and the fallback -- scanning for
+/// the magic byte -- works only while every payload is JSON text, because a JSON payload cannot
+/// contain a raw control byte. The moment a payload is protobuf, the magic byte appears inside
+/// payloads freely and is no longer a boundary. A checksum is what lets a reader say "this frame
+/// is not valid" without needing to trust the length field to find the next one.
+///
+/// `next_frame` reads all four shapes this file can hold -- the binary frame, the two text
+/// frames, and a bare JSON line -- so lines and frames coexist without a second decision point.
+/// Its contract is the one `load` is built on: `Ok(None)` is a torn tail, and `Err` is a complete
+/// record whose checksum failed.
+
+/// Marks a framed payload as binary rather than text, using the same one-byte convention
+/// `log_framing` already defines for exactly this question.
+///
+/// A payload that does not begin with it is the JSON the line format carries, which is what every
+/// record on disk is today.
+const META_PAYLOAD_BINARY: u8 = crate::log_framing::BINARY_PAYLOAD_MAGIC;
+
+/// Decode a framed record's payload.
+///
+/// Only the JSON shape is decoded. A binary payload arrives with its length and checksum already
+/// verified by the frame, so it is reported BY NAME as written by a newer build rather than
+/// guessed at -- and because the frame bounded it, the reader stepped over it cleanly rather than
+/// losing its place.
+fn decode_meta_log_payload(payload: &[u8]) -> Result<MetaMutationRecord, String> {
+    if payload.first() == Some(&META_PAYLOAD_BINARY) {
+        return Err(
+            "the record carries a binary payload this build does not decode; it was written by a \
+             newer build"
+                .to_string(),
+        );
+    }
+    serde_json::from_slice::<MetaMutationRecord>(payload).map_err(|err| err.to_string())
+}
+
+/// Frame one record for the log. Test-only, because nothing writes frames yet.
+///
+/// The WRITER still appends lines. Reader first: the format has to be readable before anything
+/// emits it, and the whole point of correcting the frame now is that no frame has ever reached
+/// disk -- so this is a change to an unused encoder rather than a migration of live data.
+#[cfg(test)]
+fn frame_meta_log_record(record: &MetaMutationRecord) -> io::Result<Vec<u8>> {
+    let payload = serde_json::to_vec(record).map_err(io::Error::other)?;
+    Ok(crate::log_framing::encode_frame(&payload))
 }
 
 /// Service counters, held outside the metadata lock.
@@ -1695,10 +1876,12 @@ impl MetaState {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MetaState {
-    /// Kept in shard order so a page of them is a range rather than a scan
+    /// Kept in shard order so a block of them is a range rather than a scan
     /// of everything above the cursor.
     shards: BTreeMap<ShardId, ShardLocation>,
     servers: BTreeMap<String, ServerMetaInfo>,
+    #[serde(default)]
+    data_raft_reporters: BTreeMap<ShardId, BTreeSet<String>>,
     proxies: BTreeMap<String, ProxyMetaInfo>,
     proxy_groups: BTreeMap<String, ProxyGroupInfo>,
     namespaces: BTreeMap<String, MetaEntityState>,
@@ -2528,6 +2711,9 @@ fn validate_serving_options(options: &TableServingOptions) -> Result<(), String>
     if options.io_timeout_ms == 0 || options.connect_timeout_ms == 0 {
         return Err("io/connect timeout must be > 0".to_string());
     }
+    if options.cache_class && options.cache_budget_bytes == 0 {
+        return Err("cache_class requires a positive cache_budget_bytes".to_string());
+    }
     Ok(())
 }
 
@@ -2592,6 +2778,14 @@ impl TableServingOptionsPatch {
         options.connect_timeout_ms = connect_timeout_ms;
         set(TableServingField::ConnectTimeoutMs, &mut options);
     }
+    if let Some(cache_class) = patch.cache_class {
+        options.cache_class = cache_class;
+        set(TableServingField::CacheClass, &mut options);
+    }
+    if let Some(cache_budget_bytes) = patch.cache_budget_bytes {
+        options.cache_budget_bytes = cache_budget_bytes;
+        set(TableServingField::CacheBudgetBytes, &mut options);
+    }
     options
     }
 }
@@ -2623,6 +2817,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         assert!(meta
             .register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
@@ -2635,6 +2830,7 @@ mod tests {
 
         let state_for = |shard_id: u64, serving_state: &str, records: u64, bytes: u64| {
             ServerShardServingState {
+                raft_role: None,
                 shard_id,
                 serving_state: serving_state.to_string(),
                 total_records: records as usize,
@@ -2723,6 +2919,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         assert!(
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "127.0.0.1:18001".to_string(),
@@ -2793,6 +2990,7 @@ mod tests {
                 ..ServerRuntimeLoad::default()
             },
             shard_states: vec![ServerShardServingState {
+                raft_role: None,
                 shard_id: 7,
                 serving_state: "serving".to_string(),
                 worker_index: 3,
@@ -2899,6 +3097,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         assert!(
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "server-a".to_string(),
@@ -2972,6 +3171,7 @@ mod tests {
     fn metaserver_freezes_stale_servers_from_heartbeat_age() {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "stale".to_string(),
@@ -2993,6 +3193,7 @@ mod tests {
     fn metaserver_failure_detector_loop_freezes_stale_servers_and_proxies() {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "stale-server".to_string(),
@@ -3030,6 +3231,7 @@ mod tests {
         // still believes it serves, and reads routed there will all miss.
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "node-a".to_string(),
@@ -3074,6 +3276,7 @@ mod tests {
         // Re-registering is how a datanode says it is ready to be trusted again.
         assert!(meta
             .register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
@@ -3096,6 +3299,7 @@ mod tests {
         // convict the entire fleet on upgrade.
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "node-a".to_string(),
@@ -3128,6 +3332,7 @@ mod tests {
 
     fn register(meta: &SingleNodeMeta, addr: &str) -> AckResponse {
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: addr.to_string(),
@@ -3484,6 +3689,7 @@ mod tests {
         for (index, addr) in servers.iter().enumerate() {
             assert!(meta
                 .register_server(RegisterServerRequest {
+                    grpc_addr: None,
                     registered_at_ms: 0,
                     numa_nodes: Vec::new(),
                     server_addr: addr.to_string(),
@@ -3572,6 +3778,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         assert!(meta
             .register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
@@ -3629,6 +3836,7 @@ mod tests {
                 shard_stat_loads: Vec::new(),
                 runtime_load: ServerRuntimeLoad::default(),
                 shard_states: vec![ServerShardServingState {
+                    raft_role: None,
                     shard_id: 1,
                     loaded: true,
                     load_version: 7,
@@ -3662,6 +3870,7 @@ mod tests {
         ] {
             assert!(meta
                 .register_server(RegisterServerRequest {
+                    grpc_addr: None,
                     registered_at_ms: 0,
                     numa_nodes: Vec::new(),
                     server_addr: addr.to_string(),
@@ -3723,6 +3932,7 @@ mod tests {
         for (addr, location) in servers {
             assert!(meta
                 .register_server(RegisterServerRequest {
+                    grpc_addr: None,
                     registered_at_ms: 0,
                     numa_nodes: Vec::new(),
                     server_addr: addr.to_string(),
@@ -3912,6 +4122,7 @@ mod tests {
         {
             let meta = SingleNodeMeta::with_mutation_log(&log_path).unwrap();
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
@@ -3934,6 +4145,7 @@ mod tests {
     fn stop_meta() -> SingleNodeMeta {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "node-a".to_string(),
@@ -3995,6 +4207,7 @@ mod tests {
 
         let meta = SingleNodeMeta::default().with_conviction_lock(true);
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "node-a".to_string(),
@@ -4007,6 +4220,7 @@ mod tests {
         // It restarts and registers again; the lock does not stand in its way.
         assert!(meta
             .register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
@@ -4077,6 +4291,7 @@ mod tests {
         assert!(stopped_server(&meta).freeze_cooldown_until_ms <= now_ms());
         assert!(meta
             .register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
@@ -4095,6 +4310,7 @@ mod tests {
         {
             let meta = SingleNodeMeta::with_mutation_log(&log_path).unwrap();
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
@@ -4118,6 +4334,7 @@ mod tests {
     fn muted_meta_with_a_server() -> SingleNodeMeta {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "node-a".to_string(),
@@ -4163,6 +4380,7 @@ mod tests {
             (
                 "register_server",
                 meta.register_server(RegisterServerRequest {
+                    grpc_addr: None,
                     registered_at_ms: 0,
                     numa_nodes: Vec::new(),
                     server_addr: "node-b".to_string(),
@@ -4220,6 +4438,7 @@ mod tests {
         // restarts cannot rejoin until an operator resumes.
         let meta = muted_meta_with_a_server();
         let rejoin = meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "node-a".to_string(),
@@ -4261,6 +4480,7 @@ mod tests {
         {
             let meta = SingleNodeMeta::with_mutation_log(&log_path).unwrap();
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
@@ -4387,6 +4607,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         for (addr, node_id, location) in [("node-a", 1, "rack-1"), ("node-b", 2, "rack-2")] {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: addr.to_string(),
@@ -4489,6 +4710,7 @@ mod tests {
         // against must still be told where its shards should go.
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "node-a".to_string(),
@@ -4539,6 +4761,7 @@ mod tests {
         .enumerate()
         {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: addr.to_string(),
@@ -4672,6 +4895,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         for (index, addr) in ["node-a", "node-b"].into_iter().enumerate() {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 server_addr: addr.to_string(),
                 node_id: index as u64 + 1,
@@ -4747,7 +4971,7 @@ mod tests {
     fn a_shard_no_table_claims_is_listed_rather_than_hidden() {
         // Answering "which shards is nothing serving?" is most of the reason to
         // want this listing, so an unclaimed shard must appear, with empty table
-        // fields rather than being dropped from the page.
+        // fields rather than being dropped from the block.
         let meta = placed_shards();
         let response = listed(&meta, ListShardsRequest::default());
         let orphan = response
@@ -4827,7 +5051,7 @@ mod tests {
 
     #[test]
     fn the_last_block_does_not_offer_a_cursor() {
-        // Otherwise a caller loops forever on an empty page.
+        // Otherwise a caller loops forever on an empty block.
         let meta = placed_shards();
         let block = listed(
             &meta,
@@ -4892,6 +5116,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         for index in 0..12u64 {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 server_addr: format!("node-{index:02}"),
                 node_id: index + 1,
@@ -4947,6 +5172,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         for (index, location) in ["east/a", "east/b", "west/c", "east/d"].into_iter().enumerate() {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 server_addr: format!("node-{index}"),
                 node_id: index as u64 + 1,
@@ -5000,6 +5226,7 @@ mod tests {
     fn bus_meta() -> SingleNodeMeta {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: "node-a".to_string(),
             node_id: 1,
@@ -5397,6 +5624,7 @@ mod tests {
     fn counted_meta() -> SingleNodeMeta {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: "node-a".to_string(),
             node_id: 1,
@@ -5549,6 +5777,7 @@ mod tests {
 
     fn register_with(meta: &SingleNodeMeta, addr: &str, numa_nodes: Vec<NumaNode>) {
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: addr.to_string(),
             node_id: 1,
@@ -5711,6 +5940,264 @@ mod tests {
         assert_eq!(snapshot.tables.len(), 2);
     }
 
+    fn namespace_mutation(name: &str) -> MetaMutation {
+        MetaMutation::AddNamespace(AddNamespaceRequest {
+            namespace: name.to_string(),
+        })
+    }
+
+    fn record_of(name: &str, at_ms: u64) -> MetaMutationRecord {
+        MetaMutationRecord {
+            at_ms,
+            mutation: namespace_mutation(name),
+        }
+    }
+
+    /// A FRAMED RECORD IS MEASURED, NOT SCANNED FOR A NEWLINE.
+    ///
+    /// THIS IS WHY THE FRAMING CHANGED AT ALL. A reader that split the file on `'\n'` cuts any
+    /// record whose payload contains 0x0A in half -- intermittently, by payload content, which is
+    /// the worst failure signature available and looks correct in review.
+    ///
+    /// Asserted with a payload that DOES contain newlines, because the JSON codec escapes them
+    /// and so could never produce the byte that breaks it. Testing only through that codec would
+    /// be testing the one case that cannot fail.
+    #[test]
+    fn a_framed_record_is_consumed_by_its_length_not_by_a_newline() {
+        let payload: Vec<u8> = vec![b'a', b'\n', b'b', b'\n', b'\n', b'c'];
+        assert!(
+            payload.contains(&b'\n'),
+            "the payload must contain the byte that used to split a record"
+        );
+        let mut bytes = crate::log_framing::encode_frame(&payload);
+        let framed_len = bytes.len();
+        // A second record after it, so a scanner that stopped at the first newline would land in
+        // the middle of this rather than at its start.
+        bytes.extend_from_slice(b"TAIL");
+
+        match crate::log_framing::next_frame(&bytes) {
+            Ok(Some((consumed, got))) => {
+                assert_eq!(consumed, framed_len, "the record must be consumed by its length");
+                assert_eq!(got, payload.as_slice(), "the payload must survive its newlines");
+                assert_eq!(
+                    &bytes[consumed..],
+                    b"TAIL",
+                    "the scan must resume exactly after the framed record"
+                );
+            }
+            other => panic!("a framed record was not read as framed: {other:?}"),
+        }
+    }
+
+    /// ONE FILE, BOTH SHAPES, IN ORDER.
+    ///
+    /// An existing log holds lines. Anything appended after an upgrade lands AFTER them, so a
+    /// reader that could only do one of the two could not read a file that had seen both builds.
+    #[test]
+    fn the_log_reads_lines_and_framed_records_from_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.log");
+        let log = LocalMetaMutationLog::new(&path).unwrap();
+
+        log.append(&namespace_mutation("line-a"), 11).unwrap();
+        log.append(&namespace_mutation("line-b"), 22).unwrap();
+        let after_lines = std::fs::read(&path).unwrap();
+        assert_eq!(
+            after_lines.iter().filter(|b| **b == b'\n').count(),
+            2,
+            "the shipped writer must still be writing lines"
+        );
+
+        let mut bytes = after_lines;
+        bytes.extend_from_slice(&frame_meta_log_record(&record_of("framed-c", 33)).unwrap());
+        bytes.extend_from_slice(&frame_meta_log_record(&record_of("framed-d", 44)).unwrap());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let loaded = log.load().unwrap();
+        // DENOMINATOR FIRST: four records, or the order assertion below is about a shorter list.
+        assert_eq!(loaded.len(), 4, "all four records must load: {loaded:?}");
+        let names: Vec<String> = loaded
+            .iter()
+            .map(|r| match &r.mutation {
+                MetaMutation::AddNamespace(req) => req.namespace.clone(),
+                other => panic!("unexpected mutation {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, vec!["line-a", "line-b", "framed-c", "framed-d"]);
+        assert_eq!(
+            loaded.iter().map(|r| r.at_ms).collect::<Vec<_>>(),
+            vec![11, 22, 33, 44],
+            "the time must travel with each record in both shapes"
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, bytes.len());
+    }
+
+    /// TORN TAIL, ALL THREE WAYS, EACH DROPPED *AND REMOVED*.
+    ///
+    /// Four properties are held here, and each is a silent-data-loss path if dropped:
+    ///  1. a partial record at the END is dropped, not refused -- it was never acknowledged;
+    ///  2. the fragment is REMOVED, because appends write at the end and a fragment left in place
+    ///     would splice onto the next record, which would then be the last one and be dropped on
+    ///     the NEXT restart -- silently losing a write that WAS acknowledged;
+    ///  3. a record that does not parse with records AFTER it stays a hard error, and a complete
+    ///     record with a bad checksum is never truncated at all (its own arms, below);
+    ///  4. the cut is followed by a barrier and an fsync.
+    ///
+    /// With a length prefix, (1) is detected by the frame rather than by a failed parse, and it
+    /// has three distinct shapes: torn mid-header, fewer payload bytes than declared, and the
+    /// unterminated line the old format produced. All three are covered.
+    #[test]
+    fn every_shape_of_torn_tail_is_dropped_and_cut_back_to_a_record_boundary() {
+        let good = {
+            let mut bytes = frame_meta_log_record(&record_of("kept-a", 1)).unwrap();
+            bytes.extend_from_slice(&frame_meta_log_record(&record_of("kept-b", 2)).unwrap());
+            bytes
+        };
+        let whole = frame_meta_log_record(&record_of("torn", 3)).unwrap();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            // (a) torn inside the header, before the checksum is complete.
+            ("torn header", whole[..3].to_vec()),
+            // (b) the header is whole and declares more payload than remains.
+            ("torn payload", whole[..whole.len() - 4].to_vec()),
+            // (c) an unterminated line, which is what the old format's torn tail looked like.
+            (
+                "unterminated line",
+                serde_json::to_vec(&record_of("torn", 3)).unwrap(),
+            ),
+        ];
+        assert_eq!(cases.len(), 3, "three shapes of torn tail");
+
+        for (name, fragment) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("meta.log");
+            let mut bytes = good.clone();
+            bytes.extend_from_slice(&fragment);
+            std::fs::write(&path, &bytes).unwrap();
+
+            let log = LocalMetaMutationLog::new(&path).unwrap();
+            let loaded = log
+                .load()
+                .unwrap_or_else(|e| panic!("{name}: a torn tail must not refuse the file: {e}"));
+            assert_eq!(
+                loaded.len(),
+                2,
+                "{name}: the two acknowledged records must survive, got {loaded:?}"
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len() as usize,
+                good.len(),
+                "{name}: the file was not cut back to the last whole record"
+            );
+            log.append(&namespace_mutation("after-the-cut"), 4).unwrap();
+            let again = log.load().unwrap();
+            assert_eq!(
+                again.len(),
+                3,
+                "{name}: the append after a cut did not land on a record boundary: {again:?}"
+            );
+        }
+    }
+
+    /// PROPERTY 3, FIRST HALF: THE MIDDLE IS NOT THE TAIL.
+    ///
+    /// A record that does not parse with records after it is an ERROR: those later records were
+    /// acknowledged, and stopping there would discard them silently.
+    #[test]
+    fn a_record_that_does_not_parse_with_records_after_it_is_still_an_error() {
+        let mut checked = 0;
+        for (name, bad) in [
+            (
+                "a corrupt line",
+                b"{\"at_ms\":1,\"not_a_mutation\":true}\n".to_vec(),
+            ),
+            ("a framed record with a binary payload", {
+                let mut payload = vec![crate::log_framing::BINARY_PAYLOAD_MAGIC];
+                payload.extend_from_slice(b"\x08\x01");
+                crate::log_framing::encode_frame(&payload)
+            }),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("meta.log");
+            let mut bytes = frame_meta_log_record(&record_of("first", 1)).unwrap();
+            bytes.extend_from_slice(&bad);
+            bytes.extend_from_slice(&frame_meta_log_record(&record_of("last", 2)).unwrap());
+            std::fs::write(&path, &bytes).unwrap();
+
+            let log = LocalMetaMutationLog::new(&path).unwrap();
+            let err = log.load().expect_err(
+                "a record that does not parse with records after it must refuse the file",
+            );
+            assert!(
+                err.to_string().contains("not a torn tail"),
+                "{name}: the refusal must say why: {err}"
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len() as usize,
+                bytes.len(),
+                "{name}: a middle failure must not truncate the file"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2, "both shapes of middle failure are covered");
+    }
+
+    /// PROPERTY 3, SECOND HALF: A COMPLETE RECORD WITH A BAD CHECKSUM IS NEVER TRUNCATED.
+    ///
+    /// THIS IS WHAT THE CHECKSUM BUYS, and it is the case a length alone cannot judge. A corrupt
+    /// length field is indistinguishable from a torn tail: too large and the bytes run out, which
+    /// is exactly what an interrupted append looks like -- so a reader with only a length would
+    /// truncate, discarding every good record sitting behind the bad one.
+    ///
+    /// The checksum separates the two. A record whose bytes are ALL PRESENT and whose checksum
+    /// fails was written completely, and therefore acknowledged, so dropping it is the data loss
+    /// property 3 forbids. It is refused wherever it sits -- including as the last record, which
+    /// is why this arm puts it there, the position a tail-truncating reader would have eaten.
+    ///
+    /// Deciding by position is not available: to learn whether records follow a bad one you must
+    /// step over it by its declared length, which is the one field a failed checksum gives you no
+    /// reason to trust. Shortness is the acknowledgement test that works, and that is the torn
+    /// tail above.
+    #[test]
+    fn a_complete_record_with_a_bad_checksum_is_refused_and_not_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.log");
+
+        let good = frame_meta_log_record(&record_of("kept", 1)).unwrap();
+        let mut damaged = frame_meta_log_record(&record_of("damaged", 2)).unwrap();
+        // Flip a bit in the PAYLOAD, leaving the length intact: the record stays complete and
+        // only its checksum disagrees.
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0b0000_0001;
+
+        let mut bytes = good.clone();
+        bytes.extend_from_slice(&damaged);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let log = LocalMetaMutationLog::new(&path).unwrap();
+        let err = log
+            .load()
+            .expect_err("a complete record with a bad checksum must be refused");
+        assert!(
+            err.to_string().contains("checksum does not match"),
+            "the refusal must name the checksum: {err}"
+        );
+        // AND THE FILE IS INTACT. A tail-truncating reader would have cut this record away.
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len() as usize,
+            bytes.len(),
+            "a damaged record must not be truncated away"
+        );
+
+        // CONTROL: the same file without the damage loads both records, so the refusal above is
+        // attributable to the flipped bit and not to the fixture.
+        let clean = dir.path().join("clean.log");
+        let mut ok_bytes = good;
+        ok_bytes.extend_from_slice(&frame_meta_log_record(&record_of("damaged", 2)).unwrap());
+        std::fs::write(&clean, &ok_bytes).unwrap();
+        let ok_log = LocalMetaMutationLog::new(&clean).unwrap();
+        assert_eq!(ok_log.load().unwrap().len(), 2, "the undamaged control must load");
+    }
+
     #[test]
     fn a_line_carrying_the_time_is_still_readable_without_it() {
         // The time is an added field on the log line, so a build that predates
@@ -5753,6 +6240,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         register_with(&meta, "node-a", domains(8));
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: "node-b".to_string(),
             node_id: 2,
@@ -5805,6 +6293,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         let register = || {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 server_addr: "node-a".to_string(),
                 node_id: 1,
@@ -5853,6 +6342,7 @@ mod tests {
         let meta = SingleNodeMeta::default();
         let register = || {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 server_addr: "node-a".to_string(),
                 node_id: 1,
@@ -5886,6 +6376,7 @@ mod tests {
         // dropping an already dropped server cannot hold off collection.
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: "node-a".to_string(),
             node_id: 1,
@@ -5904,6 +6395,7 @@ mod tests {
     fn namespaced_meta() -> SingleNodeMeta {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: "node-a".to_string(),
             node_id: 1,
@@ -6134,6 +6626,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         for node in 0..2u64 {
             assert!(meta
                 .register_server(RegisterServerRequest {
+                    grpc_addr: None,
                     registered_at_ms: 0,
                     numa_nodes: Vec::new(),
                     server_addr: format!("node-{node}"),
@@ -6163,6 +6656,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
                 // The record and storage counters a scrape reports are summed
                 // from these, not from the loads above.
                 shard_states: vec![ServerShardServingState {
+                    raft_role: None,
                     shard_id: node + 1,
                     total_records: 11 + node as usize,
                     storage_bytes: 2048,
@@ -6405,6 +6899,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
     fn live_two_shard_table() -> SingleNodeMeta {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: "node-a".to_string(),
             node_id: 1,
@@ -6569,6 +7064,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
     fn shard_meta() -> SingleNodeMeta {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: "node-a".to_string(),
             node_id: 1,
@@ -6663,6 +7159,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let meta = shard_meta();
         meta.freeze_shard(shard(1));
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: "node-b".to_string(),
             node_id: 2,
@@ -6933,6 +7430,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let meta = SingleNodeMeta::default();
         for (addr, location) in [("node-a", "rack-1"), ("node-b", "rack-2")] {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 server_addr: addr.to_string(),
                 node_id: 1,
@@ -7037,6 +7535,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         .enumerate()
         {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 server_addr: addr.to_string(),
                 node_id: index as u64 + 1,
@@ -7091,6 +7590,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
 
     fn join_server(meta: &SingleNodeMeta, addr: &str) -> Status {
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: addr.to_string(),
             node_id: 1,
@@ -7204,6 +7704,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             .enumerate()
         {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 server_addr: addr.to_string(),
                 node_id: index as u64 + 1,
@@ -7351,6 +7852,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
     fn drainable() -> SingleNodeMeta {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             server_addr: "node-a".to_string(),
             node_id: 1,
@@ -7378,6 +7880,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             shard_states: loaded
                 .iter()
                 .map(|shard_id| ServerShardServingState {
+                    raft_role: None,
                     shard_id: *shard_id,
                     serving_state: "serving".to_string(),
                     worker_index: 0,
@@ -7848,6 +8351,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
                 .ok);
             assert!(meta
                 .register_server(RegisterServerRequest {
+                    grpc_addr: None,
                     registered_at_ms: 0,
                     numa_nodes: Vec::new(),
                     server_addr: "node-a".to_string(),
@@ -8022,6 +8526,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             .ok);
         assert!(meta
             .register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
@@ -8177,6 +8682,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let meta = SingleNodeMeta::default();
         assert!(meta
             .register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
@@ -8331,6 +8837,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             let addr = format!("node-{i}");
             assert!(meta
                 .register_server(RegisterServerRequest {
+                    grpc_addr: None,
                     registered_at_ms: 0,
                     numa_nodes: Vec::new(),
                     server_addr: addr.clone(),
@@ -8698,6 +9205,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let meta = SingleNodeMeta::default();
         assert!(meta
             .register_server(RegisterServerRequest {
+                grpc_addr: None,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
                 node_id: 1,
@@ -8804,6 +9312,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         for n in 0..2u64 {
             assert!(meta
                 .register_server(RegisterServerRequest {
+                    grpc_addr: None,
                     numa_nodes: Vec::new(),
                     server_addr: format!("node-{n}"),
                     node_id: n + 1,
@@ -8889,6 +9398,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             for n in 0..2u64 {
                 assert!(meta
                     .register_server(RegisterServerRequest {
+                        grpc_addr: None,
                         numa_nodes: Vec::new(),
                         server_addr: format!("node-{n}"),
                         node_id: n + 1,
@@ -8992,6 +9502,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             let meta = SingleNodeMeta::default();
             assert!(meta
                 .register_server(RegisterServerRequest {
+                    grpc_addr: None,
                     numa_nodes: Vec::new(),
                     server_addr: "node-a".to_string(),
                     node_id: 1,
@@ -9084,6 +9595,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let plain = SingleNodeMeta::default();
         assert!(plain
             .register_server(RegisterServerRequest {
+                grpc_addr: None,
                 numa_nodes: Vec::new(),
                 server_addr: "node-a".to_string(),
                 node_id: 1,
@@ -9209,6 +9721,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let log_path = dir.path().join("safe-mode-mutations.jsonl");
         let meta = SingleNodeMeta::with_mutation_log(&log_path).unwrap();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "cooldown-server".to_string(),
@@ -9249,6 +9762,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         );
         assert_eq!(
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "cooldown-server".to_string(),
@@ -9325,6 +9839,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
     fn metaserver_serves_table_topology_and_version_not_modified() {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "s1".to_string(),
@@ -9333,6 +9848,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             binary_version: String::new(),
         });
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "s2".to_string(),
@@ -9469,6 +9985,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
     fn metaserver_freeze_table_blocks_topology_update_and_finish_load_until_unfrozen() {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "s1".to_string(),
@@ -9742,6 +10259,8 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
                     continuous_failed_time_ms: 22,
                     io_timeout_ms: 333,
                     connect_timeout_ms: 444,
+                    cache_class: false,
+                    cache_budget_bytes: 0,
                     set_fields: Default::default(),
                 },
             })
@@ -9773,6 +10292,8 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
                 replica_read_policy: Some("round_robin_replica".to_string()),
                 drop_percent: Some(19),
                 max_read_retries: Some(4),
+                cache_class: Some(true),
+                cache_budget_bytes: Some(64 << 20),
                 ..TableServingOptionsPatch::default()
             }),
         });
@@ -9785,6 +10306,33 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         assert_eq!(table.serving_options.drop_percent, 19);
         assert_eq!(table.serving_options.max_read_retries, 4);
         assert_eq!(table.serving_options.max_write_retries, 2);
+        assert!(table.serving_options.cache_class);
+        assert_eq!(table.serving_options.cache_budget_bytes, 64 << 20);
+
+        let overlapping = meta.add_table(AddTableRequest {
+            namespace: "ns".to_string(),
+            table_name: "overlapping".to_string(),
+            first_shard_id: 10,
+            shard_count: 2,
+            replica_count: 1,
+            partition_version: 0,
+            serving_options: TableServingOptions::default(),
+        });
+        assert_eq!(overlapping.status.code, "cache_shard_overlap");
+
+        let invalid_budget = meta.update_table(UpdateTableRequest {
+            namespace: "ns".to_string(),
+            table_name: "opts".to_string(),
+            shard_count: None,
+            replica_count: None,
+            first_shard_id: None,
+            partition_version: None,
+            serving_options: Some(TableServingOptionsPatch {
+                cache_budget_bytes: Some(0),
+                ..TableServingOptionsPatch::default()
+            }),
+        });
+        assert_eq!(invalid_budget.status.code, "bad_request");
 
         let invalid = meta.update_table(UpdateTableRequest {
             namespace: "ns".to_string(),
@@ -9802,6 +10350,9 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
 
         let restored = SingleNodeMeta::default();
         assert!(restored.install_snapshot(meta.export_snapshot()).status.ok);
+        let options = &restored.list_tables().tables[0].serving_options;
+        assert!(options.cache_class);
+        assert_eq!(options.cache_budget_bytes, 64 << 20);
         assert_eq!(
             restored.list_tables().tables[0]
                 .serving_options
@@ -9819,6 +10370,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             ("warm", 100, 100),
         ] {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: server_addr.to_string(),
@@ -9871,6 +10423,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             ("degraded", 0, 0, true),
         ] {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: server_addr.to_string(),
@@ -9926,6 +10479,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
     fn asking_only_for_status_gives_the_same_answer_without_the_shards() {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "node-a".to_string(),
@@ -10037,6 +10591,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             ("serving", "serving"),
         ] {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: server_addr.to_string(),
@@ -10056,6 +10611,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
                 shard_stat_loads: Vec::new(),
                 runtime_load: ServerRuntimeLoad::default(),
                 shard_states: vec![ServerShardServingState {
+                    raft_role: None,
                     shard_id: 1,
                     serving_state: serving_state.to_string(),
                     loaded: serving_state != "failed",
@@ -10094,6 +10650,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             ("zone-b-hot", "zone-b", 10_000, 10_000),
         ] {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: server_addr.to_string(),
@@ -10147,6 +10704,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             ("10.0.0.2:18001", "zone-c", 10_000, 10_000),
         ] {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: server_addr.to_string(),
@@ -10198,6 +10756,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             ("10.0.0.1:18002", "zone-b", 20, 20),
         ] {
             meta.register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: server_addr.to_string(),
@@ -10312,7 +10871,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         assert_eq!(response.serving_mode, "serving");
         assert_eq!(
             response.drop_percent, None,
-            "the metaserver holds no per-proxy drop_percent, so a heartbeat must not appear              to set one -- it used to answer 0, which the proxy applied over an operator's drain"
+            "the metaserver holds no per-proxy drop_percent, so a heartbeat must not appear to set one -- it used to answer 0, which the proxy applied over an operator's drain"
         );
         assert_eq!(meta.list_proxies().proxies[0].binary_version, "v2");
 
@@ -10338,6 +10897,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
     fn metaserver_finish_load_updates_shard_route() {
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "s1".to_string(),
@@ -10366,6 +10926,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let snapshot_path = dir.path().join("scheduler-finish-load-snapshot.json");
         let meta = SingleNodeMeta::with_mutation_log(&log_path).unwrap();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "s1".to_string(),
@@ -10381,6 +10942,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             shard_stat_loads: Vec::new(),
             runtime_load: ServerRuntimeLoad::default(),
             shard_states: vec![ServerShardServingState {
+                raft_role: None,
                 shard_id: 42,
                 serving_state: "serving".to_string(),
                 worker_index: 0,
@@ -10508,6 +11070,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let log_path = dir.path().join("control-plane-parity.jsonl");
         let meta = SingleNodeMeta::with_mutation_log(&log_path).unwrap();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "s1".to_string(),
@@ -10523,6 +11086,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             shard_stat_loads: Vec::new(),
             runtime_load: ServerRuntimeLoad::default(),
             shard_states: vec![ServerShardServingState {
+                raft_role: None,
                 shard_id: 77,
                 serving_state: "serving".to_string(),
                 worker_index: 0,
@@ -10602,6 +11166,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         assert_eq!(missing.status.code, "server_not_found");
 
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "s1".to_string(),
@@ -10617,6 +11182,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             shard_stat_loads: Vec::new(),
             runtime_load: ServerRuntimeLoad::default(),
             shard_states: vec![ServerShardServingState {
+                raft_role: None,
                 shard_id: 7,
                 load_version: 9,
                 serving_state: "serving".to_string(),
@@ -10659,6 +11225,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             let meta = SingleNodeMeta::with_mutation_log(&log_path).unwrap();
             assert!(meta
                 .register_server(RegisterServerRequest {
+                    grpc_addr: None,
                     registered_at_ms: 0,
                     numa_nodes: Vec::new(),
                     server_addr: "node-a".to_string(),
@@ -10838,6 +11405,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let meta = SingleNodeMeta::with_mutation_log(&log_path).unwrap();
         assert!(meta.info().durable_mutation_log);
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "server-a".to_string(),
@@ -11038,6 +11606,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let snapshot_path = dir.path().join("meta-snapshot.json");
         let meta = SingleNodeMeta::default();
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "server-a".to_string(),
@@ -11046,6 +11615,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             binary_version: "v1".to_string(),
         });
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: "server-b".to_string(),
@@ -11174,6 +11744,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         let meta = SingleNodeMeta::default();
         assert!(meta
             .register_server(RegisterServerRequest {
+                grpc_addr: None,
                 registered_at_ms: 0,
                 numa_nodes: Vec::new(),
                 server_addr: "only-node".to_string(),

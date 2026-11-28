@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek};
@@ -34,6 +35,53 @@ use super::{
 /// bytes answer it; the checksum catches anything that gets past them.
 pub(super) const BLOCK_RECORD_MAGIC: &[u8; 2] = b"TB";
 
+// A slab header is independent of the record format. Record offsets remain
+// physical offsets from the start of the file.
+const OWNED_SLAB_MAGIC: &[u8; 8] = b"TSOWN\x01\r\n";
+pub(super) const OWNED_SLAB_HEADER_LEN: usize = 28;
+
+pub(super) fn encode_slab_owner(slab_id: u64, owner: u64) -> [u8; OWNED_SLAB_HEADER_LEN] {
+    let mut header = [0; OWNED_SLAB_HEADER_LEN];
+    header[..8].copy_from_slice(OWNED_SLAB_MAGIC);
+    header[8..16].copy_from_slice(&slab_id.to_le_bytes());
+    header[16..24].copy_from_slice(&owner.to_le_bytes());
+    let checksum = crate::checksum::crc32c(&header[..24]).to_le_bytes();
+    header[24..].copy_from_slice(&checksum);
+    header
+}
+
+pub(super) fn slab_owner(slab: &[u8], slab_id: u64) -> Result<Option<u64>, BlockStoreError> {
+    if !slab.starts_with(OWNED_SLAB_MAGIC) {
+        return Ok(None);
+    }
+    let address = ElementEntry::from_parts(slab_id, 0, 0, None, None);
+    let Some(header) = slab.get(..OWNED_SLAB_HEADER_LEN) else {
+        return Err(corrupt_block_envelope(&address, "short slab ownership header"));
+    };
+    let stored_id = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let owner = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let checksum = u32::from_le_bytes(header[24..28].try_into().unwrap());
+    if stored_id != slab_id || checksum != crate::checksum::crc32c(&header[..24]) {
+        return Err(corrupt_block_envelope(&address, "invalid slab ownership header"));
+    }
+    Ok(Some(owner))
+}
+
+fn owner_in_format(
+    slab: &[u8],
+    slab_id: u64,
+    owned_format: bool,
+) -> Result<Option<u64>, BlockStoreError> {
+    if !owned_format {
+        return Ok(None);
+    }
+    if let Some(owner) = slab_owner(slab, slab_id)? {
+        return Ok(Some(owner));
+    }
+    let address = ElementEntry::from_parts(slab_id, 0, 0, None, None);
+    Err(corrupt_block_envelope(&address, "missing slab ownership header"))
+}
+
 pub(super) const BLOCK_RECORD_CHECKSUM_OFFSET: usize = BLOCK_RECORD_MAGIC.len();
 
 /// Length and codec share a word, the way the comparison design packs its status bits rather
@@ -57,7 +105,7 @@ pub(crate) const BLOCK_RECORD_HEADER_LEN: usize = BLOCK_RECORD_BLOCK_ID_OFFSET +
 /// It was 32 bytes holding a SHA-256, then 32 holding a 4-byte CRC32C padded out, then 8 holding
 /// the CRC32C plus a `C32C` marker that made the field self-describing across formats. With one
 /// format there is nothing to tell apart, so the marker is gone and the field is the checksum.
-/// A page checksum guards against a page that corrupted into something still decodable, not
+/// A block checksum guards against a block that corrupted into something still decodable, not
 /// against a forged one, and CRC32C is the right tool for that.
 pub(super) const BLOCK_RECORD_CHECKSUM_LEN: usize = 4;
 
@@ -210,16 +258,12 @@ pub(super) fn encode_block_record(
     // step over a record whose length it does not know. Putting the decompressed size here
     // rather than in the header keeps the header one size for every block, and costs the four
     // bytes only where something was actually compressed.
-    let stored_payload = match compression {
-        BlockRecordCompression::None => squeezed,
-        BlockRecordCompression::Zstd => {
-            let mut framed = Vec::with_capacity(squeezed.len() + 4);
-            framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            framed.extend_from_slice(&squeezed);
-            framed
-        }
-    };
-    let block_size = stored_payload.len();
+    let block_size = squeezed.len()
+        + if compression == BlockRecordCompression::Zstd {
+            4
+        } else {
+            0
+        };
     if block_size as u64 > u64::from(BLOCK_RECORD_LENGTH_MASK) {
         return Err(corrupt_block_envelope(
             &ElementEntry::default(),
@@ -249,7 +293,10 @@ pub(super) fn encode_block_record(
     record.extend_from_slice(&(block_id as u16).to_le_bytes());
     debug_assert_eq!(record.len(), BLOCK_RECORD_HEADER_LEN, "the header is one size");
     let stored_len = block_size;
-    record.extend_from_slice(&stored_payload);
+    if compression == BlockRecordCompression::Zstd {
+        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    }
+    record.extend_from_slice(&squeezed);
     Ok(EncodedBlockRecord {
         bytes: record,
         logical_len: payload.len(),
@@ -258,24 +305,22 @@ pub(super) fn encode_block_record(
     })
 }
 
-fn encode_block_record_payload(
-    payload: &[u8],
+fn encode_block_record_payload<'a>(
+    payload: &'a [u8],
     options: BlockStoreOptions,
-) -> Result<(Vec<u8>, BlockRecordCompression), BlockStoreError> {
+) -> Result<(Cow<'a, [u8]>, BlockRecordCompression), BlockStoreError> {
     crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::BlockBytes, || {
         encode_block_record_payload_inner(payload, options)
     })
 }
 
-/// The encode itself. Split out so the allocation class above covers a whole function body rather
-/// than a span the early return skips: an uncompressed write takes that return, and it is the one
-/// a scope wrapped around the tail would have missed.
-fn encode_block_record_payload_inner(
-    payload: &[u8],
+/// Borrow raw bytes until the final record is assembled; only compressed bytes need an owner.
+fn encode_block_record_payload_inner<'a>(
+    payload: &'a [u8],
     options: BlockStoreOptions,
-) -> Result<(Vec<u8>, BlockRecordCompression), BlockStoreError> {
+) -> Result<(Cow<'a, [u8]>, BlockRecordCompression), BlockStoreError> {
     if !options.compression_enabled || payload.len() < options.compression_min_bytes {
-        return Ok((payload.to_vec(), BlockRecordCompression::None));
+        return Ok((Cow::Borrowed(payload), BlockRecordCompression::None));
     }
     // Reuse one compression context per thread, the mirror of the decoder below.
     //
@@ -302,10 +347,22 @@ fn encode_block_record_payload_inner(
         compressor.compress(payload)
     })?;
     if compressed.len() < payload.len() {
-        Ok((compressed, BlockRecordCompression::Zstd))
+        Ok((Cow::Owned(compressed), BlockRecordCompression::Zstd))
     } else {
-        Ok((payload.to_vec(), BlockRecordCompression::None))
+        Ok((Cow::Borrowed(payload), BlockRecordCompression::None))
     }
+}
+
+/// Read the logical size of a framed record without loading its body.
+pub(super) fn block_record_payload_length(prefix: &[u8], address: &ElementEntry) -> Option<u64> {
+    let header = parse_block_record_header(prefix, address).ok()?;
+    if address.length() != (header.header_len + header.stored_len) as u64
+        || address.block_id().is_some_and(|id| header.block_id != Some(id))
+        || (header.compression == BlockRecordCompression::Zstd && header.stored_len < 4)
+    {
+        return None;
+    }
+    Some(header.payload_len as u64)
 }
 
 pub(super) fn decode_block_record(
@@ -327,7 +384,7 @@ pub(super) fn decode_block_record(
         if address_block_id != record_block_id {
             return Err(corrupt_block_envelope(
                 address,
-                format!("page id mismatch: address {address_block_id}, record {record_block_id}"),
+                format!("block id mismatch: address {address_block_id}, record {record_block_id}"),
             ));
         }
     }
@@ -343,7 +400,7 @@ pub(super) fn decode_block_record(
     // SO THERE WAS NO ADDRESS-VERSUS-RECORD CROSS-CHECK ON THE ROUTING BUCKET TO LOSE. Its address
     // side is gone with the field, and its record side never existed: no record can be built that
     // makes it fire, which is the strongest statement available about a check. What replaces it is
-    // not in this function -- `validate_bucket_ownership_index_from_entries` compares where a page
+    // not in this function -- `validate_bucket_ownership_index_from_entries` compares where a block
     // is FILED against where its KEY routes, which are two independent answers, and
     // `BucketReleaseRefusal::BlockRoutingMismatch` refuses a release on the same comparison.
     //
@@ -399,6 +456,7 @@ pub(super) fn logical_range_from_slab(
     block_slab_id: u64,
     offset: u64,
     size: u64,
+    owned_format: bool,
 ) -> Result<LogicalRangeRead, BlockStoreError> {
     if size == 0 {
         return Ok(LogicalRangeRead {
@@ -406,7 +464,10 @@ pub(super) fn logical_range_from_slab(
             compressed_records_read: 0,
         });
     }
-    if slab.len() < BLOCK_RECORD_HEADER_LEN || !slab.starts_with(BLOCK_RECORD_MAGIC) {
+    let owner = owner_in_format(slab, block_slab_id, owned_format)?;
+    if owner.is_none()
+        && (slab.len() < BLOCK_RECORD_HEADER_LEN || !slab.starts_with(BLOCK_RECORD_MAGIC))
+    {
         let start = offset as usize;
         let end = start.saturating_add(size as usize).min(slab.len());
         let bytes = if start >= slab.len() {
@@ -422,7 +483,7 @@ pub(super) fn logical_range_from_slab(
 
     let requested_start = offset as usize;
     let requested_end = requested_start.saturating_add(size as usize);
-    let mut physical_offset = 0usize;
+    let mut physical_offset = owner.map_or(0, |_| OWNED_SLAB_HEADER_LEN);
     let mut logical_offset = 0usize;
     let mut out = Vec::with_capacity(size as usize);
     let mut compressed_records_read = 0_u64;
@@ -433,7 +494,7 @@ pub(super) fn logical_range_from_slab(
         if remaining.len() < BLOCK_RECORD_HEADER_LEN || !remaining.starts_with(BLOCK_RECORD_MAGIC) {
             return Err(corrupt_block_envelope(
                 &address,
-                "mixed raw bytes after page envelope",
+                "mixed raw bytes after block envelope",
             ));
         }
         if remaining.len() < BLOCK_RECORD_SMALLEST_HEADER_LEN {
@@ -550,8 +611,27 @@ fn parse_block_record_header(
     })
 }
 
+pub(super) fn incomplete_block_record_tail(
+    prefix: &[u8],
+    remaining: u64,
+    slab_id: u64,
+    offset: u64,
+) -> bool {
+    let magic_len = prefix.len().min(BLOCK_RECORD_MAGIC.len());
+    if prefix[..magic_len] != BLOCK_RECORD_MAGIC[..magic_len] {
+        return false;
+    }
+    if remaining < BLOCK_RECORD_HEADER_LEN as u64 {
+        return !prefix.is_empty();
+    }
+    let address = ElementEntry::from_parts(slab_id, offset, 0, None, None);
+    parse_block_record_header(prefix, &address).is_ok_and(|header| {
+        header.header_len as u64 + header.stored_len as u64 > remaining
+    })
+}
+
 thread_local! {
-    /// One zstd decompression context per thread, reused across page reads.
+    /// One zstd decompression context per thread, reused across block reads.
     ///
     /// Thread-local rather than a shared pool: a decompressor is `&mut` for the duration of a
     /// decompress, so sharing one would serialise every reader behind a lock on a path that is
@@ -644,7 +724,7 @@ fn block_record_checksum_field(payload: &[u8]) -> [u8; BLOCK_RECORD_CHECKSUM_LEN
     crate::checksum::crc32c(payload).to_le_bytes()
 }
 
-/// Verify a page record's payload against its stored CRC32C.
+/// Verify a block record's payload against its stored CRC32C.
 fn verify_block_record_checksum(
     payload: &[u8],
     expected_checksum: &[u8; BLOCK_RECORD_CHECKSUM_LEN],
@@ -682,13 +762,14 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
 /// The digest as the 32 bytes it is, for storing.
 ///
 /// `sha256_hex` remains for the places that want text -- a report, an error message. What it does
-/// not do any more is decide the in-memory representation of every page in the index.
+/// not do any more is decide the in-memory representation of every block in the index.
 pub(super) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SlabSummary {
+    pub(super) owner_shard_id: Option<u64>,
     pub(super) logical_bytes: u64,
     pub(super) first_block_id: Option<u64>,
     pub(super) last_block_id: Option<u64>,
@@ -697,23 +778,31 @@ pub(super) struct SlabSummary {
 pub(super) fn summarize_slab(
     slab: &[u8],
     block_slab_id: u64,
+    owned_format: bool,
 ) -> Result<SlabSummary, BlockStoreError> {
-    if slab.len() < BLOCK_RECORD_HEADER_LEN || !slab.starts_with(BLOCK_RECORD_MAGIC) {
+    let owner = owner_in_format(slab, block_slab_id, owned_format)?;
+    if owner.is_none()
+        && (slab.len() < BLOCK_RECORD_HEADER_LEN || !slab.starts_with(BLOCK_RECORD_MAGIC))
+    {
         return Ok(SlabSummary {
+            owner_shard_id: None,
             logical_bytes: slab.len() as u64,
             first_block_id: None,
             last_block_id: None,
         });
     }
-    let mut physical_offset = 0usize;
-    let mut summary = SlabSummary::default();
+    let mut physical_offset = owner.map_or(0, |_| OWNED_SLAB_HEADER_LEN);
+    let mut summary = SlabSummary {
+        owner_shard_id: owner,
+        ..SlabSummary::default()
+    };
     while physical_offset < slab.len() {
         let remaining = &slab[physical_offset..];
         let address = ElementEntry::from_parts(block_slab_id, physical_offset as u64, 0, None, None);
         if remaining.len() < BLOCK_RECORD_HEADER_LEN || !remaining.starts_with(BLOCK_RECORD_MAGIC) {
             return Err(corrupt_block_envelope(
                 &address,
-                "mixed raw bytes after page envelope",
+                "mixed raw bytes after block envelope",
             ));
         }
         if remaining.len() < BLOCK_RECORD_SMALLEST_HEADER_LEN {
@@ -750,14 +839,14 @@ pub(super) fn summarize_slab(
 /// The scan reads a prefix big enough to hold a header. There is one header size now.
 const BLOCK_RECORD_WIDEST_HEADER_LEN: usize = BLOCK_RECORD_HEADER_LEN;
 
-/// Read buffer for the page-id scan.
+/// Read buffer for the block-id scan.
 ///
 /// Sized so a bufferful spans many records rather than one: at the ~300-byte records the live
 /// store holds, this is ~800 per fill, which is the difference between thousands of reads for a
 /// slab and millions.
 const BLOCK_RECORD_SCAN_BUFFER_BYTES: usize = 256 * 1024;
 
-/// TS_BLOCK_INDEX_CHECKSUMS: recompute and record a hex digest per page record while inspecting.
+/// TS_BLOCK_INDEX_CHECKSUMS: recompute and record a hex digest per block record while inspecting.
 ///
 /// Default OFF. `inspect_slab` runs at every engine open, and this hashes each payload a second
 /// time -- `decode_block_record` has already verified the stored checksum -- then allocates a
@@ -801,17 +890,22 @@ pub(crate) fn block_index_checksums_enabled() -> bool {
 /// candidate, and reclaim still removes a slab only when nothing references it, so the effect is
 /// bounded to ordering. Anything that needs corruption DETECTED (the recovery report, the boundary
 /// report) must keep calling `inspect_slab`, which is why this did not replace it.
-pub(super) fn count_slab_blocks(slab: &[u8], block_slab_id: u64) -> (u64, u64) {
+pub(super) fn count_slab_blocks(slab: &[u8], block_slab_id: u64, owned_format: bool) -> (u64, u64) {
     let physical_bytes = slab.len() as u64;
     if slab.is_empty() {
         return (0, 0);
     }
-    if slab.len() < BLOCK_RECORD_HEADER_LEN || !slab.starts_with(BLOCK_RECORD_MAGIC) {
+    let Ok(owner) = owner_in_format(slab, block_slab_id, owned_format) else {
+        return (0, physical_bytes);
+    };
+    if owner.is_none()
+        && (slab.len() < BLOCK_RECORD_HEADER_LEN || !slab.starts_with(BLOCK_RECORD_MAGIC))
+    {
         // Unframed bytes: `inspect_slab` calls this one block, and so does this.
         return (1, physical_bytes);
     }
     let mut block_count = 0u64;
-    let mut physical_offset = 0usize;
+    let mut physical_offset = owner.map_or(0, |_| OWNED_SLAB_HEADER_LEN);
     while physical_offset < slab.len() {
         let remaining = &slab[physical_offset..];
         if remaining.len() < BLOCK_RECORD_SMALLEST_HEADER_LEN
@@ -834,7 +928,20 @@ pub(super) fn count_slab_blocks(slab: &[u8], block_slab_id: u64) -> (u64, u64) {
     (block_count, physical_bytes)
 }
 
-pub(super) fn inspect_slab(slab: &[u8], block_slab_id: u64) -> BlockStoreSlabReport {
+pub(super) fn inspect_slab(slab: &[u8], block_slab_id: u64, owned_format: bool) -> BlockStoreSlabReport {
+    inspect_slab_with_details(slab, block_slab_id, owned_format, true)
+}
+
+pub(super) fn inspect_slab_corruption(slab: &[u8], block_slab_id: u64, owned_format: bool) -> bool {
+    inspect_slab_with_details(slab, block_slab_id, owned_format, false).has_corruption
+}
+
+fn inspect_slab_with_details(
+    slab: &[u8],
+    block_slab_id: u64,
+    owned_format: bool,
+    details: bool,
+) -> BlockStoreSlabReport {
     let mut report = BlockStoreSlabReport {
         block_slab_id,
         physical_bytes: slab.len() as u64,
@@ -842,17 +949,27 @@ pub(super) fn inspect_slab(slab: &[u8], block_slab_id: u64) -> BlockStoreSlabRep
     };
     let mut object_ids = BTreeSet::new();
     let mut routing_buckets = BTreeSet::new();
-    if slab.is_empty() {
+    if slab.is_empty() && !owned_format {
         return report;
     }
-    if slab.len() < BLOCK_RECORD_HEADER_LEN || !slab.starts_with(BLOCK_RECORD_MAGIC) {
+    report.owner_shard_id = match owner_in_format(slab, block_slab_id, owned_format) {
+        Ok(owner) => owner,
+        Err(error) => {
+            record_slab_inspection_error(&mut report, 0, error.to_string());
+            return report;
+        }
+    };
+    if report.owner_shard_id.is_none()
+        && (slab.len() < BLOCK_RECORD_HEADER_LEN || !slab.starts_with(BLOCK_RECORD_MAGIC))
+    {
         report.logical_bytes = slab.len() as u64;
         report.block_count = 1;
         report.readable_prefix_physical_bytes = slab.len() as u64;
         return report;
     }
 
-    let mut physical_offset = 0usize;
+    let mut physical_offset = report.owner_shard_id.map_or(0, |_| OWNED_SLAB_HEADER_LEN);
+    report.readable_prefix_physical_bytes = physical_offset as u64;
     while physical_offset < slab.len() {
         let remaining = &slab[physical_offset..];
         let mut address = ElementEntry::from_parts(block_slab_id, physical_offset as u64, 0, None, None);
@@ -860,7 +977,7 @@ pub(super) fn inspect_slab(slab: &[u8], block_slab_id: u64) -> BlockStoreSlabRep
             record_slab_inspection_error(
                 &mut report,
                 address.offset(),
-                corrupt_block_envelope(&address, "mixed raw bytes after page envelope").to_string(),
+                corrupt_block_envelope(&address, "mixed raw bytes after block envelope").to_string(),
             );
             break;
         }
@@ -896,58 +1013,60 @@ pub(super) fn inspect_slab(slab: &[u8], block_slab_id: u64) -> BlockStoreSlabRep
                 report.logical_bytes = report
                     .logical_bytes
                     .saturating_add(decoded.logical_len as u64);
-                report.block_index_entries.push(BlockStoreBlockIndexReport {
-                    block_slab_id: block_slab_id,
-                    offset: address.offset(),
-                    length: address.length(),
-                    compact_slab_address: address.compact_slab_address(),
-                    compact_slab_id: address.compact_slab_id(),
-                    compact_slab_offset: address.compact_slab_offset(),
-                    // Always `None`: the record header carries no slab id, and the slab a record
-                    // sits in is `block_slab_id` two lines up. A report field that restated it
-                    // would be the same number twice.
-                    storage_slab_id: None,
-                    object_id: header.object_id,
-                    model_id: None,
-                    block_id: header.block_id,
-                    block_size: decoded.logical_len as u64,
-                    stored_size: header.stored_len as u64,
-                    dirty: false,
-                    deleted: decoded.logical_len == 0,
-                    block_in_log: false,
-                    routing_bucket: header.routing_bucket,
-                    // Re-hashing the payload here doubled the sha256 work of every engine open
-                    // to fill a field no caller reads. `decode_block_record` above has already
-                    // verified this record's stored checksum. Opt in with
-                    // TS_BLOCK_INDEX_CHECKSUMS=1 when inspecting a slab by hand.
-                    checksum: block_index_checksums_enabled()
-                        .then(|| sha256_hex(&decoded.payload)),
-                });
-                report.block_index_count = report.block_index_entries.len() as u64;
-                if decoded.compression == BlockRecordCompression::Zstd {
-                    report.compressed_records = report.compressed_records.saturating_add(1);
-                }
-                if let Some(object_id) = header.object_id {
-                    object_ids.insert(object_id);
-                    report.object_count = object_ids.len() as u64;
-                }
-                if let Some(routing_bucket) = header.routing_bucket {
-                    routing_buckets.insert(routing_bucket);
-                    report.routing_bucket_count = routing_buckets.len() as u64;
-                    report.first_routing_bucket = routing_buckets.first().copied();
-                    report.last_routing_bucket = routing_buckets.last().copied();
-                }
-                if let Some(block_id) = header.block_id {
-                    report.first_block_id = Some(
-                        report
-                            .first_block_id
-                            .map_or(block_id, |current| current.min(block_id)),
-                    );
-                    report.last_block_id = Some(
-                        report
-                            .last_block_id
-                            .map_or(block_id, |current| current.max(block_id)),
-                    );
+                if details {
+                    report.block_index_entries.push(BlockStoreBlockIndexReport {
+                        block_slab_id: block_slab_id,
+                        offset: address.offset(),
+                        length: address.length(),
+                        compact_slab_address: address.compact_slab_address(),
+                        compact_slab_id: address.compact_slab_id(),
+                        compact_slab_offset: address.compact_slab_offset(),
+                        // Always `None`: the record header carries no slab id, and the slab a record
+                        // sits in is `block_slab_id` two lines up. A report field that restated it
+                        // would be the same number twice.
+                        storage_slab_id: None,
+                        object_id: header.object_id,
+                        model_id: None,
+                        block_id: header.block_id,
+                        block_size: decoded.logical_len as u64,
+                        stored_size: header.stored_len as u64,
+                        dirty: false,
+                        deleted: decoded.logical_len == 0,
+                        block_in_log: false,
+                        routing_bucket: header.routing_bucket,
+                        // Re-hashing the payload here doubled the sha256 work of every engine open
+                        // to fill a field no caller reads. `decode_block_record` above has already
+                        // verified this record's stored checksum. Opt in with
+                        // TS_BLOCK_INDEX_CHECKSUMS=1 when inspecting a slab by hand.
+                        checksum: block_index_checksums_enabled()
+                            .then(|| sha256_hex(&decoded.payload)),
+                    });
+                    report.block_index_count = report.block_index_entries.len() as u64;
+                    if decoded.compression == BlockRecordCompression::Zstd {
+                        report.compressed_records = report.compressed_records.saturating_add(1);
+                    }
+                    if let Some(object_id) = header.object_id {
+                        object_ids.insert(object_id);
+                        report.object_count = object_ids.len() as u64;
+                    }
+                    if let Some(routing_bucket) = header.routing_bucket {
+                        routing_buckets.insert(routing_bucket);
+                        report.routing_bucket_count = routing_buckets.len() as u64;
+                        report.first_routing_bucket = routing_buckets.first().copied();
+                        report.last_routing_bucket = routing_buckets.last().copied();
+                    }
+                    if let Some(block_id) = header.block_id {
+                        report.first_block_id = Some(
+                            report
+                                .first_block_id
+                                .map_or(block_id, |current| current.min(block_id)),
+                        );
+                        report.last_block_id = Some(
+                            report
+                                .last_block_id
+                                .map_or(block_id, |current| current.max(block_id)),
+                        );
+                    }
                 }
             }
             Err(err) => {
@@ -971,7 +1090,159 @@ fn record_slab_inspection_error(
     report.first_error = Some(error);
 }
 
-/// The page record format, which there is only one of.
+#[cfg(test)]
+mod owned_slab_tests {
+    use super::*;
+    use super::super::{BlockStore, slab_path};
+
+    fn owned_slab(slab_id: u64, owner: u64) -> Vec<u8> {
+        encode_slab_owner(slab_id, owner).to_vec()
+    }
+
+    #[test]
+    fn slab_inspection_recovers_owner_and_preserves_physical_offsets() {
+        let slab_id = 17;
+        let owner = 42;
+        let payload = b"owned payload";
+        let record = encode_block_record(payload, 3, None, None, BlockStoreOptions::default())
+            .unwrap();
+        let mut slab = owned_slab(slab_id, owner);
+        let empty = inspect_slab(&slab, slab_id, true);
+        assert_eq!(empty.owner_shard_id, Some(owner));
+        assert_eq!(empty.block_count, 0);
+        assert_eq!(
+            empty.readable_prefix_physical_bytes,
+            OWNED_SLAB_HEADER_LEN as u64
+        );
+        slab.extend_from_slice(&record.bytes);
+
+        let report = inspect_slab(&slab, slab_id, true);
+        assert!(!report.has_corruption);
+        assert_eq!(report.owner_shard_id, Some(owner));
+        assert_eq!(
+            report.block_index_entries[0].offset,
+            OWNED_SLAB_HEADER_LEN as u64
+        );
+        assert_eq!(count_slab_blocks(&slab, slab_id, true), (1, slab.len() as u64));
+        assert_eq!(
+            summarize_slab(&slab, slab_id, true).unwrap().logical_bytes,
+            payload.len() as u64
+        );
+        assert_eq!(
+            logical_range_from_slab(&slab, slab_id, 0, payload.len() as u64, true)
+                .unwrap()
+                .bytes,
+            payload.as_slice()
+        );
+        assert_eq!(inspect_slab(&record.bytes, slab_id, false).owner_shard_id, None);
+    }
+
+    #[test]
+    fn invalid_slab_owner_is_never_recovered() {
+        let mut slab = owned_slab(17, 42);
+        assert!(inspect_slab(&slab, 18, true).has_corruption);
+        assert!(inspect_slab(&slab[..OWNED_SLAB_HEADER_LEN - 1], 17, true).has_corruption);
+        slab[16] ^= 1;
+        let report = inspect_slab(&slab, 17, true);
+        assert!(report.has_corruption);
+        assert_eq!(report.owner_shard_id, None);
+        assert!(summarize_slab(&slab, 17, true).is_err());
+        assert!(logical_range_from_slab(&slab, 17, 0, 1, true).is_err());
+    }
+
+    #[test]
+    fn manifest_rebuild_recovers_owners_from_multiple_slab_files() {
+        let root = tempfile::tempdir().unwrap();
+        for (id, owner) in [(17, 0), (18, 42)] {
+            super::super::owned_writer::check_imported_slab_owner(root.path(), id, Some(owner))
+                .unwrap();
+            std::fs::write(slab_path(root.path(), id), owned_slab(id, owner)).unwrap();
+        }
+        let store = BlockStore::new(root.path());
+        let descriptors = store.slab_descriptors();
+        for (id, owner) in [(17, 0), (18, 42)] {
+            assert!(
+                descriptors
+                    .iter()
+                    .any(|slab| slab.block_slab_id == id && slab.owner_shard_id == Some(owner))
+            );
+        }
+    }
+
+    #[test]
+    fn imported_owned_slab_never_becomes_the_legacy_cursor() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let legacy = store.append(b"legacy value").unwrap();
+        let imported_id = legacy.block_slab_id() + 1;
+        let owned = owned_slab(imported_id, 0);
+        store.install_transferred_slab(imported_id, &owned, Some(0)).unwrap();
+        assert_eq!(store.current_block_slab_id(), legacy.block_slab_id());
+        drop(store);
+
+        let reopened = BlockStore::new(root.path());
+        assert_eq!(reopened.current_block_slab_id(), legacy.block_slab_id());
+        let next = reopened.append(b"next legacy value").unwrap();
+        assert_eq!(next.block_slab_id(), legacy.block_slab_id());
+        assert_eq!(reopened.read_slab(imported_id).unwrap(), owned);
+    }
+
+    #[test]
+    fn malformed_owner_import_preserves_bytes_cursor_and_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let address = store
+            .append_block_of_object_for_shard(42, b"existing value", None, None, 0)
+            .unwrap();
+        let slab_id = address.block_slab_id();
+        let active = store.active_block_slab_ids();
+        let offset = store.active_slab_write_offset();
+        let path = slab_path(root.path(), slab_id);
+        let bytes = std::fs::read(path).unwrap();
+        let files = || {
+            std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        let before = files();
+        let mut malformed = owned_slab(slab_id, 42);
+        malformed[16] ^= 1;
+
+        assert!(store.install_slab(slab_id, &malformed).is_err());
+        assert_eq!(files(), before);
+        assert_eq!(store.active_block_slab_ids(), active);
+        assert_eq!(store.active_slab_write_offset(), offset);
+        assert_eq!(store.read_slab(slab_id).unwrap(), bytes);
+        assert_eq!(store.read(&address).unwrap(), b"existing value");
+    }
+
+    #[test]
+    fn legacy_raw_prefix_survives_reopen_and_manifest_rebuild_verbatim() {
+        for bytes in [b"TSOWN\x01\r\nlegacy raw block".to_vec(), owned_slab(17, 42)] {
+            for keep_manifest in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let store = BlockStore::new(root.path());
+                store.install_slab(17, &bytes).unwrap();
+                store.catalog().persist_slab_manifest_counted().unwrap();
+                drop(store);
+                if !keep_manifest {
+                    std::fs::remove_file(super::super::slab_manifest_path(root.path())).unwrap();
+                }
+                let reopened = BlockStore::new(root.path());
+                let descriptor = reopened.slab_descriptors().into_iter()
+                    .find(|slab| slab.block_slab_id == 17).unwrap();
+                assert_eq!(descriptor.owner_shard_id, None);
+                assert_eq!(descriptor.physical_bytes, bytes.len() as u64);
+                assert!(!descriptor.has_corruption);
+                assert_eq!(std::fs::read(slab_path(root.path(), 17)).unwrap(), bytes);
+                assert_eq!(reopened.read_logical_range(17, 0, bytes.len() as u64).unwrap(), bytes);
+            }
+        }
+    }
+}
+
+/// The block record format, which there is only one of.
 #[cfg(test)]
 mod block_record_format_tests {
     use super::*;
@@ -1011,6 +1282,23 @@ mod block_record_format_tests {
         assert_eq!(header.stored_len, payload.len());
         assert_eq!(header.object_id, None, "the index holds the object id");
         assert_eq!(header.routing_bucket, None, "the index holds the routing bucket");
+        let decoded = decode_block_record(&encoded.bytes, &address()).expect("decode");
+        assert_eq!(decoded.payload, payload);
+    }
+
+    #[test]
+    fn compressed_record_keeps_its_stored_length_and_original_size() {
+        let payload = vec![b'x'; 1024];
+        let encoded = encode_block_record(&payload, 9, None, None, BlockStoreOptions::default())
+            .expect("encode");
+        assert_eq!(encoded.compression, BlockRecordCompression::Zstd);
+        let header = parse_block_record_header(&encoded.bytes, &address()).expect("parse");
+        assert_eq!(header.stored_len, encoded.bytes.len() - BLOCK_RECORD_HEADER_LEN);
+        assert_eq!(header.payload_len, payload.len());
+        assert_eq!(
+            &encoded.bytes[BLOCK_RECORD_HEADER_LEN..BLOCK_RECORD_HEADER_LEN + 4],
+            &(payload.len() as u32).to_le_bytes(),
+        );
         let decoded = decode_block_record(&encoded.bytes, &address()).expect("decode");
         assert_eq!(decoded.payload, payload);
     }
@@ -1089,7 +1377,7 @@ mod block_record_format_tests {
         let refusal = decode_block_record(&encoded.bytes, &mismatched)
             .expect_err("a record stating block 3 must not read through an address claiming 4");
         assert!(
-            refusal.to_string().contains("page id mismatch"),
+            refusal.to_string().contains("block id mismatch"),
             "the refusal must name the block id: {refusal}"
         );
 
@@ -1133,7 +1421,7 @@ mod block_record_format_tests {
     /// The checksum is a CRC32C of the payload, in the four bytes after the magic.
     #[test]
     fn the_checksum_is_a_crc32c_of_the_payload() {
-        let payload = b"page payload that is long enough to be interesting";
+        let payload = b"block payload that is long enough to be interesting";
         let encoded =
             encode_block_record(payload, 7, None, None, BlockStoreOptions::default())
                 .expect("encode");

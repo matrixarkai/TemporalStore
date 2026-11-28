@@ -4,7 +4,7 @@
 //! CRC32C (Castagnoli) for on-disk record integrity.
 //!
 //! The append-only logs originally carried a truncated SHA-256 per record, and the block
-//! store a full 32-byte SHA-256 per page record. Both sit on the synchronous write path, so
+//! store a full 32-byte SHA-256 per block record. Both sit on the synchronous write path, so
 //! their cost is paid per write, before the durability barrier -- and a cryptographic digest
 //! is the wrong tool for the job. Nothing here is defending against a forged record; the
 //! threat is accidental corruption of a committed record (a flipped bit that still parses),
@@ -21,6 +21,10 @@
 
 /// Castagnoli polynomial, bit-reversed (the normal form for a reflected CRC).
 const CRC32C_POLYNOMIAL: u32 = 0x82f6_3b78;
+
+#[path = "checksum_combine.rs"]
+mod combine;
+pub(crate) use combine::crc32c_combine;
 
 /// Byte-at-a-time lookup table, generated at compile time.
 const CRC32C_TABLE: [u32; 256] = build_crc32c_table();

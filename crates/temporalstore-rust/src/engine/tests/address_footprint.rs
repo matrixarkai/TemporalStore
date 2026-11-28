@@ -62,7 +62,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-/// Resident set size of this process, in bytes. Field 2 of `/proc/self/statm` is resident pages.
+/// Resident set size of this process, in bytes. Field 2 of `/proc/self/statm` is resident blocks.
 fn resident_bytes() -> u64 {
     let statm = std::fs::read_to_string("/proc/self/statm").expect("procfs is mounted");
     let blocks: u64 = statm
@@ -248,144 +248,145 @@ impl AddressCensus {
 /// every block addressed by a model map is addressed a SECOND time here. A census that read only
 /// the model maps would under-count the population by about half.
 fn census(engine: &TemporalEngine, shard_id: ShardId) -> AddressCensus {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&shard_id).expect("shard is loaded");
-    let mut c = AddressCensus::default();
+    engine.shards.with_state(shard_id, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut c = AddressCensus::default();
 
-    // ONE ADDRESS PER KEY, THREE MAPS -- BUT NO LONGER ONE ARRAY OF ONE TYPE.
-    //
-    // These three used to be an array literal, which requires a single element type. The
-    // `ShardState` note on this class says they have to "agree on their key type" because of THIS
-    // array -- and that was an undercount: an array literal binds the VALUE type too. One of the
-    // three holds an `ObjectRecord` now, so the array stopped type-checking, which is how the
-    // coupling surfaced.
-    //
-    // Materialising the addresses per map keeps the walk and the per-map attribution identical
-    // while letting the values differ. The record map pays one `address()` per entry, in a test
-    // probe, which is the right place for that cost.
-    for (name, addresses) in [
-        ("strings", shard.strings().values().map(|slot| slot.address()).collect::<Vec<_>>()),
-        (
-            "control_state_pages",
-            shard
-                .control_state_blocks()
-                .values()
-                .map(|record| record.address())
-                .collect::<Vec<_>>(),
-        ),
-        ("context_nodes", shard.context_nodes().values().cloned().collect::<Vec<_>>()),
-    ] {
-        let before = c.total;
-        for address in &addresses {
-            c.observe(address);
-        }
-        c.note(name, c.total - before);
-    }
-
-    // HashMap<String, HashMap<String, BlockAddress>>
-    {
-        let before = c.total;
-        for fields in shard.hashes.values() {
-            for address in fields.values() {
+        // ONE ADDRESS PER KEY, THREE MAPS -- BUT NO LONGER ONE ARRAY OF ONE TYPE.
+        //
+        // These three used to be an array literal, which requires a single element type. The
+        // `ShardState` note on this class says they have to "agree on their key type" because of THIS
+        // array -- and that was an undercount: an array literal binds the VALUE type too. One of the
+        // three holds an `ObjectRecord` now, so the array stopped type-checking, which is how the
+        // coupling surfaced.
+        //
+        // Materialising the addresses per map keeps the walk and the per-map attribution identical
+        // while letting the values differ. The record map pays one `address()` per entry, in a test
+        // probe, which is the right place for that cost.
+        for (name, addresses) in [
+            ("strings", shard.strings().values().map(|slot| slot.address()).collect::<Vec<_>>()),
+            (
+                "control_state_pages",
+                shard
+                    .control_state_blocks()
+                    .values()
+                    .map(|record| record.address())
+                    .collect::<Vec<_>>(),
+            ),
+            ("context_nodes", shard.context_nodes().values().cloned().collect::<Vec<_>>()),
+        ] {
+            let before = c.total;
+            for address in &addresses {
                 c.observe(address);
             }
+            c.note(name, c.total - before);
         }
-        c.note("hashes", c.total - before);
-    }
 
-    // HashMap<String, BTreeMap<Vec<u8>, BlockAddress>>
-    {
-        let before = c.total;
-        for members in shard.sets.values() {
-            for address in members.values() {
+        // HashMap<String, HashMap<String, BlockAddress>>
+        {
+            let before = c.total;
+            for fields in shard.bucket_index.hashes.values() {
+                for address in fields.values() {
+                    c.observe(address);
+                }
+            }
+            c.note("hashes", c.total - before);
+        }
+
+        // HashMap<String, BTreeMap<Vec<u8>, BlockAddress>>
+        {
+            let before = c.total;
+            for members in shard.bucket_index.sets.values() {
+                for address in members.values() {
+                    c.observe(address);
+                }
+            }
+            c.in_btree += c.total - before;
+            c.note("sets", c.total - before);
+        }
+
+        // HashMap<String, BTreeMap<Vec<u8>, (u64, BlockAddress)>>
+        {
+            let before = c.total;
+            for members in shard.bucket_index.zsets.values() {
+                for (_, address) in members.values() {
+                    c.observe(address);
+                }
+            }
+            c.in_btree += c.total - before;
+            c.note("zsets", c.total - before);
+        }
+
+        // HashMap<String, BTreeMap<i64, BlockAddress>>
+        {
+            let before = c.total;
+            for elements in shard.bucket_index.lists.values() {
+                for address in elements.values() {
+                    c.observe(address);
+                }
+            }
+            c.in_btree += c.total - before;
+            c.note("lists", c.total - before);
+        }
+
+        // The time-keyed series maps: HashMap<String, BTreeMap<u64, BlockAddress>>. One address PER
+        // POINT, which is the population the whole question is about.
+        // THE EVENTS MAP FIRST, ON ITS OWN. It holds an owned sorted array per key now, so it is
+        // not the same type as the seven below and cannot ride in one array with them -- and its
+        // addresses are counted into `in_owned_array` rather than `in_btree`, which is the honest
+        // bucket for them. It still calls `note`, because the census asserts it walks SIXTEEN maps and
+        // that count is invisible to a grep for a field name.
+        {
+            let before = c.total;
+            for series in shard.context_events().values() {
+                for address in series.addresses() {
+                    c.observe(address);
+                }
+            }
+            c.in_owned_array += c.total - before;
+            c.note("context_events", c.total - before);
+        }
+        // FLATTENED TO ADDRESSES AND TYPE-ERASED, so the value type stops mattering: `features` holds
+        // the owned array now and the context kinds still hold B-trees, and an array literal demands
+        // one element type. Both representations expose `values()` over `&ElementEntry`, which is all
+        // this walk looks at.
+        for (name, addresses) in [
+            (
+                "features",
+                Box::new(shard.features().values().flat_map(|series| series.addresses()))
+                    as Box<dyn Iterator<Item = &ElementEntry>>,
+            ),
+            ("context_indexes", Box::new(shard.context_indexes().values().flat_map(|s| s.addresses()))),
+            ("context_audits", Box::new(shard.context_audits().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a)))),
+            ("context_entities", Box::new(shard.context_entities().values().flat_map(|s| s.addresses()))),
+            ("context_children", Box::new(shard.context_children().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a)))),
+            ("context_summaries", Box::new(shard.context_summaries().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a)))),
+            (
+                "context_compressions",
+                Box::new(shard.context_compressions().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a))),
+            ),
+        ] {
+            let before = c.total;
+            for address in addresses {
                 c.observe(address);
             }
+            c.in_btree += c.total - before;
+            c.note(name, c.total - before);
         }
-        c.in_btree += c.total - before;
-        c.note("sets", c.total - before);
-    }
 
-    // HashMap<String, BTreeMap<Vec<u8>, (u64, BlockAddress)>>
-    {
-        let before = c.total;
-        for members in shard.zsets.values() {
-            for (_, address) in members.values() {
-                c.observe(address);
+        // The bucket index -- the SECOND copy of every address.
+        {
+            let before = c.total;
+            for bucket in shard.bucket_index.bucket_map.values() {
+                for (_, block) in bucket.block_index.iter() {
+                    c.observe(&block.address);
+                }
             }
+            c.note("bucket_index (BlockIndex.address)", c.total - before);
         }
-        c.in_btree += c.total - before;
-        c.note("zsets", c.total - before);
-    }
 
-    // HashMap<String, BTreeMap<i64, BlockAddress>>
-    {
-        let before = c.total;
-        for elements in shard.lists.values() {
-            for address in elements.values() {
-                c.observe(address);
-            }
-        }
-        c.in_btree += c.total - before;
-        c.note("lists", c.total - before);
-    }
-
-    // The time-keyed series maps: HashMap<String, BTreeMap<u64, BlockAddress>>. One address PER
-    // POINT, which is the population the whole question is about.
-    // THE EVENTS MAP FIRST, ON ITS OWN. It holds an owned sorted array per key now, so it is
-    // not the same type as the seven below and cannot ride in one array with them -- and its
-    // addresses are counted into `in_owned_array` rather than `in_btree`, which is the honest
-    // bucket for them. It still calls `note`, because the census asserts it walks SIXTEEN maps and
-    // that count is invisible to a grep for a field name.
-    {
-        let before = c.total;
-        for series in shard.context_events().values() {
-            for address in series.addresses() {
-                c.observe(address);
-            }
-        }
-        c.in_owned_array += c.total - before;
-        c.note("context_events", c.total - before);
-    }
-    // FLATTENED TO ADDRESSES AND TYPE-ERASED, so the value type stops mattering: `features` holds
-    // the owned array now and the context kinds still hold B-trees, and an array literal demands
-    // one element type. Both representations expose `values()` over `&ElementEntry`, which is all
-    // this walk looks at.
-    for (name, addresses) in [
-        (
-            "features",
-            Box::new(shard.features().values().flat_map(|series| series.addresses()))
-                as Box<dyn Iterator<Item = &ElementEntry>>,
-        ),
-        ("context_indexes", Box::new(shard.context_indexes().values().flat_map(|s| s.addresses()))),
-        ("context_audits", Box::new(shard.context_audits().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a)))),
-        ("context_entities", Box::new(shard.context_entities().values().flat_map(|s| s.addresses()))),
-        ("context_children", Box::new(shard.context_children().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a)))),
-        ("context_summaries", Box::new(shard.context_summaries().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a)))),
-        (
-            "context_compressions",
-            Box::new(shard.context_compressions().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a))),
-        ),
-    ] {
-        let before = c.total;
-        for address in addresses {
-            c.observe(address);
-        }
-        c.in_btree += c.total - before;
-        c.note(name, c.total - before);
-    }
-
-    // The bucket index -- the SECOND copy of every address.
-    {
-        let before = c.total;
-        for bucket in shard.bucket_index.bucket_map.values() {
-            for (_, block) in bucket.block_index.iter() {
-                c.observe(&block.address);
-            }
-        }
-        c.note("bucket_index (BlockIndex.address)", c.total - before);
-    }
-
-    c
+        c
+    })
 }
 
 /// An engine with NO shard loaded, so the caller can load one on a chosen routing range.
@@ -502,7 +503,7 @@ fn the_optional_payload_is_paid_for_on_every_live_address() {
         );
         assert!(
             buckets_seen > 0,
-            "{label}: the bucket index holds a second address per page and must not read zero"
+            "{label}: the bucket index holds a second address per block and must not read zero"
         );
 
         c.report(label);
@@ -536,10 +537,10 @@ fn the_optional_payload_is_paid_for_on_every_live_address() {
 ///
 /// EVERY ARM IS HELD ALIVE TO THE END, and that is load-bearing rather than tidy. Dropping an arm
 /// before measuring the next one returns its heap to the allocator's free lists but NOT to the
-/// kernel, so the next arm allocates into pages that are already resident and its RSS delta reads
+/// kernel, so the next arm allocates into blocks that are already resident and its RSS delta reads
 /// as approximately zero. That is a vacuous measurement that looks exactly like a free container:
 /// an earlier draft of this test reported "0.3 bytes/entry" for the packed arm and it meant
-/// nothing. Keeping every map live forces each arm to fault in new pages.
+/// nothing. Keeping every map live forces each arm to fault in new blocks.
 ///
 /// The `Vec` arm is the POSITIVE CONTROL: a `Vec<(u64, BlockAddress)>` has a known, tight
 /// footprint (56 bytes per element, no node), so if the harness cannot see that it cannot see
@@ -771,7 +772,7 @@ fn only_one_of_the_two_address_cross_checks_on_a_read_can_fire() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = BlockStore::new(dir.path());
 
-    let payload = b"a page whose header states which block of its object it is".to_vec();
+    let payload = b"a block whose header states which block of its object it is".to_vec();
     let object_id = 0x0123_4567_89ab_cdefu64;
     let routing_bucket = 4_155_475_953u32;
 
@@ -786,14 +787,14 @@ fn only_one_of_the_two_address_cross_checks_on_a_read_can_fire() {
     assert_eq!(
         Some(3),
         good.block_id(),
-        "denominator: the page under test must not be block zero, or the presence half below          cannot tell a skipped check from one that defaults the absent field to zero"
+        "denominator: the block under test must not be block zero, or the presence half below cannot tell a skipped check from one that defaults the absent field to zero"
     );
 
     // DENOMINATOR: the honest address reads back, and really carries all three fields under test.
     assert_eq!(
         payload,
         store.read(&good).expect("the honest address must read back"),
-        "denominator: the unmodified address reads its page"
+        "denominator: the unmodified address reads its block"
     );
     assert!(good.block_id().is_some(), "fixture must produce an address carrying page_id");
 
@@ -1134,74 +1135,75 @@ fn differing_fields(a: &ElementEntry, b: &ElementEntry) -> Vec<&'static str> {
 /// The same walk `census` does, but tagging each address with whether a MODEL map or the BUCKET
 /// INDEX holds it, because the pairing between those two is the whole question.
 fn duplication_census(engine: &TemporalEngine, shard_id: ShardId) -> DuplicationCensus {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&shard_id).expect("shard is loaded");
-    let mut d = DuplicationCensus::default();
+    engine.shards.with_state(shard_id, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut d = DuplicationCensus::default();
 
-    // Same three maps, same reason they are no longer one array: one of them holds a record.
-    // Chained rather than arrayed, so the walk is still a single pass over all three.
-    let control_state_addresses: Vec<ElementEntry> = shard
-        .control_state_blocks()
-        .values()
-        .map(|record| record.address())
-        .collect();
-    // THE STRING MAP HOLDS A ROW NOW, so its addresses are materialised like the control-state
-    // ones already were. Three owned vectors chained, still one pass over all three.
-    let string_addresses: Vec<ElementEntry> =
-        shard.strings().values().map(|slot| slot.address()).collect();
-    for address in string_addresses
-        .iter()
-        .chain(shard.context_nodes().values())
-        .chain(control_state_addresses.iter())
-    {
-        d.observe_model(address);
-    }
-    for fields in shard.hashes.values() {
-        for address in fields.values() {
+        // Same three maps, same reason they are no longer one array: one of them holds a record.
+        // Chained rather than arrayed, so the walk is still a single pass over all three.
+        let control_state_addresses: Vec<ElementEntry> = shard
+            .control_state_blocks()
+            .values()
+            .map(|record| record.address())
+            .collect();
+        // THE STRING MAP HOLDS A ROW NOW, so its addresses are materialised like the control-state
+        // ones already were. Three owned vectors chained, still one pass over all three.
+        let string_addresses: Vec<ElementEntry> =
+            shard.strings().values().map(|slot| slot.address()).collect();
+        for address in string_addresses
+            .iter()
+            .chain(shard.context_nodes().values())
+            .chain(control_state_addresses.iter())
+        {
             d.observe_model(address);
         }
-    }
-    for members in shard.sets.values() {
-        for address in members.values() {
-            d.observe_model(address);
+        for fields in shard.bucket_index.hashes.values() {
+            for address in fields.values() {
+                d.observe_model(address);
+            }
         }
-    }
-    for members in shard.zsets.values() {
-        for (_, address) in members.values() {
-            d.observe_model(address);
+        for members in shard.bucket_index.sets.values() {
+            for address in members.values() {
+                d.observe_model(address);
+            }
         }
-    }
-    for elements in shard.lists.values() {
-        for address in elements.values() {
-            d.observe_model(address);
+        for members in shard.bucket_index.zsets.values() {
+            for (_, address) in members.values() {
+                d.observe_model(address);
+            }
         }
-    }
-    for series in shard.context_events().values() {
-        for address in series.addresses() {
-            d.observe_model(address);
+        for elements in shard.bucket_index.lists.values() {
+            for address in elements.values() {
+                d.observe_model(address);
+            }
         }
-    }
-    // Same flattening as the walk above, for the same reason.
-    for addresses in [
-        Box::new(shard.features().values().flat_map(|s| s.addresses()))
-            as Box<dyn Iterator<Item = &ElementEntry>>,
-        Box::new(shard.context_indexes().values().flat_map(|s| s.addresses())),
-        Box::new(shard.context_audits().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a))),
-        Box::new(shard.context_entities().values().flat_map(|s| s.addresses())),
-        Box::new(shard.context_children().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a))),
-        Box::new(shard.context_summaries().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a))),
-        Box::new(shard.context_compressions().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a))),
-    ] {
-        for address in addresses {
-            d.observe_model(address);
+        for series in shard.context_events().values() {
+            for address in series.addresses() {
+                d.observe_model(address);
+            }
         }
-    }
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (_, block) in bucket.block_index.iter() {
-            d.observe_bucket(&block.address);
+        // Same flattening as the walk above, for the same reason.
+        for addresses in [
+            Box::new(shard.features().values().flat_map(|s| s.addresses()))
+                as Box<dyn Iterator<Item = &ElementEntry>>,
+            Box::new(shard.context_indexes().values().flat_map(|s| s.addresses())),
+            Box::new(shard.context_audits().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a))),
+            Box::new(shard.context_entities().values().flat_map(|s| s.addresses())),
+            Box::new(shard.context_children().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a))),
+            Box::new(shard.context_summaries().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a))),
+            Box::new(shard.context_compressions().values().flat_map(|s| s.owned_elements().unwrap_or(&[]).iter().map(|(_, a)| a))),
+        ] {
+            for address in addresses {
+                d.observe_model(address);
+            }
         }
-    }
-    d
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (_, block) in bucket.block_index.iter() {
+                d.observe_bucket(&block.address);
+            }
+        }
+        d
+    })
 }
 
 /// THE NUMBER CANDIDATE A TURNS ON: matching against differing, with a denominator.
@@ -1234,7 +1236,7 @@ fn a_model_map_address_and_the_bucket_index_address_for_one_block_are_not_the_sa
         assert_eq!(
             0, d.bucket_location_collisions,
             "{label}: the bucket index named one physical location with two different addresses \
-             {} times; 'the bucket-index address for a page' would not be well defined and the \
+             {} times; 'the bucket-index address for a block' would not be well defined and the \
              pairing below would be meaningless",
             d.bucket_location_collisions
         );
@@ -1386,28 +1388,29 @@ impl SeriesLengthCensus {
 }
 
 fn series_lengths(engine: &TemporalEngine, shard_id: ShardId) -> SeriesLengthCensus {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&shard_id).expect("shard is loaded");
-    let mut c = SeriesLengthCensus::default();
-    for series in shard.context_events().values() {
-        c.observe(series.len());
-    }
-    // Erased to the LENGTHS, which is all this census observes, so the two representations can
-    // ride in one literal: `features` holds the owned array and the context kinds hold B-trees.
-    for lengths in [
-        Box::new(shard.features().values().map(|s| s.len())) as Box<dyn Iterator<Item = usize>>,
-        Box::new(shard.context_indexes().values().map(|s| s.len())),
-        Box::new(shard.context_audits().values().map(|s| s.owned_element_count())),
-        Box::new(shard.context_entities().values().map(|s| s.len())),
-        Box::new(shard.context_children().values().map(|s| s.owned_element_count())),
-        Box::new(shard.context_summaries().values().map(|s| s.owned_element_count())),
-        Box::new(shard.context_compressions().values().map(|s| s.owned_element_count())),
-    ] {
-        for length in lengths {
-            c.observe(length);
+    engine.shards.with_state(shard_id, |state| {
+        let shard = state.expect("shard is loaded");
+        let mut c = SeriesLengthCensus::default();
+        for series in shard.context_events().values() {
+            c.observe(series.len());
         }
-    }
-    c
+        // Erased to the LENGTHS, which is all this census observes, so the two representations can
+        // ride in one literal: `features` holds the owned array and the context kinds hold B-trees.
+        for lengths in [
+            Box::new(shard.features().values().map(|s| s.len())) as Box<dyn Iterator<Item = usize>>,
+            Box::new(shard.context_indexes().values().map(|s| s.len())),
+            Box::new(shard.context_audits().values().map(|s| s.owned_element_count())),
+            Box::new(shard.context_entities().values().map(|s| s.len())),
+            Box::new(shard.context_children().values().map(|s| s.owned_element_count())),
+            Box::new(shard.context_summaries().values().map(|s| s.owned_element_count())),
+            Box::new(shard.context_compressions().values().map(|s| s.owned_element_count())),
+        ] {
+            for length in lengths {
+                c.observe(length);
+            }
+        }
+        c
+    })
 }
 
 /// The `Empty`/`One`/`Many` shape, written out here so it can be PRICED before it is adopted.
@@ -1572,12 +1575,12 @@ fn the_container_shapes_priced_against_the_population_each_one_pays_in() {
     let distinct_blocks: usize = long_table.iter().map(|(_, blocks)| blocks.len()).sum();
     assert!(
         distinct_blocks < long_entries,
-        "denominator: the table arm must actually be sharing -- {distinct_blocks} distinct pages \
+        "denominator: the table arm must actually be sharing -- {distinct_blocks} distinct blocks \
          over {long_entries} entries"
     );
 
     // Every arm still live, which is what makes the deltas independent rather than the
-    // allocator handing the next arm pages the last one just freed.
+    // allocator handing the next arm blocks the last one just freed.
     std::hint::black_box((&control, &short_btree, &short_split, &long_btree, &long_table));
 
     println!("--- SHORT population: {SHORT_SERIES} series of ONE entry ---");
@@ -1592,11 +1595,11 @@ fn the_container_shapes_priced_against_the_population_each_one_pays_in() {
     println!("--- LONG population: {LONG_SERIES} series of {LONG_POINTS} entries ---");
     println!("  BTreeMap<u64, ElementEntry>:          {long_btree_per:.1} bytes/entry");
     println!(
-        "  BTreeMap<u64, u32> + per-series pages: {long_table_per:.1} bytes/entry \
-         ({distinct_blocks} distinct pages over {long_entries} entries)"
+        "  BTreeMap<u64, u32> + per-series blocks: {long_table_per:.1} bytes/entry \
+         ({distinct_blocks} distinct blocks over {long_entries} entries)"
     );
     println!(
-        "  the per-series page table saves {:.1} bytes/entry ({:.1}%) on a coalescing series",
+        "  the per-series block table saves {:.1} bytes/entry ({:.1}%) on a coalescing series",
         long_btree_per - long_table_per,
         100.0 * (long_btree_per - long_table_per) / long_btree_per,
     );
@@ -1707,31 +1710,60 @@ fn the_bucket_index_holds_one_block_out_of_line_and_the_series_maps_hold_none() 
     let block = std::mem::size_of::<BlockIndex>();
     let list = std::mem::size_of::<Vec<(u64, BlockIndex)>>();
     println!(
-        "BlockIndexMap is {split} B, BTreeMap<u64, ElementEntry> is {map} B, a page list header is \
+        "BlockIndexMap is {split} B, BTreeMap<u64, ElementEntry> is {map} B, a block list header is \
          {list} B, BlockIndex is {block} B"
     );
     assert_eq!(
         list, split,
-        "BlockIndexMap must be exactly its page-list header -- it is {split} B against {list} B. \
+        "BlockIndexMap must be exactly its block-list header -- it is {split} B against {list} B. \
          Any excess means an arm has stopped riding a pointer niche and the node is paying for a \
          tag again"
     );
-    // THE PREDICATE IS AGAINST THE PAIR, NOT THE PAGE, BECAUSE THE PAGE DREW LEVEL WITH THE
-    // HEADER. It read `split < page` -- the map cannot be wide enough to hold a whole entry inline
-    // -- and that stopped discriminating the moment the entry reached twenty-four: a page-list
-    // header is a `Vec` header, which is also twenty-four, so the map and the page it must not be
+    // THE PREDICATE IS AGAINST THE PAIR, NOT THE BLOCK, BECAUSE THE BLOCK DREW LEVEL WITH THE
+    // HEADER. It read `split < block` -- the map cannot be wide enough to hold a whole entry inline
+    // -- and that stopped discriminating the moment the entry reached twenty-four: a block-list
+    // header is a `Vec` header, which is also twenty-four, so the map and the block it must not be
     // able to hold are now the SAME WIDTH and a strict `<` is simply false.
     //
     // THAT IS A COINCIDENCE OF WIDTHS AND NOT THE INLINE ARM COMING BACK, which is the distinction
     // worth getting right rather than relaxing the `<` to a `<=`. `<=` would be satisfied by the
-    // real shape AND by a map that had grown to exactly fit a page, which is the mutation this
+    // real shape AND by a map that had grown to exactly fit a block, which is the mutation this
     // guard exists to catch -- the one-sided comparison satisfied on the side the change moves.
     //
     // WHAT THE INLINE ARM WOULD ACTUALLY COST IS THE PAIR, not the entry alone: the `One` variant
     // holds a handle AND its entry, so an inline map is at least `(u64, BlockIndex)` wide. That is
     // the width the control below constructs and measures, and asserting against it restores the
     // gap the original `<` had -- twenty-four against thirty-two -- without weakening the relation.
-    let pair = std::mem::size_of::<(u64, BlockIndex)>();
+    // THE PAIR STOPPED BEING A DISCRIMINATOR, SO THE CONTROL IS NOW THE ENUM.
+    //
+    // The comment above explains that comparing against the PAIR restored "the gap the original
+    // `<` had -- twenty-four against thirty-two". That gap existed because `(u64, BlockIndex)` was
+    // 8 + 24 = 32 while the boxed map was 24. The entry is 16 now, so the pair is 8 + 16 = 24 --
+    // EXACTLY the boxed map's width -- and `split < pair` is 24 < 24, false. The guard did not
+    // find a defect; its yardstick collided with the thing it was measuring.
+    //
+    // AN INLINE MAP IS AN ENUM, NOT A PAIR, and that is what restores the gap for a real reason
+    // rather than an arithmetic coincidence. `One(u64, BlockIndex)` carries 24 bytes of payload
+    // with no spare value to put a tag in -- the `Vec` arm's pointer niche is the only niche here
+    // and the `One` arm cannot share it -- so an inline map costs 32 against the shipped 24. The
+    // mirror below is that declaration, measured rather than computed, so the next width change
+    // moves both sides together instead of silently erasing the gap again.
+    //
+    // This is the rule already written down for the sibling campaign: MEASURE THE ENUM, NOT THE
+    // VARIANT. A niche makes a `Vec` arm free and no arithmetic over field widths can see that.
+    #[allow(dead_code)]
+    enum MirrorInlineMap {
+        Empty,
+        One(u64, BlockIndex),
+        Many(Vec<(u64, BlockIndex)>),
+    }
+    let pair = std::mem::size_of::<MirrorInlineMap>();
+    assert!(
+        pair > std::mem::size_of::<(u64, BlockIndex)>(),
+        "the inline mirror must cost MORE than the bare pair, or it is not carrying a tag and is \
+         not a faithful stand-in for an inline arm: mirror {pair} B, pair {} B",
+        std::mem::size_of::<(u64, BlockIndex)>()
+    );
     assert!(
         split < pair,
         "BlockIndexMap must NOT be able to hold a handle and a whole {block}-byte BlockIndex inline \
@@ -1741,7 +1773,7 @@ fn the_bucket_index_holds_one_block_out_of_line_and_the_series_maps_hold_none() 
 
     // POSITIVE CONTROL for the predicate above, so a passing assert is not just a narrow enum.
     // This is exactly what the mutation would produce -- the `One` variant holding its entry INLINE
-    // again -- and it must FAIL the same test the real shape passes. Without this, `split < page`
+    // again -- and it must FAIL the same test the real shape passes. Without this, `split < block`
     // would keep passing on any enum that happened to be narrow for an unrelated reason, and the
     // guard would stop watching the thing it names.
     enum InlineShape {
@@ -1754,18 +1786,18 @@ fn the_bucket_index_holds_one_block_out_of_line_and_the_series_maps_hold_none() 
     }
     let inline = std::mem::size_of::<InlineShape>();
     println!("  positive control: the same shape with One held inline is {inline} B");
-    // AGAINST THE PAIR TOO, for the same reason the subject assert is: `inline >= page` was true of
+    // AGAINST THE PAIR TOO, for the same reason the subject assert is: `inline >= block` was true of
     // any shape at least as wide as a lone entry, and an inline `One` holds a handle beside it.
     assert!(
         inline >= pair,
-        "the control must HOLD a handle and a page inline: an inline One is {inline} B against a \
+        "the control must HOLD a handle and a block inline: an inline One is {inline} B against a \
          {pair}-byte pair. If this ever reads as narrow, the predicate above cannot tell an inline \
-         page from a pointer to one and the guard is vacuous"
+         block from a pointer to one and the guard is vacuous"
     );
     assert!(
         !(inline == list && inline < pair),
         "the control must FAIL the predicate the real shape passes ({inline} B inline, {list} B \
-         list header, {pair} B pair, {block} B page)"
+         list header, {pair} B pair, {block} B block)"
     );
 
     // (2) INVERTED. This block used to prove that the six timestamped series maps share one
@@ -1786,104 +1818,105 @@ fn the_bucket_index_holds_one_block_out_of_line_and_the_series_maps_hold_none() 
     fn one_container<K, V>(_: &std::collections::HashMap<K, V>) {}
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = new_engine(dir.path());
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let six = [
-        "features",
-        "context_indexes",
-        "context_audits",
-        "context_children",
-        "context_summaries",
-        "context_compressions",
-    ];
-    one_container(shard.features());
-    one_container(shard.context_indexes());
-    one_container(shard.context_audits());
-    one_container(shard.context_children());
-    one_container(shard.context_summaries());
-    one_container(shard.context_compressions());
-    assert_eq!(
-        6,
-        six.len(),
-        "denominator: the six kinds timestamped_series_mut dispatches over are {six:?}"
-    );
-    // --- THE LIFTING, PROVED BY USE AND NOT BY A SATISFIABLE BOUND ---
-    //
-    // A second representation, existing only in this test: points in a sorted vector rather than a
-    // B-tree. It is here to be PASSED TO THE REAL HELPER, because a bound that merely compiles
-    // would prove only that the trait is implementable, not that the helpers take it.
-    #[derive(Default)]
-    struct SortedPoints(Vec<(u64, ElementEntry)>);
-    impl crate::engine::timestamped_series::TimestampedSeries for SortedPoints {
-        fn len(&self) -> usize {
-            self.0.len()
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let six = [
+            "features",
+            "context_indexes",
+            "context_audits",
+            "context_children",
+            "context_summaries",
+            "context_compressions",
+        ];
+        one_container(shard.features());
+        one_container(shard.context_indexes());
+        one_container(shard.context_audits());
+        one_container(shard.context_children());
+        one_container(shard.context_summaries());
+        one_container(shard.context_compressions());
+        assert_eq!(
+            6,
+            six.len(),
+            "denominator: the six kinds timestamped_series_mut dispatches over are {six:?}"
+        );
+        // --- THE LIFTING, PROVED BY USE AND NOT BY A SATISFIABLE BOUND ---
+        //
+        // A second representation, existing only in this test: points in a sorted vector rather than a
+        // B-tree. It is here to be PASSED TO THE REAL HELPER, because a bound that merely compiles
+        // would prove only that the trait is implementable, not that the helpers take it.
+        #[derive(Default)]
+        struct SortedPoints(Vec<(u64, ElementEntry)>);
+        impl crate::engine::timestamped_series::TimestampedSeries for SortedPoints {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn get(&self, at: u64) -> Option<&ElementEntry> {
+                self.0
+                    .binary_search_by_key(&at, |(instant, _)| *instant)
+                    .ok()
+                    .map(|found| &self.0[found].1)
+            }
+            fn addresses(&self) -> impl Iterator<Item = &ElementEntry> {
+                self.0.iter().map(|(_, address)| address)
+            }
+            fn points(&self) -> impl Iterator<Item = (u64, &ElementEntry)> {
+                self.0.iter().map(|(instant, address)| (*instant, address))
+            }
+            fn points_mut(&mut self) -> impl Iterator<Item = (u64, &mut ElementEntry)> {
+                self.0.iter_mut().map(|(instant, address)| (*instant, address))
+            }
+            /// TWO BINARY SEARCHES AND A SLICE, which is the point of the method being on the trait:
+            /// an alternative representation answers a window more cheaply than a tree does, so
+            /// requiring it costs no generality. This test-local type is the second representation
+            /// that proves it.
+            fn range(
+                &self,
+                bounds: impl std::ops::RangeBounds<u64>,
+            ) -> impl DoubleEndedIterator<Item = (u64, &ElementEntry)> {
+                use std::ops::Bound;
+                let start = match bounds.start_bound() {
+                    Bound::Unbounded => 0,
+                    Bound::Included(&at) => self.0.partition_point(|(i, _)| *i < at),
+                    Bound::Excluded(&at) => self.0.partition_point(|(i, _)| *i <= at),
+                };
+                let end = match bounds.end_bound() {
+                    Bound::Unbounded => self.0.len(),
+                    Bound::Included(&at) => self.0.partition_point(|(i, _)| *i <= at),
+                    Bound::Excluded(&at) => self.0.partition_point(|(i, _)| *i < at),
+                };
+                self.0[start..end.max(start)]
+                    .iter()
+                    .map(|(instant, address)| (*instant, address))
+            }
         }
-        fn get(&self, at: u64) -> Option<&ElementEntry> {
-            self.0
-                .binary_search_by_key(&at, |(instant, _)| *instant)
-                .ok()
-                .map(|found| &self.0[found].1)
-        }
-        fn addresses(&self) -> impl Iterator<Item = &ElementEntry> {
-            self.0.iter().map(|(_, address)| address)
-        }
-        fn points(&self) -> impl Iterator<Item = (u64, &ElementEntry)> {
-            self.0.iter().map(|(instant, address)| (*instant, address))
-        }
-        fn points_mut(&mut self) -> impl Iterator<Item = (u64, &mut ElementEntry)> {
-            self.0.iter_mut().map(|(instant, address)| (*instant, address))
-        }
-        /// TWO BINARY SEARCHES AND A SLICE, which is the point of the method being on the trait:
-        /// an alternative representation answers a window more cheaply than a tree does, so
-        /// requiring it costs no generality. This test-local type is the second representation
-        /// that proves it.
-        fn range(
-            &self,
-            bounds: impl std::ops::RangeBounds<u64>,
-        ) -> impl DoubleEndedIterator<Item = (u64, &ElementEntry)> {
-            use std::ops::Bound;
-            let start = match bounds.start_bound() {
-                Bound::Unbounded => 0,
-                Bound::Included(&at) => self.0.partition_point(|(i, _)| *i < at),
-                Bound::Excluded(&at) => self.0.partition_point(|(i, _)| *i <= at),
-            };
-            let end = match bounds.end_bound() {
-                Bound::Unbounded => self.0.len(),
-                Bound::Included(&at) => self.0.partition_point(|(i, _)| *i <= at),
-                Bound::Excluded(&at) => self.0.partition_point(|(i, _)| *i < at),
-            };
-            self.0[start..end.max(start)]
-                .iter()
-                .map(|(instant, address)| (*instant, address))
-        }
-    }
 
-    // The address collector is one of the four helpers, and it is generic now. Both
-    // representations go through the SAME function, which is the property the six needed.
-    let one_point = ElementEntry::from_parts(1, 64, 32, Some(0), Some(11));
-    let as_btree: BTreeMap<u64, ElementEntry> = BTreeMap::from([(7u64, one_point.clone())]);
-    let as_vector = SortedPoints(vec![(7u64, one_point.clone())]);
-    let from_btree =
-        crate::engine::storage_reporting::unique_timestamped_kv_block_addresses(&as_btree);
-    let from_vector =
-        crate::engine::storage_reporting::unique_timestamped_kv_block_addresses(&as_vector);
-    assert_eq!(
-        1,
-        from_vector.len(),
-        "the alternative representation answered no addresses, so this proves nothing: a helper \
-         returning empty for it would pass an equality against an equally empty B-tree"
-    );
-    assert_eq!(
-        from_btree, from_vector,
-        "the same point in two representations produced different addresses through the same \
-         helper, so the seam does not abstract the series: {from_btree:?} against {from_vector:?}"
-    );
+        // The address collector is one of the four helpers, and it is generic now. Both
+        // representations go through the SAME function, which is the property the six needed.
+        let one_point = ElementEntry::from_parts(1, 64, 32, Some(0), Some(11));
+        let as_btree: BTreeMap<u64, ElementEntry> = BTreeMap::from([(7u64, one_point.clone())]);
+        let as_vector = SortedPoints(vec![(7u64, one_point.clone())]);
+        let from_btree =
+            crate::engine::storage_reporting::unique_timestamped_kv_block_addresses(&as_btree);
+        let from_vector =
+            crate::engine::storage_reporting::unique_timestamped_kv_block_addresses(&as_vector);
+        assert_eq!(
+            1,
+            from_vector.len(),
+            "the alternative representation answered no addresses, so this proves nothing: a helper \
+             returning empty for it would pass an equality against an equally empty B-tree"
+        );
+        assert_eq!(
+            from_btree, from_vector,
+            "the same point in two representations produced different addresses through the same \
+             helper, so the seam does not abstract the series: {from_btree:?} against {from_vector:?}"
+        );
 
-    println!(
-        "  {} timestamped series maps still share one container type, and the helpers over them \
-         no longer require it: a sorted-vector series goes through the same address collector",
-        six.len()
-    );
+        println!(
+            "  {} timestamped series maps still share one container type, and the helpers over them \
+             no longer require it: a sorted-vector series goes through the same address collector",
+            six.len()
+        );
+    })
 }
 
 /// The CAPACITY CEILING each proposed narrowing would impose, measured on a fixture built to
@@ -1896,7 +1929,7 @@ fn the_bucket_index_holds_one_block_out_of_line_and_the_series_maps_hold_none() 
 /// mistake with extra steps: the measurement cannot fail, so it cannot authorise anything.
 ///
 /// This fixture pushes on each ceiling separately:
-///   * many HASH FIELDS under ONE key, which is one object with many components, for the
+///   * many HASH FIELDS under ONE key, which is one object with many element names, for the
 ///     blocks-per-object ceiling,
 ///   * a LARGE value, for the block-length ceiling,
 ///   * many distinct keys, for the objects-per-bucket ceiling.
@@ -1918,7 +1951,7 @@ fn the_capacity_ceilings_each_narrowing_would_impose() {
         let commands = (chunk_start..(chunk_start + 500).min(FIELDS_PER_OBJECT))
             .map(|i| Command::HashSet {
                 key: "wide_object".to_string(),
-                field: format!("component{i}"),
+                field: format!("attribute{i}"),
                 value: vec![104u8; 16],
             })
             .collect::<Vec<_>>();
@@ -1986,218 +2019,217 @@ fn the_capacity_ceilings_each_narrowing_would_impose() {
     println!("--- wide fixture, model-map census ---");
     wide.report("wide fixture");
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
 
-    let empty_in_model_map = shard.string_address("empty_value").map(|a| a.length());
-    let big_in_model_map = shard.string_address("big_value").map(|a| a.length());
-    println!(
-        "  MODEL MAP lengths -- empty_value: {empty_in_model_map:?}   big_value: {big_in_model_map:?}"
-    );
+        let empty_in_model_map = shard.string_address("empty_value").map(|a| a.length());
+        let big_in_model_map = shard.string_address("big_value").map(|a| a.length());
+        println!(
+            "  MODEL MAP lengths -- empty_value: {empty_in_model_map:?}   big_value: {big_in_model_map:?}"
+        );
 
-    let mut max_objects_in_a_bucket = 0usize;
-    let mut max_blocks_in_a_bucket = 0usize;
-    let mut blocks_per_object: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut model_ids: std::collections::BTreeSet<String> = Default::default();
-    let mut max_length = 0u64;
-    let mut max_block_id = 0u64;
-    let mut live_zero_length: Vec<(String, String)> = Vec::new();
-    let mut deleted_zero_length = 0usize;
-    let mut live_blocks = 0usize;
-    let mut named: BTreeMap<String, (u64, bool)> = BTreeMap::new();
-    let mut longest: Vec<(u64, String)> = Vec::new();
+        let mut max_objects_in_a_bucket = 0usize;
+        let mut max_blocks_in_a_bucket = 0usize;
+        let mut blocks_per_object: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut model_ids: std::collections::BTreeSet<String> = Default::default();
+        let mut max_length = 0u64;
+        let mut max_block_id = 0u64;
+        let mut live_zero_length: Vec<(String, String)> = Vec::new();
+        let mut deleted_zero_length = 0usize;
+        let mut live_blocks = 0usize;
+        let mut named: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+        let mut longest: Vec<(u64, String)> = Vec::new();
 
-    // EVERY ROW BELOW NAMES ITS OBJECT FROM THE STRUCTURE BESIDE THE PAGE. `identity_of` is
-    // used rather than the live-only inversion because this walk reports on DELETED pages too --
-    // two of its rows are about zero-length tombstones -- and a tombstone's object is named by
-    // the bucket's own removal row, not by the object lookup.
-    let keys = crate::engine::state::BlockKeysByPosition::from_lookup(
-        &shard.bucket_index.object_block_lookup,
-    );
-    for bucket in shard.bucket_index.bucket_map.values() {
-        max_objects_in_a_bucket = max_objects_in_a_bucket.max(bucket.object_index.object_count());
-        let mut blocks_here = 0usize;
-        for (handle, block) in bucket.block_index.iter() {
-            blocks_here += 1;
-            model_ids.insert(block.model_id.to_string());
-            let named_key = keys
-                .identity_of(bucket, *handle, block)
-                .map(|beside| std::sync::Arc::clone(beside.object_key))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "the page at handle {handle} is named by nothing beside it, so this                          footprint report has no object to attribute it to"
-                    )
-                });
-            *blocks_per_object.entry(block.object_id(1, &named_key)).or_default() += 1;
-            max_length = max_length.max(block.address.length());
-            max_block_id = max_block_id.max(block.address.block_id().unwrap_or(0));
-            longest.push((block.address.length(), named_key.to_string()));
-            if named_key.as_ref() == "big_value" || named_key.as_ref() == "empty_value" {
-                named.insert(named_key.to_string(), (block.address.length(), block.deleted));
-            }
-            if !block.deleted {
-                live_blocks += 1;
-                if block.address.length() == 0 {
-                    live_zero_length.push((block.model_id.to_string(), named_key.to_string()));
+        // EVERY ROW BELOW NAMES ITS OBJECT FROM THE STRUCTURE BESIDE THE BLOCK. `identity_of` is
+        // used rather than the live-only inversion because this walk reports on DELETED blocks too --
+        // two of its rows are about zero-length tombstones -- and a tombstone's object is named by
+        // the bucket's own removal row, not by the object lookup.
+        let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+        for bucket in shard.bucket_index.bucket_map.values() {
+            max_objects_in_a_bucket = max_objects_in_a_bucket.max(bucket.object_index.object_count());
+            let mut blocks_here = 0usize;
+            for (handle, block) in bucket.block_index.iter() {
+                blocks_here += 1;
+                model_ids.insert(block.model_id().to_string());
+                let named_key = keys
+                    .identity_of(bucket, *handle, block)
+                    .map(|beside| std::sync::Arc::clone(beside.object_key))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "the block at handle {handle} is named by nothing beside it, so this footprint report has no object to attribute it to"
+                        )
+                    });
+                *blocks_per_object.entry(block.object_id(1, &named_key)).or_default() += 1;
+                max_length = max_length.max(block.address.length());
+                max_block_id = max_block_id.max(block.address.block_id().unwrap_or(0));
+                longest.push((block.address.length(), named_key.to_string()));
+                if named_key.as_ref() == "big_value" || named_key.as_ref() == "empty_value" {
+                    named.insert(named_key.to_string(), (block.address.length(), block.deleted()));
                 }
-            } else if block.address.length() == 0 {
-                deleted_zero_length += 1;
+                if !block.deleted() {
+                    live_blocks += 1;
+                    if block.address.length() == 0 {
+                        live_zero_length.push((block.model_id().to_string(), named_key.to_string()));
+                    }
+                } else if block.address.length() == 0 {
+                    deleted_zero_length += 1;
+                }
             }
+            max_blocks_in_a_bucket = max_blocks_in_a_bucket.max(blocks_here);
         }
-        max_blocks_in_a_bucket = max_blocks_in_a_bucket.max(blocks_here);
-    }
-    let max_blocks_in_an_object = blocks_per_object.values().copied().max().unwrap_or(0);
+        let max_blocks_in_an_object = blocks_per_object.values().copied().max().unwrap_or(0);
 
-    // WHAT A NARROWING ACTUALLY BUYS, which is not what its field width suggests.
-    //
-    // BlockAddress is 8-byte aligned because it contains u64s, so its size is its payload rounded
-    // UP to a multiple of 8. That payload was 6*8 + 4 + 1 = 53, rounded to 56, with three bytes
-    // of padding already being paid for -- so narrowing ONE 8-byte field to 4 took the payload to
-    // 49, still rounded to 56, and would have bought NOTHING. The struct only got smaller once a
-    // change removed at least six bytes of payload, and that is what `length` and `block_id`
-    // moving to 32 bits together did: 4*8 + 3*4 + 1 = 45, rounded to 48. The per-field question
-    // was never "can this be narrower" but "does this cross an alignment step".
-    //
-    // 48 -> 40 is the same lesson a third time, and the cleanest instance of it: no field was
-    // narrowed at all. `generation` was REMOVED -- derived from `block_id.or(object_id)`, which it
-    // equalled on every address this census has ever walked -- taking a whole eight-byte step off
-    // the payload in one go: 3*8 + 3*4 + 1 = 37, rounded to 40. Three bytes of padding again,
-    // because the step size did not change.
-    //
-    // 40 -> 32 is the FOURTH, and it is why the payload below is DERIVED rather than written down.
-    // The slab id and the offset merged into one word, taking the payload from 37 to 29 -- and the
-    // literal 37 stayed here, so this line computed `32 - 37` and the whole probe aborted on an
-    // unsigned underflow before printing a single ceiling. It is `#[ignore]`d, so no gate ever ran
-    // it and nothing said so. A payload figure beside a struct that moves is a hand-written
-    // subject list: it goes stale and nothing fails.
-    //
-    // 32 -> 24 IS THE FIFTH, and it went stale the same way -- this constant read 29 against a
-    // 24-byte struct, and the assertion below is what said so rather than an underflow. It is also
-    // the clearest instance of the lesson: `routing_bucket` LEFT (payload 25, still rounding to 32,
-    // worth zero) and `block_id` narrowed to sixteen bits (payload 27, still rounding to 32, worth
-    // zero), and only the two TOGETHER reach 23 and cross. Neither field could have been read as
-    // worth anything on its own.
-    println!("--- what the struct actually costs ---");
-    // Derived from the field widths, in declaration order, so the next step cannot leave it stale:
-    // one merged address word, the object id, a 32-bit length, a 16-bit block id and the presence
-    // byte.
-    const ADDRESS_PAYLOAD_BYTES: usize = 8 + 8 + 4 + 2 + 1;
-    assert!(
-        std::mem::size_of::<ElementEntry>() >= ADDRESS_PAYLOAD_BYTES,
-        "the derived payload {ADDRESS_PAYLOAD_BYTES} exceeds size_of ElementEntry {}, so a field \
-         has changed width and the derivation above has to change with it",
-        std::mem::size_of::<ElementEntry>()
-    );
-    println!(
-        "  size_of ElementEntry = {} (payload 2*8 + 4 + 2 + 1 = {ADDRESS_PAYLOAD_BYTES}, so {} \
-         bytes are padding)",
-        std::mem::size_of::<ElementEntry>(),
-        std::mem::size_of::<ElementEntry>() - ADDRESS_PAYLOAD_BYTES
-    );
-    println!(
-        "  align_of ElementEntry = {}",
-        std::mem::align_of::<ElementEntry>()
-    );
-    println!(
-        "  size_of BlockIndex = {} (it holds a ElementEntry, an Arc<str>, an Option<Arc<str>>, a \
-         one-byte model spelling and 3 bools)",
-        std::mem::size_of::<BlockIndex>()
-    );
-    println!(
-        "  size_of Arc<str> = {}, size_of Option<Arc<str>> = {}, size_of bool = {}",
-        std::mem::size_of::<Arc<str>>(),
-        std::mem::size_of::<Option<Arc<str>>>(),
-        std::mem::size_of::<bool>()
-    );
+        // WHAT A NARROWING ACTUALLY BUYS, which is not what its field width suggests.
+        //
+        // BlockAddress is 8-byte aligned because it contains u64s, so its size is its payload rounded
+        // UP to a multiple of 8. That payload was 6*8 + 4 + 1 = 53, rounded to 56, with three bytes
+        // of padding already being paid for -- so narrowing ONE 8-byte field to 4 took the payload to
+        // 49, still rounded to 56, and would have bought NOTHING. The struct only got smaller once a
+        // change removed at least six bytes of payload, and that is what `length` and `block_id`
+        // moving to 32 bits together did: 4*8 + 3*4 + 1 = 45, rounded to 48. The per-field question
+        // was never "can this be narrower" but "does this cross an alignment step".
+        //
+        // 48 -> 40 is the same lesson a third time, and the cleanest instance of it: no field was
+        // narrowed at all. `generation` was REMOVED -- derived from `block_id.or(object_id)`, which it
+        // equalled on every address this census has ever walked -- taking a whole eight-byte step off
+        // the payload in one go: 3*8 + 3*4 + 1 = 37, rounded to 40. Three bytes of padding again,
+        // because the step size did not change.
+        //
+        // 40 -> 32 is the FOURTH, and it is why the payload below is DERIVED rather than written down.
+        // The slab id and the offset merged into one word, taking the payload from 37 to 29 -- and the
+        // literal 37 stayed here, so this line computed `32 - 37` and the whole probe aborted on an
+        // unsigned underflow before printing a single ceiling. It is `#[ignore]`d, so no gate ever ran
+        // it and nothing said so. A payload figure beside a struct that moves is a hand-written
+        // subject list: it goes stale and nothing fails.
+        //
+        // 32 -> 24 IS THE FIFTH, and it went stale the same way -- this constant read 29 against a
+        // 24-byte struct, and the assertion below is what said so rather than an underflow. It is also
+        // the clearest instance of the lesson: `routing_bucket` LEFT (payload 25, still rounding to 32,
+        // worth zero) and `block_id` narrowed to sixteen bits (payload 27, still rounding to 32, worth
+        // zero), and only the two TOGETHER reach 23 and cross. Neither field could have been read as
+        // worth anything on its own.
+        println!("--- what the struct actually costs ---");
+        // Derived from the field widths, in declaration order, so the next step cannot leave it stale:
+        // one merged address word, the object id, a 32-bit length, a 16-bit block id and the presence
+        // byte.
+        const ADDRESS_PAYLOAD_BYTES: usize = 8 + 8 + 4 + 2 + 1;
+        assert!(
+            std::mem::size_of::<ElementEntry>() >= ADDRESS_PAYLOAD_BYTES,
+            "the derived payload {ADDRESS_PAYLOAD_BYTES} exceeds size_of ElementEntry {}, so a field \
+             has changed width and the derivation above has to change with it",
+            std::mem::size_of::<ElementEntry>()
+        );
+        println!(
+            "  size_of ElementEntry = {} (payload 2*8 + 4 + 2 + 1 = {ADDRESS_PAYLOAD_BYTES}, so {} \
+             bytes are padding)",
+            std::mem::size_of::<ElementEntry>(),
+            std::mem::size_of::<ElementEntry>() - ADDRESS_PAYLOAD_BYTES
+        );
+        println!(
+            "  align_of ElementEntry = {}",
+            std::mem::align_of::<ElementEntry>()
+        );
+        println!(
+            "  size_of BlockIndex = {} (it holds a ElementEntry, an Arc<str>, an Option<Arc<str>>, a \
+             one-byte model spelling and 3 bools)",
+            std::mem::size_of::<BlockIndex>()
+        );
+        println!(
+            "  size_of Arc<str> = {}, size_of Option<Arc<str>> = {}, size_of bool = {}",
+            std::mem::size_of::<Arc<str>>(),
+            std::mem::size_of::<Option<Arc<str>>>(),
+            std::mem::size_of::<bool>()
+        );
 
-    println!("--- capacity ceilings, wide fixture ---");
-    println!("  live blocks walked: {live_blocks}");
-    println!(
-        "  max objects in one bucket: {max_objects_in_a_bucket}  (8-bit object_id ceiling 255, headroom {:.1}x)",
-        255.0 / max_objects_in_a_bucket.max(1) as f64
-    );
-    println!("  max blocks in one bucket: {max_blocks_in_a_bucket}");
-    println!(
-        "  max blocks in one object: {max_blocks_in_an_object}  (16-bit page_id ceiling 65535, headroom {:.1}x)",
-        65535.0 / max_blocks_in_an_object.max(1) as f64
-    );
-    println!(
-        "  max page_id observed: {max_block_id}  (16-bit ceiling 65535, headroom {:.1}x)",
-        65535.0 / max_block_id.max(1) as f64
-    );
-    println!(
-        "  max block length: {max_length} bytes  (32-bit ceiling 4294967295, headroom {:.1}x)",
-        4294967295.0 / max_length.max(1) as f64
-    );
-    longest.sort_by(|a, b| b.0.cmp(&a.0));
-    println!("  five longest blocks (length, key):");
-    for (len, key) in longest.iter().take(5) {
-        println!("    {len} bytes  key={key}");
-    }
-    println!(
-        "  the 1 MiB write landed as: {:?}   the empty write landed as: {:?}   (length, deleted)",
-        named.get("big_value"),
-        named.get("empty_value")
-    );
-    println!(
-        "  distinct model_id values in the tree: {} -> {:?}",
-        model_ids.len(),
-        model_ids
-    );
-    println!(
-        "  LIVE blocks carrying length 0: {} (deleted blocks carrying length 0: {deleted_zero_length})",
-        live_zero_length.len()
-    );
-    for (model, key) in live_zero_length.iter().take(5) {
-        println!("    live zero-length block: model={model} key={key}");
-    }
-    println!(
-        "  VERDICT on the length-0 tombstone: {}",
-        if live_zero_length.is_empty() {
-            "no live block carries length 0 in this fixture"
-        } else {
-            "A LIVE BLOCK CARRIES LENGTH 0, so the length-0 tombstone encoding is UNAVAILABLE"
+        println!("--- capacity ceilings, wide fixture ---");
+        println!("  live blocks walked: {live_blocks}");
+        println!(
+            "  max objects in one bucket: {max_objects_in_a_bucket}  (8-bit object_id ceiling 255, headroom {:.1}x)",
+            255.0 / max_objects_in_a_bucket.max(1) as f64
+        );
+        println!("  max blocks in one bucket: {max_blocks_in_a_bucket}");
+        println!(
+            "  max blocks in one object: {max_blocks_in_an_object}  (16-bit page_id ceiling 65535, headroom {:.1}x)",
+            65535.0 / max_blocks_in_an_object.max(1) as f64
+        );
+        println!(
+            "  max page_id observed: {max_block_id}  (16-bit ceiling 65535, headroom {:.1}x)",
+            65535.0 / max_block_id.max(1) as f64
+        );
+        println!(
+            "  max block length: {max_length} bytes  (32-bit ceiling 4294967295, headroom {:.1}x)",
+            4294967295.0 / max_length.max(1) as f64
+        );
+        longest.sort_by(|a, b| b.0.cmp(&a.0));
+        println!("  five longest blocks (length, key):");
+        for (len, key) in longest.iter().take(5) {
+            println!("    {len} bytes  key={key}");
         }
-    );
+        println!(
+            "  the 1 MiB write landed as: {:?}   the empty write landed as: {:?}   (length, deleted)",
+            named.get("big_value"),
+            named.get("empty_value")
+        );
+        println!(
+            "  distinct model_id values in the tree: {} -> {:?}",
+            model_ids.len(),
+            model_ids
+        );
+        println!(
+            "  LIVE blocks carrying length 0: {} (deleted blocks carrying length 0: {deleted_zero_length})",
+            live_zero_length.len()
+        );
+        for (model, key) in live_zero_length.iter().take(5) {
+            println!("    live zero-length block: model={model} key={key}");
+        }
+        println!(
+            "  VERDICT on the length-0 tombstone: {}",
+            if live_zero_length.is_empty() {
+                "no live block carries length 0 in this fixture"
+            } else {
+                "A LIVE BLOCK CARRIES LENGTH 0, so the length-0 tombstone encoding is UNAVAILABLE"
+            }
+        );
 
-    // NON-VACUITY, asserted AFTER the report so a guard can never hide the numbers that explain
-    // why it fired. An earlier draft asserted first, and the blocks-per-object arm aborted the
-    // whole probe before a single maximum was printed -- which is the same failure as an empty
-    // sweep: the run says something is wrong and nothing about what.
-    assert!(
-        live_blocks > DISTINCT_KEYS,
-        "fixture must produce more live blocks ({live_blocks}) than the {DISTINCT_KEYS} plain keys"
-    );
-    // The large-value arm is reported, not asserted on its MAXIMUM, because what it revealed is
-    // that a value does not become a block of its own size: the entry below names the length the
-    // index actually holds for a 1 MiB write. Asserting a maximum here would have turned a fact
-    // about where big values live into a red test.
-    assert!(
-        named.contains_key("big_value") && named.contains_key("empty_value"),
-        "both probe keys must reach the bucket index, saw {:?}",
-        named.keys().collect::<Vec<_>>()
-    );
-    assert!(
-        max_objects_in_a_bucket >= 1 && !model_ids.is_empty(),
-        "the bucket walk must see objects and models, saw {max_objects_in_a_bucket} and {}",
-        model_ids.len()
-    );
+        // NON-VACUITY, asserted AFTER the report so a guard can never hide the numbers that explain
+        // why it fired. An earlier draft asserted first, and the blocks-per-object arm aborted the
+        // whole probe before a single maximum was printed -- which is the same failure as an empty
+        // sweep: the run says something is wrong and nothing about what.
+        assert!(
+            live_blocks > DISTINCT_KEYS,
+            "fixture must produce more live blocks ({live_blocks}) than the {DISTINCT_KEYS} plain keys"
+        );
+        // The large-value arm is reported, not asserted on its MAXIMUM, because what it revealed is
+        // that a value does not become a block of its own size: the entry below names the length the
+        // index actually holds for a 1 MiB write. Asserting a maximum here would have turned a fact
+        // about where big values live into a red test.
+        assert!(
+            named.contains_key("big_value") && named.contains_key("empty_value"),
+            "both probe keys must reach the bucket index, saw {:?}",
+            named.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            max_objects_in_a_bucket >= 1 && !model_ids.is_empty(),
+            "the bucket walk must see objects and models, saw {max_objects_in_a_bucket} and {}",
+            model_ids.len()
+        );
 
-    // BLOCKS PER OBJECT IS THE ANSWER, AND THE ANSWER CHANGED.
-    //
-    // This arm writes 4,000 hash fields under ONE key. It used to report 4,000 objects of one
-    // block each, because the object identity folded the component in and a field was therefore
-    // its own OBJECT rather than another block inside one. Since the component left
-    // `stable_block_object_id`, one key is one object and those fields are blocks of it.
-    //
-    // Reported and not asserted, deliberately: an earlier draft asserted first and aborted the
-    // whole probe before a single maximum was printed, which is the same failure as an empty
-    // sweep -- the run says something is wrong and nothing about what.
-    println!(
-        "  NOTE: blocks-per-object is {max_blocks_in_an_object} over {FIELDS_PER_OBJECT} fields \
-         of one key; the component is no longer part of the object id, so a field is another \
-         block of one object rather than an object of its own"
-    );
+        // BLOCKS PER OBJECT IS THE ANSWER, AND THE ANSWER CHANGED.
+        //
+        // This arm writes 4,000 hash fields under ONE key. It used to report 4,000 objects of one
+        // block each, because the object identity folded the element name in and a field was therefore
+        // its own OBJECT rather than another block inside one. Since the element name left
+        // `stable_block_object_id`, one key is one object and those fields are blocks of it.
+        //
+        // Reported and not asserted, deliberately: an earlier draft asserted first and aborted the
+        // whole probe before a single maximum was printed, which is the same failure as an empty
+        // sweep -- the run says something is wrong and nothing about what.
+        println!(
+            "  NOTE: blocks-per-object is {max_blocks_in_an_object} over {FIELDS_PER_OBJECT} fields \
+             of one key; the element name is no longer part of the object id, so a field is another \
+             block of one object rather than an object of its own"
+        );
+    })
 }
 
 // =============================================================================================
@@ -2251,7 +2283,7 @@ fn the_warm_block_is_found_under_the_key_the_other_side_wrote() {
                 shard_id: 1,
                 command: Command::StringSet {
                     key: key.clone(),
-                    value: b"a page read through its bucket".to_vec(),
+                    value: b"a block read through its bucket".to_vec(),
                 },
             });
             assert!(response.status.ok, "write {key}: {:?}", response.status);
@@ -2284,12 +2316,11 @@ fn the_warm_block_is_found_under_the_key_the_other_side_wrote() {
 
         // AND THE ENGINE'S OWN ACCESSOR NAMES THE SAME BLOCK, which is what every other test in this
         // tree reaches for when it wants "the key this block is cached under".
-        let (address, start, end) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let (address, start, end) = engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
             let (start, end) = shard.routing_range();
             (shard.string_address(keys[0].as_str()).expect("indexed").clone(), start, end)
-        };
+        });
         let derived = crate::engine::hashing::block_routing_bucket(&keys[0], start, end);
         let read_key = matrixcache::CacheKey::page_with_slot(
             1,
@@ -2301,7 +2332,7 @@ fn the_warm_block_is_found_under_the_key_the_other_side_wrote() {
         assert_eq!(
             engine
                 .string_block_cache_key_for_test(1, &keys[0])
-                .expect("the page is indexed"),
+                .expect("the block is indexed"),
             read_key,
             "the engine's own page-cache-key accessor and the key the read path builds disagree"
         );
@@ -2475,9 +2506,8 @@ fn what_consulting_the_object_index_costs_against_computing_the_hash() {
         );
 
         // The objects a bucket actually holds, which is what the alternative's cost is a function of.
-        let (max_objects, buckets) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let (max_objects, buckets) = engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
             let max = shard
                 .bucket_index
                 .bucket_map
@@ -2486,7 +2516,7 @@ fn what_consulting_the_object_index_costs_against_computing_the_hash() {
                 .max()
                 .unwrap_or(0);
             (max, shard.bucket_index.bucket_map.len())
-        };
+        });
 
         println!("--- {label}: what a read pays for its bucket ---");
         println!("  reads: {read}, buckets: {buckets}, max objects in one bucket: {max_objects}");
@@ -2544,8 +2574,8 @@ fn what_consulting_the_object_index_costs_against_computing_the_hash() {
 /// THE NUMBER ITEM 2 TURNS ON, and the reason it is measured rather than assumed. #1973 measured
 /// BLOCKS per bucket at the operator's range (p50 39, MAX 50 at 40,000 records); OBJECTS per bucket is
 /// a different distribution. It USED to be the larger of the two, because the object identity
-/// folded the COMPONENT in -- a hash field was its own object rather than another block of one --
-/// so one key with many components contributed many objects to one bucket. The component has
+/// folded the ELEMENT NAME in -- a hash field was its own object rather than another block of one --
+/// so one key with many element names contributed many objects to one bucket. The element name has
 /// since left the identity, so a key contributes exactly ONE object however many elements it
 /// holds, and this distribution collapses onto the KEY count. That makes an eight-bit ordinal
 /// considerably more viable than the figures below used to say, which is a consequence worth
@@ -2564,7 +2594,7 @@ fn what_consulting_the_object_index_costs_against_computing_the_hash() {
 #[ignore = "seeds two stores of 40,000 records; run by name"]
 fn how_many_objects_a_bucket_holds_as_percentiles_and_max() {
     const RECORDS: usize = 40_000;
-    const COMPONENTS: usize = 8;
+    const ELEMENT_NAMES: usize = 8;
 
     for (label, end_routing_bucket) in [("the operator's 1023", 1023u32), ("whole keyspace", u32::MAX)] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2581,14 +2611,14 @@ fn how_many_objects_a_bucket_holds_as_percentiles_and_max() {
         });
         assert!(response.status.ok, "{label}: {:?}", response.status);
 
-        // MANY COMPONENTS UNDER ONE KEY, which is what puts many OBJECTS in one bucket: routing takes
-        // the object key and never the component, while the object id folds the component in.
-        let keys = RECORDS / COMPONENTS;
+        // MANY ELEMENT NAMES UNDER ONE KEY, which is what puts many OBJECTS in one bucket: routing takes
+        // the object key and never the element name, while the object id folds the element name in.
+        let keys = RECORDS / ELEMENT_NAMES;
         for key_index in 0..keys {
-            let commands = (0..COMPONENTS)
-                .map(|component| Command::HashSet {
+            let commands = (0..ELEMENT_NAMES)
+                .map(|element_name| Command::HashSet {
                     key: format!("obj-{key_index:06}"),
-                    field: format!("f{component}"),
+                    field: format!("f{element_name}"),
                     value: vec![b'h'; 32],
                 })
                 .collect::<Vec<_>>();
@@ -2599,9 +2629,8 @@ fn how_many_objects_a_bucket_holds_as_percentiles_and_max() {
             assert!(response.status.ok, "{label}: seed: {:?}", response.status);
         }
 
-        let mut per_bucket: Vec<usize> = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let mut per_bucket: Vec<usize> = engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
             shard
                 .bucket_index
                 .bucket_map
@@ -2609,7 +2638,7 @@ fn how_many_objects_a_bucket_holds_as_percentiles_and_max() {
                 .map(|bucket| bucket.object_index.object_count())
                 .filter(|count| *count > 0)
                 .collect()
-        };
+        });
         per_bucket.sort_unstable();
 
         // DENOMINATOR FIRST.
@@ -2618,21 +2647,21 @@ fn how_many_objects_a_bucket_holds_as_percentiles_and_max() {
             "{label}: no bucket holds an object, so every percentile below is over an empty set"
         );
         let total_objects: usize = per_bucket.iter().sum();
-        // ONE OBJECT PER KEY, NOT PER COMPONENT -- WHICH IS WHAT THIS TEST USED TO ASSERT.
+        // ONE OBJECT PER KEY, NOT PER ELEMENT NAME -- WHICH IS WHAT THIS TEST USED TO ASSERT.
         //
-        // It required `total_objects >= RECORDS`: one object per written COMPONENT, because the
-        // identity folded the component in. Since it no longer does, a key's components are
+        // It required `total_objects >= RECORDS`: one object per written ELEMENT NAME, because the
+        // identity folded the element name in. Since it no longer does, a key's element names are
         // elements of ONE object and the count is the key count. The assertion is inverted to
         // the exact number rather than relaxed to an inequality that would pass either way.
         assert_eq!(
             total_objects, keys,
-            "{label}: {total_objects} objects for {keys} keys ({RECORDS} written components). \
+            "{label}: {total_objects} objects for {keys} keys ({RECORDS} written element names). \
              One key is one object now, so these must be equal -- {RECORDS} would mean the \
-             component is still in the identity"
+             element name is still in the identity"
         );
         assert!(
             RECORDS > keys,
-            "DENOMINATOR: {RECORDS} components over {keys} keys. A fixture writing one component \
+            "DENOMINATOR: {RECORDS} element names over {keys} keys. A fixture writing one element name \
              per key cannot tell the two identities apart at all"
         );
 
@@ -2641,7 +2670,7 @@ fn how_many_objects_a_bucket_holds_as_percentiles_and_max() {
             per_bucket[index]
         };
         let max = *per_bucket.last().expect("non-empty");
-        println!("--- {label}: objects per occupied bucket, {RECORDS} components ---");
+        println!("--- {label}: objects per occupied bucket, {RECORDS} element names ---");
         println!(
             "  occupied buckets {}, objects {total_objects}, p50 {}, p90 {}, p99 {}, MAX {max}",
             per_bucket.len(),
@@ -2687,9 +2716,9 @@ fn how_many_objects_a_bucket_holds_as_percentiles_and_max() {
             //
             // This asserted the ceiling was UNDER a million records, and said exactly what a
             // larger number would mean: "it is headroom rather than a limit, and the argument
-            // against the 16-byte form has to be made on something else". The component leaving
+            // against the 16-byte form has to be made on something else". The element name leaving
             // the object identity is that something else arriving -- a key is one object now, so
-            // objects per bucket fell from one per written component to one per KEY, and the
+            // objects per bucket fell from one per written element name to one per KEY, and the
             // ceiling moved out by the average element count.
             //
             // So the assertion is inverted to the claim the measurement now supports, with the
@@ -2747,7 +2776,7 @@ fn two_buckets_holding_one_object_id_are_reported_as_one_object() {
     // two buckets, and `bucket_map` holds both.
     // AND THE LOOKUP IS FILED, WHICH IS WHAT THE REPORT NOW READS THE IDENTITY FROM.
     //
-    // `runtime_report` used to fall back to the entry's own copy for a live page nothing named,
+    // `runtime_report` used to fall back to the entry's own copy for a live block nothing named,
     // under a note calling that fallback "a scaffold with a lifetime" whose answer was that "the
     // lookup must be established before this report walks". The fallback is gone, so this fixture
     // has to establish it -- and it CAN, which that note doubted: it said the fixture cannot file
@@ -2756,7 +2785,7 @@ fn two_buckets_holding_one_object_id_are_reported_as_one_object() {
     // here, and it is the door every production placement goes through.
     //
     // The handle is read back out of the map rather than recomputed, so the lookup records the
-    // position the map actually filed the page under.
+    // position the map actually filed the block under.
     let key: std::sync::Arc<str> = std::sync::Arc::from("one-key");
     for (routing_bucket, offset) in [(11u32, 0u64), (2_222u32, 4_096u64)] {
         let mut bucket = BucketNode {
@@ -2766,12 +2795,7 @@ fn two_buckets_holding_one_object_id_are_reported_as_one_object() {
         bucket.object_index.insert(object_id);
         bucket.block_index.insert(
             &"one-key",
-            BlockIndex {
-                model_id: crate::engine::storage_bucket_internals::StoredModelKind::String,
-                address: ElementEntry::from_parts(1, offset, 64, Some(0), None),
-                dirty: false,
-                deleted: false,
-            },
+            BlockIndex::new(crate::engine::storage_bucket_internals::StoredModelKind::String, ElementEntry::from_parts(1, offset, 64, Some(0), None), false, false),
             &mut Default::default(),
         );
         let placed: Vec<(u64, BlockIndex)> = bucket
@@ -2821,13 +2845,13 @@ fn two_buckets_holding_one_object_id_are_reported_as_one_object() {
     );
     assert_eq!(
         2, report.live_block_ref_count,
-        "both pages must be counted, or the fold is not what this test claims"
+        "both blocks must be counted, or the fold is not what this test claims"
     );
     let state = report.objects.first().expect("one object");
     assert_eq!(
         11, state.routing_bucket,
         "the report records the bucket it saw FIRST -- the lowest bucket id, `bucket_map` being \
-         ordered -- so the object it describes is reported in a bucket holding half its pages"
+         ordered -- so the object it describes is reported in a bucket holding half its blocks"
     );
     assert_eq!(
         2, state.block_ref_count,
@@ -2839,7 +2863,7 @@ fn two_buckets_holding_one_object_id_are_reported_as_one_object() {
     assert_eq!(
         1, report.reused_object_ids,
         "`reused_object_ids` counts ids with more than one block ref. It reads 1 here -- and it \
-         would read 1 for one object with two pages in ONE bucket too, which is why it is not a \
+         would read 1 for one object with two blocks in ONE bucket too, which is why it is not a \
          detector for the same id in two buckets."
     );
 }
@@ -2853,7 +2877,7 @@ fn two_buckets_holding_one_object_id_are_reported_as_one_object() {
 // the field can LEAVE, which is the question of whether anything reads a value it could not
 // recompute.
 //
-// `BlockIndex` holds `object_key`, `model_id` and `component`, and `ShardState` holds the shard, so
+// `BlockIndex` holds `object_key`, `model_id` and `element_name`, and `ShardState` holds the shard, so
 // `stable_block_object_id(shard, kind, key)` is computable at every block entry. #1974
 // established that derivation at about thirty sites, `index_log` already STRIPS a derivable id from
 // the row it writes (`a_row_does_not_write_the_object_id_it_can_derive`), and the entry's own
@@ -2877,10 +2901,10 @@ struct DerivationCensus {
     differ: usize,
     /// No stored id at all. These are already answered by the fallback the read sites carry.
     absent: usize,
-    /// Entries carrying a component. The component is no longer a term of the id, but it is
+    /// Entries carrying an element name. The element name is no longer a term of the id, but it is
     /// still a field of the entry, and a census whose entries all carry `None` would not
     /// exercise the container population this change acts on at all.
-    with_component: usize,
+    with_element_name: usize,
     /// Distinct derived ids, so a fixture that gave every block the same identity cannot report
     /// agreement as a property of the derivation.
     distinct_derived: std::collections::HashSet<u64>,
@@ -2897,7 +2921,7 @@ impl DerivationCensus {
         };
         println!(
             "[{label}] entries={} agree={} ({:.2}%) differ={} ({:.2}%) absent={} ({:.2}%) \
-             with_component={} distinct_derived_ids={}",
+             with_element_name={} distinct_derived_ids={}",
             self.entries,
             self.agree,
             pct(self.agree),
@@ -2905,7 +2929,7 @@ impl DerivationCensus {
             pct(self.differ),
             self.absent,
             pct(self.absent),
-            self.with_component,
+            self.with_element_name,
             self.distinct_derived.len(),
         );
     }
@@ -2913,7 +2937,7 @@ impl DerivationCensus {
 
 /// THE STORED-AGAINST-DERIVED CENSUS IS RETIRED, AND ITS RETIREMENT IS WHAT IT LICENSED.
 ///
-/// `derivation_census` walked every live page entry, derived `stable_block_object_id(shard, kind,
+/// `derivation_census` walked every live block entry, derived `stable_block_object_id(shard, kind,
 /// key)` and compared it against the id the ADDRESS stored, reporting agree / differ / absent. It
 /// measured 100.00% agreement with 0 differing over 2,524 and 20,632 entries, and that measurement
 /// is the whole reason the stored copy could go.
@@ -2942,13 +2966,13 @@ fn the_stored_against_derived_census_is_retired_because_its_other_side_is_gone()
 
 
 
-/// Hash keys and fields the census seeds, so the component-bearing denominator is derived from the
+/// Hash keys and fields the census seeds, so the element-name-bearing denominator is derived from the
 /// fixture rather than restated as a literal beside the assertion that reads it.
 const HASH_KEYS: usize = 64;
 const HASH_FIELDS: usize = 8;
 
 /// RETIRED WITH THE CENSUS IT READ. Its verdict -- the stored id equals the derivation on every
-/// live page entry, so the field is a cache and the address can shed it -- has been acted on. The
+/// live block entry, so the field is a cache and the address can shed it -- has been acted on. The
 /// address has shed it, so the measurement cannot be repeated and does not need to be.
 #[test]
 #[ignore = "retired: the stored side of this census no longer exists"]
@@ -3042,7 +3066,7 @@ fn what_deriving_the_block_identity_costs_at_the_read_path() {
          and in both cases the cost printed below is not the cost of the change"
     );
 
-    println!("--- what a read pays to name its own page, over {read} reads ---");
+    println!("--- what a read pays to name its own block, over {read} reads ---");
     println!(
         "  routing-bucket hash passes: {bucket_passes} ({:.2} a read), key bytes walked: \
          {bucket_bytes} ({:.2} a read)",
@@ -3063,7 +3087,7 @@ fn what_deriving_the_block_identity_costs_at_the_read_path() {
     assert!(
         identity_passes <= read as u64,
         "{identity_passes} identity derivations over {read} reads is more than one a read: some \
-         caller is building an identity per candidate rather than per page"
+         caller is building an identity per candidate rather than per block"
     );
     // And the bytes it walks are the terms it says it walks: a key of this fixture is 12 bytes and
     // the kind is "string", so a pass is 18 bytes. Asserted as a floor rather than an equality,
@@ -3129,8 +3153,8 @@ fn the_block_identity_has_no_constructor_that_takes_an_id() {
          an identity, and this test can only vouch for the one that takes the terms"
     );
     assert!(
-        block.contains("pub(super) fn of(shard_id: ShardId, kind: &str, key: &str, component: Option<&'a str>) -> Self"),
-        "the one constructor is no longer `of(shard, kind, key, component)`. If it now takes an id, \
+        block.contains("pub(super) fn of(shard_id: ShardId, kind: &str, key: &str, element_name: Option<&'a str>) -> Self"),
+        "the one constructor is no longer `of(shard, kind, key, element_name)`. If it now takes an id, \
          a caller can pass a stale one and the compiler cannot say so -- which is the entire reason \
          this type exists rather than a bare `u64`"
     );
@@ -3248,7 +3272,7 @@ fn the_priced_shapes_for_an_address_and_its_siblings() {
     const WAS_OPTION_VALUE: usize = 24;
     // 24, HAVING BEEN 40 AND 56, AND BOTH STEPS WERE LATER CHANGES THAN THE ADDRESS RELOCATION
     // THIS MODULE PRICES. The entry gave up its element name, and then its OBJECT IDENTITY, which
-    // lives once per object in `CoreIndex::object_block_lookup` instead of once per page; sixteen
+    // lives once per object in `CoreIndex::object_block_lookup` instead of once per block; sixteen
     // bytes each time. This module's own claim -- that the relocation changes neither the entry nor
     // the map by one byte -- is untouched by either; what moved is the baseline it says it about.
     //
@@ -3257,7 +3281,13 @@ fn the_priced_shapes_for_an_address_and_its_siblings() {
     // passed. The claim is about the ADDRESS FIELD: it is sixteen bytes wide before the relocation
     // and sixteen after, so the entry's width cannot move BECAUSE OF the relocation whatever else
     // it is carrying. The assert below says exactly that in its message.
-    const WAS_ENTRY: usize = 24;
+    // SIXTEEN, AND THE BASE MOVED FOR A REASON THIS ARM IS NOT ABOUT. This constant is the
+    // entry's width BEFORE the change this arm prices -- the siblings relocating into the
+    // address -- and that change still moves it by zero. What moved it from 24 to 16 is the
+    // separate tail packing: the spelling and both flags became bits in the address's flag word.
+    // So the claim below is unchanged and only its base is restated, which is the distinction
+    // between re-pricing a claim and re-dating its premise.
+    const WAS_ENTRY: usize = 16;
     const WAS_ENTRY_MAP: usize = 24;
 
     println!("\n=== the address word itself ===");

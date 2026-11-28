@@ -2,16 +2,16 @@
 // Copyright 2026 MatrixArkAI
 
 // =================================================================================================
-// DOES THE FOLD ROUTE LEAVE THE DURABLE SET MAP NAMING EVERY MEMBER THE PAGE INDEX NAMES?
+// DOES THE FOLD ROUTE LEAVE THE DURABLE SET MAP NAMING EVERY MEMBER THE BLOCK INDEX NAMES?
 //
 // #2078 established this for `hashes` and for `hashes` ONLY. The proof does not carry over: a
 // different kind has different install arms, a different level-2 key, and a different reconcile
 // shape, so "the fold leaves the container complete" has to be re-established per kind or it is an
 // assumption wearing a test's clothes. This module is that proof for `sets`, or its refutation.
 //
-// WHY IT MATTERS HERE, which is the same reason it mattered for hash. A page entry carries
-// `component` -- for a set, the member hex -- and the model map is a second copy of the same
-// identity. The entry's `component` is 16 of the 56 bytes a resident entry weighs, and taking it off
+// WHY IT MATTERS HERE, which is the same reason it mattered for hash. A block entry carries
+// `element_name` -- for a set, the member hex -- and the model map is a second copy of the same
+// identity. The entry's `element_name` is 16 of the 56 bytes a resident entry weighs, and taking it off
 // leaves `SetMembers` nowhere to read a member name FROM except `shard.sets`. So the order is not
 // "reroute the readers, then remove the field": it is prove the map complete FIRST, because the
 // removal is what makes the map load-bearing.
@@ -110,7 +110,7 @@ fn every_command_that_installs_a_set_member_reports_a_touched_element() {
 
     // ---- WHICH OF THOSE ARMS INSTALLS, read from the arm bodies. ------------------------------
     //
-    // An install is an arm that puts an element INTO `shard.sets`. The two spellings that do that
+    // An install is an arm that puts an element INTO `shard.bucket_index.sets`. The two spellings that do that
     // are an `entry(..)` chain and a direct `insert`, and both are looked for inside the arm's own
     // text rather than anywhere in the file.
     let mut installs: Vec<String> = Vec::new();
@@ -145,7 +145,11 @@ fn every_command_that_installs_a_set_member_reports_a_touched_element() {
         // Each restatement has been STRONGER than the one before, which is why none of them is a
         // relaxation: first any spelling that reached a `HashMap`, then one named per-kind function,
         // and now one generic function whose kind parameter the compiler checks.
-        if body.contains("install_element::<super::recorded_map::SetKind>(") {
+        // Two spellings install: the generic one, and the one the set write took when it began
+        // reporting where its appended block landed. Both are the recorded operation for a set.
+        if body.contains("install_element::<super::recorded_map::SetKind>(")
+            || body.contains("install_appended_element::<super::recorded_map::SetKind>(")
+        {
             installs.push(name.clone());
         }
     }
@@ -154,8 +158,9 @@ fn every_command_that_installs_a_set_member_reports_a_touched_element() {
     // VACUITY: the operation must be findable by name, so a rename cannot make `installs` empty
     // and have someone "fix" this test by expecting nothing.
     assert!(
-        execute.contains("install_element::<super::recorded_map::SetKind>("),
-        "the recorded set install is not findable by name in `execute_on_shard.rs`, so the census          below would report zero installs for the wrong reason"
+        execute.contains("install_element::<super::recorded_map::SetKind>(")
+            || execute.contains("install_appended_element::<super::recorded_map::SetKind>("),
+        "the recorded set install is not findable by name in `execute_on_shard.rs`, so the census below would report zero installs for the wrong reason"
     );
     assert_eq!(
         installs,
@@ -178,7 +183,7 @@ fn every_command_that_installs_a_set_member_reports_a_touched_element() {
     //   * the KEY accessor's arm, which is how a carry gets grouped by object key.
     //   * the APPLY arm, which is what makes the carry non-vacuous -- a producer whose carry
     //     nothing applies writes a record no reload reads, and the completeness measured above
-    //     would then be a property of the page index rather than of the carry.
+    //     would then be a property of the block index rather than of the carry.
     let producers = engine
         .matches("vec![TouchedContainerElement::Set {")
         .count();
@@ -206,12 +211,12 @@ fn every_command_that_installs_a_set_member_reports_a_touched_element() {
         engine.contains("TouchedContainerElement::Set { key, member } => shard"),
         "nothing APPLIES a carried set element back to the shard. A producer whose carry no reader \
          applies writes a record that no reload reads, which would make the completeness this \
-         module just measured an accident of the page index rather than a property of the carry."
+         module just measured an accident of the block index rather than a property of the carry."
     );
 
     // ---- THE OTHER WRITER, NAMED RATHER THAN LEFT OUT. ----------------------------------------
     //
-    // WAL replay installs into `shard.sets` too, and reports nothing -- correctly, because the item
+    // WAL replay installs into `shard.bucket_index.sets` too, and reports nothing -- correctly, because the item
     // it is replaying IS the record. This is where hash's census found its defect: a writer that
     // installs and files nothing. For sets the replay arm DOES re-file the block, so it is not even
     // the weaker of the two cases.
@@ -233,7 +238,7 @@ fn every_command_that_installs_a_set_member_reports_a_touched_element() {
     //
     // The claim is unchanged and is the one that matters: this replay path RECORDS. Hash's census
     // found `write_context_node` installing a hash element and filing nothing, which is the shape
-    // that makes a replayed element resident and named by no page. The `set` replay arm is not that
+    // that makes a replayed element resident and named by no block. The `set` replay arm is not that
     // shape, and after the conversion it cannot become it without this assertion failing -- because
     // the only other way to reach the map from a replay arm is a named exception in the container.
     assert!(

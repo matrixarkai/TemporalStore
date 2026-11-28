@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! THE PAGE BIT ANSWERS THE DIRTY-BUCKET QUESTION, so the object-keyed set need not.
+//! THE BLOCK BIT ANSWERS THE DIRTY-BUCKET QUESTION, so the object-keyed set need not.
 //!
 //! # WHAT THIS IS FOR
 //!
@@ -10,24 +10,24 @@
 //! object's *blocks* while not being that object's *routing* bucket. Every other reader of the set
 //! wants dirty BUCKETS, which `BucketNode` already records itself.
 //!
-//! **The replacement is already in the sibling arm of that same function** — the one taken when the
+//! **The replacement is already in the sibling arm of that same function** â€” the one taken when the
 //! object lookup is empty:
 //!
 //! ```text
-//!   bucket.dirty() || bucket.block_index.values().any(|page| page.dirty)
+//!   bucket.dirty() || bucket.block_index.values().any(|block| block.dirty)
 //! ```
 //!
 //! and it is exact rather than approximate, because `push_object_dirty_onto_its_existing_blocks`
 //! runs at **both** sites that mark an object dirty. The invariant is already pinned elsewhere in
-//! these words: *a mark that does not reach its pages leaves the bucket reading clean.* So every
-//! page of a dirty object carries `page.dirty`, and every bucket holding one of those pages has a
-//! dirty page.
+//! these words: *a mark that does not reach its blocks leaves the bucket reading clean.* So every
+//! block of a dirty object carries `block.dirty`, and every bucket holding one of those blocks has a
+//! dirty block.
 //!
 //! # BUT THAT IS AN ARGUMENT, AND AN ARGUMENT IS NOT A MEASUREMENT
 //!
 //! This computes the dirty-bucket set **both ways** on the same shard and asserts they agree. The
 //! fixture puts an object's blocks in buckets other than its routing bucket, because that is the
-//! only case where the two could differ — a fixture where every object sits alone in its routing
+//! only case where the two could differ â€” a fixture where every object sits alone in its routing
 //! bucket would agree trivially and prove nothing.
 //!
 //! Deleting the object-keyed set is safe exactly as far as this holds, and if it ever stops
@@ -44,36 +44,38 @@ const KEYS: usize = 48;
 
 /// The dirty buckets, found the way the object-keyed set finds them.
 fn by_object_set(engine: &crate::TemporalEngine) -> BTreeSet<u32> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1");
-    let mut buckets: BTreeSet<u32> = shard
-        .bucket_index
-        .bucket_map
-        .iter()
-        .filter_map(|(id, bucket)| bucket.dirty().then_some(*id))
-        .collect();
-    for object_key in shard.dirty_objects.iter() {
-        buckets.extend(crate::engine::bucket_index_target_buckets_for_object_key(
-            shard, object_key,
-        ));
-    }
-    buckets
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1");
+        let mut buckets: BTreeSet<u32> = shard
+            .bucket_index
+            .bucket_map
+            .iter()
+            .filter_map(|(id, bucket)| bucket.dirty().then_some(*id))
+            .collect();
+        for object_key in shard.dirty_objects.iter() {
+            buckets.extend(crate::engine::bucket_index_target_buckets_for_object_key(
+                shard, object_key,
+            ));
+        }
+        buckets
+    })
 }
 
-/// The dirty buckets, found the way the sibling arm finds them: the bucket's own bit, or any page
+/// The dirty buckets, found the way the sibling arm finds them: the bucket's own bit, or any block
 /// of it carrying one.
 fn by_block_bit(engine: &crate::TemporalEngine) -> BTreeSet<u32> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1");
-    shard
-        .bucket_index
-        .bucket_map
-        .iter()
-        .filter_map(|(id, bucket)| {
-            let dirty = bucket.dirty() || bucket.block_index.values().any(|block| block.dirty);
-            dirty.then_some(*id)
-        })
-        .collect()
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1");
+        shard
+            .bucket_index
+            .bucket_map
+            .iter()
+            .filter_map(|(id, bucket)| {
+                let dirty = bucket.dirty() || bucket.block_index.values().any(|block| block.dirty());
+                dirty.then_some(*id)
+            })
+            .collect()
+    })
 }
 
 #[test]
@@ -123,7 +125,7 @@ fn the_block_bit_answers_the_dirty_bucket_question() {
     // ---- CLEAR DIRTINESS FIRST, then dirty a FEW. Comparing the two methods while every
     // ---- bucket is dirty would agree trivially: both return the whole map, and a method that
     // ---- always answered "all buckets" would pass. The case this arm exists for is a bucket
-    // ---- that is dirty ONLY because a page of some other bucket's object lives in it, and that
+    // ---- that is dirty ONLY because a block of some other bucket's object lives in it, and that
     // ---- case is invisible until most buckets are clean.
     let _dumped = engine.apply_storage_lifecycle(crate::StorageLifecycleRequest {
         shard_id: 1,
@@ -131,12 +133,13 @@ fn the_block_bit_answers_the_dirty_bucket_question() {
     });
 
     let (after_dump_objects, after_dump_dirty) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1");
-        (
-            shard.dirty_objects.len(),
-            shard.bucket_index.bucket_map.values().filter(|b| b.dirty()).count(),
-        )
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
+            (
+                shard.dirty_objects.len(),
+                shard.bucket_index.bucket_map.values().filter(|b| b.dirty()).count(),
+            )
+        })
     };
     println!("    after the dump: {after_dump_objects} dirty object(s), {after_dump_dirty} dirty bucket(s)");
 
@@ -156,18 +159,19 @@ fn the_block_bit_answers_the_dirty_bucket_question() {
     let via_blocks = by_block_bit(&engine);
 
     let (object_count, bucket_count, blocks) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1");
-        (
-            shard.dirty_objects.len(),
-            shard.bucket_index.bucket_map.len(),
-            shard
-                .bucket_index
-                .bucket_map
-                .values()
-                .map(|b| b.block_index.len())
-                .sum::<usize>(),
-        )
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
+            (
+                shard.dirty_objects.len(),
+                shard.bucket_index.bucket_map.len(),
+                shard
+                    .bucket_index
+                    .bucket_map
+                    .values()
+                    .map(|b| b.block_index.len())
+                    .sum::<usize>(),
+            )
+        })
     };
 
     println!();
@@ -175,9 +179,9 @@ fn the_block_bit_answers_the_dirty_bucket_question() {
     println!();
     println!("    dirty objects in the set      {object_count:>5}");
     println!("    buckets in the map            {bucket_count:>5}");
-    println!("    pages across those buckets    {blocks:>5}");
+    println!("    blocks across those buckets    {blocks:>5}");
     println!("    dirty buckets via the SET     {:>5}", via_objects.len());
-    println!("    dirty buckets via the PAGE    {:>5}", via_blocks.len());
+    println!("    dirty buckets via the BLOCK    {:>5}", via_blocks.len());
     println!();
 
     // ---- THE FIXTURE HAS TO REACH THE CASE. With one bucket per object the two agree trivially.
@@ -199,18 +203,18 @@ fn the_block_bit_answers_the_dirty_bucket_question() {
     // ---- something.
     assert!(
         via_objects.len() < bucket_count,
-        "every one of the {bucket_count} buckets reads dirty, so both methods return the whole          map and agreeing proves nothing. The dump above was supposed to leave most of them          clean -- check what it actually cleared before trusting the equality below"
+        "every one of the {bucket_count} buckets reads dirty, so both methods return the whole map and agreeing proves nothing. The dump above was supposed to leave most of them clean -- check what it actually cleared before trusting the equality below"
     );
 
-    // ---- AND THEY MUST AGREE. This is the whole claim: the page bit is sufficient, so the
+    // ---- AND THEY MUST AGREE. This is the whole claim: the block bit is sufficient, so the
     // ---- object-keyed set is not load-bearing for this question and can be removed.
     assert_eq!(
         via_objects, via_blocks,
-        "the two methods disagree.\n  via the object set: {via_objects:?}\n  via the page bit:   \
-         {via_blocks:?}\n\nThe page bit is only sufficient while \
+        "the two methods disagree.\n  via the object set: {via_objects:?}\n  via the block bit:   \
+         {via_blocks:?}\n\nThe block bit is only sufficient while \
          `push_object_dirty_onto_its_existing_blocks` runs at EVERY site that marks an object dirty. \
          A disagreement means a marking site stopped pushing, and the object-keyed set is covering \
-         for it -- fix the push rather than keeping the set, because a bucket missing from the page \
+         for it -- fix the push rather than keeping the set, because a bucket missing from the block \
          view is a bucket that stops being dumped"
     );
 }

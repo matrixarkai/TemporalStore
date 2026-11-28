@@ -3,37 +3,51 @@
 
 //! What one storage-manager round costs at two corpus sizes.
 //!
-//! THE RESULT. A round's cost is not flat in the store: it walks the whole live-page set a
+//! THE RESULT. A round's cost is not flat in the store: it walks the whole live-block set a
 //! CONSTANT NUMBER OF TIMES, and that constant is the same at every corpus size measured. Counted
 //! rather than timed, because the box these run on is shared and a stopwatch there measures the
 //! other tenants:
 //!
 //! ```text
-//!   records   live-page entries materialised by ONE round   ratio
-//!     2,000                                        26,000   13.00x
-//!    20,000                                       260,000   13.00x
+//!   records   live-block entries materialised by ONE round   ratio
+//!     2,000                                        24,000   12.00x
+//!    20,000                                       240,000   12.00x
 //! ```
 //!
-//! Exactly 13.00 at both, and the per-site split is identical at both sizes -- seven call sites,
-//! summing to 13. The split is PRINTED by `steady_walks_per_record` rather than maintained here
-//! by hand, because a table beside a total is a list that goes stale without anything failing:
+//! Exactly 12.00 at both, and the per-site split is identical at both sizes -- seven call sites,
+//! summing to 12. The split is PRINTED by `steady_walks_per_record` rather than maintained here
+//! by hand, because a table beside a total is a list that goes stale without anything failing --
+//! which is what the copy below did twice over, once when these files were renamed and again when
+//! a pass was removed. So it is keyed by FUNCTION now: a function name survives a rename campaign
+//! and a line number does not, and pairing line numbers across one has already produced a wrong
+//! answer about this very constant. The locations are in the test's own output.
 //!
 //! ```text
-//!   storage_reporting.rs:171  bucket_storage_summaries            5.00x
-//!   recovery_sweep_compact.rs:334 object lifecycle snapshot       2.00x
-//!   storage_lifecycle_methods.rs:873 sampling snapshots           2.00x
-//!   compaction.rs:61          compaction_utility_report           1.00x
-//!   storage_reporting.rs:801  bucket generation fingerprints      1.00x
-//!   recovery_sweep_compact.rs:461 the recovery report             1.00x
-//!   storage_reporting.rs:1029 feature block layout report         1.00x
+//!   bucket_storage_summaries                           5.00x
+//!   storage_object_lifecycle_snapshot                  2.00x
+//!   apply_storage_lifecycle, its sampling walk         1.00x
+//!   compaction_utility_report                          1.00x
+//!   storage_recovery_report_without_boundary_sampled   1.00x
+//!   bucket_generation_fingerprints_by_bucket           1.00x
+//!   storage_feature_block_layout_report                1.00x
 //! ```
 //!
-//! IT READ TWELVE, AND IT WAS ALWAYS THIRTEEN. The last row is not a pass that was added; it is
-//! one that could not be counted. `LIVE_BLOCK_SCAN_ENTRIES` was charged in
+//! IT ONCE READ TWELVE BECAUSE A PASS WAS NOT CHARGED (#1899). That row was not a pass that had
+//! been added; it was one that could not be counted. `LIVE_BLOCK_SCAN_ENTRIES` was charged in
 //! `collect_live_block_entries` and nowhere else, and `storage_feature_block_layout_report`
 //! calls `collect_bucket_index_live_block_entries` directly -- so a whole-store pass made on
 //! every periodic round was charged to nothing, and the guard here that exists to notice a walk
 //! being added could not see it. The charge now happens inside the walks themselves.
+//!
+//! AND IT READS TWELVE AGAIN, FOR THE OPPOSITE REASON: A PASS WAS REMOVED (#2504). THESE ARE TWO
+//! DIFFERENT TWELVES, and keeping them apart is the whole content of this constant's history. The
+//! first was thirteen passes with one of them uncharged. This one is twelve passes with all of
+//! them charged. `apply_storage_lifecycle` ran TWICE in a cycle -- at `reclaim_wal`, and again
+//! inside `storage_merged_dump_load_policy_report`, whose second apply did the whole-shard work
+//! the first had just finished. One apply carries one `collect_live_block_entries`, so dropping
+//! the redundant apply dropped exactly one charged whole-store pass, and the round's wall clock
+//! moved with it. Every site #1899 charged is STILL charged, the layout report included; see
+//! `WALKS_PER_ROUND` for why that site is easy to misread as having left.
 //!
 //! IT WAS FOURTEEN. Three of those passes were made by ONE function,
 //! `storage_recovery_report_without_boundary_sampled`, under ONE shard-table read guard: once for
@@ -49,12 +63,12 @@
 //! round the shard's dirty-bucket flags were measured moving 0 -> 2,000 -> 0 WITHIN one round.
 //! `bucket_storage_summaries` reports `dirty_object_count`, so a snapshot taken before that
 //! clear and served after it would report dirty buckets that are no longer dirty. The five
-//! `storage_reporting.rs:171` passes are five different answers, not one answer fetched five
+//! `bucket_storage_summaries` passes are five different answers, not one answer fetched five
 //! times.
 //!
-//! So the round is proportional to the store with a constant of 13, and no stage budget bounds
+//! So the round is proportional to the store with a constant of 12, and no stage budget bounds
 //! it: the budgets in this round bound the DUMP (buckets per round), the EXPIRE sweep (buckets per
-//! round) and the readability probe (512 pages), none of which is the walk above. The wall clock
+//! round) and the readability probe (512 blocks), none of which is the walk above. The wall clock
 //! corroborates -- a steady round took 1,352-1,625 ms at 8,000 and 8,117-9,657 ms at 80,000, at
 //! box load 4.7-6.3 -- but the count is the claim, because it came out to the same three
 //! significant figures on every run.
@@ -62,27 +76,92 @@
 //! AN IDLE SHARD DOES NOT ESCAPE IT. The plan's own whole-shard walk is skipped when no object is
 //! dirty, which is true and is what makes `bucket_summaries` an `Option`. It does not make the
 //! ROUND cheap: measured on a shard whose dirty set had drained to zero and which had taken no
-//! write since, the round still materialised 14.00x the record count, because the other walks
+//! write since, the round still materialised 13.00x the record count, because the other walks
 //! never consult the dirty set. `an_idle_round_still_walks_the_live_block_set` is that number.
 //!
 //! WHAT THESE TESTS ARE FOR. The ratio is asserted at TWO sizes, so the two failures read
 //! differently: a ratio that changed at both sizes means a walk was added or removed, and a ratio
 //! that differs BETWEEN the sizes means something in the round stopped being proportional to the
-//! store and started being proportional to something else. The second is the one worth a page.
+//! store and started being proportional to something else. The second is the one worth a block.
 #![allow(clippy::all)]
 use super::*;
 use crate::engine::reports::StorageManagerCycleRequest;
 
-/// Live-page entries one steady round materialises, per record in the store.
+/// Live-block entries one steady round materialises, per record in the store.
 ///
 /// Measured, at 4,000 / 8,000 / 80,000 records, on a shard whose dump is delayed -- which is the
 /// ordinary state of a shard written to in batches, see
 /// `the_dump_threshold_counts_log_records_not_dirty_objects`.
-const WALKS_PER_ROUND: u64 = 13;
+///
+/// # 13 -> 12 IS ONE FEWER LIFECYCLE APPLY PER ROUND
+///
+/// The value history is 14 (#1866), 12 (#1892, one function went from three passes to one), 13
+/// (#1899, which FIXED THE COUNTER -- a live-block scan counter was seeing two of its nine call
+/// sites, and charging the other seven raised the number), 12 (here). A reader who sees
+/// 14, 12, 13, 12 has seen TWO DIFFERENT TWELVES: #1899's was thirteen passes with one of them
+/// uncharged, and this one is twelve passes with all of them charged. Say which kind it is or the
+/// next reader will restore the wrong one.
+///
+/// The row that moved is `apply_storage_lifecycle`'s sampling walk -- the one the module doc above
+/// lists at 1.00x, charged at 2.00x before. #2504, "a maintenance round applies the storage
+/// lifecycle once, not twice", is why: a cycle called `apply_storage_lifecycle` at `reclaim_wal`
+/// and again inside `storage_merged_dump_load_policy_report`, and that second apply repeated the
+/// whole-shard work the first had just done. One apply carries one `collect_live_block_entries`,
+/// so removing the redundant apply removes exactly one charged whole-store pass. #2504 measured
+/// the round moving with it -- 1,799 -> 1,405 ms at 8,000 records and 7,382 -> 5,204 ms at 32,000,
+/// against a boundary-report column it held as a contention control -- so unlike a counter fix
+/// this one IS the round costing less.
+///
+/// # THE LAYOUT REPORT IS STILL CHARGED, AND IS EASY TO READ AS GONE
+///
+/// `storage_feature_block_layout_report` is the site #1899 added as "the seventh call site, at
+/// 1.00x, on every periodic round", and it is STILL in the census at 1.00x. Two things make it
+/// look absent:
+///
+/// - It charges through `collect_bucket_index_live_block_entries`, which is a THIRD collector. A
+///   check that looks only for `collect_live_block_entries` and `collect_model_live_block_entries`
+///   finds neither in it and concludes it has stopped walking. It has not: the charge shows up in
+///   the census at the `collect_bucket_index_live_block_entries` call inside this function, and
+///   the function also walks `timestamped_kv_series(shard)` for a separate purpose, which is the
+///   part that reads each address from the block store directly.
+/// - `recovery_sweep_compact.rs`'s line is the CALL to the report, not a charge site. The counter
+///   is charged where a collector is called, so that line never appears in the census and its
+///   absence says nothing.
+///
+/// The census is keyed by the source location that asked, so the way to settle where a pass went
+/// is to run the test and read the sites it prints, then name the ENCLOSING FUNCTION of each.
+/// Matching the printed line numbers against an older table instead has already produced a wrong
+/// answer about this constant, because the files were renamed wholesale underneath it.
+///
+/// # 12 -> 11 WHEN THE RECLAIM PLAN LISTED THE SHARD ONCE FOR TWO FOLDS
+///
+/// The plan's bucket summaries and its live digests used to list every live block separately; they
+/// now come off one listing (`a_plan_lists_the_shards_blocks_once`). The round's census loses
+/// exactly one pass: measured 22,000 entries over 2,000
+/// records = 11x. The two older tables above state 12 for the tree before that change.
+// A detailed apply shares its lifecycle listing; recovery coverage uses maintained dirty nodes.
+// Each removes one pass. The two-size census below checks their combined work.
+const WALKS_PER_ROUND: u64 = 9;
 
-/// The same, once the dirty set has drained. HIGHER, not lower: a shard that has taken a dump has
-/// a manifest, and validating it walks the live set again.
-const WALKS_PER_IDLE_ROUND: u64 = 14;
+/// The same, once the dirty set has drained.
+///
+/// 14 -> 13 FOR THE SAME REASON AS `WALKS_PER_ROUND` ABOVE, AND IT WAS MEASURED, NOT INFERRED.
+/// The idle round could have been unaffected -- the redundant lifecycle apply might not have been
+/// on this path at all, in which case 14 would still have been right and changing it would have
+/// been a fresh error. Measured on this tree, the idle round materialises 26,000 live-block
+/// entries over 2,000 records, which is 13x. So the apply #2504 removed was on this path too.
+///
+/// 13 -> 12 WHEN THE PLAN STOPPED DECODING A MANIFEST ON EVERY CALL. The extra pass was the
+/// fingerprinting of the manifest a dumped shard has, which the reclaim plan walked afresh each time
+/// it was built. A manifest's digests are now kept with the manifest (`manifest_digests_memoised`)
+/// and the drain round that wrote the manifest is the one that computes them. Measured on this
+/// tree, the idle round materialises 24,000 live-block entries over 2,000 records, which is 12x --
+/// the same as the steady round, so the manifest no longer makes an idle shard dearer.
+/// 12 -> 11 FOR THE SAME REASON AS `WALKS_PER_ROUND`, and it was measured: the idle round also loses one pass.
+// The idle census checks the same pair of removed passes after the dirty set drains.
+// With an empty dirty set, the census records 16,000 entries for 2,000 records.
+// Compare raw entries below so a partial extra walk is not hidden by division.
+const WALKS_PER_IDLE_ROUND: u64 = 8;
 
 fn round_engine(dir: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
@@ -141,7 +220,7 @@ fn round_request() -> StorageManagerCycleRequest {
     }
 }
 
-/// Live-page entries one round materialises on this engine, and the round's own report.
+/// Live-block entries one round materialises on this engine, and the round's own report.
 fn walk_volume_of_one_round(
     engine: &TemporalEngine,
 ) -> (u64, crate::engine::reports::StorageManagerCycleReport) {
@@ -182,7 +261,7 @@ fn steady_walks_per_record(records: usize, batch: usize) -> u64 {
     );
     assert!(
         entries > 0,
-        "{records} records: the round materialised no live-page entries at all, so this \
+        "{records} records: the round materialised no live-block entries at all, so this \
          measures nothing"
     );
     assert_eq!(
@@ -194,7 +273,7 @@ fn steady_walks_per_record(records: usize, batch: usize) -> u64 {
     );
     println!(
         "  {records:>6} records in batches of {batch:<4} -> ONE round materialised {entries:>9} \
-         live-page entries = {}x the store, from {} call site(s)",
+         live-block entries = {}x the store, from {} call site(s)",
         entries / records as u64,
         sites.len()
     );
@@ -223,18 +302,18 @@ fn a_round_walks_the_live_block_set_a_constant_number_of_times() {
         "a round cost {small} whole-store walks at {SMALL} records and {large} at {LARGE}. The \
          two must agree: the round's walk volume is supposed to be a fixed number of passes over \
          the store, so a size-dependent count means some pass is now proportional to something \
-         other than the live-page set"
+         other than the live-block set"
     );
     assert_eq!(
         small, WALKS_PER_ROUND,
         "a round now costs {small} whole-store walks per record, not the measured \
-         {WALKS_PER_ROUND}. Each one materialises every live page in the shard and clones two \
+         {WALKS_PER_ROUND}. Each one materialises every live block in the shard and clones two \
          strings per entry, so a walk added here is paid on every periodic round for ever. \
          `live_block_scan_sites_snapshot` names the call sites"
     );
 }
 
-/// AN IDLE SHARD STILL WALKS THE WHOLE LIVE-PAGE SET.
+/// AN IDLE SHARD STILL WALKS THE WHOLE LIVE-BLOCK SET.
 ///
 /// The plan's own walk is skipped when no object is dirty. The round's is not. This drains the
 /// dirty set first -- asserted, so the test cannot pass by never reaching the idle state -- then
@@ -249,11 +328,7 @@ fn an_idle_round_still_walks_the_live_block_set() {
     seed_in_batches(&engine, 1, RECORDS, 1);
 
     let dirty_before = {
-        let shards = engine.shards.read().expect("shards lock poisoned");
-        shards
-            .get(&1)
-            .map(|shard| shard.dirty_objects.len())
-            .unwrap_or(0)
+        engine.shards.with_state(1, |shard| shard.map_or(0, |shard| shard.dirty_objects.len()))
     };
     assert_eq!(
         dirty_before, RECORDS,
@@ -267,11 +342,7 @@ fn an_idle_round_still_walks_the_live_block_set() {
     );
 
     let dirty_after = {
-        let shards = engine.shards.read().expect("shards lock poisoned");
-        shards
-            .get(&1)
-            .map(|shard| shard.dirty_objects.len())
-            .unwrap_or(0)
+        engine.shards.with_state(1, |shard| shard.map_or(0, |shard| shard.dirty_objects.len()))
     };
     assert_eq!(
         dirty_after, 0,
@@ -290,12 +361,12 @@ fn an_idle_round_still_walks_the_live_block_set() {
     let walks = entries / RECORDS as u64;
     println!(
         "  IDLE round over {RECORDS} records, dirty set empty, nothing to dump: {entries} \
-         live-page entries = {walks}x the store"
+         live-block entries = {walks}x the store"
     );
     assert_eq!(
-        walks, WALKS_PER_IDLE_ROUND,
-        "an idle round now costs {walks} whole-store walks per record, not the measured \
-         {WALKS_PER_IDLE_ROUND}. An idle shard pays this every cycle for as long as it is loaded"
+        entries, WALKS_PER_IDLE_ROUND * RECORDS as u64,
+        "an idle round visited {entries} entries for {RECORDS} live records; the measured \
+         budget is {WALKS_PER_IDLE_ROUND} complete walks"
     );
 }
 
@@ -320,11 +391,7 @@ fn the_dump_threshold_counts_log_records_not_dirty_objects() {
             ..round_request()
         });
         let dirty = {
-            let shards = engine.shards.read().expect("shards lock poisoned");
-            shards
-                .get(&1)
-                .map(|shard| shard.dirty_objects.len())
-                .unwrap_or(0)
+            engine.shards.with_state(1, |shard| shard.map_or(0, |shard| shard.dirty_objects.len()))
         };
         println!(
             "  {records} objects in batches of {batch:<5} -> undumped log records {:>5}, \
@@ -381,14 +448,15 @@ fn the_dump_threshold_counts_log_records_not_dirty_objects() {
 /// prepare that never ran: the control asks for a target the active slab is nowhere near and must
 /// produce NO roll, and the treatment asks for one it has passed and must produce exactly one.
 #[test]
-fn the_prepare_stage_can_roll_a_slab_and_take_the_block_store_mutex() {
+fn the_prepare_stage_rolls_the_owner_cursor_at_target() {
     const RECORDS: usize = 500;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = round_engine(dir.path());
     seed_in_batches(&engine, 1, RECORDS, 100);
 
-    let offset = engine.block_store.active_slab_write_offset();
+    let (_, offset) = engine.block_store.owned_slab_position_for_test(1)
+        .expect("the fixture created a shard writer");
     assert!(
         offset > 0,
         "the fixture wrote nothing to the active slab, so neither arm below means anything"
@@ -449,14 +517,14 @@ fn the_prepare_stage_can_roll_a_slab_and_take_the_block_store_mutex() {
 ///
 /// Two separate facts, asserted separately.
 ///
-/// FLAT: the round's readability probe is bounded per round, so the number of pages it reads off
+/// FLAT: the round's readability probe is bounded per round, so the number of blocks it reads off
 /// the block store does not grow with the store. Measured 512 at 8,000 records and 512 at 80,000.
 /// The assertion is that the two sizes AGREE, not that they equal 512 -- retuning the bound is a
 /// decision someone is allowed to make, and a test that fought it would be guarding the number
 /// rather than the property.
 ///
 /// UNDER A GUARD: all of them. `block_reads_under_guard` equals `block_reads_total`, which means
-/// every page this round reads is read while the thread holds a shard-table guard, so those reads
+/// every block this round reads is read while the thread holds a shard-table guard, so those reads
 /// block every WRITE on the shard for their duration. That is tolerable only because the count is
 /// bounded -- which is why the two halves belong in one test: neither is reassuring alone. The
 /// total is the denominator, and a round that read nothing would satisfy "none under a guard"
@@ -480,7 +548,7 @@ fn the_rounds_block_reads_are_flat_in_corpus_size_and_all_under_a_guard() {
         );
         let counts = crate::engine::maintenance_block_read_counts();
         println!(
-            "  {records:>6} records -> ONE round read {} pages, {} of them under a shard guard",
+            "  {records:>6} records -> ONE round read {} blocks, {} of them under a shard guard",
             counts.block_reads_total, counts.block_reads_under_guard
         );
         (counts.block_reads_under_guard, counts.block_reads_total)
@@ -492,34 +560,34 @@ fn the_rounds_block_reads_are_flat_in_corpus_size_and_all_under_a_guard() {
     // THE DENOMINATOR, before either claim below.
     assert!(
         small_total > 0 && large_total > 0,
-        "the round read no pages at either size ({small_total}, {large_total}), so neither the \
+        "the round read no blocks at either size ({small_total}, {large_total}), so neither the \
          flatness claim nor the guard claim below has anything to be about"
     );
 
     assert_eq!(
         small_total, large_total,
-        "one round read {small_total} pages at {SMALL} records and {large_total} at {LARGE}. The \
-         round's page reads are bounded per round, so a size-dependent count means a whole-store \
+        "one round read {small_total} blocks at {SMALL} records and {large_total} at {LARGE}. The \
+         round's block reads are bounded per round, so a size-dependent count means a whole-store \
          read has come back into the round"
     );
 
     assert_eq!(
         small_guarded, small_total,
-        "at {SMALL} records {small_guarded} of {small_total} page reads happened under a shard \
+        "at {SMALL} records {small_guarded} of {small_total} block reads happened under a shard \
          guard. The two are expected to be EQUAL -- this test records WHERE the round's reads \
          happen, so a change that moved some of them out from under the guard should update this \
          deliberately rather than leave the round described wrongly"
     );
     assert_eq!(
         large_guarded, large_total,
-        "at {LARGE} records {large_guarded} of {large_total} page reads happened under a shard \
+        "at {LARGE} records {large_guarded} of {large_total} block reads happened under a shard \
          guard"
     );
 }
 
-/// THE RECOVERY REPORT DERIVES THREE ANSWERS FROM ONE WALK OF THE LIVE-PAGE SET.
+/// THE RECOVERY REPORT DERIVES THREE ANSWERS FROM ONE WALK OF THE LIVE-BLOCK SET.
 ///
-/// `storage_recovery_report_without_boundary_sampled` needs the same live-page set three times:
+/// `storage_recovery_report_without_boundary_sampled` needs the same live-block set three times:
 /// for the addresses its readability probe walks, for the bucket-ownership validation, and for
 /// the object-lifecycle report. It used to walk for each, three whole-store passes of the
 /// thirteen one round makes. It holds ONE shard-table read guard across all three, so they cannot
@@ -528,10 +596,10 @@ fn the_rounds_block_reads_are_flat_in_corpus_size_and_all_under_a_guard() {
 /// TWO CLAIMS, asserted in this order.
 ///
 /// SAFETY FIRST, because it is the one that is not checked anywhere else. The three consumers
-/// must still describe the same page set, with a denominator: a report over an empty shard would
+/// must still describe the same block set, with a denominator: a report over an empty shard would
 /// satisfy any agreement. A mutant that feeds one consumer a different set fails here.
 ///
-/// COST SECOND. The call materialises the live-page set ONCE. Asserted as a count rather than a
+/// COST SECOND. The call materialises the live-block set ONCE. Asserted as a count rather than a
 /// time, and as a count of SITES as well as entries -- `1.00x` is also what a call that walked
 /// once and then answered two of the three questions wrongly would report.
 #[test]
@@ -540,7 +608,7 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
 
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = round_engine(dir.path());
-    // SEEDED ACROSS MORE THAN ONE SLAB, deliberately. With every live page in slab 0 the
+    // SEEDED ACROSS MORE THAN ONE SLAB, deliberately. With every live block in slab 0 the
     // slab-id agreement below holds whatever the id is derived from -- a mutant that replaced
     // `entry.address.block_slab_id` with the constant 0 passed. Rolling a slab half way through
     // the seed gives the two sides something to disagree about.
@@ -556,12 +624,12 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
             .stages
             .iter()
             .any(|stage| stage.stage == "prepare" && stage.prepared_block_slab_id.is_some()),
-        "the fixture did not roll a slab, so every live page is still in one slab and the \
+        "the fixture did not roll a slab, so every live block is still in one slab and the \
          slab-id agreement below cannot fail"
     );
     // DISJOINT keys, matching `seed_in_batches`' own format. Re-seeding from zero would rewrite
-    // the first half onto the slab just rolled, the old pages would go stale, and every LIVE
-    // page would be in one slab again -- which is the state this fixture exists to avoid.
+    // the first half onto the slab just rolled, the old blocks would go stale, and every LIVE
+    // block would be in one slab again -- which is the state this fixture exists to avoid.
     let mut commands = Vec::new();
     let mut cursor = RECORDS / 2;
     while cursor < RECORDS {
@@ -580,6 +648,11 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
         "the second-half seed failed: {:?}",
         response.status
     );
+    let released = engine.apply_storage_eviction(1, 0, 16, true, false);
+    assert!(
+        released.bucket_index_buckets_released > 0,
+        "the fixture must dump and release some buckets: {released:?}"
+    );
 
     crate::engine::reset_live_block_scan_entries();
     crate::engine::reset_live_block_scan_sites();
@@ -590,23 +663,23 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
     // THE DENOMINATOR, before either claim.
     assert!(
         report.total_block_refs > 0,
-        "the report found no live pages at all, so neither claim below is about anything"
+        "the report found no live blocks at all, so neither claim below is about anything"
     );
 
-    // ---- SAFETY: the three consumers describe one page set ----------------
+    // ---- SAFETY: the three consumers describe one block set ----------------
     //
     // `total_page_refs` comes from the walk itself; `live_page_refs` is counted by the
-    // object-lifecycle report, which used to do its own walk. They are the same pages.
+    // object-lifecycle report, which used to do its own walk. They are the same blocks.
     assert_eq!(
         report.total_block_refs as u64, report.object_lifecycle.live_block_refs,
-        "the readability probe walked {} live pages and the object-lifecycle report counted {}. \
-         Both describe the live-page set of one shard under one read guard, so a difference \
-         means one of them is being derived from something other than the pages the other saw",
+        "the readability probe walked {} live blocks and the object-lifecycle report counted {}. \
+         Both describe the live-block set of one shard under one read guard, so a difference \
+         means one of them is being derived from something other than the blocks the other saw",
         report.total_block_refs, report.object_lifecycle.live_block_refs
     );
 
     // The per-slab live tallies are built in the same loop as the probe, and the slab id list is
-    // derived from the same entries. Every slab that holds a live page must appear in both.
+    // derived from the same entries. Every slab that holds a live block must appear in both.
     let slabs_from_live_reports = report
         .block_slab_live_reports
         .iter()
@@ -620,13 +693,13 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
         .collect::<std::collections::BTreeSet<_>>();
     assert!(
         slabs_from_id_list.len() > 1,
-        "the live pages sit in {} slab(s). With one slab the agreement below holds however the \
+        "the live blocks sit in {} slab(s). With one slab the agreement below holds however the \
          slab id is derived, which is exactly how a constant-id defect passed this test once",
         slabs_from_id_list.len()
     );
     assert_eq!(
         slabs_from_live_reports, slabs_from_id_list,
-        "the slabs with live pages and the reported live-slab id list disagree"
+        "the slabs with live blocks and the reported live-slab id list disagree"
     );
 
     // The ownership validation's findings are carried on the lifecycle report. Both now come
@@ -657,7 +730,7 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
     // entries to the second would be a silent answer change on an empty index, so removing the
     // second pass is its own change with its own measurement.
     println!(
-        "  storage_recovery_report_without_boundary over {RECORDS} records: {entries} live-page \
+        "  storage_recovery_report_without_boundary over {RECORDS} records: {entries} live-block \
          entries from {} site(s) = {}x the store",
         sites.len(),
         entries / RECORDS as u64
@@ -668,7 +741,7 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
     assert_eq!(
         sites.len(),
         2,
-        "the recovery report walked the live-page set from {} call sites, not 2: {sites:?}. The \
+        "the recovery report walked the live-block set from {} call sites, not 2: {sites:?}. The \
          two are the hoisted probe/ownership/lifecycle walk and the feature-block layout \
          report's own walk; a third means a pass has come back",
         sites.len()
@@ -689,33 +762,34 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
     );
     // ---- WHAT ONE WALK OF THESE TWO COSTS --------------------------------
     //
-    // More than the page set it hands back, and the difference is not small. A round leaves
-    // buckets RELEASED -- 16 of them on this fixture, which is an ordinary storage round and not
-    // a contrived state -- and a released bucket's index holds no pages. So
+    // More than the block set it hands back, and the difference is not small. A round leaves
+    // buckets RELEASED -- the fixture dumps and releases candidates explicitly -- and a
+    // released bucket's index holds no blocks. So
     // `collect_bucket_index_live_block_entries` walks the index, then walks the WHOLE model-map
-    // page set a second time to supplement the released buckets' pages back in. It materialises
-    // `indexed + every live page` to return `indexed + released`.
+    // block set a second time to supplement the released buckets' blocks back in. It materialises
+    // `indexed + every live block` to return `indexed + released`.
     //
     // Charging the RETURN value, as this counter used to, therefore could not see the second
     // walk at all: it read 2,000 for a call that built 3,984 entries. Both terms are derived
     // from the shard below rather than written down, so a fixture that stops releasing anything
     // fails the denominator instead of quietly measuring the easy case.
     let (indexed_blocks, released_buckets) = {
-        let shards = engine.shards.read().expect("shards lock poisoned");
-        let shard = shards.get(&1).expect("shard 1 is loaded");
-        (
-            shard
-                .bucket_index
-                .bucket_map
-                .values()
-                .map(|bucket| bucket.block_index.len())
-                .sum::<usize>() as u64,
-            shard.bucket_index.released_buckets.len(),
-        )
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1 is loaded");
+            (
+                shard
+                    .bucket_index
+                    .bucket_map
+                    .values()
+                    .map(|bucket| bucket.block_index.len())
+                    .sum::<usize>() as u64,
+                shard.bucket_index.released_buckets.len(),
+            )
+        })
     };
 
     // THE DENOMINATOR for everything below. With nothing released the supplement walk never
-    // runs, one walk costs exactly the page set, and this guard would be measuring a case that
+    // runs, one walk costs exactly the block set, and this guard would be measuring a case that
     // cannot show the cost it exists to name.
     assert!(
         released_buckets > 0,
@@ -731,7 +805,7 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
 
     let charges = sites.values().copied().collect::<Vec<_>>();
     println!(
-        "    one walk charged {} to return {} ({indexed_blocks} indexed + a whole {}-page \
+        "    one walk charged {} to return {} ({indexed_blocks} indexed + a whole {}-block \
          re-walk), {released_buckets} bucket(s) released",
         charges[0], report.total_block_refs, report.total_block_refs
     );
@@ -744,7 +818,7 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
         charges[0],
         indexed_blocks + report.total_block_refs as u64,
         "one walk materialised {} entries; with {released_buckets} bucket(s) released it should \
-         build the {indexed_blocks} indexed pages and then the whole {}-page set again",
+         build the {indexed_blocks} indexed blocks and then the whole {}-block set again",
         charges[0],
         report.total_block_refs
     );
@@ -756,14 +830,14 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
     );
 }
 
-/// WHAT ONE WALK COSTS PER LIVE PAGE, and that folding three into one REMOVED that cost rather
+/// WHAT ONE WALK COSTS PER LIVE BLOCK, and that folding three into one REMOVED that cost rather
 /// than moving it somewhere else in the same function.
 ///
 /// THE OLD CLAIM WAS STALE. "Each walk clones two strings per entry" was true of an earlier
 /// `LiveBlockEntry`; the three text fields are `Arc<str>` now, so a walk copies three pointers
-/// and bumps three refcounts per page and copies no text at all. Pinned as a size below, because
+/// and bumps three refcounts per block and copies no text at all. Pinned as a size below, because
 /// that is the thing that would change if a field went back to `String` -- 24 bytes and a heap
-/// copy per page, per walk, on every periodic round.
+/// copy per block, per walk, on every periodic round.
 ///
 /// THE HOIST DID NOT MOVE THE COST. The old function kept a `Vec<BlockAddress>` for its probe
 /// loop AND built a fresh `Vec<LiveBlockEntry>` inside the ownership validation that followed it,
@@ -783,42 +857,42 @@ fn a_live_block_entry_carries_pointers_not_text_and_the_hoist_lowered_the_peak()
     println!("  Arc<str> {arc_str_bytes} B against String {string_bytes} B");
 
     // HALF ONE: the text fields are shared pointers, not owned text. Asserted FIRST because it
-    // is the claim the old note got wrong, and it is what makes a walk cheap per page.
+    // is the claim the old note got wrong, and it is what makes a walk cheap per block.
     assert!(
         arc_str_bytes < string_bytes,
         "an Arc<str> is {arc_str_bytes} B and a String {string_bytes} B; this test's whole \
          premise is that the entry's text fields are shared rather than owned"
     );
-    // object_key + kind + component are the three text fields; the rest is the address and
+    // object_key + kind + element name are the three text fields; the rest is the address and
     // three flags. If a text field became owned this would grow by at least 8 B.
     let text_field_bytes = 3 * arc_str_bytes;
     assert!(
         entry_bytes <= text_field_bytes + address_bytes + 8,
-        "a live-page entry is {entry_bytes} B against {text_field_bytes} B of shared text \
+        "a live-block entry is {entry_bytes} B against {text_field_bytes} B of shared text \
          pointers, {address_bytes} B of address and a few flags. Bigger than that means a field \
-         is carrying owned text, which is a heap copy per live page PER WALK on every periodic \
+         is carrying owned text, which is a heap copy per live block PER WALK on every periodic \
          round"
     );
 
-    // HALF TWO: the peak this function holds per live page fell. Ordered after the half above so
+    // HALF TWO: the peak this function holds per live block fell. Ordered after the half above so
     // a mutant that makes entries owned is reported as what it is rather than as a peak change.
     let old_peak_per_block = entry_bytes + address_bytes;
     let new_peak_per_block = entry_bytes;
     println!(
-        "  recovery report peak per live page: {old_peak_per_block} B -> {new_peak_per_block} B, \
-         {} B/page of address vector no longer built beside the entries",
+        "  recovery report peak per live block: {old_peak_per_block} B -> {new_peak_per_block} B, \
+         {} B/block of address vector no longer built beside the entries",
         old_peak_per_block - new_peak_per_block
     );
     assert!(
         new_peak_per_block < old_peak_per_block,
-        "the hoist holds {new_peak_per_block} B per live page where the three-walk version held \
+        "the hoist holds {new_peak_per_block} B per live block where the three-walk version held \
          {old_peak_per_block} B. If these are equal the address vector is still being built and \
          the cost was moved rather than removed"
     );
 }
 
 // ---------------------------------------------------------------------------------------------
-// WHAT A ROUND READS OF THE LOGS -- a different denominator from the live-page walks above.
+// WHAT A ROUND READS OF THE LOGS -- a different denominator from the live-block walks above.
 // ---------------------------------------------------------------------------------------------
 
 /// Bytes of the write-ahead log this engine has decoded, taken from the counter inside the walk.
@@ -1059,7 +1133,7 @@ fn assert_log_read_regime(cost: &LogReadCost) {
 
 /// A ROUND NO LONGER DECODES EITHER LOG END TO END -- at two corpus sizes, in both regimes.
 ///
-/// The live-page walks measured above are what a round costs in the STORE. This is what it cost in
+/// The live-block walks measured above are what a round costs in the STORE. This is what it cost in
 /// the LOGS, and nothing counted it. The pressure snapshot asked `storage_log_compatibility_report`
 /// and read two byte figures out of it; that report also fills `wal_records` and
 /// `index_log_records`, and each of those is a `record_count()` -- a walk of the whole log that

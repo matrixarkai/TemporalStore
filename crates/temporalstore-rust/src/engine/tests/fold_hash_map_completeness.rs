@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 // =================================================================================================
-// DOES THE FOLD ROUTE LEAVE THE DURABLE HASH MAP NAMING EVERY FIELD THE PAGE INDEX NAMES?
+// DOES THE FOLD ROUTE LEAVE THE DURABLE HASH MAP NAMING EVERY FIELD THE BLOCK INDEX NAMES?
 // =================================================================================================
 
 #![allow(clippy::all)]
@@ -62,21 +62,21 @@ fn served_hash_fields(engine: &TemporalEngine, key: &str) -> usize {
 /// The two sources, read the way each is read in production.
 ///
 /// THE SECOND SOURCE IS RE-ATTRIBUTED, AND THAT IS THIS MODULE'S WHOLE EDIT. It was
-/// `bucket_index_component_block_addresses`, which recovered each field's name from the page
+/// `bucket_index_element_name_block_addresses`, which recovered each field's name from the block
 /// entry's element-name field. `BlockIndex` has no such field now, so that walk answers for NO
-/// fields and both arms failed on their own vacuity floors -- "the page index names 0 field(s) ...
+/// fields and both arms failed on their own vacuity floors -- "the block index names 0 field(s) ...
 /// so the comparison below would be vacuous". The floors were right to fire: with one side empty
 /// the set equality would have passed on nothing.
 ///
 /// THE NAMES DID NOT LEAVE STORAGE, THEY MOVED. A container page SPELLS its elements in its
-/// payload -- that is what makes several of them foldable into one page at all -- so the pages
+/// payload -- that is what makes several of them foldable into one block at all -- so the blocks
 /// themselves are the second source, derived with the engine's own
 /// `container_membership::derive_membership`, which is what `folded_block_membership` reads.
 ///
 /// AND THE PAIR IS STRONGER THAN THE ONE IT REPLACES, which is worth saying because a
-/// re-attribution usually is not. The entry's element name and the page's payload were written by
+/// re-attribution usually is not. The entry's element name and the block's payload were written by
 /// the SAME append, so their agreement said little about either. The durable map is maintained by
-/// the command path and the pages by the append path, so these two can genuinely disagree -- which
+/// the command path and the blocks by the append path, so these two can genuinely disagree -- which
 /// is the property that makes this module's claim, that the map is complete, worth asserting at
 /// all. The module header's "prove the map is complete FIRST, because the removal is what makes
 /// the map load-bearing" is now the past tense: the removal has landed and the map is load-bearing.
@@ -87,22 +87,21 @@ fn both_sources(
     engine: &TemporalEngine,
     key: &str,
 ) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
-    let (durable, addresses) = {
-        let shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let (durable, addresses) = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
         let durable: std::collections::BTreeSet<String> = shard
-            .hashes
+            .bucket_index.hashes
             .get(key)
             .map(|fields| fields.keys().map(|name| name.to_string()).collect())
             .unwrap_or_default();
-        // TOMBSTONE ENTRIES INCLUDED, no `page.deleted` skip. A tombstone is how a page STATES a
-        // removal, so a walk that filtered them would read the page set as it stood before the
+        // TOMBSTONE ENTRIES INCLUDED, no `block.deleted` skip. A tombstone is how a block STATES a
+        // removal, so a walk that filtered them would read the block set as it stood before the
         // removal and would derive the removed field as live.
         let named = super::BlockObjects::of(&shard.bucket_index);
         let mut addresses: Vec<crate::block_store::ElementEntry> = Vec::new();
         for bucket in shard.bucket_index.bucket_map.values() {
             for (handle, block) in &bucket.block_index {
-                if block.model_id.as_str() == "hash"
+                if block.model_id().as_str() == "hash"
                     && &**named.at(bucket.routing_bucket, *handle) == key
                 {
                     addresses.push(block.address.clone());
@@ -110,10 +109,10 @@ fn both_sources(
             }
         }
         (durable, addresses)
-    };
+    });
     assert!(
         !addresses.is_empty(),
-        "DENOMINATOR: no page entries at all for {key}, so the derived side below would be empty \
+        "DENOMINATOR: no block entries at all for {key}, so the derived side below would be empty \
          for a reason that has nothing to do with what the fold restored"
     );
     let derived = crate::engine::container_membership::derive_membership("hash", addresses, |address| {
@@ -121,7 +120,7 @@ fn both_sources(
     });
     assert!(
         derived.is_complete(),
-        "the derivation from the pages is incomplete ({} failure(s)), so its agreement with the \
+        "the derivation from the blocks is incomplete ({} failure(s)), so its agreement with the \
          durable map would be luck: {} read, {} undecodable, {} unframed, {} unrenderable",
         derived.failures(),
         derived.read_failures,
@@ -136,12 +135,12 @@ fn both_sources(
 /// THE QUESTION, AND WHY IT IS NOT "IS THE FIELD READABLE".
 ///
 /// RESTATED, BECAUSE THE READER IT NAMED HAS MOVED. This read "`HashGetAll` resolves through
-/// `bucket_index_component_block_addresses`, which is keyed BY THE COMPONENT -- it reads each
-/// field's name off the page entry. The fold installs page entries. So a folded hash field is
+/// `bucket_index_element_name_block_addresses`, which is keyed BY THE ELEMENT NAME -- it reads each
+/// field's name off the block entry. The fold installs block entries. So a folded hash field is
 /// readable today whether the durable map received it or not, and a test asserting 'readable
 /// through the served path' would go green while proving nothing about the map."
 ///
-/// `HashGetAll`'s index half answers from `shard.hashes` now -- it was one of the four consumers
+/// `HashGetAll`'s index half answers from `shard.bucket_index.hashes` now -- it was one of the four consumers
 /// that had to move before the element name could come off the entry -- so "readable through the
 /// served path" and "in the durable map" have become the SAME statement. That is why this module
 /// still does not make that assertion: it would now be circular rather than merely weak, which is
@@ -149,12 +148,12 @@ fn both_sources(
 ///
 /// THE DEPENDENCY ON THE MAP EXISTS NOW -- IT WAS CREATED BY REMOVING THE ELEMENT NAME. This read
 /// "DOES NOT EXIST YET ... Today the entry carries the field name and the map is a second copy.
-/// Take `component` off the entry -- 16 of the 56 bytes a resident entry weighs -- and
+/// Take `element_name` off the entry -- 16 of the 56 bytes a resident entry weighs -- and
 /// `HashGetAll` has nowhere left to read a name FROM except `shard.hashes`. So the order is not
 /// 'reroute the readers, then remove the field'. It is: prove the map is complete FIRST, because
 /// the removal is what makes the map load-bearing. This module is that proof, or its refutation."
 ///
-/// The entry went from 56 bytes to 40, `HashGetAll` answers from `shard.hashes`, and the map IS
+/// The entry went from 56 bytes to 40, `HashGetAll` answers from `shard.bucket_index.hashes`, and the map IS
 /// load-bearing. So this module is no longer the proof that clears a step -- it is the standing
 /// guard on a map the engine now depends on, and its second source had to move off the entry with
 /// everything else. See `both_sources` for where it moved and why the pair is stronger for it.
@@ -205,14 +204,14 @@ fn the_fold_leaves_the_durable_hash_map_naming_exactly_the_fields_the_blocks_der
     let (durable, derived) = both_sources(&engine, KEY);
 
     println!("[fold-hash] durable map names {} field(s): {durable:?}", durable.len());
-    println!("[fold-hash] the pages derive {} live field(s): {derived:?}", derived.len());
+    println!("[fold-hash] the blocks derive {} live field(s): {derived:?}", derived.len());
 
     // THE DENOMINATOR AGAIN, AFTER THE RELOAD, on the side that cannot be empty if the fold ran at
     // all. Without this the set comparison passes on two empty sets.
     assert_eq!(
         FIELDS,
         derived.len(),
-        "the pages derive {} live field(s) after the fold rather than {FIELDS}, so the fold did not \
+        "the blocks derive {} live field(s) after the fold rather than {FIELDS}, so the fold did not \
          install what this fixture is about and the comparison below would be vacuous",
         derived.len(),
     );
@@ -221,17 +220,17 @@ fn the_fold_leaves_the_durable_hash_map_naming_exactly_the_fields_the_blocks_der
     let missing: Vec<&String> = derived.difference(&durable).collect();
     assert!(
         missing.is_empty(),
-        "{} field(s) the pages derive are ABSENT from the durable map: {missing:?}. With the \
+        "{} field(s) the blocks derive are ABSENT from the durable map: {missing:?}. With the \
          element name off the entry this is the shape that loses data -- the map is the only place \
-         a reader can get a field name from, and a field the pages hold and the map does not is one \
+         a reader can get a field name from, and a field the blocks hold and the map does not is one \
          `HashGetAll` cannot name.",
         missing.len(),
     );
     let extra: Vec<&String> = durable.difference(&derived).collect();
     assert!(
         extra.is_empty(),
-        "{} field(s) the durable map holds are NOT named by any live page: {extra:?}. The fold \
-         restored an element whose page it did not leave behind, which is a resurrection.",
+        "{} field(s) the durable map holds are NOT named by any live block: {extra:?}. The fold \
+         restored an element whose block it did not leave behind, which is a resurrection.",
         extra.len(),
     );
 
@@ -243,20 +242,19 @@ fn the_fold_leaves_the_durable_hash_map_naming_exactly_the_fields_the_blocks_der
     // ---------------------------------------------------------------------------------------
     // AND WHAT THE HANDLE DISCRIMINATES NOW, WHICH THE SET EQUALITY ABOVE DOES NOT TOUCH.
     //
-    // RESTATED: this read "`block_index_handle` hashes the component along with `model_id`,
+    // RESTATED: this read "`block_index_handle` hashes the element name along with `model_id`,
     // `object_key` and five address fields, and `index_log.rs` calls it 'the only discriminator'
-    // between two elements of ONE folded page ... so dropping it would collapse them onto one
+    // between two elements of ONE folded block ... so dropping it would collapse them onto one
     // slot." It was dropped. The handle is the model spelling, the object key and the address, and
     // the collapse that paragraph warned about is the shape the engine now files on purpose -- one
-    // entry a page.
+    // entry a block.
     //
     // SO THE QUESTION HERE IS NO LONGER "WOULD REMOVING IT COLLAPSE THESE". It is what the write
     // and fold paths leave behind for a hash of six fields, read off the index rather than argued
     // from the doc: the map is KEYED by the handle, so its keys are the handles.
     // ---------------------------------------------------------------------------------------
-    let blocks: Vec<(u64, String, String)> = {
-        let shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let blocks: Vec<(u64, String, String)> = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
         let named = super::BlockObjects::of(&shard.bucket_index);
         let mut found = Vec::new();
         for bucket in shard.bucket_index.bucket_map.values() {
@@ -272,11 +270,11 @@ fn the_fold_leaves_the_durable_hash_map_naming_exactly_the_fields_the_blocks_der
         }
         found.sort();
         found
-    };
+    });
 
-    println!("[fold-hash] the {} page entries this object holds:", blocks.len());
-    for (handle, component, address) in &blocks {
-        println!("    handle {handle:>20}  component {component:<10}  address {address}");
+    println!("[fold-hash] the {} block entries this object holds:", blocks.len());
+    for (handle, element_name, address) in &blocks {
+        println!("    handle {handle:>20}  element name {element_name:<10}  address {address}");
     }
     assert_eq!(
         FIELDS,
@@ -297,32 +295,32 @@ fn the_fold_leaves_the_durable_hash_map_naming_exactly_the_fields_the_blocks_der
         FIELDS,
         handles.len(),
         "two of these entries already share a handle, which is a collision today rather than \
-         anything to do with removing the component",
+         anything to do with removing the element name",
     );
 
     // THE VERDICT ON THE SECOND JOB, stated either way rather than asserted one way. If the six
-    // fields sit at six addresses, the component is not what keeps them apart and the collapse the
+    // fields sit at six addresses, the element name is not what keeps them apart and the collapse the
     // doc warns about does not arise for this shape. If they share one address, it IS what keeps
     // them apart and removing it would take six entries to one -- and this fixture is then the
     // counter-example.
     if addresses.len() == FIELDS {
         // AND WHERE THE SHARED-ADDRESS CASE DOES COME FROM, so the bound is a location and not
-        // merely a caveat. Every element gets its own page on the write path; several pages are
+        // merely a caveat. Every element gets its own block on the write path; several blocks are
         // folded into one only by `container_blocks`, and that module states it is done "at
-        // COMPACTION and nowhere else". So the component becomes the only discriminator exactly
-        // for a COMPACTED batched page -- which is the case the campaign already recorded
-        // collapsing, forty hash fields on one page arriving as one entry with thirty-nine lost.
+        // COMPACTION and nowhere else". So the element name becomes the only discriminator exactly
+        // for a COMPACTED batched block -- which is the case the campaign already recorded
+        // collapsing, forty hash fields on one block arriving as one entry with thirty-nine lost.
         println!(
             "[fold-hash] MEASURED: each field sits at its OWN address, so these six entries are \
-             six pages and the index files one entry for each. That is what the write and fold \
-             paths produce -- every element gets its own page, and pages are shared only after \
-             COMPACTION batches them, where one entry a page is now the intended shape rather \
+             six blocks and the index files one entry for each. That is what the write and fold \
+             paths produce -- every element gets its own block, and blocks are shared only after \
+             COMPACTION batches them, where one entry a block is now the intended shape rather \
              than a collapse to guard against."
         );
     } else {
         println!(
             "[fold-hash] MEASURED: {} field(s) share {} address(es). These entries have no \
-             element name to tell them apart, so entries converge on pages here -- which is the \
+             element name to tell them apart, so entries converge on blocks here -- which is the \
              intended shape and is what `container_blocks_are_batched` measures through a round.",
             blocks.len(),
             addresses.len()
@@ -338,11 +336,11 @@ fn the_fold_leaves_the_durable_hash_map_naming_exactly_the_fields_the_blocks_der
 ///
 /// `fold_carried_container_elements` merges a carried element only when the finished fold still
 /// holds a block at the address the element was carried with, and it COUNTS the ones it declines.
-/// That gate is correct -- it is what stops a fold resurrecting an element whose page the same fold
-/// removed -- but it means "the map agrees with the page index" and "the map is missing a field the
-/// merge declined to restore" can produce the same empty difference if the page is gone too.
+/// That gate is correct -- it is what stops a fold resurrecting an element whose block the same fold
+/// removed -- but it means "the map agrees with the block index" and "the map is missing a field the
+/// merge declined to restore" can produce the same empty difference if the block is gone too.
 ///
-/// So the counter has to be shown to move. This drives a field whose page the fold does NOT leave
+/// So the counter has to be shown to move. This drives a field whose block the fold does NOT leave
 /// behind, by deleting it after it was written, and asserts the pair that must then hold: the field
 /// is in neither source. A merge that restored it anyway would put it in the durable map alone,
 /// which is the `extra` assertion above firing -- so this test is the positive control for that
@@ -395,18 +393,18 @@ fn a_field_whose_block_the_fold_removed_is_in_neither_source() {
     assert_eq!(
         2,
         derived.len(),
-        "the pages derive {} live field(s) rather than the 2 that survived, so this fixture is not \
+        "the blocks derive {} live field(s) rather than the 2 that survived, so this fixture is not \
          exercising a removal",
         derived.len(),
     );
     assert!(
         !derived.contains("field-1"),
-        "field-1's page still derives as live, so the removal did not happen and the gate is untested",
+        "field-1's block still derives as live, so the removal did not happen and the gate is untested",
     );
     assert!(
         !durable.contains("field-1"),
-        "field-1 is in the durable map and is NOT derived from any page: the merge restored an \
-         element whose page the fold removed. That is the resurrection the `live` gate exists to \
+        "field-1 is in the durable map and is NOT derived from any block: the merge restored an \
+         element whose block the fold removed. That is the resurrection the `live` gate exists to \
          prevent, and it is the defect the other test's `extra` assertion would report.",
     );
     assert_eq!(
@@ -423,7 +421,7 @@ fn a_field_whose_block_the_fold_removed_is_in_neither_source() {
 /// THE CENSUS THAT BOUNDS WHAT THE TWO TESTS ABOVE CANNOT SEE.
 ///
 /// A fixture proves the paths it drives. The class here is enumerable -- the commands that install
-/// or remove a hash page -- so it can be bounded by reading the engine's own match rather than by
+/// or remove a hash block -- so it can be bounded by reading the engine's own match rather than by
 /// hoping a fixture happened to cover it.
 ///
 /// Four commands write a hash. Three report a `TouchedContainerElement::Hash`, which is what puts
@@ -442,7 +440,7 @@ fn a_field_whose_block_the_fold_removed_is_in_neither_source() {
 /// `a_field_whose_block_the_fold_removed_is_in_neither_source` drives exactly that.
 ///
 /// So every INSTALL path reports, and the one non-reporter is a removal whose safety is the merge's
-/// `live` gate. That is the bound: there is no hash write that puts a page in the index without
+/// `live` gate. That is the bound: there is no hash write that puts a block in the index without
 /// putting its field in the carried channel.
 ///
 /// This test asserts the census rather than printing it, so a fifth hash-writing command added
@@ -482,32 +480,33 @@ fn every_hash_install_path_reports_a_touched_element_and_only_a_removal_does_not
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_on(dir.path());
     load_on(&engine, OPERATOR_END);
-    let shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
 
-    assert!(!install.is_empty(), "an empty census bounds nothing");
-    for (name, command) in &install {
-        let touched = crate::engine::command_touched_container_elements(command, shard);
-        println!("[census] {name:<14} reports {} touched element(s)", touched.len());
+        assert!(!install.is_empty(), "an empty census bounds nothing");
+        for (name, command) in &install {
+            let touched = crate::engine::command_touched_container_elements(command, shard);
+            println!("[census] {name:<14} reports {} touched element(s)", touched.len());
+            assert!(
+                !touched.is_empty(),
+                "{name} installs a hash block and reports NO touched element, so its field reaches the \
+             block index and never the durable map -- which is the gap that makes removing \
+             `element_name` lose data",
+            );
+        }
+
+        // And the removal, which must report nothing for the stated reason.
+        let delete = Command::HashDelete {
+            key: "k".to_string(),
+            field: "f".to_string(),
+        };
+        let touched = crate::engine::command_touched_container_elements(&delete, shard);
+        println!("[census] {:<14} reports {} touched element(s)", "HashDelete", touched.len());
         assert!(
-            !touched.is_empty(),
-            "{name} installs a hash page and reports NO touched element, so its field reaches the \
-             page index and never the durable map -- which is the gap that makes removing \
-             `component` lose data",
-        );
-    }
-
-    // And the removal, which must report nothing for the stated reason.
-    let delete = Command::HashDelete {
-        key: "k".to_string(),
-        field: "f".to_string(),
-    };
-    let touched = crate::engine::command_touched_container_elements(&delete, shard);
-    println!("[census] {:<14} reports {} touched element(s)", "HashDelete", touched.len());
-    assert!(
-        touched.is_empty(),
-        "HashDelete reports a touched element. A removal that carries its field would have the \
-         fold restore it whenever the fold still holds some other page at that address, which is \
+            touched.is_empty(),
+            "HashDelete reports a touched element. A removal that carries its field would have the \
+         fold restore it whenever the fold still holds some other block at that address, which is \
          the resurrection the `live` gate is there to prevent",
-    );
+        );
+    });
 }

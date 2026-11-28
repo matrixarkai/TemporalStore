@@ -7,7 +7,7 @@
 //! sequence number, a hash, a timestamp and a byte count all want the full width, and a structure
 //! that exists once per shard can be as fat as it likes. `ShardState` is 1,888 bytes and there is
 //! one of it. What is different about the handful of structures below is that their count is the
-//! CORPUS: one per stored address, one per page-index entry, one per routing bucket. At those
+//! CORPUS: one per stored address, one per block-index entry, one per routing bucket. At those
 //! counts a byte is a megabyte, and nothing in this tree stopped one of them growing.
 //!
 //! WHAT THIS MODULE IS FOR. Two things, and the second is the durable one:
@@ -112,9 +112,9 @@ fn budget() -> Vec<Budgeted> {
             // it is now the block id alone, and still not a row.
             // `block_slab_id` and `offset` were two more u64s until they became the two halves of
             // `address` -- two rows became one for the same reason, and by the same eight bytes.
-            // `routing_bucket` was a third u32 until it stopped being held at all: a page's bucket
+            // `routing_bucket` was a third u32 until it stopped being held at all: a block's bucket
             // is `block_routing_bucket(object_key, ..)` over the range the store is stamped with,
-            // so the container a page is read through answers it. `block_id` narrowed from 32 bits
+            // so the container a block is read through answers it. `block_id` narrowed from 32 bits
             // to 16 in the same change, and NEITHER of those is worth anything on its own -- four
             // bytes off 29 is 25 and two off 29 is 27, both of which round back to 32. Together
             // they shed six and the struct crosses to 24.
@@ -131,7 +131,7 @@ fn budget() -> Vec<Budgeted> {
             // address              : BlockAddress
             // dirty/deleted       : bool x 2
             //
-            // `component: Option<Arc<str>>` STOOD BETWEEN `model_id` AND `address` AND WENT ONE LEG
+            // `element_name: Option<Arc<str>>` STOOD BETWEEN `model_id` AND `address` AND WENT ONE LEG
             // AGO: sixteen bytes, the whole of this row's 56 -> 40. `object_key: Arc<str>` goes
             // here: another sixteen, and the whole of 40 -> 24.
             //
@@ -141,17 +141,21 @@ fn budget() -> Vec<Budgeted> {
             // struct -- did not fire, because 40 bytes of claimed field fit inside a 40-byte
             // struct exactly. It fires the moment the width moves, which is how this was found:
             // the sixth live instance of a decomposition that had stopped describing the type.
-            fields: size_of::<crate::engine::storage_bucket_internals::StoredModelKind>()
-                + size_of::<ElementEntry>()
-                + 2 * size_of::<bool>(),
+            // AND NOW THE SUM IS THE ADDRESS AND NOTHING BESIDE IT. The three terms above are
+            // not fields of this structure any more: the spelling is five bits and the two
+            // flags are one bit each, all three inside the flag word `ElementEntry` lends its
+            // holder. Leaving them here would fire the row's own impossibility check -- 19
+            // bytes of claimed field inside a 16-byte struct -- which is the check that found
+            // the last decomposition to stop describing this type, and it would be right.
+            fields: size_of::<ElementEntry>(),
             per_item: true,
         },
         Budgeted {
             name: "BlockIndexMap",
             size: size_of::<BlockIndexMap>(),
             align: align_of::<BlockIndexMap>(),
-            // WIDEST ARM: `Many(Vec<(u64, BlockIndex)>)` -- the page list's header, and nothing
-            // wider. The single-page arm holds a handle and a BOX, which is sixteen bytes, and both
+            // WIDEST ARM: `Many(Vec<(u64, BlockIndex)>)` -- the block list's header, and nothing
+            // wider. The single-block arm holds a handle and a BOX, which is sixteen bytes, and both
             // it and `Empty` ride pointer niches so neither adds a discriminant word.
             //
             // IT USED TO BE `u64 + BlockIndex`, the whole entry held inline, and that is what made
@@ -201,11 +205,11 @@ fn budget() -> Vec<Budgeted> {
             fields: size_of::<Vec<BlockLookupRef>>(),
             per_item: true,
         },
-        // `ComponentBlocks`, `ComponentList` AND `ObjectBlockRefs` HAD ROWS HERE, ALL THREE AT 40.
+        // `ElementNameBlocks`, `ElementNameList` AND `ObjectBlockRefs` HAD ROWS HERE, ALL THREE AT 40.
         //
         // They were the three wrappers between an object and its block refs, and all three are
         // deleted: the lookup now holds a `BlockRefs` per object directly, which is the row above.
-        // `ComponentBlocks` was the one row in this list that still had an `opt_arc_str` term --
+        // `ElementNameBlocks` was the one row in this list that still had an `opt_arc_str` term --
         // the always-`None` element name -- which is why that binding is gone from the top of this
         // function with it.
         Budgeted {
@@ -235,7 +239,7 @@ fn budget() -> Vec<Budgeted> {
             name: "IndexItem",
             size: size_of::<IndexItem>(),
             align: align_of::<IndexItem>(),
-            // kind, routing_bucket, TWO String handles (the composite page handle and the
+            // kind, routing_bucket, TWO String handles (the composite block handle and the
             // model spelling), the Arc<str> object key it shares with the resident entry,
             // object_id, the shared Option<ElementEntry> payload, deleted.
             //
@@ -327,7 +331,7 @@ fn every_per_item_structure_states_its_width_and_its_padding() {
     // THE ANTI-SHRINK GUARD, WHICH CAUGHT THIS CHANGE AND IS NOW TWO-SIDED.
     //
     // It read `rows.len() >= 15` with the note that "a shrinking list is how a structure stops
-    // being watched", and it did its job: three rows went when `ComponentBlocks`, `ComponentList`
+    // being watched", and it did its job: three rows went when `ElementNameBlocks`, `ElementNameList`
     // and `ObjectBlockRefs` were deleted, the list went from 17 to 14, and the arm went red.
     //
     // IT IS NOT LOWERED TO 14. A `>=` is satisfied on whichever side an edit moves, so moving the
@@ -373,12 +377,17 @@ fn every_per_item_structure_states_its_width_and_its_padding() {
     // -- "BlockIndex is 39, so 40 is an upper bound here" -- asserted a reachability an
     // 8-aligned type does not have. The alignments are pinned below instead, where this
     // module's own `padding()` column is taken over them.
-    assert_eq!(24, size_of::<BlockIndex>(), "BlockIndex width moved");
+    // SIXTEEN, AND IT IS THE ADDRESS EXACTLY. The 24 this read was 19 bytes of field rounded
+    // up to a multiple of eight, so five of every twenty-four were standing empty. The
+    // spelling and the two flags moved into the flag word the address already carries, which
+    // emptied the tail completely -- and a tail pays nothing until it reaches zero, because a
+    // remainder of one byte rounds up the same whole word a remainder of three does.
+    assert_eq!(16, size_of::<BlockIndex>(), "BlockIndex width moved");
     assert_eq!(24, size_of::<BlockIndexMap>(), "BlockIndexMap width moved");
     assert_eq!(96, size_of::<BucketNode>(), "BucketNode width moved");
     assert_eq!(16, size_of::<BlockLookupRef>(), "BlockLookupRef width moved");
     assert_eq!(24, size_of::<BlockRefs>(), "BlockRefs width moved");
-    // THE THREE 40s THAT STOOD HERE ARE GONE WITH THEIR TYPES. `ComponentBlocks`, `ComponentList`
+    // THE THREE 40s THAT STOOD HERE ARE GONE WITH THEIR TYPES. `ElementNameBlocks`, `ElementNameList`
     // and `ObjectBlockRefs` were the wrappers between an object and its refs; the lookup now holds
     // a `BlockRefs` per object, so that is the width to pin -- pinned above as a bare equality,
     // because the `!= 23` / `!= 25` pair that stood here was dominated by it and unreachable for
@@ -394,7 +403,7 @@ fn every_per_item_structure_states_its_width_and_its_padding() {
     assert_eq!(8, size_of::<DeletedObjectIndex>(), "DeletedObjectIndex width moved");
     assert_eq!(24, size_of::<DirtyKeySet>(), "DirtyKeySet width moved");
     assert_eq!(16, size_of::<WalResidentBlock>(), "WalResidentBlock width moved");
-    // 104, NOT 120, BECAUSE AN ELEMENT NAME LEFT THE ROW. `IndexItem::component` was an
+    // 104, NOT 120, BECAUSE AN ELEMENT NAME LEFT THE ROW. `IndexItem::element_name` was an
     // `Option<Arc<str>>`; `Arc<str>` is a fat pointer, so the option cost two whole words with its
     // discriminant in the pointer's niche, and those sixteen bytes are the whole of the step. It is
     // the SAME sixteen bytes, for the SAME reason, as the `BlockIndex` row's 56 -> 40 pinned above:
@@ -537,9 +546,9 @@ fn a_block_id_that_does_not_fit_the_field_saturates_rather_than_wrapping() {
     // `length` may saturate: `u32::MAX` is four times the largest length `encode_block_record`
     // accepts, so a saturated length is a value no writer could have produced and reads as broken.
     // `u16::MAX` IS the largest block id the encoder accepts, so saturating there would produce a
-    // perfectly legal block id -- the LARGEST LEGAL PAGE of the same object -- and
+    // perfectly legal block id -- the LARGEST LEGAL BLOCK of the same object -- and
     // `decode_block_record`'s block-id arm, the one cross-check on a read that can actually fire,
-    // would confirm it against that page's own record. That is the address-word hazard one level
+    // would confirm it against that block's own record. That is the address-word hazard one level
     // down, so it takes the address word's answer: refuse.
     for over in [u64::from(u16::MAX) + 1, 1u64 << 33, u64::MAX] {
         let refused = ElementEntry::try_from_parts(1, 0, 64, Some(over), None)
@@ -589,7 +598,7 @@ fn a_block_id_that_does_not_fit_the_field_saturates_rather_than_wrapping() {
 /// `set_block_id` is the second write path into the same field. It panics rather than returning,
 /// because every caller's value is bounded by construction -- the record decoder's comes off the
 /// wire as a `u16` already -- and the doctrine is `from_parts`'s: a truncated block id names a
-/// different page of the same object, so it is refused rather than narrowed.
+/// different block of the same object, so it is refused rather than narrowed.
 #[test]
 #[should_panic(expected = "does not fit the block id field")]
 fn the_block_id_setter_refuses_a_value_the_encoder_would_refuse() {
@@ -610,14 +619,14 @@ fn the_block_id_setter_refuses_a_value_the_encoder_would_refuse() {
 /// moved, the explanation would be wrong whatever the three did.
 ///
 /// THREE AND NOT FIVE, AND THE ASSERTION IS WHAT SAID SO. `BlockIndexMap` and `BucketNode` held a
-/// page entry -- and therefore an address -- INLINE until #1975 put the single page behind a pointer.
+/// block entry -- and therefore an address -- INLINE until #1975 put the single block behind a pointer.
 /// They are now 24 and 88 whatever the entry weighs, so they belong in the control group, and this
 /// test reported the reclassification rather than absorbing it: it failed with `BlockIndexMap holds 1
 /// address(es) inline and moved by 56 bytes, not 8`. That is the row landing in the wrong list, which
 /// is the failure the `addresses` column exists to produce. What the eight bytes are worth in those
 /// two structures is now a HEAP figure, measured in `inline_arm_trade.rs`: eight bytes on every entry
 /// slot in the request column, and -324.44 B a bucket on the chunk column at the shipped routing
-/// range and 40,000 records, where every bucket holds a page LIST.
+/// range and 40,000 records, where every bucket holds a block LIST.
 ///
 /// THE WIDTHS ARE READ, NOT WRITTEN DOWN. Each row states how many addresses the structure holds,
 /// and the assertion is that the structures holding one are exactly the ones whose width is
@@ -641,13 +650,13 @@ fn only_the_structures_that_hold_an_address_moved() {
         ("ElementEntry", size_of::<ElementEntry>(), 24, 1),
         ("BlockIndex", size_of::<BlockIndex>(), 64, 1),
         ("IndexItem", size_of::<crate::index_log::IndexItem>(), 160, 1),
-        // Held an address inline until #1975 boxed the single-page arm; 24 and 88 whatever the
+        // Held an address inline until #1975 boxed the single-block arm; 24 and 88 whatever the
         // entry weighs now, so they are control rows and not holder rows.
         ("BlockIndexMap", size_of::<BlockIndexMap>(), 24, 0),
         // 96 AND 96, AND THE `before` COLUMN MOVED WITH IT. This row's claim is that a structure
         // holding no `ElementEntry` inline did not move when the address shed -- and it did not.
         // What moved it since is a DIFFERENT change, named rather than absorbed: the node gained
-        // one word, `tombstone_elements`, when a removal's element name left the page entries. So
+        // one word, `tombstone_elements`, when a removal's element name left the block entries. So
         // both columns are 96 and the row still says what it was written to say; freezing the
         // `before` at 88 would have made this arm report an address defect for a field that holds
         // no address.
@@ -665,10 +674,10 @@ fn only_the_structures_that_hold_an_address_moved() {
             168,
             0,
         ),
-        // THREE CONTROL ROWS ADDED TO REPLACE THE THREE THE COMPONENT COLLAPSE DELETED, AND THE
+        // THREE CONTROL ROWS ADDED TO REPLACE THE THREE THE ELEMENT NAME COLLAPSE DELETED, AND THE
         // FLOOR BELOW IS NOT LOWERED TO MEET THE SHRINK.
         //
-        // `ComponentBlocks`, `ComponentList` and `ObjectBlockRefs` were control rows here, all
+        // `ElementNameBlocks`, `ElementNameList` and `ObjectBlockRefs` were control rows here, all
         // three at 40 and all three holding no address. Deleting them took the control group from
         // 13 to 10 and failed the `control >= 12` guard -- correctly, because that guard's reason
         // is about the control's POWER: "below twelve the control cannot distinguish 'nothing else
@@ -692,13 +701,13 @@ fn only_the_structures_that_hold_an_address_moved() {
         3, holders,
         "the mechanism predicts movement for the three structures holding an address inline; this \
          list names {holders}. `BlockIndexMap` and `BucketNode` were holders until #1975 boxed the \
-         single-page arm -- if either is a holder again, the entry is back inside the node"
+         single-block arm -- if either is a holder again, the entry is back inside the node"
     );
     assert!(
         control >= 12,
         "only {control} structures in the control group. Below twelve the control cannot \
          distinguish \"nothing else moved\" from \"nothing else was looked at\" -- and it gained two \
-         when #1975 took the page entry out of the node"
+         when #1975 took the block entry out of the node"
     );
 
     println!("=== what moved, and what the mechanism says should not have ===");
@@ -727,7 +736,7 @@ fn only_the_structures_that_hold_an_address_moved() {
             // against a live `size_of` rather than being frozen into a constant or restated as a
             // width the struct never had.
             let later = match *name {
-                // `object_key` and `component` became the shared names the resident entry
+                // `object_key` and `element_name` became the shared names the resident entry
                 // holds: two 24-byte owned strings became a 16-byte pointer each (16 B). And
                 // `block_id` and `size` left as fields because both were derivations of the
                 // address, which takes two more whole words (16 B) out of the eight-aligned
@@ -736,7 +745,7 @@ fn only_the_structures_that_hold_an_address_moved() {
                 // the address shed, so all 32 are named and subtracted.
                 //
                 // AND SIXTEEN MORE, BECAUSE THE ELEMENT NAME THEN LEFT THIS ROW TOO. The
-                // `component` the paragraph above names as a name this row SHARED with the
+                // `element_name` the paragraph above names as a name this row SHARED with the
                 // resident entry is now gone from both. It was an `Option<Arc<str>>` in the
                 // eight-aligned group -- a fat pointer plus a niche discriminant, so two whole
                 // words -- and it is the whole of this row's 120 -> 104. 32 + 16 = 48.
@@ -749,7 +758,7 @@ fn only_the_structures_that_hold_an_address_moved() {
                 // would read as an address defect.
                 "IndexItem" => 48i64,
                 // THE ENTRY GAVE UP ITS ELEMENT NAME, SIXTEEN BYTES, AND THAT IS NOT THE ADDRESS
-                // SHED EITHER. `BlockIndex::component` was an `Option<Arc<str>>` sitting in the
+                // SHED EITHER. `BlockIndex::element_name` was an `Option<Arc<str>>` sitting in the
                 // eight-aligned group; dropping it takes two whole words out, so this row's total
                 // delta is 24 where the address alone accounts for 8. Named and subtracted here
                 // for exactly the reason the comment above gives: without it the row would fail
@@ -762,7 +771,16 @@ fn only_the_structures_that_hold_an_address_moved() {
                 // address alone accounts for 8. The two name terms are named and subtracted for
                 // one reason: without them the row fails saying "something else moved with it
                 // unaccounted", which is true and reads as an address defect.
-                "BlockIndex" => 32i64,
+                //
+                // AND EIGHT MORE, WHICH IS THE TAIL AND NOT THE ADDRESS. The spelling and the
+                // two flags are no longer fields at all: five bits and two bits now sit in the
+                // flag word the address lends its holder. Those three bytes of field were
+                // nineteen inside a twenty-four-byte struct, so emptying the tail returned the
+                // whole word the aligner was rounding up to -- 24 -> 16. That is a tail, not
+                // an address, so it is named and subtracted here like the two names above it.
+                // 16 + 16 + 8 = 40, and the address claim below stays checked against a live
+                // `size_of`.
+                "BlockIndex" => 40i64,
                 _ => 0,
             };
             assert_eq!(
@@ -915,8 +933,8 @@ fn the_stored_form_moved_in_one_slot_and_the_version_stamp_pays_for_it() {
     // not the same case and this is where the difference is driven: `u32::MAX` is four times the
     // largest length the encoder accepts, so a saturated length is a value no writer could have
     // produced and reads as broken. `u16::MAX` IS the largest block id it accepts, so a saturated
-    // one is a legal block id for a different page of the same object -- which
-    // `decode_block_record`'s block-id arm would then confirm against that page's own record.
+    // one is a legal block id for a different block of the same object -- which
+    // `decode_block_record`'s block-id arm would then confirm against that block's own record.
     //
     // NO generation key here, deliberately. Besides the saturation it was written for, this is the
     // shape of an index written before the generation existed: an identity and no generation at all.
@@ -965,7 +983,7 @@ struct ItemCounts {
 
 impl ItemCounts {
     /// Every resident `BlockAddress`: the one each model-map entry holds, plus the one inside
-    /// every page-index entry. The two are separate copies of the same address, which is why
+    /// every block-index entry. The two are separate copies of the same address, which is why
     /// this structure's count is roughly twice the record count rather than equal to it.
     fn block_addresses(&self) -> usize {
         self.model_map_addresses + self.block_index_entries
@@ -976,10 +994,10 @@ fn count_items(shard: &crate::engine::state::ShardState) -> ItemCounts {
     let mut counts = ItemCounts::default();
     counts.model_map_addresses = shard.strings().len()
         + shard.features().values().map(|series| series.len()).sum::<usize>()
-        + shard.hashes.values().map(|fields| fields.len()).sum::<usize>()
-        + shard.sets.values().map(|members| members.len()).sum::<usize>()
-        + shard.zsets.values().map(|members| members.len()).sum::<usize>()
-        + shard.lists.values().map(|items| items.len()).sum::<usize>();
+        + shard.bucket_index.hashes.values().map(|fields| fields.len()).sum::<usize>()
+        + shard.bucket_index.sets.values().map(|members| members.len()).sum::<usize>()
+        + shard.bucket_index.zsets.values().map(|members| members.len()).sum::<usize>()
+        + shard.bucket_index.lists.values().map(|items| items.len()).sum::<usize>();
     counts.records = shard.strings().len() + shard.features().values().map(|s| s.len()).sum::<usize>();
     counts.bucket_nodes = shard.bucket_index.bucket_map.len();
     counts.block_index_entries = shard
@@ -1008,7 +1026,7 @@ fn count_items(shard: &crate::engine::state::ShardState) -> ItemCounts {
 ///
 /// Ranked by the product, which is the only ranking that answers the question this module asks.
 /// `BlockStoreSlabDescriptor` is the reason: it is 168 bytes against `BlockLookupRef`'s 16, and a
-/// store holding a gigabyte of pages has ONE of it and eighty thousand of the other.
+/// store holding a gigabyte of blocks has ONE of it and eighty thousand of the other.
 ///
 /// A per-item figure that is FLAT across the two corpus sizes is what makes the total multiply
 /// out to any scale. One that grows is a finding in itself, and the per-structure rows say which
@@ -1032,93 +1050,94 @@ fn what_the_per_item_structures_cost_at_two_corpus_sizes() {
         let engine = budget_engine(dir.path());
         budget_seed(&engine, strings_n, series_keys, series_points);
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let counts = count_items(shard);
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
+            let counts = count_items(shard);
 
-        // --- Denominators, asserted before anything divides by them. ---
-        assert_eq!(
-            strings_n + series_keys * series_points,
-            counts.records,
-            "denominator: the shard must hold every record seeded"
-        );
-        assert!(
-            counts.bucket_nodes > 0,
-            "denominator: no routing buckets, so every per-bucket figure below is a zero that \
-             means nothing"
-        );
-        assert!(
-            counts.block_index_entries > 0,
-            "denominator: no page-index entries, so the structure this module is about is absent"
-        );
-        assert!(
-            counts.object_block_refs > 0 && counts.block_lookup_refs > 0,
-            "denominator: the object lookup is empty"
-        );
+            // --- Denominators, asserted before anything divides by them. ---
+            assert_eq!(
+                strings_n + series_keys * series_points,
+                counts.records,
+                "denominator: the shard must hold every record seeded"
+            );
+            assert!(
+                counts.bucket_nodes > 0,
+                "denominator: no routing buckets, so every per-bucket figure below is a zero that \
+                 means nothing"
+            );
+            assert!(
+                counts.block_index_entries > 0,
+                "denominator: no block-index entries, so the structure this module is about is absent"
+            );
+            assert!(
+                counts.object_block_refs > 0 && counts.block_lookup_refs > 0,
+                "denominator: the object lookup is empty"
+            );
 
-        let rows: Vec<(&'static str, usize, usize)> = vec![
-            ("ElementEntry", size_of::<ElementEntry>(), counts.block_addresses()),
-            ("BucketNode", size_of::<BucketNode>(), counts.bucket_nodes),
-            ("BlockIndex (inside BucketNode)", size_of::<BlockIndex>(), counts.block_index_entries),
-            ("BlockLookupRef", size_of::<BlockLookupRef>(), counts.block_lookup_refs),
-            ("BlockRefs (one per object in the lookup)", size_of::<BlockRefs>(), counts.object_block_refs),
-            ("DirtyKeySet", size_of::<DirtyKeySet>(), counts.dirty_key_sets),
-            ("WalResidentBlock", size_of::<WalResidentBlock>(), counts.wal_resident_blocks),
-        ];
+            let rows: Vec<(&'static str, usize, usize)> = vec![
+                ("ElementEntry", size_of::<ElementEntry>(), counts.block_addresses()),
+                ("BucketNode", size_of::<BucketNode>(), counts.bucket_nodes),
+                ("BlockIndex (inside BucketNode)", size_of::<BlockIndex>(), counts.block_index_entries),
+                ("BlockLookupRef", size_of::<BlockLookupRef>(), counts.block_lookup_refs),
+                ("BlockRefs (one per object in the lookup)", size_of::<BlockRefs>(), counts.object_block_refs),
+                ("DirtyKeySet", size_of::<DirtyKeySet>(), counts.dirty_key_sets),
+                ("WalResidentBlock", size_of::<WalResidentBlock>(), counts.wal_resident_blocks),
+            ];
 
-        let mut ranked = rows.clone();
-        ranked.sort_by_key(|(_, width, count)| std::cmp::Reverse(width * count));
+            let mut ranked = rows.clone();
+            ranked.sort_by_key(|(_, width, count)| std::cmp::Reverse(width * count));
 
-        println!("\n=== {label}: per-item structures ranked by size_of x count ===");
-        println!("  records={} buckets={} page entries={} model-map addresses={}",
-            counts.records, counts.bucket_nodes, counts.block_index_entries,
-            counts.model_map_addresses);
-        println!(
-            "  {:<32} {:>6} {:>10} {:>12} {:>12}",
-            "structure", "width", "count", "total bytes", "per record"
-        );
-        let mut total = 0usize;
-        for (name, width, count) in &ranked {
-            let bytes = width * count;
-            total += bytes;
+            println!("\n=== {label}: per-item structures ranked by size_of x count ===");
+            println!("  records={} buckets={} block entries={} model-map addresses={}",
+                counts.records, counts.bucket_nodes, counts.block_index_entries,
+                counts.model_map_addresses);
+            println!(
+                "  {:<32} {:>6} {:>10} {:>12} {:>12}",
+                "structure", "width", "count", "total bytes", "per record"
+            );
+            let mut total = 0usize;
+            for (name, width, count) in &ranked {
+                let bytes = width * count;
+                total += bytes;
+                println!(
+                    "  {:<32} {:>6} {:>10} {:>12} {:>12.2}",
+                    name,
+                    width,
+                    count,
+                    bytes,
+                    bytes as f64 / counts.records as f64
+                );
+            }
             println!(
                 "  {:<32} {:>6} {:>10} {:>12} {:>12.2}",
-                name,
-                width,
-                count,
-                bytes,
-                bytes as f64 / counts.records as f64
+                "TOTAL (structure payload only)",
+                "",
+                "",
+                total,
+                total as f64 / counts.records as f64
             );
-        }
-        println!(
-            "  {:<32} {:>6} {:>10} {:>12} {:>12.2}",
-            "TOTAL (structure payload only)",
-            "",
-            "",
-            total,
-            total as f64 / counts.records as f64
-        );
 
-        // BlockIndex is NOT added into the total separately: every page entry lives inside a
-        // BucketNode's own `BlockIndexMap`, so its bytes are already inside the BucketNode row.
-        // Counting it twice would report a win twice.
-        let counted: usize = rows
-            .iter()
-            .filter(|(name, _, _)| *name != "BlockIndex (inside BucketNode)")
-            .map(|(_, width, count)| width * count)
-            .sum();
-        for (name, width, count) in &rows {
-            per_record.push((
-                name,
-                (width * count) as f64 / counts.records as f64,
-                counts.records as f64,
-            ));
-        }
-        println!(
-            "  payload without double-counting the nested page entries: {} B, {:.2} B/record",
-            counted,
-            counted as f64 / counts.records as f64
-        );
+            // BlockIndex is NOT added into the total separately: every block entry lives inside a
+            // BucketNode's own `BlockIndexMap`, so its bytes are already inside the BucketNode row.
+            // Counting it twice would report a win twice.
+            let counted: usize = rows
+                .iter()
+                .filter(|(name, _, _)| *name != "BlockIndex (inside BucketNode)")
+                .map(|(_, width, count)| width * count)
+                .sum();
+            for (name, width, count) in &rows {
+                per_record.push((
+                    name,
+                    (width * count) as f64 / counts.records as f64,
+                    counts.records as f64,
+                ));
+            }
+            println!(
+                "  payload without double-counting the nested block entries: {} B, {:.2} B/record",
+                counted,
+                counted as f64 / counts.records as f64
+            );
+        })
     }
 
     assert_eq!(
@@ -1317,14 +1336,14 @@ fn every_byte_of_the_bucket_node_is_accounted_for() {
 
     // 94 AND 96, NOT 86 AND 88, AND THE EXTRA WORD IS NAMED. `tombstone_elements` is the eleventh
     // field: ONE WORD, holding the element name of each tombstone this bucket carries, which the
-    // page ENTRIES stopped carrying. It is `Option<Box<Vec<_>>>` rather than a `Vec` for exactly
+    // block ENTRIES stopped carrying. It is `Option<Box<Vec<_>>>` rather than a `Vec` for exactly
     // the reason this table exists -- the node's count is the bucket count, so three words a
     // bucket to carry nothing in almost every bucket is not a trade and one word is.
     //
     // IT LANDED IN THE EIGHT-ALIGNED GROUP AND COST A WHOLE WORD. The tail was 6 rounded to 8 and
     // is untouched, so the slack is still 2 and the step is the full eight bytes: this structure
-    // had no room to absorb it. Against it, `BlockIndex` -- one per PAGE, which is what the index
-    // is made of -- went 56 to 40. Eight bytes a bucket for sixteen bytes a page.
+    // had no room to absorb it. Against it, `BlockIndex` -- one per BLOCK, which is what the index
+    // is made of -- went 56 to 40. Eight bytes a bucket for sixteen bytes a block.
     assert_eq!(94, sum, "the fields of BucketNode add up to {sum}, not 94");
     assert_eq!(96, size, "BucketNode is {size} bytes wide, not 96");
     assert_eq!(2, slack, "BucketNode carries {slack} bytes of alignment slack, not 2");
@@ -1334,15 +1353,15 @@ fn every_byte_of_the_bucket_node_is_accounted_for() {
     let align = align_of::<BucketNode>();
     assert_eq!(8, align, "BucketNode's alignment moved, and the arithmetic below assumes 8");
     // 80, AND EVERY BYTE THAT HAS EVER LEFT THIS STRUCTURE LEFT THIS GROUP -- none has come out of
-    // the tail. In order: the address inside the inline page entry shed a derived `generation`;
+    // the tail. In order: the address inside the inline block entry shed a derived `generation`;
     // `last_dump_sequence` left the node; that same address merged its slab id and its offset into
     // ONE WORD; the page entry's model spelling stopped being a sixteen-byte fat pointer to a string
     // from a closed set of seventeen, which was the first step to take TWO words at once (168 -> 152
-    // -> 136); and then the page index stopped holding that entry INLINE at all, which took SEVEN
+    // -> 136); and then the block index stopped holding that entry INLINE at all, which took SEVEN
     // words in one step, 136 -> 80. The tail is still six because the five flags became five bits,
-    // which is the other half of the structure entirely and no change to the page entry can reach it.
+    // which is the other half of the structure entirely and no change to the block entry can reach it.
     // 88 AND NOT 80: the eight-aligned group gained `tombstone_elements`, one word, when a
-    // removal's element name left the page entries for the bucket that holds them. It is the only
+    // removal's element name left the block entries for the bucket that holds them. It is the only
     // byte this structure has ever GAINED, and it came into the same group every earlier step came
     // out of -- which is why it cost a whole word rather than disappearing into the tail's rounding.
     assert_eq!(88, eight_aligned, "the eight-aligned group is {eight_aligned} B, not 88");
@@ -1390,11 +1409,11 @@ fn every_byte_of_the_bucket_node_is_accounted_for() {
          tail field changes nothing is only true while it does not"
     );
 
-    // --- THE BIGGEST SINGLE FIELD, AND IT IS NO LONGER THE PAGE INDEX. ---
+    // --- THE BIGGEST SINGLE FIELD, AND IT IS NO LONGER THE BLOCK INDEX. ---
     //
-    // This assertion used to read the other way: `block_index` held a whole page entry INLINE and
+    // This assertion used to read the other way: `block_index` held a whole block entry INLINE and
     // was over HALF the structure, which is what made it the field an accounting had to lead with.
-    // The entry is behind a pointer now, so the page index is a quarter of the node and the widest
+    // The entry is behind a pointer now, so the block index is a quarter of the node and the widest
     // field is whichever the table says -- asserted to be found rather than named, so a future
     // narrowing moves it instead of leaving this comment describing the wrong one.
     let block = fields
@@ -1403,8 +1422,8 @@ fn every_byte_of_the_bucket_node_is_accounted_for() {
         .expect("block_index is a field of BucketNode");
     assert!(
         block.size * 2 < size,
-        "the page index is {} of {size} bytes. It is supposed to be well under half the structure \
-         now that its single-page arm holds a pointer rather than a whole entry; if it is over half \
+        "the block index is {} of {size} bytes. It is supposed to be well under half the structure \
+         now that its single-block arm holds a pointer rather than a whole entry; if it is over half \
          again, the inline entry has come back or another payload has joined it",
         block.size
     );
@@ -1413,7 +1432,7 @@ fn every_byte_of_the_bucket_node_is_accounted_for() {
         .max_by_key(|field| field.size)
         .expect("BucketNode has fields");
     println!(
-        "  widest field: {} at {} B of {size} ({:.1}% of the structure) -- the page index is {} B",
+        "  widest field: {} at {} B of {size} ({:.1}% of the structure) -- the block index is {} B",
         widest.name,
         widest.size,
         100.0 * widest.size as f64 / size as f64,
@@ -1570,7 +1589,7 @@ struct MirrorHoistedClaims {
     tombstone_elements: TombstoneElements,
 }
 
-/// The inline page entry held behind a pointer instead.
+/// The inline block entry held behind a pointer instead.
 ///
 /// ITS `Many` ARM IS THE SHIPPED LIST, which is what makes the only difference between this mirror
 /// and the declaration the arm under discussion. It used to spell that arm as a `BTreeMap`, which
@@ -1583,7 +1602,7 @@ enum MirrorBoxedBlockIndexMap {
     Many(Vec<(u64, BlockIndex)>),
 }
 
-/// The page index WITH the inline single-page arm -- the shape that was dropped.
+/// The block index WITH the inline single-block arm -- the shape that was dropped.
 ///
 /// Kept beside the boxed one because the three shapes are what a proposal to bring the arm back
 /// would have to argue between, and a shape that exists only as an absence cannot be priced.
@@ -1595,7 +1614,7 @@ enum MirrorInlineBlockIndexMap {
     Many(Vec<(u64, BlockIndex)>),
 }
 
-/// The node as it was before the single-page entry was boxed: every field the same, and the page index
+/// The node as it was before the single-block entry was boxed: every field the same, and the block index
 /// still holding a whole entry inline.
 #[allow(dead_code)]
 struct MirrorInlineBlock {
@@ -1664,11 +1683,11 @@ struct MirrorBoxedBlock {
 /// decides it is the dirty FRACTION, which the corpus probe prints; at the fraction this store
 /// runs at it is not a win.
 ///
-/// THE ONE THAT IS A LOSS, AND THE ONLY ONE WHOSE SIGN IS NOT OBVIOUS. Putting the inline page
+/// THE ONE THAT IS A LOSS, AND THE ONLY ONE WHOSE SIGN IS NOT OBVIOUS. Putting the inline block
 /// entry behind a pointer takes the most off the struct of anything here -- and then pays it
-/// back with interest, because almost every bucket holds exactly one page and would allocate for
+/// back with interest, because almost every bucket holds exactly one block and would allocate for
 /// it. The allocation is rounded up by the allocator, so the pair costs MORE than the inline form
-/// it replaced, plus an indirection on every page read and an allocation on every bucket.
+/// it replaced, plus an indirection on every block read and an allocation on every bucket.
 #[test]
 fn what_each_declined_shape_of_the_bucket_node_would_cost() {
     // --- The control. Nothing below means anything without it. ---
@@ -1699,8 +1718,8 @@ fn what_each_declined_shape_of_the_bucket_node_would_cost() {
         ("with the countdown back at two words as well", wide_ttl),
         ("the packed-flag mirror, which must equal the live shape", packed),
         ("with the two transient log claims hoisted out", hoisted),
-        ("with the page entry held INLINE again (before)", inline_block),
-        ("with a single-page arm re-added, behind a pointer", boxed),
+        ("with the block entry held INLINE again (before)", inline_block),
+        ("with a single-block arm re-added, behind a pointer", boxed),
     ] {
         println!(
             "  {:<44} {:>5} {:>+9}",
@@ -1716,19 +1735,19 @@ fn what_each_declined_shape_of_the_bucket_node_would_cost() {
     // MOVED. Each mirror is the live declaration plus one historical difference, so when the live
     // node loses a word every mirror loses it too -- and it has to, or the differences below would
     // be measured against a shape this engine does not have. `last_dump_sequence` left the
-    // eight-aligned group whole, and the address inside the inline page entry merged its two slab
+    // eight-aligned group whole, and the address inside the inline block entry merged its two slab
     // coordinates into one word out of that same group, which is the same reason the two earlier
     // eight-byte changes came out of it whole.
     // AND EVERY ABSOLUTE FIGURE IS NOW SEVENTY-TWO BYTES LOWER AGAIN, FOR THE SAME REASON AND ON
-    // THE LARGEST STEP YET: the page index stopped holding its single entry inline. Every mirror here
+    // THE LARGEST STEP YET: the block index stopped holding its single entry inline. Every mirror here
     // carries `BlockIndexMap` (or a variant of it that differs only in the arm under discussion),
     // so all of them lost the same 72 bytes and not one DIFFERENCE below moved.
     assert_eq!(
         120, wide_ttl,
-        "the shape before #1958 was 208 bytes, 200 once the address inside the inline page entry \
+        "the shape before #1958 was 208 bytes, 200 once the address inside the inline block entry \
          shed its derived generation, 192 once the node stopped carrying a per-bucket \
          last_dump_sequence, 184 once that address merged its two slab coordinates, 168 once the \
-         page entry's model spelling became one byte, and 112 once the page index stopped holding \
+         block entry's model spelling became one byte, and 112 once the block index stopped holding \
          that entry inline; it reads as {wide_ttl}, so the mirrors have drifted from the history \
          they claim to price"
     );
@@ -1736,20 +1755,20 @@ fn what_each_declined_shape_of_the_bucket_node_would_cost() {
         112, wide_tombstone,
         "the shape before #1961 was 200 bytes, 192 once the address shed its derived generation, \
          184 once the node stopped carrying a per-bucket last_dump_sequence, 176 once that address \
-         merged its two slab coordinates, 160 once the page entry's model spelling became one byte, \
-         and 104 once the page index stopped holding that entry inline; it reads as \
+         merged its two slab coordinates, 160 once the block entry's model spelling became one byte, \
+         and 104 once the block index stopped holding that entry inline; it reads as \
          {wide_tombstone}, so the eight bytes that change claims are not the eight bytes it took"
     );
     assert_eq!(96, live, "the node is {live} bytes, not 96");
     assert_eq!(
         104, loose,
         "the shape before the flags were packed was 184 bytes, 176 once the node stopped carrying a \
-         per-bucket last_dump_sequence, 168 once the address inside the inline page entry merged \
+         per-bucket last_dump_sequence, 168 once the address inside the inline block entry merged \
          its two slab coordinates, 152 once that entry's model spelling became one byte, and 96 \
-         once the page index stopped holding the entry inline -- this mirror holds the same page \
+         once the block index stopped holding the entry inline -- this mirror holds the same block \
          index, so it moves with the live shape every time and the EIGHT BYTES BETWEEN THEM is \
          still what packing the flags is worth. Which is the point of pricing by the DISTANCE \
-         between mirrors rather than by either width: FIVE changes to the page entry and its index \
+         between mirrors rather than by either width: FIVE changes to the block entry and its index \
          have moved both, and not one of them has moved this price. It reads as {loose}, so the row \
          that prices this change is not describing the shape it replaced"
     );
@@ -1787,15 +1806,15 @@ fn what_each_declined_shape_of_the_bucket_node_would_cost() {
 
     // --- WHAT THE INLINE ENTRY COST, AND WHY BOXING IT TURNED OUT TO BE THE ANSWER. ---
     //
-    // THIS ROW USED TO PRICE A PROPOSAL AND NOW PRICES A CHANGE THAT HAPPENED. The page index held
-    // its single page INLINE, and the row asked whether that entry should go behind a POINTER. The
+    // THIS ROW USED TO PRICE A PROPOSAL AND NOW PRICES A CHANGE THAT HAPPENED. The block index held
+    // its single block INLINE, and the row asked whether that entry should go behind a POINTER. The
     // answer was no, on a measurement, and the measurement was taken over a population where every
-    // bucket held exactly one page -- which was a property of `load_shard` defaulting the routing
+    // bucket held exactly one block -- which was a property of `load_shard` defaulting the routing
     // range to the whole `u32` keyspace, not of any workload. #1973 made 1023 the default, the
     // population inverted, and the entry went behind the pointer after all.
     //
     // AND THE INTERESTING READING IS THAT BOXING COSTS THE SAME WIDTH AS DROPPING THE ARM. Measured,
-    // a boxed single-page arm lays out in the SAME bytes as a two-arm shape with no single-page case
+    // a boxed single-block arm lays out in the SAME bytes as a two-arm shape with no single-block case
     // at all -- the compiler finds room for the third tag without growing the enum -- so boxing
     // recovers exactly the width dropping would. The two are separated by the HEAP, not by the
     // struct: a boxed entry is one allocation of the entry's own size, and a one-entry list is one
@@ -1821,7 +1840,7 @@ fn what_each_declined_shape_of_the_bucket_node_would_cost() {
     assert_eq!(
         inline_block - live,
         size_of::<MirrorInlineBlockIndexMap>() - size_of::<BlockIndexMap>(),
-        "the node's saving must be exactly the page index's: it is {} B against the index's {} B, \
+        "the node's saving must be exactly the block index's: it is {} B against the index's {} B, \
          so something other than the arm moved between these two mirrors",
         inline_block - live,
         size_of::<MirrorInlineBlockIndexMap>() - size_of::<BlockIndexMap>()
@@ -1834,14 +1853,14 @@ fn what_each_declined_shape_of_the_bucket_node_would_cost() {
     );
     println!(
         "\n  boxing the inline entry took the node {inline_block} -> {live} B ({:+} B a bucket), \
-         which is exactly the page index's own {} -> {} B",
+         which is exactly the block index's own {} -> {} B",
         live as i64 - inline_block as i64,
         size_of::<MirrorInlineBlockIndexMap>(),
         size_of::<BlockIndexMap>()
     );
     assert_eq!(
         live, boxed,
-        "re-adding a boxed single-page arm reads as {boxed} B against the shipped {live} B. \
+        "re-adding a boxed single-block arm reads as {boxed} B against the shipped {live} B. \
          Measured, the two lay out identically -- the third arm's tag rides the same niche -- and if \
          they have separated then boxing has started to cost or save width on its own and this row \
          is no longer describing why the two were decided on the heap instead"
@@ -1858,7 +1877,7 @@ fn what_each_declined_shape_of_the_bucket_node_would_cost() {
         size_of::<BlockIndex>()
     );
     println!(
-        "  the page entry is {} B and its derived chunk FLOOR is \
+        "  the block entry is {} B and its derived chunk FLOOR is \
          {ALLOCATOR_CHUNK_FOR_A_BLOCK_ENTRY} B; what a chunk holding one actually costs is READ from \
          the allocator in `inline_arm_trade.rs`, over the real bucket population, rather than \
          assumed here -- a carried chunk figure is how a published byte table in this campaign got \
@@ -1893,6 +1912,23 @@ fn wire_fixture(ttl_ms: Option<u64>) -> BucketNode {
 
 /// THE STORED SPELLING OF A BUCKET NODE DID NOT MOVE.
 ///
+/// # THE GOLDEN BELOW WAS RE-CAPTURED FOR THE WRITER FLIP, AND THAT IS NOT THIS TEST'S SUBJECT
+///
+/// The bytes held here said `page_index` where the node now writes `block_index`. That key moved
+/// under the page-to-block writer flip -- a separate, STAMPED change -- and this golden was left
+/// behind by it, so the module read FAILED on main while the advisory lib step reported nothing.
+/// Two tests in this file carried it, six literals between them.
+///
+/// The claim this test makes is about the TTL COUNTDOWN, which is the field its own change
+/// touched, and that claim is untouched: the countdown is still written identically whether it
+/// is held biased in memory or not. A key renamed deliberately elsewhere, with a stamp, is not
+/// a counter-example to it -- so the golden is corrected rather than the subject rewritten.
+///
+/// WHAT THIS SAYS ABOUT THE GUARD. A byte golden is only as current as the last writer that
+/// moved, and nothing here ties the two together: neither of these test names is pinned in CI,
+/// and the suite that would have run them carries `continue-on-error`. So a writer flip can
+/// leave a golden stale and no gate says so. The fix for that is a pinned name, not a comment.
+///
 /// This is the constraint the whole subject runs into, and it is why the accounting above ends
 /// where it does: `BucketNode` is written into the shard index, so its field names ARE a stored
 /// format and a resident-layout change that alters one of them is not a resident-layout change.
@@ -1911,14 +1947,14 @@ fn wire_fixture(ttl_ms: Option<u64>) -> BucketNode {
 #[test]
 fn the_stored_spelling_of_a_bucket_node_did_not_move() {
     // --- NEW WRITE: the exact bytes. ---
-    // `wire_fixture` HOLDS NO PAGES, so there is no object to name in any arm of this module.
+    // `wire_fixture` HOLDS NO BLOCKS, so there is no object to name in any arm of this module.
     let with_ttl =
         serde_json::to_string(&crate::engine::state::NodeNamedBy(&wire_fixture(Some(5_000)), &[])).expect("a node serializes");
     assert_eq!(
         "{\"routing_slot\":7,\"layout\":\"SingleBlockObject\",\"dirty\":false,\"deleted\":false,\
          \"meta_loaded\":true,\"loading\":false,\"in_memory\":true,\"ttl_ms\":5000,\
          \"dirty_generation\":3,\"object_index\":[42],\
-         \"deleted_object_index\":[],\"page_index\":{}}",
+         \"deleted_object_index\":[],\"block_index\":{}}",
         with_ttl,
         "the stored spelling of a bucket node moved"
     );
@@ -2074,31 +2110,32 @@ fn the_countdown_reaches_both_reports_and_an_empty_expiry_table_clears_it() {
 
     // --- NOTHING EXPIRES. Every bucket must report ABSENT, not a countdown of zero. ---
     {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        assert!(
-            !shard.bucket_index.bucket_map.is_empty(),
-            "denominator: no buckets, so every assertion below is vacuous"
-        );
-        for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
-            assert_eq!(
-                None,
-                bucket.ttl_ms.ms(),
-                "bucket {routing_bucket} holds nothing that expires and reports a countdown of \
-                 {:?}; a countdown of zero here means every bucket in the store is due",
-                bucket.ttl_ms.ms()
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
+            assert!(
+                !shard.bucket_index.bucket_map.is_empty(),
+                "denominator: no buckets, so every assertion below is vacuous"
             );
-            assert!(!bucket.ttl_ms.is_some(), "bucket {routing_bucket} reports a countdown it does not have");
-        }
-        let report = crate::engine::bucket_store::runtime_report(shard);
-        assert_eq!(
-            0, report.ttl_bucket_count,
-            "no key has an expiry, so no bucket should be counted as holding one"
-        );
-        assert!(
-            report.buckets.iter().all(|row| row.ttl_ms.is_none()),
-            "a published row carries a countdown no bucket holds"
-        );
+            for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
+                assert_eq!(
+                    None,
+                    bucket.ttl_ms.ms(),
+                    "bucket {routing_bucket} holds nothing that expires and reports a countdown of \
+                     {:?}; a countdown of zero here means every bucket in the store is due",
+                    bucket.ttl_ms.ms()
+                );
+                assert!(!bucket.ttl_ms.is_some(), "bucket {routing_bucket} reports a countdown it does not have");
+            }
+            let report = crate::engine::bucket_store::runtime_report(shard);
+            assert_eq!(
+                0, report.ttl_bucket_count,
+                "no key has an expiry, so no bucket should be counted as holding one"
+            );
+            assert!(
+                report.buckets.iter().all(|row| row.ttl_ms.is_none()),
+                "a published row carries a countdown no bucket holds"
+            );
+        })
     }
 
     // --- ONE KEY IS ARMED. The VALUE has to arrive, not just the flag. ---
@@ -2113,26 +2150,27 @@ fn the_countdown_reaches_both_reports_and_an_empty_expiry_table_clears_it() {
     assert!(response.status.ok, "arming must ack: {:?}", response.status);
 
     {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let report = crate::engine::bucket_store::runtime_report(shard);
-        assert_eq!(1, report.ttl_bucket_count, "exactly one bucket now holds an expiry");
-        let armed: Vec<u64> = report.buckets.iter().filter_map(|row| row.ttl_ms).collect();
-        assert_eq!(
-            1,
-            armed.len(),
-            "exactly one published row must carry the countdown; {} did",
-            armed.len()
-        );
-        // The BOUNDS are what make this a test of the value rather than of its presence: zero is
-        // what a cleared countdown looks like, and ARMED_MS + 1 is what the stored bias looks
-        // like if it ever escapes the accessor.
-        assert!(
-            armed[0] > 0 && armed[0] <= ARMED_MS,
-            "the published countdown is {}; it must be a real number of milliseconds, neither \
-             zero nor the biased value the node holds internally",
-            armed[0]
-        );
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
+            let report = crate::engine::bucket_store::runtime_report(shard);
+            assert_eq!(1, report.ttl_bucket_count, "exactly one bucket now holds an expiry");
+            let armed: Vec<u64> = report.buckets.iter().filter_map(|row| row.ttl_ms).collect();
+            assert_eq!(
+                1,
+                armed.len(),
+                "exactly one published row must carry the countdown; {} did",
+                armed.len()
+            );
+            // The BOUNDS are what make this a test of the value rather than of its presence: zero is
+            // what a cleared countdown looks like, and ARMED_MS + 1 is what the stored bias looks
+            // like if it ever escapes the accessor.
+            assert!(
+                armed[0] > 0 && armed[0] <= ARMED_MS,
+                "the published countdown is {}; it must be a real number of milliseconds, neither \
+                 zero nor the biased value the node holds internally",
+                armed[0]
+            );
+        })
     }
 
     let physical = engine.storage_physical_index_report(1);
@@ -2237,94 +2275,95 @@ fn what_the_bucket_node_costs_at_two_large_corpus_sizes() {
         let engine = budget_engine(dir.path());
         budget_seed(&engine, strings_n, series_keys, series_points);
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let counts = count_items(shard);
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
+            let counts = count_items(shard);
 
-        assert_eq!(
-            strings_n + series_keys * series_points,
-            counts.records,
-            "denominator: the shard must hold every record seeded"
-        );
-        assert!(
-            counts.bucket_nodes > 0,
-            "denominator: no routing buckets, so every figure below divides by nothing"
-        );
-
-        let width = size_of::<BucketNode>();
-        let accounted = width * counts.bucket_nodes;
-        // The width this structure carried before the tombstone index stopped spending a
-        // sixteen-byte enum on a case it is in 2.32% of the time. A literal, because the shape it
-        // names no longer exists to be measured; `what_each_declined_shape_of_the_bucket_node_
-        // would_cost` holds a mirror of it to 200, and a mirror of the shape before that to 208,
-        // so neither literal can drift away from what it claims.
-        const WIDTH_BEFORE: usize = 200;
-        let before = WIDTH_BEFORE * counts.bucket_nodes;
-
-        let dirty_buckets = shard
-            .bucket_index
-            .bucket_map
-            .values()
-            .filter(|bucket| bucket.dirty())
-            .count();
-
-        println!("\n=== {label} ===");
-        println!(
-            "  records={} buckets={} page entries={}",
-            counts.records, counts.bucket_nodes, counts.block_index_entries
-        );
-        println!(
-            "  BucketNode: {width} B x {} = {accounted} B ({:.2} MiB), {:.2} B/record",
-            counts.bucket_nodes,
-            accounted as f64 / (1024.0 * 1024.0),
-            accounted as f64 / counts.records as f64
-        );
-        println!(
-            "  before this change: {WIDTH_BEFORE} B x {} = {before} B ({:.2} MiB), {:.2} B/record \
-             -- and 208 B x that before #1958",
-            counts.bucket_nodes,
-            before as f64 / (1024.0 * 1024.0),
-            before as f64 / counts.records as f64
-        );
-        println!(
-            "  SAVED: {} B ({:.2} MiB), {:.2} B/record, {:.1}% of the structure",
-            before - accounted,
-            (before - accounted) as f64 / (1024.0 * 1024.0),
-            (before - accounted) as f64 / counts.records as f64,
-            100.0 * (before - accounted) as f64 / before as f64
-        );
-        println!(
-            "  dirty buckets: {dirty_buckets} of {} ({:.1}%)",
-            counts.bucket_nodes,
-            100.0 * dirty_buckets as f64 / counts.bucket_nodes as f64
-        );
-
-        #[cfg(feature = "alloc-probe")]
-        {
-            let measured = clone_alloc_bytes(&shard.bucket_index.bucket_map);
-            let residual = measured as i64 - accounted as i64;
-            println!(
-                "  the map that holds them, charged by the allocator: {measured} B ({:.2} MiB)",
-                measured as f64 / (1024.0 * 1024.0)
-            );
-            println!(
-                "  RESIDUAL outside the node widths: {residual} B, {:.2} B/bucket -- key arrays, \
-                 node headers, unfilled slots and what each node owns on the heap",
-                residual as f64 / counts.bucket_nodes as f64
+            assert_eq!(
+                strings_n + series_keys * series_points,
+                counts.records,
+                "denominator: the shard must hold every record seeded"
             );
             assert!(
-                residual > 0,
-                "the allocator charged {measured} B for a map of {} nodes whose widths add up to \
-                 {accounted} B; a residual at or below zero means the two instruments are not \
-                 independent and the subtraction is an identity",
-                counts.bucket_nodes
+                counts.bucket_nodes > 0,
+                "denominator: no routing buckets, so every figure below divides by nothing"
             );
-        }
 
-        per_record.push((
-            counts.records,
-            accounted as f64 / counts.records as f64,
-        ));
+            let width = size_of::<BucketNode>();
+            let accounted = width * counts.bucket_nodes;
+            // The width this structure carried before the tombstone index stopped spending a
+            // sixteen-byte enum on a case it is in 2.32% of the time. A literal, because the shape it
+            // names no longer exists to be measured; `what_each_declined_shape_of_the_bucket_node_
+            // would_cost` holds a mirror of it to 200, and a mirror of the shape before that to 208,
+            // so neither literal can drift away from what it claims.
+            const WIDTH_BEFORE: usize = 200;
+            let before = WIDTH_BEFORE * counts.bucket_nodes;
+
+            let dirty_buckets = shard
+                .bucket_index
+                .bucket_map
+                .values()
+                .filter(|bucket| bucket.dirty())
+                .count();
+
+            println!("\n=== {label} ===");
+            println!(
+                "  records={} buckets={} block entries={}",
+                counts.records, counts.bucket_nodes, counts.block_index_entries
+            );
+            println!(
+                "  BucketNode: {width} B x {} = {accounted} B ({:.2} MiB), {:.2} B/record",
+                counts.bucket_nodes,
+                accounted as f64 / (1024.0 * 1024.0),
+                accounted as f64 / counts.records as f64
+            );
+            println!(
+                "  before this change: {WIDTH_BEFORE} B x {} = {before} B ({:.2} MiB), {:.2} B/record \
+                 -- and 208 B x that before #1958",
+                counts.bucket_nodes,
+                before as f64 / (1024.0 * 1024.0),
+                before as f64 / counts.records as f64
+            );
+            println!(
+                "  SAVED: {} B ({:.2} MiB), {:.2} B/record, {:.1}% of the structure",
+                before - accounted,
+                (before - accounted) as f64 / (1024.0 * 1024.0),
+                (before - accounted) as f64 / counts.records as f64,
+                100.0 * (before - accounted) as f64 / before as f64
+            );
+            println!(
+                "  dirty buckets: {dirty_buckets} of {} ({:.1}%)",
+                counts.bucket_nodes,
+                100.0 * dirty_buckets as f64 / counts.bucket_nodes as f64
+            );
+
+            #[cfg(feature = "alloc-probe")]
+            {
+                let measured = clone_alloc_bytes(&shard.bucket_index.bucket_map);
+                let residual = measured as i64 - accounted as i64;
+                println!(
+                    "  the map that holds them, charged by the allocator: {measured} B ({:.2} MiB)",
+                    measured as f64 / (1024.0 * 1024.0)
+                );
+                println!(
+                    "  RESIDUAL outside the node widths: {residual} B, {:.2} B/bucket -- key arrays, \
+                     node headers, unfilled slots and what each node owns on the heap",
+                    residual as f64 / counts.bucket_nodes as f64
+                );
+                assert!(
+                    residual > 0,
+                    "the allocator charged {measured} B for a map of {} nodes whose widths add up to \
+                     {accounted} B; a residual at or below zero means the two instruments are not \
+                     independent and the subtraction is an identity",
+                    counts.bucket_nodes
+                );
+            }
+
+            per_record.push((
+                counts.records,
+                accounted as f64 / counts.records as f64,
+            ));
+        })
     }
 
     assert_eq!(2, path_lengths.len(), "both arms must have run");
@@ -2444,9 +2483,9 @@ fn occupancy_of(shard: &crate::engine::state::ShardState) -> (Occupancy, Occupan
 /// rest of this module uses.
 ///
 /// The shapes matter to the question, because they reach the object index differently. A string
-/// and a feature series are one object each: one key, no component, one id. A hash, a set, a
+/// and a feature series are one object each: one key, no element name, one id. A hash, a set, a
 /// zset and a list are one object PER MEMBER, because the object id is hashed over
-/// `shard:kind:key:component` and the member name is the component -- while the ROUTING bucket is
+/// `shard:kind:key:element_name` and the member name is the element name -- while the ROUTING bucket is
 /// hashed over the key alone. So a single hash with eight fields files eight distinct object ids
 /// into one bucket, and a seed without them cannot produce the multi-object case on purpose.
 ///
@@ -2475,7 +2514,7 @@ fn objside_seed(engine: &TemporalEngine, scale: usize, collections: bool) {
         assert!(response.status.ok, "string seed must ack: {:?}", response.status);
     }
 
-    // Hashes: eight fields per key, so eight component object ids on one routing key.
+    // Hashes: eight fields per key, so eight element name object ids on one routing key.
     let commands = (0..if collections { scale } else { 0 })
         .flat_map(|i| {
             (0..8).map(move |f| Command::HashSet {
@@ -2568,9 +2607,9 @@ fn objside_seed(engine: &TemporalEngine, scale: usize, collections: bool) {
 /// opposite representations.
 ///
 /// TWO MIXES, because the answer is not a property of the engine alone. A string or a feature
-/// series is ONE object: one key, no component, one id, one bucket. A hash, a set, a sorted set
+/// series is ONE object: one key, no element name, one id, one bucket. A hash, a set, a sorted set
 /// or a list is one object PER MEMBER, because the object id is hashed over
-/// `shard:kind:key:component` while the ROUTING bucket is hashed over the key alone -- so a hash
+/// `shard:kind:key:element_name` while the ROUTING bucket is hashed over the key alone -- so a hash
 /// with eight fields files eight distinct ids into the one bucket its key routes to. A store of
 /// strings and series therefore has NO multi-object buckets at all, and a store with collections
 /// in it has as many objects in a bucket as that key has members. Reporting one mix and calling
@@ -2600,73 +2639,74 @@ fn how_many_objects_a_bucket_holds_at_two_corpus_sizes_and_two_shape_mixes() {
             let engine = budget_engine(dir.path());
             objside_seed(&engine, scale, collections);
 
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
-            let (live, tombstones) = occupancy_of(shard);
-            let counts = count_items(shard);
+            engine.shards.with_state(1, |state| {
+                let shard = state.expect("shard is loaded");
+                let (live, tombstones) = occupancy_of(shard);
+                let counts = count_items(shard);
 
-            assert!(
-                live.total_buckets > 0,
-                "denominator: no routing buckets, so every share below divides by nothing"
-            );
-            assert!(
-                live.total_objects > 0,
-                "denominator: the shard holds no objects, so the histogram is a row of zeroes"
-            );
-
-            println!("\n=== {mix}, {size}: objects per bucket ===");
-            println!("  buckets={} records={}", live.total_buckets, counts.records);
-            live.report("object_index (live)");
-            tombstones.report("deleted_object_index (tombstones)");
-
-            let multi = live.at_least(2);
-            // The single case has to be reached in BOTH mixes, or the histogram is a constant.
-            assert!(
-                live.buckets[1] > 0,
-                "{mix}: no bucket holds exactly one object; the inline arm was never built"
-            );
-            if collections {
                 assert!(
-                    multi > 0,
-                    "{mix}: the fixture produced {} buckets and not one of them holds two \
-                     objects; a histogram from a fixture that cannot reach the multi-object case \
-                     cannot tell a correct representation from a constant",
-                    live.total_buckets
+                    live.total_buckets > 0,
+                    "denominator: no routing buckets, so every share below divides by nothing"
                 );
                 assert!(
-                    live.max >= 2,
-                    "{mix}: the widest bucket holds {} object(s); the multi-entry arm was never \
-                     constructed",
-                    live.max
+                    live.total_objects > 0,
+                    "denominator: the shard holds no objects, so the histogram is a row of zeroes"
                 );
-            } else {
-                // The CONTROL on the claim that the mix is what decides this. If a store of
-                // strings and series also produced multi-object buckets, the explanation above
-                // would be wrong and the two mixes would not be measuring different things.
-                assert_eq!(
-                    0, multi,
-                    "{mix}: {multi} buckets hold two or more objects, but a string and a series \
-                     are one object each -- either routing is colliding keys into one bucket or \
-                     the explanation this module gives for the multi-object case is wrong"
-                );
-            }
 
-            let single_share = 100.0 * live.buckets[1] as f64 / live.total_buckets as f64;
-            let multi_share = 100.0 * multi as f64 / live.total_buckets as f64;
-            let carrying = tombstones.total_buckets - tombstones.buckets[0];
-            let tombstone_share = 100.0 * carrying as f64 / tombstones.total_buckets as f64;
-            println!(
-                "  SHARES: exactly one {single_share:.2}%, two or more {multi_share:.2}%, \
-                 buckets carrying any tombstone {tombstone_share:.2}%"
-            );
-            summary.push((
-                mix,
-                counts.records,
-                live.mean(),
-                single_share,
-                multi_share,
-                tombstone_share,
-            ));
+                println!("\n=== {mix}, {size}: objects per bucket ===");
+                println!("  buckets={} records={}", live.total_buckets, counts.records);
+                live.report("object_index (live)");
+                tombstones.report("deleted_object_index (tombstones)");
+
+                let multi = live.at_least(2);
+                // The single case has to be reached in BOTH mixes, or the histogram is a constant.
+                assert!(
+                    live.buckets[1] > 0,
+                    "{mix}: no bucket holds exactly one object; the inline arm was never built"
+                );
+                if collections {
+                    assert!(
+                        multi > 0,
+                        "{mix}: the fixture produced {} buckets and not one of them holds two \
+                         objects; a histogram from a fixture that cannot reach the multi-object case \
+                         cannot tell a correct representation from a constant",
+                        live.total_buckets
+                    );
+                    assert!(
+                        live.max >= 2,
+                        "{mix}: the widest bucket holds {} object(s); the multi-entry arm was never \
+                         constructed",
+                        live.max
+                    );
+                } else {
+                    // The CONTROL on the claim that the mix is what decides this. If a store of
+                    // strings and series also produced multi-object buckets, the explanation above
+                    // would be wrong and the two mixes would not be measuring different things.
+                    assert_eq!(
+                        0, multi,
+                        "{mix}: {multi} buckets hold two or more objects, but a string and a series \
+                         are one object each -- either routing is colliding keys into one bucket or \
+                         the explanation this module gives for the multi-object case is wrong"
+                    );
+                }
+
+                let single_share = 100.0 * live.buckets[1] as f64 / live.total_buckets as f64;
+                let multi_share = 100.0 * multi as f64 / live.total_buckets as f64;
+                let carrying = tombstones.total_buckets - tombstones.buckets[0];
+                let tombstone_share = 100.0 * carrying as f64 / tombstones.total_buckets as f64;
+                println!(
+                    "  SHARES: exactly one {single_share:.2}%, two or more {multi_share:.2}%, \
+                     buckets carrying any tombstone {tombstone_share:.2}%"
+                );
+                summary.push((
+                    mix,
+                    counts.records,
+                    live.mean(),
+                    single_share,
+                    multi_share,
+                    tombstone_share,
+                ));
+            })
         }
     }
 
@@ -2915,26 +2955,27 @@ fn what_the_object_side_of_the_bucket_node_costs() {
         objside_seed(&engine, scale, true);
 
         let (live_rows, tombstone_rows, block_indexes, block_arms) = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
-            let (live, dead) = object_id_rows(shard);
-            // THE NEXT TERM, carried out of the same shard so it is the same distribution.
-            let blocks: Vec<BlockIndexMap> = shard
-                .bucket_index
-                .bucket_map
-                .values()
-                .map(|bucket| bucket.block_index.clone())
-                .collect();
-            let mut arms = [0usize; 3];
-            for bucket in shard.bucket_index.bucket_map.values() {
-                let at = match bucket.block_index.len() {
-                    0 => 0,
-                    1 => 1,
-                    _ => 2,
-                };
-                arms[at] += 1;
-            }
-            (live, dead, blocks, arms)
+            engine.shards.with_state(1, |state| {
+                let shard = state.expect("shard is loaded");
+                let (live, dead) = object_id_rows(shard);
+                // THE NEXT TERM, carried out of the same shard so it is the same distribution.
+                let blocks: Vec<BlockIndexMap> = shard
+                    .bucket_index
+                    .bucket_map
+                    .values()
+                    .map(|bucket| bucket.block_index.clone())
+                    .collect();
+                let mut arms = [0usize; 3];
+                for bucket in shard.bucket_index.bucket_map.values() {
+                    let at = match bucket.block_index.len() {
+                        0 => 0,
+                        1 => 1,
+                        _ => 2,
+                    };
+                    arms[at] += 1;
+                }
+                (live, dead, blocks, arms)
+            })
         };
         let buckets = live_rows.len();
         assert!(buckets > 0, "denominator: no buckets, so every per-bucket figure is nothing");
@@ -3088,14 +3129,14 @@ fn what_the_object_side_of_the_bucket_node_costs() {
              recorded here is stale"
         );
 
-        // --- THE PAGE INDEX, PRICED RATHER THAN NAMED -- AND IT IS NO LONGER THE DOMINANT TERM. ---
+        // --- THE BLOCK INDEX, PRICED RATHER THAN NAMED -- AND IT IS NO LONGER THE DOMINANT TERM. ---
         //
-        // This note used to read "the page index is 104 of the node's 176 -- 56.5%" and name it as
-        // the next thing to change. It WAS changed: the single page is behind a pointer now, the page
+        // This note used to read "the block index is 104 of the node's 176 -- 56.5%" and name it as
+        // the next thing to change. It WAS changed: the single block is behind a pointer now, the block
         // index is a 24-byte list header, and it is now a quarter of the node rather than over
         // half. What the note got right is the question it posed -- whether an inline arm earns its
         // width -- and what it could not see is that the answer depends on the ROUTING RANGE, which
-        // decides how many buckets hold exactly one page. `inline_arm_trade.rs` is that
+        // decides how many buckets hold exactly one block. `inline_arm_trade.rs` is that
         // measurement. The census and the allocator reading below are still the right place for the
         // NEXT change to start, and they are measured here rather than assumed.
         let block_charge = clone_alloc_bytes(&block_indexes);
@@ -3105,18 +3146,18 @@ fn what_the_object_side_of_the_bucket_node_costs() {
         assert_eq!(
             buckets,
             block_arms.iter().sum::<usize>(),
-            "the page arm census counted {} buckets against {buckets}",
+            "the block arm census counted {} buckets against {buckets}",
             block_arms.iter().sum::<usize>()
         );
         println!(
-            "  NEXT TERM -- the page index: {} B of field x {buckets} = {block_spine} B, plus \
+            "  NEXT TERM -- the block index: {} B of field x {buckets} = {block_spine} B, plus \
              {block_heap} B on the heap ({:.2} B/bucket), {:.1}% of the node's width",
             size_of::<BlockIndexMap>(),
             block_heap as f64 / buckets as f64,
             100.0 * size_of::<BlockIndexMap>() as f64 / size_of::<BucketNode>() as f64
         );
         println!(
-            "    its arms: {} buckets hold no page, {} hold exactly one (inline), {block_multi} \
+            "    its arms: {} buckets hold no block, {} hold exactly one (inline), {block_multi} \
              hold several (a map) -- {:.2}% on the map arm",
             block_arms[0],
             block_arms[1],
@@ -3159,7 +3200,7 @@ fn what_the_object_side_of_the_bucket_node_costs() {
 /// THE READ PATH, PRICED. A representation that makes the common lookup slower to make the
 /// structure smaller is declined here, with the number that declines it.
 ///
-/// `contains` is the read this structure exists for: the object fold asks it once per page, and
+/// `contains` is the read this structure exists for: the object fold asks it once per block, and
 /// the delete path asks it once per key. The sweep below asks it over the WHOLE measured
 /// distribution rather than over one object, because a microbench on a single index measures the
 /// wrong regime -- a bucket holding one id and a bucket holding eight take different paths and
@@ -3176,9 +3217,10 @@ fn the_read_path_of_each_object_index_shape_is_priced() {
     objside_seed(&engine, 2_000, true);
 
     let live_rows = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        object_id_rows(shard).0
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
+            object_id_rows(shard).0
+        })
     };
     let buckets = live_rows.len();
     assert!(buckets > 0, "denominator: no buckets to sweep");
@@ -3297,7 +3339,7 @@ fn the_read_path_of_each_object_index_shape_is_priced() {
 //
 // An object index that LOSES an entry is silent data loss: the object is still in the store, the
 // bucket still routes to it, and nothing finds it -- `object_manager`'s fold stops reporting it
-// and the delete path stops retiring its pages. An index that KEEPS too much is merely fat. So
+// and the delete path stops retiring its blocks. An index that KEEPS too much is merely fat. So
 // every assertion below is the strong form: the FULL SET of entries, element by element, against
 // a control built with the container the arm used to be, in both the single and the multi case,
 // and with the transition driven in both directions -- a bucket that grows from one object to
@@ -3694,7 +3736,7 @@ fn the_stored_spelling_of_the_object_side_moved_in_exactly_the_live_object_list(
             "{\"routing_slot\":7,\"layout\":\"MultiObject\",\"dirty\":true,\"deleted\":false,\
              \"meta_loaded\":true,\"loading\":false,\"in_memory\":true,\"ttl_ms\":5000,\
              \"dirty_generation\":3,\"last_dump_sequence\":11,\"object_index\":[],\
-             \"deleted_object_index\":[],\"page_index\":{}}",
+             \"deleted_object_index\":[],\"block_index\":{}}",
         ),
         (
             "one object, no tombstone",
@@ -3703,7 +3745,7 @@ fn the_stored_spelling_of_the_object_side_moved_in_exactly_the_live_object_list(
             "{\"routing_slot\":7,\"layout\":\"MultiObject\",\"dirty\":true,\"deleted\":false,\
              \"meta_loaded\":true,\"loading\":false,\"in_memory\":true,\"ttl_ms\":5000,\
              \"dirty_generation\":3,\"last_dump_sequence\":11,\"object_index\":[42],\
-             \"deleted_object_index\":[],\"page_index\":{}}",
+             \"deleted_object_index\":[],\"block_index\":{}}",
         ),
         (
             "one object, one tombstone",
@@ -3712,7 +3754,7 @@ fn the_stored_spelling_of_the_object_side_moved_in_exactly_the_live_object_list(
             "{\"routing_slot\":7,\"layout\":\"MultiObject\",\"dirty\":true,\"deleted\":false,\
              \"meta_loaded\":true,\"loading\":false,\"in_memory\":true,\"ttl_ms\":5000,\
              \"dirty_generation\":3,\"last_dump_sequence\":11,\"object_index\":[42],\
-             \"deleted_object_index\":[42],\"page_index\":{}}",
+             \"deleted_object_index\":[42],\"block_index\":{}}",
         ),
         (
             "several objects and several tombstones, both ends of the id range",
@@ -3722,7 +3764,7 @@ fn the_stored_spelling_of_the_object_side_moved_in_exactly_the_live_object_list(
              \"meta_loaded\":true,\"loading\":false,\"in_memory\":true,\"ttl_ms\":5000,\
              \"dirty_generation\":3,\"last_dump_sequence\":11,\
              \"object_index\":[0,1,7,9,18446744073709551615],\
-             \"deleted_object_index\":[0,18446744073709551615],\"page_index\":{}}",
+             \"deleted_object_index\":[0,18446744073709551615],\"block_index\":{}}",
         ),
         (
             "several objects, no tombstone",
@@ -3731,7 +3773,7 @@ fn the_stored_spelling_of_the_object_side_moved_in_exactly_the_live_object_list(
             "{\"routing_slot\":7,\"layout\":\"MultiObject\",\"dirty\":true,\"deleted\":false,\
              \"meta_loaded\":true,\"loading\":false,\"in_memory\":true,\"ttl_ms\":5000,\
              \"dirty_generation\":3,\"last_dump_sequence\":11,\"object_index\":[100,200,300],\
-             \"deleted_object_index\":[],\"page_index\":{}}",
+             \"deleted_object_index\":[],\"block_index\":{}}",
         ),
     ];
 
@@ -3939,7 +3981,7 @@ fn the_stored_spelling_of_the_object_side_moved_in_exactly_the_live_object_list(
 
 /// A TOMBSTONE'S ELEMENT NAME IS ON THE WIRE, AND AN ORDINARY NODE STILL SPELLS WHAT IT DID.
 ///
-/// The element a removal is about moved OFF the page entry and onto the bucket, which makes it a
+/// The element a removal is about moved OFF the block entry and onto the bucket, which makes it a
 /// stored format in a new place. Two things have to hold and they pull in opposite directions, so
 /// both are driven here rather than one being inferred from the other:
 ///
@@ -4005,7 +4047,7 @@ fn a_bucket_nodes_tombstone_rows_survive_the_wire() {
             crate::engine::storage_bucket_internals::stored_model_kind("set"),
             "6d2d31"
         ),
-        "the reloaded node cannot answer which page this element's tombstone is on, which is the \
+        "the reloaded node cannot answer which block this element's tombstone is on, which is the \
          question a re-add asks to clear it"
     );
 }

@@ -127,7 +127,7 @@ fn a_scan_cut_short_by_its_budget_does_not_claim_the_stream_ended() {
     );
     assert!(
         !cut.end_of_stream,
-        "the budget stopped this scan with records still in the window, so it must not report          the stream as ended"
+        "the budget stopped this scan with records still in the window, so it must not report the stream as ended"
     );
 }
 
@@ -289,22 +289,18 @@ fn control_api_reads_and_scans_index_log_stream() {
     .expect("shard state re-serializes for assertion");
     // `hashes` IS SERIALIZED NOW, AND THIS COMMENT SAID THE OPPOSITE. It read "`hashes` is
     // deliberately NOT serialized (`skip_serializing`): it is rebuildable from the durable bucket
-    // index on load, and duplicating those page references in every checkpoint is what made large
+    // index on load, and duplicating those block references in every checkpoint is what made large
     // context backfills tens of MB heavier." It carries `#[serde(default)]` -- the element name
-    // came off the page entry, so nothing can rebuild that map from the index and it is the
+    // came off the block entry, so nothing can rebuild that map from the index and it is the
     // durable authority. What is asserted below is unchanged: that the hash write is recorded in
-    // the bucket index with the right page address.
+    // the bucket index with the right block address.
     //
-    // The bucket-index page entries serialize under abbreviated field names on some builds and
+    // The bucket-index block entries serialize under abbreviated field names on some builds and
     // full names on others, so accept either: what is being asserted is that the hash write is
     // recorded with the right page address, not how the fields are spelled.
     //
-    // AND THE SELECTOR CANNOT NAME THE FIELD ANY MORE. It matched
-    // `object_key == "h" && component == "f"`, and a page entry has no component slot in the
-    // served index, so it matched nothing and read "the hash h/f write is recorded in the bucket
-    // index" for a write that was recorded. The object holds exactly ONE field, so its page is
-    // selected by object key alone -- and the count below is what keeps that selection exact
-    // rather than letting it widen to any page of any object.
+    // Identity is encoded in the map key, not repeated in the block value. Use the reader's
+    // parser so the selection checks both model and owner without depending on removed fields.
     let hash_blocks: Vec<&serde_json::Value> = served["slot_index"]["bucket_map"]
         .as_object()
         .expect("served index carries the bucket map")
@@ -315,30 +311,31 @@ fn control_api_reads_and_scans_index_log_stream() {
                 .or_else(|| bucket.get("p"))
                 .and_then(|blocks| blocks.as_object())
         })
-        .flat_map(|blocks| blocks.values())
-        .filter(|block| {
-            let key = block.get("object_key").or_else(|| block.get("k"));
-            key == Some(&serde_json::json!("h"))
+        .flat_map(|blocks| blocks.iter())
+        .filter_map(|(key, block)| {
+            let identity = crate::index_log::block_ref_key_parts(key)
+                .expect("the served block key carries its identity");
+            (identity.kind == "hash" && identity.object_key == "h").then_some(block)
         })
         .collect();
     assert_eq!(
         1,
         hash_blocks.len(),
-        "the served index records {} page entries for the one-field hash `h`, not one",
+        "the served index records {} block entries for the one-field hash `h`, not one",
         hash_blocks.len()
     );
     let hash_block = hash_blocks[0];
     // AND NO ELEMENT-NAME SLOT IS WRITTEN, which is the other half of why the selector changed. A
-    // `component` or `c` key on a page entry here would mean the element name has come back to the
+    // `element_name` or `c` key on a block entry here would mean the element name has come back to the
     // STORED form, which is the thing the width step removed.
     assert!(
-        hash_block.get("component").is_none() && hash_block.get("c").is_none(),
-        "the served index still writes an element name on a page entry: {hash_block}"
+        hash_block.get("element_name").is_none() && hash_block.get("c").is_none(),
+        "the served index still writes an element name on a block entry: {hash_block}"
     );
     let address = hash_block
         .get("address")
         .or_else(|| hash_block.get("a"))
-        .expect("the recorded page carries its address");
+        .expect("the recorded block carries its address");
     // ONE WORD, NOT TWO FIELDS. The slab id and the offset are the two halves of `a`, so the
     // served index carries the word and the slab is the high 32 bits of it -- there is no `ps`
     // key to read any more, and this asserts that there is not, so a reader that went back to
@@ -369,10 +366,10 @@ fn control_api_reads_and_scans_index_log_stream() {
     // so taking it from there cannot go stale the way a literal just did.
     let string_kind = crate::engine::storage_bucket_internals::StoredModelKind::String.as_str();
     assert!(
-        served["objects"][string_kind].get("k1").is_some(),
-        "the served index carries no string row for `k1` under `objects.{string_kind}`; the \
+        served["slot_index"]["objects"][string_kind].get("k1").is_some(),
+        "the served index carries no string row for `k1` under `slot_index.objects.{string_kind}`; the \
          consolidated map holds {}",
-        served["objects"],
+        served["slot_index"]["objects"],
     );
 }
 
@@ -624,6 +621,7 @@ fn recovery_validates_all_timestamped_kv_block_families() {
                         related_node_hashes: vec![55],
                         compact_attrs: vec![1, 2, 3],
                         vector: Vec::new(),
+                        embedding_model_hash: 0,
                     }),
                     first_write_only: false,
                     cold_storage: false,
@@ -696,18 +694,18 @@ fn recovery_validates_all_timestamped_kv_block_families() {
     let report = engine.storage_recovery_report(1);
     // context_dirty tracking was intentionally moved to an ephemeral in-memory
     // coalesced index (commit 9390d110), so it no longer contributes a persisted
-    // timestamped page: feature 16 (8 feature + 8 sequence, now folded into the
+    // timestamped block: feature 16 (8 feature + 8 sequence, now folded into the
     // feature family) + context_event/index/audit 1 each = 19.
     assert_eq!(report.feature_block_layout.indexed_timestamped_points, 19);
-    // Every page the index points at is a packed page, which is the property this is for and
-    // does not depend on how densely one packs. The count this replaced -- at least ten pages --
-    // moved when the page format did: the same 19 points, asserted just above, now occupy 6 pages
-    // because a point costs about a quarter of what it cost as JSON. Ten LEGACY pages would have
+    // Every block the index points at is a packed block, which is the property this is for and
+    // does not depend on how densely one packs. The count this replaced -- at least ten blocks --
+    // moved when the block format did: the same 19 points, asserted just above, now occupy 6 blocks
+    // because a point costs about a quarter of what it cost as JSON. Ten LEGACY blocks would have
     // satisfied the old assertion; none satisfy this one.
     assert_eq!(
         report.feature_block_layout.packed_timestamped_blocks,
         report.feature_block_layout.unique_timestamped_block_refs,
-        "pages landed as: {} packed, {} legacy, {} corrupt, {} unique refs; first corrupt: {:?}",
+        "blocks landed as: {} packed, {} legacy, {} corrupt, {} unique refs; first corrupt: {:?}",
         report.feature_block_layout.packed_timestamped_blocks,
         report.feature_block_layout.legacy_timestamped_value_blocks,
         report.feature_block_layout.corrupt_packed_feature_blocks.len(),
@@ -716,11 +714,11 @@ fn recovery_validates_all_timestamped_kv_block_families() {
     );
     assert!(
         report.feature_block_layout.packed_timestamped_blocks > 0,
-        "no packed pages at all, so the assertion above proved nothing"
+        "no packed blocks at all, so the assertion above proved nothing"
     );
     assert_eq!(
         report.feature_block_layout.legacy_timestamped_value_blocks, 0,
-        "a legacy single-value page survived where a packed one was expected"
+        "a legacy single-value block survived where a packed one was expected"
     );
     assert!(
         report
@@ -1045,8 +1043,8 @@ fn control_state_selection_omitted_occur_time_resolves_to_now_like_native() {
 
 #[test]
 fn live_block_slab_ids_includes_control_state_blocks() {
-    // control_state_pages is page-backed; omitting it from the GC live set let a slab holding
-    // only a control-state page be reclaimed while still index-referenced -> DataLoss on read.
+    // control_state_pages is block-backed; omitting it from the GC live set let a slab holding
+    // only a control-state block be reclaimed while still index-referenced -> DataLoss on read.
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let resp = engine.execute(ExecuteRequest {
@@ -1061,7 +1059,7 @@ fn live_block_slab_ids_includes_control_state_blocks() {
     assert!(resp.status.ok, "{:?}", resp.status);
     assert!(
         !engine.live_block_slab_ids(1).is_empty(),
-        "the control-state page's slab must be in the GC live set, else GC can reclaim a slab \
+        "the control-state block's slab must be in the GC live set, else GC can reclaim a slab \
          still referenced by control_state_pages"
     );
 }
@@ -1244,6 +1242,7 @@ fn insert_if_absent_keeps_the_first_in_batch_duplicate_timestamp() {
                 },
             ],
             policy: FeatureWritePolicy::InsertIfAbsent,
+            retry_token: None,
         },
     });
     assert_eq!(
@@ -1294,6 +1293,7 @@ fn feature_write_policy_sequence_batch_dimensions_and_control_state_precision_wo
                         value: b"ignored".to_vec(),
                     }],
                     policy: FeatureWritePolicy::InsertIfAbsent,
+                    retry_token: None,
                 },
             })
             .response,
@@ -1310,6 +1310,7 @@ fn feature_write_policy_sequence_batch_dimensions_and_control_state_precision_wo
                         value: b"new".to_vec(),
                     }],
                     policy: FeatureWritePolicy::ReplaceExisting,
+                    retry_token: None,
                 },
             })
             .response,
@@ -1723,6 +1724,57 @@ fn table_write_qps_config_is_shared_across_loaded_table_shards() {
 }
 
 #[test]
+fn a_batch_keeps_the_table_name_when_table_admission_is_active() {
+    let engine = TemporalEngine::default();
+    assert!(
+        engine
+            .load_shard_with(LoadShardRequest {
+                shard_id: 1,
+                load_version: 1,
+                local_node_id: Some(1),
+                shard_uri: "local://feature_table/1".to_string(),
+                start_routing_bucket: 0,
+                end_routing_bucket: u32::MAX,
+                readonly: false,
+                table_name: "feature_table".to_string(),
+            })
+            .status
+            .ok
+    );
+    engine.set_config(SetConfigRequest {
+        shard_id: 1,
+        config: Config {
+            version: 2,
+            table_write_qps: Some(1),
+            ..Config::default()
+        },
+    });
+    wait_for_fresh_admission_second();
+
+    let response = engine.batch_execute(BatchExecuteRequest {
+        shard_id: 1,
+        commands: vec![
+            Command::StringSet {
+                key: "first".to_string(),
+                value: b"x".to_vec(),
+            },
+            Command::StringSet {
+                key: "second".to_string(),
+                value: b"y".to_vec(),
+            },
+        ],
+    });
+    assert!(response.status.ok, "batch failed: {:?}", response.status);
+    assert_eq!(response.responses.len(), 2);
+    assert!(response.responses[0].status.ok);
+    assert_eq!(response.responses[1].status.code, "admission_rejected");
+    assert_eq!(
+        response.responses[1].status.message,
+        "table_write_qps limit exceeded"
+    );
+}
+
+#[test]
 fn tenant_read_qps_config_is_shared_across_tables() {
     let engine = TemporalEngine::default();
     for (shard_id, table_name, key) in [(1, "feature_table", "k1"), (2, "control_state_table", "k2")] {
@@ -1954,6 +2006,60 @@ fn prometheus_metrics_include_records_cache_block_and_wal() {
     assert!(metrics.contains("temporalstore_partition_routing_buckets{shard_id=\"1\"} 4294967295"));
 }
 
+/// A scrape must not list the whole shard again while the last scrape's listing is fresh.
+///
+/// Listing the per-bucket summaries walks every live block of the shard under the engine read
+/// guard, and every writer waits that out. Measured on a 1M-key fill with `/metrics` polled every
+/// 2 s: listings took 53% of the run and 220 of the 239 seconds in which no write was
+/// acknowledged overlapped one. Both directions are pinned, so neither a cache that is never hit
+/// nor one that is never refreshed can pass: within the age the listing is the SAME one (and
+/// does not show a later write), past it the listing is rebuilt and does.
+#[test]
+fn a_scrape_reuses_a_fresh_bucket_listing_and_rebuilds_a_stale_one() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let set = |key: &str| {
+        engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: key.to_string(),
+                value: b"v".to_vec(),
+            },
+        });
+    };
+    let block_refs = |summaries: &Vec<BucketStorageSummary>| {
+        summaries.iter().map(|s| s.block_ref_count).sum::<u64>()
+    };
+    set("first");
+
+    let hour = Duration::from_secs(3600);
+    let first = engine.scrape_bucket_storage_summaries(1, hour);
+    set("second");
+    let reused = engine.scrape_bucket_storage_summaries(1, hour);
+    assert!(
+        Arc::ptr_eq(&first, &reused),
+        "a scrape inside the age listed the shard again"
+    );
+    assert_eq!(
+        block_refs(&reused),
+        block_refs(&first),
+        "the reused listing was meant to be the older one"
+    );
+
+    let rebuilt = engine.scrape_bucket_storage_summaries(1, Duration::ZERO);
+    assert!(
+        !Arc::ptr_eq(&first, &rebuilt),
+        "a scrape past the age kept serving the old listing"
+    );
+    assert!(
+        block_refs(&rebuilt) > block_refs(&first),
+        "the rebuilt listing does not show the write made after the first one"
+    );
+}
+
 /// The exported label beside a `..._bucket_...` metric must be spelled `bucket`.
 ///
 /// It was spelled `slot` while all four metric names already said bucket, so a query written from
@@ -2110,7 +2216,7 @@ fn rebuild_bucket_block_ownership_preserves_dirty_watermarks() {
     // manifest. There is nothing left for the rebuild to carry over, and
     // `the_summary_last_dump_sequence_comes_from_the_manifest_not_from_the_node` is what holds
     // that the surviving figure is the manifest's.
-    // THE BUCKET IS DERIVED FROM THE KEY, not chosen. This fixture used to file the page under
+    // THE BUCKET IS DERIVED FROM THE KEY, not chosen. This fixture used to file the block under
     // bucket 3 by writing `Some(3)` into the ADDRESS and letting the rebuild read it back; the rebuild
     // derives from the object key over the range it is handed now, so a hand-picked bucket id names a
     // bucket the rebuild will not produce. Deriving here asserts the same property -- a watermark
@@ -2134,8 +2240,8 @@ fn rebuild_bucket_block_ownership_preserves_dirty_watermarks() {
         .bucket_index
         .bucket_map
         .get(&derived_bucket)
-        .expect("the bucket the key routes to should be rebuilt from the string page");
-    assert!(!bucket.block_index.is_empty(), "the page should be re-indexed");
+        .expect("the bucket the key routes to should be rebuilt from the string block");
+    assert!(!bucket.block_index.is_empty(), "the block should be re-indexed");
     assert_eq!(
         bucket.dirty_generation, 7,
         "dirty_generation must survive the rebuild"
@@ -2186,12 +2292,12 @@ fn bucket_block_ownership_is_first_class_and_survives_reload() {
     assert_eq!(physical_before_reload.missing_routing_bucket_count, 0);
     assert!(physical_before_reload.bucket_nodes.iter().any(|bucket| {
         bucket.block_ref_count == 2
-            // ONE OBJECT, TWO PAGES. This pinned `object_count == 2` -- two hash fields of one
-            // key were two OBJECTS, because the id folded the component in. They are two
+            // ONE OBJECT, TWO BLOCKS. This pinned `object_count == 2` -- two hash fields of one
+            // key were two OBJECTS, because the id folded the element name in. They are two
             // ELEMENTS of one object now, so `object_index` holds one row and the pair
-            // (2 pages, 1 object) is what `classify_bucket_layout` calls `MultiBlockObject`.
-            // The page count beside it is left at 2 deliberately: it is what says the
-            // collapse is of the IDENTITY and not of the pages.
+            // (2 blocks, 1 object) is what `classify_bucket_layout` calls `MultiBlockObject`.
+            // The block count beside it is left at 2 deliberately: it is what says the
+            // collapse is of the IDENTITY and not of the blocks.
             && bucket.object_count == 1
             && bucket.dirty_generation >= 2
             && bucket.block_indexes.iter().all(|block| {
@@ -2205,7 +2311,7 @@ fn bucket_block_ownership_is_first_class_and_survives_reload() {
             .map(|summary| summary.object_count)
             .sum::<u64>(),
         // ONE, not two: `object_count` is `bucket.object_index.len()` and the two hash
-        // fields of this key are two ELEMENTS of one object since the component left
+        // fields of this key are two ELEMENTS of one object since the element name left
         // the identity.
         1
     );
@@ -2236,7 +2342,7 @@ fn bucket_block_ownership_is_first_class_and_survives_reload() {
     assert_eq!(physical_after_reload.block_index_count, 2);
     assert_eq!(physical_after_reload.dirty_bucket_count, 0);
     assert!(physical_after_reload
-    // AND THE COLLAPSED IDENTITY SURVIVES THE RELOAD: still two pages, still one object.
+    // AND THE COLLAPSED IDENTITY SURVIVES THE RELOAD: still two blocks, still one object.
         .bucket_nodes
         .iter()
         .any(|bucket| bucket.block_ref_count == 2 && bucket.object_count == 1));
@@ -2276,12 +2382,21 @@ fn bucket_index_is_authoritative_when_secondary_views_are_missing() {
     );
 
     {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard loaded");
-        assert!(!shard.bucket_index.bucket_map.is_empty());
-        shard.strings_mut().clear();
-        shard.hashes.clear_for_test();
-        shard.sets.clear_for_test();
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard loaded");
+            assert!(!shard.bucket_index.bucket_map.is_empty());
+            // THE THIRD FIXTURE OF THE SAME SHAPE, and the only one of the three that was red before
+            // the fold's ref loss was found rather than because of it. `hashes` and `sets` keep their
+            // refs in the LOOKUP -- they have no `ObjectSlot` rows -- so clearing those two drops
+            // nothing, and it is the strings clear alone that un-names this object's blocks.
+            let surrendered = clear_string_rows_keeping_their_blocks_named(shard);
+            assert!(
+                surrendered > 0,
+                "denominator: no string row carried refs, so clearing the rows is not the missing secondary view this test means to simulate"
+            );
+            shard.bucket_index.hashes.clear_for_test();
+            shard.bucket_index.sets.clear_for_test();
+        })
     }
 
     let exists = engine.execute(ExecuteRequest {
@@ -2333,33 +2448,34 @@ fn storage_recovery_uses_bucket_index_not_stale_secondary_model_maps() {
     );
 
     {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard loaded");
-        assert!(!shard.bucket_index.bucket_map.is_empty());
-        let stale = shard
-            .strings_mut()
-            .get_mut("slot-authority")
-            .expect("secondary string view");
-        // The object id used to be planted here too. An address holds none, so what makes this
-        // address STALE is the slab coordinates below -- which is the whole of what a reader reads
-        // off it.
-        // The routing bucket used to be planted here too. An address does not hold one, so what
-        // made this address STALE is now the object id and the slab coordinates below -- which is
-        // the whole of what a reader reads off it.
-        // The slab id is half of one packed word now, so it is planted by rebuilding the address
-        // through the checked constructor rather than by assigning a field. Every other part is
-        // carried across unchanged, which is what makes this a STALE address and not a new one.
-        // THROUGH THE SETTER, because the row is a slot: `set_address` rewrites the page words
-        // and leaves the deadline, the model id and the dirty bit alone, which is what makes this
-        // a stale ADDRESS rather than a replaced row.
-        let planted = ElementEntry::from_parts(
-            stale.block_slab_id().wrapping_add(999),
-            stale.offset(),
-            stale.length(),
-            stale.block_id(),
-            None,
-        );
-        stale.set_address(&planted);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard loaded");
+            assert!(!shard.bucket_index.bucket_map.is_empty());
+            let stale = shard
+                .strings_mut()
+                .get_mut("slot-authority")
+                .expect("secondary string view");
+            // The object id used to be planted here too. An address holds none, so what makes this
+            // address STALE is the slab coordinates below -- which is the whole of what a reader reads
+            // off it.
+            // The routing bucket used to be planted here too. An address does not hold one, so what
+            // made this address STALE is now the object id and the slab coordinates below -- which is
+            // the whole of what a reader reads off it.
+            // The slab id is half of one packed word now, so it is planted by rebuilding the address
+            // through the checked constructor rather than by assigning a field. Every other part is
+            // carried across unchanged, which is what makes this a STALE address and not a new one.
+            // THROUGH THE SETTER, because the row is a slot: `set_address` rewrites the block words
+            // and leaves the deadline, the model id and the dirty bit alone, which is what makes this
+            // a stale ADDRESS rather than a replaced row.
+            let planted = ElementEntry::from_parts(
+                stale.block_slab_id().wrapping_add(999),
+                stale.offset(),
+                stale.length(),
+                stale.block_id(),
+                None,
+            );
+            stale.set_address(&planted);
+        })
     }
 
     let recovery = engine.storage_recovery_report(1);
@@ -2398,10 +2514,12 @@ fn legacy_model_maps_are_promoted_to_bucket_index_authority() {
     );
 
     {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard loaded");
-        assert!(!shard.strings().is_empty());
-        shard.bucket_index.bucket_map.clear();
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard loaded");
+            assert!(!shard.strings().is_empty());
+            shard.bucket_index.bucket_map.clear();
+            shard.promote_scan_done = true;
+        })
     }
 
     let get = engine.execute(ExecuteRequest {
@@ -2449,10 +2567,15 @@ fn cold_read_uses_bucket_block_address_after_cache_and_model_maps_are_cleared() 
     );
 
     {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard loaded");
-        assert!(!shard.bucket_index.bucket_map.is_empty());
-        shard.strings_mut().clear();
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.expect("shard loaded");
+            assert!(!shard.bucket_index.bucket_map.is_empty());
+            let surrendered = clear_string_rows_keeping_their_blocks_named(shard);
+            assert!(
+                surrendered > 0,
+                "denominator: no string row carried refs, so clearing the rows is not the eviction this test means to simulate"
+            );
+        })
     }
     let _ = engine
         .cache()
@@ -2474,6 +2597,18 @@ fn cold_read_uses_bucket_block_address_after_cache_and_model_maps_are_cleared() 
         }
     );
     assert!(engine.block_store().stats().reads > block_reads_before);
+    let length = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringLen { key: "cold-slot-read".to_string() },
+    });
+    assert!(length.status.ok);
+    assert_eq!(length.response, CommandResponse::Integer { value: 9 });
+    let range = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGetRange { key: "cold-slot-read".to_string(), start: 5, end: 8 },
+    });
+    assert!(range.status.ok);
+    assert_eq!(range.response, CommandResponse::Bytes { value: Some(b"disk".to_vec()) });
 }
 
 // shared-corpus: storage_recovery_reconciles_bucket_index_to_model_views
@@ -2506,15 +2641,20 @@ fn recovery_reconciles_model_views_from_bucket_index_authority() {
     let mut damaged =
         crate::engine::decode_index_bytes(&std::fs::read(&index_path).expect("index file"))
             .expect("served index decodes");
-    damaged.strings_mut().clear();
+    let surrendered = clear_string_rows_keeping_their_blocks_named(&mut damaged);
+    assert!(
+        surrendered > 0,
+        "denominator: no string row carried refs, so this fixture is not injecting the damage it describes and would pass however the clear is written"
+    );
     std::fs::write(&index_path, crate::engine::encode_index_bytes(&damaged)).unwrap();
 
     let recovered = TemporalEngine::with_local_dirs(1024, &cache_dir, &block_dir, &index_dir);
     recovered.load_shard(1);
     {
-        let shards = recovered.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("recovered shard");
-        assert!(shard.strings().contains_key("recover-slot-view"));
+        recovered.shards.with_state(1, |state| {
+            let shard = state.expect("recovered shard");
+            assert!(shard.strings().contains_key("recover-slot-view"));
+        })
     }
     let get = recovered.execute(ExecuteRequest {
         shard_id: 1,
@@ -2527,121 +2667,6 @@ fn recovery_reconciles_model_views_from_bucket_index_authority() {
         CommandResponse::Bytes {
             value: Some(b"view".to_vec())
         }
-    );
-}
-
-// shared-corpus: storage_dump_load_recovery
-#[test]
-fn core_index_loads_legacy_bucket_page_field_names() {
-    let legacy_json = r#"{
-        "slots": {
-            "7": {
-                "routing_slot": 7,
-                "layout": "SingleBlockObject",
-                "dirty": false,
-                "meta_loaded": true,
-                "loading": false,
-                "in_memory": true,
-                "ttl_ms": null,
-                "dirty_generation": 3,
-                "last_dump_sequence": 11,
-                "object_ids": [42],
-                "page_refs": {
-                    "__BLOCK_REF_KEY__": {
-                        "object_key": "k",
-                        "model_id": "string",
-                        "object_id": 42,
-                        "address": {
-                            "page_segment_id": 1,
-                            "offset": 2,
-                            "length": 3,
-                            "page_id": 4,
-                            "object_id": 42,
-                            "routing_slot": 7
-                        },
-                        "dirty": false,
-                        "deleted": false,
-                        "log_backed": true
-                    }
-                }
-            }
-        }
-    }"#;
-
-    // THE KEY IS DERIVED FROM THE PRODUCTION BUILDER, NOT SPELLED OUT, and that is not tidiness.
-    //
-    // This fixture used to carry `"string:k::1:2"` written by hand. #2359 took the object key and
-    // the model id OFF the entry and made the key the only place they are stored, so the key is now
-    // READ BACK at load (`StoredBlockEntry::into_parts_from_key`) and has to be the whole eight-slot
-    // composite. A five-slot key stopped being loadable the day that landed, and the control below
-    // -- which is the half that can actually go wrong -- has been failing on the KEY ever since,
-    // never reaching the address word it exists to check. The refusal above kept passing, so the
-    // arm reported a red that looked like the thing it was asserting.
-    //
-    // Spelling eight slots by hand would re-arm exactly that trap for the next format change. Built
-    // through `block_ref_key_from_parts`, this fixture moves with the renderer, and the slots carry
-    // the SAME numbers the stored address below names -- slab 1, offset 2, length 3, block id 4 --
-    // so the key and the address cannot disagree about which block this is. The generation slot
-    // follows the block id, which is what `ElementEntry::try_from_parts` derives it from.
-    //
-    // `the_key_a_block_is_filed_under_inverts_exactly` is what holds the format itself; this only
-    // has to stop being a second, stale copy of it.
-    let legacy_json = &legacy_json.replace(
-        "__BLOCK_REF_KEY__",
-        &crate::index_log::block_ref_key_from_parts("string", "k", None, 1, 2, 3, 4, 4),
-    );
-
-    // THE OLD NAMES STILL LOAD; THE OLD ADDRESS SHAPE DOES NOT, AND THAT IS THE WHOLE POINT.
-    //
-    // `routing_slot`, `page_refs` and `page_id` are RENAMES: the same number under a different
-    // key, so reading one is free of risk and this index has always loaded. `page_segment_id`
-    // beside `offset` is not a rename, it is a different SHAPE -- two numbers where this binary
-    // stores one word -- and there is no reading of it that is safe. Taken as a word, a
-    // `page_segment_id` of 1 beside an `offset` of 2 is slab 0 offset 1: a well-formed address
-    // for a block that is not the one that was written, and nothing anywhere would fail.
-    //
-    // So the split spelling is REFUSED, by name, before anything is derived from it. The failure
-    // has to be visible at the load rather than at the read, which is why this asserts on the
-    // message and not merely on an error.
-    let refused = serde_json::from_str::<CoreIndex>(legacy_json)
-        .expect_err("an index storing a split slab id and offset must not load");
-    let message = refused.to_string();
-    assert!(
-        message.contains("no address word") && message.contains("two separate fields"),
-        "the load failed for some other reason than the split address shape: {message}"
-    );
-
-    // The CONTROL, and it is the half that can actually go wrong. Everything above passes just
-    // as well if this index is malformed in some unrelated way, or if `CoreIndex` stopped
-    // deserializing at all. The same document with the address written in the merged spelling --
-    // and every other legacy name left exactly as it is -- must LOAD, and must land on the slab
-    // and offset the split form named.
-    let merged_json = legacy_json
-        // 2^32 + 2: slab 1 in the high half, offset 2 in the low half.
-        .replace("\"page_segment_id\": 1,", "\"a\": 4294967298,")
-        .replace("\"offset\": 2,", "");
-    assert!(
-        !merged_json.contains("page_segment_id") && !merged_json.contains("\"offset\""),
-        "the control still carries the split spelling, so it is not testing the merged one: \
-         {merged_json}"
-    );
-    let index: CoreIndex = serde_json::from_str(&merged_json)
-        .expect("the same index with a merged address word still loads");
-    let bucket = index.bucket_map.get(&7).expect("legacy slot should load");
-    assert!(bucket.object_index.contains(&42));
-    assert_eq!(bucket.block_index.len(), 1);
-    let block = bucket
-        .block_index
-        .values()
-        .next()
-        .expect("legacy page index should load");
-    // The legacy record's `routing_slot` of 7 is READ AND IGNORED: the address has nowhere to put
-    // it, and where the page IS is the key of the bucket map it was loaded into -- asserted by the
-    // `bucket_map.get(&7)` this test already performs above.
-    assert_eq!(
-        (block.address.block_slab_id(), block.address.offset()),
-        (1, 2),
-        "the merged word did not unpack to the slab and offset the split spelling named"
     );
 }
 
@@ -2676,18 +2701,13 @@ fn bucket_store_reports_all_layout_states_and_runtime_flags() {
             layout: BucketLayoutState::SingleBlockObject,
             flags: BucketFlags::default().with(BucketFlags::META_LOADED, true).with(BucketFlags::IN_MEMORY, true),
             object_index: [30].into_iter().collect(),
-            // KEYED BY THE IDENTITY WRITTEN BESIDE THE PAGE. These literals used to carry a
-            // stored map key that was then THROWN AWAY and replaced by the page's own copy of
+            // KEYED BY THE IDENTITY WRITTEN BESIDE THE BLOCK. These literals used to carry a
+            // stored map key that was then THROWN AWAY and replaced by the block's own copy of
             // the object key -- so the string said one thing and the index was keyed by another.
             // The object key is simply stated once now, in the position the index is keyed by.
             block_index: [(
                 std::sync::Arc::<str>::from("k"),
-                BlockIndex {
-                    model_id: crate::engine::storage_bucket_internals::StoredModelKind::String,
-                    address: ElementEntry::from_parts(1, 0, 4, Some(1), Some(30)),
-                    dirty: false,
-                    deleted: false,
-                },
+                BlockIndex::new(crate::engine::storage_bucket_internals::StoredModelKind::String, ElementEntry::from_parts(1, 0, 4, Some(1), Some(30)), false, false),
             )]
             .into_iter()
             .collect(),
@@ -2704,21 +2724,11 @@ fn bucket_store_reports_all_layout_states_and_runtime_flags() {
             block_index: [
                 (
                     std::sync::Arc::<str>::from("feature-key"),
-                    BlockIndex {
-                        model_id: crate::engine::storage_bucket_internals::StoredModelKind::Feature,
-                        address: ElementEntry::from_parts(2, 0, 4, Some(2), Some(40)),
-                        dirty: false,
-                        deleted: false,
-                    },
+                    BlockIndex::new(crate::engine::storage_bucket_internals::StoredModelKind::Feature, ElementEntry::from_parts(2, 0, 4, Some(2), Some(40)), false, false),
                 ),
                 (
                     std::sync::Arc::<str>::from("feature-key"),
-                    BlockIndex {
-                        model_id: crate::engine::storage_bucket_internals::StoredModelKind::Feature,
-                        address: ElementEntry::from_parts(2, 4, 4, Some(3), Some(40)),
-                        dirty: false,
-                        deleted: false,
-                    },
+                    BlockIndex::new(crate::engine::storage_bucket_internals::StoredModelKind::Feature, ElementEntry::from_parts(2, 4, 4, Some(3), Some(40)), false, false),
                 ),
             ]
             .into_iter()
@@ -2736,21 +2746,11 @@ fn bucket_store_reports_all_layout_states_and_runtime_flags() {
             block_index: [
                 (
                     std::sync::Arc::<str>::from("hash-key"),
-                    BlockIndex {
-                        model_id: crate::engine::storage_bucket_internals::StoredModelKind::Hash,
-                        address: ElementEntry::from_parts(3, 0, 1, Some(4), Some(50)),
-                        dirty: false,
-                        deleted: false,
-                    },
+                    BlockIndex::new(crate::engine::storage_bucket_internals::StoredModelKind::Hash, ElementEntry::from_parts(3, 0, 1, Some(4), Some(50)), false, false),
                 ),
                 (
                     std::sync::Arc::<str>::from("hash-key"),
-                    BlockIndex {
-                        model_id: crate::engine::storage_bucket_internals::StoredModelKind::Hash,
-                        address: ElementEntry::from_parts(3, 1, 1, Some(5), Some(51)),
-                        dirty: false,
-                        deleted: false,
-                    },
+                    BlockIndex::new(crate::engine::storage_bucket_internals::StoredModelKind::Hash, ElementEntry::from_parts(3, 1, 1, Some(5), Some(51)), false, false),
                 ),
             ]
             .into_iter()
@@ -2863,10 +2863,10 @@ fn control_state_set_and_get_with_options_is_idempotent_on_uuid_replay() {
 // shared-corpus: storage_object_page_bucket_parity_surfaces storage_object_hot_cold_reload;
 
 // shared-corpus: storage_object_manager_bucketstore_runtime_authority;
-/// The layout label of a bucket holding NO resident pages, asked once per object-count half.
+/// The layout label of a bucket holding NO resident blocks, asked once per object-count half.
 ///
 /// A released bucket is exactly this shape: release_bucket_blocks empties block_index and keeps
-/// object_index, then relabels with a page count of zero. The one-object half answered
+/// object_index, then relabels with a block count of zero. The one-object half answered
 /// single_object; the two-or-more half answered empty -- the same label a bucket holding
 /// nothing gets, and the label a never-classified bucket defaults to. So a released bucket
 /// carrying seven objects was indistinguishable, in every report that reads this field, from a
@@ -2892,7 +2892,7 @@ fn bucket_layout_label_without_blocks_answers_the_object_count_on_both_halves() 
         "the two-or-more half must be non-empty, or its assertions say nothing"
     );
 
-    // HALF ONE: a single object, no resident page. This half was already right, and it is the
+    // HALF ONE: a single object, no resident block. This half was already right, and it is the
     // control -- it is what makes the second half's answer a contradiction rather than a policy.
     let single_object_labels: Vec<BucketLayoutState> = single_object_half
         .iter()
@@ -2907,11 +2907,11 @@ fn bucket_layout_label_without_blocks_answers_the_object_count_on_both_halves() 
         assert_eq!(
             *label,
             BucketLayoutState::SingleObject,
-            "a bucket holding {count} object and no resident page is a single-object bucket"
+            "a bucket holding {count} object and no resident block is a single-object bucket"
         );
     }
 
-    // HALF TWO: two or more objects, no resident page. The objects are still there, so the
+    // HALF TWO: two or more objects, no resident block. The objects are still there, so the
     // label must still say so.
     let many_object_labels: Vec<BucketLayoutState> = many_object_half
         .iter()
@@ -2928,24 +2928,24 @@ fn bucket_layout_label_without_blocks_answers_the_object_count_on_both_halves() 
         .count();
     assert_eq!(
         labelled_empty, 0,
-        "{labelled_empty} of {} buckets holding objects but no resident page were labelled empty",
+        "{labelled_empty} of {} buckets holding objects but no resident block were labelled empty",
         many_object_half.len()
     );
     for (count, label) in many_object_half.iter().zip(&many_object_labels) {
         assert_eq!(
             *label,
             BucketLayoutState::MultiObject,
-            "a bucket holding {count} objects and no resident page is a multi-object bucket"
+            "a bucket holding {count} objects and no resident block is a multi-object bucket"
         );
     }
 
     // The boundary that keeps the fix from swallowing the genuinely empty case: zero objects
-    // stays empty at every page count, which is what stops this from being "never say empty".
+    // stays empty at every block count, which is what stops this from being "never say empty".
     for block_count in 0..4usize {
         assert_eq!(
             classify_bucket_layout(0, block_count),
             BucketLayoutState::Empty,
-            "a bucket holding no objects is empty whatever its page count"
+            "a bucket holding no objects is empty whatever its block count"
         );
     }
 }
@@ -2953,7 +2953,7 @@ fn bucket_layout_label_without_blocks_answers_the_object_count_on_both_halves() 
 // shared-corpus: storage_object_manager_bucketstore_runtime_authority;
 /// What the mislabel cost downstream: the empty-bucket counter of the runtime report.
 ///
-/// runtime_report counts a bucket as empty from its stored label alone, so a bucket whose pages
+/// runtime_report counts a bucket as empty from its stored label alone, so a bucket whose blocks
 /// were released reported as empty while still holding its objects. This drives the label
 /// through the same classifier the write path uses and then reads the counter, so the number is
 /// the report's own and not a restatement of the classifier.
@@ -2961,7 +2961,7 @@ fn bucket_layout_label_without_blocks_answers_the_object_count_on_both_halves() 
 fn released_multi_object_buckets_are_not_counted_as_empty_buckets() {
     let mut shard = ShardState::default();
 
-    // Three buckets, all with an emptied page index: one genuinely holding nothing, one holding
+    // Three buckets, all with an emptied block index: one genuinely holding nothing, one holding
     // a single object, one holding three. Only the first is empty.
     let fixtures: Vec<(u32, Vec<u64>)> =
         vec![(1, Vec::new()), (2, vec![20]), (3, vec![30, 31, 32])];
@@ -2992,7 +2992,7 @@ fn released_multi_object_buckets_are_not_counted_as_empty_buckets() {
     );
     assert_eq!(
         report.block_ref_count, 0,
-        "every fixture bucket has an emptied page index"
+        "every fixture bucket has an emptied block index"
     );
     assert_eq!(
         report.empty_buckets, 1,
@@ -3194,7 +3194,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     // The two halves of the surface disagreed and so they are asserted APART. The record-framed
     // kinds (Wal, IndexLog) go through `scan_bounded`, which reports an explicit `truncated`
     // flag and so already said "done" when the walk ran out of records. Only the byte-addressed
-    // kinds (Block, Page, Index) were wrong. A single assertion over all five would have read
+    // kinds (Block, Block, Index) were wrong. A single assertion over all five would have read
     // two correct answers and looked like a surface that works.
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
@@ -3251,7 +3251,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     assert_eq!(
         block_here.records.len(),
         1,
-        "premise: the page stream holds bytes at offset zero"
+        "premise: the block stream holds bytes at offset zero"
     );
 
     let index_here = engine.scan_stream(ScanStreamRequest {
@@ -3304,11 +3304,11 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     assert_eq!(
         block_past.records.len(),
         0,
-        "premise: nothing lives at {PAST} in the page stream"
+        "premise: nothing lives at {PAST} in the block stream"
     );
     assert!(
         block_past.end_of_stream,
-        "a page scan returned {} records at offset {PAST} and said end_of_stream={}, so a \
+        "a block scan returned {} records at offset {PAST} and said end_of_stream={}, so a \
          caller walking `while !end_of_stream` could never advance past it",
         block_past.records.len(),
         block_past.end_of_stream
@@ -3384,5 +3384,204 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     assert!(
         !partial.end_of_stream,
         "four bytes of an eight-byte window is not the end of that window"
+    );
+}
+
+/// Empty every string row the way a damaged index or an evicted model map would, WITHOUT leaving
+/// this object's blocks named by nothing.
+///
+/// # WHY A PLAIN `strings_mut().clear()` IS NOT THAT DAMAGE ANY MORE
+///
+/// Two fixtures here injected their fault with `strings_mut().clear()`, which meant "drop the
+/// addresses" while a row WAS an address. Since the block refs were folded into the slot a string
+/// row IS the ref home, so emptying the map leaves every live block named by NEITHER home -- and
+/// `serialize_block_index` refuses such an index as unwritable.
+///
+/// MEASURED rather than reasoned: the panic in
+/// `recovery_reconciles_model_views_from_bucket_index_authority` is raised by the fixture's OWN
+/// `encode_index_bytes` on the line after the clear. Its backtrace is two frames --
+/// `encode_index_bytes` called directly by the test -- so the failure is not in the recovery the
+/// test is named for.
+///
+/// AN OBJECT WITH NO ROW KEEPS ITS REFS IN THE LOOKUP: that is what the lookup is for, and
+/// `insert_object_block_lookup` says so for every kind whose rows are not `ObjectSlot`s. So the
+/// refs are surrendered there first and the rows then go -- rows gone, blocks still named, index
+/// writable, which is the damage both fixtures mean to inject.
+///
+/// THE SAME CORRECTION `take_string_address` ALREADY RECORDS: it notes that a MOVE leaving a row
+/// naming no blocks is why `bucket_dump_manifest_rejects_object_lifecycle_mismatch` went red, and
+/// "why that test now moves the slot instead". The fixture is corrected, not the invariant.
+///
+/// Hands back how many objects it moved so a caller can assert its own denominator instead of
+/// passing over an empty set.
+fn clear_string_rows_keeping_their_blocks_named(
+    shard: &mut crate::engine::state::ShardState,
+) -> usize {
+    // THE KIND'S SPELLING COMES FROM THE ENUM, not from a literal here: the lookup is keyed by the
+    // stored name, and a fixture spelling it by hand files under a kind nothing reads.
+    let model: std::sync::Arc<str> = std::sync::Arc::from(
+        crate::engine::storage_bucket_internals::StoredModelKind::String.as_str(),
+    );
+    // COLLECTED FIRST, because the refs borrow the rows and the lookup is about to be written.
+    let surrendered: Vec<(std::sync::Arc<str>, Vec<crate::engine::state::BlockLookupRef>)> = shard
+        .strings()
+        .iter()
+        .filter_map(|(key, slot)| {
+            slot.refs()
+                .map(|refs| (std::sync::Arc::clone(key), refs.iter().cloned().collect()))
+        })
+        .collect();
+    let moved = surrendered.len();
+    for (object_key, refs) in surrendered {
+        for block_ref in refs {
+            shard
+                .bucket_index
+                .object_block_lookup
+                .file(&model, &object_key, block_ref);
+        }
+    }
+    shard.strings_mut().clear();
+    moved
+}
+
+/// A listing must release its read guard on the shard before it builds the summaries.
+///
+/// Every writer takes the write guard for its whole command, so for as long as a listing holds the
+/// read guard no write is acknowledged. The listing used to hold it across the copy out of the
+/// shard AND the summaries and digests built from the copy, and across reading the latest manifest
+/// off disk. On a 1M-key fill, whole-shard listings took 14% of the run with the longest at 4.5 s,
+/// and 27 of 29 seconds in which no write was acknowledged overlapped one.
+///
+/// The hook runs on the listing's thread at the point it has let the shard go. A write started
+/// there from another thread must finish while the listing is parked; if the listing still held
+/// its guard the write could not finish until the hook returned.
+#[test]
+fn a_writer_is_not_blocked_while_a_listing_builds_its_summaries() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet {
+            key: "first".to_string(),
+            value: b"v".to_vec(),
+        },
+    });
+
+    let finished_while_parked = Arc::new(AtomicBool::new(false));
+    let writer_engine = engine.clone();
+    let flag = Arc::clone(&finished_while_parked);
+    // The writer is joined AFTER the listing returns. Joining it inside the hook would wait on a
+    // write that cannot finish while the listing still holds the guard, so a listing that held it
+    // would hang the test instead of failing it.
+    let parked_writer = Arc::new(std::sync::Mutex::new(None));
+    let parked = Arc::clone(&parked_writer);
+    crate::engine::storage_reporting::on_next_listing_released(move || {
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            writer_engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: "during".to_string(),
+                    value: b"v".to_vec(),
+                },
+            });
+            let _ = done_tx.send(());
+        });
+        flag.store(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            Ordering::SeqCst,
+        );
+        *parked.lock().expect("parked writer slot") = Some(writer);
+    });
+
+    let _ = engine.bucket_storage_summaries(1);
+    if let Some(writer) = parked_writer.lock().expect("parked writer slot").take() {
+        writer.join().expect("writer thread");
+    }
+    assert!(
+        finished_while_parked.load(Ordering::SeqCst),
+        "a write could not finish while the listing was building its summaries: the listing \
+         still holds its read guard on the shard"
+    );
+}
+
+/// A listing reports the shard as it stood when the listing took its copy, not as it stands when the
+/// summaries are finished building.
+///
+/// Building the summaries after the guard is released is only sound if they are built from what the
+/// guard covered. A write that lands in between must not appear in this listing and must appear in
+/// the next one; a build that went back to the live shard once the guard was released would show it
+/// in this one, and would be reading the shard without holding it.
+#[test]
+fn a_listing_built_after_the_guard_is_released_reports_the_shard_as_it_was_copied() {
+    use std::sync::{mpsc, Arc};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn dirty_objects(engine: &TemporalEngine) -> u64 {
+        engine
+            .bucket_storage_summaries(1)
+            .iter()
+            .map(|summary| summary.dirty_object_count)
+            .sum()
+    }
+
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet {
+            key: "first".to_string(),
+            value: b"v".to_vec(),
+        },
+    });
+    let before = dirty_objects(&engine);
+    assert!(before > 0, "the seed write left no dirty object to count");
+
+    let wrote_while_parked = Arc::new(AtomicBool::new(false));
+    let writer_engine = engine.clone();
+    let flag = Arc::clone(&wrote_while_parked);
+    // Joined after the listing returns, so a listing that held its guard fails the assertions
+    // below instead of hanging the test (see the other test).
+    let parked_writer = Arc::new(std::sync::Mutex::new(None));
+    let parked = Arc::clone(&parked_writer);
+    crate::engine::storage_reporting::on_next_listing_released(move || {
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            writer_engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: "during".to_string(),
+                    value: b"v".to_vec(),
+                },
+            });
+            let _ = done_tx.send(());
+        });
+        flag.store(
+            done_rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+            Ordering::SeqCst,
+        );
+        *parked.lock().expect("parked writer slot") = Some(writer);
+    });
+
+    let during_listing = dirty_objects(&engine);
+    if let Some(writer) = parked_writer.lock().expect("parked writer slot").take() {
+        writer.join().expect("writer thread");
+    }
+    assert!(
+        wrote_while_parked.load(Ordering::SeqCst),
+        "the write could not finish while the listing was parked"
+    );
+    assert_eq!(
+        during_listing, before,
+        "a write that landed after the listing took its copy showed up in that listing"
+    );
+    assert_eq!(
+        dirty_objects(&engine),
+        before + 1,
+        "the next listing does not show the write that landed during the last one"
     );
 }

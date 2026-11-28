@@ -33,6 +33,7 @@ impl Status {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FeaturePoint {
     pub timestamp_ms: u64,
+    #[serde(with = "crate::bytes_serde::binary")]
     pub value: Vec<u8>,
 }
 
@@ -47,7 +48,9 @@ pub struct SequenceFeatureRow {
 
 impl SequenceFeatureRow {
     pub fn encode_feature_proto_value(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        // THE LARGEST THIS ROW CAN ENCODE TO (four fields, a tag and a varint each: 11 + 6 + 6 + 11
+        // bytes), so the buffer is allocated once. An empty `Vec` grew 8, 16, 32 for a typical row.
+        let mut out = Vec::with_capacity(34);
         encode_varint_field(&mut out, 1, self.gid);
         encode_varint_field(&mut out, 2, self.action_type as u64);
         encode_varint_field(&mut out, 3, self.duration as u64);
@@ -124,6 +127,60 @@ pub enum FeatureWritePolicy {
     ReplaceExisting,
     #[serde(alias = "BLOCK", alias = "block")]
     Block,
+    /// Merge each point's cells into the sample already stored at its timestamp, lane by lane
+    /// under the reducers the point's own header declares. The point's VALUE is the request: it
+    /// carries the key spec, the label and lane names and the per-lane reducers followed by the
+    /// cells (`engine::cell_set::encode_value`), so the command shape does not change. Every
+    /// violation is refused at validation, before anything is written, exactly as `Block` is.
+    #[serde(alias = "MERGE_REDUCE", alias = "merge")]
+    MergeReduce,
+}
+
+/// A reducer for [`Command::FeatureReduceQuery`], its parameters carried in fields so nothing is
+/// parsed out of a name. Each answer is an integer: a fractional result is multiplied by the
+/// query's `scale` and then rounded by its `rounding`. A window with nothing to reduce answers `0`,
+/// as the name-based aggregate does.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "reducer", rename_all = "snake_case")]
+pub enum FeatureReducer {
+    /// The mean of the numeric points.
+    Mean,
+    /// Population variance, or the sample variance (n - 1) when `sample` is set.
+    Variance { sample: bool },
+    /// The square root of the variance above.
+    StdDev { sample: bool },
+    /// The sum of `value * 0.5^(age / half_life_ms)`, with `age = as_of_ms - timestamp`.
+    DecayedSum { half_life_ms: u64, as_of_ms: u64 },
+    /// An exponentially weighted moving average over ascending timestamps; `alpha` is in (0, 1].
+    Ewma { alpha: f64 },
+    /// The sum of the window per second of the window.
+    Rate,
+    /// The share of points whose value is at least `at_least`.
+    Ratio { at_least: i64 },
+    /// The lower bound of the Wilson interval at `z` standard deviations for the points whose
+    /// value is at least `at_least`, out of all points.
+    Wilson { at_least: i64, z: f64 },
+    /// The dot product of the newest `weights.len()` points (oldest first) with `weights`; a
+    /// window with fewer points answers `0`. At most `MAX_REDUCER_WEIGHTS` weights.
+    Weighted { weights: Vec<f64> },
+}
+
+/// How a fractional answer becomes an integer.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureRounding {
+    Floor,
+    Ceil,
+    /// Halves round away from zero.
+    #[default]
+    Nearest,
+}
+
+/// The most weights a `Weighted` reducer carries.
+pub const MAX_REDUCER_WEIGHTS: usize = 64;
+
+fn default_reduce_scale() -> u64 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,6 +249,13 @@ pub fn parse_feature_filters<'a>(
     Ok(parsed)
 }
 
+/// One read of a batch of independent ranked cell reads: a key and what to ask of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WindowReduceRankBatchItem {
+    pub key: String,
+    pub spec: WindowReduceRankSpec,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SequenceQuerySpec {
     pub key: String,
@@ -200,6 +264,387 @@ pub struct SequenceQuerySpec {
     pub count: usize,
     #[serde(default)]
     pub filters: Vec<FeatureFilter>,
+}
+
+/// Elements one `ListPushMany` may push, and one `ListPopMany` may pop. A command over it is refused
+/// whole, before it writes anything; one at it is accepted.
+pub const MAX_LIST_ELEMENTS_PER_COMMAND: usize = 1024;
+
+/// Members one `SetAddMany` or `SetRemoveMany` may name. A command over it is refused whole, before it
+/// writes anything; one at it is accepted.
+pub const MAX_SET_MEMBERS_PER_COMMAND: usize = 1024;
+
+/// Which samples of a cell-set key a ranked read looks at. Every bound is inclusive.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowReduceWindow {
+    /// Samples stamped in `[start_ms, end_ms]`.
+    Between { start_ms: u64, end_ms: u64 },
+    /// Samples stamped in the last `duration_ms` up to the instant the read runs.
+    Last { duration_ms: u64 },
+    /// Samples stamped at or after `start_ms`.
+    Since { start_ms: u64 },
+    /// The `n` newest samples.
+    LastN { n: usize },
+    /// The `n` newest stored cells, counted as (stamp, member) rows: samples are taken whole from
+    /// the newest back, and the sample that crosses `n` gives up its largest members and keeps
+    /// only as many as it needs. Fewer than `n` cells in the key is the whole key. The cells are
+    /// counted before the member set and the predicates apply, as a sample is chosen before
+    /// either does. At most `engine::window_reduce_rank::MAX_WINDOW_ROWS` rows, and the rows may
+    /// not reach back over more than 512 samples.
+    NewestRows { n: usize },
+}
+
+/// What a ranked read orders members by. Lanes are named, never numbered, and an unknown name is
+/// refused.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowReduceScore {
+    /// The member's reduced value of one lane.
+    Lane { lane: String },
+    /// `numerator / denominator` of two reduced lanes; a member whose denominator is `0` is not
+    /// ranked.
+    Ratio { numerator: String, denominator: String },
+    /// The lower bound of the Wilson score interval for `successes` out of `trials` at `z`
+    /// standard deviations (1.96 is 95%). A member with no trials, a negative lane, or more
+    /// successes than trials is not ranked.
+    Wilson { successes: String, trials: String, z: f64 },
+    /// The member's own value (`u64` members only).
+    Member,
+    /// The stamp of the member's newest sample in the window.
+    Time,
+    /// `sum(lane[i] * weights[i])` over reduced lanes.
+    Weighted { lanes: Vec<String>, weights: Vec<f64> },
+    /// The member's values of one lane, each halved for every `half_life_ms` between its sample and
+    /// the newest sample of the window, and summed: `sum(value * 0.5^(age / half_life_ms))`. The
+    /// values are the ones each sample stores (not the lane's reduction across samples). The
+    /// score is a float, so a total past 2^53 is rounded and never wraps.
+    Decay { lane: String, half_life_ms: u64 },
+    /// Not an ordering of members: the read answers STORED CELLS, one row per cell and none of
+    /// them reduced, the newest sample first (cells of one sample by member, smaller first,
+    /// and of two keys' samples sharing a stamp in a merged read, the later key first). A row's
+    /// `last_ms` is its sample's stamp, its `score` the same stamp as a float, and its labels and
+    /// lanes are the values that sample stores. `top_k` bounds the rows; `filters`, `members`
+    /// and `project` apply to each cell. A quota is refused (it chooses among reduced members) and
+    /// a rollup cap cannot use it.
+    Recent,
+}
+
+/// Which instant a `Last` window ends at.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowReduceAnchor {
+    /// The clock the request carries.
+    #[default]
+    Request,
+    /// The newest sample the key holds: the window is `[newest + 1 - duration_ms, newest]`, so a
+    /// key whose writes stopped reads the same whenever it is read. Only a `Last` window takes it.
+    Newest,
+}
+
+impl WindowReduceAnchor {
+    pub fn is_request(&self) -> bool {
+        *self == WindowReduceAnchor::Request
+    }
+}
+
+/// The members a ranked read may use. `include: None` restricts nothing and `Some([])` is refused;
+/// a member in both sets is excluded; each side holds at most 1024 entries as sent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CellMemberFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<Vec<CellMemberId>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<CellMemberId>,
+}
+
+impl CellMemberFilter {
+    pub fn is_open(&self) -> bool {
+        self.include.is_none() && self.exclude.is_empty()
+    }
+}
+
+/// How many members must have a non-zero value in `lane`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowReduceLaneQuota {
+    pub lane: String,
+    pub count: usize,
+}
+
+/// Members guaranteed a place among the top-k: per lane, that many members with a non-zero reduced
+/// value in it, and `others` members that fit no lane still short. Counts plus `others` are at most
+/// 1000 and a quota names at most 16 lanes. See `engine::window_reduce_rank_options`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowReduceQuota {
+    #[serde(default)]
+    pub lanes: Vec<WindowReduceLaneQuota>,
+    #[serde(default)]
+    pub others: usize,
+}
+
+impl WindowReduceQuota {
+    pub fn is_none(&self) -> bool {
+        self.lanes.is_empty() && self.others == 0
+    }
+}
+
+/// A ranked windowed read: `window -> select -> reduce per member -> score -> top-k -> project`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WindowReduceRankSpec {
+    pub window: WindowReduceWindow,
+    /// Named predicates (`=`, `!=`, `>`, `>=`, `<`, `<=`) over a label, a lane or `member`, ANDed.
+    /// Each is tested on a cell as one sample stores it, before that member's samples are
+    /// reduced together. A name the key does not declare is refused.
+    #[serde(default)]
+    pub filters: Vec<FeatureFilter>,
+    pub score: WindowReduceScore,
+    pub top_k: usize,
+    /// Label and lane names to return. Empty returns every label and every lane.
+    #[serde(default)]
+    pub project: Vec<String>,
+    /// The members the read may use. Left out of the encoding when it restricts nothing.
+    #[serde(default, skip_serializing_if = "CellMemberFilter::is_open")]
+    pub members: CellMemberFilter,
+    /// The instant a `Last` window ends at. Left out of the encoding when it is the request clock.
+    #[serde(default, skip_serializing_if = "WindowReduceAnchor::is_request")]
+    pub anchor: WindowReduceAnchor,
+    /// Members guaranteed a place among the top-k. Left out of the encoding when it asks for nothing.
+    #[serde(default, skip_serializing_if = "WindowReduceQuota::is_none")]
+    pub quota: WindowReduceQuota,
+    /// Ask the answer to say which samples the read used and how many cells each held. Left out
+    /// of the encoding when it is not asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sample_info: bool,
+}
+
+impl WindowReduceRankSpec {
+    /// A read with no predicate, every column and none of the optional controls.
+    pub fn new(window: WindowReduceWindow, score: WindowReduceScore, top_k: usize) -> Self {
+        WindowReduceRankSpec {
+            window,
+            filters: Vec::new(),
+            score,
+            top_k,
+            project: Vec::new(),
+            members: CellMemberFilter::default(),
+            anchor: WindowReduceAnchor::default(),
+            quota: WindowReduceQuota::default(),
+            sample_info: false,
+        }
+    }
+}
+
+/// Keep the best `keep` cells of each group of a rolled sample. Cells are grouped by the value
+/// of the label `group_by` (all cells are one group when it is `None`), scored by `score`, and
+/// ties break by member, smaller first.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WindowReduceCapSpec {
+    #[serde(default)]
+    pub group_by: Option<String>,
+    pub score: WindowReduceScore,
+    pub keep: usize,
+    /// Parts per million of `keep` (rounded down) reserved for the group's most recently seen
+    /// members, which survive whatever their score. A member is as recent as the newest sample
+    /// that wrote it; ties go to the smaller member. 0 (the default) protects none. At most
+    /// 1 000 000.
+    #[serde(default)]
+    pub protect_newest_ppm: u32,
+    /// A group is cut only when it holds more than `keep + trigger_over` members, and then down
+    /// to `keep`. 0 (the default) cuts every group over `keep`. At most 4 096.
+    #[serde(default)]
+    pub trigger_over: usize,
+}
+
+/// What `older_than_ms` means, for the first tier and every coarser one.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowReduceRollupAnchor {
+    /// An absolute stamp: samples stamped strictly below it are in the tier.
+    #[default]
+    Request,
+    /// An age: the cutoff is the stamp of the newest sample the key holds minus the age,
+    /// saturating at 0. The newest sample is stored state, not a clock, so a follower and a
+    /// replay resolve the same cutoff.
+    NewestMinusAge,
+}
+
+/// A tier coarser than the first: the samples below its cutoff are folded into buckets of
+/// `bucket_ms`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowReduceRollupTier {
+    pub older_than_ms: u64,
+    pub bucket_ms: u64,
+}
+
+/// Keep the newest `keep_last` samples of the key (1 to 1 000 000), acting only when it holds
+/// more than `trigger` (at least `keep_last`, at most 10 000 000; default `keep_last`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowReduceTruncateSpec {
+    pub keep_last: usize,
+    #[serde(default)]
+    pub trigger: Option<usize>,
+}
+
+/// Roll the samples stamped strictly below `older_than_ms` up into buckets of `bucket_ms`, each
+/// stored at its bucket start, and optionally cap each rolled sample.
+///
+/// A request that sets none of `anchor`, `coarser_tiers` and `truncate`, and none of the cap's two
+/// controls, is the single-tier request: it means, and stores, what it always has.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WindowReduceRollupSpec {
+    pub older_than_ms: u64,
+    pub bucket_ms: u64,
+    #[serde(default)]
+    pub cap: Option<WindowReduceCapSpec>,
+    /// Whether `older_than_ms` (and each tier's) is a stamp or an age.
+    #[serde(default)]
+    pub anchor: WindowReduceRollupAnchor,
+    /// Coarser tiers, at most 8, after the first pair. Each cutoff reaches further back than the
+    /// one before (stamps fall, ages grow) and each `bucket_ms` is a multiple of the one before; a
+    /// last tier of `u64::MAX` is the catch-all, one sample at stamp 0.
+    #[serde(default)]
+    pub coarser_tiers: Vec<WindowReduceRollupTier>,
+    /// Remove the oldest samples of the key once it holds more than the trigger.
+    #[serde(default)]
+    pub truncate: Option<WindowReduceTruncateSpec>,
+}
+
+/// What a merge-reduce append landed, as the client reports it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CellMergeSummary {
+    pub samples_written: u64,
+    pub cells_created: u64,
+    pub cells_merged: u64,
+    /// Set when the request carried a retry token the key still remembered: the counts are the
+    /// first application's and this request wrote nothing.
+    pub replayed: bool,
+}
+
+/// Which cells of one key a removal takes out. A cell goes when its sample is stamped inside the
+/// time window AND its member passes `members` AND every predicate in `filters` holds on it; a
+/// field left open restricts nothing. A request that leaves all three open takes every cell, which
+/// is the deletion of the key: one record, no sample read.
+///
+/// * `start_ms`, `end_ms`: the samples stamped in `[start_ms, end_ms]`, both inclusive; an absent
+///   end is open on that side, and `start_ms` after `end_ms` is refused.
+/// * `members`: the same set a ranked read takes. `include` names the members to remove
+///   (`Some([])` is refused) and `exclude` the members to spare; a member in both is spared. Each
+///   side holds at most 1024 entries as sent.
+/// * `filters`: at most 8 predicates over a label, a lane or `member`, ANDed, each tested on the
+///   cell as its sample stores it. A name the key does not declare is refused.
+///
+/// At most 1024 samples may fall inside the window; a request over that is refused before any
+/// sample is read, and is made in steps by narrowing the window.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WindowReduceRemoveSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "CellMemberFilter::is_open")]
+    pub members: CellMemberFilter,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<FeatureFilter>,
+}
+
+/// What a removal did, as the client reports it. Cell counts are over the samples inside the
+/// window; samples are counted over the whole series.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct WindowReduceRemoveSummary {
+    pub samples_before: u64,
+    /// A sample left with no cell is removed from the series, so this can be lower.
+    pub samples_after: u64,
+    /// Cells in the samples inside the window, before the removal.
+    pub cells_before: u64,
+    /// Cells the removal took out.
+    pub cells_removed: u64,
+}
+
+/// What a rollup did, as the client reports it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct WindowReduceRollupSummary {
+    /// Samples the key held before and after, over the whole series.
+    pub samples_before: u64,
+    pub samples_after: u64,
+    /// Cells in the samples below the cutoff, before and after; the others are not read.
+    pub cells_before: u64,
+    pub cells_after: u64,
+    /// Cells the cap removed.
+    pub cells_dropped: u64,
+    /// Buckets folded, summed over the calls a rollup made.
+    pub buckets_folded: u64,
+    /// Unsettled buckets left when the rollup stopped: 0 for a completed one.
+    pub buckets_remaining: u64,
+}
+
+/// A member as a read returns it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum CellMemberId {
+    U64(u64),
+    Bytes(#[serde(with = "crate::bytes_serde")] Vec<u8>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RankedCellRow {
+    pub member: CellMemberId,
+    /// The ordering value, as a float. Integer scores above 2^53 lose their low bits here only;
+    /// the ordering itself is exact.
+    pub score: f64,
+    /// The stamp of the member's newest sample in the window.
+    pub last_ms: u64,
+    /// Labels as the newest sample holding the member carries them, in `label_columns` order.
+    pub labels: Vec<u64>,
+    /// Reduced lane values, in `lane_columns` order.
+    pub lanes: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RankedCells {
+    pub label_columns: Vec<String>,
+    pub lane_columns: Vec<String>,
+    /// Samples the window selected.
+    pub samples: usize,
+    /// The stamps of the oldest and the newest sample the window selected: the span of what the
+    /// read scanned, before the top-k kept any of it. 0 and 0 when it selected none.
+    #[serde(default)]
+    pub window_first_ms: u64,
+    #[serde(default)]
+    pub window_last_ms: u64,
+    /// The stamps of the oldest and the newest sample that held a cell the read selected (it passed
+    /// the member set and the predicates), before the top-k kept any of it. 0 and 0 when none did.
+    #[serde(default)]
+    pub matched_first_ms: u64,
+    #[serde(default)]
+    pub matched_last_ms: u64,
+    /// Keys that held at least one sample in the window: 1 for a read of one key that had
+    /// some, and for a read over several keys how many of them did. A read that names keys the
+    /// serving shard does not hold counts them here as absent, so a caller who named N keys and
+    /// got fewer back can tell the answer is partial.
+    #[serde(default)]
+    pub keys: usize,
+    /// Members the selection kept whose score is undefined (a zero denominator, no trials): they
+    /// are counted here and left out of `rows`.
+    pub unscored: u64,
+    /// Best first; equal scores order by member, smaller first.
+    pub rows: Vec<RankedCellRow>,
+    /// Why the read was refused, when it was: a name the key does not declare, a window over the
+    /// bound, a sample that cannot be read. Empty when the read was served. A refused read has no
+    /// rows, and an empty `rows` with an empty `refused` means there was nothing to rank.
+    #[serde(default)]
+    pub refused: String,
+    /// One entry per sample the read used, oldest first, when the spec asked for them
+    /// ([`WindowReduceRankSpec::sample_info`]); empty otherwise, and then left out of the encoding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_info: Vec<WindowReduceSampleInfo>,
+}
+
+/// One sample a read used: its stamp and how many of its cells were in the window. The cells are
+/// counted before the member set and the predicates apply.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowReduceSampleInfo {
+    pub timestamp_ms: u64,
+    pub cells: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -268,7 +713,7 @@ pub struct ContextNode {
     //
     // It is here because scoring needs both vectors for every candidate, and without it the
     // second one costs a second per-candidate engine call: format an object key, walk the
-    // node's summary series, read a page and decode a whole ContextSummary -- text included --
+    // node's summary series, read a block and decode a whole ContextSummary -- text included --
     // to keep one field. The node fetch that scoring already makes for `vector` can hand back
     // both instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -319,16 +764,47 @@ impl ContextNode {
     }
 }
 
+/// The fields needed to rank a context node without allocating its text and metadata.
+///
+/// `summary_vector_same_as_node` preserves the compact on-disk representation in the response:
+/// callers borrow `vector` for both channels instead of allocating an identical second vector.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContextNodeVectorProjection {
+    pub node_hash: u64,
+    pub vector: Vec<f32>,
+    pub embedding_model_hash: u64,
+    pub summary_vector: Vec<f32>,
+    pub summary_vector_same_as_node: bool,
+    pub summary_vector_valid_from_ms: u64,
+    pub summary_vector_model_hash: u64,
+}
+
+impl ContextNodeVectorProjection {
+    pub fn summary_vector_as_of(&self, as_of_ms: u64) -> Option<&[f32]> {
+        if self.summary_vector_valid_from_ms == 0
+            || self.summary_vector_valid_from_ms > as_of_ms
+        {
+            return None;
+        }
+        let vector = if self.summary_vector_same_as_node {
+            &self.vector
+        } else {
+            &self.summary_vector
+        };
+        (!vector.is_empty()).then_some(vector)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ContextEvent {
     pub event_id_hash: u64,
     pub event_time_ms: u64,
     #[serde(default)]
     pub ingestion_time_ms: u64,
-    // Deprecated hot-schema field: use type/event_type instead.
+    // Deprecated hot-schema field: use type instead.
     #[serde(default, skip_serializing)]
     pub kind: u32,
-    #[serde(default, rename = "type", alias = "event_type")]
+    #[serde(default, rename = "type")]
     pub event_type: u32,
     // Deprecated hot-schema field: reserves this field.
     #[serde(default, skip_serializing)]
@@ -358,7 +834,7 @@ pub struct ContextEvent {
     //
     // Every embedding is 1:1 with its owner -- measured on one ingest: event_text 6 to 6 events,
     // entity_state + profile_entity_state 6 to 6 entities, session_l0 + batch_l0 2 to 2
-    // summaries -- so a separate record per vector costs a key, a BlockAddress and a page to
+    // summaries -- so a separate record per vector costs a key, a BlockAddress and a block to
     // store something with exactly one owner. Retrieval fetches the vector to score a candidate
     // and then the text to pack it; inline, that is ONE read, and the text is ~50 bytes against
     // ~1536 for the vector, about 3% of a fetch already paid for.
@@ -367,6 +843,9 @@ pub struct ContextEvent {
     // vector and simply counts as un-embedded until the backfill re-embeds it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vector: Vec<f32>,
+    /// Hash of the encoder that produced `vector`; zero means unknown for older records.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub embedding_model_hash: u64,
 }
 
 impl ContextEvent {
@@ -481,7 +960,7 @@ pub struct ContextDirtyNode {
 pub struct ContextEntity {
     pub entity_hash: u64,
     pub node_hash: u64,
-    #[serde(default, rename = "type", alias = "entity_type")]
+    #[serde(default, rename = "type")]
     pub entity_type: u32,
     #[serde(default)]
     pub name: String,
@@ -498,7 +977,7 @@ pub struct ContextEntity {
     //
     // Every embedding is 1:1 with its owner -- measured on one ingest: event_text 6 to 6 events,
     // entity_state + profile_entity_state 6 to 6 entities, session_l0 + batch_l0 2 to 2
-    // summaries -- so a separate record per vector costs a key, a BlockAddress and a page to
+    // summaries -- so a separate record per vector costs a key, a BlockAddress and a block to
     // store something with exactly one owner. Retrieval fetches the vector to score a candidate
     // and then the text to pack it; inline, that is ONE read, and the text is ~50 bytes against
     // ~1536 for the vector, about 3% of a fetch already paid for.
@@ -507,6 +986,9 @@ pub struct ContextEntity {
     // vector and simply counts as un-embedded until the backfill re-embeds it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vector: Vec<f32>,
+    /// Hash of the encoder that produced `vector`; zero means unknown for older records.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub embedding_model_hash: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -538,7 +1020,7 @@ pub struct ContextSummary {
     //
     // Every embedding is 1:1 with its owner -- measured on one ingest: event_text 6 to 6 events,
     // entity_state + profile_entity_state 6 to 6 entities, session_l0 + batch_l0 2 to 2
-    // summaries -- so a separate record per vector costs a key, a BlockAddress and a page to
+    // summaries -- so a separate record per vector costs a key, a BlockAddress and a block to
     // store something with exactly one owner. Retrieval fetches the vector to score a candidate
     // and then the text to pack it; inline, that is ONE read, and the text is ~50 bytes against
     // ~1536 for the vector, about 3% of a fetch already paid for.
@@ -722,14 +1204,26 @@ pub trait ContextWire: Sized + Serialize + for<'de> Deserialize<'de> {
         self.encode_context_proto_value()
     }
 
+    /// A stored context value is PROTOBUF AND NOTHING ELSE. This used to try the protobuf decode and
+    /// then parse the bytes as JSON, for values written by a build that stored them that way. Nothing
+    /// writes one as JSON now (`encode_context_value` is the protobuf encoding) and there is no
+    /// installed base, so bytes that are not protobuf are refused rather than read a second way.
     fn decode_context_value(bytes: &[u8]) -> Option<Self> {
-        Self::decode_context_proto_value(bytes).or_else(|| serde_json::from_slice(bytes).ok())
+        Self::decode_context_proto_value(bytes)
     }
 }
 
 impl ContextWire for ContextNode {
     fn encode_context_proto_value(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        // SIZED ONCE, from what the node holds: the fixed fields (at most 11 bytes each, a dozen of
+        // them), the two strings with their length prefixes, and four bytes an element of each
+        // vector, which is the widest either encoding writes. A bound and not a measurement: an
+        // empty `Vec` grew four or five times for an ordinary node, and each step copied.
+        let mut out = Vec::with_capacity(
+            136 + self.canonical_name.len()
+                + self.l0.len()
+                + 4 * (self.vector.len() + self.summary_vector.len()),
+        );
         encode_varint_field(&mut out, 1, self.node_hash);
         encode_varint_field(&mut out, 2, self.parent_hash);
         encode_varint_field(&mut out, 3, u64::from(self.kind));
@@ -741,7 +1235,8 @@ impl ContextWire for ContextNode {
         // source provenance moved to resource/provenance sidecars. It is the last
         // deprecated field still being written to the canonical wire payload,
         // so encoding it round-trips a value the trimmed schema must drop. Stop
-        // emitting field 10; decode still accepts it for legacy on-disk pages.
+        // emitting field 10, and decode no longer reads fields 7, 9 and 10 at all: they fall to
+        // the skip arm like any tag this binary does not know.
         encode_vector_field(&mut out, &self.vector);
         if self.embedding_model_hash != 0 {
             encode_varint_field(&mut out, CONTEXT_EMBEDDING_MODEL_FIELD, self.embedding_model_hash);
@@ -807,10 +1302,6 @@ impl ContextWire for ContextNode {
                 (4, 2) => value.canonical_name = decode_string(bytes, &mut cursor)?,
                 (5, 2) => value.l0 = decode_string(bytes, &mut cursor)?,
                 (6, 0) => value.last_event_time_ms = decode_varint(bytes, &mut cursor)?,
-                // Legacy Rust-only node fields from pre-trim builds.
-                (7, 0) => value.last_event_time_ms = decode_varint(bytes, &mut cursor)?,
-                (9, 2) => value.l1_ref = decode_string(bytes, &mut cursor)?,
-                (10, 2) => value.raw_metadata_ref = decode_string(bytes, &mut cursor)?,
                 (CONTEXT_VECTOR_FIELD, 2) => {
                     value.vector = unpack_f32_vector(decode_bytes_ref(bytes, &mut cursor)?)
                 }
@@ -860,7 +1351,9 @@ impl ContextWire for ContextNode {
 
 impl ContextWire for ContextEvent {
     fn encode_context_proto_value(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        // SIZED ONCE, as the node's is: the fixed fields, the text with its length prefix and four
+        // bytes an element of the vector.
+        let mut out = Vec::with_capacity(96 + self.text.len() + 4 * self.vector.len());
         encode_varint_field(&mut out, 1, self.event_id_hash);
         encode_varint_field(&mut out, 2, self.event_time_ms);
         encode_varint_field(&mut out, 3, u64::from(self.event_type_code()));
@@ -869,6 +1362,13 @@ impl ContextWire for ContextEvent {
         encode_bytes_field(&mut out, 8, self.text.as_bytes());
         encode_varint_field(&mut out, 9, self.primary_time_ms());
         encode_vector_field(&mut out, &self.vector);
+        if self.embedding_model_hash != 0 {
+            encode_varint_field(
+                &mut out,
+                CONTEXT_EMBEDDING_MODEL_FIELD,
+                self.embedding_model_hash,
+            );
+        }
         out
     }
 
@@ -890,6 +1390,7 @@ impl ContextWire for ContextEvent {
             related_node_hashes: Vec::new(),
             compact_attrs: Vec::new(),
             vector: Vec::new(),
+            embedding_model_hash: 0,
         };
         while cursor < bytes.len() {
             let tag = decode_varint(bytes, &mut cursor)?;
@@ -901,9 +1402,6 @@ impl ContextWire for ContextEvent {
                     value.event_type = event_type;
                 }
                 // Legacy Rust-only event fields from pre-trim builds.
-                (4, 0) => {
-                    value.event_type = u32::try_from(decode_varint(bytes, &mut cursor)?).ok()?
-                }
                 (5, 0) => value.actor_hash = decode_varint(bytes, &mut cursor)?,
                 (6, 0) => value.status = u32::try_from(decode_varint(bytes, &mut cursor)?).ok()?,
                 (6, 5) => value.confidence = f32::from_bits(decode_fixed32(bytes, &mut cursor)?),
@@ -922,6 +1420,9 @@ impl ContextWire for ContextEvent {
                 }
                 (CONTEXT_VECTOR_SCALED_FIELD, 2) => {
                     value.vector = unpack_scaled_vector(decode_bytes_ref(bytes, &mut cursor)?)
+                }
+                (CONTEXT_EMBEDDING_MODEL_FIELD, 0) => {
+                    value.embedding_model_hash = decode_varint(bytes, &mut cursor)?
                 }
                 (11, 2) => value.source_ref = decode_string(bytes, &mut cursor)?,
                 (12, 0) => value
@@ -1093,6 +1594,9 @@ impl ContextWire for ContextEntity {
         for source_event_hash in &self.source_event_hashes {
             encode_varint_field(&mut out, 9, *source_event_hash);
         }
+        if self.embedding_model_hash != 0 {
+            encode_varint_field(&mut out, 11, self.embedding_model_hash);
+        }
         encode_vector_field(&mut out, &self.vector);
         out
     }
@@ -1110,6 +1614,7 @@ impl ContextWire for ContextEntity {
             confidence: 0.0,
             source_event_hashes: Vec::new(),
             vector: Vec::new(),
+            embedding_model_hash: 0,
         };
         while cursor < bytes.len() {
             let tag = decode_varint(bytes, &mut cursor)?;
@@ -1136,6 +1641,7 @@ impl ContextWire for ContextEntity {
                             .push(decode_varint(&packed, &mut packed_cursor)?);
                     }
                 }
+                (11, 0) => value.embedding_model_hash = decode_varint(bytes, &mut cursor)?,
                 (CONTEXT_VECTOR_FIELD, 2) => {
                     value.vector = unpack_f32_vector(decode_bytes_ref(bytes, &mut cursor)?)
                 }
@@ -1273,6 +1779,18 @@ impl ContextWire for ContextCompressionEvent {
     }
 }
 
+/// Members one `ZSetAddMany` or `ZSetRemoveMany` may name. A command over it is refused whole, before it
+/// writes anything; one at it is accepted.
+pub const MAX_ZSET_MEMBERS_PER_COMMAND: usize = 1024;
+
+/// A member of a sorted set and the score it is to hold.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ZSetScoredMember {
+    #[serde(with = "crate::bytes_serde")]
+    pub member: Vec<u8>,
+    pub score: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Command {
@@ -1342,8 +1860,36 @@ pub enum Command {
         #[serde(default)]
         keep_ttl: bool,
     },
+    /// Add `increment` to the base-10 integer the string holds, as ONE step under the shard's
+    /// lock, and answer the new value. A missing key counts as zero. A stored value that is not
+    /// an integer, or a sum that does not fit an `i64`, is refused and nothing is written. The
+    /// deadline the key holds is kept.
+    StringIncrBy {
+        key: String,
+        increment: i64,
+    },
+    /// Add `value` to the end of the string as ONE step under the shard's lock, creating it when
+    /// it is missing, and answer the new length. The deadline the key holds is kept.
+    StringAppend {
+        key: String,
+        #[serde(with = "crate::bytes_serde")]
+        value: Vec<u8>,
+    },
     StringGet {
         key: String,
+    },
+    /// The length of a string in bytes, as an integer (0 for a missing key). The point read copies
+    /// the whole value out to have its length taken; this reads the cache's shared bytes.
+    StringLen {
+        key: String,
+    },
+    /// The bytes of a string between two positions, counted as `GETRANGE` counts them (negative
+    /// positions from the end, both ends included). Answers the slice only, never the whole value;
+    /// a missing key answers nothing.
+    StringGetRange {
+        key: String,
+        start: i64,
+        end: i64,
     },
     StringDelete {
         key: String,
@@ -1353,6 +1899,13 @@ pub enum Command {
         field: String,
         #[serde(with = "crate::bytes_serde")]
         value: Vec<u8>,
+    },
+    /// Whether one field is in the hash, as an integer 1 or 0. The point read copies the field's
+    /// value out of its block to be asked only whether it is there; this answers from the field map
+    /// the hash already keeps, with no block read.
+    HashFieldExists {
+        key: String,
+        field: String,
     },
     HashGet {
         key: String,
@@ -1364,6 +1917,26 @@ pub enum Command {
     },
     HashMultiSet {
         key: String,
+        #[serde(with = "crate::bytes_serde::pairs")]
+        entries: Vec<(String, Vec<u8>)>,
+    },
+    HashMultiSetWithTtl {
+        key: String,
+        #[serde(with = "crate::bytes_serde::pairs")]
+        entries: Vec<(String, Vec<u8>)>,
+        ttl_ms: u64,
+    },
+    /// Atomically replace hash fields when the stored protobuf timestamp is older.
+    ///
+    /// The condition and writes execute under one shard guard. A skipped command does not
+    /// mutate storage and therefore does not enter the WAL.
+    HashMultiSetIfTimestampOlder {
+        key: String,
+        timestamp_field: String,
+        timestamp_seconds: i64,
+        timestamp_nanos: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u64>,
         #[serde(with = "crate::bytes_serde::pairs")]
         entries: Vec<(String, Vec<u8>)>,
     },
@@ -1387,12 +1960,28 @@ pub enum Command {
         #[serde(with = "crate::bytes_serde")]
         member: Vec<u8>,
     },
+    /// Add several members in one command. Answers how many were NOT already in the set. Each
+    /// member is asked about and added in order, as the same number of `SetIsMember` and `SetAdd`
+    /// commands would, so a member named twice counts once and a member already present writes
+    /// nothing. At most `MAX_SET_MEMBERS_PER_COMMAND` members, and at least one.
+    SetAddMany {
+        key: String,
+        #[serde(with = "crate::bytes_serde::list")]
+        members: Vec<Vec<u8>>,
+    },
     /// Upsert one member with a score. Answers 1 for a new member, 0 for a re-score.
     ZSetAdd {
         key: String,
         #[serde(with = "crate::bytes_serde")]
         member: Vec<u8>,
         score: f64,
+    },
+    /// Upsert several members in one command. Answers how many were new. Each member is added in
+    /// order, as the same number of `ZSetAdd` commands would, so a member named twice counts once
+    /// and holds the later score. At most `MAX_ZSET_MEMBERS_PER_COMMAND` members, and at least one.
+    ZSetAddMany {
+        key: String,
+        members: Vec<ZSetScoredMember>,
     },
     /// The member's score as its shortest string form, or nil when absent.
     ZSetScore {
@@ -1404,6 +1993,14 @@ pub enum Command {
         key: String,
         #[serde(with = "crate::bytes_serde")]
         member: Vec<u8>,
+    },
+    /// Remove several members in one command. Answers how many were in the set. Each member is
+    /// removed in order, as the same number of `ZSetRemove` commands would. At most
+    /// `MAX_ZSET_MEMBERS_PER_COMMAND` members, and at least one.
+    ZSetRemoveMany {
+        key: String,
+        #[serde(with = "crate::bytes_serde::list")]
+        members: Vec<Vec<u8>>,
     },
     ZSetCard {
         key: String,
@@ -1425,6 +2022,14 @@ pub enum Command {
         min_exclusive: bool,
         max_exclusive: bool,
         rev: bool,
+    },
+    /// Bounded member-order scan, strictly after the cursor.
+    /// Answers interleaved member/score-string pairs without sorting the whole set.
+    ZSetScan {
+        key: String,
+        #[serde(with = "crate::bytes_serde")]
+        after: Vec<u8>,
+        limit: usize,
     },
     /// Atomic seen-within-window check-and-mark: answers 1 when the member was already seen
     /// inside the window (a duplicate), else marks it and answers 0. Expired entries are
@@ -1463,6 +2068,14 @@ pub enum Command {
         member: Vec<u8>,
         increment: f64,
     },
+    /// Adjust an integer member count atomically, removing the member at zero.
+    /// Decrementing an absent member is an idempotent zero rather than a negative count.
+    ZSetCountAdjust {
+        key: String,
+        #[serde(with = "crate::bytes_serde")]
+        member: Vec<u8>,
+        increment: i64,
+    },
     /// Pop up to `count` members off the low (min) or high end, in order.
     /// Answers interleaved member/score-string pairs.
     ZSetPop {
@@ -1490,6 +2103,24 @@ pub enum Command {
         key: String,
         left: bool,
     },
+    /// Push several elements onto a list end, one after another as the same number of `ListPush`
+    /// commands would (so a left push leaves the last element named at the head). Answers the new
+    /// length. At most `MAX_LIST_ELEMENTS_PER_COMMAND` elements, and at least one.
+    ListPushMany {
+        key: String,
+        #[serde(with = "crate::bytes_serde::list")]
+        members: Vec<Vec<u8>>,
+        left: bool,
+    },
+    /// Pop up to `count` elements off a list end, one after another as the same number of `ListPop`
+    /// commands would. Answers the elements popped, in the order they came off: fewer than `count`
+    /// when the list held fewer, none for an empty or missing list. `count` is at least 1 and at most
+    /// `MAX_LIST_ELEMENTS_PER_COMMAND`.
+    ListPopMany {
+        key: String,
+        left: bool,
+        count: usize,
+    },
     /// Inclusive range with Redis index semantics (negatives count from the tail).
     ListRange {
         key: String,
@@ -1499,22 +2130,85 @@ pub enum Command {
     ListLen {
         key: String,
     },
+    /// Overwrite the element at `index` (negative counts from the tail). Answers 1, or 0 when the
+    /// index falls outside the list.
+    ListSet {
+        key: String,
+        index: i64,
+        #[serde(with = "crate::bytes_serde")]
+        member: Vec<u8>,
+    },
+    /// Remove elements equal to `member`: from the head up to `count`, from the tail up to
+    /// `-count`, every match when zero. Answers how many were removed.
+    ListRemove {
+        key: String,
+        count: i64,
+        #[serde(with = "crate::bytes_serde")]
+        member: Vec<u8>,
+    },
+    /// Keep only the inclusive window `start..=stop` (Redis index rules). Answers how many were
+    /// removed; an empty window removes the list.
+    ListTrim {
+        key: String,
+        start: i64,
+        stop: i64,
+    },
     SetMembers {
         key: String,
+    },
+    /// How many members the set holds, as an integer. The listing builds and clones every member
+    /// to be counted; this reads the length of the map the members already live in.
+    SetCard {
+        key: String,
+    },
+    /// Whether one member is in the set, as an integer 1 or 0. A lookup in the ordered member map,
+    /// not a scan of a listing.
+    SetIsMember {
+        key: String,
+        #[serde(with = "crate::bytes_serde")]
+        member: Vec<u8>,
+    },
+    /// Return at most `limit` members in byte order, strictly after `after`.
+    SetScan {
+        key: String,
+        #[serde(with = "crate::bytes_serde")]
+        after: Vec<u8>,
+        limit: usize,
     },
     SetRemove {
         key: String,
         #[serde(with = "crate::bytes_serde")]
         member: Vec<u8>,
     },
+    /// Remove several members in one command. Answers how many were in the set. Each member is
+    /// asked about and removed in order, as the same number of `SetIsMember` and `SetRemove`
+    /// commands would. At most `MAX_SET_MEMBERS_PER_COMMAND` members, and at least one.
+    SetRemoveMany {
+        key: String,
+        #[serde(with = "crate::bytes_serde::list")]
+        members: Vec<Vec<u8>>,
+    },
     FeatureAppend {
         key: String,
         points: Vec<FeaturePoint>,
+    },
+    FeatureAppendWithTtl {
+        key: String,
+        points: Vec<FeaturePoint>,
+        ttl_ms: u64,
     },
     FeatureAppendWithPolicy {
         key: String,
         points: Vec<FeaturePoint>,
         policy: FeatureWritePolicy,
+        /// A caller-chosen retry token, honoured under `MergeReduce` only (any other policy
+        /// refuses a request that carries one). The first request with a token is applied; the
+        /// same token again on the same key, while it is among the last
+        /// `cell_retry_ring::RETRY_RING_CAPACITY` tokens the key has applied, answers the first
+        /// receipt with `replayed` set and writes nothing. `None` is the request every client
+        /// sent before tokens existed, and its stored and wire bytes are unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_token: Option<u64>,
     },
     FeatureQuery {
         key: String,
@@ -1549,6 +2243,30 @@ pub enum Command {
         #[serde(default)]
         count: Option<usize>,
     },
+    FeatureProtoAggQuery {
+        key: String,
+        start_ms: u64,
+        end_ms: u64,
+        aggregator: String,
+        #[serde(default)]
+        count: Option<usize>,
+    },
+    /// The window's numeric points under a typed reducer. `count` caps the points read, from the
+    /// oldest, exactly as it does for `FeatureAggQuery`.
+    FeatureReduceQuery {
+        key: String,
+        start_ms: u64,
+        end_ms: u64,
+        reducer: FeatureReducer,
+        #[serde(default)]
+        rounding: FeatureRounding,
+        /// A fractional answer is multiplied by this before rounding, so `1_000_000` reads a
+        /// share as parts per million. At least 1.
+        #[serde(default = "default_reduce_scale")]
+        scale: u64,
+        #[serde(default)]
+        count: Option<usize>,
+    },
     SequenceAdd {
         key: String,
         rows: Vec<SequenceFeatureRow>,
@@ -1563,6 +2281,40 @@ pub enum Command {
     },
     SequenceBatchQuery {
         queries: Vec<SequenceQuerySpec>,
+    },
+    /// A ranked windowed read over the cell samples stored under `key`.
+    WindowReduceRank {
+        key: String,
+        spec: WindowReduceRankSpec,
+    },
+    /// Rolls the old cell samples under `key` up into coarser buckets and optionally caps each
+    /// rolled sample. A write: the series below the cutoff is replaced.
+    WindowReduceRollup {
+        key: String,
+        spec: WindowReduceRollupSpec,
+    },
+    /// A ranked windowed read over the cell samples of several keys that share one spec: the
+    /// answer one key holding all of their samples would give. The keys are read on the shard
+    /// the request names, so they must live together; `RankedCells::keys` says how many of them
+    /// held a sample in the window.
+    WindowReduceFanInRank {
+        keys: Vec<String>,
+        spec: WindowReduceRankSpec,
+    },
+    /// Removes cells from the samples of one key by time window, member set and predicate, and
+    /// answers what it removed. The series is replaced in one step, so a reader sees the samples
+    /// before the removal or after it and a replay reaches the same bytes; a request that matches
+    /// nothing writes nothing. A sample left with no cell is removed.
+    WindowReduceRemove {
+        key: String,
+        spec: WindowReduceRemoveSpec,
+    },
+    /// N independent ranked reads in one request, each with its own key and spec, answered in
+    /// request order, one [`RankedCells`] each (a key with nothing to rank answers empty, a read
+    /// that cannot be served answers with `refused` set, and neither fails the others). The keys
+    /// are read on the shard the request names.
+    WindowReduceRankBatch {
+        queries: Vec<WindowReduceRankBatchItem>,
     },
     ControlStateIncrement {
         key: String,
@@ -1704,6 +2456,11 @@ pub enum Command {
         tenant_hash: u64,
         node_hashes: Vec<u64>,
     },
+    /// Ranking fields for these nodes, excluding text and unrelated node metadata.
+    ContextQueryNodeVectorProjections {
+        tenant_hash: u64,
+        node_hashes: Vec<u64>,
+    },
     /// Attachment blob store: start a multi-part upload into the engine-owned blob directory.
     /// The full original payload of an oversized resource lives here so one TemporalStore holds
     /// everything -- chunks stay searchable in records while the attachment itself is fetchable
@@ -1715,7 +2472,22 @@ pub enum Command {
     ContextResourceBlobAppend {
         tenant_hash: u64,
         upload_token: String,
-        payload_base64: String,
+        /// THE PAYLOAD AS BYTES, NOT AS A BASE64 STRING.
+        ///
+        /// It was `payload_base64: String` because a JSON document has no byte type. That made
+        /// the encoding part of the TYPE, so every durable record paid base64's flat third on the
+        /// widest payloads in the system -- and a binary codec would have inherited the inflation
+        /// rather than removed it, since a `string` field preserves the value exactly.
+        ///
+        /// `bytes_serde` keeps the JSON form byte-identical to what shipped (it writes a base64
+        /// string using the same STANDARD alphabet the producers used) while letting a binary
+        /// format carry the bytes themselves.
+        ///
+        /// THE ALIAS IS LOAD-BEARING. Renaming the field changes the JSON KEY, and every record
+        /// written before this carries the old one. Without the alias those records fail to parse
+        /// on replay -- at restore, not at write.
+        #[serde(with = "crate::bytes_serde", alias = "payload_base64")]
+        payload: Vec<u8>,
     },
     /// Publish a staged upload: content-hash, fsync, rename into place. The resource record
     /// that carries the returned URI is the commit point; a blob with no record is garbage the
@@ -1727,7 +2499,9 @@ pub enum Command {
     /// Single-shot begin+append+commit for payloads that fit one request.
     ContextResourceBlobPut {
         tenant_hash: u64,
-        payload_base64: String,
+        /// Bytes, with the old JSON key still accepted. See `ContextResourceBlobAppend::payload`.
+        #[serde(with = "crate::bytes_serde", alias = "payload_base64")]
+        payload: Vec<u8>,
     },
     /// Range-read a published blob. `length == 0` means to the end.
     ContextResourceBlobFetch {
@@ -1813,6 +2587,13 @@ pub enum Command {
         min_confidence: f32,
         #[serde(default)]
         min_importance: f32,
+    },
+    ContextQueryEventsByIds {
+        tenant_hash: u64,
+        node_hash: u64,
+        event_id_hashes: Vec<u64>,
+        #[serde(default)]
+        limit: Option<usize>,
     },
     ContextWriteIndexRef {
         tenant_hash: u64,
@@ -2006,7 +2787,7 @@ pub enum Command {
 ///
 /// These three types have HAND-WRITTEN protobuf codecs; a serde field alone is invisible to
 /// them and is silently dropped on persist -- the struct is populated in memory and the value
-/// is gone by the time it reaches a page, with no error anywhere. 20 is clear of every field
+/// is gone by the time it reaches a block, with no error anywhere. 20 is clear of every field
 /// number the three messages already use.
 /// A node's vector, without decoding the node.
 ///
@@ -2017,6 +2798,69 @@ pub enum Command {
 /// vector field it meets, so the last encoding present is the one that wins. Stopping at the
 /// first would disagree with it on any record carrying more than one.
 pub(crate) fn decode_context_node_vector(bytes: &[u8]) -> Option<Vec<f32>> {
+    decode_context_node_vector_proto(bytes)
+}
+
+pub(crate) fn decode_context_node_vector_projection(
+    bytes: &[u8],
+) -> Option<ContextNodeVectorProjection> {
+    decode_context_node_vector_projection_proto(bytes)
+}
+
+fn decode_context_node_vector_projection_proto(
+    bytes: &[u8],
+) -> Option<ContextNodeVectorProjection> {
+    let mut cursor = 0;
+    let mut value = ContextNodeVectorProjection {
+        node_hash: 0,
+        vector: Vec::new(),
+        embedding_model_hash: 0,
+        summary_vector: Vec::new(),
+        summary_vector_same_as_node: false,
+        summary_vector_valid_from_ms: 0,
+        summary_vector_model_hash: 0,
+    };
+    while cursor < bytes.len() {
+        let tag = decode_varint(bytes, &mut cursor)?;
+        match (tag >> 3, tag & 0x7) {
+            (1, 0) => value.node_hash = decode_varint(bytes, &mut cursor)?,
+            (CONTEXT_VECTOR_FIELD, 2) => {
+                value.vector = unpack_f32_vector(decode_bytes_ref(bytes, &mut cursor)?)
+            }
+            (CONTEXT_VECTOR_INT8_FIELD, 2) => {
+                value.vector = unpack_i8_vector(decode_bytes_ref(bytes, &mut cursor)?)
+            }
+            (CONTEXT_VECTOR_SCALED_FIELD, 2) => {
+                value.vector = unpack_scaled_vector(decode_bytes_ref(bytes, &mut cursor)?)
+            }
+            (CONTEXT_EMBEDDING_MODEL_FIELD, 0) => {
+                value.embedding_model_hash = decode_varint(bytes, &mut cursor)?
+            }
+            (CONTEXT_SUMMARY_VECTOR_FIELD, 2) => {
+                value.summary_vector = unpack_f32_vector(decode_bytes_ref(bytes, &mut cursor)?)
+            }
+            (CONTEXT_SUMMARY_VECTOR_INT8_FIELD, 2) => {
+                value.summary_vector = unpack_i8_vector(decode_bytes_ref(bytes, &mut cursor)?)
+            }
+            (CONTEXT_SUMMARY_VECTOR_SCALED_FIELD, 2) => {
+                value.summary_vector = unpack_scaled_vector(decode_bytes_ref(bytes, &mut cursor)?)
+            }
+            (CONTEXT_SUMMARY_VECTOR_VALID_FROM_FIELD, 0) => {
+                value.summary_vector_valid_from_ms = decode_varint(bytes, &mut cursor)?
+            }
+            (CONTEXT_SUMMARY_VECTOR_SAME_FIELD, 0) => {
+                value.summary_vector_same_as_node = decode_varint(bytes, &mut cursor)? != 0
+            }
+            (CONTEXT_SUMMARY_VECTOR_MODEL_FIELD, 0) => {
+                value.summary_vector_model_hash = decode_varint(bytes, &mut cursor)?
+            }
+            (_, wire_type) => skip_proto_field(bytes, &mut cursor, wire_type)?,
+        }
+    }
+    Some(value)
+}
+
+fn decode_context_node_vector_proto(bytes: &[u8]) -> Option<Vec<f32>> {
     let mut cursor = 0;
     let mut found: Option<Vec<f32>> = None;
     while cursor < bytes.len() {
@@ -2109,7 +2953,7 @@ const NODE_SUMMARY_VECTOR_FIELDS: VectorFieldSet = VectorFieldSet {
     scaled: CONTEXT_SUMMARY_VECTOR_SCALED_FIELD,
 };
 
-/// f32 vector -> packed little-endian bytes. Explicit LE, not native, so a page written on one
+/// f32 vector -> packed little-endian bytes. Explicit LE, not native, so a block written on one
 /// architecture decodes on another.
 fn pack_f32_vector(vector: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vector.len() * 4);
@@ -2132,12 +2976,12 @@ fn vector_int8_enabled() -> bool {
     )
 }
 
-/// A vector as it will read back once it has been through a page.
+/// A vector as it will read back once it has been through a block.
 ///
 /// Both stored forms round -- the int8 one to a per-vector scale, the uniformly-scaled one to four
 /// decimal places -- so a vector just computed is never equal to the same vector read back. Any
 /// "has this changed?" test written against the raw value answers YES every time, and any "are
-/// these two the same vector?" test answers NO, which here would mean a second node page written
+/// these two the same vector?" test answers NO, which here would mean a second node block written
 /// on every ingest and the equal-copy marker never firing.
 ///
 /// Idempotent: rounding an already-rounded value changes nothing, so this can be applied to a
@@ -2317,7 +3161,7 @@ fn encode_vector_field(out: &mut Vec<u8>, vector: &[f32]) {
     encode_vector_field_as(out, &OWN_VECTOR_FIELDS, vector);
 }
 
-fn encode_varint_field(out: &mut Vec<u8>, field_number: u64, value: u64) {
+pub(crate) fn encode_varint_field(out: &mut Vec<u8>, field_number: u64, value: u64) {
     encode_varint(out, field_number << 3);
     encode_varint(out, value);
 }
@@ -2327,7 +3171,7 @@ fn encode_fixed32_field(out: &mut Vec<u8>, field_number: u64, value: u32) {
     out.extend(value.to_le_bytes());
 }
 
-fn encode_bytes_field(out: &mut Vec<u8>, field_number: u64, value: &[u8]) {
+pub(crate) fn encode_bytes_field(out: &mut Vec<u8>, field_number: u64, value: &[u8]) {
     if value.is_empty() {
         return;
     }
@@ -2336,7 +3180,7 @@ fn encode_bytes_field(out: &mut Vec<u8>, field_number: u64, value: &[u8]) {
     out.extend(value);
 }
 
-fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push((value as u8) | 0x80);
         value >>= 7;
@@ -2344,7 +3188,7 @@ fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-fn decode_varint(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
+pub(crate) fn decode_varint(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
     let mut value = 0_u64;
     for shift in (0..64).step_by(7) {
         let byte = *bytes.get(*cursor)?;
@@ -2364,7 +3208,7 @@ fn decode_fixed32(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
     Some(u32::from_le_bytes(slice.try_into().ok()?))
 }
 
-/// The field's bytes, borrowed from the page rather than copied out of it.
+/// The field's bytes, borrowed from the block rather than copied out of it.
 ///
 /// A caller that reads the bytes and builds something else from them -- every `unpack_*` vector
 /// call -- has no use for an owned copy, and copying costs an allocation that is dropped at the end
@@ -2490,6 +3334,65 @@ pub(crate) mod cached_payload_bytes {
     }
 }
 
+/// Compact JSON bytes inside a list of optional values while retaining binary
+/// byte strings for non-human-readable serializers. The reader accepts both
+/// the encoded string and the older integer-array shape.
+mod response_values {
+    use serde::ser::SerializeSeq;
+
+    struct Encoded<'a>(&'a [u8]);
+
+    impl serde::Serialize for Encoded<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            crate::bytes_serde::serialize(self.0, serializer)
+        }
+    }
+
+    struct Binary<'a>(&'a [u8]);
+
+    impl serde::Serialize for Binary<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+
+    pub fn serialize<S: serde::Serializer>(
+        values: &[Option<Vec<u8>>],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let human_readable = serializer.is_human_readable();
+        let mut seq = serializer.serialize_seq(Some(values.len()))?;
+        for value in values {
+            match value {
+                Some(bytes) if human_readable => seq.serialize_element(&Some(Encoded(bytes)))?,
+                Some(bytes) => seq.serialize_element(&Some(Binary(bytes)))?,
+                None => seq.serialize_element(&Option::<Encoded<'_>>::None)?,
+            }
+        }
+        seq.end()
+    }
+
+    struct Decoded(Vec<u8>);
+
+    impl<'de> serde::Deserialize<'de> for Decoded {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer
+                .deserialize_any(crate::bytes_serde::EitherShape)
+                .map(Decoded)
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Option<Vec<u8>>>, D::Error> {
+        let values = <Vec<Option<Decoded>> as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(values
+            .into_iter()
+            .map(|value| value.map(|decoded| decoded.0))
+            .collect())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommandResponse {
@@ -2507,9 +3410,8 @@ pub enum CommandResponse {
         /// `b'v'` is below the line, where the toll is exactly zero, which is why every fixture in
         /// this area had seen 1.0x and the toll went unpriced.
         ///
-        /// SISTER VARIANTS STILL PAY IT. `Members` and `Values` carry bulk payloads through
-        /// `Vec<Vec<u8>>` and `Vec<Option<Vec<u8>>>`; a field-level annotation does not reach
-        /// inside a container, so they need their own wrapper and are deliberately unchanged.
+        /// `Members` still needs its own wrapper because a field-level annotation does not reach
+        /// inside `Vec<Vec<u8>>`. `Values` uses `response_values` below.
         #[serde(with = "cached_payload_bytes")]
         value: Option<Vec<u8>>,
     },
@@ -2520,6 +3422,7 @@ pub enum CommandResponse {
         members: Vec<Vec<u8>>,
     },
     Values {
+        #[serde(with = "response_values")]
         values: Vec<Option<Vec<u8>>>,
     },
     HashEntries {
@@ -2534,11 +3437,51 @@ pub enum CommandResponse {
     Aggregate {
         value: i64,
     },
+    /// What a merge-reduce append landed: samples written (one per distinct timestamp in the
+    /// request), cells created, cells merged into a member already stored (or repeated within
+    /// the request), and the cells the newest written sample holds afterwards.
+    CellMergeReceipt {
+        samples_written: u64,
+        cells_created: u64,
+        cells_merged: u64,
+        /// Set when the request carried a retry token the key still remembered: the counts above
+        /// are the ones the first application landed and this request wrote nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replayed: bool,
+    },
     SequenceRows {
         rows: Vec<SequenceFeatureRow>,
     },
     SequenceRowGroups {
         groups: Vec<(String, Vec<SequenceFeatureRow>)>,
+    },
+    WindowReduceRanking {
+        ranked: RankedCells,
+    },
+    /// What one rollup call did: samples over the whole series before and after; the cells of the
+    /// bucket folded before and after; the cells the cap removed; the buckets folded (1, or 0 when
+    /// none was unsettled) and the unsettled buckets still below the cutoff. A caller calls again
+    /// until a call folds none.
+    WindowReduceRollupReceipt {
+        samples_before: u64,
+        samples_after: u64,
+        cells_before: u64,
+        cells_after: u64,
+        cells_dropped: u64,
+        buckets_folded: u64,
+        buckets_remaining: u64,
+    },
+    /// What a removal did: the samples of the key before and after, the cells in the window
+    /// before, and the cells removed. A key the shard does not hold answers zeros.
+    WindowReduceRemoveReceipt {
+        samples_before: u64,
+        samples_after: u64,
+        cells_before: u64,
+        cells_removed: u64,
+    },
+    /// The answers of a batch of ranked cell reads, in request order.
+    WindowReduceRankings {
+        rankings: Vec<RankedCells>,
     },
     ContextNode {
         object_key: String,
@@ -2607,6 +3550,9 @@ pub enum CommandResponse {
     /// can tell "not embedded yet" from "embedded to the zero vector".
     ContextNodeEmbeddings {
         embeddings: Vec<(u64, Vec<f32>)>,
+    },
+    ContextNodeVectorProjections {
+        projections: Vec<ContextNodeVectorProjection>,
     },
     ContextTraversedNodes {
         nodes: Vec<ContextTraversedNode>,
@@ -2794,15 +3740,438 @@ pub struct BatchExecuteRequest {
     pub commands: Vec<Command>,
 }
 
+/// Read the same hash fields from many keys without repeating the field names
+/// in every command on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BatchHashMultiGetRequest {
+    pub shard_id: ShardId,
+    pub keys: Vec<String>,
+    pub fields: Vec<String>,
+}
+
+/// One positional row in a compact shared-field hash response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct BatchHashMultiGetRow(
+    #[serde(with = "response_values")] pub Vec<Option<Vec<u8>>>,
+);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchHashMultiGetError {
+    pub index: usize,
+    pub status: Status,
+}
+
+/// A shared-field read response with one top-level status and sparse errors.
+/// Successful rows carry only their positional values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchHashMultiGetResponse {
+    pub status: Status,
+    pub rows: Vec<BatchHashMultiGetRow>,
+    pub errors: Vec<BatchHashMultiGetError>,
+}
+
+/// One entity row in a shared-field hash write. A tuple keeps the binary wire
+/// shape to ``[key, values]`` instead of repeating member names per entity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchHashMultiSetRow(pub String, pub Vec<BatchHashMultiSetValue>);
+
+/// A hash value carried as a native byte string by binary codecs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct BatchHashMultiSetValue(
+    #[serde(with = "crate::bytes_serde::binary")] pub Vec<u8>,
+);
+
+/// Write the same hash fields to many keys without repeating field names in
+/// every command on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchHashMultiSetRequest {
+    pub shard_id: ShardId,
+    pub fields: Vec<String>,
+    pub rows: Vec<BatchHashMultiSetRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+}
+
+/// One row in a shared-field conditional hash write.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchHashTimestampSetRow(
+    pub String,
+    pub i64,
+    pub i32,
+    pub Vec<BatchHashMultiSetValue>,
+);
+
+/// Atomically write shared hash fields when each row's timestamp is newer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchHashTimestampSetRequest {
+    pub shard_id: ShardId,
+    pub fields: Vec<String>,
+    pub timestamp_field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    pub rows: Vec<BatchHashTimestampSetRow>,
+}
+
+/// Binary requests can retain payload slices until the accepted row is encoded for storage.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct BorrowedHashValue<'a>(
+    #[serde(borrow, with = "crate::bytes_serde::borrowed_binary")]
+    pub std::borrow::Cow<'a, [u8]>,
+);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BorrowedHashTimestampRow<'a>(
+    pub String,
+    pub i64,
+    pub i32,
+    #[serde(borrow)] pub Vec<BorrowedHashValue<'a>>,
+);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BorrowedHashTimestampRequest<'a> {
+    pub shard_id: ShardId,
+    pub fields: Vec<String>,
+    pub timestamp_field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(borrow)]
+    pub rows: Vec<BorrowedHashTimestampRow<'a>>,
+}
+
+impl BorrowedHashTimestampRequest<'_> {
+    pub fn into_owned(self) -> BatchHashTimestampSetRequest {
+        #[cfg(test)]
+        BORROWED_VALUE_MATERIALIZATIONS.with(|count| count.set(count.get()
+            + self.rows.iter().flat_map(|row| &row.3)
+                .filter(|value| matches!(value.0, std::borrow::Cow::Borrowed(_))).count()));
+        BatchHashTimestampSetRequest {
+            shard_id: self.shard_id, fields: self.fields, timestamp_field: self.timestamp_field,
+            ttl_ms: self.ttl_ms,
+            rows: self.rows.into_iter().map(|row| BatchHashTimestampSetRow(row.0, row.1, row.2,
+                row.3.into_iter().map(|value| BatchHashMultiSetValue(value.0.into_owned())).collect())).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BORROWED_VALUE_MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_borrowed_value_materializations_for_test() {
+    BORROWED_VALUE_MATERIALIZATIONS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn borrowed_value_materializations_for_test() -> usize {
+    BORROWED_VALUE_MATERIALIZATIONS.with(std::cell::Cell::get)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchConditionalWriteResponse {
+    pub status: Status,
+    pub applied: usize,
+    pub skipped: usize,
+    pub errors: Vec<BatchWriteError>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BatchExecuteResponse {
     pub status: Status,
     pub responses: Vec<ExecuteResponse>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchWriteError {
+    pub index: usize,
+    pub status: Status,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchWriteResponse {
+    pub status: Status,
+    pub applied: usize,
+    pub errors: Vec<BatchWriteError>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_hash_fields_are_encoded_once_per_batch() {
+        let keys: Vec<String> = (0..512)
+            .map(|index| format!("entity-{index:04}"))
+            .collect();
+        let fields: Vec<String> = (0..64)
+            .map(|index| format!("feature-{index:02}"))
+            .collect();
+        let compact = BatchHashMultiGetRequest {
+            shard_id: 1,
+            keys: keys.clone(),
+            fields: fields.clone(),
+        };
+        let expanded = BatchExecuteRequest {
+            shard_id: 1,
+            commands: keys
+                .iter()
+                .map(|key| Command::HashMultiGet {
+                    key: key.clone(),
+                    fields: fields.clone(),
+                })
+                .collect(),
+        };
+
+        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
+        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        assert!(
+            compact_bytes.len() * 20 < expanded_bytes.len(),
+            "shared={} expanded={}",
+            compact_bytes.len(),
+            expanded_bytes.len()
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<BatchHashMultiGetRequest>(&compact_bytes).unwrap(),
+            compact
+        );
+    }
+
+    #[test]
+    fn compact_shared_hash_read_drops_per_row_envelopes() {
+        let values = vec![Some(vec![1, 2, 3]); 16];
+        let compact = BatchHashMultiGetResponse {
+            status: Status::ok(),
+            rows: (0..512)
+                .map(|_| BatchHashMultiGetRow(values.clone()))
+                .collect(),
+            errors: Vec::new(),
+        };
+        let expanded = BatchExecuteResponse {
+            status: Status::ok(),
+            responses: (0..512)
+                .map(|_| ExecuteResponse {
+                    status: Status::ok(),
+                    response: CommandResponse::Values {
+                        values: values.clone(),
+                    },
+                })
+                .collect(),
+        };
+
+        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
+        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        assert!(
+            compact_bytes.len() * 3 < expanded_bytes.len() * 2,
+            "compact={} expanded={}",
+            compact_bytes.len(),
+            expanded_bytes.len()
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<BatchHashMultiGetResponse>(&compact_bytes).unwrap(),
+            compact
+        );
+    }
+
+    #[test]
+    fn shared_hash_write_fields_are_encoded_once_per_batch() {
+        let fields: Vec<String> = (0..64)
+            .map(|index| format!("feature-{index:02}"))
+            .collect();
+        let rows: Vec<BatchHashMultiSetRow> = (0..512)
+            .map(|index| {
+                BatchHashMultiSetRow(
+                    format!("entity-{index:04}"),
+                    (0..fields.len())
+                        .map(|value| BatchHashMultiSetValue(vec![value as u8; 3]))
+                        .collect(),
+                )
+            })
+            .collect();
+        let compact = BatchHashMultiSetRequest {
+            shard_id: 1,
+            fields: fields.clone(),
+            rows: rows.clone(),
+            ttl_ms: None,
+        };
+        let expanded = BatchExecuteRequest {
+            shard_id: 1,
+            commands: rows
+                .iter()
+                .map(|row| Command::HashMultiSet {
+                    key: row.0.clone(),
+                    entries: fields
+                        .iter()
+                        .cloned()
+                        .zip(row.1.iter().map(|value| value.0.clone()))
+                        .collect(),
+                })
+                .collect(),
+        };
+
+        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
+        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        assert!(
+            compact_bytes.len() * 2 < expanded_bytes.len(),
+            "shared={} expanded={}",
+            compact_bytes.len(),
+            expanded_bytes.len()
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<BatchHashMultiSetRequest>(&compact_bytes).unwrap(),
+            compact
+        );
+    }
+
+    #[test]
+    fn compact_batch_write_success_does_not_grow_per_command() {
+        let one = serde_json::to_vec(&BatchWriteResponse {
+            status: Status::ok(),
+            applied: 1,
+            errors: Vec::new(),
+        })
+        .unwrap();
+        let many = serde_json::to_vec(&BatchWriteResponse {
+            status: Status::ok(),
+            applied: 10_000,
+            errors: Vec::new(),
+        })
+        .unwrap();
+
+        assert!(many.len() < 100, "compact response was {} bytes", many.len());
+        assert!(many.len() <= one.len() + 4, "{one:?} -> {many:?}");
+    }
+
+    #[test]
+    fn values_use_compact_json_bytes_and_accept_integer_arrays() {
+        let response = CommandResponse::Values {
+            values: vec![Some(vec![0, 255]), None],
+        };
+        let encoded = serde_json::to_value(&response).unwrap();
+        assert_eq!(encoded["values"][0], "AP8=");
+        assert!(encoded["values"][1].is_null());
+        assert_eq!(serde_json::from_value::<CommandResponse>(encoded).unwrap(), response);
+
+        let older = serde_json::json!({
+            "kind": "values",
+            "values": [[0, 255], null]
+        });
+        assert_eq!(serde_json::from_value::<CommandResponse>(older).unwrap(), response);
+    }
+
+    #[test]
+    fn values_remain_binary_in_msgpack() {
+        let response = CommandResponse::Values {
+            values: vec![Some(vec![0, 255]), None],
+        };
+        let encoded = rmp_serde::to_vec_named(&response).unwrap();
+        assert!(!encoded.windows(4).any(|window| window == b"AP8="));
+        assert_eq!(rmp_serde::from_slice::<CommandResponse>(&encoded).unwrap(), response);
+    }
+
+    /// A RECORD WRITTEN IN THE OLD SHAPE STILL REPLAYS, BYTE FOR BYTE.
+    ///
+    /// The payload field was renamed from `payload_base64` to `payload` and retyped from `String`
+    /// to `Vec<u8>`. Both halves of that can lose data on an existing record, and they fail
+    /// differently:
+    ///
+    ///  * THE KEY. Every record already on disk carries `payload_base64`. Without
+    ///    `alias = "payload_base64"` those records do not parse at all -- and the failure lands at
+    ///    REPLAY, long after the write was acknowledged.
+    ///  * THE ALPHABET. `bytes_serde` writes base64 with `general_purpose::STANDARD`, and the
+    ///    producers encoded with `general_purpose::STANDARD` too. If those differed even in
+    ///    padding, an old record would decode to DIFFERENT BYTES -- silent corruption rather than
+    ///    a parse error, which no round trip over a freshly built value could catch.
+    ///
+    /// So this is asserted over JSON TEXT IN THE OLD SHAPE, hand-written rather than produced by
+    /// this build, which is the only form that can witness either failure.
+    #[test]
+    fn a_blob_record_written_in_the_old_shape_still_decodes_to_the_same_bytes() {
+        // Bytes chosen so the base64 has padding and a non-trivial tail: 5 bytes is 8 base64
+        // characters with one '=' pad, so a padding difference would change the text.
+        let payload: Vec<u8> = vec![0x00, 0x01, 0xfe, 0xff, 0x7b];
+        let encoded = {
+            use base64::engine::general_purpose::STANDARD;
+            use base64::Engine as _;
+            STANDARD.encode(&payload)
+        };
+        assert!(encoded.ends_with('='), "the fixture must exercise padding: {encoded}");
+
+        // ---- the old shape, as a shipped build wrote it: old KEY, base64 STRING value.
+        //
+        // THE RECORD IS INTERNALLY TAGGED. `Command` carries
+        // `#[serde(tag = "kind", rename_all = "snake_case")]`, so a record is one flat object
+        // with a `kind` discriminator beside the variant's own fields -- NOT the externally
+        // tagged `{"ContextResourceBlobPut": {...}}` that a reader of the Rust enum would
+        // assume. Spelling the fixture the wrong way makes it fail to parse for a reason that
+        // has nothing to do with what is under test, which is how this arm first failed.
+        let old_put = format!(
+            r#"{{"kind":"context_resource_blob_put","tenant_hash":7,"payload_base64":"{encoded}"}}"#
+        );
+        match serde_json::from_str::<Command>(&old_put)
+            .expect("a record written before the rename must still parse")
+        {
+            Command::ContextResourceBlobPut {
+                tenant_hash,
+                payload: got,
+            } => {
+                assert_eq!(tenant_hash, 7);
+                assert_eq!(got, payload, "the old record decoded to different bytes");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let old_append = format!(
+            r#"{{"kind":"context_resource_blob_append","tenant_hash":7,"upload_token":"t","payload_base64":"{encoded}"}}"#
+        );
+        match serde_json::from_str::<Command>(&old_append)
+            .expect("a record written before the rename must still parse")
+        {
+            Command::ContextResourceBlobAppend {
+                upload_token,
+                payload: got,
+                ..
+            } => {
+                assert_eq!(upload_token, "t");
+                assert_eq!(got, payload, "the old record decoded to different bytes");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // ---- and the NEW key is accepted too, so the alias did not replace the field name.
+        let new_put = format!(
+            r#"{{"kind":"context_resource_blob_put","tenant_hash":7,"payload":"{encoded}"}}"#
+        );
+        match serde_json::from_str::<Command>(&new_put).expect("the current key must parse") {
+            Command::ContextResourceBlobPut { payload: got, .. } => assert_eq!(got, payload),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // ---- a round trip through what this build writes, so the pair is closed.
+        let round = serde_json::to_string(&Command::ContextResourceBlobPut {
+            tenant_hash: 7,
+            payload: payload.clone(),
+        })
+        .unwrap();
+        // DENOMINATOR FOR THE FIXTURES ABOVE: they are hand-written, so if the record's tagging
+        // ever changes they would stop describing the format while still being valid JSON. This
+        // asserts the shape they were written against is the shape this build emits.
+        assert!(
+            round.starts_with(r#"{"kind":"context_resource_blob_put""#),
+            "the record is no longer internally tagged as the fixtures above assume: {round}"
+        );
+        assert!(
+            round.contains(&encoded),
+            "the current writer must still emit the same base64 text: {round}"
+        );
+        match serde_json::from_str::<Command>(&round).unwrap() {
+            Command::ContextResourceBlobPut { payload: got, .. } => assert_eq!(got, payload),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 
 
     /// Sets TS_VECTOR_INT8 and restores it ON DROP, so a failing assertion cannot leave it set for
@@ -3333,6 +4702,67 @@ mod tests {
         assert_eq!(0, decoded.embedding_model_hash);
     }
 
+    /// A STORED CONTEXT VALUE IS PROTOBUF AND NOTHING ELSE, through all three readers.
+    ///
+    /// The readers of a stored context node (`decode_context_value` and the two vector readers the
+    /// traversal scores candidates with) used to try protobuf and then fall back to parsing the
+    /// bytes as JSON, for values written by a build that stored them that way. Nothing writes one as
+    /// JSON now and there is no installed base, so a JSON value is refused by each of them. The
+    /// denominator is that the JSON IS a node: serde reads it back to the same node, so a refusal
+    /// below is a refusal of a readable value and not of garbage. The control is the same node as
+    /// protobuf, which all three read.
+    #[test]
+    fn a_context_value_is_read_as_protobuf_and_nothing_else() {
+        let node = ContextNode {
+            node_hash: 11,
+            parent_hash: 1,
+            kind: 0,
+            canonical_name: "json-or-proto".to_string(),
+            l0: "the same node, spelled two ways".to_string(),
+            last_event_time_ms: 99,
+            vector: vec![0.5, 0.25],
+            embedding_model_hash: 7,
+            embedding_updated_at_ms: 5,
+            summary_vector: Vec::new(),
+            summary_vector_valid_from_ms: 0,
+            summary_vector_model_hash: 0,
+            status: 0,
+            l1_ref: String::new(),
+            raw_metadata_ref: String::new(),
+        };
+        let as_json = serde_json::to_vec(&node).expect("a node serializes as JSON");
+        let read_back: ContextNode =
+            serde_json::from_slice(&as_json).expect("the JSON is a node serde reads back");
+        assert_eq!(read_back.canonical_name, node.canonical_name, "denominator: the JSON is this node");
+        assert_eq!(read_back.vector, node.vector, "denominator: the JSON is this node");
+
+        assert!(
+            ContextNode::decode_context_value(&as_json).is_none(),
+            "decode_context_value read a JSON node"
+        );
+        assert!(
+            decode_context_node_vector(&as_json).is_none(),
+            "decode_context_node_vector read a JSON node"
+        );
+        assert!(
+            decode_context_node_vector_projection(&as_json).is_none(),
+            "decode_context_node_vector_projection read a JSON node"
+        );
+
+        // THE CONTROL: the same node as protobuf.
+        let proto = node.encode_context_value();
+        let decoded = ContextNode::decode_context_value(&proto).expect("protobuf is read");
+        assert_eq!(
+            (decoded.node_hash, decoded.canonical_name.as_str(), decoded.vector.as_slice()),
+            (node.node_hash, node.canonical_name.as_str(), node.vector.as_slice())
+        );
+        assert_eq!(decode_context_node_vector(&proto), Some(node.vector.clone()));
+        assert_eq!(
+            decode_context_node_vector_projection(&proto).map(|projection| projection.node_hash),
+            Some(node.node_hash)
+        );
+    }
+
     #[test]
     fn a_node_block_written_before_the_fold_still_decodes() {
         // Blocks on disk predate the new tags. Decoding must ignore their absence rather than
@@ -3360,6 +4790,76 @@ mod tests {
         assert!(decoded.vector.is_empty(), "no vector may be invented");
         assert_eq!(legacy.l0, decoded.l0);
         assert_eq!(legacy.canonical_name, decoded.canonical_name);
+    }
+
+    /// A TAG NO WRITER EMITS IS SKIPPED, AND THE NAME NO WRITER USES IS NOT READ.
+    ///
+    /// The node wire once carried `last_event_time_ms` at field 7, `l1_ref` at 9 and
+    /// `raw_metadata_ref` at 10, and the event wire `event_type` at field 4; the decoders still
+    /// filled the struct from them for blocks written by pre-trim builds, and the JSON forms read
+    /// `event_type` and `entity_type` as spellings of `type`. The first release carries no such
+    /// block, and nothing emits any of these, so each is now what any unknown tag or key is:
+    /// skipped. The controls are the live spellings, so a refusal is not a decoder that reads
+    /// nothing.
+    #[test]
+    fn a_tag_or_key_no_writer_emits_is_skipped_and_not_read_into_a_field() {
+        // ---- node: fields 7, 9, 10 ----
+        let mut node_bytes = Vec::new();
+        encode_varint_field(&mut node_bytes, 1, 42);
+        encode_varint_field(&mut node_bytes, 7, 999);
+        encode_bytes_field(&mut node_bytes, 9, b"l1");
+        encode_bytes_field(&mut node_bytes, 10, b"raw");
+        let node = ContextNode::decode_context_proto_value(&node_bytes).expect("a node decodes");
+        assert_eq!(42, node.node_hash, "the control field did not decode");
+        assert_eq!(0, node.last_event_time_ms, "field 7 still fills last_event_time_ms");
+        assert!(node.l1_ref.is_empty(), "field 9 still fills l1_ref");
+        assert!(node.raw_metadata_ref.is_empty(), "field 10 still fills raw_metadata_ref");
+        let mut live = node_bytes.clone();
+        encode_varint_field(&mut live, 6, 123);
+        assert_eq!(
+            123,
+            ContextNode::decode_context_proto_value(&live)
+                .expect("a node decodes")
+                .last_event_time_ms,
+            "control: field 6 is the live home of last_event_time_ms"
+        );
+
+        // ---- event: field 4 ----
+        let mut event_bytes = Vec::new();
+        encode_varint_field(&mut event_bytes, 1, 5);
+        encode_varint_field(&mut event_bytes, 4, 9);
+        let event =
+            ContextEvent::decode_context_proto_value(&event_bytes).expect("an event decodes");
+        assert_eq!(5, event.event_id_hash, "the control field did not decode");
+        assert_eq!(0, event.event_type, "field 4 still fills event_type");
+        let mut live = event_bytes.clone();
+        encode_varint_field(&mut live, 3, 9);
+        assert_eq!(
+            9,
+            ContextEvent::decode_context_proto_value(&live)
+                .expect("an event decodes")
+                .event_type,
+            "control: field 3 is the live home of event_type"
+        );
+
+        // ---- the JSON spellings ----
+        let retired: ContextEvent =
+            serde_json::from_str(r#"{"event_id_hash":1,"event_time_ms":2,"event_type":7}"#)
+                .expect("an event with an unknown key still parses");
+        assert_eq!(0, retired.event_type, "`event_type` is still read as `type`");
+        let live: ContextEvent =
+            serde_json::from_str(r#"{"event_id_hash":1,"event_time_ms":2,"type":7}"#)
+                .expect("an event parses");
+        assert_eq!(7, live.event_type, "control: `type` is the key");
+        let retired: ContextEntity = serde_json::from_str(
+            r#"{"entity_hash":1,"node_hash":2,"updated_at_ms":3,"entity_type":7}"#,
+        )
+        .expect("an entity with an unknown key still parses");
+        assert_eq!(0, retired.entity_type, "`entity_type` is still read as `type`");
+        let live: ContextEntity =
+            serde_json::from_str(r#"{"entity_hash":1,"node_hash":2,"updated_at_ms":3,"type":7}"#)
+                .expect("an entity parses");
+        assert_eq!(7, live.entity_type, "control: `type` is the key");
     }
 
     #[test]
@@ -3579,6 +5079,7 @@ mod tests {
             confidence: 0.97,
             source_event_hashes: vec![5, 6],
             vector: Vec::new(),
+            embedding_model_hash: 0x51A7,
         };
         assert_eq!(
             ContextEntity::decode_context_proto_value(&entity.encode_context_proto_value()),

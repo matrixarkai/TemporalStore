@@ -95,7 +95,7 @@ const BATCH: usize = 100;
 /// xorshift64*, seeded by index, so no two records share a payload.
 ///
 /// A repeated byte compresses, and the biggest class by bytes is a compressing encode: a corpus of
-/// identical values would report the page-byte class at a fraction of its real size and call that
+/// identical values would report the block-byte class at a fraction of its real size and call that
 /// a measurement.
 fn incompressible(len: usize, seed: u64) -> Vec<u8> {
     let mut state = 0x2545_F491_4F6C_DD1D_u64
@@ -437,7 +437,7 @@ fn allocations_outside_every_class_move_no_row() {
 
 /// Nesting: the innermost scope owns the allocation, and the outer one resumes afterwards.
 ///
-/// This is what lets the carried-page copy and the payload encode be told apart from the slab
+/// This is what lets the carried-block copy and the payload encode be told apart from the slab
 /// append they both happen inside, which is the one place classes are genuinely nested in
 /// production.
 #[cfg(feature = "alloc-probe")]
@@ -736,9 +736,18 @@ fn what_a_stored_record_allocates_by_class_at_two_corpus_sizes() {
             measurement.records,
             measurement.counts.classes.report_line()
         );
-        // Non-vacuity: every class this table prints must have moved on this workload, or the
-        // report carries a row that is not a measurement.
+        // Non-vacuity: every class except recency must have moved on this workload. Recency is
+        // deliberately zero because it borrows the key vector the write already owns.
         for class in AllocClass::ALL.iter() {
+            if *class == AllocClass::RecencyStamp {
+                assert_eq!(
+                    measurement.counts.classes.row(*class).allocs,
+                    0,
+                    "recency stamping copied keys at {} records",
+                    measurement.records
+                );
+                continue;
+            }
             assert!(
                 measurement.counts.classes.row(*class).allocs > 0,
                 "{} recorded no allocation at {} records, so it is a row of zeros in a report that \

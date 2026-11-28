@@ -33,8 +33,8 @@ pub struct HashReadDivergenceSample {
 
 /// WHAT THE SERVED HASH WHOLE-OBJECT READ SAW OF ITS TWO SOURCES, PROCESS-WIDE.
 ///
-/// `Command::HashGetAll` resolves field names from the durable container `shard.hashes`, still
-/// consults the page index, and serves the UNION of the two. This is what it observed while doing
+/// `Command::HashGetAll` resolves field names from the durable container `shard.bucket_index.hashes`, still
+/// consults the block index, and serves the UNION of the two. This is what it observed while doing
 /// so.
 ///
 /// READ `reads_served` FIRST. It is the denominator, and without it
@@ -55,7 +55,7 @@ pub struct HashReadDivergenceReport {
     /// THE DENOMINATOR. Whole-object hash reads that got as far as consulting both sources --
     /// reads turned away by the expiry door are not counted, because they consulted neither.
     pub reads_served: u64,
-    /// THE COUNT. Fields the PAGE INDEX named that the durable container did NOT hold, summed
+    /// THE COUNT. Fields the BLOCK INDEX named that the durable container did NOT hold, summed
     /// per (read, field). Only this direction: it is the one that loses a read once the index
     /// stops being consulted. The opposite direction is served from the container by the union
     /// and is not a loss.
@@ -67,9 +67,9 @@ pub struct HashReadDivergenceReport {
     pub last_divergence: Option<HashReadDivergenceSample>,
 }
 
-/// WHAT THE BUCKET MAINTENANCE SCAN SAW OF THE PAGES AND THE OBJECT LIST.
+/// WHAT THE BUCKET MAINTENANCE SCAN SAW OF THE BLOCKS AND THE OBJECT LIST.
 ///
-/// The scan used to ASSIGN the list from the pages, so a list that disagreed was overwritten and
+/// The scan used to ASSIGN the list from the blocks, so a list that disagreed was overwritten and
 /// the disagreement was unobservable. It reconciles now, and these are the figures that makes the
 /// claim "the list already matches a from-scratch recompute" something a reader can check rather
 /// than something a replaced value implied.
@@ -81,17 +81,17 @@ pub struct HashReadDivergenceReport {
 /// figures do; a shard label would describe something this report did not measure.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectIndexDivergenceReport {
-    /// THE DENOMINATOR: buckets whose pages were scanned and compared against their object list.
+    /// THE DENOMINATOR: buckets whose blocks were scanned and compared against their object list.
     pub rebuilds: u64,
-    /// Buckets whose list held nothing and was derived from the pages -- a load or recovery path,
+    /// Buckets whose list held nothing and was derived from the blocks -- a load or recovery path,
     /// not a disagreement. Counted apart so neither can be read as the other.
     pub reconstructs: u64,
-    /// A live page named an object its bucket's list did not hold. The list gains it; nothing
+    /// A live block named an object its bucket's list did not hold. The list gains it; nothing
     /// already filed moves.
-    #[serde(rename = "blocks_named_an_object_the_list_lacked", alias = "pages_named_an_object_the_list_lacked")]
+    #[serde(rename = "blocks_named_an_object_the_list_lacked")]
     pub blocks_named_an_object_the_list_lacked: u64,
-    /// The list held an object no live page names. The list drops it, leaving a placeholder.
-    #[serde(rename = "list_held_an_object_no_block_names", alias = "list_held_an_object_no_page_names")]
+    /// The list held an object no live block names. The list drops it, leaving a placeholder.
+    #[serde(rename = "list_held_an_object_no_block_names")]
     pub list_held_an_object_no_block_names: u64,
     /// How many of those reached the log, which is rate-limited, so a quiet log cannot be mistaken
     /// for a zero count.
@@ -157,7 +157,7 @@ pub struct ShardCompactionReport {
     /// of magnitude here.
     #[serde(default)]
     pub relocated_bytes: u64,
-    /// Pages this round left where they were because it spent a budget -- bytes OR page refs,
+    /// Blocks this round left where they were because it spent a budget -- bytes OR block refs,
     /// whichever ran out first. In practice it is the ref budget: the byte one is 256 MiB and a
     /// store that large is rare, while the ref budget is sized to bound the shard write lock.
     ///
@@ -168,15 +168,15 @@ pub struct ShardCompactionReport {
     pub blocks_left_by_budget: usize,
     #[serde(default)]
     pub bytes_left_by_budget: u64,
-    /// Pages this round left where they were because emptying their slab was not asked for.
+    /// Blocks this round left where they were because emptying their slab was not asked for.
     ///
-    /// Zero for a DIRECT compaction, which relocates every live page by instruction. Non-zero for
+    /// Zero for a DIRECT compaction, which relocates every live block by instruction. Non-zero for
     /// the PERIODIC one, which is told which slabs it is draining and leaves the rest alone --
-    /// relocating a page off a slab that carries no dead space recovers nothing, because the page
+    /// relocating a block off a slab that carries no dead space recovers nothing, because the block
     /// is copied verbatim and the slab it left becomes the one carrying the dead space.
     ///
     /// Unlike `pages_left_by_budget` this does NOT mean the round is unfinished: a later round
-    /// will not want these pages either.
+    /// will not want these blocks either.
     #[serde(default)]
     pub blocks_left_off_drain_set: usize,
     #[serde(default)]
@@ -298,12 +298,9 @@ pub struct ShardExpirySweepReport {
     pub scanned_records: usize,
     #[serde(default)]
     pub skipped_records: usize,
+    /// Actual payload or index reloads, excluding metadata-only expiry of released objects.
     #[serde(default)]
     pub loaded_for_expire: usize,
-    #[serde(default)]
-    pub next_hot_cursor: Option<String>,
-    #[serde(default)]
-    pub next_cold_cursor: Option<String>,
     #[serde(default)]
     pub round_limit: usize,
     #[serde(default)]
@@ -313,10 +310,6 @@ pub struct ShardExpirySweepReport {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardExpirySweepRequest {
     pub shard_id: ShardId,
-    #[serde(default)]
-    pub hot_cursor: Option<String>,
-    #[serde(default)]
-    pub cold_cursor: Option<String>,
     #[serde(default)]
     pub max_hot_buckets_per_round: usize,
     #[serde(default)]
@@ -329,7 +322,6 @@ pub struct ShardExpirySweepRequest {
 pub struct RustStorageObservation {
     pub shard_id: ShardId,
     pub cache: CacheStats,
-    #[serde(alias = "page_store")]
     pub block_store: BlockStoreStats,
     pub observed_memory_hit: bool,
     pub observed_block_cache_hit: bool,
@@ -362,7 +354,7 @@ pub struct StorageRecoveryReport {
     pub block_slab_live_reports: Vec<StorageRecoverySlabLiveReport>,
     pub total_block_refs: usize,
     pub readable_block_refs: usize,
-    /// How many live pages this call actually READ, as opposed to tallied.
+    /// How many live blocks this call actually READ, as opposed to tallied.
     ///
     /// `readable_page_refs` counts the ones that read back, and `all_live_pages_readable`
     /// compares the two -- so without this number a reader cannot tell a call that read
@@ -370,7 +362,7 @@ pub struct StorageRecoveryReport {
     /// the two cases. Equal to `total_page_refs` for an unbounded call.
     #[serde(default)]
     pub probed_block_refs: usize,
-    /// The index into this shard's live-page vector where this call STARTED reading.
+    /// The index into this shard's live-block vector where this call STARTED reading.
     ///
     /// A bounded probe reads a window rather than the whole shard, and successive rounds move
     /// the window along and wrap. Reporting where the window sat is what lets a reader tell
@@ -379,7 +371,7 @@ pub struct StorageRecoveryReport {
     /// call, which starts at the beginning and reads everything.
     #[serde(default)]
     pub readable_probe_cursor: usize,
-    #[serde(alias = "unreadable_page_refs", default)]
+    #[serde(default)]
     pub unreadable_block_refs: Vec<StorageRecoveryBlockError>,
     #[serde(default)]
     pub owner_mismatch_block_refs: Vec<StorageRecoveryBlockOwnerMismatch>,
@@ -391,7 +383,6 @@ pub struct StorageRecoveryReport {
     #[serde(default)]
     pub boundary: StorageRecoveryBoundaryReport,
     #[serde(default)]
-    #[serde(alias = "segment_integrity")]
     pub slab_integrity: StorageSlabIntegrityReport,
     #[serde(rename = "feature_block_layout", default)]
     pub feature_block_layout: StorageFeatureBlockLayoutReport,
@@ -399,7 +390,7 @@ pub struct StorageRecoveryReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageRecoveryBlockError {
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub offset: u64,
     pub length: u64,
@@ -409,7 +400,7 @@ pub struct StorageRecoveryBlockError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageRecoveryBlockOwnerMismatch {
     pub object_key: String,
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub offset: u64,
     pub expected_object_id: u64,
@@ -475,7 +466,7 @@ pub struct StorageFeatureBlockError {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
     pub key: String,
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub offset: u64,
     pub length: u64,
@@ -488,7 +479,7 @@ pub struct StorageFeatureBlockTimestampMismatch {
     pub kind: String,
     pub key: String,
     pub timestamp_ms: u64,
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub offset: u64,
     pub length: u64,
@@ -519,7 +510,7 @@ impl StorageObjectLifecycleReport {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageRecoverySlabLiveReport {
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub physical_bytes: u64,
     pub logical_bytes: u64,
@@ -543,7 +534,7 @@ pub struct StorageRecoverySlabLiveReport {
 /// counting bug, and turning a counting bug into an outage is a worse trade than serving a figure
 /// that was just corrected.
 ///
-/// `slabs_compared` is the DENOMINATOR. A reconcile over a shard with no live pages agrees
+/// `slabs_compared` is the DENOMINATOR. A reconcile over a shard with no live blocks agrees
 /// trivially, and a zero drift is only evidence when something was compared.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockSlabLiveDriftReport {
@@ -552,7 +543,7 @@ pub struct BlockSlabLiveDriftReport {
     pub was_ready: bool,
     /// Slabs named by either side. The denominator for every count below.
     pub slabs_compared: u64,
-    /// Slabs where the two sides disagreed about page refs, bytes, or both.
+    /// Slabs where the two sides disagreed about block refs, bytes, or both.
     pub drifted_slabs: u64,
     /// Maintained minus recomputed, summed over every slab. Signed on purpose: an over-count and
     /// an under-count are different bugs, and a sum of absolute values hides which one happened.
@@ -729,19 +720,20 @@ impl serde::Serialize for SummaryNamed<'_> {
 pub struct StoragePhysicalBlockIndex {
     pub object_key: String,
     pub model_id: String,
+    /// The name of the container element this block belongs to, when it belongs to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub component: Option<String>,
+    pub element_name: Option<String>,
     #[serde(rename = "routing_slot")]
     pub routing_bucket: u32,
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub offset: u64,
     pub length: u64,
-    #[serde(default, alias = "page_id", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_id: Option<u64>,
-    #[serde(rename = "zone_id", default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_slab_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
@@ -839,7 +831,15 @@ pub struct ObjectManagerRuntimeReport {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DumpWalFrameCommitment {
+    pub log_id: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketDumpManifest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wal_frames: Vec<DumpWalFrameCommitment>,
     pub version: u32,
     pub shard_id: ShardId,
     pub manifest_id: String,
@@ -859,6 +859,10 @@ pub struct BucketDumpManifest {
     pub source_manifest_coverage: Vec<BucketDumpSourceCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_manifest_id: Option<String>,
+    /// The manifest a DELTA builds on. Unlike `parent_manifest_id`, which is lineage and may be
+    /// detached by retention, this is a recovery dependency: retention must keep the whole chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_manifest_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_version_handoff: Option<BucketDumpLoadVersionHandoff>,
     pub created_unix_ms: u64,
@@ -1020,6 +1024,8 @@ pub struct BucketDumpManifestPruneReport {
     pub plan: BucketDumpManifestPrunePlan,
     pub removed_manifest_ids: Vec<String>,
     pub removed_marker_files: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Status>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1089,7 +1095,13 @@ pub struct BucketDumpRaftSnapshotRetentionBlock {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageLifecyclePlan {
     pub shard_id: ShardId,
-    #[serde(alias = "dirty_slots")]
+    /// Whether item amplification forced this round's dump to cover every bucket.
+    ///
+    /// Reported because the alternative is a round that dumps the whole shard for a reason
+    /// nothing in its own report mentions. `selected_dump_buckets` would be full and
+    /// `dirty_buckets` nearly empty, and no field would say why.
+    #[serde(default)]
+    pub full_dump_forced_by_item_amplification: bool,
     pub dirty_buckets: Vec<u32>,
     pub selected_dump_buckets: Vec<u32>,
     #[serde(rename = "undumped_wal_records", default)]
@@ -1109,14 +1121,14 @@ pub struct StorageLifecyclePlan {
     /// Every bucket's storage summary, or `None` when this round did not look.
     ///
     /// AN EMPTY VECTOR AND "I DID NOT LOOK" ARE DIFFERENT ANSWERS, and before this field became
-    /// an `Option` they were the same value. Populating it means walking every live page in the
+    /// an `Option` they were the same value. Populating it means walking every live block in the
     /// shard, which the plan did unconditionally because this is an OUTPUT field -- so an idle
     /// shard paid a whole-shard walk every maintenance round to fill a vector that every consumer
     /// reduces to a count or a sum.
     ///
     /// The walk is now conditional (see `storage_lifecycle_plan`), and `None` is what a round
     /// that skipped it reports. It is NOT "the shard has no buckets": a settled shard holding
-    /// millions of live pages reports `None` here on every round. Consumers must not paper over
+    /// millions of live blocks reports `None` here on every round. Consumers must not paper over
     /// it with `unwrap_or_default()` -- a zero derived that way is indistinguishable from a
     /// measured zero, and publishing one as a metric is how an idle shard comes to look empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1125,7 +1137,6 @@ pub struct StorageLifecyclePlan {
     pub stale_block_slab_ids: Vec<u64>,
     #[serde(default)]
     pub reclaim_candidates: Vec<StorageReclaimCandidate>,
-    #[serde(alias = "delayed_destroy_page_segment_ids")]
     pub delayed_destroy_block_slab_ids: Vec<u64>,
     pub reclaimable_physical_bytes: u64,
     pub reasons: Vec<String>,
@@ -1133,7 +1144,7 @@ pub struct StorageLifecyclePlan {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageReclaimCandidate {
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub physical_bytes: u64,
     pub live_physical_bytes: u64,
@@ -1148,8 +1159,8 @@ pub struct StorageReclaimCandidate {
 
 /// What a compaction round would relocate, and why, composed from per-object answers.
 ///
-/// `relocatable_block_refs` is the whole decision: zero means no object holds a page on a slab
-/// anyone wants emptied, so a round would roll a fresh slab, copy every live page onto it
+/// `relocatable_block_refs` is the whole decision: zero means no object holds a block on a slab
+/// anyone wants emptied, so a round would roll a fresh slab, copy every live block onto it
 /// verbatim, and leave the slab it emptied behind as the reason the next round runs.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardCompactionRelocationHint {
@@ -1159,7 +1170,7 @@ pub struct ShardCompactionRelocationHint {
     pub examined_object_count: u64,
     pub relocatable_object_count: u64,
     pub relocatable_block_refs: u64,
-    /// Slabs carrying dead space that objects still hold pages on: compaction's job.
+    /// Slabs carrying dead space that objects still hold blocks on: compaction's job.
     pub drain_block_slab_ids: Vec<u64>,
     /// Slabs holding nothing but dead space: the collector's job, and nothing compaction can act
     /// on. A round triggered by these is the self-retrigger.
@@ -1178,7 +1189,7 @@ pub struct StorageBlockGcReplayCursor {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageBlockGcDependencyBlock {
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub dependency: String,
     #[serde(default)]
@@ -1231,7 +1242,6 @@ pub struct PublicStorageContract {
     pub object_index_entry: String,
     pub storage_zone: String,
     pub stream: String,
-    #[serde(alias = "segment")]
     pub slab: String,
     /// NOT folded into [`Self::slab`], deliberately.
     ///
@@ -1240,7 +1250,6 @@ pub struct PublicStorageContract {
     /// published entry rather than rename a field -- a wire change wearing a rename's clothes.
     /// Everywhere else in the crate a band is spelled slab; here the older name is the payload.
     pub band: String,
-    #[serde(alias = "slot")]
     pub bucket: String,
     pub append_watermark: String,
     pub compaction_watermark: String,
@@ -1295,11 +1304,9 @@ pub struct PublicStorageFeatureShapes {
     pub object_index_entry_fields: Vec<String>,
     pub storage_zone_fields: Vec<String>,
     pub stream_fields: Vec<String>,
-    #[serde(alias = "segment_fields")]
     pub slab_fields: Vec<String>,
     /// NOT folded into [`Self::slab_fields`], for the reason on [`PublicStorageContract::band`].
     pub band_fields: Vec<String>,
-    #[serde(alias = "slot_fields")]
     pub bucket_fields: Vec<String>,
     pub append_watermark_fields: Vec<String>,
     pub compaction_watermark_fields: Vec<String>,
@@ -1474,7 +1481,6 @@ pub struct StorageLifecycleReport {
     pub cache_warmup_block_refs: usize,
     #[serde(default)]
     pub cache_warmup: StorageCacheWarmupReport,
-    #[serde(alias = "delayed_destroy_purged_segments")]
     pub delayed_destroy_purged_slabs: Vec<u64>,
     pub delayed_destroy_purged_bytes: u64,
     /// Slabs the purge's last-chance re-check found LIVE and put back in the store.
@@ -1661,7 +1667,7 @@ impl StorageLifecycleReport {
             "slot_owner_mismatch_count",
             object_lifecycle.owner_mismatch_block_refs,
         );
-        // OMITTED, not zeroed, when the round did not walk the live pages. In a metrics map an
+        // OMITTED, not zeroed, when the round did not walk the live blocks. In a metrics map an
         // absent key is "not measured" and a present 0 is "measured none" -- publishing the
         // second for the first is how a settled shard comes to look like an empty one on a graph.
         // `selected_dump_buckets` alone cannot stand in: it is empty on exactly these rounds.
@@ -1849,10 +1855,10 @@ pub fn default_storage_write_sequence() -> Vec<String> {
     public_storage_strings(&[
         "append_record",
         "route_shard_slot",
-        "choose_page",
-        "append_page_buffer",
+        "choose_block",
+        "append_block_buffer",
         "update_page_index",
-        "flush_page_block_segment",
+        "flush_block_block_segment",
         "update_block_index",
         "publish_append_watermark",
     ])
@@ -1873,7 +1879,7 @@ pub fn default_storage_read_sequence() -> Vec<String> {
 pub fn default_storage_cold_scan_sequence() -> Vec<String> {
     public_storage_strings(&[
         "timestamp_page_index_scan",
-        "no_cache_page_read",
+        "no_cache_block_read",
         "bounded_decode",
         "no_hot_cache_promotion",
     ])
@@ -1961,20 +1967,55 @@ pub struct StorageSafetySnapshot {
     pub physical_reclaim_errors: u64,
 }
 
+/// The ONE quantity a page/block twin metric pair carries, read through both spellings.
+///
+/// # WHY THIS IS NOT AN ADDITION
+///
+/// `stale_page_tombstones` and `stale_block_tombstones` are two NAMES for one number, and so are
+/// `stale_pages_skipped` and `stale_blocks_skipped`. Both producers say so in one expression:
+/// `StorageLifecycleReport::refresh_public_lifecycle_metrics` puts each pair from the same
+/// filter-and-count over `plan.reclaim_candidates` and from the same
+/// `follower_retention_block_count`, and `data_node.rs` inserts the tombstone pair from one
+/// `stats.storage_manager_reclaim_block_runs`. `TWINNED_FIELD_PAIRS_IN_REPORTS` rosters the field
+/// pair they feed as `OneQuantity`.
+///
+/// Adding them therefore counted the quantity TWICE. Five published counters carried it:
+/// `StorageGcSnapshot::gc_eligible_record_count` and `follower_cursor_blocked_reclaim_count`, and
+/// `StorageSafetySnapshot::delete_marker_records`, `gc_eligible_record_count` and
+/// `follower_cursor_blocked_reclaim_count`. A twin pair crossing a summing aggregator is the one
+/// shape where retiring a spelling HALVES a published number instead of leaving it alone, which
+/// is why the census found this and a pair count never could.
+///
+/// # WHY `max` AND NOT ONE CHOSEN SPELLING
+///
+/// `metric` answers 0 for an absent key, and a metrics map assembled by an older build may carry
+/// only the page spelling. Reading just the block spelling would report 0 on those, and reading
+/// just the page spelling freezes the retired name into the arithmetic. `max` is correct in all
+/// three worlds -- page only, block only, both -- and is the conservative reading of the one case
+/// this cannot be right about: if the two have genuinely diverged they are no longer one
+/// quantity, and "at least this many" is the answer that does not under-report a stale record.
+///
+/// This is the only place that knows the pair is one quantity. Four call sites read it, so a
+/// future retirement edits one function.
+fn twinned_metric(metrics: &BTreeMap<String, u64>, page_spelled: &str, block_spelled: &str) -> u64 {
+    metric(metrics, page_spelled).max(metric(metrics, block_spelled))
+}
+
 pub fn storage_safety_snapshot_from_metrics(
     metrics: &BTreeMap<String, u64>,
 ) -> StorageSafetySnapshot {
-    let follower_cursor_blocked_reclaim_count = metric(metrics, "stale_pages_skipped")
-        .saturating_add(metric(metrics, "stale_blocks_skipped"));
+    // ONE quantity under two names, counted once. See `twinned_metric`.
+    let follower_cursor_blocked_reclaim_count =
+        twinned_metric(metrics, "stale_pages_skipped", "stale_blocks_skipped");
+    let stale_delete_markers =
+        twinned_metric(metrics, "stale_page_tombstones", "stale_block_tombstones");
     StorageSafetySnapshot {
         append_watermark: metric(metrics, "append_watermark"),
         compaction_watermark: metric(metrics, "compaction_watermark"),
         delete_marker_records: metric(metrics, "tombstone_records")
-            .saturating_add(metric(metrics, "stale_page_tombstones"))
-            .saturating_add(metric(metrics, "stale_block_tombstones")),
+            .saturating_add(stale_delete_markers),
         gc_eligible_record_count: metric(metrics, "tombstone_records")
-            .saturating_add(metric(metrics, "stale_page_tombstones"))
-            .saturating_add(metric(metrics, "stale_block_tombstones")),
+            .saturating_add(stale_delete_markers),
         reclaimable_bytes: metric(metrics, "reclaimable_bytes"),
         follower_cursor_retention_floor: metric(metrics, "follower_cursor_retention_floor"),
         follower_cursor_blocked_reclaim_count,
@@ -1990,7 +2031,6 @@ pub fn default_storage_safety_snapshot() -> StorageSafetySnapshot {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageAppendWatermarkSample {
     pub shard_id: ShardId,
-    #[serde(alias = "slot_id")]
     pub bucket_id: u32,
     pub log_index: u64,
     pub timestamp_ms: u64,
@@ -2113,18 +2153,22 @@ pub struct StorageGcSnapshot {
 }
 
 pub fn storage_gc_snapshot_from_metrics(metrics: &BTreeMap<String, u64>) -> StorageGcSnapshot {
+    // The two spellings are published SEPARATELY below, each from its own key, because they are
+    // the twin pair itself and a consumer reading either name must still get its own number.
     let stale_page_delete_markers = metric(metrics, "stale_page_tombstones");
     let stale_block_delete_markers = metric(metrics, "stale_block_tombstones");
     let delete_marker_records = metric(metrics, "tombstone_records");
-    let follower_cursor_blocked_reclaim_count = metric(metrics, "stale_pages_skipped")
-        .saturating_add(metric(metrics, "stale_blocks_skipped"));
+    // The AGGREGATES below are where the pair must collapse to one quantity. See
+    // `twinned_metric`: adding the two spellings counted every stale record twice.
+    let follower_cursor_blocked_reclaim_count =
+        twinned_metric(metrics, "stale_pages_skipped", "stale_blocks_skipped");
+    let stale_delete_markers = stale_page_delete_markers.max(stale_block_delete_markers);
     StorageGcSnapshot {
         delete_marker_records,
         stale_page_delete_markers,
         stale_block_delete_markers,
         gc_eligible_record_count: delete_marker_records
-            .saturating_add(stale_page_delete_markers)
-            .saturating_add(stale_block_delete_markers),
+            .saturating_add(stale_delete_markers),
         reclaimable_bytes: metric(metrics, "reclaimable_bytes"),
         compaction_reclaimed_bytes: metric(metrics, "compaction_reclaimed_bytes"),
         physical_reclaimed_bytes: metric(metrics, "physical_reclaimed_bytes"),
@@ -2145,11 +2189,8 @@ pub fn default_storage_gc_snapshot() -> StorageGcSnapshot {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoragePageAddressSample {
     pub shard_id: u64,
-    #[serde(rename = "zone_id")]
     pub stored_slab_id: u64,
-    #[serde(alias = "segment_id")]
     pub slab_id: u64,
-    #[serde(alias = "page_id")]
     pub block_id: u64,
     pub offset: u64,
     pub length: u64,
@@ -2159,7 +2200,6 @@ pub struct StoragePageAddressSample {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageBlockAddressSample {
     pub shard_id: u64,
-    #[serde(rename = "zone_id")]
     pub stored_slab_id: u64,
     pub block_id: u64,
     pub offset: u64,
@@ -2171,7 +2211,6 @@ pub struct StorageBlockAddressSample {
 pub struct StoragePageIndexEntrySample {
     pub logical_key: String,
     pub timestamp_range: Option<(u64, u64)>,
-    #[serde(alias = "page_addresses")]
     pub block_addresses: Vec<StoragePageAddressSample>,
     pub append_watermark: u64,
     pub generation: u64,
@@ -2181,7 +2220,6 @@ pub struct StoragePageIndexEntrySample {
 pub struct StorageBlockIndexEntrySample {
     pub page_address: StoragePageAddressSample,
     pub block_address: StorageBlockAddressSample,
-    #[serde(rename = "band")]
     pub stored_slab_id: u64,
     pub checksum: String,
     pub generation: u64,
@@ -2192,7 +2230,6 @@ pub struct StorageObjectIndexEntrySample {
     pub model: String,
     pub table: String,
     pub object_key: String,
-    #[serde(alias = "page_chain")]
     pub block_chain: Vec<StoragePageAddressSample>,
     #[serde(rename = "tombstone")]
     pub delete_marker: bool,
@@ -2204,15 +2241,10 @@ pub struct StorageIndexSnapshot {
     pub page_index_entry_count: u64,
     pub block_index_entry_count: u64,
     pub object_index_entry_count: u64,
-    #[serde(alias = "slot_index_entry_count")]
     pub bucket_index_entry_count: u64,
-    #[serde(alias = "slot_object_ref_count")]
     pub bucket_object_ref_count: u64,
-    #[serde(alias = "slot_page_ref_count")]
     pub bucket_block_ref_count: u64,
-    #[serde(alias = "page_address_count")]
     pub block_address_count: u64,
-    #[serde(alias = "unreadable_page_refs")]
     pub unreadable_block_refs: u64,
     pub checksum_mismatches: u64,
     pub missing_owner_ref_count: u64,
@@ -2261,33 +2293,27 @@ pub fn default_storage_index_snapshot() -> StorageIndexSnapshot {
 /// slab's block range and reclaim state. Two shapes over one entity, not two levels -- "zone"
 /// and "band" were both older names for a slab, and the wire still uses them.
 pub struct StorageSlabUsageSample {
-    #[serde(rename = "zone_id")]
     pub stored_slab_id: u64,
     pub total_bytes: u64,
     pub used_bytes: u64,
     pub stale_bytes: u64,
-    #[serde(alias = "segments")]
     pub slabs: Vec<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageStreamSample {
     pub stream_id: String,
-    #[serde(alias = "segments")]
     pub slabs: Vec<u64>,
     pub rollover_count: u64,
-    #[serde(alias = "sealed_segment_count")]
     pub sealed_slab_count: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageSlabSample {
-    #[serde(alias = "segment_id")]
     pub slab_id: u64,
     /// The same number as [`Self::slab_id`], always -- see
     /// [`crate::block_store::BlockStoreSlabDescriptor::stored_slab_id`]. Kept because it
     /// serializes, under the older key, and the compat corpora carry it.
-    #[serde(rename = "band")]
     pub stored_slab_id: u64,
     pub start_offset: u64,
     pub sealed: bool,
@@ -2296,7 +2322,6 @@ pub struct StorageSlabSample {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageSlabSlabSample {
-    #[serde(rename = "band")]
     pub stored_slab_id: u64,
     pub block_range: Vec<u64>,
     pub reclaim_state: String,
@@ -2305,11 +2330,9 @@ pub struct StorageSlabSlabSample {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageBucketSample {
-    #[serde(alias = "slot_id")]
     pub bucket_id: u32,
     pub dirty_generation: u64,
     pub object_refs: Vec<u64>,
-    #[serde(alias = "page_refs")]
     pub block_refs: Vec<StoragePageAddressSample>,
     #[serde(rename = "tombstones")]
     pub delete_markers: Vec<String>,
@@ -2318,39 +2341,27 @@ pub struct StorageBucketSample {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageTopologySnapshot {
-    #[serde(alias = "storage_zone_count")]
     pub storage_slab_count: u64,
-    #[serde(alias = "active_storage_zones")]
     pub active_storage_slabs: u64,
-    #[serde(alias = "sealed_storage_zones")]
     pub sealed_storage_slabs: u64,
-    #[serde(alias = "stream_segment_count")]
     pub stream_slab_count: u64,
-    #[serde(alias = "segment_open_count")]
     pub slab_open_count: u64,
-    #[serde(alias = "segment_sealed_count")]
     pub slab_sealed_count: u64,
     pub delayed_destroy_backlog: u64,
-    #[serde(alias = "storage_zone_total_bytes")]
     pub storage_slab_total_bytes: u64,
-    #[serde(alias = "storage_zone_used_bytes")]
     pub storage_slab_used_bytes: u64,
-    #[serde(alias = "storage_zone_stale_bytes")]
     pub storage_slab_stale_bytes: u64,
     pub append_log_replay_records: u64,
     pub append_log_reclaimed_records: u64,
     #[serde(default)]
-    #[serde(rename = "storage_zone_samples")]
     pub storage_slab_usage_samples: Vec<StorageSlabUsageSample>,
     #[serde(default)]
     pub stream_samples: Vec<StorageStreamSample>,
     #[serde(default)]
-    #[serde(alias = "segment_samples")]
     pub slab_samples: Vec<StorageSlabSample>,
     #[serde(default)]
     pub slab_range_samples: Vec<StorageSlabSlabSample>,
     #[serde(default)]
-    #[serde(alias = "slot_samples")]
     pub bucket_samples: Vec<StorageBucketSample>,
 }
 
@@ -2585,10 +2596,6 @@ pub fn default_storage_write_contract(
         contract_u64(metric(metrics, "append_durability_failures")),
     );
     contract.insert(
-        "page_writes".to_string(),
-        contract_u64(metric(metrics, "page_writes")),
-    );
-    contract.insert(
         "block_writes".to_string(),
         contract_u64(metric(metrics, "block_writes")),
     );
@@ -2646,8 +2653,8 @@ pub fn default_storage_read_contract(
         contract_u64(metric(metrics, "block_index_lookup_ms")),
     );
     contract.insert(
-        "page_reads".to_string(),
-        contract_u64(metric(metrics, "page_reads")),
+        "block_reads".to_string(),
+        contract_u64(metric(metrics, "block_reads")),
     );
     contract.insert(
         "decode_records_ms".to_string(),
@@ -2809,31 +2816,31 @@ pub fn default_storage_index_contract(
     );
     contract.insert(
         "slot_index".to_string(),
-        contract_text("slot -> object/page refs"),
+        contract_text("slot -> object/block refs"),
     );
     contract.insert(
         "object_index_entry".to_string(),
-        contract_text("{model/table/object_key} -> current page chain"),
+        contract_text("{model/table/object_key} -> current block chain"),
     );
     contract.insert(
         "page_index".to_string(),
-        contract_text("logical timestamp/key ranges -> page addresses"),
+        contract_text("logical timestamp/key ranges -> block addresses"),
     );
     contract.insert(
         "block_index".to_string(),
-        contract_text("page addresses -> physical durable locations"),
+        contract_text("block addresses -> physical durable locations"),
     );
     contract.insert(
         "required_behaviors".to_string(),
         contract_string_list(&[
             "page_address_encode_decode",
             "page_address_stable_order",
-            "timestamp_range_page_lookup",
+            "timestamp_range_block_lookup",
             "slot_index_maps_slot_to_object_page_refs",
             "object_index_maps_model_table_object_key_to_page_chain",
             "page_index_maps_logical_ranges_to_page_addresses",
             "block_index_maps_page_addresses_to_durable_locations",
-            "restart_rebuilds_page_block_object_indexes",
+            "restart_rebuilds_block_block_object_indexes",
         ]),
     );
     contract.insert(
@@ -3009,6 +3016,27 @@ pub struct StorageWalReclaimPlan {
     pub blocker_reasons: Vec<String>,
 }
 
+/// One bucket's gauges: how many objects and blocks it holds and how many bytes those blocks are.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BucketGauge {
+    pub routing_bucket: u32,
+    pub object_count: u64,
+    pub block_count: u64,
+    pub block_bytes: u64,
+}
+
+/// What one bounded sweep over a shard's buckets read.
+///
+/// `next_after` is where the next sweep resumes, or `None` once this one reached the last bucket,
+/// so the sweep after that starts again from the first. A gauge is a sample, not a census: a bucket
+/// that appears or vanishes between two sweeps is seen or missed once.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BucketGaugeSweep {
+    pub gauges: Vec<BucketGauge>,
+    pub next_after: Option<u32>,
+    pub buckets_total: usize,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageWalReclaimReport {
     pub plan: StorageWalReclaimPlan,
@@ -3054,6 +3082,10 @@ pub struct StorageIndexGcReport {
     pub removable_records_before_budget: usize,
     pub budget_exhausted: bool,
     pub bytes_before: u64,
+    /// The bytes of `bytes_before` that sit below the retain floor: what the byte threshold is
+    /// compared against.
+    #[serde(default)]
+    pub removable_bytes_before: u64,
     pub bytes_after: u64,
     pub threshold_triggered: bool,
     pub usage_ratio_triggered: bool,
@@ -3067,7 +3099,7 @@ pub struct StorageIndexGcReport {
 /// materializes the base index at `wal_anchor` and folds the catalog anchor, everything the
 /// base reflects is redundant: index-log records whose own WAL anchor is at or below
 /// `wal_anchor`, and WAL records at or below it (clamped by the block-retention floor, which
-/// pins any record still holding the only copy of a served page).
+/// pins any record still holding the only copy of a served block).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogDumpReclaimReport {
     pub shard_id: ShardId,
@@ -3087,10 +3119,21 @@ pub struct CatalogDumpReclaimReport {
     /// dropped with `.ok()` and each field then read through `unwrap_or_default()`.
     #[serde(default)]
     pub index_log_sweep_failed: bool,
+    /// Records removed from the active WAL file; sealed-segment retirement is counted below.
     pub wal_records_removed: usize,
+    /// Active WAL file sizes, excluding the sealed segments counted separately below.
     pub wal_bytes_before: u64,
     pub wal_bytes_after: u64,
-    /// The write-ahead-log sweep returned an error and the three fields above are defaults.
+    /// Whole WAL segments retired without rewriting their records.
+    #[serde(default)]
+    pub wal_segments_dropped: usize,
+    #[serde(default)]
+    pub wal_segment_bytes_dropped: u64,
+    #[serde(default)]
+    pub wal_bytes_copied: u64,
+    #[serde(default)]
+    pub wal_rewrite_skipped: bool,
+    /// The write-ahead-log sweep returned an error and its fields are defaults.
     ///
     /// This is the field that makes the difference sayable. An errored sweep and an empty one
     /// both report `(0, 0, 0)`, so a zero release could mean the log had nothing to give, or
@@ -3136,7 +3179,7 @@ pub struct StorageEvictionReport {
     pub cache_entries_removed: usize,
     pub cache_disk_bytes_removed: u64,
     pub dropped_object_count: usize,
-    /// Victims whose resident page list was RELEASED: the node stays routable, its per-page
+    /// Victims whose resident block list was RELEASED: the node stays routable, its per-block
     /// entries are gone, and the next read through it loads them back.
     ///
     /// Distinct from `cache_entries_removed`, which is what `evict_cache` has always freed. Until
@@ -3148,7 +3191,7 @@ pub struct StorageEvictionReport {
     #[serde(default)]
     pub bucket_index_blocks_released: usize,
     /// Victims a release was attempted on and refused -- dirty, deleted, already released, or
-    /// holding a page the model maps could not rebuild. A release that did nothing and a release
+    /// holding a block the model maps could not rebuild. A release that did nothing and a release
     /// that was declined are different answers and a round that reports only the first cannot be
     /// acted on.
     #[serde(default)]
@@ -3206,7 +3249,6 @@ pub struct StorageMergedDumpLoadPolicyReport {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageCacheWarmupReport {
     pub shard_id: ShardId,
-    #[serde(alias = "selected_slots")]
     pub selected_buckets: Vec<u32>,
     pub considered_block_refs: usize,
     pub skipped_block_refs: usize,
@@ -3257,6 +3299,24 @@ pub struct StorageRecoveryBoundaryReport {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageLifecycleRequest {
     pub shard_id: ShardId,
+    /// PARTS PER MILLION of item amplification that forces a FULL dump. **0 disables it.**
+    ///
+    /// The design being followed caps amplification by construction rather than publishing a
+    /// ratio: its full-dump decision ORs in `total_item >= live_items * 2`, and a full dump
+    /// re-serializes from the live set, so the figure resets to 1.0 and can never exceed the
+    /// cap for long. 2_000_000 ppm is that 2.0x.
+    ///
+    /// A PARAMETER AND NOT AN ENVIRONMENT READ, deliberately. A threshold passed in makes the
+    /// plan a pure function of its inputs, so the predicate is testable without touching
+    /// process-wide state -- this crate already has tests that pass alone and fail at four
+    /// threads because of exactly that. It also means a reader of the plan can see what
+    /// decided the dump instead of having to know which variable was set.
+    ///
+    /// OFF BY DEFAULT, because forcing a full dump is an IO change and nothing here has
+    /// measured what one costs on a large shard. `enable_evict` ships off for the same
+    /// reason.
+    #[serde(default)]
+    pub item_amplification_full_dump_ppm: u64,
     #[serde(default)]
     pub selected_dump_buckets: Vec<u32>,
     #[serde(default)]
@@ -3326,12 +3386,14 @@ pub struct StorageManagerCycleRequest {
     pub dry_run: bool,
     #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_prepare: bool,
+    /// Publish dirty-slot dumps. Physical log retirement is controlled by `enable_block_reclaim`.
     #[serde(rename = "enable_wal_reclaim", default = "default_storage_manager_stage_enabled")]
     pub enable_wal_reclaim: bool,
     #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_evict: bool,
     #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_expire: bool,
+    /// Collect page-store garbage and published log prefixes, subject to retention fences.
     #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_block_reclaim: bool,
     #[serde(default = "default_storage_manager_stage_enabled")]
@@ -3359,27 +3421,13 @@ pub struct StorageManagerCycleRequest {
     pub warm_cache: bool,
     #[serde(default = "default_storage_manager_eviction_threshold")]
     pub eviction_memory_pressure_threshold: u64,
-    /// Buckets evicted per round. **Zero means no limit**, as it does on every other bound in
-    /// this request -- not "evict nothing", which is what the sampled selection used to read it
-    /// as while the exhaustive selection read it as "evict everything".
+    /// Buckets evicted per round. Zero selects no victims and performs no eviction work.
     #[serde(default = "default_eviction_batch_limit")]
     pub eviction_batch_limit: usize,
     #[serde(default)]
     pub eviction_dump_before_evict: bool,
-    /// Dump and release a shard's resident page lists once THAT SHARD'S OWN index passes this
-    /// many bytes. **Zero means no bound**, as it does on every other bound here.
-    ///
-    /// GATED ON ITSELF, NOT ON `enable_evict`, and that is still the point of it even now that
-    /// `enable_evict` defaults on. The stage flag carries a threshold, and the shipped threshold is
-    /// 0 -- "evicts whenever it runs" -- so a trigger that inherited the flag's state would have
-    /// inherited an always-open gate. This bound reads `bucket_index_resident_bytes` and nothing
-    /// else: per-shard, and the only term a release can reduce. On the periodic loop the higher of
-    /// the two bars wins, which is how a non-zero value here closes the gate the flag opens.
-    ///
-    /// Measured at 40,040 keys on the shipped routing range: the per-key index falls from 223.2 to
-    /// 26.6 B/key and the whole resident index from 326.3 to 130.6 B/key, with every read still
-    /// answering. The shard's own index figure was 1,430,016 B there, so a bound below that fires;
-    /// a deployment sizing this picks the resident index it is willing to hold per shard.
+    /// Resident bucket-index limit in bytes. Zero disables this limit.
+    /// Requires `enable_evict`; the lower nonzero memory limit controls the stage.
     #[serde(default = "default_index_resident_limit_bytes")]
     pub index_resident_limit_bytes: u64,
     // `eviction_delete_drop` WAS HERE AND IS RETIRED. A stored request that still carries it parses
@@ -3390,11 +3438,8 @@ pub struct StorageManagerCycleRequest {
     pub max_expire_hot_buckets_per_round: usize,
     #[serde(default = "default_max_expire_cold_buckets_per_round")]
     pub max_expire_cold_buckets_per_round: usize,
-    #[serde(default)]
-    pub expire_hot_cursor: Option<String>,
-    #[serde(default)]
-    pub expire_cold_cursor: Option<String>,
-    #[serde(default)]
+    /// Periodic expiry includes released buckets unless explicitly disabled.
+    #[serde(default = "default_storage_manager_stage_enabled")]
     pub load_cold_buckets_for_expire: bool,
     #[serde(default)]
     pub follower_replay_cursors: Vec<BucketDumpFollowerReplayCursor>,
@@ -3434,10 +3479,12 @@ pub struct StorageManagerCycleRequest {
     /// reports through `skipped_by_budget_count`.
     #[serde(default = "default_block_gc_max_destroy_slabs_per_round")]
     pub block_gc_max_destroy_slabs_per_round: usize,
-    /// Physical bytes this round may destroy. 0 means no bound, and 0 is what ships -- see
-    /// [`DEFAULT_BLOCK_GC_MAX_DESTROY_PHYSICAL_BYTES_PER_ROUND`] for why a ceiling below one slab
-    /// target stops the collector permanently rather than bounding it. When both are set,
-    /// whichever is reached first stops the round and the remainder is the next round's candidates.
+    /// Physical bytes this round may destroy. 0 means no bound; one slab target is what ships.
+    ///
+    /// A SPENDING bound -- see [`DEFAULT_BLOCK_GC_MAX_DESTROY_PHYSICAL_BYTES_PER_ROUND`]. The
+    /// first candidate of a round is always admitted and the round yields once the budget is
+    /// spent, so no value here can switch the stage off. When both ceilings are set, whichever is
+    /// reached first ends the round and the remainder is the next round's candidates.
     #[serde(default = "default_block_gc_max_destroy_physical_bytes_per_round")]
     pub block_gc_max_destroy_physical_bytes_per_round: u64,
     /// Bytes the active data slab must hold before the prepare stage rolls a fresh one.
@@ -3470,7 +3517,7 @@ pub struct StorageManagerCycleRequest {
 /// | bound | value | what it bounds |
 /// |---|---|---|
 /// | index-log records per round | 200 | records the sweep removes through its budgeted loop. Whole sealed pieces are unlinked by name and do NOT pass through it, so a round removes far more than this; see `what_each_maintenance_bound_costs_per_round` |
-/// | index-log size before a sweep | 1 MiB | the log must reach this before a sweep is worth its gate cost. Below it the stage declines and says so |
+/// | removable index-log bytes before a sweep | 1 MiB | the bytes already below the retain floor must reach this before a sweep is worth its gate cost. Below it the stage declines and says so |
 /// | removable share before a sweep | 50% | half the log must be removable before it is rewritten, so a rewrite never copies more live records than it drops |
 /// | hot buckets expired per round | 100 | due keys taken from the in-memory deadline order. Measured biting exactly: 320 due, 100 taken |
 /// | cold buckets expired per round | 5 | due keys whose record has left memory. Twenty times smaller than hot because each one costs a load before it can be expired |
@@ -3480,13 +3527,15 @@ pub struct StorageManagerCycleRequest {
 /// | compacted slab destroy grace | 24 h | how long a vacated slab stays readable after the collector decides it is dead |
 ///
 /// A round's cost is the bound TIMES the loop rate, so these values and the loop interval are one
-/// setting. At the shipped 1,000 ms interval a round of 200 index-log records is 200 records a
-/// second; the same bounds on a 30 ms loop would be 6,660. Changing one without the other changes
+/// setting. At a 1,000 ms interval a round of 200 index-log records is 200 records a second;
+/// the same bounds on a 30 ms loop would be 6,660. The data server ships a 30,000 ms interval
+/// (`MATRIXARK_STORAGE_MANAGER_INTERVAL_MS`), where the same round is under 7 records a second. Changing one without the other changes
 /// the maintenance throughput by that ratio, which is the thing to check before either moves.
 pub const DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND: usize = 200;
-/// Index-log size below which a sweep is not worth running. Matches the post-dump sweep's
-/// reclaimable-bytes threshold, so the two things that rewrite this log agree about when it is
-/// too small to bother with.
+/// Removable index-log bytes below which a sweep is not worth running. The quantity is the bytes
+/// of records already below the retain floor, not the size of the whole log: a large log that is
+/// nearly all live has nothing to give. The post-dump sweep asks the same question of the same
+/// bytes with its own floor (`DEFAULT_INDEX_GC_MIN_RECLAIMABLE_BYTES`).
 pub const DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD: u64 = 1024 * 1024;
 /// Share of the log's records that must be removable before a sweep runs, in basis points.
 pub const DEFAULT_INDEX_GC_USAGE_RATIO_TRIGGER_BASIS_POINTS: u64 = 5_000;
@@ -3500,16 +3549,16 @@ pub const DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND: usize = 5;
 /// Buckets evicted per round once the cache is over its memory pressure threshold.
 pub const DEFAULT_EVICTION_BATCH_LIMIT: usize = 10;
 
-/// The per-shard resident-index bound `StorageManagerCycleRequest` ships, named rather than
-/// written twice.
-///
-/// It was a literal here and the periodic loop had no field for it at all, so the two pipelines
-/// could not be compared on it. Measured on the shipped `0..1023` routing range, the resident index
-/// runs about 39.4 B a key (`data_node::tests::evict_live::\
-/// what_a_default_eviction_threshold_has_to_clear`), so this bound is reached at roughly 1.7 M keys
-/// in one shard. That is the scale it is a bound at -- stated here because a byte figure on its own
-/// says nothing about when it fires.
-pub const DEFAULT_INDEX_RESIDENT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+/// No implicit resident-index limit. A configured nonzero limit enables pressure checks.
+pub const DEFAULT_INDEX_RESIDENT_LIMIT_BYTES: u64 = 0;
+
+pub(crate) fn configured_eviction_memory_limit(pressure_limit: u64, index_limit: u64) -> Option<u64> {
+    match (pressure_limit, index_limit) {
+        (0, 0) => None,
+        (0, limit) | (limit, 0) => Some(limit),
+        (left, right) => Some(left.min(right)),
+    }
+}
 /// Garbage share a slab must carry before GC will reclaim it, in basis points.
 ///
 /// Expected to be INERT today, and set anyway so the policy is stated rather than implied: our
@@ -3541,22 +3590,34 @@ pub const DEFAULT_BLOCK_GC_MIN_SLAB_GARBAGE_BASIS_POINTS: u64 = 5_000;
 /// this stage -- the reason to have it is that `0` admitted an unbounded round at all, and the two
 /// `skipped_by_budget_*` figures the stage reports could never be anything but 0 while it did.
 pub const DEFAULT_BLOCK_GC_MAX_DESTROY_SLABS_PER_ROUND: usize = 500;
+/// Candidate slabs one periodic block-GC round examines before it yields.
+pub const DEFAULT_BLOCK_GC_MAX_SCAN_SLABS_PER_ROUND: usize = 500;
 
-/// The byte half of the same ceiling -- and it ships at 0, NO BOUND, on purpose.
+/// The byte half of the same ceiling, and it is a SPENDING bound.
 ///
-/// A sub-slab byte ceiling does not bound this stage, it switches it off for ever. The budget is
-/// applied per candidate as `selected_physical_bytes + candidate.bytes > max_destroy_physical_bytes`,
-/// and `selected_physical_bytes` starts at 0, so when one slab is larger than the whole ceiling the
-/// FIRST candidate already exceeds it -- and so does every other, round after round.
-/// `DEFAULT_BLOCK_SLAB_TARGET_BYTES` is `1 << 30`, one gibibyte, so any ceiling below that selects
-/// nothing and the collector never destroys a slab again while it is in force. The count ceiling
-/// beside this one has no such edge: it compares a LENGTH against a LENGTH, so a ceiling of n
-/// always admits n candidates.
+/// The budget asks whether it has already been spent -- `selected_physical_bytes >= ceiling` --
+/// not whether the next candidate would overshoot it. So the first candidate of a round always
+/// goes through and the round yields once the budget is gone. That is what makes every value of
+/// this ceiling safe, and the reason it matters is the unit: a slab targets
+/// `DEFAULT_BLOCK_SLAB_TARGET_BYTES`, one gibibyte. Under the overshoot form this once had, any
+/// value below one slab target rejected the first candidate and every candidate behind it, for
+/// ever -- a budget whose unit exceeds the budget is a closed gate, not a small bound -- which is
+/// why it had to ship at 0 meaning NO BOUND.
 ///
-/// `a_byte_ceiling_below_one_slab_would_stop_the_collector_dead` measures that, and
-/// `the_shipped_byte_ceiling_is_zero_or_at_least_one_slab` is the guard: this value may go non-zero
-/// only at or above one slab target, whatever the slab target becomes.
-pub const DEFAULT_BLOCK_GC_MAX_DESTROY_PHYSICAL_BYTES_PER_ROUND: u64 = 0;
+/// ONE SLAB TARGET is the operational value, denominated in this store's own unit rather than in
+/// bytes chosen against some other granularity. At the shipped slab target that means a round
+/// destroys ONE slab and yields, which is the smallest write-path hold this stage can have:
+/// destroying a slab is an unlink plus the accounting that follows it, and the round holds the
+/// store while it happens. What a bounded round leaves behind is the next round's candidate set,
+/// highest-garbage first, so bounding costs round count and not progress.
+///
+/// The count ceiling beside this one stays the bound that BINDS whenever slabs are small, since it
+/// compares a length against a length. At the default slab target this byte ceiling is reached
+/// first, which is deliberate, and
+/// `block_store::tests::a_sub_slab_byte_budget_admits_one_slab_then_yields` drives the planner to
+/// show it admitting rather than refusing.
+pub const DEFAULT_BLOCK_GC_MAX_DESTROY_PHYSICAL_BYTES_PER_ROUND: u64 =
+    crate::storage_config::DEFAULT_BLOCK_SLAB_TARGET_BYTES;
 
 /// Dirty buckets one round may dump.
 ///
@@ -3637,12 +3698,12 @@ impl Default for StorageManagerCycleRequest {
             dry_run: false,
             // SIXTY-FOUR MEBIBYTES OF RESIDENT INDEX PER SHARD, and here is the arithmetic rather
             // than a round number chosen for looking like one. The quantity this bounds is
-            // `bucket_index_resident_bytes`, which is pages x `size_of::<BlockIndex>()`; measured,
-            // a 40,040-key shard with 40,080 pages holds 1,430,016 B of it, so 64 MiB is about
-            // 1.8 million pages -- roughly a 1.8-million-key shard before the bound first fires.
+            // `bucket_index_resident_bytes`, which is blocks x `size_of::<BlockIndex>()`; measured,
+            // a 40,040-key shard with 40,080 blocks holds 1,430,016 B of it, so 64 MiB is about
+            // 1.8 million blocks -- roughly a 1.8-million-key shard before the bound first fires.
             //
             // So it is a CAP, not a scheduler: a shard under that size never notices it, and one
-            // over it dumps and releases its page lists instead of growing without limit. That is
+            // over it dumps and releases its block lists instead of growing without limit. That is
             // the behaviour the comparison design gets from a space-amplification bound, and the
             // measured effect when it does fire is the whole index going 301.2 -> 105.5 B/key with
             // every read still answering.
@@ -3669,9 +3730,7 @@ impl Default for StorageManagerCycleRequest {
             eviction_dump_before_evict: false,
             max_expire_hot_buckets_per_round: DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND,
             max_expire_cold_buckets_per_round: DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND,
-            expire_hot_cursor: None,
-            expire_cold_cursor: None,
-            load_cold_buckets_for_expire: false,
+            load_cold_buckets_for_expire: true,
             follower_replay_cursors: Vec::new(),
             raft_snapshot_refs: Vec::new(),
             block_gc_shared_store_cursors: Vec::new(),
@@ -3710,8 +3769,8 @@ fn default_storage_manager_eviction_threshold() -> u64 {
 /// lives in, and the two answers want opposite work. An aggregate also hides the element: one
 /// stage that is correctly bounded can hold the total down while three beside it are not.
 ///
-/// `live_block_entries` counts whole-shard live-page entries MATERIALIZED -- an owned entry per
-/// live page, the expensive walk. `bucket_block_index_visits` counts the cheaper-looking
+/// `live_block_entries` counts whole-shard live-block entries MATERIALIZED -- an owned entry per
+/// live block, the expensive walk. `bucket_block_index_visits` counts the cheaper-looking
 /// `block_index` passes, which run inside loops over buckets and so cost a product rather than a
 /// sum. They are different walks and are reported apart, because a stage can be flat in one and
 /// growing in the other.
@@ -3742,6 +3801,11 @@ pub struct StorageManagerStageReport {
     pub last_run_unix_ms: u64,
     #[serde(default)]
     pub duration_ms: u64,
+    /// The stage's own time in MICROSECONDS. `duration_ms` truncates to whole
+    /// milliseconds, so every stage of a sub-millisecond round reports 0 there and the
+    /// breakdown cannot name the stage that paid. Additive: `duration_ms` is unchanged.
+    #[serde(default)]
+    pub duration_us: u64,
     #[serde(default)]
     pub skipped_reason: String,
     #[serde(default)]
@@ -3767,7 +3831,6 @@ pub struct StorageManagerStageReport {
     #[serde(default)]
     pub stale_bytes: u64,
     #[serde(default)]
-    #[serde(alias = "selected_slots")]
     pub selected_buckets: Vec<u32>,
     #[serde(default)]
     pub selected_block_slab_ids: Vec<u64>,
@@ -3782,10 +3845,10 @@ pub struct StorageManagerStageReport {
     pub wal_records_removed: usize,
     #[serde(default)]
     pub index_log_records_removed: usize,
-    /// How many pages this stage moved out of the log and into the block store.
+    /// How many blocks this stage moved out of the log and into the block store.
     ///
     /// Separate from `wal_records_removed`: this counts what had to become durable ELSEWHERE
-    /// before any record could be removed at all, because a page still living only inside a
+    /// before any record could be removed at all, because a block still living only inside a
     /// record pins the retention floor to that record's sequence.
     #[serde(default)]
     pub wal_resident_blocks_materialised: usize,
@@ -3873,7 +3936,7 @@ pub struct StorageManagerPressureSignals {
     pub block_slab_stale_density_basis_points: u64,
     pub memory_cache_bytes: u64,
     pub disk_cache_bytes: u64,
-    /// Resident bucket-index bytes: nodes PLUS per-page entries -- the figure a release actually
+    /// Resident bucket-index bytes: nodes PLUS per-block entries -- the figure a release actually
     /// moves, not the node-only `bucket_index_resident_bytes_floor`, which cannot.
     ///
     /// Every memory term beside it is a CACHE term, and the bucket index is in none of them. It is
@@ -3884,7 +3947,7 @@ pub struct StorageManagerPressureSignals {
     #[serde(default)]
     pub bucket_index_resident_bytes: u64,
     pub memory_cache_pressure_score: u64,
-    /// Whether the round that produced this snapshot walked the shard's live pages.
+    /// Whether the round that produced this snapshot walked the shard's live blocks.
     ///
     /// The walk is conditional: a round with no dirty slot skips it (see
     /// `StorageLifecyclePlan::bucket_summaries`). Every figure in this snapshot that is derived
@@ -3895,11 +3958,10 @@ pub struct StorageManagerPressureSignals {
     /// mean the same thing: the data_node runtime fills it from the walk's slot count, while the
     /// engine's own cycle fills it from `shard.expires_at_ms.len()` and never touched the walk.
     /// On the first path a 0 with this flag false means "not counted"; on the second the flag says
-    /// nothing about that field and only qualifies the slot and page figures.
+    /// nothing about that field and only qualifies the slot and block figures.
     #[serde(default)]
     pub live_block_summaries_measured: bool,
     pub expired_bucket_object_scan_debt: usize,
-    #[serde(alias = "delayed_destroy_segment_count")]
     pub delayed_destroy_slab_count: usize,
     pub delayed_destroy_bytes: u64,
     pub follower_cursor_retention_blockers: usize,
@@ -3918,8 +3980,14 @@ pub struct StorageManagerCycleReport {
     /// time and tile this; they used to all be a copy of this number.
     #[serde(default)]
     pub duration_ms: u64,
+    /// The whole round in MICROSECONDS, beside `duration_ms`.
+    #[serde(default)]
+    pub duration_us: u64,
     pub dry_run: bool,
     pub native_stage_order: Vec<String>,
+    /// Stage boundaries reached by this round, including stages disabled by the request.
+    #[serde(default)]
+    pub stage_boundary_order: Vec<String>,
     pub completed: bool,
     pub production_parity_slice: bool,
     #[serde(default)]
@@ -3956,7 +4024,6 @@ pub struct StorageDataStructureApiParityReport {
     pub bucket_store_layout_api_ready: bool,
     pub object_manager_runtime_api_ready: bool,
     pub block_address_api_ready: bool,
-    #[serde(alias = "block_store_segment_api_ready")]
     pub block_store_slab_api_ready: bool,
     pub stream_backed_slab_api_ready: bool,
     pub legacy_block_slab_aliases_ready: bool,
@@ -3980,7 +4047,7 @@ pub struct StorageManagerLoopRequest {
     pub apply: bool,
     #[serde(default)]
     pub expire_records: bool,
-    #[serde(alias = "compact_pages", default)]
+    #[serde(default)]
     pub compact_blocks: bool,
     #[serde(default)]
     pub lifecycle: StorageLifecycleRequest,
@@ -4064,7 +4131,6 @@ pub struct StorageProductionReadinessReport {
     pub boundary: StorageRecoveryBoundaryReport,
     pub object_lifecycle: StorageObjectLifecycleReport,
     #[serde(default)]
-    #[serde(alias = "segment_integrity")]
     pub slab_integrity: StorageSlabIntegrityReport,
     #[serde(default)]
     pub log_compatibility: StorageLogCompatibilityReport,

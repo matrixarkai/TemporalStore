@@ -72,7 +72,7 @@ flowchart TB
         S2["Secondary partition<br/>async replay and replica reads"]
     end
 
-    Shared["Shared persistent streams<br/>WAL, page, index, snapshots"]
+    Shared["Shared persistent streams<br/>WAL, block, index, snapshots"]
     Cache["Local hot tiers<br/>DRAM object cache + block cache + optional SSD cache"]
 
     SDK --> Proxy
@@ -301,7 +301,7 @@ Future production work should add stronger failover semantics, clearer read cons
 
 ## Hot And Cold Serving
 
-TemporalStore keeps hot objects and indexes in memory. Page/block data can be cached locally and persisted through shared streams.
+TemporalStore keeps hot objects and indexes in memory. Block/block data can be cached locally and persisted through shared streams.
 
 The serving hierarchy is:
 

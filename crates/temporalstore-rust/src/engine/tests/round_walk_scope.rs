@@ -6,11 +6,11 @@
 //! mx#1938 priced the obvious fix for the empty round -- scope `bucket_storage_summaries` to the
 //! dirty bucket set -- and declined it for a named reason:
 //!
-//! > The walk credits each page to `entry.address.routing_bucket()` with a hash fallback over the
-//! > SHARD'S routing range, while `upsert_bucket_index_block_inner` files that same page under a
-//! > fallback over `0..u32::MAX`, so a page whose address carries no explicit routing bucket can
+//! > The walk credits each block to `entry.address.routing_bucket()` with a hash fallback over the
+//! > SHARD'S routing range, while `upsert_bucket_index_block_inner` files that same block under a
+//! > fallback over `0..u32::MAX`, so a block whose address carries no explicit routing bucket can
 //! > be filed under one bucket and summarised under another. Measured on this fixture the branch
-//! > does not fire -- zero unrouted pages and zero misfiled pages at both sizes -- but "does not
+//! > does not fire -- zero unrouted blocks and zero misfiled blocks at both sizes -- but "does not
 //! > fire on this fixture" is not the same statement as "cannot fire".
 //!
 //! This file answers that, and the answer has three parts.
@@ -21,7 +21,7 @@
 //! `start_routing_bucket = 0`, `end_routing_bucket = u32::MAX`. On THAT shard the two fallbacks
 //! are not two placements that happened to agree: they are the same function applied to the same
 //! three arguments. `block_routing_bucket(key, 0, u32::MAX)` is `block_routing_bucket(key, start,
-//! end)` with `start = 0` and `end = u32::MAX` substituted. No page could have been misfiled, and
+//! end)` with `start = 0` and `end = u32::MAX` substituted. No block could have been misfiled, and
 //! no fixture of that shape can ever report anything but zero.
 //!
 //! `a_wide_range_fixture_cannot_tell_the_two_placements_apart` asserts exactly that: on the wide
@@ -30,7 +30,7 @@
 //! with the production narrow range -- `TS_SHARD_END_ROUTING_SLOT=1023`, the setting that cuts
 //! resident memory 45% -- reports the two placements disagreeing on 2,000 of 2,000 keys.
 //!
-//! # 2. THE PAGE CAN BE CONSTRUCTED, AND HERE IT IS
+//! # 2. THE BLOCK CAN BE CONSTRUCTED, AND HERE IT IS
 //!
 //! NO ADDRESS CARRIES A ROUTING BUCKET ANY MORE, so the disagreeing state this module was built to
 //! bound cannot arise: the bucket is derived from the object key over the range the store is stamped
@@ -43,39 +43,39 @@
 //! and a record with the key absent altogether all decode to the SAME address. That is the property
 //! that makes the slot's presence a content change and not a schema change.
 //!
-//! Put pages in that state into a narrow shard and run the reconstruct the WAL-replay tail runs --
+//! Put blocks in that state into a narrow shard and run the reconstruct the WAL-replay tail runs --
 //! `rebuild_bucket_first_index(shard_id, shard, 0, u32::MAX)`, which is `lifecycle.rs`'s own call with
 //! `lifecycle.rs`'s own arguments -- and every one of them is filed under a bucket a derivation over
 //! the SHARD'S range would not choose. Not a hypothetical: a count, at a stated denominator, 600 of
 //! 600.
 //!
 //! AND THAT NO LONGER COSTS ANYTHING, which is the half this file now has to say. The consequence it
-//! was built to price was "a page filed under one bucket and summarised under another", and the
-//! summary walk does not derive a placement any more -- `bucket_storage_summaries` credits each page
+//! was built to price was "a block filed under one bucket and summarised under another", and the
+//! summary walk does not derive a placement any more -- `bucket_storage_summaries` credits each block
 //! to the bucket the walk FILED it in, keeping the derivation only for a model-map entry that has no
 //! filing to read. So the filed and the summarised bucket sets are equal at EVERY range, and a dump
 //! naming the buckets the summaries name carries every one of their slabs.
 //!
 //! The same correction is what stopped a cross-range manifest install refusing itself with
 //! `slot_dump_slot_summary_mismatch`: one half of a summary derived the bucket while the other half
-//! read `bucket_map`, so the two halves answered different questions about the same page. Two
+//! read `bucket_map`, so the two halves answered different questions about the same block. Two
 //! derivations of one quantity have to ask the same question -- and the cheapest way to make them is
 //! for one of them to stop deriving.
 //!
 //! # 3. WHAT THAT DOES TO A SCOPED WALK, MEASURED IN BOTH DIRECTIONS
 //!
-//! A scoped walk cannot start from the live page set -- materialising that IS the cost being
+//! A scoped walk cannot start from the live block set -- materialising that IS the cost being
 //! removed. It has to enter at `bucket_map[dirty bucket]`, which makes the precondition a
-//! statement about where a page is FILED, not about where it is summarised:
+//! statement about where a block is FILED, not about where it is summarised:
 //!
-//! > EVERY LIVE PAGE OF A DIRTY OBJECT MUST BE FILED IN A BUCKET THE DIRTY SET NAMES.
+//! > EVERY LIVE BLOCK OF A DIRTY OBJECT MUST BE FILED IN A BUCKET THE DIRTY SET NAMES.
 //!
 //! The dirty set is keyed by `block_routing_bucket(key, start, end)` at both of the two sites that
 //! mark an object dirty. The filing is decided by `address.routing_bucket()` with a `0..u32::MAX`
 //! fallback -- at `upsert_bucket_index_block_inner`, and, WHEN THIS FILE WAS WRITTEN, at NINE of
 //! the twenty production call sites that rebuild the bucket index. So the precondition failed for
-//! every page that reached one of those without a routing bucket of its own, and it failed
-//! SILENTLY: the page is still readable, still summarised, still counted. Only a walk that entered
+//! every block that reached one of those without a routing bucket of its own, and it failed
+//! SILENTLY: the block is still readable, still summarised, still counted. Only a walk that entered
 //! through the dirty set would miss it.
 //!
 //! SIX OF THOSE NINE NOW PASS THE SHARD'S OWN RANGE. THREE ARE CORRECT AS WRITTEN, for two
@@ -83,7 +83,7 @@
 //!
 //!   * TWO run `rebuild_bucket_block_ownership` over a DECODED MANIFEST INDEX -- a whole-shard
 //!     image written by whatever range the SOURCE shard ran on. That rebuild FILTERS on the range
-//!     it is given, so narrowing it there DELETES every page whose source bucket falls outside the
+//!     it is given, so narrowing it there DELETES every block whose source bucket falls outside the
 //!     installing shard's range. Driven, not argued: a cross-range restore read a record back as
 //!     None.
 //!   * ONE is a `#[cfg(test)]` helper on a shard it publishes as `0..u32::MAX`, for which the whole
@@ -97,7 +97,7 @@
 //!
 //! THERE IS A THIRD PLACEMENT RULE, and it is the one thing here that is already safe. A RELEASED
 //! bucket holds no entry in `bucket_map` at all; `collect_live_block_entries` supplements it from
-//! the model maps, keeping only pages whose address carries an explicit routing bucket equal to
+//! the model maps, keeping only blocks whose address carries an explicit routing bucket equal to
 //! the bucket's own, with no hash fallback at all. A scoped walk opening `bucket_map[b]` for a
 //! released `b` would find nothing. What stops that mattering is a precondition on the other
 //! side: `release_bucket_blocks` refuses a bucket that is dirty, so a released bucket is never in
@@ -110,12 +110,12 @@
 //! `IndexLogItem::restore_address_repeats` stamp that value back onto the address on every replay.
 //! The fallback fires once; the bucket it chose is then explicit for ever.
 //!
-//! Both halves are counted separately -- a page a scoped walk cannot REACH, and a page it would
+//! Both halves are counted separately -- a block a scoped walk cannot REACH, and a block it would
 //! reach but CREDIT elsewhere -- because they are different defects. And both directions of the
 //! set comparison are asserted separately, because only one of them loses data:
 //!
 //! ```text
-//!   a dirty bucket the scoped walk MISSES   -- the page is never dumped. Silent.
+//!   a dirty bucket the scoped walk MISSES   -- the block is never dumped. Silent.
 //!   a clean bucket the scoped walk SKIPS    -- the saving. Waste avoided.
 //! ```
 //!
@@ -128,7 +128,7 @@
 //! # WHAT IT SAVES, AND WHAT IT DOES NOT
 //!
 //! mx#1938 wrote that scoping `bucket_storage_summaries` "would take 2,889,724 entries off the
-//! empty round at 100,000 records". That is the WHOLE round's live-page cost, and this walk is one
+//! empty round at 100,000 records". That is the WHOLE round's live-block cost, and this walk is one
 //! of nine sites in five modules that make it up -- the same nine, by file and line, that the
 //! measurement below charges. Measured directly rather than inherited:
 //!
@@ -159,7 +159,7 @@
 //!
 //! WHY it is empty is worth stating exactly, because mx#1938 attributes it to "the
 //! clear-dirty-on-load contract" and that contract is about something else. `load_shard_with`
-//! does clear every BUCKET and PAGE dirty flag. It does not clear `shard.dirty_objects`, and
+//! does clear every BUCKET and BLOCK dirty flag. It does not clear `shard.dirty_objects`, and
 //! nothing does: `dirty_objects.clear()` has ZERO production call sites in this crate -- two
 //! tests, and nothing else. The index is empty after a load because it is `#[serde(skip)]` on
 //! `ShardState`, so a shard decoded from a served index arrives with `DirtyObjectIndex::default()`
@@ -335,10 +335,10 @@ fn as_an_older_build_wrote_it(address: &ElementEntry) -> ElementEntry {
         .expect("the engine's decoder still accepts an address carrying the retired `rs`")
 }
 
-/// WHERE A RANGE WOULD PLACE A PAGE, which is not the same thing as where the summary walk credits
+/// WHERE A RANGE WOULD PLACE A BLOCK, which is not the same thing as where the summary walk credits
 /// it. Read the name as "the placement a derivation over this range produces".
 ///
-/// IT USED TO MIRROR `bucket_storage_summaries`' live-page loop, and it deliberately no longer does.
+/// IT USED TO MIRROR `bucket_storage_summaries`' live-block loop, and it deliberately no longer does.
 /// That loop read `address.routing_bucket()` with this derivation as the fallback; an address carries
 /// no routing bucket now, and the loop reads the entry's FILING with the derivation as the fallback --
 /// so mirroring it here would make every comparison below an identity. What this file compares is two
@@ -353,7 +353,7 @@ fn dirty_set_would_file(object_key: &str, start: u32, end: u32) -> u32 {
     block_routing_bucket(object_key, start, end)
 }
 
-/// The buckets `bucket_map` actually holds pages in -- where the index FILED them.
+/// The buckets `bucket_map` actually holds blocks in -- where the index FILED them.
 fn filed_buckets(shard: &crate::engine::state::ShardState) -> BTreeSet<u32> {
     shard
         .bucket_index
@@ -364,7 +364,7 @@ fn filed_buckets(shard: &crate::engine::state::ShardState) -> BTreeSet<u32> {
         .collect()
 }
 
-/// The buckets the summary walk credits at least one live page to.
+/// The buckets the summary walk credits at least one live block to.
 fn summarised_buckets(shard: &crate::engine::state::ShardState, start: u32, end: u32) -> BTreeSet<u32> {
     bucket_storage_summaries(shard, start, end)
         .into_iter()
@@ -377,12 +377,12 @@ fn summarised_buckets(shard: &crate::engine::state::ShardState, start: u32, end:
 // The scoped walk, as a MEASUREMENT. No engine code moves.
 // ---------------------------------------------------------------------------------------------
 
-/// What `bucket_storage_summaries`' live-page half would produce if it visited only the pages of
-/// the dirty buckets, and how many pages it visited to produce it.
+/// What `bucket_storage_summaries`' live-block half would produce if it visited only the blocks of
+/// the dirty buckets, and how many blocks it visited to produce it.
 ///
 /// Scoped the only way a scoped walk can be: straight into `bucket_map` at the dirty bucket ids,
-/// never materialising the rest of the store. The page is still CREDITED the way the full walk
-/// credits it, so the two can differ only in which pages were looked at.
+/// never materialising the rest of the store. The block is still CREDITED the way the full walk
+/// credits it, so the two can differ only in which blocks were looked at.
 fn scoped_live_block_summaries(
     shard: &crate::engine::state::ShardState,
     start: u32,
@@ -423,8 +423,8 @@ fn full_live_block_summaries(
 
 /// A RELEASED bucket is a THIRD placement rule, and the one thing that keeps it out of the way.
 ///
-/// A released bucket holds no page entries in `bucket_map` at all -- `collect_live_block_entries`
-/// supplements it from the model maps, keeping only pages whose address carries an explicit
+/// A released bucket holds no block entries in `bucket_map` at all -- `collect_live_block_entries`
+/// supplements it from the model maps, keeping only blocks whose address carries an explicit
 /// routing bucket equal to the bucket's own, with NO hash fallback. A walk scoped to
 /// `bucket_map[dirty bucket]` would therefore find NOTHING for a released bucket.
 ///
@@ -508,7 +508,7 @@ fn the_two_fallback_ranges_are_different_functions_of_the_same_key() {
 /// THE FIXTURE mx#1938 MEASURED ON COULD NOT HAVE REPORTED ANYTHING BUT ZERO.
 ///
 /// Its shard is loaded by `engine.load_shard(1)`, which is `0..u32::MAX`. The two placements are
-/// then the same expression, so "zero misfiled pages at both sizes" is an identity. This asserts
+/// then the same expression, so "zero misfiled blocks at both sizes" is an identity. This asserts
 /// BOTH halves -- the zero, and the identity that explains it -- so the reading is attributable.
 ///
 /// rust-internal: prices the engine's own bucket placement, no product behaviour
@@ -528,51 +528,52 @@ fn a_wide_range_fixture_cannot_tell_the_two_placements_apart() {
     );
 
     let keys = seed(&engine, 0, RECORDS);
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1");
-    let _released = assert_no_released_bucket_is_dirty(shard);
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard 1");
+        let _released = assert_no_released_bucket_is_dirty(shard);
 
-    let entries = collect_live_block_entries(shard);
-    assert!(
-        !entries.is_empty(),
-        "the fixture stored no live page, so the misfiled count below is zero because there is \
-         nothing to misfile"
-    );
+        let entries = collect_live_block_entries(shard);
+        assert!(
+            !entries.is_empty(),
+            "the fixture stored no live block, so the misfiled count below is zero because there is \
+             nothing to misfile"
+        );
 
-    let misfiled = entries
-        .iter()
-        .filter(|entry| {
-            summarised_under(entry, start, end)
-                != block_routing_bucket(&entry.object_key, 0, WIDE_END_BUCKET)
-        })
-        .count();
-    assert_eq!(
-        misfiled, 0,
-        "{misfiled} of {} live pages on the WIDE shard are summarised somewhere other than the \
-         `0..u32::MAX` placement",
-        entries.len()
-    );
+        let misfiled = entries
+            .iter()
+            .filter(|entry| {
+                summarised_under(entry, start, end)
+                    != block_routing_bucket(&entry.object_key, 0, WIDE_END_BUCKET)
+            })
+            .count();
+        assert_eq!(
+            misfiled, 0,
+            "{misfiled} of {} live blocks on the WIDE shard are summarised somewhere other than the \
+             `0..u32::MAX` placement",
+            entries.len()
+        );
 
-    // And now the half that says what that zero is worth.
-    let placements_differ = keys
-        .iter()
-        .filter(|key| {
-            block_routing_bucket(key, start, end) != block_routing_bucket(key, 0, WIDE_END_BUCKET)
-        })
-        .count();
-    assert_eq!(
-        placements_differ, 0,
-        "on this shard the two placements are the same function of the same arguments, so the \
-         zero above measures the substitution and not the engine. If this is ever non-zero the \
-         zero above has become a real reading and this comment is wrong."
-    );
-    println!(
-        "  WIDE shard: {} live pages, {misfiled} misfiled, and the two placements agree on \
-         {}/{} keys -- the zero is an identity",
-        entries.len(),
-        keys.len() - placements_differ,
-        keys.len()
-    );
+        // And now the half that says what that zero is worth.
+        let placements_differ = keys
+            .iter()
+            .filter(|key| {
+                block_routing_bucket(key, start, end) != block_routing_bucket(key, 0, WIDE_END_BUCKET)
+            })
+            .count();
+        assert_eq!(
+            placements_differ, 0,
+            "on this shard the two placements are the same function of the same arguments, so the \
+             zero above measures the substitution and not the engine. If this is ever non-zero the \
+             zero above has become a real reading and this comment is wrong."
+        );
+        println!(
+            "  WIDE shard: {} live blocks, {misfiled} misfiled, and the two placements agree on \
+             {}/{} keys -- the zero is an identity",
+            entries.len(),
+            keys.len() - placements_differ,
+            keys.len()
+        );
+    })
 }
 
 // =============================================================================================
@@ -633,7 +634,7 @@ fn dropping_the_routing_bucket_from_the_wire_decodes_to_the_same_address() {
     );
 }
 
-/// THE TWO RANGES STILL PLACE A PAGE DIFFERENTLY, AND THE SUMMARY WALK NO LONGER CARES.
+/// THE TWO RANGES STILL PLACE A BLOCK DIFFERENTLY, AND THE SUMMARY WALK NO LONGER CARES.
 ///
 /// The reconstruct is the production one, with the production arguments: `lifecycle.rs`'s WAL replay
 /// tail and `persistence.rs`'s bulk-ingest flush both call
@@ -642,11 +643,11 @@ fn dropping_the_routing_bucket_from_the_wire_decodes_to_the_same_address() {
 /// the state the engine's own decoder produces.
 ///
 /// SECOND ARM, SAME FIXTURE: the same reconstruct with the shard's OWN range, which is the
-/// reconciliation. It agrees. So the difference is not a property of the pages -- it is a property of
+/// reconciliation. It agrees. So the difference is not a property of the blocks -- it is a property of
 /// the argument those call sites pass, and that is what the `misplaced` count below measures.
 ///
-/// WHAT THIS TEST USED TO ASSERT AND NO LONGER CAN. It required at least one bucket holding pages
-/// nothing summarises, and that is no longer constructible: `bucket_storage_summaries` credits a page
+/// WHAT THIS TEST USED TO ASSERT AND NO LONGER CAN. It required at least one bucket holding blocks
+/// nothing summarises, and that is no longer constructible: `bucket_storage_summaries` credits a block
 /// to the bucket it is FILED in rather than re-deriving one. The bucket-set equality is therefore
 /// asserted in BOTH arms now -- it is a property of the walk, not of the argument -- and the arms are
 /// still told apart by `misplaced`, which is 600 in one and 0 in the other. A test whose two arms
@@ -673,115 +674,116 @@ fn the_two_ranges_still_place_a_block_differently_and_the_summary_walk_follows_t
             "{label}: the shard did not load on the narrow range, so this measures the identity"
         );
 
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard 1");
-        let _released = assert_no_released_bucket_is_dirty(shard);
+        engine.shards.with_state_mut(1, |shard_state| {
+            let shard = shard_state.expect("shard 1");
+            let _released = assert_no_released_bucket_is_dirty(shard);
 
-        let blocks_before = collect_live_block_entries(shard).len();
-        assert!(
-            blocks_before > 0,
-            "{label}: the fixture stored no page, so there is nothing to file anywhere"
-        );
+            let blocks_before = collect_live_block_entries(shard).len();
+            assert!(
+                blocks_before > 0,
+                "{label}: the fixture stored no block, so there is nothing to file anywhere"
+            );
 
-        // Put the model-map addresses into the state an older index decodes into. The bucket index
-        // is rebuilt FROM these below, which is what a replay tail and a bulk flush both do.
-        let keys: Vec<String> = shard.strings().keys().map(|key| key.to_string()).collect();
-        assert!(
-            !keys.is_empty(),
-            "{label}: the string model map is empty, so the reconstruct has no source"
-        );
-        for key in &keys {
-            let older = as_an_older_build_wrote_it(&shard.string_address(key.as_str()).expect("key present"));
-            shard.set_string_address(key.as_str().into(), &older);
-        }
-
-        // THE PRODUCTION RECONSTRUCT, with the argument under test.
-        rebuild_bucket_first_index(1, shard, 0, rebuild_end);
-        refresh_bucket_runtime_flags(shard);
-
-        let entries = collect_live_block_entries(shard);
-        assert_eq!(
-            entries.len(),
-            blocks_before,
-            "{label}: the reconstruct changed the page count ({blocks_before} -> {}), so the two \
-             arms are not comparing the same store",
-            entries.len()
-        );
-        // DENOMINATOR: every page reports which bucket the reconstruct FILED it in. That is where
-        // the two ranges part company -- the reconstruct places a page by the bucket its ARGUMENTS
-        // name -- and a page whose filing the walk cannot report would be credited by a hash over
-        // the whole keyspace instead, which is a different measurement.
-        let filed_count = entries
-            .iter()
-            .filter(|entry| entry.filed_bucket().is_some())
-            .count();
-        assert_eq!(
-            filed_count,
-            entries.len(),
-            "{label}: {filed_count} of {} pages report a filing after the reconstruct, and all of \
-             them should: the bucket-index arm of the walk has the map key in hand.",
-            entries.len()
-        );
-
-        let filed = filed_buckets(shard);
-        let summarised = summarised_buckets(shard, start, end);
-        let only_filed: Vec<u32> = filed.difference(&summarised).copied().collect();
-        let only_summarised: Vec<u32> = summarised.difference(&filed).copied().collect();
-
-        // How many PAGES are credited to a bucket other than the one they are filed in.
-        let named = super::BlockObjects::of(&shard.bucket_index);
-        let mut misplaced = 0usize;
-        for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
-            for (handle, _block) in &bucket.block_index {
-                let credited =
-                    block_routing_bucket(named.at(*routing_bucket, *handle), start, end);
-                if credited != *routing_bucket {
-                    misplaced += 1;
-                }
+            // Put the model-map addresses into the state an older index decodes into. The bucket index
+            // is rebuilt FROM these below, which is what a replay tail and a bulk flush both do.
+            let keys: Vec<String> = shard.strings().keys().map(|key| key.to_string()).collect();
+            assert!(
+                !keys.is_empty(),
+                "{label}: the string model map is empty, so the reconstruct has no source"
+            );
+            for key in &keys {
+                let older = as_an_older_build_wrote_it(&shard.string_address(key.as_str()).expect("key present"));
+                shard.set_string_address(key.as_str().into(), &older);
             }
-        }
-        println!(
-            "  {label}: {} pages, {misplaced} placed differently by the two ranges; only-filed \
-             {} buckets, only-summarised {} buckets (both must be 0 -- the summary walk reads the \
-             filing rather than deriving a placement)",
-            entries.len(),
-            only_filed.len(),
-            only_summarised.len()
-        );
 
-        // THE BUCKET SETS ARE EQUAL IN BOTH ARMS, and that is the change rather than the fixture.
-        // The summary walk credits a page to the bucket it is FILED in, so it cannot name a bucket
-        // the filing does not, whatever range the reconstruct was handed. This assertion is outside
-        // the arms on purpose: a property of the walk does not belong inside a branch on the
-        // argument, and putting it there is how the previous version came to require the opposite in
-        // one arm and this in the other.
-        assert!(
-            only_filed.is_empty() && only_summarised.is_empty(),
-            "{label}: the filed and summarised bucket sets must be equal at EVERY range, because \
-             the summary walk reads the filing rather than deriving a placement; only-filed \
-             {only_filed:?}, only-summarised {only_summarised:?}"
-        );
+            // THE PRODUCTION RECONSTRUCT, with the argument under test.
+            rebuild_bucket_first_index(1, shard, 0, rebuild_end);
+            refresh_bucket_runtime_flags(shard);
 
-        if expect_disagreement {
+            let entries = collect_live_block_entries(shard);
             assert_eq!(
-                misplaced,
                 entries.len(),
-                "the reconstruct the replay tail runs places every page by \
-                 `block_routing_bucket(key, 0, u32::MAX)`, and a derivation over the shard's range \
-                 would place it by `block_routing_bucket(key, 0, {NARROW_END_BUCKET})`. Those are \
-                 different functions of the same key (asserted separately), so all {} pages have to \
-                 land differently and {misplaced} did. mx#1938 measured zero of these because its \
-                 shard made the two functions identical.",
+                blocks_before,
+                "{label}: the reconstruct changed the block count ({blocks_before} -> {}), so the two \
+                 arms are not comparing the same store",
                 entries.len()
             );
-        } else {
+            // DENOMINATOR: every block reports which bucket the reconstruct FILED it in. That is where
+            // the two ranges part company -- the reconstruct places a block by the bucket its ARGUMENTS
+            // name -- and a block whose filing the walk cannot report would be credited by a hash over
+            // the whole keyspace instead, which is a different measurement.
+            let filed_count = entries
+                .iter()
+                .filter(|entry| entry.filed_bucket().is_some())
+                .count();
             assert_eq!(
-                misplaced, 0,
-                "with the shard's own range passed to the SAME reconstruct, the filing and the \
-                 derivation choose the same bucket for every page. This is the reconciliation, and \
-                 it is one argument."
+                filed_count,
+                entries.len(),
+                "{label}: {filed_count} of {} blocks report a filing after the reconstruct, and all of \
+                 them should: the bucket-index arm of the walk has the map key in hand.",
+                entries.len()
             );
-        }
+
+            let filed = filed_buckets(shard);
+            let summarised = summarised_buckets(shard, start, end);
+            let only_filed: Vec<u32> = filed.difference(&summarised).copied().collect();
+            let only_summarised: Vec<u32> = summarised.difference(&filed).copied().collect();
+
+            // How many BLOCKS are credited to a bucket other than the one they are filed in.
+            let named = super::BlockObjects::of(&shard.bucket_index);
+            let mut misplaced = 0usize;
+            for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
+                for (handle, _block) in &bucket.block_index {
+                    let credited =
+                        block_routing_bucket(named.at(*routing_bucket, *handle), start, end);
+                    if credited != *routing_bucket {
+                        misplaced += 1;
+                    }
+                }
+            }
+            println!(
+                "  {label}: {} blocks, {misplaced} placed differently by the two ranges; only-filed \
+                 {} buckets, only-summarised {} buckets (both must be 0 -- the summary walk reads the \
+                 filing rather than deriving a placement)",
+                entries.len(),
+                only_filed.len(),
+                only_summarised.len()
+            );
+
+            // THE BUCKET SETS ARE EQUAL IN BOTH ARMS, and that is the change rather than the fixture.
+            // The summary walk credits a block to the bucket it is FILED in, so it cannot name a bucket
+            // the filing does not, whatever range the reconstruct was handed. This assertion is outside
+            // the arms on purpose: a property of the walk does not belong inside a branch on the
+            // argument, and putting it there is how the previous version came to require the opposite in
+            // one arm and this in the other.
+            assert!(
+                only_filed.is_empty() && only_summarised.is_empty(),
+                "{label}: the filed and summarised bucket sets must be equal at EVERY range, because \
+                 the summary walk reads the filing rather than deriving a placement; only-filed \
+                 {only_filed:?}, only-summarised {only_summarised:?}"
+            );
+
+            if expect_disagreement {
+                assert_eq!(
+                    misplaced,
+                    entries.len(),
+                    "the reconstruct the replay tail runs places every block by \
+                     `block_routing_bucket(key, 0, u32::MAX)`, and a derivation over the shard's range \
+                     would place it by `block_routing_bucket(key, 0, {NARROW_END_BUCKET})`. Those are \
+                     different functions of the same key (asserted separately), so all {} blocks have to \
+                     land differently and {misplaced} did. mx#1938 measured zero of these because its \
+                     shard made the two functions identical.",
+                    entries.len()
+                );
+            } else {
+                assert_eq!(
+                    misplaced, 0,
+                    "with the shard's own range passed to the SAME reconstruct, the filing and the \
+                     derivation choose the same bucket for every block. This is the reconciliation, and \
+                     it is one argument."
+                );
+            }
+        });
     }
 }
 
@@ -791,10 +793,10 @@ fn the_two_ranges_still_place_a_block_differently_and_the_summary_walk_follows_t
 
 /// THE PRECONDITION A SCOPED WALK NEEDS, ASSERTED ON THE LIVE WRITE PATH AND BROKEN ON THE OTHER.
 ///
-/// > Every live page of a dirty object must be summarised under a bucket the dirty set names.
+/// > Every live block of a dirty object must be summarised under a bucket the dirty set names.
 ///
 /// Arm one is the live write path on a narrow shard: it holds, with a denominator. Arm two is the
-/// same shard after the reconstruct above: it fails for every page. Both are counted rather than
+/// same shard after the reconstruct above: it fails for every block. Both are counted rather than
 /// asserted as booleans, because "it holds" and "there was nothing to hold it for" read alike.
 ///
 /// rust-internal: reads the engine's own dirty index, no product behaviour
@@ -809,104 +811,105 @@ fn scoping_is_exact_only_while_every_block_carries_the_shards_own_placement() {
         let written = seed(&engine, 0, RECORDS);
         let (start, end) = routing_range(&engine);
 
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard 1");
-        let _released = assert_no_released_bucket_is_dirty(shard);
+        engine.shards.with_state_mut(1, |shard_state| {
+            let shard = shard_state.expect("shard 1");
+            let _released = assert_no_released_bucket_is_dirty(shard);
 
-        if break_it {
-            let keys: Vec<String> = shard.strings().keys().map(|key| key.to_string()).collect();
-            for key in &keys {
-                let older = as_an_older_build_wrote_it(&shard.string_address(key.as_str()).expect("key"));
-                shard.set_string_address(key.as_str().into(), &older);
+            if break_it {
+                let keys: Vec<String> = shard.strings().keys().map(|key| key.to_string()).collect();
+                for key in &keys {
+                    let older = as_an_older_build_wrote_it(&shard.string_address(key.as_str()).expect("key"));
+                    shard.set_string_address(key.as_str().into(), &older);
+                }
+                rebuild_bucket_first_index(1, shard, 0, WIDE_END_BUCKET);
+                refresh_bucket_runtime_flags(shard);
             }
-            rebuild_bucket_first_index(1, shard, 0, WIDE_END_BUCKET);
-            refresh_bucket_runtime_flags(shard);
-        }
 
-        // The witness: the fixture's own keys, hashed with the shard's own range. It shares no
-        // state with `shard.dirty_objects` -- comparing the dirty set against a re-derivation of
-        // itself would pass however wrong both were.
-        let witness: BTreeSet<u32> = written
-            .iter()
-            .map(|key| dirty_set_would_file(key, start, end))
-            .collect();
-        let engine_dirty: BTreeSet<u32> = shard.dirty_objects.bucket_ids().collect();
-        assert!(
-            !witness.is_empty(),
-            "{label}: the witness names no bucket, so every comparison below is vacuous"
-        );
-        assert_eq!(
-            engine_dirty, witness,
-            "{label}: the dirty set and a witness built outside the engine disagree; only-engine \
-             {:?}, only-witness {:?}",
-            engine_dirty.difference(&witness).take(5).collect::<Vec<_>>(),
-            witness.difference(&engine_dirty).take(5).collect::<Vec<_>>(),
-        );
+            // The witness: the fixture's own keys, hashed with the shard's own range. It shares no
+            // state with `shard.dirty_objects` -- comparing the dirty set against a re-derivation of
+            // itself would pass however wrong both were.
+            let witness: BTreeSet<u32> = written
+                .iter()
+                .map(|key| dirty_set_would_file(key, start, end))
+                .collect();
+            let engine_dirty: BTreeSet<u32> = shard.dirty_objects.bucket_ids().collect();
+            assert!(
+                !witness.is_empty(),
+                "{label}: the witness names no bucket, so every comparison below is vacuous"
+            );
+            assert_eq!(
+                engine_dirty, witness,
+                "{label}: the dirty set and a witness built outside the engine disagree; only-engine \
+                 {:?}, only-witness {:?}",
+                engine_dirty.difference(&witness).take(5).collect::<Vec<_>>(),
+                witness.difference(&engine_dirty).take(5).collect::<Vec<_>>(),
+            );
 
-        let entries = collect_live_block_entries(shard);
-        let dirty_blocks = entries
-            .iter()
-            .filter(|entry| shard.dirty_objects.contains(&entry.object_key))
-            .count();
-        assert!(
-            dirty_blocks > 0,
-            "{label}: no live page belongs to a dirty object, so the precondition below holds \
-             over an empty set"
-        );
+            let entries = collect_live_block_entries(shard);
+            let dirty_blocks = entries
+                .iter()
+                .filter(|entry| shard.dirty_objects.contains(&entry.object_key))
+                .count();
+            assert!(
+                dirty_blocks > 0,
+                "{label}: no live block belongs to a dirty object, so the precondition below holds \
+                 over an empty set"
+            );
 
-        // HALF ONE -- CAN THE SCOPED WALK REACH THE PAGE AT ALL? It enters at
-        // `bucket_map[dirty bucket]`, so a page of a dirty object FILED anywhere else is a page
-        // the scoped walk never looks at. This is the half that loses data.
-        let named = super::BlockObjects::of(&shard.bucket_index);
-        let mut unreachable = 0usize;
-        let mut miscredited = 0usize;
-        for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
-            for (handle, _block) in &bucket.block_index {
-                let object_key = named.at(*routing_bucket, *handle);
-                if !shard.dirty_objects.contains(object_key) {
-                    continue;
-                }
-                if !witness.contains(routing_bucket) {
-                    unreachable += 1;
-                }
-                // HALF TWO -- WOULD IT CREDIT THE PAGE TO THE RIGHT BUCKET? Asserted separately,
-                // because a page that is reachable and credited elsewhere is a different defect
-                // from one that cannot be reached.
-                let credited = block_routing_bucket(object_key, start, end);
-                if !witness.contains(&credited) {
-                    miscredited += 1;
+            // HALF ONE -- CAN THE SCOPED WALK REACH THE BLOCK AT ALL? It enters at
+            // `bucket_map[dirty bucket]`, so a block of a dirty object FILED anywhere else is a block
+            // the scoped walk never looks at. This is the half that loses data.
+            let named = super::BlockObjects::of(&shard.bucket_index);
+            let mut unreachable = 0usize;
+            let mut miscredited = 0usize;
+            for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
+                for (handle, _block) in &bucket.block_index {
+                    let object_key = named.at(*routing_bucket, *handle);
+                    if !shard.dirty_objects.contains(object_key) {
+                        continue;
+                    }
+                    if !witness.contains(routing_bucket) {
+                        unreachable += 1;
+                    }
+                    // HALF TWO -- WOULD IT CREDIT THE BLOCK TO THE RIGHT BUCKET? Asserted separately,
+                    // because a block that is reachable and credited elsewhere is a different defect
+                    // from one that cannot be reached.
+                    let credited = block_routing_bucket(object_key, start, end);
+                    if !witness.contains(&credited) {
+                        miscredited += 1;
+                    }
                 }
             }
-        }
-        println!(
-            "  {label}: {dirty_blocks} pages of dirty objects, {unreachable} filed where a scoped \
-             walk never looks, {miscredited} credited to a bucket the dirty set does not name"
-        );
+            println!(
+                "  {label}: {dirty_blocks} blocks of dirty objects, {unreachable} filed where a scoped \
+                 walk never looks, {miscredited} credited to a bucket the dirty set does not name"
+            );
 
-        if break_it {
-            assert_eq!(
-                unreachable, dirty_blocks,
-                "after the reconstruct every page is FILED by `block_routing_bucket(key, 0, \
-                 u32::MAX)` while the dirty set still keys on the shard's own range, so every \
-                 page of a dirty object sits in a bucket a walk scoped to the dirty set never \
-                 opens. The dump that names the dirty bucket then carries no slab for any of \
-                 them. That is the losing direction, and it is all {dirty_blocks} pages."
-            );
-            assert_eq!(
-                miscredited, 0,
-                "the pages are still unrouted, so the summary walk's own fallback would credit \
-                 them to the shard's range and get the right bucket. It is the FILING that moved, \
-                 which is why this half is counted separately from the half above."
-            );
-        } else {
-            assert_eq!(
-                (unreachable, miscredited),
-                (0, 0),
-                "on the live write path every address carries `block_routing_bucket(key, start, \
-                 end)`, which is what the dirty set keys on, so both halves hold for all \
-                 {dirty_blocks} pages"
-            );
-        }
+            if break_it {
+                assert_eq!(
+                    unreachable, dirty_blocks,
+                    "after the reconstruct every block is FILED by `block_routing_bucket(key, 0, \
+                     u32::MAX)` while the dirty set still keys on the shard's own range, so every \
+                     block of a dirty object sits in a bucket a walk scoped to the dirty set never \
+                     opens. The dump that names the dirty bucket then carries no slab for any of \
+                     them. That is the losing direction, and it is all {dirty_blocks} blocks."
+                );
+                assert_eq!(
+                    miscredited, 0,
+                    "the blocks are still unrouted, so the summary walk's own fallback would credit \
+                     them to the shard's range and get the right bucket. It is the FILING that moved, \
+                     which is why this half is counted separately from the half above."
+                );
+            } else {
+                assert_eq!(
+                    (unreachable, miscredited),
+                    (0, 0),
+                    "on the live write path every address carries `block_routing_bucket(key, start, \
+                     end)`, which is what the dirty set keys on, so both halves hold for all \
+                     {dirty_blocks} blocks"
+                );
+            }
+        });
     }
 }
 
@@ -915,7 +918,7 @@ fn scoping_is_exact_only_while_every_block_carries_the_shards_own_placement() {
 /// Five points in a write/dump sequence. The two differences are asserted SEPARATELY and with
 /// different messages, because only one of them loses data:
 ///
-/// * a DIRTY bucket the full walk has and the scoped walk does not -- the page is never dumped;
+/// * a DIRTY bucket the full walk has and the scoped walk does not -- the block is never dumped;
 /// * a CLEAN bucket the full walk has and the scoped walk does not -- the saving.
 ///
 /// rust-internal: prices the engine's own summary walk, no product behaviour
@@ -941,91 +944,92 @@ fn the_scoped_walk_equals_the_full_walk_on_every_bucket_the_dirty_set_names() {
         start: u32,
         end: u32,
     ) -> u64 {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1");
-        let _released = assert_no_released_bucket_is_dirty(shard);
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard 1");
+            let _released = assert_no_released_bucket_is_dirty(shard);
 
-        let witness: BTreeSet<u32> = outstanding
-            .iter()
-            .map(|key| dirty_set_would_file(key, start, end))
-            .collect();
-        let engine_dirty: BTreeSet<u32> = shard.dirty_objects.bucket_ids().collect();
-        assert_eq!(
-            engine_dirty, witness,
-            "{label}: the engine's dirty bucket set and the witness built outside it disagree"
-        );
-        if expect_empty {
-            assert!(
-                witness.is_empty(),
-                "{label}: this point is supposed to have nothing outstanding and the witness \
-                 names {} buckets",
-                witness.len()
+            let witness: BTreeSet<u32> = outstanding
+                .iter()
+                .map(|key| dirty_set_would_file(key, start, end))
+                .collect();
+            let engine_dirty: BTreeSet<u32> = shard.dirty_objects.bucket_ids().collect();
+            assert_eq!(
+                engine_dirty, witness,
+                "{label}: the engine's dirty bucket set and the witness built outside it disagree"
             );
-        }
-
-        let full = full_live_block_summaries(shard, start, end);
-        let (scoped, _visits) = scoped_live_block_summaries(shard, start, end);
-
-        // DIRECTION ONE, THE ONE THAT LOSES DATA: a bucket the dirty set names where the two
-        // walks do not agree page for page.
-        let mut disagreeing: Vec<(u32, u64, u64)> = Vec::new();
-        for routing_bucket in &witness {
-            let full_count = full.get(routing_bucket).copied().unwrap_or(0);
-            let scoped_count = scoped.get(routing_bucket).copied().unwrap_or(0);
-            if full_count != scoped_count {
-                disagreeing.push((*routing_bucket, full_count, scoped_count));
+            if expect_empty {
+                assert!(
+                    witness.is_empty(),
+                    "{label}: this point is supposed to have nothing outstanding and the witness \
+                     names {} buckets",
+                    witness.len()
+                );
             }
-        }
-        assert!(
-            disagreeing.is_empty(),
-            "{label}: {} of {} buckets the dirty set names are summarised differently by the \
-             scoped walk than by the full one (bucket, full, scoped): {:?}. Every one of these \
-             is a dump that carries fewer pages than the bucket holds -- silent, and discovered \
-             only when something looks for a record that is not there.",
-            disagreeing.len(),
-            witness.len(),
-            &disagreeing[..disagreeing.len().min(5)]
-        );
 
-        // DIRECTION TWO, THE ONE THAT ONLY WASTES: buckets the full walk summarises and the
-        // scoped walk never looks at. This is the saving, and it is reported, not feared.
-        let skipped: Vec<u32> = full
-            .keys()
-            .filter(|routing_bucket| !scoped.contains_key(routing_bucket))
-            .copied()
-            .collect();
-        let skipped_blocks: u64 = skipped.iter().map(|b| full[b]).sum();
-        for routing_bucket in &skipped {
+            let full = full_live_block_summaries(shard, start, end);
+            let (scoped, _visits) = scoped_live_block_summaries(shard, start, end);
+
+            // DIRECTION ONE, THE ONE THAT LOSES DATA: a bucket the dirty set names where the two
+            // walks do not agree block for block.
+            let mut disagreeing: Vec<(u32, u64, u64)> = Vec::new();
+            for routing_bucket in &witness {
+                let full_count = full.get(routing_bucket).copied().unwrap_or(0);
+                let scoped_count = scoped.get(routing_bucket).copied().unwrap_or(0);
+                if full_count != scoped_count {
+                    disagreeing.push((*routing_bucket, full_count, scoped_count));
+                }
+            }
             assert!(
-                !witness.contains(routing_bucket),
-                "{label}: bucket {routing_bucket} is in the dirty witness AND was skipped by the \
-                 scoped walk; that is the losing direction and direction one should have caught it"
+                disagreeing.is_empty(),
+                "{label}: {} of {} buckets the dirty set names are summarised differently by the \
+                 scoped walk than by the full one (bucket, full, scoped): {:?}. Every one of these \
+                 is a dump that carries fewer blocks than the bucket holds -- silent, and discovered \
+                 only when something looks for a record that is not there.",
+                disagreeing.len(),
+                witness.len(),
+                &disagreeing[..disagreeing.len().min(5)]
             );
-        }
 
-        // And nothing invented: a bucket the scoped walk credits that the full walk does not.
-        let invented: Vec<u32> = scoped
-            .keys()
-            .filter(|routing_bucket| !full.contains_key(routing_bucket))
-            .copied()
-            .collect();
-        assert!(
-            invented.is_empty(),
-            "{label}: the scoped walk credited {} buckets the full walk does not summarise at \
-             all: {:?}",
-            invented.len(),
-            &invented[..invented.len().min(5)]
-        );
+            // DIRECTION TWO, THE ONE THAT ONLY WASTES: buckets the full walk summarises and the
+            // scoped walk never looks at. This is the saving, and it is reported, not feared.
+            let skipped: Vec<u32> = full
+                .keys()
+                .filter(|routing_bucket| !scoped.contains_key(routing_bucket))
+                .copied()
+                .collect();
+            let skipped_blocks: u64 = skipped.iter().map(|b| full[b]).sum();
+            for routing_bucket in &skipped {
+                assert!(
+                    !witness.contains(routing_bucket),
+                    "{label}: bucket {routing_bucket} is in the dirty witness AND was skipped by the \
+                     scoped walk; that is the losing direction and direction one should have caught it"
+                );
+            }
 
-        println!(
-            "  {label:<34} witness {:>5}, full {:>5} buckets, scoped {:>5}, skipped {:>5} \
-             buckets / {skipped_blocks:>6} pages",
-            witness.len(),
-            full.len(),
-            scoped.len(),
-            skipped.len()
-        );
-        skipped_blocks
+            // And nothing invented: a bucket the scoped walk credits that the full walk does not.
+            let invented: Vec<u32> = scoped
+                .keys()
+                .filter(|routing_bucket| !full.contains_key(routing_bucket))
+                .copied()
+                .collect();
+            assert!(
+                invented.is_empty(),
+                "{label}: the scoped walk credited {} buckets the full walk does not summarise at \
+                 all: {:?}",
+                invented.len(),
+                &invented[..invented.len().min(5)]
+            );
+
+            println!(
+                "  {label:<34} witness {:>5}, full {:>5} buckets, scoped {:>5}, skipped {:>5} \
+                 buckets / {skipped_blocks:>6} blocks",
+                witness.len(),
+                full.len(),
+                scoped.len(),
+                skipped.len()
+            );
+            skipped_blocks
+        })
     }
 
     saved_total += check(&engine, "1: fresh store", &outstanding, true, start, end);
@@ -1038,15 +1042,14 @@ fn the_scoped_walk_equals_the_full_walk_on_every_bucket_the_dirty_set_names() {
     let report = one_round(&engine);
     assert!(report.errors.is_empty(), "the settling round errored: {:?}", report.errors);
     let _ = one_round(&engine);
-    {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let drained = shards.get(&1).expect("shard 1").dirty_objects.len();
+    engine.shards.with_state(1, |shard_state| {
+        let drained = shard_state.expect("shard 1").dirty_objects.len();
         assert_eq!(
             drained, 0,
             "the settling rounds left {drained} dirty objects behind, so point 3 is not the \
              empty-backlog point it claims to be"
         );
-    }
+    });
     outstanding.clear();
     saved_total += check(&engine, "3: after a dumping round", &outstanding, true, start, end);
     checkpoints += 1;
@@ -1062,10 +1065,10 @@ fn the_scoped_walk_equals_the_full_walk_on_every_bucket_the_dirty_set_names() {
     assert_eq!(checkpoints, 5, "the sequence was supposed to check five points");
     assert!(
         saved_total > 0,
-        "across five points the scoped walk skipped no page at all, so the saving this file \
+        "across five points the scoped walk skipped no block at all, so the saving this file \
          exists to price is zero and every figure below is vacuous"
     );
-    println!("  pages the scoped walk did not visit, summed over the five points: {saved_total}");
+    println!("  blocks the scoped walk did not visit, summed over the five points: {saved_total}");
 }
 
 /// THE RESTART CASE, DRIVEN. WALK EVERYTHING.
@@ -1089,21 +1092,22 @@ fn a_round_immediately_after_a_restart_would_see_no_buckets_at_all() {
         load_on_range(&engine, NARROW_END_BUCKET);
         seed(&engine, 0, RECORDS);
         let (start, end) = routing_range(&engine);
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1");
-        let full = full_live_block_summaries(shard, start, end);
-        let (_scoped, visits) = scoped_live_block_summaries(shard, start, end);
-        assert!(
-            visits > 0,
-            "before the restart the scoped walk must visit something, or the after-figure is not \
-             a change"
-        );
-        (full.len(), full.values().sum::<u64>())
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard 1");
+            let full = full_live_block_summaries(shard, start, end);
+            let (_scoped, visits) = scoped_live_block_summaries(shard, start, end);
+            assert!(
+                visits > 0,
+                "before the restart the scoped walk must visit something, or the after-figure is not \
+                 a change"
+            );
+            (full.len(), full.values().sum::<u64>())
+        })
     };
     assert!(
         buckets_before > 0 && blocks_before > 0,
         "the fixture stored nothing before the restart ({buckets_before} buckets, \
-         {blocks_before} pages)"
+         {blocks_before} blocks)"
     );
 
     // The restart: a new engine over the same directories, loaded on the same range.
@@ -1111,38 +1115,39 @@ fn a_round_immediately_after_a_restart_would_see_no_buckets_at_all() {
     load_on_range(&engine, NARROW_END_BUCKET);
     let (start, end) = routing_range(&engine);
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1");
-    let _released = assert_no_released_bucket_is_dirty(shard);
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard 1");
+        let _released = assert_no_released_bucket_is_dirty(shard);
 
-    let dirty_after = shard.dirty_objects.len();
-    assert_eq!(
-        dirty_after, 0,
-        "the clear-dirty-on-load contract says a load clears every flag, and the shard came back \
-         holding {dirty_after} dirty objects. The rest of this test measures the consequence of \
-         that contract and means nothing without it."
-    );
+        let dirty_after = shard.dirty_objects.len();
+        assert_eq!(
+            dirty_after, 0,
+            "the clear-dirty-on-load contract says a load clears every flag, and the shard came back \
+             holding {dirty_after} dirty objects. The rest of this test measures the consequence of \
+             that contract and means nothing without it."
+        );
 
-    let full = full_live_block_summaries(shard, start, end);
-    let (scoped, visits) = scoped_live_block_summaries(shard, start, end);
-    assert!(
-        !full.is_empty(),
-        "the shard came back from the restart holding no live page, so the comparison below is \
-         between two empty sets"
-    );
-    assert!(
-        scoped.is_empty() && visits == 0,
-        "a walk scoped to an empty dirty set has nothing to visit, and this one credited {} \
-         buckets over {visits} visits",
-        scoped.len()
-    );
-    println!(
-        "  after the restart: full walk {} buckets / {} pages, scoped walk {} buckets / {visits} \
-         visits -- the ENTIRE store is in the losing direction",
-        full.len(),
-        full.values().sum::<u64>(),
-        scoped.len()
-    );
+        let full = full_live_block_summaries(shard, start, end);
+        let (scoped, visits) = scoped_live_block_summaries(shard, start, end);
+        assert!(
+            !full.is_empty(),
+            "the shard came back from the restart holding no live block, so the comparison below is \
+             between two empty sets"
+        );
+        assert!(
+            scoped.is_empty() && visits == 0,
+            "a walk scoped to an empty dirty set has nothing to visit, and this one credited {} \
+             buckets over {visits} visits",
+            scoped.len()
+        );
+        println!(
+            "  after the restart: full walk {} buckets / {} blocks, scoped walk {} buckets / {visits} \
+             visits -- the ENTIRE store is in the losing direction",
+            full.len(),
+            full.values().sum::<u64>(),
+            scoped.len()
+        );
+    })
 }
 
 // =============================================================================================
@@ -1157,14 +1162,14 @@ fn a_round_immediately_after_a_restart_would_see_no_buckets_at_all() {
 /// round this file is named for.
 ///
 /// THE RESIDUAL. The scoped walk is audited with an instrument it does not feed: the process-wide
-/// live-page scan counter, charged inside `collect_live_block_entries` in another module. Around
+/// live-block scan counter, charged inside `collect_live_block_entries` in another module. Around
 /// a span holding only the scoped walk it reads 0 -- and a 0 cannot be told from an instrument
 /// that is not connected, so the same span is then given a real whole-store walk to see, and has
 /// to recover it exactly.
 ///
 /// rust-internal: prices the engine's own maintenance walk, no product behaviour
 #[test]
-fn what_scoping_the_summary_walk_saves_at_two_corpus_sizes() {
+fn summary_walk_measurement_tracks_the_combined_summary_entry_point() {
     let mut rows: Vec<(usize, u64, u64, usize)> = Vec::new();
 
     for records in [SMALL, LARGE] {
@@ -1177,73 +1182,81 @@ fn what_scoping_the_summary_walk_saves_at_two_corpus_sizes() {
         let _ = one_round(&engine);
         let (start, end) = routing_range(&engine);
 
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard 1");
-        let _released = assert_no_released_bucket_is_dirty(shard);
-        let outstanding = shard.dirty_objects.len();
-        assert_eq!(
-            outstanding, 0,
-            "{records} records: the settling rounds left {outstanding} dirty objects, so this is \
-             not the empty round it is reported as"
-        );
+        let (one_walk, _released, scoped_visits, full, summary_site) = engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.expect("shard 1");
+            let _released = assert_no_released_bucket_is_dirty(shard);
+            let outstanding = shard.dirty_objects.len();
+            assert_eq!(
+                outstanding, 0,
+                "{records} records: the settling rounds left {outstanding} dirty objects, so this is \
+                 not the empty round it is reported as"
+            );
 
-        // ONE FULL WALK, and -- the point of taking it here -- the NAME the engine charges it
-        // under. The per-site tally is keyed by `file:line` of the caller, so calling the walk on
-        // its own with the tally cleared makes the key SELF-LOCATING: exactly one site is charged
-        // and it is this walk's. Nothing below has to hard-code a line number that drifts.
-        crate::engine::reset_live_block_scan_entries();
-        crate::engine::reset_live_block_scan_sites();
-        let full = full_live_block_summaries(shard, start, end);
-        let one_walk = crate::engine::live_block_scan_entries();
-        let charged = crate::engine::live_block_scan_sites_snapshot();
-        assert_eq!(
-            charged.len(),
-            1,
-            "{records} records: one call of `bucket_storage_summaries` charged {} calling sites, \
-             so the key below is not this walk's: {:?}",
-            charged.len(),
-            charged.keys().collect::<Vec<_>>()
-        );
-        let summary_site = charged.keys().next().expect("exactly one site").clone();
-        assert!(
-            one_walk > 0,
-            "{records} records: the full walk charged nothing, so the instrument is not connected"
-        );
+            // ONE FULL WALK, and -- the point of taking it here -- the NAME the engine charges it
+            // under. The per-site tally is keyed by `file:line` of the caller, so calling the walk on
+            // its own with the tally cleared makes the key SELF-LOCATING: exactly one site is charged
+            // and it is this walk's. Nothing below has to hard-code a line number that drifts.
+            let full = full_live_block_summaries(shard, start, end);
+            crate::engine::reset_live_block_scan_entries();
+            crate::engine::reset_live_block_scan_sites();
+            // The cycle uses the combined summary/digest entry point. Calibrate that
+            // call site while keeping the standalone summary as the membership oracle.
+            let _ = crate::engine::storage_reporting::bucket_summaries_and_digests(
+                1, shard, start, end, true,
+            );
+            let one_walk = crate::engine::live_block_scan_entries();
+            let charged = crate::engine::live_block_scan_sites_snapshot();
+            assert_eq!(
+                charged.len(),
+                1,
+                "{records} records: one call of `bucket_storage_summaries` charged {} calling sites, \
+                 so the key below is not this walk's: {:?}",
+                charged.len(),
+                charged.keys().collect::<Vec<_>>()
+            );
+            let summary_site = charged.keys().next().expect("exactly one site").clone();
+            assert!(
+                one_walk > 0,
+                "{records} records: the full walk charged nothing, so the instrument is not connected"
+            );
 
-        // THE SCOPED WALK, and the residual around it.
-        crate::engine::reset_live_block_scan_entries();
-        let (scoped, scoped_visits) = scoped_live_block_summaries(shard, start, end);
-        let residual = crate::engine::live_block_scan_entries();
-        assert_eq!(
-            residual, 0,
-            "{records} records: the scoped walk charged {residual} entries to the engine's own \
-             live-page counter. It reads `bucket_map` directly and should charge nothing."
-        );
-        // A 0 residual is the one reading indistinguishable from a disconnected instrument, so
-        // plant a real whole-store walk inside the same span and recover it exactly.
-        //
-        // THE PLANT IS `one_walk`, NOT `collect_live_block_entries(...).len()`, and the difference
-        // is a measurement in itself. A settled shard has RELEASED buckets, and a released bucket
-        // holds no entry in `bucket_map`, so `collect_live_block_entries` walks the index AND then
-        // re-walks the model maps to supplement them -- charging about twice the store to return
-        // one entry per page. Comparing the charge against the returned length is comparing two
-        // different quantities, and the first form of this assertion did exactly that (39,860
-        // charged against 20,000 returned). `one_walk` was charged by the SAME call under the
-        // SAME shard state a moment ago, so it is the plant this span can recover exactly.
-        let _ = full_live_block_summaries(shard, start, end);
-        let recovered = crate::engine::live_block_scan_entries();
-        assert_eq!(
-            recovered, one_walk,
-            "{records} records: a whole-store summary walk charging {one_walk} entries was \
-             planted inside the span that had just read 0, and the instrument recovered \
-             {recovered}. Without this the 0 above says nothing."
-        );
-        assert!(
-            scoped.is_empty() && scoped_visits == 0,
-            "{records} records: the backlog is empty, so the scoped walk has no bucket to visit \
-             and it visited {scoped_visits}"
-        );
-        drop(shards);
+            // THE SCOPED WALK, and the residual around it.
+            crate::engine::reset_live_block_scan_entries();
+            let (scoped, scoped_visits) = scoped_live_block_summaries(shard, start, end);
+            let residual = crate::engine::live_block_scan_entries();
+            assert_eq!(
+                residual, 0,
+                "{records} records: the scoped walk charged {residual} entries to the engine's own \
+                 live-block counter. It reads `bucket_map` directly and should charge nothing."
+            );
+            // A 0 residual is the one reading indistinguishable from a disconnected instrument, so
+            // plant a real whole-store walk inside the same span and recover it exactly.
+            //
+            // THE PLANT IS `one_walk`, NOT `collect_live_block_entries(...).len()`, and the difference
+            // is a measurement in itself. A settled shard has RELEASED buckets, and a released bucket
+            // holds no entry in `bucket_map`, so `collect_live_block_entries` walks the index AND then
+            // re-walks the model maps to supplement them -- charging about twice the store to return
+            // one entry per block. Comparing the charge against the returned length is comparing two
+            // different quantities, and the first form of this assertion did exactly that (39,860
+            // charged against 20,000 returned). `one_walk` was charged by the SAME call under the
+            // SAME shard state a moment ago, so it is the plant this span can recover exactly.
+            let _ = crate::engine::storage_reporting::bucket_summaries_and_digests(
+                1, shard, start, end, true,
+            );
+            let recovered = crate::engine::live_block_scan_entries();
+            assert_eq!(
+                recovered, one_walk,
+                "{records} records: a whole-store summary walk charging {one_walk} entries was \
+                 planted inside the span that had just read 0, and the instrument recovered \
+                 {recovered}. Without this the 0 above says nothing."
+            );
+            assert!(
+                scoped.is_empty() && scoped_visits == 0,
+                "{records} records: the backlog is empty, so the scoped walk has no bucket to visit \
+                 and it visited {scoped_visits}"
+            );
+            (one_walk, _released, scoped_visits, full, summary_site)
+        });
 
         // NOW THE ROUND ITSELF, which is what the saving has to be priced against. One round with
         // nothing to do, with the whole-call counter and the per-site tally read around it.
@@ -1260,7 +1273,7 @@ fn what_scoping_the_summary_walk_saves_at_two_corpus_sizes() {
         );
         assert!(
             round_entries > 0,
-            "{records} records: the round materialised no live-page entry at all"
+            "{records} records: the round materialised no live-block entry at all"
         );
         let summary_charge = round_sites.get(&summary_site).copied().unwrap_or(0);
         assert!(
@@ -1412,7 +1425,7 @@ pub(super) fn call_arguments(lines: &[&str], line_index: usize, needle: &str) ->
 
 /// THE THREE CALL SITES STILL PASSING `0..u32::MAX`, AND WHY EACH IS RIGHT TO.
 ///
-/// Where a page is FILED is decided by whoever rebuilds the bucket index, and each of the three
+/// Where a block is FILED is decided by whoever rebuilds the bucket index, and each of the three
 /// functions that do takes the routing range as an argument. Enumerated with the compiler --
 /// the three doors into `BlockAddress`'s private routing-bucket field were renamed and rustc was
 /// asked to name every caller, ITERATED to a zero pass because one rename-and-compile pass is not
@@ -1436,11 +1449,11 @@ pub(super) fn call_arguments(lines: &[&str], line_index: usize, needle: &str) ->
 /// range IS that shard's own range.
 ///
 /// TWO RUN OVER A DECODED MANIFEST INDEX, and there the whole range is load-bearing.
-/// `install_bucket_dump_manifest` and the durable-manifest recovery base in `lifecycle.rs` both
+/// `install_bucket_dump_manifest` and the durable-manifest recovery base in `engine_persistence.rs` both
 /// call `rebuild_bucket_block_ownership` on the output of `decode_index_bytes` -- a WHOLE-SHARD
 /// image carrying explicit routing buckets from whatever range the source shard ran on. That
-/// rebuild does not merely PLACE unrouted pages by the range it is handed, it also FILTERS on it,
-/// so the installing shard's range silently deletes every page whose source bucket falls outside
+/// rebuild does not merely PLACE unrouted blocks by the range it is handed, it also FILTERS on it,
+/// so the installing shard's range silently deletes every block whose source bucket falls outside
 /// it. Measured rather than reasoned: with the target's range passed,
 /// `storage_merged_dump_load_policy_coordinates_dump_load_replay_and_index_gc` -- source on
 /// `load_shard` (0..u32::MAX), restore target on `0..16_383` -- read `merged-a` back as None. A
@@ -1481,7 +1494,7 @@ fn the_three_rebuild_call_sites_still_on_the_whole_range_are_each_right_to_be() 
     const WHOLE_RANGE_SITES: &[&str] = &[
         "engine/bucket_dump_manifest_methods.rs :: rebuild_bucket_block_ownership x1",
         "engine/engine_lifecycle.rs :: promote_model_maps_to_bucket_index_authority x1",
-        "engine/engine_lifecycle.rs :: rebuild_bucket_block_ownership x1",
+        "engine/engine_persistence.rs :: rebuild_bucket_block_ownership x1",
     ];
     const REBUILDS: [&str; 3] = [
         "rebuild_bucket_block_ownership(",
@@ -1635,12 +1648,12 @@ fn the_three_rebuild_call_sites_still_on_the_whole_range_are_each_right_to_be() 
     expected_sorted.sort();
     assert_eq!(
         observed, expected_sorted,
-        "the set of rebuild call sites filing pages under `0..u32::MAX` has moved.\n\
+        "the set of rebuild call sites filing blocks under `0..u32::MAX` has moved.\n\
          If you FIXED one -- passed the shard's own range, which is what every other caller does \
          -- delete it from WHOLE_RANGE_SITES; that is the change this file exists to make safe, \
          and `the_two_ranges_still_place_a_block_differently_and_the_summary_walk_follows_the_filing` \
          is the measurement that says it works.\n\
-         If you ADDED one, it is a new path on which a page can be filed under a bucket the dirty \
+         If you ADDED one, it is a new path on which a block can be filed under a bucket the dirty \
          set does not name, and a walk scoped to the dirty set would silently miss it."
     );
 }

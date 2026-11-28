@@ -52,6 +52,37 @@ jobs:
       - name: Refuse retired object-store naming
         run: python tools/validate_legacy_object_store_names.py
 
+      # An orphan source file is as green as a correct one. `py_compile tools/*.py`
+      # above covers tools/ and nothing else, so the two Feast provider packages --
+      # Python that SHIPS TO USERS -- were compiled by no job at all, and the wire
+      # tests were bare pytest-style functions with no runner, so no job executed
+      # them even in principle. Measured when they were first run: one of them
+      # asserted on `sys.modules` IN-PROCESS, which is false in any process that
+      # has imported Feast and vacuous in any that has not.
+      #
+      # The suite runs here WITHOUT Feast or packaged client codecs installed.
+      # Both providers must remain importable from a bare source checkout; the
+      # command client uses its JSON route when the binary codec is unavailable.
+      # The import tests also assert that importing either package does not drag
+      # Feast in.
+      # The runner asserts how many tests EXECUTED -- not how many were collected --
+      # because `unittest` collects a `skipUnless` class either way, so a tier that
+      # silently stops running would otherwise report a green run of skips.
+      - name: Byte-compile and test the Feast integrations
+        run: |
+          set -euo pipefail
+          python -m py_compile \
+            integrations/feast/run_tests.py \
+            integrations/feast/feast_temporalstore/*.py \
+            integrations/feast/feast_temporalstore_command/*.py \
+            integrations/feast/feast_temporalstore_command/tests/*.py \
+            integrations/feast/tests/*.py \
+            integrations/feast/benchmarks/*.py
+          python integrations/feast/run_tests.py
+          python -m pip install 'msgpack>=1.0' 'aiohttp>=3.9,<4'
+          python integrations/feast/feast_temporalstore_command/tests/test_async_transport.py
+          python integrations/feast/feast_temporalstore_command/tests/test_async_read_batches.py
+
       - name: Nothing claims the project is closed
         run: |
           set -euo pipefail

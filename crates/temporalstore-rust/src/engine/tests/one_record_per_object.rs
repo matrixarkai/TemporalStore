@@ -11,7 +11,7 @@
 //! and the model id -- folds them into one record, unfolds them, and compares. A merge that cannot
 //! survive that is a merge that drops a fact.
 //!
-//! AND ONE MEASUREMENT RATHER THAN AN ASSUMPTION. The inline arm cannot hold a page identity, so
+//! AND ONE MEASUREMENT RATHER THAN AN ASSUMPTION. The inline arm cannot hold a block identity, so
 //! how often that matters is a COUNT, not a reading:
 //! [`how_often_a_real_store_needs_the_layout_arm`] seeds a store through the ordinary write path
 //! and reports the split. Its answer decides whether the inline arm is the common case or the rare
@@ -253,15 +253,15 @@ fn each_tagged_word_reads_back_as_the_arm_it_was_set_to() {
         BlockAddress::Many(BlockLayoutHandle::from_stored(42)),
     ] {
         record.set_block_address(arm);
-        assert_eq!(arm, record.page_address(), "the address arm did not survive a set-then-get");
+        assert_eq!(arm, record.block_address(), "the address arm did not survive a set-then-get");
     }
 
     // A HANDLE OF ZERO AND AN ADDRESS OF ZERO ARE DIFFERENT ARMS. Both words are zero, so only the
     // tag separates them -- which is exactly the case a sentinel would collapse.
     record.set_block_address(BlockAddress::One(0));
-    let as_address = record.page_address();
+    let as_address = record.block_address();
     record.set_block_address(BlockAddress::Many(BlockLayoutHandle::from_stored(0)));
-    let as_handle = record.page_address();
+    let as_handle = record.block_address();
     assert_ne!(as_address, as_handle, "a zero address and a zero handle read the same");
 }
 
@@ -300,8 +300,8 @@ fn the_record_survives_its_own_codec_intact() {
             });
         assert_eq!(record, decoded, "the codec moved a field: {encoded}");
         assert_eq!(
-            record.page_address(),
-            decoded.page_address(),
+            record.block_address(),
+            decoded.block_address(),
             "the address arm did not survive the codec: {encoded}"
         );
     }
@@ -322,7 +322,7 @@ fn the_decoder_refuses_by_name_rather_than_panicking() {
     let cases: [(&str, &str, &str); 3] = [
         (
             "a reserved bit set by a newer writer",
-            r#"{"a":64,"n":8,"f":4096,"m":1}"#,
+            r#"[64,8,4096,1]"#,
             "ReservedFlagBitsSet",
         ),
         // THE TWO RETIRED DEADLINE BITS ARE STILL REFUSED, under a different name: bits 1 and 10
@@ -330,12 +330,12 @@ fn the_decoder_refuses_by_name_rather_than_panicking() {
         // rather than by a deadline-specific check. Same refusal, earlier, and by one rule.
         (
             "the retired deadline-presence bit, now reserved",
-            r#"{"a":64,"n":8,"f":1024,"m":1}"#,
+            r#"[64,8,1024,1]"#,
             "ReservedFlagBitsSet",
         ),
         (
             "the retired deadline-pointer bit, now reserved",
-            r#"{"a":64,"n":8,"f":2,"m":1}"#,
+            r#"[64,8,2,1]"#,
             "ReservedFlagBitsSet",
         ),
         // A `t` KEY ON THE WIRE IS NO LONGER THE DECODER'S BUSINESS, and that case is gone rather
@@ -369,7 +369,7 @@ fn the_decoder_refuses_by_name_rather_than_panicking() {
     // carry a `t`, all three of which retired -- so the record it was built from would now be
     // REFUSED as a newer writer's, and a control that gets refused proves nothing. Bit 3 is
     // `INDEX_DIRTY`, which is still named.
-    let legal = r#"{"a":64,"n":8,"f":8,"m":7}"#;
+    let legal = r#"[64,8,8,7]"#;
     let decoded: ObjectRecord = serde_json::from_str(legal)
         .unwrap_or_else(|error| panic!("the decoder refused a LEGAL record: {error} from {legal}"));
     // THE CONTROL IS STILL A CONTROL, narrowed to what the record still carries: it decoded, so
@@ -386,8 +386,8 @@ fn the_decoder_refuses_by_name_rather_than_panicking() {
 /// generation it never had.
 #[test]
 fn converting_one_objects_rows_into_the_record_and_back_loses_nothing() {
-    // The inline arm. Both ordinal states belong here: ABSENT (a log-resident page) and PRESENT
-    // AT ZERO (a slab-resident single-page object, which the store measurement says is 400 of 400
+    // The inline arm. Both ordinal states belong here: ABSENT (a log-resident block) and PRESENT
+    // AT ZERO (a slab-resident single-block object, which the store measurement says is 400 of 400
     // of what the ordinary write path files).
     let inline_cases: [(&str, ElementEntry, u8, Option<u64>, bool); 7] = [
         ("log-resident, no deadline, clean", ElementEntry::from_parts(3, 4_096, 128, None, None), 1, None, false),
@@ -404,8 +404,8 @@ fn converting_one_objects_rows_into_the_record_and_back_loses_nothing() {
         let record = ObjectRecord::from_object_rows(&address, model_id, deadline, dirty)
             .unwrap_or_else(|error| panic!("{what}: the inline arm refused a row it should hold: {error}"));
         assert!(
-            matches!(record.page_address(), BlockAddress::One(_)),
-            "{what}: a log-resident page should take the inline arm"
+            matches!(record.block_address(), BlockAddress::One(_)),
+            "{what}: a log-resident block should take the inline arm"
         );
         let (back_address, back_model) = record
             .into_object_rows(None)
@@ -413,14 +413,14 @@ fn converting_one_objects_rows_into_the_record_and_back_loses_nothing() {
         assert_eq!(address, back_address, "{what}: the address row changed");
         assert_eq!(model_id, back_model, "{what}: the model id changed");
         // The presence halves specifically, because they are the ones a value comparison can miss.
-        assert_eq!(address.block_id(), back_address.block_id(), "{what}: page identity presence");
+        assert_eq!(address.block_id(), back_address.block_id(), "{what}: block identity presence");
         assert_eq!(address.generation(), back_address.generation(), "{what}: generation presence");
-        assert_eq!(address.length(), back_address.length(), "{what}: page length");
+        assert_eq!(address.length(), back_address.length(), "{what}: block length");
         assert_eq!(address.address_word(), back_address.address_word(), "{what}: address word");
         checked += 1;
     }
 
-    // The layout arm: a page of a MULTI-page object, whose ordinal is nonzero. Ordinal zero is
+    // The layout arm: a block of a MULTI-block object, whose ordinal is nonzero. Ordinal zero is
     // included too, because the layout arm must hold everything the inline arm holds as well --
     // an arm that only works for the cases the other one refuses cannot serve a mixed object.
     let layout_cases: [(&str, ElementEntry, u8, Option<u64>, bool); 4] = [
@@ -435,16 +435,16 @@ fn converting_one_objects_rows_into_the_record_and_back_loses_nothing() {
             ObjectRecord::from_object_rows_with_layout(&address, model_id, deadline, dirty, handle)
                 .unwrap_or_else(|error| panic!("{what}: the layout arm refused: {error}"));
         assert!(
-            matches!(record.page_address(), BlockAddress::Many(_)),
-            "{what}: an identified page should take the layout arm"
+            matches!(record.block_address(), BlockAddress::Many(_)),
+            "{what}: an identified block should take the layout arm"
         );
-        assert_eq!(1, layout.len(), "{what}: one page should produce a one-page layout");
+        assert_eq!(1, layout.len(), "{what}: one block should produce a one-block layout");
         let (back_address, back_model) = record
             .into_object_rows(Some(&layout))
             .unwrap_or_else(|error| panic!("{what}: unfolding refused: {error}"));
         assert_eq!(address, back_address, "{what}: the address row changed");
         assert_eq!(model_id, back_model, "{what}: the model id changed");
-        assert_eq!(address.block_id(), back_address.block_id(), "{what}: page identity");
+        assert_eq!(address.block_id(), back_address.block_id(), "{what}: block identity");
         assert_eq!(address.generation(), back_address.generation(), "{what}: generation presence");
         checked += 1;
     }
@@ -453,11 +453,11 @@ fn converting_one_objects_rows_into_the_record_and_back_loses_nothing() {
 
 /// THE INLINE ARM'S ONE LIMIT, REFUSED BY NAME RATHER THAN DROPPED -- AND ITS EXACT BOUNDARY.
 ///
-/// Twenty-three of the record's twenty-four bytes are spoken for, so the sixteen-bit page ordinal
+/// Twenty-three of the record's twenty-four bytes are spoken for, so the sixteen-bit block ordinal
 /// an [`ElementEntry`] carries has no inline home as a VALUE. Its PRESENCE does, as `BLOCK_IN_LOG`.
 /// So the boundary is at zero: ordinal absent and ordinal zero are both inline, and a nonzero
-/// ordinal -- which is a page of a multi-page object -- is refused by name and routed to the
-/// layout arm. Dropping it instead would resolve a key to a different page of the same object and
+/// ordinal -- which is a block of a multi-block object -- is refused by name and routed to the
+/// layout arm. Dropping it instead would resolve a key to a different block of the same object and
 /// read the wrong bytes with no error anywhere.
 ///
 /// BOTH SIDES OF THE BOUNDARY ARE ASSERTED. A test that only checked the refusal would pass if the
@@ -472,7 +472,7 @@ fn the_inline_arm_takes_ordinal_zero_and_refuses_a_nonzero_one_by_name() {
             panic!("the inline arm refused ordinal {ordinal:?}, which it must hold: {error}")
         });
         assert!(
-            matches!(record.page_address(), BlockAddress::One(_)),
+            matches!(record.block_address(), BlockAddress::One(_)),
             "ordinal {ordinal:?} did not take the inline arm"
         );
         let (back, ..) = record.into_object_rows(None).expect("unfold");
@@ -482,7 +482,7 @@ fn the_inline_arm_takes_ordinal_zero_and_refuses_a_nonzero_one_by_name() {
     // THE REFUSING SIDE.
     let identified = ElementEntry::from_parts(5, 64, 128, Some(7), Some(7));
     let refusal = ObjectRecord::from_object_rows(&identified, 1, None, false)
-        .expect_err("the inline arm accepted a nonzero page ordinal it has no room for");
+        .expect_err("the inline arm accepted a nonzero block ordinal it has no room for");
     assert_eq!(
         ObjectRecordRefusal::NonZeroBlockOrdinalDoesNotFitInline { block_id: 7 },
         refusal,
@@ -528,19 +528,25 @@ fn a_layout_handle_with_no_layout_is_refused_by_name() {
     );
 }
 
-/// WHAT THE RECORD COSTS INSIDE THE MAP THAT WOULD HOLD IT -- MEASURED, NOT MULTIPLIED BY HAND.
+/// WHAT THE RECORD COSTS INSIDE THE MAP THAT HOLDS IT -- MEASURED, NOT MULTIPLIED BY HAND.
 ///
-/// The record is 24 bytes where the address it replaces is 16, so the obvious statement is "eight
-/// bytes an object". THAT STATEMENT IS WRONG, and wrong in the direction that flatters the design.
-/// A hash table allocates SLOTS, not entries: the eight bytes are paid on every slot the table
-/// holds, including the empty ones, so the real figure is eight times the table's slot occupancy.
-/// This codebase has already priced that multiplier once -- the `Box<str>` key change is recorded
-/// as 13.1 B/key saved at 1.434 slots a key, not 8.
+/// THIS ARM'S ORIGINAL PREMISE IS RETIRED, AND SAYING SO IS THE POINT OF THE REWRITE. It read:
+/// "the record is 24 bytes where the address it replaces is 16, so the obvious statement is eight
+/// bytes an object -- and that statement is wrong, because a hash table allocates SLOTS rather
+/// than entries, so the real figure is eight times the table's slot occupancy". Both halves were
+/// true and the first is no longer: the element entry was packed from 24 bytes to 16 and the
+/// record is 16, so THE TWO VALUES ARE THE SAME WIDTH and there is no per-entry difference left
+/// for an occupancy to multiply.
 ///
-/// So rather than guess the occupancy, this weighs both maps at the same population: the one the
-/// shard holds today and the one it would hold with the record in it. The difference IS the cost,
-/// with the slack included, and it is reported per object so it can be set against the per-object
-/// savings below it.
+/// So the question has inverted. It was "what does the wider value cost"; it is now "does a value
+/// of EQUAL width cost nothing", and the answer is what makes the record shippable: the swap is
+/// free, and every extra fact the record carries over a bare address -- the model id, the named
+/// flag bits, the size class -- rides in a slot that was already paid for.
+///
+/// WHY THE OLD ASSERTION IS NOT SIMPLY LOOSENED. Weakening the old one-sided bound to admit zero
+/// leaves an arm that passes whether or not the two widths ever met, which cannot fail and so
+/// guards nothing. The equality of the widths is asserted FIRST, so a future divergence reddens
+/// here and names itself, and the cost is then pinned AT zero rather than bounded on one side.
 ///
 /// rust-internal: measures this crate's own resident structures, no product behaviour
 #[test]
@@ -585,28 +591,38 @@ fn what_the_record_costs_inside_the_map_that_holds_it() {
         record_bytes as f64 / KEYS as f64
     );
     println!(
-        "  ADDED BY THE RECORD           {added:>9} B   {:>6.1} B/object   (the naive figure is \
-         {} B/object, so the slot occupancy multiplies it by {:.2}x)",
-        added as f64 / KEYS as f64,
-        std::mem::size_of::<ObjectRecord>() - std::mem::size_of::<ElementEntry>(),
-        (added as f64 / KEYS as f64)
-            / (std::mem::size_of::<ObjectRecord>() - std::mem::size_of::<ElementEntry>()) as f64
+        "  ADDED BY THE RECORD           {added:>9} B   {:>6.1} B/object",
+        added as f64 / KEYS as f64
+    );
+    println!(
+        "  the two values are {} B and {} B wide, so there is no per-entry difference for the \
+         table's slot occupancy to multiply -- which is why this figure is a zero, not a product.",
+        std::mem::size_of::<ElementEntry>(),
+        std::mem::size_of::<ObjectRecord>()
     );
 
     assert!(today_bytes > 0, "non-vacuity: the present-day map weighed nothing");
-    assert!(
-        added > 0,
-        "a 24-byte value in place of a 16-byte one cannot cost nothing; the probe charged {added}"
+    // THE PREMISE, ASSERTED BEFORE THE FIGURE THAT RESTS ON IT. This arm prices a swap between
+    // two map values on the claim that they are the same width. If they diverge again the
+    // question becomes what the WIDER one costs on every slot the table holds, and the zero
+    // below stops being the right answer -- so a divergence must fail HERE, by name, rather
+    // than silently inside the equality that follows.
+    let entry_width = std::mem::size_of::<ElementEntry>();
+    let record_width = std::mem::size_of::<ObjectRecord>();
+    assert_eq!(
+        entry_width, record_width,
+        "this arm prices a swap between two map values on the premise that they are the same \
+         width -- the entry is {entry_width} B and the record {record_width} B. Re-derive what \
+         the wider value costs at the measured slot occupancy before trusting the cost below."
     );
-    // THE DIRECTION OF THE ERROR THIS TEST EXISTS TO CATCH. If the measured cost came out at or
-    // below the naive per-entry figure, the slack would not be being counted and every saving
-    // quoted against it would be overstated.
-    let naive = (std::mem::size_of::<ObjectRecord>() - std::mem::size_of::<ElementEntry>()) as f64;
-    assert!(
-        added as f64 / KEYS as f64 >= naive,
-        "the measured cost {:.1} B/object is BELOW the naive {naive:.0} B/object, so the table's \
-         empty slots are not being charged and this figure cannot be set against a saving",
-        added as f64 / KEYS as f64
+    // AND THE COST, PINNED AT ZERO RATHER THAN BOUNDED. Two values of the same width, in the
+    // same map shape, at the same population, must weigh the same. Anything else means the probe
+    // is reading something other than the value type.
+    assert_eq!(
+        0, added,
+        "two map values of equal width ({entry_width} B) were charged {added} B differently at \
+         {KEYS} keys. Either the probe is measuring something besides the value, or one of these \
+         types carries heap the other does not and this is no longer a width comparison."
     );
 }
 
@@ -615,12 +631,17 @@ fn what_the_record_costs_inside_the_map_that_holds_it() {
 /// The move is de-risked everywhere except its price. The inline arm takes 400 of 400 real string
 /// addresses, the key-ordered expiry walk has no production caller, the compaction write-back is
 /// guarded, and `control_state_blocks` has already made the same move. What is open is whether it
-/// pays: the record is measured at +16.4 B/object over a bare address and that is charged on EVERY
-/// string key, while the savings -- deleting the per-key expiry table and the by-key half of the
-/// dirty index -- land only on the keys that actually carry a deadline or are dirty.
+/// pays. THE COST SIDE OF THAT QUESTION HAS GONE TO ZERO: the record was +16.4 B/object over a
+/// bare address when the address was 16 B and the record 24, and both are 16 B now, so the charge
+/// on every string key is nothing -- the arm above pins it at zero and reddens if the widths part
+/// again. What is left is the savings side, deleting the per-key expiry table and the by-key half
+/// of the dirty index, which lands only on the keys that carry a deadline or are dirty.
 ///
-/// That asymmetry is exactly the shape that made a union merge cost 144 B/key elsewhere in this
-/// campaign, so it is priced rather than assumed.
+/// The asymmetry that made this worth pricing rather than assuming was a cost charged on EVERY key
+/// against a saving earned on SOME; with the cost at zero that asymmetry is gone and the figures
+/// below are a lower bound on the case for the move. It stays measured because the saving side is
+/// still population-dependent -- the shape that made a union merge cost 144 B/key elsewhere in
+/// this campaign.
 ///
 /// WHAT IS HELD CONSTANT: the keys. Every arm shares one set of `Arc<str>` allocations, so the
 /// figures are the ROWS and not the characters -- the same discipline the consolidation probes use.
@@ -826,7 +847,7 @@ fn which_half_of_the_dirty_index_a_record_flag_would_remove() {
 
 /// HOW OFTEN A REAL STORE WOULD NEED THE LAYOUT ARM, measured through the ordinary write path.
 ///
-/// The inline arm holds a page with no identity; the layout arm holds one with an identity, at the
+/// The inline arm holds a block with no identity; the layout arm holds one with an identity, at the
 /// cost of a side allocation. Which of those is the COMMON case decides whether this record saves
 /// memory or spends it, and that is not something to reason about from the type -- it is a count
 /// over what a store actually files.
@@ -857,92 +878,93 @@ fn how_often_a_real_store_needs_the_layout_arm() {
         assert!(response.status.ok, "the fixture could not write: {:?}", response.status);
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    assert_eq!(KEYS, shard.strings().len(), "denominator: the fixture did not seed what it reports");
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        assert_eq!(KEYS, shard.strings().len(), "denominator: the fixture did not seed what it reports");
 
-    // CLASSIFIED BY WHAT THE INLINE ARM ACTUALLY ACCEPTS, which is "ordinal absent OR ordinal
-    // zero" -- not by "ordinal absent", which is what an earlier draft of this counter asked and
-    // which reported 400 of 400 needing the layout arm while the converter was happily taking
-    // them inline. A census whose buckets disagree with the code it is costing is worse than no
-    // census, because it reads like a result.
-    let mut inline_ordinal_absent = 0usize;
-    let mut inline_ordinal_zero = 0usize;
-    let mut needs_layout = 0usize;
-    let mut with_generation = 0usize;
-    let mut largest_ordinal = 0u64;
-    for slot in shard.strings().values() {
-        let address = &slot.address();
-        match address.block_id() {
-            None => inline_ordinal_absent += 1,
-            Some(0) => inline_ordinal_zero += 1,
-            Some(id) => {
-                needs_layout += 1;
-                largest_ordinal = largest_ordinal.max(id);
+        // CLASSIFIED BY WHAT THE INLINE ARM ACTUALLY ACCEPTS, which is "ordinal absent OR ordinal
+        // zero" -- not by "ordinal absent", which is what an earlier draft of this counter asked and
+        // which reported 400 of 400 needing the layout arm while the converter was happily taking
+        // them inline. A census whose buckets disagree with the code it is costing is worse than no
+        // census, because it reads like a result.
+        let mut inline_ordinal_absent = 0usize;
+        let mut inline_ordinal_zero = 0usize;
+        let mut needs_layout = 0usize;
+        let mut with_generation = 0usize;
+        let mut largest_ordinal = 0u64;
+        for slot in shard.strings().values() {
+            let address = &slot.address();
+            match address.block_id() {
+                None => inline_ordinal_absent += 1,
+                Some(0) => inline_ordinal_zero += 1,
+                Some(id) => {
+                    needs_layout += 1;
+                    largest_ordinal = largest_ordinal.max(id);
+                }
+            }
+            if address.generation().is_some() {
+                with_generation += 1;
             }
         }
-        if address.generation().is_some() {
-            with_generation += 1;
-        }
-    }
-    let inline = inline_ordinal_absent + inline_ordinal_zero;
-    let total = inline + needs_layout;
-    assert_eq!(KEYS, total, "every address must land in exactly one arm");
-    assert!(total > 0, "non-vacuity: no addresses were examined");
-    println!(
-        "of {total} live string addresses written through the ordinary path: {inline} take the \
-         INLINE arm ({:.1}%) -- {inline_ordinal_absent} with no page ordinal and \
-         {inline_ordinal_zero} at ordinal zero -- and {needs_layout} need the LAYOUT arm ({:.1}%)",
-        100.0 * inline as f64 / total as f64,
-        100.0 * needs_layout as f64 / total as f64
-    );
-    println!(
-        "  {with_generation} carry a generation; the largest page ordinal seen is {largest_ordinal}"
-    );
+        let inline = inline_ordinal_absent + inline_ordinal_zero;
+        let total = inline + needs_layout;
+        assert_eq!(KEYS, total, "every address must land in exactly one arm");
+        assert!(total > 0, "non-vacuity: no addresses were examined");
+        println!(
+            "of {total} live string addresses written through the ordinary path: {inline} take the \
+             INLINE arm ({:.1}%) -- {inline_ordinal_absent} with no block ordinal and \
+             {inline_ordinal_zero} at ordinal zero -- and {needs_layout} need the LAYOUT arm ({:.1}%)",
+            100.0 * inline as f64 / total as f64,
+            100.0 * needs_layout as f64 / total as f64
+        );
+        println!(
+            "  {with_generation} carry a generation; the largest block ordinal seen is {largest_ordinal}"
+        );
 
-    // THE CLASSIFICATION IS CHECKED AGAINST THE CONVERTER, not trusted. Every address goes through
-    // the arm the count above put it in, and the arm it lands in is asserted -- so a counter that
-    // drifts from the converter again fails here rather than printing a wrong percentage.
-    let mut converted_inline = 0usize;
-    let mut converted_layout = 0usize;
-    for slot in shard.strings().values() {
-        let address = &slot.address();
-        match address.block_id() {
-            None | Some(0) => {
-                let record = ObjectRecord::from_object_rows(address, 1, None, true)
-                    .unwrap_or_else(|error| {
-                        panic!("the census put this address inline and the converter refused: {error}")
+        // THE CLASSIFICATION IS CHECKED AGAINST THE CONVERTER, not trusted. Every address goes through
+        // the arm the count above put it in, and the arm it lands in is asserted -- so a counter that
+        // drifts from the converter again fails here rather than printing a wrong percentage.
+        let mut converted_inline = 0usize;
+        let mut converted_layout = 0usize;
+        for slot in shard.strings().values() {
+            let address = &slot.address();
+            match address.block_id() {
+                None | Some(0) => {
+                    let record = ObjectRecord::from_object_rows(address, 1, None, true)
+                        .unwrap_or_else(|error| {
+                            panic!("the census put this address inline and the converter refused: {error}")
+                        });
+                    assert!(
+                        matches!(record.block_address(), BlockAddress::One(_)),
+                        "an address counted as inline did not take the inline arm"
+                    );
+                    let (back, ..) = record.into_object_rows(None).unwrap_or_else(|error| {
+                        panic!("a live address converted inline and would not come back: {error}")
                     });
-                assert!(
-                    matches!(record.page_address(), BlockAddress::One(_)),
-                    "an address counted as inline did not take the inline arm"
-                );
-                let (back, ..) = record.into_object_rows(None).unwrap_or_else(|error| {
-                    panic!("a live address converted inline and would not come back: {error}")
-                });
-                assert_eq!(*address, back, "a live address did not survive the inline arm");
-                converted_inline += 1;
-            }
-            Some(_) => {
-                let (record, layout) = ObjectRecord::from_object_rows_with_layout(
-                    address,
-                    1,
-                    None,
-                    true,
-                    BlockLayoutHandle::from_stored(converted_layout as u64),
-                )
-                .unwrap_or_else(|error| panic!("the layout arm refused a live address: {error}"));
-                let (back, ..) = record.into_object_rows(Some(&layout)).unwrap_or_else(|error| {
-                    panic!("a live address converted into a layout and would not come back: {error}")
-                });
-                assert_eq!(*address, back, "a live address did not survive the layout arm");
-                converted_layout += 1;
+                    assert_eq!(*address, back, "a live address did not survive the inline arm");
+                    converted_inline += 1;
+                }
+                Some(_) => {
+                    let (record, layout) = ObjectRecord::from_object_rows_with_layout(
+                        address,
+                        1,
+                        None,
+                        true,
+                        BlockLayoutHandle::from_stored(converted_layout as u64),
+                    )
+                    .unwrap_or_else(|error| panic!("the layout arm refused a live address: {error}"));
+                    let (back, ..) = record.into_object_rows(Some(&layout)).unwrap_or_else(|error| {
+                        panic!("a live address converted into a layout and would not come back: {error}")
+                    });
+                    assert_eq!(*address, back, "a live address did not survive the layout arm");
+                    converted_layout += 1;
+                }
             }
         }
-    }
-    assert_eq!(inline, converted_inline, "the inline count and the inline conversions disagree");
-    assert_eq!(needs_layout, converted_layout, "the layout count and the layout conversions disagree");
-    assert_eq!(total, converted_inline + converted_layout, "not every live address converted");
+        assert_eq!(inline, converted_inline, "the inline count and the inline conversions disagree");
+        assert_eq!(needs_layout, converted_layout, "the layout count and the layout conversions disagree");
+        assert_eq!(total, converted_inline + converted_layout, "not every live address converted");
+    })
 }
 
 /// A probe engine on an EXPLICIT routing range.
@@ -998,6 +1020,16 @@ fn probe_engine_on_for_record(
 /// The path a deployment DOES take is `apply_storage_lifecycle`, which is ungated -- only
 /// `dry_run` skips it (`storage_manager_cycle.rs:546`) -- and whose dump is released by
 /// `min_undumped_wal_records` or `min_undumped_wal_bytes`, whichever is crossed first.
+///
+/// # AND ON THE SHIPPED DEFAULT ONLY ONE OF THOSE TWO IS ARMED, WHICH NARROWS THIS FINDING
+///
+/// `min_undumped_wal_records` now ships at `WAL_DUMP_RECORD_TRIGGER_OFF`, so a default deployment
+/// releases its dump on 128 MiB of undumped BYTES and the record count never speaks. The
+/// divergence measured below -- object count against record count -- is therefore no longer a
+/// property of a shipped deployment. It is a property of a deployment that has configured the
+/// record trigger back on, which remains supported and is the reason the field is kept. This probe
+/// configures it, explicitly, rather than reading a default that would make both of its arms
+/// decline and print two zeroes.
 ///
 /// # TWO ARMS, BECAUSE THE GATE COUNTS SOMETHING DIFFERENT FROM WHAT THE COST COUNTS
 ///
@@ -1059,8 +1091,16 @@ fn what_the_default_dump_cadence_actually_drains() {
          would drain the whole dirty set and the cap arm below is void"
     );
 
+    // THE RECORD TRIGGER, PUT BACK, because the divergence this probe measures only exists while
+    // it is armed -- see the note above. Read from the struct and not copied as a literal for
+    // everything the shipped default still decides; overridden only for the one field that now
+    // ships off, where there is no reachable record count to derive an object count from.
+    let cadence = crate::data_node::StorageManagerOptions {
+        min_undumped_wal_records: 1_000,
+        ..crate::data_node::StorageManagerOptions::default()
+    };
     // Enough single writes to cross the record threshold, and the same object count batched.
-    let objects = (shipped.min_undumped_wal_records as usize + 100).max(1_100);
+    let objects = (cadence.min_undumped_wal_records as usize + 100).max(1_100);
     let mut declined_arm: Option<(u64, u64)> = None;
     let mut released_arm: Option<(usize, usize, usize)> = None;
 
@@ -1095,13 +1135,14 @@ fn what_the_default_dump_cadence_actually_drains() {
         }
 
         let dirty_state = |engine: &TemporalEngine| -> (usize, u64, usize) {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
-            (
-                shard.dirty_objects.len(),
-                deep_heap_bytes(&shard.dirty_objects),
-                shard.bucket_index.bucket_map.values().count(),
-            )
+            engine.shards.with_state(1, |state| {
+                let shard = state.expect("shard is loaded");
+                (
+                    shard.dirty_objects.len(),
+                    deep_heap_bytes(&shard.dirty_objects),
+                    shard.bucket_index.bucket_map.values().count(),
+                )
+            })
         };
         let (dirty0, bytes0, buckets) = dirty_state(&engine);
         assert!(dirty0 > 0, "non-vacuity: nothing is dirty on the {arm} arm");
@@ -1109,8 +1150,8 @@ fn what_the_default_dump_cadence_actually_drains() {
         let request = |shard_id: crate::types::ShardId| StorageLifecycleRequest {
             shard_id,
             max_dump_buckets_per_round: shipped.max_dump_buckets_per_round,
-            min_undumped_wal_records: shipped.min_undumped_wal_records,
-            min_undumped_wal_bytes: shipped.min_undumped_wal_bytes,
+            min_undumped_wal_records: cadence.min_undumped_wal_records,
+            min_undumped_wal_bytes: cadence.min_undumped_wal_bytes,
             ..StorageLifecycleRequest::default()
         };
 
@@ -1138,7 +1179,7 @@ fn what_the_default_dump_cadence_actually_drains() {
                 "  => THE CADENCE DECLINED: {} undumped records is below the threshold of {}, so \
                  no bucket was selected. The cadence is WORKING. Note the object count beside it \
                  -- {} objects are dirty and the gate cannot see them, because it counts records.",
-                plan.undumped_wal_records, shipped.min_undumped_wal_records, plan.undumped_wal_objects
+                plan.undumped_wal_records, cadence.min_undumped_wal_records, plan.undumped_wal_objects
             );
             declined_arm = Some((plan.undumped_wal_records, plan.undumped_wal_objects));
         } else {
@@ -1205,7 +1246,7 @@ fn what_the_default_dump_cadence_actually_drains() {
          RECORD count against {}; the cost is per OBJECT. `undumped_wal_objects` is computed and \
          REPORTED beside it and deliberately not compared.",
         declined_objects as f64 / declined_records.max(1) as f64,
-        shipped.min_undumped_wal_records
+        cadence.min_undumped_wal_records
     );
     match released_arm {
         Some((first, total, rounds)) => println!(
@@ -1412,10 +1453,10 @@ fn compacting_a_record_keeps_everything_that_is_not_the_address() {
     // --- GROUP TWO: what must TRACK, because it IS the address. ---
     assert_eq!(relocated, record.address(), "the address did not take");
     assert!(
-        matches!(record.page_address(), BlockAddress::One(_)),
+        matches!(record.block_address(), BlockAddress::One(_)),
         "the write-back left the address arm as a handle"
     );
-    assert_eq!(128, record.page_size(), "the page size did not track the new address");
+    assert_eq!(128, record.block_size(), "the block size did not track the new address");
 
     // --- THE NEGATIVE CONTROL: the wrong write-back must LOSE what the right one keeps. ---
     let wrong = fresh_from_address(&relocated);
@@ -1444,7 +1485,7 @@ fn every_way_of_building_a_single_address_record_lands_in_the_inline_arm() {
 
         let built = ObjectRecord::from_object_rows(&entry, 1, None, false).expect("inline arm");
         assert!(
-            matches!(built.page_address(), BlockAddress::One(_)),
+            matches!(built.block_address(), BlockAddress::One(_)),
             "from_object_rows left a handle for ordinal {ordinal:?}"
         );
         assert_eq!(entry, built.address(), "address() did not return what was filed");
@@ -1452,7 +1493,7 @@ fn every_way_of_building_a_single_address_record_lands_in_the_inline_arm() {
         let mut written = ObjectRecord::default();
         written.set_address(&entry);
         assert!(
-            matches!(written.page_address(), BlockAddress::One(_)),
+            matches!(written.block_address(), BlockAddress::One(_)),
             "set_address left a handle for ordinal {ordinal:?}"
         );
         assert_eq!(entry, written.address(), "address() did not return what set_address wrote");
@@ -1549,26 +1590,27 @@ fn a_context_node_write_lands_in_the_hash_field_not_in_context_nodes() {
         response.status
     );
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let in_hashes = shard.hashes.len();
-    let in_context_nodes = shard.context_nodes().len();
-    println!(
-        "after one context-node write through the real command: `hashes` holds {in_hashes} \
-         object(s), `context_nodes` holds {in_context_nodes}"
-    );
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let in_hashes = shard.bucket_index.hashes.len();
+        let in_context_nodes = shard.context_nodes().len();
+        println!(
+            "after one context-node write through the real command: `hashes` holds {in_hashes} \
+             object(s), `context_nodes` holds {in_context_nodes}"
+        );
 
-    // NON-VACUITY: the write has to have landed SOMEWHERE, or "it did not land here" is empty.
-    assert!(
-        in_hashes > 0,
-        "the write filed nothing into `hashes`, so the live path is not what this refusal assumes \
-         -- re-take the refusal rather than trusting this test"
-    );
-    assert_eq!(
-        0, in_context_nodes,
-        "a context-node write filed into `context_nodes`, which the refusal says production never \
-         does. Either the write path moved back to this map, or the refusal is wrong. RE-TAKE it."
-    );
+        // NON-VACUITY: the write has to have landed SOMEWHERE, or "it did not land here" is empty.
+        assert!(
+            in_hashes > 0,
+            "the write filed nothing into `hashes`, so the live path is not what this refusal assumes \
+             -- re-take the refusal rather than trusting this test"
+        );
+        assert_eq!(
+            0, in_context_nodes,
+            "a context-node write filed into `context_nodes`, which the refusal says production never \
+             does. Either the write path moved back to this map, or the refusal is wrong. RE-TAKE it."
+        );
+    })
 }
 
 /// HOW MANY STRUCTURES HOLD AN ENTRY FOR ONE LIVE CONTROL-STATE OBJECT, NOW THAT ONE OF THEM IS
@@ -1619,23 +1661,24 @@ fn how_many_structures_hold_an_entry_for_one_control_state_object() {
     seed(&engine, 0, BASE);
 
     let weigh = |engine: &TemporalEngine| -> Vec<(&'static str, u64)> {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        vec![
-            ("control_state (the i64 series)", deep_heap_bytes(shard.control_state())),
-            ("control_state_blocks (THE RECORD)", deep_heap_bytes(shard.control_state_blocks())),
-            ("bucket_index.bucket_map", deep_heap_bytes(&shard.bucket_index.bucket_map)),
-            (
-                "bucket_index.object_block_lookup",
-                deep_heap_bytes(&shard.bucket_index.object_block_lookup),
-            ),
-            ("dirty_objects", deep_heap_bytes(&shard.dirty_objects)),
-            ("expires_at_ms", deep_heap_bytes(shard.expires_at_ms())),
-            ("expiry_by_deadline", deep_heap_bytes(&shard.expiry_by_deadline)),
-            ("strings", deep_heap_bytes(shard.strings())),
-            ("hashes", deep_heap_bytes(&shard.hashes)),
-            ("features", deep_heap_bytes(shard.features())),
-        ]
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
+            vec![
+                ("control_state (the i64 series)", deep_heap_bytes(shard.control_state())),
+                ("control_state_blocks (THE RECORD)", deep_heap_bytes(shard.control_state_blocks())),
+                ("bucket_index.bucket_map", deep_heap_bytes(&shard.bucket_index.bucket_map)),
+                (
+                    "bucket_index.object_block_lookup",
+                    deep_heap_bytes(&shard.bucket_index.object_block_lookup),
+                ),
+                ("dirty_objects", deep_heap_bytes(&shard.dirty_objects)),
+                ("expires_at_ms", deep_heap_bytes(shard.expires_at_ms())),
+                ("expiry_by_deadline", deep_heap_bytes(&shard.expiry_by_deadline)),
+                ("strings", deep_heap_bytes(shard.strings())),
+                ("hashes", deep_heap_bytes(&shard.bucket_index.hashes)),
+                ("features", deep_heap_bytes(shard.features())),
+            ]
+        })
     };
 
     let before = weigh(&engine);
@@ -1643,18 +1686,19 @@ fn how_many_structures_hold_an_entry_for_one_control_state_object() {
     let after = weigh(&engine);
 
     let (buckets, blocks, objects) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        (
-            shard.bucket_index.bucket_map.values().count(),
-            shard
-                .bucket_index
-                .bucket_map
-                .values()
-                .map(|bucket| bucket.block_index.len())
-                .sum::<usize>(),
-            shard.control_state_blocks().len(),
-        )
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard is loaded");
+            (
+                shard.bucket_index.bucket_map.values().count(),
+                shard
+                    .bucket_index
+                    .bucket_map
+                    .values()
+                    .map(|bucket| bucket.block_index.len())
+                    .sum::<usize>(),
+                shard.control_state_blocks().len(),
+            )
+        })
     };
     assert_eq!(
         BASE + COHORT,
@@ -1670,8 +1714,8 @@ fn how_many_structures_hold_an_entry_for_one_control_state_object() {
          {BASE} ==="
     );
     println!(
-        "    denominators: {objects} control-state objects, {buckets} buckets, {blocks} pages \
-         ({:.2} pages per bucket)",
+        "    denominators: {objects} control-state objects, {buckets} buckets, {blocks} blocks \
+         ({:.2} blocks per bucket)",
         blocks as f64 / buckets as f64
     );
 

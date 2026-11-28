@@ -6,7 +6,7 @@
 //!
 //! # WHY THIS GUARD EXISTS, AND WHAT IT REPLACES
 //!
-//! Eight resident maps hold `object key -> (timestamp -> page address)`. The seam that let them be
+//! Eight resident maps hold `object key -> (timestamp -> block address)`. The seam that let them be
 //! narrowed one at a time required their helpers to take the OPERATIONS rather than the container.
 //! That seam was built by following one function's neighbourhood and covered **four** signatures.
 //! There were **nine**. The fifth was found when a migration failed to compile against it, and the
@@ -29,7 +29,7 @@
 //! # WHAT COUNTS AS PRODUCTION, STATED RATHER THAN ASSUMED
 //!
 //! Every `.rs` file under the crate's `src/`, excluding any whose path has a `tests` directory
-//! component. The scope is derived from the crate root and walked recursively -- NOT from a list
+//! element name. The scope is derived from the crate root and walked recursively -- NOT from a list
 //! of directories, because a hand-listed scope is the same sampling error inside the detector. A
 //! signature in `storage_reporting.rs` or `packed_blocks.rs` is exactly what the original walk
 //! missed.
@@ -50,6 +50,18 @@ const CONCRETE_SERIES: &str = "BTreeMap<u64, ElementEntry>";
 /// operating on a live series. A stored shape genuinely is a plain map, and a report that projects
 /// every kind into one uniform form is doing conversion, not leaking a representation.
 const ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "window.rs",
+        "the_walk_this_replaced",
+        "A TEST ORACLE inside a production file. The literal map preserves the independent \
+         window walk used to check the generic sampling implementation.",
+    ),
+    (
+        "window.rs",
+        "series_of",
+        "A TEST FIXTURE inside a production file. It builds a concrete series for the window \
+         oracle and never operates on a live series.",
+    ),
     (
         "storage_reporting.rs",
         "timestamped_kv_series",
@@ -245,7 +257,7 @@ fn no_production_signature_names_the_series_representation() {
     for path in &files {
         if path
             .components()
-            .any(|component| component.as_os_str() == "tests")
+            .any(|element_name| element_name.as_os_str() == "tests")
         {
             continue;
         }

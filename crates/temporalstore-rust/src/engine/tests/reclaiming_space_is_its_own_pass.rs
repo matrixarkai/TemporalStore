@@ -6,9 +6,9 @@
 //! # TWO OPERATIONS, NOT ONE
 //!
 //! Relieving memory pressure and reclaiming disk space are different operations in this store and
-//! run as different stages. `apply_storage_eviction` dumps and releases a bucket's resident page
+//! run as different stages. `apply_storage_eviction` dumps and releases a bucket's resident block
 //! list; the bytes on disk are exactly where they were when it returns. `compact_pages` rewrites
-//! live pages off the slabs carrying dead space so the collector can destroy them. Neither is a
+//! live blocks off the slabs carrying dead space so the collector can destroy them. Neither is a
 //! side effect of the other, and the third test below is the measurement that says so.
 //!
 //! # THE RATIO THE TRIGGER DOES NOT READ, AND WHY THAT IS THE CORRECT CHOICE
@@ -108,10 +108,10 @@ fn engine_at(dir: &std::path::Path) -> TemporalEngine {
 /// `live_physical_bytes` 0, every score is identical, and nothing is relocatable -- so a fixture
 /// built that way cannot tell an ordering from any other order and cannot issue a compaction round
 /// at all. Measured on that shape first: three candidates, all at score 107,600, 0 relocatable
-/// page refs.
+/// block refs.
 ///
 /// Halving the rewritten prefix gives each slab a DIFFERENT amount of dead space while leaving
-/// live pages on it, which is the state the collector actually has to choose between.
+/// live blocks on it, which is the state the collector actually has to choose between.
 const REWRITE_ROUNDS: &[usize] = &[KEYS, KEYS / 2, KEYS / 4, KEYS / 8];
 
 /// Seed the fixture and return, per key, the round whose value it now holds.
@@ -164,6 +164,80 @@ fn dead_bytes(plan: &crate::StorageLifecyclePlan) -> u64 {
 
 fn as_x(ppm: u64) -> f64 {
     ppm as f64 / 1_000_000.0
+}
+
+#[test]
+fn operator_cycles_relocate_only_live_blocks_on_drain_slabs() {
+    for overwritten in [0, 8, 32] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_at(dir.path());
+        for index in 0..32 {
+            let result = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: key_of(index),
+                    value: noisy_value(index, 0),
+                },
+            });
+            assert!(result.status.ok);
+            if index == 15 || index == 31 {
+                engine.block_store.roll_slab().unwrap();
+            }
+        }
+        for index in 0..overwritten {
+            let result = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: key_of(index),
+                    value: noisy_value(index, 1),
+                },
+            });
+            assert!(result.status.ok);
+        }
+        let before = plan_of(&engine);
+        if overwritten < 32 {
+            assert!(before.live_block_slab_ids.len() >= 2);
+        } else {
+            assert!(before.reclaim_candidates.iter().any(|candidate| candidate.live_block_refs == 0));
+        }
+        let expected_refs = crate::engine::compaction_relocatable_block_refs(
+            &before.reclaim_candidates,
+        );
+        assert_eq!(expected_refs > 0, overwritten == 8);
+        let bytes_before = engine.block_store.stats().bytes_written;
+        let report = engine.run_storage_manager_cycle(crate::engine::StorageManagerCycleRequest {
+            shard_id: 1,
+            enable_prepare: false,
+            enable_wal_reclaim: false,
+            enable_evict: false,
+            enable_expire: false,
+            enable_block_reclaim: false,
+            enable_index_gc: false,
+            ..crate::engine::StorageManagerCycleRequest::default()
+        });
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let compact = report.stages.iter().find(|stage| stage.stage == "compact").unwrap();
+        assert_eq!(compact.rewritten_block_refs as u64, expected_refs,
+            "overwritten={overwritten}");
+        assert_eq!(compact.applied, expected_refs > 0);
+        assert_eq!(compact.skipped, expected_refs == 0);
+        if expected_refs == 0 {
+            assert_eq!(engine.block_store.stats().bytes_written, bytes_before);
+        }
+        engine.flush_shard_index(1);
+        drop(engine);
+        let restored = engine_at(dir.path());
+        for index in 0..32 {
+            let result = restored.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key: key_of(index) },
+            });
+            assert!(result.status.ok);
+            assert_eq!(result.response, crate::types::CommandResponse::Bytes {
+                value: Some(noisy_value(index, usize::from(index < overwritten))),
+            });
+        }
+    }
 }
 
 /// ONE SWEEP, AND THE PUBLISHED RATIO DOES NOT MOVE WHILE THE TRIGGER'S OWN TERM DOES.
@@ -490,7 +564,7 @@ it is handed first of {}",
 ///   3. and the dead bytes on disk are EXACTLY where they were, by three terms: the candidates'
 ///      summed stale bytes, the candidate count, and the non-purged file bytes.
 ///   4. while a compaction round over the same store moves what IT is measured by -- it relocates
-///      page refs and empties the drain set -- which is what makes (3) a statement about eviction
+///      block refs and empties the drain set -- which is what makes (3) a statement about eviction
 ///      rather than about a store with nothing to reclaim.
 ///   5. every acknowledged key still reads back the value its LAST write gave it, cold.
 ///   6. with a never-written control beside it.
@@ -529,7 +603,7 @@ fn relieving_memory_reclaims_no_space_and_reclaiming_space_is_its_own_call() {
     );
     assert_eq!(
         report.dropped_object_count, 0,
-        "the eviction round deleted {} records; relieving memory releases pages and never deletes",
+        "the eviction round deleted {} records; relieving memory releases blocks and never deletes",
         report.dropped_object_count
     );
 
@@ -545,7 +619,7 @@ fn relieving_memory_reclaims_no_space_and_reclaiming_space_is_its_own_call() {
         dead_bytes(&after_evict),
         dead_before,
         "an eviction round moved the candidates' dead bytes {dead_before} -> {}. Relieving memory \
-         releases a resident page list and writes no block, so it cannot reclaim disk space; if it \
+         releases a resident block list and writes no block, so it cannot reclaim disk space; if it \
          now does, the two passes have been fused and the trigger for the second is no longer what \
          decides it",
         dead_bytes(&after_evict)
@@ -577,7 +651,7 @@ fn relieving_memory_reclaims_no_space_and_reclaiming_space_is_its_own_call() {
     eprintln!();
     eprintln!(
         "  [two-passes] candidate dead bytes {dead_before} (before) -> {} (after eviction released \
-{} buckets, dropped {}) -> {} (after one compaction round relocated {} page refs over {} drained \
+{} buckets, dropped {}) -> {} (after one compaction round relocated {} block refs over {} drained \
 slabs); candidates {candidates_before} -> {} -> {}; relocatable refs {relocatable_before} -> {}; \
 non-purged bytes {non_purged_before} -> {non_purged_after_evict}",
         dead_bytes(&after_evict),
@@ -596,8 +670,8 @@ non-purged bytes {non_purged_before} -> {non_purged_after_evict}",
     );
     assert!(
         relocatable_after < relocatable_before,
-        "relocatable page refs went {relocatable_before} -> {relocatable_after}; a round that \
-         drained its slabs has to leave fewer pages on slabs anyone wants emptied, and this is the \
+        "relocatable block refs went {relocatable_before} -> {relocatable_after}; a round that \
+         drained its slabs has to leave fewer blocks on slabs anyone wants emptied, and this is the \
          term that says the second pass did something the first one could not"
     );
 

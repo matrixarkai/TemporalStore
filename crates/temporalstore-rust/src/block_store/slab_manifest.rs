@@ -5,23 +5,88 @@
 
 use super::*;
 use super::slab_ids::*;
+use super::slab_manifest_wire::decode_slab_manifest;
 use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(test)]
+#[path = "quarantine_restart_tests.rs"]
+mod quarantine_restart_tests;
+
+#[cfg(test)]
+mod rebuild_record_tests {
+    use super::*;
+
+    #[test]
+    fn missing_and_corrupt_manifests_rebuild_delayed_only_and_existing_rows() {
+        for corrupt in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let store = BlockStore::new(root.path());
+            let absent = store.append(b"delayed-only payload").unwrap();
+            store.roll_slab().unwrap();
+            let overlap = store.append(b"live inspected overlap payload").unwrap();
+            store.roll_slab().unwrap();
+            let survivor = store.append(b"survivor exact data").unwrap();
+            store.sync_durable().unwrap();
+            drop(store);
+            let mut tally = BlockStoreReadTally::start();
+            let baseline = rebuild_slab_manifest_at(root.path(), &mut tally).unwrap().snapshot();
+            std::fs::create_dir_all(delayed_destroy_dir(root.path())).unwrap();
+            std::fs::rename(slab_path(root.path(), absent.block_slab_id()),
+                delayed_destroy_path(root.path(), absent.block_slab_id())).unwrap();
+            std::fs::write(delayed_destroy_path(root.path(), overlap.block_slab_id()),
+                b"older quarantined physical bytes").unwrap();
+            let reports = delayed_destroy_slab_reports_at(root.path()).unwrap();
+            if corrupt {
+                std::fs::write(slab_manifest_path(root.path()), b"invalid manifest frame").unwrap();
+                assert!(load_slab_manifest_at(root.path(), &mut tally).is_err());
+            } else {
+                std::fs::remove_file(slab_manifest_path(root.path())).unwrap();
+                assert!(!slab_manifest_path(root.path()).exists());
+            }
+            let rebuilt = rebuild_slab_manifest_at(root.path(), &mut tally).unwrap();
+            let existing = rebuilt.get(&overlap.block_slab_id()).unwrap().clone();
+            let mut expected_existing = baseline[&overlap.block_slab_id()].clone();
+            let overlap_report = reports.iter().find(|row| row.block_slab_id == overlap.block_slab_id()).unwrap();
+            expected_existing.state = BlockStoreSlabState::DelayedDestroy;
+            expected_existing.updated_unix_ms = existing.updated_unix_ms;
+            expected_existing.physical_bytes = overlap_report.physical_bytes;
+            assert!(existing.updated_unix_ms.is_some());
+            assert_eq!(existing, expected_existing, "all other inspected fields must survive merge");
+            let missing = rebuilt.get(&absent.block_slab_id()).unwrap().clone();
+            let absent_report = reports.iter().find(|row| row.block_slab_id == absent.block_slab_id()).unwrap();
+            assert_eq!(missing, BlockStoreSlabDescriptor {
+                stored_slab_id: absent.block_slab_id(), block_slab_id: absent.block_slab_id(),
+                owner_shard_id: None, state: BlockStoreSlabState::DelayedDestroy,
+                physical_bytes: absent_report.physical_bytes, logical_bytes: 0,
+                created_unix_ms: absent_report.modified_unix_ms, updated_unix_ms: missing.updated_unix_ms,
+                first_block_id: None, last_block_id: None, readable_prefix_physical_bytes: 0,
+                verified_source_mtime_unix_ms: None, has_corruption: false,
+                first_error_offset: None, first_error: None,
+            }, "a delayed-only row does not claim inspected contents or ownership");
+            assert!(missing.updated_unix_ms.is_some());
+            let reopened = BlockStore::new(root.path());
+            assert_eq!(reopened.read(&survivor).unwrap(), b"survivor exact data");
+            assert_eq!(reopened.delayed_destroy_slab_ids().unwrap(),
+                vec![absent.block_slab_id(), overlap.block_slab_id()]);
+        }
+    }
+}
 
 /// Every `write(2)` the manifest file is handed, counted for the life of the process.
 ///
 /// COUNTED RATHER THAN TIMED, for the reason `directory_fsyncs` is: how many syscalls one persist
 /// costs is the shape itself, and it reads the same number on a loaded box as on an idle one.
 ///
-/// THE COUNTER SITS UNDER THE BUFFER, ON THE FILE. `serde_json` writes a JSON document in
-/// fragments -- a key, a colon, a number, a comma -- and hands each one to the writer separately.
-/// Against a bare `File` that is one syscall per fragment: measured at 8,000 slabs, two persists
-/// of a 2,813,816-byte manifest cost 1,600,144 `write` calls, about 3.5 bytes each, and 97.8% of
-/// the process's syscall time. A counter placed ABOVE the buffer would still read those 800,000
-/// fragments per persist and so could never tell the two arrangements apart, which is the one
-/// thing it exists to do.
+/// THE COUNTER SITS ON THE FILE, UNDER THE ONE `write_all`. The manifest used to be a JSON
+/// document that `serde_json` hands to its writer in fragments -- a key, a colon, a number, a
+/// comma -- and against a bare `File` that was one syscall per fragment: measured at 8,000 slabs,
+/// two persists of a 2,813,816-byte manifest cost 1,600,144 `write` calls and 97.8% of the
+/// process's syscall time, which is why a buffer and this counter went in. The manifest is one
+/// encoded frame now and goes out in a single `write_all`, so the count is one per persist. The
+/// counter stays on the file rather than above anything, so a regression back to a writer that
+/// emits the document in pieces would still read as what it is.
 static MANIFEST_FILE_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// `write(2)` calls the manifest file has taken so far.
@@ -49,27 +114,20 @@ impl<W: Write> Write for CountedFileWrites<W> {
 pub(super) fn load_slab_manifest_at(
     root: &Path,
     tally: &mut BlockStoreReadTally,
-) -> Result<BTreeMap<u64, BlockStoreSlabDescriptor>, BlockStoreError> {
-    let current_path = slab_manifest_path(root);
-    let legacy_path = legacy_zone_manifest_path(root);
-    let path = if current_path.exists() {
-        current_path
-    } else {
-        legacy_path
-    };
+) -> Result<SlabCatalog, BlockStoreError> {
+    let path = slab_manifest_path(root);
     if !path.exists() {
-        return Ok(BTreeMap::new());
+        return Ok(SlabCatalog::new());
     }
     let raw = read_block_store_file(&path, tally)?
         .into_bytes_charged_to_the_process_only();
-    let manifest: BlockStoreSlabManifest =
-        serde_json::from_slice(&raw).map_err(|err| {
-            BlockStoreError::CorruptBlockEnvelope {
-                block_slab_id: 0,
-                offset: 0,
-                reason: format!("corrupt slab manifest: {err}"),
-            }
-        })?;
+    let manifest = decode_slab_manifest(&raw).map_err(|reason| {
+        BlockStoreError::CorruptBlockEnvelope {
+            block_slab_id: 0,
+            offset: 0,
+            reason: format!("corrupt slab manifest: {reason}"),
+        }
+    })?;
     Ok(manifest
         .slabs
         .into_iter()
@@ -80,20 +138,24 @@ pub(super) fn load_slab_manifest_at(
 pub(super) fn rebuild_slab_manifest_at(
     root: &Path,
     tally: &mut BlockStoreReadTally,
-) -> Result<BTreeMap<u64, BlockStoreSlabDescriptor>, BlockStoreError> {
-    let mut slabs = BTreeMap::new();
+) -> Result<SlabCatalog, BlockStoreError> {
+    let mut slabs = SlabCatalog::new();
+    let mut retired = Vec::new();
     let latest = latest_slab_id_at(root)?;
+    let owned_formats = owned_writer::owned_format_ids(root)?;
     for block_slab_id in slab_ids_at(root)? {
         let path = slab_path(root, block_slab_id);
         let bytes = read_block_store_file(&path, tally)?
             .into_bytes_charged_to_the_process_only();
-        let report = inspect_slab(&bytes, block_slab_id);
+        let owned_format = owned_formats.contains(&block_slab_id);
+        let report = inspect_slab(&bytes, block_slab_id, owned_format);
         slabs.insert(
             block_slab_id,
             BlockStoreSlabDescriptor {
                 stored_slab_id: block_slab_id,
                 block_slab_id,
-                state: if block_slab_id == latest {
+                owner_shard_id: report.owner_shard_id,
+                state: if block_slab_id == latest && !owned_format {
                     BlockStoreSlabState::Active
                 } else {
                     BlockStoreSlabState::Sealed
@@ -114,25 +176,21 @@ pub(super) fn rebuild_slab_manifest_at(
                 has_corruption: report.has_corruption,
                 first_error_offset: report.first_error_offset,
                 first_error: report.first_error,
-            },
+            }, &mut retired,
         );
+        retired.clear(); // Startup-local catalog: no shared catalog guard to outlive.
     }
     for delayed in delayed_destroy_slab_reports_at(root)? {
-        slabs
-            .entry(delayed.block_slab_id)
-            .and_modify(|slab| {
-                slab.state = BlockStoreSlabState::DelayedDestroy;
-                slab.updated_unix_ms = delayed.modified_unix_ms;
-                slab.physical_bytes = delayed.physical_bytes;
-            })
-            .or_insert(BlockStoreSlabDescriptor {
+        let updated_unix_ms = Some(now_unix_ms());
+        let mut slab = slabs.ensure_with(delayed.block_slab_id, || BlockStoreSlabDescriptor {
                 stored_slab_id: delayed.block_slab_id,
                 block_slab_id: delayed.block_slab_id,
+                owner_shard_id: None,
                 state: BlockStoreSlabState::DelayedDestroy,
                 physical_bytes: delayed.physical_bytes,
                 logical_bytes: 0,
                 created_unix_ms: delayed.modified_unix_ms,
-                updated_unix_ms: delayed.modified_unix_ms,
+                updated_unix_ms,
                 first_block_id: None,
                 last_block_id: None,
                 readable_prefix_physical_bytes: 0,
@@ -141,6 +199,11 @@ pub(super) fn rebuild_slab_manifest_at(
                 first_error_offset: None,
                 first_error: None,
             });
+        // A disk-inspected row keeps all other fields; a delayed-only row keeps
+        // the historical unknown-owner/zero-readable-prefix defaults above.
+        slab.state = BlockStoreSlabState::DelayedDestroy;
+        slab.updated_unix_ms = updated_unix_ms;
+        slab.physical_bytes = delayed.physical_bytes;
     }
     Ok(slabs)
 }
@@ -178,13 +241,29 @@ pub(super) struct SlabManifestReconcileOutcome {
 
 pub(super) fn reconcile_slab_manifest_with_disk(
     root: &Path,
-    slabs: &mut BTreeMap<u64, BlockStoreSlabDescriptor>,
+    slabs: &mut SlabCatalog,
 ) -> Result<SlabManifestReconcileOutcome, BlockStoreError> {
+    reconcile_with_reports(root, slabs, delayed_destroy_slab_reports_at(root)?)
+}
+
+pub(super) fn reconcile_with_identity(
+    root: &Path, slabs: &mut SlabCatalog, catalog: &durable_namespace::Catalog,
+) -> Result<SlabManifestReconcileOutcome, BlockStoreError> {
+    let mut outcome = reconcile_with_reports(root, slabs, catalog.delayed_reports(root)?)?;
+    outcome.changed |= catalog.apply_lifecycle(slabs);
+    Ok(outcome)
+}
+
+fn reconcile_with_reports(
+    root: &Path, slabs: &mut SlabCatalog, reports: Vec<BlockStoreDelayedDestroySlabReport>,
+) -> Result<SlabManifestReconcileOutcome, BlockStoreError> {
+    let mut retired = Vec::new();
     let mut changed = false;
     let mut file_bytes_read = 0_u64;
     let mut file_reads = 0_u64;
     let live_slab_ids = slab_ids_at(root)?.into_iter().collect::<BTreeSet<_>>();
-    let delayed_slabs = delayed_destroy_slab_reports_at(root)?
+    let owned_formats = owned_writer::owned_format_ids(root)?;
+    let delayed_slabs = reports
         .into_iter()
         .map(|report| (report.block_slab_id, report))
         .collect::<BTreeMap<_, _>>();
@@ -196,7 +275,7 @@ pub(super) fn reconcile_slab_manifest_with_disk(
 
     // Read and hash the slabs in parallel, then apply the slab updates in the original order.
     //
-    // Inspecting a slab re-verifies the sha256 of every page record in it, and this runs at EVERY
+    // Inspecting a slab re-verifies the sha256 of every block record in it, and this runs at EVERY
     // engine open. Measured on a live store: ~950 MB of slabs took about 70 s of a cold start
     // (13.5 MB/s, against hundreds of MB/s for sha256) with the process pinned at 99% of one core.
     // Only the reads and hashing are shared out; the update loop below is unchanged and still walks
@@ -216,9 +295,12 @@ pub(super) fn reconcile_slab_manifest_with_disk(
             if *block_slab_id == latest {
                 return true;
             }
-            let Some(slab) = slabs.get(block_slab_id) else {
+            let Some(slab) = slabs.get(block_slab_id).map(|slab| slab.clone()) else {
                 return true;
             };
+            if slab.owner_shard_id.is_some() != owned_formats.contains(block_slab_id) {
+                return true;
+            }
             if slab.has_corruption || slab.state != BlockStoreSlabState::Sealed {
                 return true;
             }
@@ -251,6 +333,7 @@ pub(super) fn reconcile_slab_manifest_with_disk(
             (0..batch.len()).map(|_| None).collect();
         std::thread::scope(|scope| {
             for (slot, block_slab_id) in inspected.iter_mut().zip(batch.iter()) {
+                let owned_format = owned_formats.contains(block_slab_id);
                 scope.spawn(move || {
                     let path = slab_path(root, *block_slab_id);
                     // A TALLY PER WORKER, because this read happens on a thread this scope
@@ -268,7 +351,7 @@ pub(super) fn reconcile_slab_manifest_with_disk(
                         .map(|read| read.into_bytes_charged_to_the_process_only());
                     let (taken_bytes, taken_reads) = tally.taken();
                     *slot = Some(read.map(|bytes| {
-                        let report = inspect_slab(&bytes, *block_slab_id);
+                        let report = inspect_slab(&bytes, *block_slab_id, owned_format);
                         let created =
                             file_created_unix_ms(&path).or_else(|| file_modified_unix_ms(&path));
                         let updated =
@@ -299,16 +382,17 @@ pub(super) fn reconcile_slab_manifest_with_disk(
                 .expect("every slab in the batch is inspected exactly once")?;
             file_bytes_read = file_bytes_read.saturating_add(taken_bytes);
             file_reads = file_reads.saturating_add(taken_reads);
-            let desired_state = if *block_slab_id == latest {
+            let desired_state = if *block_slab_id == latest && !owned_formats.contains(block_slab_id) {
             BlockStoreSlabState::Active
         } else {
             BlockStoreSlabState::Sealed
         };
-        match slabs.get_mut(block_slab_id) {
-            Some(slab) => {
+        if slabs.contains_key(block_slab_id) {
+                let mut slab = slabs.get_mut(block_slab_id).expect("reconciled record");
                 let old = slab.clone();
                 let content_changed = slab.stored_slab_id != *block_slab_id
                     || slab.block_slab_id != *block_slab_id
+                    || slab.owner_shard_id != report.owner_shard_id
                     || slab.state != desired_state
                     || slab.physical_bytes != physical_bytes
                     || slab.logical_bytes != report.logical_bytes
@@ -321,6 +405,7 @@ pub(super) fn reconcile_slab_manifest_with_disk(
                     || slab.first_error != report.first_error;
                 slab.stored_slab_id = *block_slab_id;
                 slab.block_slab_id = *block_slab_id;
+                slab.owner_shard_id = report.owner_shard_id;
                 slab.state = desired_state;
                 slab.physical_bytes = physical_bytes;
                 slab.logical_bytes = report.logical_bytes;
@@ -338,13 +423,13 @@ pub(super) fn reconcile_slab_manifest_with_disk(
                 // whether the file still matches without reading it.
                 slab.verified_source_mtime_unix_ms = updated_unix_ms;
                 changed |= *slab != old;
-            }
-            None => {
+        } else {
                 slabs.insert(
                     *block_slab_id,
                     BlockStoreSlabDescriptor {
                         stored_slab_id: *block_slab_id,
                         block_slab_id: *block_slab_id,
+                        owner_shard_id: report.owner_shard_id,
                         state: desired_state,
                         physical_bytes,
                         logical_bytes: report.logical_bytes,
@@ -359,21 +444,22 @@ pub(super) fn reconcile_slab_manifest_with_disk(
                         has_corruption: report.has_corruption,
                         first_error_offset: report.first_error_offset,
                         first_error: report.first_error,
-                    },
+                    }, &mut retired,
                 );
+                retired.clear(); // Reconcile is startup-local, not catalog-guarded.
                 changed = true;
-            }
-            }
+        }
         }
     }
 
     for (block_slab_id, report) in &delayed_slabs {
-        let old = slabs.get(block_slab_id).cloned();
+        let old = slabs.get(block_slab_id).map(|slab| slab.clone());
         slabs.insert(
             *block_slab_id,
             BlockStoreSlabDescriptor {
                 stored_slab_id: *block_slab_id,
                 block_slab_id: *block_slab_id,
+                owner_shard_id: old.as_ref().and_then(|slab| slab.owner_shard_id),
                 state: BlockStoreSlabState::DelayedDestroy,
                 physical_bytes: report.physical_bytes,
                 logical_bytes: old.as_ref().map(|slab| slab.logical_bytes).unwrap_or(0),
@@ -381,7 +467,13 @@ pub(super) fn reconcile_slab_manifest_with_disk(
                     .as_ref()
                     .and_then(|slab| slab.created_unix_ms)
                     .or(report.modified_unix_ms),
-                updated_unix_ms: report.modified_unix_ms,
+                // A rename preserves the last append's mtime, not the quarantine arrival.
+                // Keep a durable arrival stamp, or restart the grace window if it was lost.
+                updated_unix_ms: old
+                    .as_ref()
+                    .filter(|slab| slab.state == BlockStoreSlabState::DelayedDestroy)
+                    .and_then(|slab| slab.updated_unix_ms)
+                    .or_else(|| Some(now_unix_ms())),
                 first_block_id: old.as_ref().and_then(|slab| slab.first_block_id),
                 last_block_id: old.as_ref().and_then(|slab| slab.last_block_id),
                 readable_prefix_physical_bytes: 0,
@@ -389,9 +481,10 @@ pub(super) fn reconcile_slab_manifest_with_disk(
                 has_corruption: false,
                 first_error_offset: None,
                 first_error: None,
-            },
+            }, &mut retired,
         );
-        changed |= slabs.get(block_slab_id) != old.as_ref();
+        retired.clear();
+        changed |= slabs.get(block_slab_id).as_deref() != old.as_ref();
     }
 
     let known_ids = slabs.keys().copied().collect::<Vec<_>>();
@@ -401,7 +494,7 @@ pub(super) fn reconcile_slab_manifest_with_disk(
         {
             continue;
         }
-        if let Some(slab) = slabs.get_mut(&block_slab_id) {
+        if let Some(mut slab) = slabs.get_mut(&block_slab_id) {
             if slab.state != BlockStoreSlabState::Purged {
                 slab.state = BlockStoreSlabState::Purged;
                 slab.updated_unix_ms = Some(now_unix_ms());
@@ -414,7 +507,8 @@ pub(super) fn reconcile_slab_manifest_with_disk(
     //
     // The stored id IS the slab id, and every path that WRITES one now writes the slab id itself,
     // so a descriptor this process builds cannot diverge. The manifest is the one way a different
-    // number enters: `stored_slab_id` serializes -- under the older `band_id` key -- and
+    // number enters: `stored_slab_id` serializes -- as of #2487 under its own canonical key, with
+    // the older `band_id` accepted on read only -- and
     // `load_slab_manifest_at` keeps whatever the file carried. The inspect loop above rewrites
     // it, but only for the slabs it actually inspected, and by default this open deliberately
     // SKIPS every sealed slab whose size and mtime still match what it was verified against. A
@@ -427,7 +521,7 @@ pub(super) fn reconcile_slab_manifest_with_disk(
     // each slab's GC utility is scored against the other slab's bytes. Enforcing the invariant
     // once, here, at the only point a stored id enters the process, is what makes every consumer
     // -- including the next one written -- correct without having to know about this.
-    for (block_slab_id, slab) in slabs.iter_mut() {
+    for (block_slab_id, mut slab) in slabs.iter_mut() {
         let normalised_slab_id = *block_slab_id;
         if slab.stored_slab_id != normalised_slab_id || slab.block_slab_id != *block_slab_id {
             slab.stored_slab_id = normalised_slab_id;
@@ -444,13 +538,6 @@ pub(super) fn reconcile_slab_manifest_with_disk(
     })
 }
 
-/// How much of the manifest is held in memory on the way to the file.
-///
-/// One `write(2)` per full buffer, so this trades a fixed 256 KiB of resident memory against the
-/// syscall count. MEASURED over the 21 MB manifest of a shard holding 80,000 slabs: 81 syscalls,
-/// against 8,000,021 for the same document written straight at the file.
-const MANIFEST_WRITE_BUFFER_BYTES: usize = 256 * 1024;
-
 /// Write the whole slab manifest out, and COUNT that it happened.
 ///
 /// THE COUNTER IS A PARAMETER, NOT THE CALLER'S RESPONSIBILITY. `slab_manifest_writes` used to be
@@ -462,63 +549,56 @@ const MANIFEST_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 /// without handing over somewhere to count.
 pub(super) fn persist_slab_manifest(
     root: &Path,
-    slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
+    slabs: &SlabCatalog,
     stats: &mut BlockStoreStats,
 ) -> Result<(), BlockStoreError> {
+    if durable_namespace::marker(root).try_exists()? {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "identity manifest cannot be replaced by a descriptor-only cache").into());
+    }
+    let bytes = super::slab_manifest_wire::encode_slab_record_manifest(1, slabs.values());
+    persist_slab_manifest_bytes(root, bytes, stats, false)
+}
+
+pub(super) fn persist_slab_manifest_with_identity(
+    root: &Path, slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
+    namespace: &durable_namespace::Catalog, stats: &mut BlockStoreStats,
+) -> Result<(), BlockStoreError> {
+    let bytes = super::slab_manifest_wire::encode_slab_manifest_with_identity(slabs.values(), namespace)?;
+    persist_slab_manifest_bytes(root, bytes, stats, true)
+}
+
+fn persist_slab_manifest_bytes(root: &Path, bytes: Vec<u8>, stats: &mut BlockStoreStats, identity: bool) -> Result<(), BlockStoreError> {
     std::fs::create_dir_all(root)?;
     let path = slab_manifest_path(root);
     let temp_path = path.with_extension(format!(
-        "json.tmp.{}",
+        "tmp.{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or_default()
     ));
-    let manifest = BlockStoreSlabManifest {
-        version: 1,
-        slabs: slabs.values().cloned().collect(),
-    };
+    // ENCODED STRAIGHT FROM THE DESCRIPTORS, in one buffer, and written once. The document is a
+    // single checksummed frame, so its length and crc have to be known before the first byte goes
+    // out; holding the encoded bytes is what that costs, and cloning every descriptor into a
+    // `BlockStoreSlabManifest` first would hold them all a second time.
+    #[cfg(test)]
+    if identity { durable_namespace::note_publication(); }
     {
-        // BUFFERED, AND COMPACT. Both halves of this line were paying per slab.
-        //
-        // `serde_json` emits a document in fragments and hands each to the writer on its own, so
-        // writing straight at a `File` spent one `write(2)` per fragment: 800,021 syscalls for one
-        // 2,813,816-byte manifest at 8,000 slabs, 3.5 bytes apiece. A buffer turns that into one
-        // syscall per full buffer, and the count is what says so rather than a wall time taken on
-        // a shared box.
-        //
-        // Pretty-printing was the other half: the indentation is itself fragments, and a manifest
-        // is not read by a person -- `load_slab_manifest_at` parses it with `from_slice`, which
-        // does not care about whitespace, and the one tool outside this crate that opens the file
-        // (`tools/matrixark_merge_rust_hook_stores.py`) parses it with `json.loads`. Nothing reads
-        // or diffs it as TEXT, so the indentation bought nothing and cost bytes on every roll.
-        //
-        // The buffer is bounded, not the whole document: a 28 MB manifest serialised into a `Vec`
-        // first would add 28 MB to the peak of a store that already watches its resident size.
-        let mut temp = BufWriter::with_capacity(
-            MANIFEST_WRITE_BUFFER_BYTES,
-            CountedFileWrites(std::fs::File::create(&temp_path)?),
-        );
-        serde_json::to_writer(&mut temp, &manifest).map_err(|err| {
-            BlockStoreError::CorruptBlockEnvelope {
-                block_slab_id: 0,
-                offset: 0,
-                reason: format!("serialize slab manifest: {err}"),
-            }
-        })?;
-        temp.write_all(b"\n")?;
+        let mut temp = CountedFileWrites(std::fs::File::create(&temp_path)?);
+        temp.write_all(&bytes)?;
         temp.flush()?;
-        // Unwrap the buffer before the barrier. `sync_all` on a `File` still holding buffered
-        // bytes above it makes a manifest durable that is not the manifest that was serialised,
-        // so the flush above and this unwrap are both load-bearing.
-        let temp = temp
-            .into_inner()
-            .map_err(|err| std::io::Error::other(err.to_string()))?
-            .0;
-        temp.sync_all()?;
+        // `sync_all` on the `File` itself. Nothing is buffered above it, so what is made durable
+        // is exactly the frame that was encoded.
+        #[cfg(test)]
+        catalog_publication::publication_error("temp_sync")?;
+        #[cfg(test)]
+        if identity { durable_namespace::note_metadata_sync(); }
+        temp.0.sync_all()?;
     }
     std::fs::rename(&temp_path, &path)?;
-    sync_parent_dir(&path)?;
+    #[cfg(test)]
+    catalog_publication::publication_error("directory_sync")?;
+    if identity { durable_namespace::sync_dir(root)?; } else { sync_parent_dir(&path)?; }
     // Counted where the manifest LANDS. Any `?` above means the document never replaced the live
     // one, and a count taken on entry would report a write that did not happen.
     stats.slab_manifest_writes = stats.slab_manifest_writes.saturating_add(1);
@@ -538,12 +618,12 @@ pub(crate) fn slab_descriptors_summarised() -> u64 {
 }
 
 pub(super) fn summarize_slabs(
-    slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
+    slabs: &impl SlabView,
 ) -> BlockStoreSlabSummary {
     let mut summary = BlockStoreSlabSummary::default();
-    SLAB_DESCRIPTORS_SUMMARISED.fetch_add(slabs.len() as u64, Ordering::Relaxed);
+    SLAB_DESCRIPTORS_SUMMARISED.fetch_add(slabs.descriptor_count() as u64, Ordering::Relaxed);
     let now = now_unix_ms();
-    for slab in slabs.values() {
+    slabs.visit_descriptors(&mut |slab| {
         update_oldest_slab_timestamp(&mut summary.oldest_known_slab_unix_ms, slab);
         summary.total_known_physical_bytes = summary
             .total_known_physical_bytes
@@ -589,7 +669,7 @@ pub(super) fn summarize_slabs(
                     .saturating_add(slab.physical_bytes);
             }
         }
-    }
+    });
     summary.oldest_known_slab_age_ms = summary
         .oldest_known_slab_unix_ms
         .map(|timestamp| now.saturating_sub(timestamp));
@@ -615,12 +695,12 @@ pub(super) fn update_oldest_slab_timestamp(
 }
 
 pub(super) fn ensure_slab_descriptor(
-    slabs: &mut BTreeMap<u64, BlockStoreSlabDescriptor>,
+    slabs: &mut SlabCatalog,
     root: &Path,
     block_slab_id: u64,
     state: BlockStoreSlabState,
 ) {
-    slabs.entry(block_slab_id).or_insert_with(|| {
+    drop(slabs.ensure_with(block_slab_id, || {
         let physical_bytes = slab_path(root, block_slab_id)
             .metadata()
             .map(|metadata| metadata.len())
@@ -628,6 +708,7 @@ pub(super) fn ensure_slab_descriptor(
         BlockStoreSlabDescriptor {
             stored_slab_id: block_slab_id,
             block_slab_id,
+            owner_shard_id: None,
             state,
             physical_bytes,
             logical_bytes: physical_bytes,
@@ -642,13 +723,13 @@ pub(super) fn ensure_slab_descriptor(
             first_error_offset: None,
             first_error: None,
         }
-    });
+    }));
     let transition_unix_ms = now_unix_ms();
-    for slab in slabs.values_mut() {
+    for mut slab in slabs.values_mut() {
         if slab.block_slab_id == block_slab_id {
             slab.state = state;
             slab.updated_unix_ms = Some(transition_unix_ms);
-        } else if slab.state == BlockStoreSlabState::Active {
+        } else if slab.state == BlockStoreSlabState::Active && slab.owner_shard_id.is_none() {
             slab.state = BlockStoreSlabState::Sealed;
             slab.updated_unix_ms = Some(transition_unix_ms);
         }
@@ -656,17 +737,16 @@ pub(super) fn ensure_slab_descriptor(
 }
 
 pub(super) fn upsert_slab_after_append(
-    slabs: &mut BTreeMap<u64, BlockStoreSlabDescriptor>,
+    slabs: &mut SlabCatalog,
     block_slab_id: u64,
     physical_bytes: u64,
     logical_bytes_written: u64,
     block_id: u64,
 ) {
-    let slab = slabs
-        .entry(block_slab_id)
-        .or_insert(BlockStoreSlabDescriptor {
+    let mut slab = slabs.ensure_with(block_slab_id, || BlockStoreSlabDescriptor {
             stored_slab_id: block_slab_id,
             block_slab_id,
+            owner_shard_id: None,
             state: BlockStoreSlabState::Active,
             physical_bytes: 0,
             logical_bytes: 0,
@@ -705,19 +785,14 @@ pub(super) fn upsert_slab_after_append(
 }
 
 pub(super) fn set_slab_state(
-    slabs: &mut BTreeMap<u64, BlockStoreSlabDescriptor>,
+    slabs: &mut SlabCatalog,
     block_slab_id: u64,
     state: BlockStoreSlabState,
 ) {
-    slabs
-        .entry(block_slab_id)
-        .and_modify(|slab| {
-            slab.state = state;
-            slab.updated_unix_ms = Some(now_unix_ms());
-        })
-        .or_insert(BlockStoreSlabDescriptor {
+    let mut slab = slabs.ensure_with(block_slab_id, || BlockStoreSlabDescriptor {
             stored_slab_id: block_slab_id,
             block_slab_id,
+            owner_shard_id: None,
             state,
             physical_bytes: 0,
             logical_bytes: 0,
@@ -731,5 +806,7 @@ pub(super) fn set_slab_state(
             first_error_offset: None,
             first_error: None,
         });
+    slab.state = state;
+    slab.updated_unix_ms = Some(now_unix_ms());
 }
 

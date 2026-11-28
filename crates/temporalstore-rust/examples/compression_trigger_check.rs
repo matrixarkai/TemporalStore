@@ -21,7 +21,7 @@ fn engine() -> TemporalEngine {
     let mut root = std::env::temp_dir();
     root.push(format!("ts-compress-trigger-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    for sub in ["cache", "pages", "indexes"] {
+    for sub in ["cache", "blocks", "indexes"] {
         std::fs::create_dir_all(root.join(sub)).expect("create dir");
     }
     let engine = TemporalEngine::with_local_dirs(
@@ -52,6 +52,7 @@ fn write_event(engine: &TemporalEngine, node: u64, ts: u64) {
         compact_attrs: Vec::new(),
         // No vector on this fixture; empty is what a record without one holds.
         vector: Vec::new(),
+        embedding_model_hash: 0,
     };
     let r = engine
         .execute(ExecuteRequest {

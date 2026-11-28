@@ -4,7 +4,7 @@
 //! WHAT THE BUCKET NODE'S 96 BYTES ARE SPENT ON, AND WHICH OF THEM THE CONTAINER HEADER IS.
 //!
 //! NINETY-SIX ON THIS BRANCH AND EIGHTY-EIGHT ON MAIN, AND THE DIFFERENCE IS ONE NAMED FIELD. This
-//! module arrived from main written against 88. This branch took the element name off a page index
+//! module arrived from main written against 88. This branch took the element name off a block index
 //! entry, and a removal's record of WHICH element it was about went to the node that holds the
 //! entries: `tombstone_elements`, a `TombstoneElements` of one word. Every figure below is main's
 //! plus that word, because no shape priced here can shed it -- it is eight-aligned, a whole word,
@@ -162,7 +162,7 @@ const WORD: usize = size_of::<u64>();
 // second pin, so the two branches' numbers cannot drift apart silently.
 //
 // THE CAUSE IS `tombstone_elements`, the eleventh field. A container removal records which ELEMENT
-// it was about, and that row left the page index entry for the bucket node that holds it, so the
+// it was about, and that row left the block index entry for the bucket node that holds it, so the
 // node carries `TombstoneElements` -- `Option<Box<Vec<TombstoneElement>>>`, one word through the
 // null niche. Eighty-eight plus that word is ninety-six, and the relation is ASSERTED below rather
 // than left for a reader to infer, so 88-versus-96 reads as a difference with a named cause
@@ -391,7 +391,7 @@ fn every_byte_of_the_node_sums_over_an_instance_and_not_a_table() {
     //
     // AND IT DID NOT, WHICH IS WHY `tombstone_elements` IS NAMED HERE. This pattern listed ten
     // fields and refused to compile on the merge (E0027, "pattern does not mention field") because
-    // this branch carries an eleventh: the per-element rows a removal files, which left the page
+    // this branch carries an eleventh: the per-element rows a removal files, which left the block
     // entry for the node that holds them. That is the guard this module's own header says it is
     // for, firing on exactly the case it was written against.
     let BucketNode {
@@ -498,7 +498,7 @@ fn every_byte_of_the_node_sums_over_an_instance_and_not_a_table() {
 /// one of the three.
 ///
 /// THE FOURTH GROUP IS THE TOMBSTONE ROWS. A container removal records which ELEMENT it was about;
-/// that row left the page index entry for the bucket node that holds it, so the node carries
+/// that row left the block index entry for the bucket node that holds it, so the node carries
 /// `TombstoneElements` -- one word through the null niche.
 ///
 /// AND THE HEADLINE CLAIM IS NARROWED, NOT KEPT. This read "the container is the smallest group",
@@ -597,13 +597,19 @@ fn the_node_cannot_see_how_wide_an_entry_is() {
     // The inputs differ. Asserted before anything downstream is compared.
     let entry_widths = [
         size_of::<Entry<1>>(),
+        // ENTRY<2> IS THE LIVE WIDTH AND WAS NOT SAMPLED. `Entry<N>` is `[u64; N]`, so 16 B is
+        // `Entry<2>` -- the sample set jumped 8 to 24 and the entry landed between them. The
+        // arm's own guard caught that rather than passing over a sample set that no longer
+        // contains reality, which is the behaviour to preserve: 24 is kept as a HISTORICAL
+        // sample so the sweep still spans the widths this type has actually had.
+        size_of::<Entry<2>>(),
         size_of::<Entry<3>>(),
         size_of::<Entry<5>>(),
         size_of::<Entry<7>>(),
         size_of::<Entry<25>>(),
     ];
     assert_eq!(
-        [8, 24, 40, 56, 200], entry_widths,
+        [8, 16, 24, 40, 56, 200], entry_widths,
         "the stand-in entries are not the widths claimed"
     );
     for pair in entry_widths.windows(2) {
@@ -616,6 +622,7 @@ fn the_node_cannot_see_how_wide_an_entry_is() {
 
     let index_widths = [
         size_of::<MirrorIndex<Entry<1>>>(),
+        size_of::<MirrorIndex<Entry<2>>>(),
         size_of::<MirrorIndex<Entry<3>>>(),
         size_of::<MirrorIndex<Entry<5>>>(),
         size_of::<MirrorIndex<Entry<7>>>(),
@@ -623,6 +630,7 @@ fn the_node_cannot_see_how_wide_an_entry_is() {
     ];
     let node_widths = [
         size_of::<MirrorNode<MirrorIndex<Entry<1>>>>(),
+        size_of::<MirrorNode<MirrorIndex<Entry<2>>>>(),
         size_of::<MirrorNode<MirrorIndex<Entry<3>>>>(),
         size_of::<MirrorNode<MirrorIndex<Entry<5>>>>(),
         size_of::<MirrorNode<MirrorIndex<Entry<7>>>>(),
@@ -631,18 +639,18 @@ fn the_node_cannot_see_how_wide_an_entry_is() {
 
     println!("\n=== the entry's width, and what it does to the index and the node ===");
     println!("  {:<14} {:>12} {:>12}", "entry", "block index", "node");
-    for i in 0..5 {
+    for i in 0..6 {
         println!("  {:<14} {:>12} {:>12}", entry_widths[i], index_widths[i], node_widths[i]);
     }
 
     assert_eq!(
-        [24, 24, 24, 24, 24], index_widths,
+        [24, 24, 24, 24, 24, 24], index_widths,
         "the block index's width moved with the entry's: {index_widths:?}. One of its arms is \
          holding an entry INLINE, and the invariance this module asserts is not a property of this \
          shape any more"
     );
     assert_eq!(
-        [96, 96, 96, 96, 96], node_widths,
+        [96, 96, 96, 96, 96, 96], node_widths,
         "the node's width moved with the entry's: {node_widths:?}"
     );
     // And the live width is one of the five, so this is not a statement about stand-ins alone.
@@ -870,13 +878,13 @@ fn the_object_containers_are_refused_at_eight_by_the_same_one_niche_rule() {
 ///
 /// MEASURED IN THIS TREE by `engine::tests::routing_range_default::
 /// the_blocks_a_bucket_holds_at_every_candidate_range_as_percentiles_and_max`, routed keys at one
-/// page a record, on 0..1023:
+/// block a record, on 0..1023:
 ///
-///   *  4,000 records: 1,024 occupied buckets over 4,000 pages. mean 3.9062, min 1, p50 4, p90 6,
-///      p99 7, MAX 8. Buckets holding exactly one page: 54 of 1,024 = 5.273%. Buckets holding more
+///   *  4,000 records: 1,024 occupied buckets over 4,000 blocks. mean 3.9062, min 1, p50 4, p90 6,
+///      p99 7, MAX 8. Buckets holding exactly one block: 54 of 1,024 = 5.273%. Buckets holding more
 ///      than one: 970 of 1,024 = 94.727%.
-///   * 40,000 records: 1,024 occupied buckets over 40,000 pages. mean 39.0625, MIN 29, p50 39,
-///      p90 44, p99 48, MAX 50. Buckets holding exactly one page: 0 of 1,024 = 0.000%. Buckets
+///   * 40,000 records: 1,024 occupied buckets over 40,000 blocks. mean 39.0625, MIN 29, p50 39,
+///      p90 44, p99 48, MAX 50. Buckets holding exactly one block: 0 of 1,024 = 0.000%. Buckets
 ///      holding more than one: 1,024 of 1,024 = 100.000%.
 ///
 /// At ten times the corpus the single-entry bucket is not rare, it is ABSENT, and the NARROWEST
@@ -889,7 +897,7 @@ fn the_object_containers_are_refused_at_eight_by_the_same_one_niche_rule() {
 /// predates the move and is the module that CHOSE 1023; its own constant for the wide arm is
 /// named `OLD_DEFAULT_END_ROUTING_BUCKET` and its docstring says "before the default moved", while
 /// `crate::DEFAULT_END_ROUTING_BUCKET` is 1023. At `u32::MAX` every key lands alone by
-/// construction and the fill is exactly 1.000 page a bucket at every percentile, so a reader of
+/// construction and the fill is exactly 1.000 block a bucket at every percentile, so a reader of
 /// that output concludes the shipped default IS the single-entry case. It is the opposite case.
 /// This test asserts the live constant and the arithmetic that follows from it, so the premise
 /// cannot be read off a stale label.
@@ -923,7 +931,7 @@ fn the_common_bucket_does_not_hold_one_entry_at_the_range_that_ships() {
     let shipped_buckets = SHIPPED_END as f64 + 1.0;
     let old_buckets = OLD_END as f64 + 1.0;
 
-    println!("\n=== entries a bucket holds, by routing range, at one page a record ===");
+    println!("\n=== entries a bucket holds, by routing range, at one block a record ===");
     println!("  {:<34} {:>12} {:>14} {:>16}", "range", "buckets", "4,000 recs", "40,000 recs");
     for (label, buckets) in
         [("0..1023 (ships today)", shipped_buckets), ("0..u32::MAX (the old default)", old_buckets)]

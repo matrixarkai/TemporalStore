@@ -8,7 +8,7 @@
 //! in the eviction pressure score `storage_manager_cycle` reads to decide whether to release a
 //! bucket at all. A figure that reads low makes the engine hold an index it should have released.
 //!
-//! It is derived, not measured: `nodes * size_of::<BucketNode>() + pages * size_of::<BlockIndex>()`.
+//! It is derived, not measured: `nodes * size_of::<BucketNode>() + blocks * size_of::<BlockIndex>()`.
 //! This module measures the same index four ways -- two corpus sizes crossed with the two routing
 //! ranges this engine ships -- against the counting allocator, and reports the shortfall.
 //!
@@ -21,14 +21,14 @@
 //!      the PAIR: `size_of::<(u64, BlockIndex)>()`, not `size_of::<BlockIndex>()`. `One` holds
 //!      `Box<BlockIndex>` -- the handle rides in the enum, so that arm's allocation really is one
 //!      entry wide and the shipped arithmetic is RIGHT for it. Charging the pair stride to every
-//!      page would over-charge a single-page bucket, and on the whole-keyspace range EVERY bucket
-//!      is single-page. No per-page constant can be correct at both ranges, in either direction,
+//!      block would over-charge a single-block bucket, and on the whole-keyspace range EVERY bucket
+//!      is single-block. No per-block constant can be correct at both ranges, in either direction,
 //!      which is the actual defect: the report reads a container's cost off a type name instead
 //!      of off the container.
-//!   2. CAPACITY, NOT LENGTH. `reserve_one_more` steps the page list by `BLOCK_LIST_GROWTH_STEP`
+//!   2. CAPACITY, NOT LENGTH. `reserve_one_more` steps the block list by `BLOCK_LIST_GROWTH_STEP`
 //!      with `reserve_exact`, so a list of five entries owns a buffer of eight. The report counts
 //!      `len()`.
-//!   3. NOTHING OUT OF LINE IS COUNTED. `object_key: Arc<str>` and `component: Option<Arc<str>>`
+//!   3. NOTHING OUT OF LINE IS COUNTED. `object_key: Arc<str>` and `element_name: Option<Arc<str>>`
 //!      are fat pointers; the bytes behind them are not in `size_of::<BlockIndex>()`. The LENGTH
 //!      rides in the fat pointer, so charging them costs no heap access -- but an `Arc` is SHARED,
 //!      and a walk that charges one per entry charges a shared name once per holder. The census
@@ -85,7 +85,7 @@ pub(super) fn arc_str_request(len: usize) -> usize {
 // THE WALK
 // =============================================================================================
 
-/// One shard's page index, walked from the containers rather than from a type name.
+/// One shard's block index, walked from the containers rather than from a type name.
 #[derive(Debug, Default, Clone)]
 pub(super) struct IndexWalk {
     pub(super) buckets: u64,
@@ -97,7 +97,7 @@ pub(super) struct IndexWalk {
     pub(super) list_len: u64,
     /// Summed `capacity()` over `Many` arms -- what the buffer was allocated at.
     pub(super) list_capacity: u64,
-    /// Request bytes of the page-list buffers and the boxed single entries.
+    /// Request bytes of the block-list buffers and the boxed single entries.
     pub(super) block_heap_request: u64,
     /// Distinct heap allocations behind `object_key`, counted by data pointer.
     pub(super) key_allocs: u64,
@@ -106,17 +106,17 @@ pub(super) struct IndexWalk {
     /// The same names charged once per ENTRY rather than once per allocation -- what a walk with
     /// no set of seen pointers would charge.
     pub(super) key_request_per_entry: u64,
-    pub(super) component_allocs: u64,
-    pub(super) component_request: u64,
-    pub(super) component_request_per_entry: u64,
+    pub(super) element_name_allocs: u64,
+    pub(super) element_name_request: u64,
+    pub(super) element_name_request_per_entry: u64,
     /// Distinct key allocations whose strong count exceeds the number of index entries holding
     /// them -- that is, which something OUTSIDE this index also owns.
     pub(super) keys_held_outside: u64,
-    /// The same census for component names.
-    pub(super) components_held_outside: u64,
-    /// Page-list length histogram over the `Many` arms: length -> how many buckets.
+    /// The same census for element names.
+    pub(super) element_names_held_outside: u64,
+    /// Block-list length histogram over the `Many` arms: length -> how many buckets.
     pub(super) list_lengths: BTreeMap<usize, u64>,
-    /// The REQUEST size of every allocation the page index owns, one entry per allocation.
+    /// The REQUEST size of every allocation the block index owns, one entry per allocation.
     ///
     /// Kept so the chunk column can be measured rather than modelled: replaying these sizes
     /// through the counting allocator reads what the allocator actually set aside for this exact
@@ -131,7 +131,7 @@ impl IndexWalk {
             .saturating_mul(std::mem::size_of::<BucketNode>() as u64)
     }
 
-    /// What the SHIPPED report answers: nodes by node width plus pages by ENTRY width.
+    /// What the SHIPPED report answers: nodes by node width plus blocks by ENTRY width.
     pub(super) fn reported_before(&self) -> u64 {
         self.node_inline_request().saturating_add(
             self.blocks
@@ -141,7 +141,7 @@ impl IndexWalk {
 
     /// Everything the containers hold out of line that the entry width excludes.
     pub(super) fn out_of_line_request(&self) -> u64 {
-        self.key_request.saturating_add(self.component_request)
+        self.key_request.saturating_add(self.element_name_request)
     }
 
     pub(super) fn percentile(&self, q: f64) -> usize {
@@ -167,86 +167,87 @@ impl IndexWalk {
 
 /// Walk shard 1's bucket index and account for every allocation it owns.
 pub(super) fn walk(engine: &TemporalEngine) -> IndexWalk {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1 is loaded");
-    let mut out = IndexWalk::default();
-    // Distinct allocations, by DATA POINTER. Two entries of one object share one allocation and it
-    // must be charged once, which is exactly what a per-entry charge gets wrong.
-    let mut seen_keys: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-    let mut seen_components: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-    let pair_stride = std::mem::size_of::<(u64, BlockIndex)>() as u64;
-    let entry_width = std::mem::size_of::<BlockIndex>() as u64;
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard 1 is loaded");
+        let mut out = IndexWalk::default();
+        // Distinct allocations, by DATA POINTER. Two entries of one object share one allocation and it
+        // must be charged once, which is exactly what a per-entry charge gets wrong.
+        let mut seen_keys: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        let mut seen_element_names: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        let pair_stride = std::mem::size_of::<(u64, BlockIndex)>() as u64;
+        let entry_width = std::mem::size_of::<BlockIndex>() as u64;
 
-    for bucket in shard.bucket_index.bucket_map.values() {
-        out.buckets += 1;
-        match &bucket.block_index {
-            BlockIndexMap::Empty => out.arm_empty += 1,
-            BlockIndexMap::One(_, _) => {
-                out.arm_one += 1;
-                // The handle rides in the enum; the allocation is one entry wide.
-                out.block_heap_request += entry_width;
-                out.alloc_sizes.push(entry_width as usize);
-            }
-            BlockIndexMap::Many(blocks) => {
-                out.arm_many += 1;
-                out.list_len += blocks.len() as u64;
-                out.list_capacity += blocks.capacity() as u64;
-                out.block_heap_request += blocks.capacity() as u64 * pair_stride;
-                if blocks.capacity() > 0 {
-                    out.alloc_sizes
-                        .push(blocks.capacity() * pair_stride as usize);
+        for bucket in shard.bucket_index.bucket_map.values() {
+            out.buckets += 1;
+            match &bucket.block_index {
+                BlockIndexMap::Empty => out.arm_empty += 1,
+                BlockIndexMap::One(_, _) => {
+                    out.arm_one += 1;
+                    // The handle rides in the enum; the allocation is one entry wide.
+                    out.block_heap_request += entry_width;
+                    out.alloc_sizes.push(entry_width as usize);
                 }
-                *out.list_lengths.entry(blocks.len()).or_insert(0) += 1;
+                BlockIndexMap::Many(blocks) => {
+                    out.arm_many += 1;
+                    out.list_len += blocks.len() as u64;
+                    out.list_capacity += blocks.capacity() as u64;
+                    out.block_heap_request += blocks.capacity() as u64 * pair_stride;
+                    if blocks.capacity() > 0 {
+                        out.alloc_sizes
+                            .push(blocks.capacity() * pair_stride as usize);
+                    }
+                    *out.list_lengths.entry(blocks.len()).or_insert(0) += 1;
+                }
+            }
+            for (_handle, _block) in bucket.block_index.iter() {
+                out.blocks += 1;
+                // NO KEY REQUEST PER ENTRY EITHER, AND THIS CENSUS IS THE BLOCK INDEX'S OWN BYTES.
+                //
+                // This asked the allocator-request model what one entry's `Arc<str>` of key text
+                // costs, and deduplicated by pointer so that blocks of one object charged it once.
+                // The entry has no key, so the block index requests NOTHING on that account -- the
+                // counter is a structural zero and the ownership pass below has nothing to attribute.
+                //
+                // THE BYTES DID NOT VANISH AND THIS IS NOT WHERE THEY ARE. One allocation per
+                // (kind, object) lives in the bucket index's object lookup, which this walk does not
+                // enter: it walks `bucket_map` and reports what the BLOCK INDEX holds resident.
+                // `index_bytes_per_key::walk_bucket_index_strings` is the walk that enters both and
+                // charges each allocation once, and it is where the key text is counted now.
+                //
+                // THE COUNTER IS KEPT AT ZERO RATHER THAN REMOVED because the arms below print it as
+                // a column of the per-entry request table, beside the block-list and entry strides
+                // that still have a subject.
+                //
+                // NO ELEMENT NAME REQUEST PER ENTRY: the entry carries no element name, so it asks the
+                // allocator for nothing on that account. The counter and the `seen_element_names` census
+                // therefore stay at zero by construction rather than by measurement.
             }
         }
-        for (_handle, _block) in bucket.block_index.iter() {
-            out.blocks += 1;
-            // NO KEY REQUEST PER ENTRY EITHER, AND THIS CENSUS IS THE PAGE INDEX'S OWN BYTES.
-            //
-            // This asked the allocator-request model what one entry's `Arc<str>` of key text
-            // costs, and deduplicated by pointer so that pages of one object charged it once.
-            // The entry has no key, so the page index requests NOTHING on that account -- the
-            // counter is a structural zero and the ownership pass below has nothing to attribute.
-            //
-            // THE BYTES DID NOT VANISH AND THIS IS NOT WHERE THEY ARE. One allocation per
-            // (kind, object) lives in the bucket index's object lookup, which this walk does not
-            // enter: it walks `bucket_map` and reports what the PAGE INDEX holds resident.
-            // `index_bytes_per_key::walk_bucket_index_strings` is the walk that enters both and
-            // charges each allocation once, and it is where the key text is counted now.
-            //
-            // THE COUNTER IS KEPT AT ZERO RATHER THAN REMOVED because the arms below print it as
-            // a column of the per-entry request table, beside the page-list and entry strides
-            // that still have a subject.
-            //
-            // NO COMPONENT REQUEST PER ENTRY: the entry carries no element name, so it asks the
-            // allocator for nothing on that account. The counter and the `seen_components` census
-            // therefore stay at zero by construction rather than by measurement.
-        }
-    }
-    // THE SECOND PASS IS GONE WITH THE FIRST, AND ITS THREE COUNTERS ARE STRUCTURAL ZEROES.
-    //
-    // It existed to settle how many entries held each key allocation, which can only be known
-    // after the whole index has been walked, and then to ask whether anything OUTSIDE the page
-    // index held that allocation too -- `strong_count` against the count of entries holding it.
-    // With no key on the entry, `seen_keys` is empty, `key_allocs` and `key_request` are zero,
-    // and `keys_held_outside` has no question left: the page index holds no key allocation at
-    // all, so there is no "outside" to compare against. Every key in this store is held outside
-    // it, which is the change rather than a finding this census could report.
-    //
-    // RETIRED RATHER THAN LEFT RUNNING OVER AN EMPTY MAP. A loop over `seen_keys` would still
-    // compile, still pass, and print three zeroes that read as a measurement.
-    debug_assert!(
-        seen_keys.is_empty(),
-        "the first pass recorded a key allocation on a page entry, which has no key field"
-    );
-    out
+        // THE SECOND PASS IS GONE WITH THE FIRST, AND ITS THREE COUNTERS ARE STRUCTURAL ZEROES.
+        //
+        // It existed to settle how many entries held each key allocation, which can only be known
+        // after the whole index has been walked, and then to ask whether anything OUTSIDE the block
+        // index held that allocation too -- `strong_count` against the count of entries holding it.
+        // With no key on the entry, `seen_keys` is empty, `key_allocs` and `key_request` are zero,
+        // and `keys_held_outside` has no question left: the block index holds no key allocation at
+        // all, so there is no "outside" to compare against. Every key in this store is held outside
+        // it, which is the change rather than a finding this census could report.
+        //
+        // RETIRED RATHER THAN LEFT RUNNING OVER AN EMPTY MAP. A loop over `seen_keys` would still
+        // compile, still pass, and print three zeroes that read as a measurement.
+        debug_assert!(
+            seen_keys.is_empty(),
+            "the first pass recorded a key allocation on a block entry, which has no key field"
+        );
+        out
+    })
 }
 
 // =============================================================================================
 // THE EXACT INSTRUMENT
 // =============================================================================================
 
-/// What the allocator gives back when shard 1's page indexes are dropped.
+/// What the allocator gives back when shard 1's block indexes are dropped.
 ///
 /// THE INDEX IS DESTROYED BY THIS. It is the last thing any fixture does.
 ///
@@ -259,28 +260,29 @@ pub(super) fn walk(engine: &TemporalEngine) -> IndexWalk {
 /// Returns `(free_bytes, frees)` with the carrier vector's own free already discharged.
 #[cfg(feature = "alloc-probe")]
 pub(super) fn freed_by_dropping_block_indexes(engine: &TemporalEngine) -> (u64, u64) {
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&1).expect("shard 1 is loaded");
-    let buckets = shard.bucket_index.bucket_map.len();
-    // Allocated OUTSIDE the probe window and never grown inside it, so the carrier contributes
-    // exactly one free of a known size and nothing else.
-    let mut taken: Vec<BlockIndexMap> = Vec::with_capacity(buckets);
-    for bucket in shard.bucket_index.bucket_map.values_mut() {
-        taken.push(std::mem::take(&mut bucket.block_index));
-    }
-    assert_eq!(
-        taken.capacity(),
-        buckets,
-        "the carrier grew inside the measurement and its own buffer is now an unknown term"
-    );
-    let carrier_bytes = (taken.capacity() * std::mem::size_of::<BlockIndexMap>()) as u64;
-    let probe = Probe::start();
-    drop(taken);
-    let counts = probe.stop();
-    (
-        counts.free_bytes.saturating_sub(carrier_bytes),
-        counts.frees.saturating_sub(1),
-    )
+    engine.shards.with_state_mut(1, |shard_state| {
+        let shard = shard_state.expect("shard 1 is loaded");
+        let buckets = shard.bucket_index.bucket_map.len();
+        // Allocated OUTSIDE the probe window and never grown inside it, so the carrier contributes
+        // exactly one free of a known size and nothing else.
+        let mut taken: Vec<BlockIndexMap> = Vec::with_capacity(buckets);
+        for bucket in shard.bucket_index.bucket_map.values_mut() {
+            taken.push(std::mem::take(&mut bucket.block_index));
+        }
+        assert_eq!(
+            taken.capacity(),
+            buckets,
+            "the carrier grew inside the measurement and its own buffer is now an unknown term"
+        );
+        let carrier_bytes = (taken.capacity() * std::mem::size_of::<BlockIndexMap>()) as u64;
+        let probe = Probe::start();
+        drop(taken);
+        let counts = probe.stop();
+        (
+            counts.free_bytes.saturating_sub(carrier_bytes),
+            counts.frees.saturating_sub(1),
+        )
+    })
 }
 
 /// What the allocator SETS ASIDE for a list of request sizes, against what was asked for.
@@ -289,7 +291,7 @@ pub(super) fn freed_by_dropping_block_indexes(engine: &TemporalEngine) -> (u64, 
 /// `layout.size()`; `ALLOC_CHUNK_BYTES` reads `malloc_usable_size` and adds the header word. The
 /// two differ by a rounding that is a FLOOR above the request and not an equality -- #1969 measured
 /// a 104-byte request served from a 128-byte chunk -- so the shipped report, which can only compute
-/// requests, is a floor on what the process actually holds. This replays the page index's OWN size
+/// requests, is a floor on what the process actually holds. This replays the block index's OWN size
 /// distribution so the size of that floor is a reading rather than an average applied to a guess.
 ///
 /// Returns `(request_bytes, chunk_bytes)`.
@@ -400,8 +402,8 @@ fn the_arc_payload_rule_used_here_is_recovered_from_the_allocator() {
 /// the index inside a probe window and reads back what the allocator actually returned. The
 /// denominator on every row is the exact instrument, never another `size_of` product.
 ///
-/// WRITTEN DOWN, BECAUSE A PER-PAGE FIGURE NEEDS ITS POPULATION STATED. The page population is one
-/// page per routed string key, asserted against the seed's own key count; the bucket population is
+/// WRITTEN DOWN, BECAUSE A PER-BLOCK FIGURE NEEDS ITS POPULATION STATED. The block population is one
+/// block per routed string key, asserted against the seed's own key count; the bucket population is
 /// decided by the routing range and differs by three orders of magnitude between the two arms,
 /// which is the whole reason both are run.
 ///
@@ -418,8 +420,8 @@ fn the_resident_index_report_is_measured_against_the_allocator() {
         std::mem::size_of::<(u64, BlockIndex)>(),
         std::mem::size_of::<BlockIndexMap>()
     );
-    // ONE PAGE PER HASH FIELD, so the container arm's page population is keys * members and not
-    // one per key. #1959's whole measurement was an artefact of a page population nobody wrote
+    // ONE BLOCK PER HASH FIELD, so the container arm's block population is keys * members and not
+    // one per key. #1959's whole measurement was an artefact of a block population nobody wrote
     // down; both denominators are asserted below against the seed that produced them.
     const MEMBERS: usize = 100;
     for shape in [Shape::Routed, Shape::Container] {
@@ -438,7 +440,7 @@ fn the_resident_index_report_is_measured_against_the_allocator() {
                 let seen = walk(&engine);
                 assert_eq!(
                     seen.blocks, seeded as u64,
-                    "{shape:?}/{records}/{end_routing_bucket}: the index holds {} pages for a seed \
+                    "{shape:?}/{records}/{end_routing_bucket}: the index holds {} blocks for a seed \
                      of {seeded}, so the per-record divisor below is not this fixture's",
                     seen.blocks
                 );
@@ -453,8 +455,8 @@ fn the_resident_index_report_is_measured_against_the_allocator() {
                     "whole keyspace"
                 };
                 println!(
-                    "\n== {shape:?}, {records} pages on {range} ==\n  buckets {} (Empty {} / One \
-                     {} / Many {}), pages {}, list len {} vs capacity {} (p50 {}, p90 {}, MAX {}, \
+                    "\n== {shape:?}, {records} blocks on {range} ==\n  buckets {} (Empty {} / One \
+                     {} / Many {}), blocks {}, list len {} vs capacity {} (p50 {}, p90 {}, MAX {}, \
                      {} lists)",
                     seen.buckets,
                     seen.arm_empty,
@@ -471,25 +473,25 @@ fn the_resident_index_report_is_measured_against_the_allocator() {
                 println!(
                     "  names: {} distinct key allocations for {} entries ({} B once per \
                      allocation, {} B once per entry), {} also held outside this index; \
-                     components {} ({} B once per allocation, {} B once per entry), {} held \
+                     element names {} ({} B once per allocation, {} B once per entry), {} held \
                      outside",
                     seen.key_allocs,
                     seen.blocks,
                     seen.key_request,
                     seen.key_request_per_entry,
                     seen.keys_held_outside,
-                    seen.component_allocs,
-                    seen.component_request,
-                    seen.component_request_per_entry,
-                    seen.components_held_outside
+                    seen.element_name_allocs,
+                    seen.element_name_request,
+                    seen.element_name_request_per_entry,
+                    seen.element_names_held_outside
                 );
                 println!(
-                    "  nodes inline {} B, page heap at capacity {} B, out of line {} B",
+                    "  nodes inline {} B, block heap at capacity {} B, out of line {} B",
                     seen.node_inline_request(),
                     seen.block_heap_request,
                     seen.out_of_line_request()
                 );
-                // THE SHIPPED PAGE TERM ON ITS OWN. The whole-report ratio mixes in the node term,
+                // THE SHIPPED BLOCK TERM ON ITS OWN. The whole-report ratio mixes in the node term,
                 // which is INLINE in the bucket map and is not freed by the drop below -- comparing
                 // the two would be comparing different populations and reading the difference as an
                 // error. This is the term the change actually moves.
@@ -504,16 +506,16 @@ fn the_resident_index_report_is_measured_against_the_allocator() {
                      not the index being free"
                 );
                 println!(
-                    "  whole report {reported} B (nodes {} + pages {shipped_block_term})",
+                    "  whole report {reported} B (nodes {} + blocks {shipped_block_term})",
                     seen.node_inline_request()
                 );
                 println!(
-                    "  PAGE TERM shipped {shipped_block_term} B | walked at capacity {} B | \
+                    "  BLOCK TERM shipped {shipped_block_term} B | walked at capacity {} B | \
                      allocator returned {freed_bytes} B in {frees} frees",
                     seen.block_heap_request
                 );
                 println!(
-                    "    shipped/returned {:.4}   shortfall {} B, {:.2} B a page",
+                    "    shipped/returned {:.4}   shortfall {} B, {:.2} B a block",
                     shipped_block_term as f64 / freed_bytes as f64,
                     freed_bytes as i64 - shipped_block_term as i64,
                     (freed_bytes as i64 - shipped_block_term as i64) as f64 / seen.blocks as f64
@@ -534,7 +536,7 @@ fn the_resident_index_report_is_measured_against_the_allocator() {
                 );
                 println!(
                     "    CHUNK over {} allocations: request {replayed_request} B, allocator set \
-                     aside {replayed_chunk} B ({:.4}x, +{} B, +{:.2} B a page)",
+                     aside {replayed_chunk} B ({:.4}x, +{} B, +{:.2} B a block)",
                     seen.alloc_sizes.len(),
                     replayed_chunk as f64 / replayed_request as f64,
                     replayed_chunk - replayed_request,
@@ -556,7 +558,7 @@ fn the_resident_index_report_is_measured_against_the_allocator() {
                 // error nobody measured -- which is the state this module exists to leave behind.
                 assert_eq!(
                     seen.block_heap_request, freed_bytes,
-                    "{shape:?}/{records}/{end_routing_bucket}: the walk accounts for {} B of page \
+                    "{shape:?}/{records}/{end_routing_bucket}: the walk accounts for {} B of block \
                      index and the allocator returned {freed_bytes} B. The fixed report ships this \
                      walk, so a difference here is the shipped figure's error and not the test's",
                     seen.block_heap_request
@@ -572,7 +574,7 @@ fn the_resident_index_report_is_measured_against_the_allocator() {
                      {} B. The calibration is then of something other than the shipped figure",
                     seen.node_inline_request() + seen.block_heap_request
                 );
-                // AND THE NAMES ARE NOT THIS INDEX'S TO CHARGE. The drop above returned the page
+                // AND THE NAMES ARE NOT THIS INDEX'S TO CHARGE. The drop above returned the block
                 // buffers and NOTHING ELSE: every shared name survived it, because something other
                 // than the bucket index still owns one. Charging them to this report would be
                 // double counting, which is the correction this arm exists to establish.
@@ -590,14 +592,14 @@ fn the_resident_index_report_is_measured_against_the_allocator() {
     }
 }
 
-/// Which of the two page populations an arm seeds.
+/// Which of the two block populations an arm seeds.
 #[cfg(feature = "alloc-probe")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
-    /// One page per routed string key, and no component on any of them.
+    /// One block per routed string key, and no element name on any of them.
     Routed,
-    /// One page per hash FIELD. Routing never sees the component, so a container's pages all share
-    /// one bucket at any range -- and every page carries a component name out of line, which is
+    /// One block per hash FIELD. Routing never sees the element name, so a container's blocks all share
+    /// one bucket at any range -- and every block carries a element name out of line, which is
     /// the half of the out-of-line question the routed arm cannot ask.
     Container,
 }
@@ -606,7 +608,7 @@ enum Shape {
 // THE GUARD, AND THE CONTROL THAT SAYS IT IS READING ANYTHING
 // =============================================================================================
 
-/// The page term the shipped report must produce, rebuilt from widths supplied by the caller.
+/// The block term the shipped report must produce, rebuilt from widths supplied by the caller.
 ///
 /// PARAMETERISED ON THE WIDTHS ON PURPOSE. A guard that spelled `size_of::<BlockIndex>()` inline
 /// would read the same expression the report reads and could only ever agree with it -- it would
@@ -625,12 +627,12 @@ pub(super) fn reconstruct_nodes(seen: &IndexWalk, node_width: u64) -> u64 {
     seen.buckets.saturating_mul(node_width)
 }
 
-/// A store holding BOTH page-index arms, which is what the reconstruction needs to be non-vacuous.
+/// A store holding BOTH block-index arms, which is what the reconstruction needs to be non-vacuous.
 ///
 /// The shipped routing range at the small corpus is the one population that has both: measured
-/// 54 single-page buckets and 970 lists at 4,000 records on `0..1023`. On the whole keyspace every
-/// bucket is single-page and the list term would be zero; at the large corpus on `0..1023` there
-/// is no single-page bucket left and the box term would be.
+/// 54 single-block buckets and 970 lists at 4,000 records on `0..1023`. On the whole keyspace every
+/// bucket is single-block and the list term would be zero; at the large corpus on `0..1023` there
+/// is no single-block bucket left and the box term would be.
 fn both_arms() -> (tempfile::TempDir, TemporalEngine, IndexWalk) {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
@@ -640,7 +642,7 @@ fn both_arms() -> (tempfile::TempDir, TemporalEngine, IndexWalk) {
     assert_eq!(
         seen.blocks,
         keys.len() as u64,
-        "the fixture holds {} pages for {} seeded keys",
+        "the fixture holds {} blocks for {} seeded keys",
         seen.blocks,
         keys.len()
     );
@@ -669,7 +671,7 @@ fn both_arms() -> (tempfile::TempDir, TemporalEngine, IndexWalk) {
 ///   3. THE PUBLISHED FIGURE EQUALS THE RECONSTRUCTION, on a store holding both arms.
 ///
 /// AND THE OLD ARITHMETIC IS SHOWN TO BE A DIFFERENT NUMBER, so the guard cannot be satisfied by a
-/// report that quietly went back to charging a page count.
+/// report that quietly went back to charging a block count.
 #[test]
 fn the_resident_index_report_reconstructs_from_the_widths_the_containers_declare() {
     let (_dir, engine, seen) = both_arms();
@@ -680,7 +682,7 @@ fn the_resident_index_report_reconstructs_from_the_widths_the_containers_declare
     assert_eq!(
         pair_stride,
         std::mem::size_of::<u64>() as u64 + entry_width,
-        "the page list's element is {pair_stride} B where its handle ({} B) and its entry \
+        "the block list's element is {pair_stride} B where its handle ({} B) and its entry \
          ({entry_width} B) add to {}. The stride has acquired padding the report's arithmetic \
          does not model",
         std::mem::size_of::<u64>(),
@@ -689,19 +691,19 @@ fn the_resident_index_report_reconstructs_from_the_widths_the_containers_declare
     assert!(
         pair_stride > entry_width,
         "the pair stride ({pair_stride} B) is not wider than the entry ({entry_width} B), so the \
-         distinction between a boxed single page and a list element is vacuous and this guard is \
+         distinction between a boxed single block and a list element is vacuous and this guard is \
          no longer testing one"
     );
     assert!(
         seen.arm_one > 0 && seen.arm_many > 0,
-        "the fixture holds {} single-page buckets and {} lists; the reconstruction needs both \
+        "the fixture holds {} single-block buckets and {} lists; the reconstruction needs both \
          terms exercised or one of them is asserted to be zero",
         seen.arm_one,
         seen.arm_many
     );
     assert!(
         seen.list_capacity > seen.list_len,
-        "the page lists hold {} entries in a capacity of {}. With no slack the capacity term is \
+        "the block lists hold {} entries in a capacity of {}. With no slack the capacity term is \
          indistinguishable from a length term and this guard cannot tell which the report used",
         seen.list_len,
         seen.list_capacity
@@ -711,7 +713,7 @@ fn the_resident_index_report_reconstructs_from_the_widths_the_containers_declare
         reconstruct_nodes(&seen, node_width) + reconstruct_block_heap(&seen, entry_width, pair_stride);
     let reported = engine.bucket_index_resident_bytes(1);
     println!(
-        "  {} buckets ({} boxed, {} lists holding {} entries in {} of capacity), {} pages",
+        "  {} buckets ({} boxed, {} lists holding {} entries in {} of capacity), {} blocks",
         seen.buckets, seen.arm_one, seen.arm_many, seen.list_len, seen.list_capacity, seen.blocks
     );
     println!("  published {reported} B, reconstructed {reconstructed} B");
@@ -730,9 +732,9 @@ fn the_resident_index_report_reconstructs_from_the_widths_the_containers_declare
     );
     assert!(
         old_arithmetic < reported,
-        "charging every page one ENTRY width answers {old_arithmetic} B against the published \
+        "charging every block one ENTRY width answers {old_arithmetic} B against the published \
          {reported} B. On a store holding lists those cannot be equal, so the report has gone back \
-         to reading a page count"
+         to reading a block count"
     );
 }
 
@@ -793,8 +795,8 @@ fn perturbing_any_width_the_index_report_reads_makes_the_reconstruction_disagree
 
 /// THE CONTROL AT 0.00%: THE RANGE THIS CHANGE CANNOT MOVE.
 ///
-/// On the whole keyspace every key lands in a bucket of its own, so every page index is the boxed
-/// single-page arm -- whose allocation IS one entry wide, which is what the arithmetic this change
+/// On the whole keyspace every key lands in a bucket of its own, so every block index is the boxed
+/// single-block arm -- whose allocation IS one entry wide, which is what the arithmetic this change
 /// replaced charged. The published figure must therefore be byte-identical to the old one there.
 ///
 /// AND THE BYTES IT EXERCISES ARE ASSERTED, because a control that reads zero bytes reports
@@ -807,10 +809,10 @@ fn the_index_report_does_not_move_on_the_range_where_every_bucket_is_single_bloc
     load_on(&engine, WIDE_END);
     let keys = seed_routed(&engine, SMALL);
     let seen = walk(&engine);
-    assert_eq!(seen.blocks, keys.len() as u64, "the fixture's page population moved");
+    assert_eq!(seen.blocks, keys.len() as u64, "the fixture's block population moved");
     assert_eq!(
         seen.arm_one, seen.buckets,
-        "{} of {} buckets are single-page. This control is only a control while the whole \
+        "{} of {} buckets are single-block. This control is only a control while the whole \
          keyspace gives every key a bucket of its own; if that has changed the change under test \
          CAN move this figure and a 0.00% reading here means nothing",
         seen.arm_one, seen.buckets
@@ -822,21 +824,21 @@ fn the_index_report_does_not_move_on_the_range_where_every_bucket_is_single_bloc
     let block_term = seen.blocks * entry_width;
     println!(
         "  CONTROL: {reported} B published, {old_arithmetic} B under the arithmetic this \
-         replaced, +0.00% over {} buckets and {} pages (node term {} B, page term {block_term} B)",
+         replaced, +0.00% over {} buckets and {} blocks (node term {} B, block term {block_term} B)",
         seen.buckets,
         seen.blocks,
         seen.buckets * node_width
     );
     assert!(
         block_term > 0 && seen.buckets * node_width > 0,
-        "the control exercised a node term of {} B and a page term of {block_term} B; a control \
+        "the control exercised a node term of {} B and a block term of {block_term} B; a control \
          that reads zero bytes reports no movement because there was nothing to move",
         seen.buckets * node_width
     );
     assert_eq!(
         old_arithmetic, reported,
         "the published figure moved from {old_arithmetic} B to {reported} B on the range where \
-         every page index is one boxed entry -- the one population where the old arithmetic was \
+         every block index is one boxed entry -- the one population where the old arithmetic was \
          already exactly right"
     );
 }
@@ -855,7 +857,7 @@ fn the_published_floor_is_the_node_term_of_the_published_total() {
     let floor = stats.storage.bucket_index_resident_bytes_floor;
     let total = stats.storage.bucket_index_resident_bytes;
     println!(
-        "  floor {floor} B, total {total} B, page heap {} B over {} buckets",
+        "  floor {floor} B, total {total} B, block heap {} B over {} buckets",
         seen.block_heap_request, seen.buckets
     );
     assert!(
@@ -873,14 +875,14 @@ fn the_published_floor_is_the_node_term_of_the_published_total() {
     assert_eq!(
         total - floor,
         seen.block_heap_request,
-        "the published total less the published floor is {} B, where the page indexes hold {} B. \
+        "the published total less the published floor is {} B, where the block indexes hold {} B. \
          The floor has stopped being the total's own node term",
         total - floor,
         seen.block_heap_request
     );
     assert!(
         total > floor,
-        "the total {total} B does not exceed the floor {floor} B, so the page term is zero and \
+        "the total {total} B does not exceed the floor {floor} B, so the block term is zero and \
          this store exercises nothing the floor does not"
     );
 }

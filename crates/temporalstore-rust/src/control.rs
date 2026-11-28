@@ -73,6 +73,20 @@ impl Config {
         }
     }
 
+    /// How old, in milliseconds before the newest point a feature series holds, a point may be
+    /// before a write that touches the series drops it. Absent, zero or unparseable means no age
+    /// cut, and the series is bounded by `feature_max_size` alone, as it always was.
+    ///
+    /// The cut is measured from the newest point IN THE SERIES, not from a wall clock, so a replayed
+    /// write reaches the same series without the clock of the first run. Like `feature_max_size`
+    /// it acts when a write touches the series: nothing is dropped on load or on a read.
+    pub fn feature_max_age_ms(&self) -> u64 {
+        self.extend_config
+            .get("feature_max_age_ms")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
     /// Gate for the Control State rollup ladder (O(levels) sum-family window aggregates).
     /// Off by default so the live scan path is unchanged.
     pub fn control_rollup_enabled(&self) -> bool {
@@ -80,7 +94,7 @@ impl Config {
     }
 
     /// Gate for coalesced Control State counter persistence: skip the per-write whole-series
-    /// page rewrite and rely on the index snapshot + WAL replay (same durability model as
+    /// block rewrite and rely on the index snapshot + WAL replay (same durability model as
     /// control_state_changes/fol). Effective only with async_storage (WAL) on.
     ///
     /// DEFAULT ON. The rewrite it skips costs the length of the series on every increment --
@@ -90,15 +104,72 @@ impl Config {
     /// reopens the engine and requires the counts to come back.
     ///
     /// Set the key to a false value to opt out; the async_storage gate still applies, so a
-    /// deployment without a WAL keeps the per-write page rewrite either way.
+    /// deployment without a WAL keeps the per-write block rewrite either way.
     pub fn control_coalesce_persist_enabled(&self) -> bool {
         self.flag_or("control_coalesce_persist", true)
+    }
+
+    /// Gate for a trim that records its BOUNDARY instead of one record per point it dropped.
+    ///
+    /// OFF by default, and it has to stay off for one release: the record is readable only by a
+    /// build carrying the apply path below, and an older one declines the item and lets the
+    /// trimmed points reappear until the next trim drops them again. Reader first, writer after.
+    pub fn trim_boundary_record_enabled(&self) -> bool {
+        self.flag("trim_boundary_record")
+    }
+
+    /// Retained points per Control State counter series.
+    ///
+    /// WHY THIS EXISTS. `persist_control_state_block` serialises the WHOLE series on every
+    /// Counter write, and nothing trimmed it: a counter holding n points rewrote all n on the
+    /// n+1th, measured at 313,309 bytes per increment on a 3,200-point series. Unbounded series
+    /// made that unbounded. This caps the length the rewrite can reach.
+    ///
+    /// It is a WRITE bound, not a resident invariant. A series already longer than the cap --
+    /// written before the cap existed, or by a node configured higher -- is NOT trimmed when it
+    /// loads; it is trimmed by the next write that touches it. That is deliberate and it is what
+    /// `feature_max_size` does: trimming on load would silently delete durable points, and
+    /// nothing distinguishes an operator lowering the cap from a node whose config was lost and
+    /// defaulted. The load paths therefore reinstate what is on disk unchanged.
+    ///
+    /// Defaults to `feature_max_size`, the retention norm already in force for the
+    /// feature/sequence timelines, so one knob governs both unless a deployment splits them with
+    /// the `control_state_max` key. A value of 0 means unbounded, i.e. the pre-cap behaviour.
+    pub fn control_state_max_size(&self) -> usize {
+        match self.extend_config.get("control_state_max") {
+            None => self.feature_max_size,
+            Some(v) => v.trim().parse::<usize>().unwrap_or(self.feature_max_size),
+        }
     }
 
     /// Gate for bounded distinct: convert oversized exact CHANGE sets to fixed-size HLL sketches
     /// (approximate distinct counts past the threshold). Off by default so distinct stays exact.
     pub fn control_distinct_sketch_enabled(&self) -> bool {
         self.flag("control_distinct_sketch")
+    }
+
+    /// Gate for answering `SMEMBERS` from the durable member map instead of folding every
+    /// block of the object.
+    ///
+    /// DEFAULT ON, AND THE COST IT REMOVES IS NOT SMALL. The fold reads one block per block
+    /// the object has, tombstones included, so a listing of 64 live members performs 1,033
+    /// block reads once 1,024 members have been removed -- measured, 71.4 ms against 614 us
+    /// for the identical answer on an unchurned set. The durable map is keyed BY MEMBER
+    /// BYTES, so it already holds the identity the bucket index cannot, and answering from
+    /// its keys costs no block reads at all and is O(live) whatever the churn.
+    ///
+    /// WHY IT IS A GATE AND NOT A STRAIGHT SWITCH. Asking the payload is the direction that
+    /// resurrected a removed member once, so the two mechanisms must stay comparable rather
+    /// than one of them becoming unreachable: with this off the fold answers exactly as
+    /// before, which is what lets one test drive both on the same store and assert they
+    /// agree, and what lets the cost harness keep measuring the fold it was written for. It
+    /// is also the escape hatch if the map is ever found wrong on a shape no test covers.
+    ///
+    /// THE FOLD IS STILL REACHED WITH THIS ON, for a key the map holds no entry for -- see
+    /// `Command::SetMembers`. So `derive_membership` does not become a zero-caller function,
+    /// and a listing can never answer EMPTY for a key whose blocks say otherwise.
+    pub fn set_listing_from_map_enabled(&self) -> bool {
+        self.flag_or("set_listing_from_map", true)
     }
 }
 
@@ -219,10 +290,11 @@ pub struct ShardStatInfo {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShardCanonicalStorageStats {
-    pub page_index_entries: u64,
-    /// The same live count as `page_index_entries` -- block and page are one concept under two
-    /// names, and both are published while the rename is in flight. It is NOT a write counter;
-    /// `block_writes` and `page_writes` are.
+    /// The live block-ref count. It is NOT a write counter; `block_writes` is.
+    ///
+    /// THE PAGE-SPELLED TWIN IS RETIRED. It was a second FIELD carrying this same quantity, not a
+    /// second spelling of this one: both were assigned from `object_manager.block_ref_count` five
+    /// lines apart in `engine/engine_persistence.rs`, so dropping it loses no number.
     pub block_index_entries: u64,
     pub object_index_entries: u64,
     /// The routing RANGE this shard covers -- the hash modulus, `end - start` -- and NOT a count
@@ -245,7 +317,7 @@ pub struct ShardCanonicalStorageStats {
     /// the whole figure -- it is published to make a growing index visible, not to size it.
     ///
     /// It also cannot move when a bucket is RELEASED, which is now a state a bucket can be in: a
-    /// release frees the per-page entries and keeps the node, and this counts only nodes. The
+    /// release frees the per-block entries and keeps the node, and this counts only nodes. The
     /// eviction gate uses `TemporalEngine::bucket_index_resident_bytes` instead, which counts both
     /// -- a gate reading this one would see a release free nothing and fire for ever.
     ///
@@ -253,7 +325,7 @@ pub struct ShardCanonicalStorageStats {
     #[serde(default)]
     pub bucket_index_resident_bytes_floor: u64,
     /// What the resident bucket index costs RIGHT NOW: the nodes the floor above counts, PLUS one
-    /// entry per page each bucket holds.
+    /// entry per block each bucket holds.
     ///
     /// Two numbers, deliberately, because they answer two different questions and one number
     /// cannot do both:
@@ -261,7 +333,7 @@ pub struct ShardCanonicalStorageStats {
     ///  - `bucket_index_resident_bytes_floor` is STABLE under a release. It counts nodes, and a
     ///    release keeps every node, so it is the right thing to watch when you want "how big did
     ///    this index get" to be unaffected by whether maintenance has been through.
-    ///  - this one MOVES under a release, because the per-page entries are exactly what a release
+    ///  - this one MOVES under a release, because the per-block entries are exactly what a release
     ///    frees. That is what makes it usable as a pressure reading: acting on the pressure
     ///    reduces it, so the gate closes and the loop converges. A gate keyed on the floor would
     ///    see a release free nothing and ask again for ever.
@@ -271,7 +343,7 @@ pub struct ShardCanonicalStorageStats {
     /// metrics path can read it without taking the shard lock a second time.
     ///
     /// O(resident buckets): `block_index.len()` is O(1) per bucket, so this is one walk of the
-    /// bucket map and no walk of the pages.
+    /// bucket map and no walk of the blocks.
     #[serde(default)]
     pub bucket_index_resident_bytes: u64,
     /// How many buckets are actually resident -- `bucket_map.len()`.
@@ -281,15 +353,10 @@ pub struct ShardCanonicalStorageStats {
     /// 4,294,967,295 per shard no matter how large the index really was.
     #[serde(default)]
     pub bucket_index_resident_entries: u64,
-    #[serde(alias = "storage_zone_count")]
     pub storage_slab_count: u64,
-    #[serde(alias = "active_storage_zones")]
     pub active_storage_slabs: u64,
-    #[serde(alias = "sealed_storage_zones")]
     pub sealed_storage_slabs: u64,
-    #[serde(alias = "stream_segment_count")]
     pub stream_slab_count: u64,
-    #[serde(alias = "storage_zone_total_bytes")]
     pub storage_slab_total_bytes: u64,
     /// Physical bytes written per LOGICAL byte written, in PARTS PER MILLION (1.0x = 1_000_000).
     ///
@@ -484,6 +551,25 @@ pub struct ShardCanonicalStorageStats {
     /// the whole live set, and anything less means it describes a subset and reads high.
     #[serde(default)]
     pub live_objects_with_logical_size: u64,
+
+    /// PARTS PER MILLION -- amplification counted in ITEMS: durable item records over live
+    /// objects.
+    ///
+    /// WHY A SECOND SPACE FIGURE, AND WHY IT IS COUNTED RATHER THAN WEIGHED.
+    /// `space_amplification_ppm` below divides bytes by bytes and CANNOT LEAVE 1.000x: its
+    /// denominator is slab-granular and blind at both ends, so a store at a true 5.0x
+    /// publishes as 1.000x. Repairing that denominator is a separate change. This asks the
+    /// same question of quantities that cannot be blind -- a count does not round to a slab --
+    /// so it answers with a figure that moves.
+    ///
+    /// THE NUMERATOR RISES ON EVERY WRITE, an overwrite included, because the superseded
+    /// record stays in the durable form until a dump rewrites the live set. A dump sets the
+    /// numerator to the live count, so this returns to exactly 1.0 and a fixed bound on it is
+    /// a TRIGGER rather than a number that climbs with uptime.
+    ///
+    /// AS COMPLETE AS `live_objects_with_logical_size`, which is its denominator, so the same
+    /// coverage caveat applies: a partial count makes this read HIGH, never low.
+    pub item_space_amplification_ppm: u64,
     /// Physical bytes the store occupies per physical byte that is live, in PARTS PER MILLION.
     ///
     /// `total_known_physical_bytes / live_physical_bytes` from the slab summary. What pushes it
@@ -796,30 +882,26 @@ pub struct ShardCanonicalStorageStats {
     pub stale_bytes_by_removal: u64,
     #[serde(default)]
     pub stale_bytes_by_sweep: u64,
-    #[serde(alias = "storage_zone_used_bytes")]
     pub storage_slab_used_bytes: u64,
-    #[serde(alias = "storage_zone_stale_bytes")]
     pub storage_slab_stale_bytes: u64,
     /// How many times the block store was CALLED to read, summed over the shard's lifetime.
     ///
-    /// One per call, not one per byte and not one per page: a four-megabyte object read cold
+    /// One per call, not one per byte and not one per block: a four-megabyte object read cold
     /// counts one, the same as a five-hundred-byte one, and a read served from the memory or
     /// disk cache counts none because it never reaches the store. Incremented at three sites
     /// in `block_store/block_store_read.rs` -- `read`, `read_range`, `read_logical_range`.
-    pub page_reads: u64,
-    /// How many times the block store was CALLED to append, summed over the shard's lifetime.
-    /// Two increment sites, both in `block_store/block_store_append.rs`.
-    pub page_writes: u64,
-    /// The SAME number as `page_reads`, not a second measurement.
     ///
-    /// Block and page are one concept under two names while the rename is in flight, and
-    /// `engine/engine_persistence.rs` assigns both fields from `block_store.reads` four lines apart.
-    /// A committed fixture once recorded `page_reads: 4` beside `block_reads: 2`, which reads
-    /// as two measurements and would make a rename halve a real number; no code path can
-    /// produce that, and `engine::tests::page_and_block_counter_ratio` asserts the ratio is
-    /// one over nine shaped workloads so the claim cannot rot back in.
+    /// THE PAGE-SPELLED TWIN IS RETIRED, AND WHAT MADE THAT SAFE IS WORTH KEEPING. It published
+    /// this same number under the other word: both fields were assigned from `block_store.reads`
+    /// four lines apart. A committed fixture once recorded `page_reads: 4` beside
+    /// `block_reads: 2`, which reads as two measurements and would make a rename halve a real
+    /// number -- no code path could produce it, and the ratio was asserted to be one over nine
+    /// shaped workloads before the twin was dropped. That measurement is why dropping it is a
+    /// rename and not the loss of a number.
     pub block_reads: u64,
-    /// The SAME number as `page_writes`, on the same terms as `block_reads` above.
+    /// How many times the block store was CALLED to append, summed over the shard's lifetime.
+    /// Two increment sites, both in `block_store/block_store_append.rs`. Its page-spelled twin is
+    /// retired on the same terms as `block_reads` above.
     pub block_writes: u64,
     pub bytes_read: u64,
     pub bytes_written: u64,
@@ -925,12 +1007,11 @@ pub struct ShardStats {
     pub control_state_records: usize,
     pub storage_bytes: u64,
     pub object_manager: ObjectManagerStats,
-    #[serde(alias = "partition_info")]
     pub shard_stat_info: ShardStatInfo,
     #[serde(default)]
     pub storage: ShardCanonicalStorageStats,
     pub cache: CacheStats,
-    #[serde(default, alias = "page_store")]
+    #[serde(default)]
     pub block_store_compat: BlockStoreStats,
     #[serde(default)]
     pub block_store_slabs_compat: BlockStoreSlabSummary,
@@ -950,7 +1031,7 @@ impl ShardStats {
     /// wants to be moved or asked to evict. The balancer instead read it as unloaded.
     ///
     /// The index term is `bucket_index_resident_bytes`, the MOVING figure, and not
-    /// `bucket_index_resident_bytes_floor`, the node-only one. A release frees the per-page
+    /// `bucket_index_resident_bytes_floor`, the node-only one. A release frees the per-block
     /// entries and keeps the nodes, so the moving figure falls when maintenance relieves the
     /// shard and the next heartbeat reports the relief; the floor would be a load report that can
     /// only ever rise.
@@ -1007,7 +1088,7 @@ pub enum StreamKind {
 pub struct StreamReadRequest {
     pub shard_id: ShardId,
     pub stream_kind: StreamKind,
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub offset: u64,
     pub size: u64,
@@ -1023,7 +1104,7 @@ pub struct StreamReadResponse {
 pub struct ScanStreamRequest {
     pub shard_id: ShardId,
     pub stream_kind: StreamKind,
-    #[serde(rename = "block_segment_id", alias = "page_segment_id")]
+    #[serde(rename = "block_segment_id")]
     pub block_slab_id: u64,
     pub start_offset: u64,
     pub end_offset: u64,
@@ -1047,15 +1128,11 @@ pub struct ScanStreamResponse {
 mod tests {
     use super::*;
 
-    /// The two stream requests still write, and still read, their durable field name.
+    /// The two stream requests write, and read, their durable field name.
     ///
-    /// `a_durable_name_is_never_quietly_dropped` watches the NAME `page_segment_id`, and that name
-    /// is not what is at risk here: seven other structs in the crate spell it, so the list would
-    /// go on finding it even if both of these stopped. What a list of names structurally cannot
-    /// say is that a PARTICULAR struct still carries one -- and these two are the ones on the
-    /// wire, parsed straight out of a request body by `/read_stream` and `/scan_stream`, where
-    /// losing the rename means an existing client's body quietly stops binding the field it names
-    /// and the read starts at slab zero.
+    /// These are the two structs on the wire, parsed straight out of a request body by
+    /// `/read_stream` and `/scan_stream`, where losing the rename means a client's body quietly
+    /// stops binding the field it names and the read starts at slab zero.
     ///
     /// The two are asserted SEPARATELY. They are separate structs carrying separate attributes,
     /// and one round trip over both passes while one of them is wrong.
@@ -1086,7 +1163,7 @@ mod tests {
         let read_body = serde_json::json!({
             "shard_id": 1,
             "stream_kind": "wal",
-            "page_segment_id": SLAB,
+            "block_segment_id": SLAB,
             "offset": 64,
             "size": 128,
         });
@@ -1098,7 +1175,7 @@ mod tests {
             serde_json::from_value(read_body).expect("a client body parses");
         assert_eq!(
             read_back, read,
-            "a /read_stream body naming page_segment_id no longer binds the slab id"
+            "a /read_stream body naming block_segment_id no longer binds the slab id"
         );
 
         // --- ScanStreamRequest, asserted on its own.
@@ -1122,7 +1199,7 @@ mod tests {
         let scan_body = serde_json::json!({
             "shard_id": 1,
             "stream_kind": "wal",
-            "page_segment_id": SLAB,
+            "block_segment_id": SLAB,
             "start_offset": 0,
             "end_offset": 4096,
             "max_bytes": 1024,
@@ -1135,7 +1212,7 @@ mod tests {
             serde_json::from_value(scan_body).expect("a client body parses");
         assert_eq!(
             scan_back, scan,
-            "a /scan_stream body naming page_segment_id no longer binds the slab id"
+            "a /scan_stream body naming block_segment_id no longer binds the slab id"
         );
     }
 }

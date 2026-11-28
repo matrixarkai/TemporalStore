@@ -40,9 +40,9 @@
 //! after a dump of ONE bucket, with other buckets left dirty, as well as after a full one.
 //!
 //! The sibling path is `clear_published_object_dirty_state`, which drops a key from the set
-//! unconditionally and reassigns the bucket flag only for buckets holding a PAGE of the published
-//! object. A bucket whose only dirt is a non-page-backed `control_state:cpc:*` record holds no
-//! page, so it is never recomputed -- and a dirty key leaving the set while the flag stays is
+//! unconditionally and reassigns the bucket flag only for buckets holding a BLOCK of the published
+//! object. A bucket whose only dirt is a non-block-backed `control_state:cpc:*` record holds no
+//! block, so it is never recomputed -- and a dirty key leaving the set while the flag stays is
 //! exactly the over-reporting state. That is why the figure below is taken after each phase rather
 //! than once at the end.
 //!
@@ -62,23 +62,24 @@ const END_ROUTING_BUCKET: u32 = 15;
 
 /// Every bucket's two records of the same fact, plus the claim it could name over the log.
 fn phase_state(engine: &crate::TemporalEngine) -> BTreeMap<u32, (bool, u64, u64)> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1");
-    shard
-        .bucket_index
-        .bucket_map
-        .iter()
-        .map(|(routing_bucket, bucket)| {
-            (
-                *routing_bucket,
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1");
+        shard
+            .bucket_index
+            .bucket_map
+            .iter()
+            .map(|(routing_bucket, bucket)| {
                 (
-                    bucket.dirty(),
-                    shard.dirty_objects.bucket_count(*routing_bucket),
-                    bucket.first_dirty_wal_sequence,
-                ),
-            )
-        })
-        .collect()
+                    *routing_bucket,
+                    (
+                        bucket.dirty(),
+                        shard.dirty_objects.bucket_count(*routing_bucket),
+                        bucket.first_dirty_wal_sequence,
+                    ),
+                )
+            })
+            .collect()
+    })
 }
 
 /// The buckets whose node reads dirty while the object-keyed set holds nothing for them.
@@ -127,7 +128,7 @@ fn print_phase(label: &str, state: &BTreeMap<u32, (bool, u64, u64)>) {
 
 #[test]
 fn whether_the_reclaim_checks_can_read_the_bucket_node() {
-    // ---- A NARROW ROUTING RANGE, so the removals' non-page-backed records route to buckets of
+    // ---- A NARROW ROUTING RANGE, so the removals' non-block-backed records route to buckets of
     // ---- their own -- the population `clear_published_object_dirty_state` cannot recompute, and
     // ---- so the one that could leave a flag standing over an empty set.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -179,8 +180,8 @@ fn whether_the_reclaim_checks_can_read_the_bucket_node() {
     });
     phases.push(("after a FULL dump".to_string(), phase_state(&engine)));
 
-    // ---- RE-DIRTY A FEW AND REMOVE TWO. The removals are what put a non-page-backed record in
-    // ---- the set, routed to a bucket holding no page.
+    // ---- RE-DIRTY A FEW AND REMOVE TWO. The removals are what put a non-block-backed record in
+    // ---- the set, routed to a bucket holding no block.
     for index in [1usize, 5, 9] {
         let out = engine.execute(ExecuteRequest {
             shard_id: 1,
@@ -295,17 +296,12 @@ fn whether_the_reclaim_checks_can_read_the_bucket_node() {
         .keys()
         .find(|bucket| !tail_dirty.contains(bucket))
         .expect("the tail dump did not name every bucket");
-    {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        shards
-            .get_mut(&1)
-            .expect("shard 1")
-            .bucket_index
-            .bucket_map
+    engine.shards.with_state_mut(1, |state| {
+        state.expect("shard 1").bucket_index.bucket_map
             .get_mut(&a_bucket)
             .expect("the bucket chosen above is in the map")
             .set_dirty(true);
-    }
+    });
     let floor_forced = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
     let floor_state = phase_state(&engine);
 
@@ -315,18 +311,13 @@ fn whether_the_reclaim_checks_can_read_the_bucket_node() {
     // ---- is still 0 because the dump cleared it alongside the flag, so a plan reading the node
     // ---- must report it as unable to name one -- and that is the regression this move is gated
     // ---- against, reached deliberately here to show which record decides it.
-    {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let bucket = shards
-            .get_mut(&1)
-            .expect("shard 1")
-            .bucket_index
-            .bucket_map
+    engine.shards.with_state_mut(1, |state| {
+        let mut bucket = state.expect("shard 1").bucket_index.bucket_map
             .get_mut(&a_bucket)
             .expect("the bucket chosen above is in the map");
         bucket.set_dirty(true);
         bucket.dirty_generation = bucket.dirty_generation.saturating_add(10_000);
-    }
+    });
     let covered_forced = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
     let covered_state = phase_state(&engine);
 

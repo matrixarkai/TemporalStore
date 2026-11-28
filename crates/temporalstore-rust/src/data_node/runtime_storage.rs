@@ -3,10 +3,246 @@
 
 //! DataNodeRuntime storage-manager scheduling/lifecycle methods, extracted from data_node.rs.
 
+use super::round_budget::{
+    options_for_slot, BoundedStage, HeavySlot, BlockGcCursor, ShardRoundState, StageBudget,
+    StageContext, StageProgress, StageStep,
+};
 use super::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Every input the loop's WAL-reclaim stage reads cheaply before it decides whether a reclaim
+/// could do anything.
+///
+/// A shard nobody writes to asks the stage the same question every round and gets the same
+/// answer, and answering it builds the reclaim plan, which walks every live block in the shard.
+/// When the last round that asked found nothing to reclaim, this is what the next round compares
+/// against: if none of it has moved, the answer cannot have either.
+///
+/// A WRITE moves `wal_last_sequence`. A truncate of the write-ahead log moves
+/// `wal_persistent_bytes`. A dump clears dirty buckets, which moves `dirty_buckets` and
+/// `undumped_wal_records`. Moving a block out of the log moves `resident_blocks`, which lowers the
+/// retention floor without touching any sequence. A change to the cursors or snapshot references
+/// the caller passes moves `retention_inputs`.
+///
+/// THE INDEX LOG'S LENGTH IS NOT PART OF THE KEY. It was, and a compaction step that moves blocks
+/// appends one small index record per round, so on a shard that is draining stale slabs the key
+/// moved every round and the stage built the reclaim plan, which walks every live block, every
+/// round: the log grew by 53 bytes a round and the stage paid five whole-shard walks for it.
+/// Nothing that decides whether the write-ahead log is reclaimable lives in the index log's tail:
+/// the floors come from the write-ahead log, the retained dumps and the resident blocks, and the
+/// index log is truncated by its own stage.
+///
+/// `quiet_minute` is the backstop for any input this key does not see: a remembered answer
+/// is good for at most one minute (until the wall clock's minute changes), then the stage asks
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct QuietWalReclaimKey {
+    dump_wal_sequence: u64,
+    wal_last_sequence: u64,
+    wal_persistent_bytes: u64,
+    resident_blocks: usize,
+    dirty_buckets: usize,
+    undumped_wal_records: u64,
+    retention_inputs: u64,
+    quiet_minute: u64,
+}
+
+/// How long a remembered "nothing to reclaim" stays good, in seconds.
+pub(super) const QUIET_WAL_RECLAIM_MAX_AGE_SECS: u64 = 60;
+
+impl QuietWalReclaimKey {
+    /// The key from its inputs. Kept apart from the reads so a test can move one input at a time.
+    pub(super) fn from_inputs(
+        dump_wal_sequence: u64,
+        wal_last_sequence: u64,
+        wal_persistent_bytes: u64,
+        resident_blocks: usize,
+        dirty_buckets: usize,
+        undumped_wal_records: u64,
+        retention_inputs: u64,
+        now_unix_secs: u64,
+    ) -> Self {
+        Self {
+            dump_wal_sequence,
+            wal_last_sequence,
+            wal_persistent_bytes,
+            resident_blocks,
+            dirty_buckets,
+            undumped_wal_records,
+            retention_inputs,
+            quiet_minute: now_unix_secs / QUIET_WAL_RECLAIM_MAX_AGE_SECS,
+        }
+    }
+}
+
+fn record_purge_work(
+    report: &mut Option<StorageLifecycleReport>,
+    plan: &StorageLifecyclePlan,
+    purge: crate::block_store::BlockStorePurgeDelayedDestroyReport,
+    detailed_report: bool,
+) {
+    if !detailed_report
+        || (purge.purged_block_slab_ids.is_empty() && purge.restored_block_slab_ids.is_empty())
+    {
+        return;
+    }
+    // Use the plan already computed for this round; reporting must not run maintenance again.
+    let report = report.get_or_insert_with(|| StorageLifecycleReport {
+        shard_id: plan.shard_id,
+        plan: plan.clone(),
+        ..StorageLifecycleReport::default()
+    });
+    report.delayed_destroy_purged_slabs.extend(purge.purged_block_slab_ids);
+    report.delayed_destroy_purged_bytes = report.delayed_destroy_purged_bytes
+        .saturating_add(purge.purged_physical_bytes);
+    report.delayed_destroy_restored_slabs.extend(purge.restored_block_slab_ids);
+    report.delayed_destroy_restored_bytes = report.delayed_destroy_restored_bytes
+        .saturating_add(purge.restored_physical_bytes);
+    report.refresh_public_lifecycle_metrics();
+}
+
+#[cfg(test)]
+mod purge_report_tests {
+    use super::*;
+
+    #[test]
+    fn compact_scheduler_reporting_does_not_build_a_lifecycle_report() {
+        let mut report = None;
+        record_purge_work(
+            &mut report,
+            &StorageLifecyclePlan::default(),
+            crate::block_store::BlockStorePurgeDelayedDestroyReport {
+                purged_block_slab_ids: vec![1], purged_physical_bytes: 128,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(report.is_none());
+    }
+}
+
+impl DataNodeRuntime {
+    fn quiet_wal_reclaim_key(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        dirty_buckets: usize,
+        undumped_wal_records: u64,
+    ) -> QuietWalReclaimKey {
+        use std::hash::{Hash, Hasher};
+        // `stats` answers the last sequence with a scan of the active piece; the cached variant
+        // scans once per shard per process and is already trusted for the per-write index anchor.
+        let wal = self
+            .inner
+            .engine
+            .write_ahead_log_store()
+            .stats_without_rescan(shard_id);
+        let retention_inputs = if options.follower_replay_cursors.is_empty()
+            && options.raft_snapshot_refs.is_empty()
+        {
+            0
+        } else {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            format!(
+                "{:?}|{:?}",
+                options.follower_replay_cursors, options.raft_snapshot_refs
+            )
+            .hash(&mut hasher);
+            hasher.finish()
+        };
+        QuietWalReclaimKey::from_inputs(
+            self.inner.engine.storage_dump_wal_sequence(shard_id).unwrap_or(0),
+            wal.last_sequence,
+            wal.persistent_bytes,
+            self.inner.engine.wal_resident_block_count(shard_id),
+            dirty_buckets,
+            undumped_wal_records,
+            retention_inputs,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0),
+        )
+    }
+}
+
+impl DataNodeRuntime {
+    fn reclaim_page_log(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        pressure: &StorageManagerPressureSnapshot,
+    ) -> Option<crate::engine::reports::StorageWalReclaimReport> {
+        if self.inner.engine.storage_dump_wal_sequence(shard_id).unwrap_or(0) == 0 {
+            return None;
+        }
+        let key = self.quiet_wal_reclaim_key(
+            shard_id, options, pressure.dirty_bucket_count, pressure.undumped_wal_records,
+        );
+        let readers = self.inner.engine.has_registered_replay_readers(shard_id);
+        {
+            let mut memo = self.inner.quiet_wal_reclaim.lock().expect("quiet wal reclaim lock poisoned");
+            if readers {
+                memo.remove(&shard_id);
+            } else if memo.get(&shard_id).is_some_and(|(held, _)| held == &key) {
+                return None;
+            }
+        }
+        if self.inner.engine.periodic_wal_reclaim_is_pinned(shard_id) {
+            return None;
+        }
+        let plan = self.inner.engine.storage_wal_reclaim_plan(
+            shard_id, options.follower_replay_cursors.clone(), options.raft_snapshot_refs.clone(),
+        );
+        let report = self.inner.engine.apply_storage_wal_reclaim(plan);
+        let unchanged = report.wal_records_removed == 0 && report.wal_segments_dropped == 0;
+        let mut memo = self.inner.quiet_wal_reclaim.lock().expect("quiet wal reclaim lock poisoned");
+        // Failed collection must retry. Reader release must also cause a fresh decision.
+        if !readers && (!report.plan.safe_to_reclaim || (report.applied && unchanged)) {
+            memo.insert(shard_id, (key, report.plan.safe_to_reclaim));
+        } else {
+            memo.remove(&shard_id);
+        }
+        Some(report)
+    }
+}
+
+#[cfg(test)]
+mod quiet_wal_reclaim_key_tests {
+    use super::*;
+    const NOW: u64 = 1_800_000_000;
+
+    fn base() -> QuietWalReclaimKey {
+        QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, 0, 0, 0, NOW)
+    }
+
+    #[test]
+    fn each_input_the_key_keeps_moves_it_and_nothing_else_does() {
+        assert_eq!(base(), base());
+        let moved = [
+            ("dump_wal_sequence", QuietWalReclaimKey::from_inputs(10, 10, 4096, 3, 0, 0, 0, NOW)),
+            ("wal_last_sequence", QuietWalReclaimKey::from_inputs(9, 11, 4096, 3, 0, 0, 0, NOW)),
+            ("wal_persistent_bytes", QuietWalReclaimKey::from_inputs(9, 10, 8192, 3, 0, 0, 0, NOW)),
+            ("resident_blocks", QuietWalReclaimKey::from_inputs(9, 10, 4096, 2, 0, 0, 0, NOW)),
+            ("dirty_buckets", QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, 1, 0, 0, NOW)),
+            ("undumped_wal_records", QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, 0, 1, 0, NOW)),
+            ("retention_inputs", QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, 0, 0, 7, NOW)),
+        ];
+        for (name, key) in moved {
+            assert_ne!(base(), key, "{name} must move the key");
+        }
+    }
+
+    #[test]
+    fn a_remembered_answer_is_good_for_a_minute_and_no_longer() {
+        let start = (NOW / QUIET_WAL_RECLAIM_MAX_AGE_SECS) * QUIET_WAL_RECLAIM_MAX_AGE_SECS;
+        let at = |secs: u64| QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, 0, 0, 0, start + secs);
+        assert_eq!(at(0), at(QUIET_WAL_RECLAIM_MAX_AGE_SECS - 1));
+        assert_ne!(at(0), at(QUIET_WAL_RECLAIM_MAX_AGE_SECS));
+    }
+}
 
 /// The four terms of the storage-eviction loop's continue-decision, named so the count and the
 /// vacuity of individual terms can be asserted instead of described in prose.
@@ -15,11 +251,11 @@ use std::time::Duration;
 /// loop in `run_storage_manager_round_inner` for which and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EvictionLoopTerms {
-    /// `apply_storage_eviction` did not take its `pressure_before < threshold` early return.
+    /// `apply_storage_eviction` did not take its `pressure_before <= threshold` early return.
     pub(crate) pressure_gate_open: bool,
     /// The per-call victim count budget has room left.
     pub(crate) more_budget: bool,
-    /// `pressure_after >= threshold` -- the loop has not reached its goal.
+    /// Usage exceeds the configured limit, or this is an explicit forced batch (threshold zero).
     pub(crate) still_over: bool,
     /// The last batch took victims and was not in cooldown.
     pub(crate) made_progress: bool,
@@ -79,7 +315,7 @@ pub(crate) fn eviction_loop_terms_for_batch(
     EvictionLoopTerms {
         pressure_gate_open: report.pressure_gate_open,
         more_budget: count_limit > taken && rounds < eviction_loop_round_limit(count_limit),
-        still_over: report.pressure_after >= threshold,
+        still_over: threshold == 0 || report.pressure_after > threshold,
         // A batch that freed nothing, or found nobody, means the next will not do better.
         made_progress: !report.cooldown && !report.selected_victims.is_empty(),
     }
@@ -97,6 +333,13 @@ pub(crate) struct EvictionStageTally {
     pub(crate) cache_entries_removed: usize,
     pub(crate) cache_disk_bytes_removed: u64,
     pub(crate) dropped_object_count: usize,
+    pub(crate) bucket_index_buckets_released: usize,
+    pub(crate) bucket_index_blocks_released: usize,
+    pub(crate) bucket_index_release_refused: usize,
+    pub(crate) first_bucket_index_bytes_before: u64,
+    pub(crate) first_batch_limit: usize,
+    pub(crate) pressure_gate_open: bool,
+    pub(crate) dump_before_evict: bool,
     /// Batches taken AFTER the first. Bounded by `eviction_loop_round_limit`, and the number a
     /// termination guard asserts on.
     pub(crate) rounds: usize,
@@ -109,6 +352,11 @@ impl EvictionStageTally {
     /// `pressure_after` from the last.
     pub(crate) fn into_stage_report(self) -> crate::engine::reports::StorageEvictionReport {
         let first_pressure_before = self.first_pressure_before;
+        let skipped_reason = if self.pressure_gate_open {
+            String::new()
+        } else {
+            self.last.skipped_reason.clone()
+        };
         crate::engine::reports::StorageEvictionReport {
             pressure_before: first_pressure_before,
             selected_victims: self.victims,
@@ -116,6 +364,14 @@ impl EvictionStageTally {
             cache_entries_removed: self.cache_entries_removed,
             cache_disk_bytes_removed: self.cache_disk_bytes_removed,
             dropped_object_count: self.dropped_object_count,
+            bucket_index_buckets_released: self.bucket_index_buckets_released,
+            bucket_index_blocks_released: self.bucket_index_blocks_released,
+            bucket_index_release_refused: self.bucket_index_release_refused,
+            bucket_index_bytes_before: self.first_bucket_index_bytes_before,
+            batch_limit: self.first_batch_limit,
+            pressure_gate_open: self.pressure_gate_open,
+            dump_before_evict: self.dump_before_evict,
+            skipped_reason,
             // `cooldown` means the STAGE freed nothing, not that its last batch did.
             cooldown: self.last.pressure_after >= first_pressure_before,
             ..self.last
@@ -124,7 +380,7 @@ impl EvictionStageTally {
 }
 
 /// Take batches until the pressure is back under the threshold, the budget is spent, or a batch
-/// stops helping. `next_batch` is handed the remaining victim budget and returns the next batch.
+/// stops helping. `next_batch` is handed the remaining selection budget and returns the next batch.
 ///
 /// The loop lives here, apart from the engine, so that a test can drive it with a batch sequence
 /// of its own and assert how many ROUNDS it ran. Driving the real control rather than a copy of
@@ -145,15 +401,24 @@ where
         cache_entries_removed: first.cache_entries_removed,
         cache_disk_bytes_removed: first.cache_disk_bytes_removed,
         dropped_object_count: first.dropped_object_count,
+        bucket_index_buckets_released: first.bucket_index_buckets_released,
+        bucket_index_blocks_released: first.bucket_index_blocks_released,
+        bucket_index_release_refused: first.bucket_index_release_refused,
+        first_bucket_index_bytes_before: first.bucket_index_bytes_before,
+        first_batch_limit: first.batch_limit,
+        pressure_gate_open: first.pressure_gate_open,
+        dump_before_evict: first.dump_before_evict,
         rounds: 0,
         first_pressure_before: first.pressure_before,
         last: first,
     };
     let round_limit = eviction_loop_round_limit(count_limit);
+    // Selection work is charged by the requested batch, not by the number of eligible victims.
+    // Keep a minimum charge for callers using the low-level zero (unbounded) batch convention.
+    let mut charged = tally.last.batch_limit.max(1).min(count_limit);
     loop {
-        let taken = tally.victims.len();
         let terms =
-            eviction_loop_terms_for_batch(&tally.last, threshold, count_limit, taken, tally.rounds);
+            eviction_loop_terms_for_batch(&tally.last, threshold, count_limit, charged, tally.rounds);
         debug_assert!(
             terms.stops_only_on_live_conditions(threshold),
             "eviction loop stopped on a condition that cannot fire at threshold {threshold}: {terms:?}",
@@ -166,7 +431,9 @@ where
             "the eviction loop ran {} rounds against a limit of {round_limit}",
             tally.rounds,
         );
-        let report = next_batch(count_limit.saturating_sub(taken));
+        let remaining = count_limit.saturating_sub(charged);
+        let report = next_batch(remaining);
+        charged = charged.saturating_add(report.batch_limit.max(1).min(remaining));
         tally.rounds = tally.rounds.saturating_add(1);
         tally.victims.extend(report.selected_victims.iter().cloned());
         tally
@@ -181,6 +448,14 @@ where
         tally.dropped_object_count = tally
             .dropped_object_count
             .saturating_add(report.dropped_object_count);
+        tally.bucket_index_buckets_released = tally.bucket_index_buckets_released
+            .saturating_add(report.bucket_index_buckets_released);
+        tally.bucket_index_blocks_released = tally.bucket_index_blocks_released
+            .saturating_add(report.bucket_index_blocks_released);
+        tally.bucket_index_release_refused = tally.bucket_index_release_refused
+            .saturating_add(report.bucket_index_release_refused);
+        tally.pressure_gate_open |= report.pressure_gate_open;
+        tally.dump_before_evict |= report.dump_before_evict;
         tally.last = report;
     }
     tally
@@ -213,6 +488,86 @@ impl EvictionLoopTerms {
     }
 }
 
+/// Stage-by-stage clock for `run_storage_manager_once`. One `Instant` read per stage; the span's
+/// microseconds and its walk charge are both taken at the same boundary, so the rows tile the
+/// round. A row is closed AFTER the stage's branch chain, which is where its work ends: a stage's
+/// own gate probe (the reclaim_wal reclaimability check, the reclaim_index trigger) is charged to
+/// that stage and not to the one before it.
+struct LoopSpans {
+    started: std::time::Instant,
+    next_start_us: u64,
+    rows: Vec<StorageManagerLoopStageSpan>,
+    io: super::stage_io_probe::StageIoProbe,
+}
+
+impl LoopSpans {
+    fn start() -> Self {
+        crate::engine::reset_stage_walk_charges();
+        let io = super::stage_io_probe::StageIoProbe::from_environment();
+        let now = std::time::Instant::now();
+        Self {
+            started: now,
+            next_start_us: 0,
+            rows: Vec::new(),
+            io,
+        }
+    }
+
+    /// A stage ran when its name is the last thing pushed on `executed`; stages push exactly once
+    /// and in order, so no earlier entry can be mistaken for it.
+    fn close(&mut self, stage: &str, executed: &[String]) {
+        self.close_with_clock(stage, executed, std::time::Instant::now);
+    }
+
+    fn close_with_clock(
+        &mut self,
+        stage: &str,
+        executed: &[String],
+        now: impl FnOnce() -> std::time::Instant,
+    ) {
+        self.io.mark();
+        // Both adjacent rows share this boundary. Quantize the absolute
+        // offsets before subtracting so rounding cannot leave a gap.
+        let end_offset_us = now().duration_since(self.started).as_micros() as u64;
+        let start_offset_us = std::mem::replace(&mut self.next_start_us, end_offset_us);
+        self.rows.push(StorageManagerLoopStageSpan {
+            stage: stage.to_string(),
+            executed: executed.last().map(String::as_str) == Some(stage),
+            start_offset_us,
+            duration_us: end_offset_us - start_offset_us,
+            walk: crate::engine::take_stage_walk_charges(),
+        });
+    }
+}
+#[cfg(test)]
+mod loop_span_boundary_tests {
+    use super::LoopSpans;
+    use std::time::Duration;
+
+    #[test]
+    fn stage_rows_tile_one_clock_even_with_fractional_boundaries() {
+        let mut spans = LoopSpans::start();
+        let origin = spans.started;
+        let mut reads = 0;
+        for (stage, boundary_ns) in [
+            ("reclaim_page", 539_999),
+            ("reclaim_index", 560_001),
+            ("compact_pages", 560_900),
+            ("reap_metrics", 561_001),
+        ] {
+            spans.close_with_clock(stage, &[], || {
+                reads += 1;
+                origin + Duration::from_nanos(boundary_ns)
+            });
+        }
+        assert_eq!(reads, 4);
+        let rows: Vec<_> = spans.rows.iter()
+            .map(|row| (row.start_offset_us, row.duration_us)).collect();
+        assert_eq!(rows, [(0, 539), (539, 21), (560, 0), (560, 1)]);
+        assert_eq!(rows.iter().map(|(_, duration)| duration).sum::<u64>(), 561);
+    }
+}
+
 impl DataNodeRuntime {
     pub fn storage_lifecycle_plan(&self, request: StorageLifecycleRequest) -> StorageLifecyclePlan {
         self.inner.engine.storage_lifecycle_plan(request)
@@ -223,10 +578,20 @@ impl DataNodeRuntime {
         shard_id: ShardId,
         options: &StorageManagerOptions,
     ) -> (StorageManagerPressureSnapshot, StorageLifecyclePlan) {
-        let plan = self
+        self.storage_manager_pressure_snapshot_with_report_details(shard_id, options, true)
+    }
+
+    pub(super) fn storage_manager_pressure_snapshot_with_report_details(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        detailed_report: bool,
+    ) -> (StorageManagerPressureSnapshot, StorageLifecyclePlan) {
+        let (plan, undumped_wal_bytes) = self
             .inner
             .engine
-            .storage_lifecycle_plan(StorageLifecycleRequest {
+            .storage_lifecycle_pressure_plan(StorageLifecycleRequest {
+                item_amplification_full_dump_ppm: 0,
                 shard_id,
                 selected_dump_buckets: Vec::new(),
                 max_dump_buckets_per_round: options.max_dump_buckets_per_round,
@@ -237,21 +602,24 @@ impl DataNodeRuntime {
                 prune_bucket_dump_manifests: options.enable_index_gc,
                 roll_forward_bucket_dump_installs: options.enable_index_gc,
                 follower_replay_cursors: options.follower_replay_cursors.clone(),
-                block_gc_shared_store_cursors: Vec::new(),
+                block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
                 block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
-                block_gc_checkpoint_floor_slab_id: None,
-                block_gc_raft_install_floor_slab_id: None,
-                block_gc_delayed_destroy_grace_ms: 0,
+                block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+                block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
+                // The grace the apply holds, so the plan's purgeable figure is not an upper bound
+                // the purge never reaches.
+                block_gc_delayed_destroy_grace_ms:
+                    crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
                 invalidate_cache: false,
                 warm_cache: false,
-            });
+            }, detailed_report);
         let cache = self.inner.engine.cache().stats();
         // THE NUMBER THAT WAS MISSING. Every memory term below was a cache term, so a shard whose
         // bucket index is large and whose cache is small -- the exact shape eviction exists for --
         // read as carrying no memory and was never asked to give any back.
         //
-        // The moving figure (nodes + per-page entries), not the node-only floor, because the
-        // per-page entries are what a release frees: the pressure this reports falls when the
+        // The moving figure (nodes + per-block entries), not the node-only floor, because the
+        // per-block entries are what a release frees: the pressure this reports falls when the
         // evict stage acts on it, which is what makes it a gate and not a klaxon.
         let bucket_index_resident_bytes = self.inner.engine.bucket_index_resident_bytes(shard_id);
         // Mirrors `apply_storage_eviction`'s own gate term for term, so the reported signal and
@@ -264,7 +632,7 @@ impl DataNodeRuntime {
         let eviction_memory_pressure_bytes = bucket_index_resident_bytes;
         // THE NODE MEMORY SCORE KEEPS THE WIDE COMPOSITION, and is now a different number from the
         // evict gate's input rather than an alias of it. It is published for an operator watching
-        // the node, and `reclaim_memory` -- the stage that invalidates cached pages -- is the thing
+        // the node, and `reclaim_memory` -- the stage that invalidates cached blocks -- is the thing
         // it describes; narrowing it to the index would make it report a debt that stage cannot pay.
         // The two were one field only because the gate used to read the wide number.
         let memory_cache_pressure_score = cache
@@ -285,7 +653,9 @@ impl DataNodeRuntime {
                 dirty_bucket_count: plan.dirty_buckets.len(),
                 selected_dirty_bucket_count: plan.selected_dump_buckets.len(),
                 undumped_wal_records: plan.undumped_wal_records,
-                wal_bytes: plan.undumped_wal_records,
+                // BYTES, as the field says. This was the record count copied into a field named for
+                // bytes, which is what the byte gate would have read had anything read it.
+                wal_bytes: undumped_wal_bytes,
                 index_log_bytes: log_pressure.index_log_bytes,
                 stale_block_slab_count: plan.stale_block_slab_ids.len(),
                 reclaim_candidate_count: plan.reclaim_candidates.len(),
@@ -329,16 +699,93 @@ impl DataNodeRuntime {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn run_wal_reclaim_slot_for_test(
+        &self, shard_id: ShardId, options: &StorageManagerOptions,
+    ) -> StorageManagerLoopReport {
+        self.run_storage_manager_once_with_report_details(
+            shard_id, options_for_slot(options, HeavySlot::WalReclaim), false,
+        )
+    }
+
     pub fn run_storage_manager_once(
         &self,
         shard_id: ShardId,
         options: StorageManagerOptions,
     ) -> StorageManagerLoopReport {
-        let (pressure, lifecycle_plan) = self.storage_manager_pressure_snapshot(shard_id, &options);
+        self.run_storage_manager_once_with_report_details(shard_id, options, true)
+    }
+
+    pub(crate) fn run_storage_manager_once_with_report_details(
+        &self,
+        shard_id: ShardId,
+        options: StorageManagerOptions,
+        detailed_report: bool,
+    ) -> StorageManagerLoopReport {
+        self.run_storage_manager_round(shard_id, options, detailed_report, true).0
+    }
+
+    fn run_storage_manager_round(
+        &self,
+        shard_id: ShardId,
+        options: StorageManagerOptions,
+        detailed_report: bool,
+        scan_page_slabs: bool,
+    ) -> (StorageManagerLoopReport, StageProgress) {
+        // A SHARD STILL REPLAYING ITS LOG GETS NO ROUND. The all-shards scheduler visits every
+        // key of `shards`, and a shard is inserted there BEFORE its replay and flagged
+        // `recovering` until the replay ends. The plan, the dump, compaction and the index-log
+        // truncation below all read a half-reconstructed index in that window: a dump would
+        // persist it, compaction would relocate against it, and a block the replay has not yet
+        // re-filed looks dead. The cycle path and the block GC already decline such a shard;
+        // this loop did not, and the stages it runs are the ones that change the most.
+        // Declined, not failed: the next round after recovery runs normally.
+        if self.inner.engine.shard_is_recovering(shard_id) {
+            self.inner
+                .stats
+                .lock()
+                .expect("runtime stats lock poisoned")
+                .storage_manager_stage_skips += 1;
+            return (StorageManagerLoopReport {
+                shard_id,
+                pressure: StorageManagerPressureSnapshot::default(),
+                executed_stages: Vec::new(),
+                skipped_stages: vec!["shard_recovering".to_string()],
+                pressure_decisions: Vec::new(),
+                lifecycle_plan: StorageLifecyclePlan::default(),
+                lifecycle_report: None,
+                expired_records_removed: 0,
+                metrics_reap: None,
+                compaction_report: None,
+                gc_report: None,
+                eviction: None,
+                status: Status::ok(),
+                stage_spans: Vec::new(),
+                duration_us: 0,
+                wal_reclaim_round: StorageManagerWalReclaimRound::default(),
+                page_log_reclaim: None,
+            }, StageProgress::Idle);
+        }
+        // The stage walk counters are read-and-cleared at each stage boundary, so the first span
+        // must not inherit whatever ran before this round.
+        let mut spans = LoopSpans::start();
+        let (pressure, lifecycle_plan) = self.storage_manager_pressure_snapshot_with_report_details(
+            shard_id, &options, detailed_report,
+        );
+        {
+            // The backlog the loop just read, kept where a scrape can see it.
+            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+            stats.storage_manager_loop_wal_bytes = pressure.wal_bytes;
+            stats.storage_manager_loop_undumped_wal_records = pressure.undumped_wal_records;
+            stats.storage_manager_loop_dirty_buckets = pressure.dirty_bucket_count as u64;
+            stats.storage_manager_loop_index_log_bytes = pressure.index_log_bytes;
+        }
+        spans.close("pressure_snapshot", &["pressure_snapshot".to_string()]);
         let mut executed_stages = Vec::new();
         let mut skipped_stages = Vec::new();
         let mut pressure_decisions = Vec::new();
         let mut lifecycle_report = None;
+        let mut block_purge_report = None;
         let mut compaction_report = None;
         let mut gc_report = None;
         let mut expired_records_removed = 0;
@@ -359,7 +806,10 @@ impl DataNodeRuntime {
             // on the overwhelming majority of cycles. A failure is recorded and does not stop
             // the cycle: the inline roll in `append` remains the fallback, so the only
             // consequence is that the next append pays for the roll, exactly as it does today.
-            match self.inner.engine.block_store().prepare_next_slab() {
+            match self.inner.engine.block_store().prepare_next_slab_for_shard(
+                shard_id,
+                crate::storage_config::effective_block_slab_target_bytes(),
+            ) {
                 Ok(Some(roll)) => {
                     tracing::debug!(
                         previous_block_slab_id = roll.previous_block_slab_id,
@@ -371,7 +821,7 @@ impl DataNodeRuntime {
                 Err(error) => {
                     tracing::warn!(
                         %error,
-                        "storage manager could not pre-allocate the next data slab;                          the next append will roll inline"
+                        "storage manager could not pre-allocate the next data slab; the next append will roll inline"
                     );
                 }
             }
@@ -383,6 +833,7 @@ impl DataNodeRuntime {
         } else {
             skipped_stages.push("prepare_disabled".to_string());
         }
+        spans.close("prepare", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "prepare",
             options.enable_prepare,
@@ -409,45 +860,38 @@ impl DataNodeRuntime {
             (!options.enable_prepare).then(|| "prepare_disabled".to_string()),
         ));
 
+        // THE LOG BYTES ARE A TRIGGER OF THEIR OWN, and on a default deployment the only one.
+        // Until the undumped log reaches the byte gate nothing here needs to look at a dirty bucket.
+        // This stage used to run its dump, two plans and a reclaim on every round that found one
+        // dirty bucket, because `dirty_bucket_pressure` shipped at 1.
+        let wal_bytes_pressure = options.min_undumped_wal_bytes > 0
+            && pressure.wal_bytes >= options.min_undumped_wal_bytes;
         let dump_pressure = pressure.dirty_bucket_count >= options.dirty_bucket_pressure.max(1)
-            || pressure.undumped_wal_records >= options.min_undumped_wal_records.max(1);
+            || pressure.undumped_wal_records >= options.min_undumped_wal_records.max(1)
+            || wal_bytes_pressure;
         let cache_pressure = pressure.cache_memory_bytes
             >= options.cache_memory_bytes_pressure.max(1)
             || pressure.cache_disk_bytes >= options.cache_disk_bytes_pressure.max(1);
-        let stale_block_pressure = pressure.stale_block_slab_count
-            >= options.stale_block_slab_pressure.max(1)
-            || pressure.reclaim_candidate_count >= options.stale_block_slab_pressure.max(1)
-            || pressure.reclaimable_physical_bytes
-                >= options.reclaimable_physical_bytes_pressure.max(1);
+        self.inner
+            .stats
+            .lock()
+            .expect("runtime stats lock poisoned")
+            .storage_manager_retention_owners_configured =
+            options.retention_owner_input_count() as u64;
+        let stale_block_pressure =
+            super::compaction_stage::stale_block_pressure(&pressure, &options);
 
-        // A shard with no writer has no dump pressure, and for that reason alone this stage
-        // used to vanish from `executed_stages` after the first round and never come back --
-        // while the log still held every one of its records. The stage list is how an operator
-        // reads whether maintenance is alive, so a stage that stops because its trigger is the
-        // WRONG QUESTION is indistinguishable from maintenance that has died.
-        //
-        // Dump pressure asks "is there undumped work?". Reclaim asks "does the log hold records
-        // nothing needs?" -- and on an idle shard the answer to the first is always no and to the
-        // second is usually yes, which is exactly when reclaim matters most and exactly when it
-        // was not run. Nothing else in a shipped server reclaims on a timer, so an idle shard's
-        // log was permanent.
-        //
-        // The plan is the only thing that can answer the second question, so ask it -- but only
-        // when the cheap trigger has already declined, so a busy shard pays nothing. An idle
-        // shard is by definition not doing anything else with this round.
-        let wal_reclaim_pressure = dump_pressure
-            || (options.enable_wal_reclaim
-                && self
-                    .inner
-                    .engine
-                    .storage_wal_reclaim_plan(
-                        shard_id,
-                        options.follower_replay_cursors.clone(),
-                        options.raft_snapshot_refs.clone(),
-                    )
-                    .safe_to_reclaim);
-        if options.enable_wal_reclaim && wal_reclaim_pressure {
-            let response = self.apply_storage_lifecycle(StorageLifecycleRequest {
+        // This stage publishes dumps. Physical log retirement belongs to page collection.
+        let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
+        if options.enable_wal_reclaim && dump_pressure {
+            let dump_started = std::time::Instant::now();
+            // Publish relocated addresses before the dump captures their generations.
+            let moved_blocks = self.inner.engine.materialize_periodic_resident_blocks(
+                shard_id, options.max_dump_buckets_per_round,
+            );
+            wal_reclaim_round.moved_blocks = moved_blocks;
+            let response = self.apply_storage_lifecycle_with_report_details(StorageLifecycleRequest {
+                item_amplification_full_dump_ppm: 0,
                 shard_id,
                 selected_dump_buckets: Vec::new(),
                 max_dump_buckets_per_round: options.max_dump_buckets_per_round,
@@ -458,14 +902,14 @@ impl DataNodeRuntime {
                 prune_bucket_dump_manifests: false,
                 roll_forward_bucket_dump_installs: false,
                 follower_replay_cursors: options.follower_replay_cursors.clone(),
-                block_gc_shared_store_cursors: Vec::new(),
+                block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
                 block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
-                block_gc_checkpoint_floor_slab_id: None,
-                block_gc_raft_install_floor_slab_id: None,
+                block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+                block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
                 block_gc_delayed_destroy_grace_ms: 0,
                 invalidate_cache: false,
                 warm_cache: false,
-            });
+            }, detailed_report);
             if let Some(manifest) = response.report.dump_manifest.as_ref() {
                 clear_dirty_shard_buckets(
                     &self.inner.dirty,
@@ -480,78 +924,31 @@ impl DataNodeRuntime {
                     .expect("runtime stats lock poisoned");
                 stats.dump_runs += 1;
                 stats.storage_manager_reclaim_wal_runs += 1;
+                let dump_us = dump_started.elapsed().as_micros() as u64;
+                stats.storage_manager_dump_buckets = stats
+                    .storage_manager_dump_buckets
+                    .saturating_add(manifest.bucket_ids.len() as u64);
+                stats.storage_manager_dump_logical_bytes = stats
+                    .storage_manager_dump_logical_bytes
+                    .saturating_add(manifest.logical_bytes);
+                stats.storage_manager_dump_us_total =
+                    stats.storage_manager_dump_us_total.saturating_add(dump_us);
+                stats.storage_manager_dump_us_max = stats.storage_manager_dump_us_max.max(dump_us);
             }
+            wal_reclaim_round.dumped = response.report.dump_manifest.is_some();
             lifecycle_report = Some(response.report);
-            // Move the oldest pages that live only inside a WAL record into the block store,
-            // before anything tries to reclaim the log. `min_registered_sequence` pins retention
-            // to the LOWEST registration, so one resident page holds the floor down whatever the
-            // retention policy says. The dump this stage just took does NOT do it: measured on 48
-            // async writes, a flush left all 48 registered and so did a full eight-stage cycle,
-            // with the log floor still at sequence 1.
-            //
-            // Same bound and same order as the one-shot cycle in `engine::storage_manager_cycle`,
-            // which is the other implementation of these stages -- at most
-            // `max_dump_buckets_per_round` per pass, oldest first. This is the copy that runs on a
-            // timer, so it is the one that decides whether an IDLE shard ever becomes reclaimable.
-            let resident = self.inner.engine.wal_resident_block_count(shard_id);
-            if resident > 0 {
-                let moved = self.inner.engine.materialize_oldest_resident_blocks(
-                    shard_id,
-                    resident.saturating_sub(if options.max_dump_buckets_per_round == 0 {
-                        usize::MAX
-                    } else {
-                        options.max_dump_buckets_per_round
-                    }),
-                );
-                tracing::debug!(
-                    shard_id,
-                    moved,
-                    resident,
-                    "storage manager moved log-resident pages into the block store"
-                );
-            }
-            // Dumping and spilling make the log RECLAIMABLE. Neither frees a byte of it.
-            //
-            // This stage was named for a reclaim it never performed: `gc_before_sequence` is the
-            // only thing that truncates the log, and nothing above reaches it. Its production
-            // callers were the cycle endpoint, an explicit /gc request, and the embedded proxy's
-            // own reclaim thread -- so a server started as shipped, with this scheduler running,
-            // grew its log for ever unless something outside asked. Measured on an identical
-            // fixture: six rounds of this loop freed 0 of 1,512 records, six rounds of the
-            // on-demand cycle freed 1,511.
-            //
-            // Same plan and same call the cycle applies, and now with the same retention inputs
-            // too, so this is the cycle's reclaim running on the timer rather than a second
-            // policy. `apply_storage_wal_reclaim` declines unless the plan proves itself safe, so
-            // the floor is the plan's, not this stage's.
-            //
-            // This is the call whose answer is APPLIED -- `gc_before_sequence` below it is what
-            // unlinks segments -- so it is the one that must see the cursors. The probe further up
-            // only decides whether the stage runs.
-            let wal_reclaim_plan = self.inner.engine.storage_wal_reclaim_plan(
-                shard_id,
-                options.follower_replay_cursors.clone(),
-                options.raft_snapshot_refs.clone(),
-            );
-            let wal_reclaim = self.inner.engine.apply_storage_wal_reclaim(wal_reclaim_plan);
-            if wal_reclaim.applied {
-                tracing::debug!(
-                    shard_id,
-                    wal_records_removed = wal_reclaim.wal_records_removed,
-                    "storage manager reclaimed write-ahead log records"
-                );
-            }
             executed_stages.push("reclaim_wal".to_string());
         } else if !options.enable_wal_reclaim {
             skipped_stages.push("reclaim_wal_disabled".to_string());
         } else {
             skipped_stages.push("reclaim_wal_no_pressure".to_string());
         }
+        spans.close("reclaim_wal", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "reclaim_wal",
             options.enable_wal_reclaim,
-            wal_reclaim_pressure,
-            options.enable_wal_reclaim && wal_reclaim_pressure,
+            dump_pressure,
+            options.enable_wal_reclaim && dump_pressure,
             vec![
                 storage_manager_pressure_signal(
                     "dirty_slot_count",
@@ -573,20 +970,17 @@ impl DataNodeRuntime {
                     pressure.undumped_wal_records >= options.min_undumped_wal_records.max(1),
                     "undumped_wal_pressure",
                 ),
-                (
-                    wal_reclaim_pressure && !dump_pressure,
-                    "reclaimable_wal_pressure",
-                ),
             ]),
             storage_manager_skip_reason(
                 options.enable_wal_reclaim,
-                wal_reclaim_pressure,
+                dump_pressure,
                 "reclaim_wal",
             ),
         ));
 
         if options.enable_expire {
             expired_records_removed = self.sweep_expired_records_bounded(
+                shard_id,
                 options.max_expire_hot_buckets_per_round,
                 options.max_expire_cold_buckets_per_round,
             );
@@ -599,6 +993,7 @@ impl DataNodeRuntime {
         } else {
             skipped_stages.push("expire_disabled".to_string());
         }
+        spans.close("expire", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "expire",
             options.enable_expire,
@@ -618,17 +1013,17 @@ impl DataNodeRuntime {
         ));
 
         // Evict, when the operator has asked for it -- beside expire, and before the stages
-        // that rewrite pages.
+        // that rewrite blocks.
         //
         // Expire drops what has died of old age and evict drops what is merely cold; they are two
         // halves of relieving memory, and the design runs them together at this point in the
         // round. This stage ran LAST, after the metrics reap, which put it after every stage that
-        // rewrites pages: it decided what to drop from a state compaction had just churned, and
+        // rewrites blocks: it decided what to drop from a state compaction had just churned, and
         // the memory it frees arrived too late to spare those stages any work. It has no data
         // dependency on any of them -- it reads options and engine state only -- so the position
         // was incidental.
         //
-        // reclaim_memory above relieves memory by invalidating cached pages, which frees the cache
+        // reclaim_memory above relieves memory by invalidating cached blocks, which frees the cache
         // and leaves the index untouched. This is the stage that can actually free a bucket -- and
         // dump it first, so freeing does not strand the log.
         // Keep taking batches until the pressure is back under the threshold, the count budget
@@ -645,51 +1040,64 @@ impl DataNodeRuntime {
         // guard as stronger than it is, so the terms are named in `EvictionLoopTerms` and the
         // count is asserted rather than described.
         //
-        //   `more_budget`        -- bounds the work: the victim budget AND the round count.
-        //                           It has to be both. `taken` is `victims.len()`, which only
-        //                           grows when a batch RETURNS victims, so a batch that returns
-        //                           none leaves the victim half of this term exactly where it
-        //                           was -- at a budget of 100 it never goes false, however many
-        //                           rounds the loop takes. Live at every threshold.
-        //   `made_progress`      -- a batch that freed nothing (`cooldown`) or found no victims
-        //                           means the next will not do better; this is what stops the loop
-        //                           spinning on a shard whose memory eviction cannot reclaim.
-        //                           Live at every threshold.
-        //   `still_over`         -- `pressure_after >= threshold`. The goal. VACUOUS at threshold
-        //                           0: both are `u64`, so the comparison is a constant `true`.
-        //   `pressure_gate_open` -- set only on the path that did not take the early return at
-        //                           `storage_lifecycle_methods.rs`, whose test is
-        //                           `pressure_before < threshold`. Also VACUOUS at threshold 0,
-        //                           and for the same reason: no `u64` is below 0, so the early
-        //                           return is unreachable and the field is a constant `true`.
-        //
-        // Neither vacuous term is deleted, and on the SHIPPED path neither is vacuous any more.
-        // Both vacuity arguments above are about the threshold, and `stage_threshold` below is the
-        // bar the gate actually used: the shipped default pairs `enable_evict: true` with a 64 MiB
-        // `index_resident_limit_bytes`, the bound is the higher bar, so the number these terms are
-        // read against is 64 MiB rather than 0. They are vacuous only on the wide arm, which the
-        // shipped settings cannot reach; see `data_node.rs`. What is NOT supported is leaning on
-        // `still_over` to terminate the loop while the bar in force is 0, because at 0 it cannot
-        // terminate anything -- the guard below pins that, and
-        // `eviction_loop_live_stopping_conditions` is its denominator.
-        // WHICH GATE OPENS THE STAGE, and there is exactly one of them.
-        //
-        // `index_resident_limit_bytes` and `eviction_memory_pressure_threshold` bound the SAME
-        // quantity since the evict signal was narrowed: `bucket_index_resident_bytes` for this
-        // shard. So the higher bar wins, and `mode` on the report says which one it was. Blending
-        // them arithmetically would publish a bar no operator set.
-        //
-        // AND THE BOUND IS GATED ON ITSELF, NOT ON `enable_evict`. That is the point of it:
-        // `apply_index_resident_bound` is the narrow per-shard gate, and until this field existed
-        // it had no route from this loop at all -- its one non-test caller is inside
-        // `run_storage_manager_cycle`, which runs on an inbound `TaskRequest::StorageManager`,
-        // while this is the loop `start_storage_manager_scheduler_for_all_shards` starts. A safe
-        // trigger reachable only by also switching on the stage it was written to replace is not
-        // reachable.
+        // Both limits measure resident index bytes. Zero disables a limit; either configured
+        // limit can open the stage, and the enable flag controls both eviction routes.
+        let configured_limit = crate::engine::reports::configured_eviction_memory_limit(
+            options.eviction_memory_pressure_threshold, options.index_resident_limit_bytes,
+        );
         let index_bound_is_the_gate = options.index_resident_limit_bytes > 0
-            && options.index_resident_limit_bytes > options.eviction_memory_pressure_threshold;
-        let eviction = (index_bound_is_the_gate || options.enable_evict).then(|| {
-            let engine = &self.inner.engine;
+            && (options.eviction_memory_pressure_threshold == 0
+                || options.index_resident_limit_bytes < options.eviction_memory_pressure_threshold);
+        let cache_reclaim = options.enable_evict.then(|| {
+            self.inner.reclaim_cache_budget(
+                shard_id,
+                options.eviction_batch_limit.min(options.eviction_count_limit),
+            )
+        }).flatten();
+        let mut eviction = options.enable_evict.then(|| {
+            let engine = self.inner.storage_engine(shard_id);
+            let Some(stage_threshold) = configured_limit else {
+                let resident = engine.bucket_index_resident_bytes(shard_id);
+                return crate::engine::reports::StorageEvictionReport {
+                    shard_id,
+                    mode: "evict_cache".to_string(),
+                    pressure_before: resident,
+                    pressure_after: resident,
+                    bucket_index_bytes_before: resident,
+                    bucket_index_bytes_after: resident,
+                    batch_limit: options.eviction_batch_limit,
+                    dump_before_evict: options.eviction_dump_before_evict,
+                    skipped_reason: "no_memory_limit".to_string(),
+                    ..Default::default()
+                };
+            };
+            if options.eviction_count_limit == 0 || options.eviction_batch_limit == 0 {
+                let resident = engine.bucket_index_resident_bytes(shard_id);
+                let gate_open = resident > stage_threshold;
+                return crate::engine::reports::StorageEvictionReport {
+                    shard_id,
+                    mode: if index_bound_is_the_gate { "index_resident_bound" } else { "evict_cache" }.to_string(),
+                    pressure_before: resident,
+                    pressure_after: resident,
+                    bucket_index_bytes_before: resident,
+                    bucket_index_bytes_after: resident,
+                    memory_pressure_threshold: stage_threshold,
+                    pressure_gate_open: gate_open,
+                    batch_limit: options.eviction_batch_limit,
+                    dump_before_evict: options.eviction_dump_before_evict,
+                    cooldown: gate_open,
+                    skipped_reason: if gate_open && options.eviction_count_limit == 0 {
+                        "eviction_count_limit"
+                    } else if gate_open {
+                        "eviction_batch_limit"
+                    } else if index_bound_is_the_gate {
+                        "index_resident_below_bound"
+                    } else {
+                        "memory_pressure_below_threshold"
+                    }.to_string(),
+                    ..Default::default()
+                };
+            }
             // ONE batch function for both arms, so the repeat path cannot call a different gate
             // from the first one. It did not, and could not, when there was only one gate; with
             // two it is the obvious way to get a stage that opens on one and loops on the other.
@@ -722,19 +1130,30 @@ impl DataNodeRuntime {
             // The bar `still_over` is read against has to be the one the gate used, or the stage
             // keeps taking batches against a number nobody set. At the bound this term stops being
             // vacuous for the first time: a non-zero bar can actually be reached.
-            let stage_threshold = if index_bound_is_the_gate {
-                options.index_resident_limit_bytes
-            } else {
-                options.eviction_memory_pressure_threshold
+            let bounded_batch = |remaining_budget: usize| {
+                let limit = options.eviction_batch_limit.min(remaining_budget);
+                batch(limit)
             };
-            let first = batch(options.eviction_batch_limit);
+            let first = bounded_batch(options.eviction_count_limit);
             run_eviction_stage(
                 stage_threshold,
                 options.eviction_count_limit,
                 first,
-                |remaining_budget| batch(options.eviction_batch_limit.min(remaining_budget)),
+                bounded_batch,
             )
             .into_stage_report()
+        });
+        let cache_budget_signal = cache_reclaim.map(|(budget, bytes, reclaimed)| {
+            if let Some(report) = eviction.as_mut().filter(|_| reclaimed != 0) {
+                report.dropped_object_count = report.dropped_object_count.saturating_add(reclaimed);
+                report.skipped_reason.clear();
+            }
+            StorageManagerPressureSignal {
+                name: "cache_live_payload_bytes".to_string(),
+                observed: bytes,
+                threshold: budget.bytes,
+                over_threshold: bytes > budget.bytes,
+            }
         });
         if eviction.is_some() {
             executed_stages.push("evict".to_string());
@@ -746,56 +1165,38 @@ impl DataNodeRuntime {
         } else {
             skipped_stages.push("evict_disabled".to_string());
         }
+        spans.close("evict", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "evict",
-            // `enable_evict` is no longer the only thing that can enable this stage, so the
-            // decision reports whether the stage RAN rather than re-reading one of the two flags
-            // that could have started it.
             eviction.is_some(),
-            true,
+            eviction.as_ref().is_some_and(|report| report.pressure_gate_open)
+                || cache_budget_signal.as_ref().is_some_and(|signal| signal.over_threshold),
             eviction.is_some(),
-            // The observed value, against the threshold it is actually compared with.
-            //
-            // This used to pass `eviction_memory_pressure_threshold` as the OBSERVED number and 1
-            // as the threshold, so the signal said `observed = threshold, over_threshold = true`
-            // on every round regardless of the shard -- a reading that cannot distinguish a shard
-            // under pressure from an empty one, under a name ("cache_memory_bytes") that was not
-            // what it held either.
-            vec![
+            configured_limit.zip(eviction.as_ref()).map(|(limit, report)| vec![
                 storage_manager_pressure_signal(
                     "eviction_memory_pressure_bytes",
-                    pressure.eviction_memory_pressure_bytes,
-                    options.eviction_memory_pressure_threshold,
+                    report.pressure_before, limit,
                 ),
-                // Broken out because it is the term the evict stage can give back, and the one
-                // every other memory signal here omits.
                 storage_manager_pressure_signal(
                     "bucket_index_resident_bytes",
-                    pressure.bucket_index_resident_bytes,
-                    options.eviction_memory_pressure_threshold,
+                    report.bucket_index_bytes_before, limit,
                 ),
-                // THE BAR THE STAGE ACTUALLY USED, against the same observed quantity. With two
-                // settings on one number, a decision that published only one of them cannot be
-                // read: an operator seeing `observed=1,200 threshold=1` would conclude the stage
-                // fired when the bound had in fact refused it.
                 storage_manager_pressure_signal(
                     "index_resident_limit_bytes",
-                    pressure.bucket_index_resident_bytes,
-                    if index_bound_is_the_gate {
-                        options.index_resident_limit_bytes
-                    } else {
-                        options.eviction_memory_pressure_threshold
-                    },
+                    report.bucket_index_bytes_before, limit,
                 ),
-            ],
+            ]).unwrap_or_default().into_iter().chain(cache_budget_signal).collect(),
             vec![if index_bound_is_the_gate {
                 "index_resident_bound_set".to_string()
             } else {
                 "operator_enabled_eviction".to_string()
             }],
-            eviction
-                .is_none()
-                .then(|| "evict_disabled".to_string()),
+            if eviction.is_none() {
+                Some("evict_disabled".to_string())
+            } else {
+                eviction.as_ref().filter(|report| !report.skipped_reason.is_empty())
+                    .map(|report| report.skipped_reason.clone())
+            },
         ));
 
         // Expire and evict run BEFORE the cache invalidation below, not after it.
@@ -819,43 +1220,31 @@ impl DataNodeRuntime {
         // lowering the bound below the threshold lands on the wide arm, whose input this
         // invalidation would zero.
         if options.enable_memory_reclaim && cache_pressure {
-            let response = self.apply_storage_lifecycle(StorageLifecycleRequest {
-                shard_id,
-                selected_dump_buckets: Vec::new(),
-                // The cap, not 0. This stage dumps before it invalidates, and an unbounded dump
-                // here made the cap `reclaim_wal` respects meaningless: measured, one round with
-                // every stage on dumped 1,280 of 1,280 dirty buckets, while `reclaim_wal` alone
-                // dumped exactly 64. Bounding is safe -- invalidation drops CACHED pages, and the
-                // data is in the write-ahead log whether or not its bucket was dumped this round.
-                max_dump_buckets_per_round: options.max_dump_buckets_per_round,
-                min_undumped_wal_records: 0,
-                min_undumped_wal_bytes: 0,
-                purge_delayed_destroy: false,
-                purge_delayed_destroy_slab_ids: None,
-                prune_bucket_dump_manifests: false,
-                roll_forward_bucket_dump_installs: false,
-                follower_replay_cursors: options.follower_replay_cursors.clone(),
-                block_gc_shared_store_cursors: Vec::new(),
-                block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
-                block_gc_checkpoint_floor_slab_id: None,
-                block_gc_raft_install_floor_slab_id: None,
-                block_gc_delayed_destroy_grace_ms: 0,
-                invalidate_cache: true,
-                warm_cache: false,
-            });
+            // NO DUMP AND NO PLAN. This stage used to run a whole lifecycle request with
+            // `invalidate_cache: true`: a plan walking the shard, then up to
+            // `max_dump_buckets_per_round` bucket dumps, then the invalidation. The invalidation
+            // drops COPIES -- every cached block is also in the resident index or a slab, and every
+            // write is in the log whether or not its bucket was dumped -- so the dump bought
+            // nothing here and the plan only named what it would dump. Relieving memory by
+            // dumping is what the reclaim_wal stage's bound is for.
+            //
+            // The retain floors of the stages after this one read the last `lifecycle_report`'s
+            // dump manifest. This stage no longer replaces it, so they read an older manifest:
+            // a lower floor, which retains more and never less.
+            self.inner.engine.invalidate_shard_cache(shard_id);
             let mut stats = self
                 .inner
                 .stats
                 .lock()
                 .expect("runtime stats lock poisoned");
             stats.storage_manager_reclaim_memory_runs += 1;
-            lifecycle_report = Some(response.report);
             executed_stages.push("reclaim_memory".to_string());
         } else if !options.enable_memory_reclaim {
             skipped_stages.push("reclaim_memory_disabled".to_string());
         } else {
             skipped_stages.push("reclaim_memory_no_pressure".to_string());
         }
+        spans.close("reclaim_memory", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "reclaim_memory",
             options.enable_memory_reclaim,
@@ -891,11 +1280,41 @@ impl DataNodeRuntime {
         ));
 
 
-        if options.enable_block_gc && stale_block_pressure {
+        if options.enable_block_gc && scan_page_slabs && lifecycle_plan.reasons.iter()
+            .any(|reason| reason == "slot_dump_refresh_after_relocation")
+        {
+            // Publish relocated addresses before deciding which old segments can be retired.
+            let response = self.apply_storage_lifecycle_with_report_details(
+                StorageLifecycleRequest {
+                    shard_id,
+                    selected_dump_buckets: lifecycle_plan.selected_dump_buckets.clone(),
+                    prune_bucket_dump_manifests: true,
+                    roll_forward_bucket_dump_installs: true,
+                    follower_replay_cursors: options.follower_replay_cursors.clone(),
+                    block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
+                    block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
+                    block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+                    block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
+                    ..StorageLifecycleRequest::default()
+                }, detailed_report,
+            );
+            if !response.status.ok {
+                status = response.status.clone();
+            }
+            lifecycle_report = Some(response.report);
+            self.inner.quiet_wal_reclaim.lock().expect("quiet wal reclaim lock poisoned")
+                .remove(&shard_id);
+        }
+        let page_log_reclaim = if options.enable_block_gc {
+            self.reclaim_page_log(shard_id, &options, &pressure)
+        } else {
+            None
+        };
+        if options.enable_block_gc && scan_page_slabs && stale_block_pressure {
             // The floor is a MIN over the stale slabs, so a stale slab that can never be deleted
             // freezes it -- and one always can be. `run_gc_inner` treats every slab named by a
             // bucket dump manifest as live, so the moment a dump exists, the slab it names is
-            // stale (its pages have moved) and retained (the manifest needs it). `min` then sits
+            // stale (its blocks have moved) and retained (the manifest needs it). `min` then sits
             // on that slab for ever, the floor never advances, and every slab compaction rolls
             // afterwards is above it and permanently out of reach.
             //
@@ -915,11 +1334,43 @@ impl DataNodeRuntime {
                 .into_iter()
                 .flat_map(|manifest| manifest.block_slab_ids.into_iter())
                 .collect::<std::collections::BTreeSet<_>>();
+            // THE HIGHEST COLLECTABLE STALE SLAB, NOT THE LOWEST, and this is what lets a
+            // per-round budget mean anything here.
+            //
+            // The predicate downstream is `block_slab_id < retain_from_block_slab_id`
+            // (`block_store_gc.rs`), so a floor of `min + 1` admits EXACTLY ONE slab -- the
+            // lowest -- however many are collectable. Every per-round bound on this stage was
+            // therefore unreachable on this path at every setting: the candidate set could not
+            // exceed one, so `max_destroy_slabs` (500 shipped), the physical-byte ceiling and the
+            // garbage floor had nothing to bound, and `skipped_by_budget_count` could not be
+            // anything but 0.
+            //
+            // MEASURED in `the_block_gc_budget_reaches_the_periodic_loop`: against 6 collectable
+            // slabs, a round bounded at one slab removed 1 and a round with NO bound also removed
+            // 1. A bound that cannot be told from its own absence is not a bound.
+            //
+            // The storage-manager cycle has always taken `max` over its candidates
+            // (`storage_manager_cycle.rs`), so this is the two pipelines agreeing rather than a
+            // new policy.
+            //
+            // WHY `min` WAS HERE, AND WHY `max` DOES NOT BRING THAT BACK. `min` was chosen so one
+            // immovable slab could not freeze the floor: a stale slab named by a durable
+            // bucket-dump manifest is retained for ever, and a `max` over a set containing it
+            // would sit on it. The `filter` above already removes the manifest-pinned slabs from
+            // the set being reduced, so they cannot dictate the ceiling whichever reduction is
+            // used -- the filter is what answers that objection, not the choice of `min`.
+            //
+            // AND RAISING THE FLOOR ONLY WIDENS WHAT IS OFFERED, never what is destroyed.
+            // `gc_slabs_before_with_live_refs_selected` re-checks `!is_current`, `!is_live` and
+            // the published live-bytes tally immediately before each irreversible step, and
+            // `run_gc_inner` puts every slab a retained manifest names into the live set. So a
+            // live, current or manifest-pinned slab below the new floor is refused exactly as it
+            // was before.
             let retain_block_slabs_from_id = lifecycle_plan
                 .stale_block_slab_ids
                 .iter()
                 .filter(|slab_id| !manifest_pinned_block_slab_ids.contains(slab_id))
-                .min()
+                .max()
                 .map(|slab_id| slab_id.saturating_add(1))
                 // Every stale slab is manifest-pinned: nothing to collect this round, and the
                 // floor must not fall back to 0 -- that would read as "retain nothing".
@@ -927,32 +1378,49 @@ impl DataNodeRuntime {
                     lifecycle_plan
                         .stale_block_slab_ids
                         .iter()
-                        .min()
+                        .max()
                         .map(|slab_id| slab_id.saturating_add(1))
                 });
             let response = run_gc_inner(
                 &self.inner,
                 GcRequest {
                     shard_id,
-                    retain_wal_from_sequence: lifecycle_report
-                        .as_ref()
-                        .and_then(|report| report.dump_manifest.as_ref())
-                        .map(|manifest| manifest.wal_sequence),
-                    retain_index_log_from_sequence: lifecycle_report
-                        .as_ref()
-                        .and_then(|report| report.dump_manifest.as_ref())
-                        .map(|manifest| manifest.index_log_sequence),
+                    // Log retirement was handled above with the caller's retention inputs.
+                    retain_wal_from_sequence: None,
+                    retain_index_log_from_sequence: None,
                     retain_block_slabs_from_id,
                     // Quarantine rather than unlink, as the cycle has always done. This stage
                     // deleted a slab outright, so if the retain floor above was ever computed too
-                    // generously there was nothing left to recover from. The prepare stage passes
-                    // `purge_delayed_destroy` whenever page GC is on, so quarantined slabs are
-                    // still collected -- an hour later, not never.
+                    // generously there was nothing left to recover from. This stage also purges
+                    // what it sets aside, after the grace period.
                     block_gc_delayed_destroy: true,
-                    // This stage ran every round page pressure held, and each run emptied the
+                    // This stage ran every round block pressure held, and each run emptied the
                     // shard's cache outright -- memory, pmem and disk tiers alike -- however few
                     // slabs it went on to reclaim. Invalidate what was reclaimed instead.
                     block_gc_invalidate_removed_slabs_only: true,
+                    block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
+                    block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
+                    block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+                    block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
+                    // THE THREE BOUNDS THIS STAGE RAN WITHOUT. They existed on the cycle request
+                    // and reached `BlockStoreGcPolicy` from there; this request had no field for
+                    // them, so the stage called the policy-free reclaim entries and destroyed
+                    // every eligible slab on every round, at every setting an operator could
+                    // choose. `the_block_gc_budget_reaches_the_periodic_loop` measures a round
+                    // bounded at one slab taking one of several collectable ones.
+                    block_gc_max_destroy_slabs_per_round: options
+                        .block_gc_max_destroy_slabs_per_round,
+                    block_gc_max_destroy_physical_bytes_per_round: options
+                        .block_gc_max_destroy_physical_bytes_per_round,
+                    block_gc_min_slab_garbage_basis_points: options
+                        .block_gc_min_slab_garbage_basis_points,
+                    block_gc_max_scan_slabs_per_round: options
+                        .block_gc_scan_window
+                        .map_or(0, |window| window.max_slabs),
+                    block_gc_scan_after_slab_id: options
+                        .block_gc_scan_window
+                        .and_then(|window| window.after_block_slab_id),
+                    include_lifecycle_plan: false,
                 },
             );
             if !response.status.ok {
@@ -970,12 +1438,78 @@ impl DataNodeRuntime {
         } else {
             skipped_stages.push("reclaim_page_no_pressure".to_string());
         }
+        // THE PURGE BELONGS TO THIS STAGE, and to no other: it destroys slabs this stage set aside.
+        //
+        // A QUARANTINED SLAB IS WORK ONLY WHEN IT CAN BE ACTED ON. The plan lists every slab in
+        // quarantine, but the purge destroys none before the grace has passed and restores one only
+        // when the live set names it; a store that has already checked the quarantine against the
+        // live set, with nothing old enough, is asked nothing the purge would answer differently, so
+        // the call (and the walk behind it) is skipped. Under steady overwrite load a quarantine is
+        // never empty, so reading "any slab" as work would walk the shard every round. A retention
+        // owner can name a quarantined slab with no new arrival, so with one configured the purge
+        // always runs, and when a slab CAN mature the restore check still reads the walked live set.
+        if options.enable_block_gc {
+            let quarantine_waits = options.block_gc_shared_store_cursors.is_empty()
+                && !self.inner.engine.has_registered_replay_readers(shard_id)
+                && options.raft_snapshot_refs.is_empty()
+                && options.block_gc_checkpoint_floor_slab_id.is_none()
+                && options.block_gc_raft_install_floor_slab_id.is_none()
+                && self.inner.engine.quarantine_waits_for_age(
+                    crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
+                );
+            if !quarantine_waits {
+                let purge_started = std::time::Instant::now();
+                let purge = self
+                    .inner
+                    .engine
+                    .purge_storage_delayed_destroy(&StorageLifecycleRequest {
+                        shard_id,
+                        purge_delayed_destroy: true,
+                        follower_replay_cursors: options.follower_replay_cursors.clone(),
+                        block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
+                        block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
+                        block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+                        block_gc_raft_install_floor_slab_id: options
+                            .block_gc_raft_install_floor_slab_id,
+                        block_gc_delayed_destroy_grace_ms:
+                            crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
+                        ..StorageLifecycleRequest::default()
+                    });
+                super::task_execution::record_gc_phase(&self.inner, "purge", purge_started);
+                block_purge_report = Some(purge);
+            }
+        }
+        let purged_or_restored = block_purge_report.as_ref().is_some_and(|purge| purge.processed_block_slabs > 0);
+        let retired_wal = page_log_reclaim.as_ref().is_some_and(|reclaim| {
+            reclaim.wal_records_removed > 0 || reclaim.wal_segments_dropped > 0
+        });
+        // Keep check and deferral evidence in the phase reports. An empty
+        // cleanup check is not a completed collection round.
+        if (purged_or_restored || retired_wal)
+            && !executed_stages.iter().any(|stage| stage == "reclaim_page")
+        {
+            executed_stages.push("reclaim_page".to_string());
+            skipped_stages.retain(|stage| stage != "reclaim_page_no_pressure");
+            self.inner.stats.lock().expect("runtime stats lock poisoned")
+                .storage_manager_reclaim_block_runs += 1;
+        }
+        let block_gc_work = (scan_page_slabs && stale_block_pressure) || block_purge_report.is_some()
+            || page_log_reclaim.is_some();
+        spans.close("reclaim_page", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "reclaim_page",
             options.enable_block_gc,
-            stale_block_pressure,
-            options.enable_block_gc && stale_block_pressure,
+            block_gc_work,
+            options.enable_block_gc && block_gc_work,
             vec![
+                storage_manager_pressure_signal(
+                    "published_log_check", u64::from(page_log_reclaim.is_some()), 1,
+                ),
+                storage_manager_pressure_signal(
+                    "quarantine_check_due",
+                    u64::from(block_purge_report.is_some()),
+                    1,
+                ),
                 storage_manager_pressure_signal(
                     "stale_page_segment_count",
                     pressure.stale_block_slab_count as u64,
@@ -993,6 +1527,8 @@ impl DataNodeRuntime {
                 ),
             ],
             storage_manager_trigger_reasons(&[
+                (page_log_reclaim.is_some(), "published_log_check"),
+                (block_purge_report.is_some(), "quarantine_check_due"),
                 (
                     pressure.stale_block_slab_count >= options.stale_block_slab_pressure.max(1),
                     "stale_page_segment_pressure",
@@ -1009,7 +1545,7 @@ impl DataNodeRuntime {
             ]),
             storage_manager_skip_reason(
                 options.enable_block_gc,
-                stale_block_pressure,
+                block_gc_work,
                 "reclaim_page",
             ),
         ));
@@ -1017,8 +1553,123 @@ impl DataNodeRuntime {
         let index_gc_pressure = lifecycle_plan.reasons.iter().any(|reason| {
             reason == "slot_dump_manifest_prune" || reason == "slot_dump_install_roll_forward_check"
         });
-        if options.enable_index_gc {
+        // The first round obtains authority through the normal lifecycle and
+        // GC gates. An admitted continuation can finish that immutable cut
+        // before another lifecycle dump. Give install and prune their normal
+        // stage when either has work.
+        let resumed_index_prefix = if options.enable_index_gc && !index_gc_pressure {
+            match self.inner.engine.resume_periodic_index_prefix(
+                shard_id,
+                options.index_gc_max_entries_per_round,
+                &options.follower_replay_cursors,
+                &options.raft_snapshot_refs,
+            ) {
+                Ok(None) => false,
+                Ok(Some(step)) => {
+                    if let crate::index_log::CatalogPrefixStep::Removed(report) = step {
+                        tracing::debug!(
+                            shard_id,
+                            index_log_records_removed = report.records_removed,
+                            index_log_bytes_removed = report.dropped_segment_bytes,
+                            "storage manager resumed a covered index prefix"
+                        );
+                    }
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(shard_id, %error, "periodic Index prefix failed");
+                    // Unlink may have happened before a failed barrier.
+                    true
+                }
+            }
+        } else {
+            false
+        };
+        // THE CHEAP QUESTIONS FIRST, answered from what this round already holds.
+        //
+        // This stage dumps the dirty set, prunes manifests, rolls installs forward, purges delayed
+        // destroys, and then asks whether the index log is large enough to collect -- and it asked
+        // that LAST, after two plans that each walk every live block. On a shard where none of those
+        // has any work, every round paid O(keys) to establish that nothing needed doing.
+        //
+        // The shard has no work for this stage exactly when: nothing is dirty and nothing is
+        // undumped (so the dump takes nothing), no manifest-prune or install-roll-forward reason
+        // stands (so the prune does nothing), no slab is waiting to be destroyed, and the index log
+        // is shorter than the byte floor the collector declines below (so the collector declines).
+        // The floor is read from the same default the collector itself uses, so the two cannot drift.
+        //
+        // Counted as a run of the stage, like the WAL stage's answer from memory: the stage list is
+        // how an operator reads whether maintenance is alive.
+        //
+        // The plan this reads was taken at the top of the round. An earlier stage that retires a slab
+        // in this same round is therefore seen one round later, which is a delay of one period and
+        // not a missed purge: the next round's plan lists it.
+        let index_log_floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+        //
+        // NO DUMP TO MAKE has two forms: nothing dirty and nothing undumped, or a dirty shard that
+        // the byte gate holds back. The second is the busy shard under the gate, which used to pay
+        // three whole-shard plan builds a round to learn that the gate would decline. The decision
+        // is the one the plan itself makes (`dump_gate_delays`), read off the round's own counters.
+        // A log below the floor also rules out the forced dump, which needs at least the floor.
+        let index_dump_held_back = crate::engine::dump_gate_delays(
+            options.min_undumped_wal_records,
+            options.min_undumped_wal_bytes,
+            pressure.undumped_wal_records,
+            pressure.wal_bytes,
+        );
+        let index_gc_idle_apart_from_quarantine = !resumed_index_prefix && options.enable_index_gc
+            && index_log_floor != 0
+            && ((pressure.dirty_bucket_count == 0 && pressure.undumped_wal_records == 0)
+                || index_dump_held_back)
+            && !index_gc_pressure
+            && self
+                .inner
+                .engine
+                .index_log_store()
+                .log_len_bytes(shard_id)
+                < index_log_floor;
+        // The quarantine is the block stage's: this stage no longer purges, so a waiting slab is not its work.
+        let index_gc_has_no_work = index_gc_idle_apart_from_quarantine;
+        if resumed_index_prefix || index_gc_has_no_work {
+            self.inner
+                .stats
+                .lock()
+                .expect("runtime stats lock poisoned")
+                .storage_manager_index_gc_runs += 1;
+            executed_stages.push("reclaim_index".to_string());
+        } else if options.enable_index_gc {
+            // THE DUMP IS GATED LIKE THE WAL STAGE'S, NOT FORCED EVERY ROUND.
+            //
+            // A manifest embeds the whole shard index, so every dump this stage forced cost
+            // O(shard) bytes however few buckets were dirty: measured per-SET bytes written
+            // grew with run length (one dump per round, each larger than the last) while the
+            // per-op families stayed flat. So the shipped byte gate decides here, as it does
+            // in the WAL stage, and a dump is forced only when the index log itself has
+            // outgrown the floor the collector declines below, which is the one case where
+            // waiting would let that log grow without bound (its truncation rides on the
+            // dump frontier). Replay bound: the index log can reach max(1 MiB, last image)
+            // before a forced dump.
+            //
+            // The floor scales with the last image. A dump costs about one image of bytes, so
+            // forcing one per fixed 1 MiB of index log made bytes written per SET grow with the
+            // key count again. Waiting until the log is as long as the image keeps the dump to
+            // at most one byte written per index-log byte, which is flat per operation.
+            let last_image_bytes = self
+                .inner
+                .engine
+                .latest_bucket_dump_image_bytes(shard_id);
+            let index_log_over_floor = index_log_forces_dump(
+                self.inner.engine.index_log_store().log_len_bytes(shard_id),
+                index_log_floor,
+                last_image_bytes,
+            );
+            let (dump_min_records, dump_min_bytes) = if index_log_over_floor {
+                (0, 0)
+            } else {
+                (options.min_undumped_wal_records, options.min_undumped_wal_bytes)
+            };
             let index_gc_request = StorageLifecycleRequest {
+                item_amplification_full_dump_ppm: 0,
                 shard_id,
                 selected_dump_buckets: Vec::new(),
                 // UNBOUNDED, and load-bearing -- do not cap this.
@@ -1037,9 +1688,9 @@ impl DataNodeRuntime {
                 // floor, so the cap is now reachable and its effect is measurable rather than
                 // assumed. Defaults to 0, which is exactly the behaviour above.
                 max_dump_buckets_per_round: options.index_gc_max_dump_buckets_per_round,
-                min_undumped_wal_records: 0,
-                min_undumped_wal_bytes: 0,
-                purge_delayed_destroy: true,
+                min_undumped_wal_records: dump_min_records,
+                min_undumped_wal_bytes: dump_min_bytes,
+                purge_delayed_destroy: false,
                 purge_delayed_destroy_slab_ids: None,
                 prune_bucket_dump_manifests: true,
                 roll_forward_bucket_dump_installs: true,
@@ -1053,15 +1704,22 @@ impl DataNodeRuntime {
                 // dump -- loses the thing it would have restored from, and unlike a reclaimed log
                 // record nothing regenerates it.
                 follower_replay_cursors: options.follower_replay_cursors.clone(),
-                block_gc_shared_store_cursors: Vec::new(),
+                block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
                 block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
-                block_gc_checkpoint_floor_slab_id: None,
-                block_gc_raft_install_floor_slab_id: None,
-                block_gc_delayed_destroy_grace_ms: 0,
+                block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+                block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
+                // A DAY, NOT THE STORE'S ONE-HOUR FLOOR. This was 0, which the purge raises to
+                // `DELAYED_DESTROY_MIN_AGE_MS` (one hour), so a quarantined slab was destroyed an
+                // hour after it was set aside. The cycle request already defaulted to this
+                // constant; only the periodic loop, the path a server actually runs, did not.
+                block_gc_delayed_destroy_grace_ms:
+                    crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
                 invalidate_cache: false,
                 warm_cache: false,
             };
-            let response = self.apply_storage_lifecycle(index_gc_request.clone());
+            let response = self.apply_storage_lifecycle_with_report_details(
+                index_gc_request.clone(), detailed_report,
+            );
             // Pruning manifests and rolling forward installs make the index log RECLAIMABLE.
             // Neither frees a byte of it: `storage_index_gc_report` is what truncates, and until
             // now nothing on this loop reached it -- so a server started as shipped grew its index
@@ -1086,7 +1744,19 @@ impl DataNodeRuntime {
                     "storage manager reclaimed index-log records"
                 );
             }
-            lifecycle_report = Some(response.report);
+            // A round's report names the manifest the round wrote, whichever stage wrote it: this
+            // stage no longer dumps below its gate, so its own report would otherwise erase the
+            // manifest the WAL stage just produced.
+            let mut stage_report = response.report;
+            if stage_report.dump_manifest.is_none() {
+                if let Some(earlier) = lifecycle_report
+                    .as_mut()
+                    .and_then(|earlier| earlier.dump_manifest.take())
+                {
+                    stage_report.dump_manifest = Some(earlier);
+                }
+            }
+            lifecycle_report = Some(stage_report);
             self.inner
                 .stats
                 .lock()
@@ -1096,6 +1766,7 @@ impl DataNodeRuntime {
         } else {
             skipped_stages.push("reclaim_index_disabled".to_string());
         }
+        spans.close("reclaim_index", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "reclaim_index",
             options.enable_index_gc,
@@ -1138,7 +1809,7 @@ impl DataNodeRuntime {
         ));
 
         // Reclaim the index log BEFORE rewriting blocks, not after, so the stages run in the
-        // order the design intends: reclaim memory, reclaim pages, reclaim the index, compact.
+        // order the design intends: reclaim memory, reclaim blocks, reclaim the index, compact.
         //
         // This is an ALIGNMENT, not a throughput fix, and the probe beside it is what settles
         // that. `what_the_stage_order_buys` runs the same eight-round overwrite fixture under
@@ -1158,7 +1829,7 @@ impl DataNodeRuntime {
         // `stale_block_pressure` counts reclaim candidates, and a candidate is any slab carrying
         // dead space. That lumps together the slab compaction must empty and the slab compaction
         // has ALREADY emptied -- and the second is its own residue: a round relocates a slab's
-        // live pages onto a fresh one, and the vacated slab stays a candidate until the collector
+        // live blocks onto a fresh one, and the vacated slab stays a candidate until the collector
         // destroys it, which is the pressure that runs the next round. Measured on an idle
         // 8,000-record shard: `compact_pages` executed in all twelve rounds with nobody writing,
         // the whole live set rewritten every four rounds, and the index log growing 63 bytes a
@@ -1166,9 +1837,9 @@ impl DataNodeRuntime {
         // those rounds persists a fresh index record. With compaction off over the identical
         // fixture the index log grew by zero, which is what attributes it.
         //
-        // The question below is answered PER OBJECT: does any object still hold a page on a slab
+        // The question below is answered PER OBJECT: does any object still hold a block on a slab
         // someone wants emptied? A slab holding nothing but dead space answers no -- no object has
-        // a page there, nothing can be relocated off it, and destroying it is `reclaim_page`'s
+        // a block there, nothing can be relocated off it, and destroying it is `reclaim_page`'s
         // job, not this stage's. That is the distinction three shard-wide predicates could not
         // make, which is why they were each refused by the suite (#1550, #1553): they asked about
         // the shard's staleness, and the shard is stale either way.
@@ -1183,11 +1854,11 @@ impl DataNodeRuntime {
         // the count is what makes this round worth starting, the set is what the round is then
         // allowed to touch. They were not always the same answer. The gate has asked the
         // per-object question since the self-retrigger fix, but the round it issued relocated
-        // every live page in the shard -- so one overwritten record anywhere cost a rewrite of
+        // every live block in the shard -- so one overwritten record anywhere cost a rewrite of
         // the WHOLE live set, over as many rounds of shard write lock as the ref budget needed,
-        // to recover that one page.
+        // to recover that one block.
         //
-        // Relocating a page off a slab that carries no dead space recovers nothing.
+        // Relocating a block off a slab that carries no dead space recovers nothing.
         // `compact_block_addresses` copies its bytes verbatim, so it lands byte for byte what
         // it was, on a slab that is now the one carrying the dead space -- same live bytes, one
         // more emptied slab for the collector, one more share of an index record.
@@ -1221,15 +1892,24 @@ impl DataNodeRuntime {
             && stale_block_pressure
             && compaction_has_work
         {
-            let response = run_compaction_inner_draining(
-                &self.inner,
-                CompactionRequest { shard_id },
-                Some(compaction_drain_block_slab_ids),
-            );
-            if !response.status.ok {
-                status = response.status.clone();
+            if detailed_report {
+                let response = run_compaction_inner_draining(
+                    &self.inner,
+                    CompactionRequest { shard_id },
+                    Some(compaction_drain_block_slab_ids),
+                );
+                if !response.status.ok {
+                    status = response.status.clone();
+                }
+                compaction_report = Some(response);
+            } else {
+                let compaction_status = task_execution::run_compaction_background_draining(
+                    &self.inner, shard_id, compaction_drain_block_slab_ids,
+                );
+                if !compaction_status.ok {
+                    status = compaction_status;
+                }
             }
-            compaction_report = Some(response);
             self.inner
                 .stats
                 .lock()
@@ -1245,6 +1925,7 @@ impl DataNodeRuntime {
         } else {
             skipped_stages.push("compact_pages_nothing_to_relocate".to_string());
         }
+        spans.close("compact_pages", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "compact_pages",
             options.enable_block_compaction && leadership_permits_compaction,
@@ -1319,6 +2000,32 @@ impl DataNodeRuntime {
         // a reset: `durability_metrics` documents its counters as process-wide and monotonic,
         // and tests reset them to isolate a measurement window -- a background cycle clearing
         // them would pull the floor out from under anyone diffing two points in time.
+        // The per-bucket gauges are a BOUNDED, resumable slice: the cursor says where the last round
+        // stopped, so the cost of a round is the buckets it reads and not the size of the shard.
+        let bucket_sweep = (options.enable_metrics_reap
+            && options.reap_metrics_max_buckets_per_round > 0)
+            .then(|| {
+                let after = self
+                    .inner
+                    .reap_cursors
+                    .lock()
+                    .expect("reap cursor lock poisoned")
+                    .get(&shard_id)
+                    .copied()
+                    .flatten();
+                let sweep = self.inner.engine.bucket_gauge_sweep(
+                    shard_id,
+                    after,
+                    options.reap_metrics_max_buckets_per_round,
+                );
+                self.inner
+                    .reap_cursors
+                    .lock()
+                    .expect("reap cursor lock poisoned")
+                    .insert(shard_id, sweep.next_after);
+                sweep
+            })
+            .unwrap_or_default();
         let metrics_reap = options.enable_metrics_reap.then(|| {
             let durability_barriers: std::collections::BTreeMap<String, u64> =
                 crate::durability_metrics::snapshot()
@@ -1328,7 +2035,22 @@ impl DataNodeRuntime {
             StorageMetricsReapReport {
                 durability_barriers_total: durability_barriers.values().copied().sum(),
                 durability_barriers,
-                wal: self.inner.engine.write_ahead_log_store().stats(shard_id),
+                // From the cache the append path keeps. `stats` answers the last sequence by
+                // scanning the active piece, and the loop reaps every round.
+                wal: self
+                    .inner
+                    .engine
+                    .write_ahead_log_store()
+                    .stats_without_rescan(shard_id),
+                undumped_wal_records: pressure.undumped_wal_records,
+                wal_bytes: pressure.wal_bytes,
+                index_log_bytes: pressure.index_log_bytes,
+                cache_memory_bytes: pressure.cache_memory_bytes,
+                bucket_index_resident_bytes: pressure.bucket_index_resident_bytes,
+                cache_memory_pressure_threshold_bytes: options.cache_memory_bytes_pressure,
+                bucket_gauges: bucket_sweep.gauges,
+                bucket_sweep_next_after: bucket_sweep.next_after,
+                buckets_total: bucket_sweep.buckets_total,
             }
         });
         if metrics_reap.is_some() {
@@ -1336,6 +2058,7 @@ impl DataNodeRuntime {
         } else {
             skipped_stages.push("reap_metrics_disabled".to_string());
         }
+        spans.close("reap_metrics", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "reap_metrics",
             options.enable_metrics_reap,
@@ -1358,7 +2081,25 @@ impl DataNodeRuntime {
         ));
 
 
+        if lifecycle_report.as_ref()
+            .and_then(|report| report.manifest_prune_report.as_ref())
+            .is_some_and(|report| !report.removed_manifest_ids.is_empty())
         {
+            self.inner.quiet_wal_reclaim.lock().expect("quiet wal reclaim lock poisoned")
+                .remove(&shard_id);
+        }
+        // Later index work may replace its lifecycle report. Attach physical purge work last.
+        let cleanup_progress = if block_purge_report.as_ref().is_some_and(|purge| purge.budget_exhausted) {
+            StageProgress::More
+        } else if purged_or_restored || retired_wal {
+            StageProgress::Done
+        } else {
+            StageProgress::Idle
+        };
+        if let Some(purge) = block_purge_report {
+            record_purge_work(&mut lifecycle_report, &lifecycle_plan, purge, detailed_report);
+        }
+        let completed_round = {
             // Recorded beside the round counter, so every caller gets it: the per-shard
             // scheduler, the all-shards scheduler, and the cycle endpoint.
             let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
@@ -1375,9 +2116,37 @@ impl DataNodeRuntime {
             stats.storage_manager_runs += 1;
             stats.storage_manager_loops += 1;
             stats.storage_manager_last_shard_id = Some(shard_id);
-        }
+            // What this round declined to do and whether it failed, kept on the runtime: the
+            // all-shards scheduler throws the report away, and before this the only trace of a
+            // failed or skipped stage on a shipped server was a log line.
+            stats.storage_manager_stage_skips += skipped_stages.len() as u64;
+            if !status.ok {
+                stats.storage_manager_failed_rounds += 1;
+            }
+            let round_us = spans.started.elapsed().as_micros() as u64;
+            stats.storage_manager_round_us_total =
+                stats.storage_manager_round_us_total.saturating_add(round_us);
+            stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(round_us);
+            for row in spans.rows.iter().filter(|row| row.executed) {
+                let timing = stats
+                    .storage_manager_stage_timing
+                    .entry(row.stage.clone())
+                    .or_default();
+                timing.rounds_executed += 1;
+                timing.total_us = timing.total_us.saturating_add(row.duration_us);
+                timing.max_us = timing.max_us.max(row.duration_us);
+            }
+            stats.storage_manager_loops.saturating_sub(1)
+        };
+        spans.io.emit(completed_round, shard_id, &spans.rows);
 
-        StorageManagerLoopReport {
+        // Compact execution reports above carry the dump manifest needed by index-GC fences.
+        // Never expose their uncollected diagnostic fields as a complete lifecycle report.
+        if !detailed_report {
+            lifecycle_report = None;
+        }
+        let duration_us = spans.started.elapsed().as_micros() as u64;
+        (StorageManagerLoopReport {
             shard_id,
             pressure,
             executed_stages,
@@ -1391,7 +2160,11 @@ impl DataNodeRuntime {
             gc_report,
             eviction,
             status,
-        }
+            stage_spans: spans.rows,
+            duration_us,
+            wal_reclaim_round,
+            page_log_reclaim,
+        }, cleanup_progress)
     }
 
     /// Run a maintenance cycle for EVERY loaded shard, forever, on an interval.
@@ -1424,13 +2197,151 @@ impl DataNodeRuntime {
                     if scheduler_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    runtime.run_storage_manager_once(shard_id, options.clone());
+                    let started = std::time::Instant::now();
+                    runtime.run_storage_manager_once_with_report_details(shard_id, options.clone(), false);
+                    runtime.note_round_overrun(started.elapsed(), sleep_interval);
                 }
             }
         });
         StorageLifecycleScheduler {
             stop,
             handle: Some(handle),
+        }
+    }
+
+    /// The loop as short ticks. Every `tick` it does the cheap work for each loaded shard, and at
+    /// most one heavy stage per shard per tick, each heavy stage falling due once per `period`
+    /// and the five spread across the period (see `round_budget`). Where
+    /// `start_storage_manager_scheduler_for_all_shards` runs every stage to completion in one
+    /// round every interval, a request here can wait behind at most ONE stage, not all of them.
+    pub fn start_storage_manager_tick_scheduler_for_all_shards(
+        &self,
+        tick: Duration,
+        period: Duration,
+        options: StorageManagerOptions,
+    ) -> StorageLifecycleScheduler {
+        let runtime = self.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let scheduler_stop = Arc::clone(&stop);
+        let tick = tick.max(Duration::from_millis(1));
+        let handle = thread::spawn(move || {
+            let mut states: std::collections::HashMap<ShardId, ShardRoundState> =
+                std::collections::HashMap::new();
+            while !scheduler_stop.load(Ordering::Relaxed) {
+                let started = std::time::Instant::now();
+                let shard_ids = runtime.inner.engine.loaded_shard_ids();
+                states.retain(|shard_id, _| shard_ids.contains(shard_id));
+                for shard_id in shard_ids {
+                    if scheduler_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let state = states
+                        .entry(shard_id)
+                        .or_insert_with(|| ShardRoundState::new(started, period));
+                    runtime.run_storage_manager_tick(shard_id, &options, state, period);
+                }
+                // The next tick is one `tick` after this one STARTED, not after it ended, so a
+                // tick that did a stage does not push the cheap work of every other shard back.
+                if let Some(rest) = tick.checked_sub(started.elapsed()) {
+                    thread::sleep(rest);
+                }
+            }
+        });
+        StorageLifecycleScheduler {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    /// One tick for one shard: the cheap work, then the heavy slot that is due, if any. Returns
+    /// the slot's round report when one ran.
+    ///
+    /// A shard still replaying its log gets nothing. The cheap work builds no plan: it is the
+    /// slab pre-allocation, which is a lock and a comparison, and one bounded expiry sweep of this
+    /// shard.
+    pub(crate) fn run_storage_manager_tick(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        state: &mut ShardRoundState,
+        period: Duration,
+    ) -> Option<(HeavySlot, StorageManagerLoopReport)> {
+        if self.inner.engine.shard_is_recovering(shard_id) {
+            return None;
+        }
+        if options.enable_prepare {
+            if let Err(error) = self.inner.engine.block_store().prepare_next_slab_for_shard(
+                shard_id,
+                crate::storage_config::effective_block_slab_target_bytes(),
+            ) {
+                tracing::warn!(
+                    %error,
+                    "storage manager could not pre-allocate the next data slab; \
+                     the next append will roll inline"
+                );
+            }
+            self.inner
+                .stats
+                .lock()
+                .expect("runtime stats lock poisoned")
+                .storage_manager_prepare_runs += 1;
+        }
+        if options.enable_expire {
+            let removed = self
+                .inner
+                .engine
+                .sweep_expired_records_for_maintenance(crate::engine::reports::ShardExpirySweepRequest {
+                    shard_id,
+                    max_hot_buckets_per_round: options.max_expire_hot_buckets_per_round,
+                    max_cold_buckets_per_round: options.max_expire_cold_buckets_per_round,
+                    load_cold_buckets: true,
+                })
+                .map(|report| report.expired_records_removed)
+                .unwrap_or(0);
+            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+            stats.storage_manager_expire_runs += 1;
+            stats.expired_records_removed += removed as u64;
+        }
+        let slot = state.due_slot(std::time::Instant::now())?;
+        if slot == HeavySlot::Compaction {
+            return Some((slot, self.run_compaction_step(shard_id, options, state, period)));
+        }
+        let started = std::time::Instant::now();
+        let mut resume = false;
+        let report = if slot == HeavySlot::PageGc {
+            let stage = BlockGcStage { runtime: self };
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            let context = StageContext { options, plan: None };
+            let (step, report) =
+                stage.run(shard_id, &mut state.cursors.page, &mut budget, &context);
+            resume = step.progress == StageProgress::More;
+            report
+        } else {
+            self.run_storage_manager_once_with_report_details(
+                shard_id,
+                options_for_slot(options, slot),
+                false,
+            )
+        };
+        self.note_round_overrun(started.elapsed(), period);
+        if resume {
+            state.resume_next_tick(slot, std::time::Instant::now());
+        } else {
+            state.finished(slot, std::time::Instant::now(), period);
+        }
+        Some((slot, report))
+    }
+
+    /// A round that outlasts the interval means the loop never idles: the next round starts the
+    /// moment the sleep after it ends, and the period is `round + interval`, not `interval`.
+    /// Counted so that state is a number an operator can read.
+    pub(crate) fn note_round_overrun(&self, took: Duration, interval: Duration) {
+        if took > interval {
+            self.inner
+                .stats
+                .lock()
+                .expect("runtime stats lock poisoned")
+                .storage_manager_overrun_rounds += 1;
         }
     }
 
@@ -1450,7 +2361,9 @@ impl DataNodeRuntime {
                 if scheduler_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                runtime.run_storage_manager_once(shard_id, options.clone());
+                let started = std::time::Instant::now();
+                runtime.run_storage_manager_once_with_report_details(shard_id, options.clone(), false);
+                runtime.note_round_overrun(started.elapsed(), sleep_interval);
             }
         });
         StorageLifecycleScheduler {
@@ -1482,7 +2395,15 @@ impl DataNodeRuntime {
         &self,
         request: StorageLifecycleRequest,
     ) -> StorageLifecycleResponse {
-        let report = self.inner.engine.apply_storage_lifecycle(request);
+        self.apply_storage_lifecycle_with_report_details(request, true)
+    }
+
+    fn apply_storage_lifecycle_with_report_details(
+        &self,
+        request: StorageLifecycleRequest,
+        detailed_report: bool,
+    ) -> StorageLifecycleResponse {
+        let report = self.inner.engine.apply_storage_lifecycle_with_report_details(request, detailed_report);
         self.inner
             .stats
             .lock()
@@ -1533,7 +2454,7 @@ impl DataNodeRuntime {
                 if scheduler_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                runtime.apply_storage_lifecycle(request.clone());
+                runtime.apply_storage_lifecycle_with_report_details(request.clone(), false);
             }
         });
         StorageLifecycleScheduler {
@@ -1755,46 +2676,32 @@ impl DataNodeRuntime {
         }
     }
 
-    /// Sweep every loaded shard with a per-round bound, resuming each from where it stopped.
+    /// Sweep every loaded shard with a per-round bound.
     ///
-    /// `hot_limit` / `cold_limit` of 0 mean no limit, and then this is exactly
-    /// `sweep_expired_records`: the window reaches the end, returns no cursor, and the stored
-    /// cursor stays `None`. With a bound it takes a window per round and advances, which is what
-    /// keeps one tick from walking the whole deadline map.
-    pub fn sweep_expired_records_bounded(&self, hot_limit: usize, cold_limit: usize) -> usize {
-        let shard_ids = self.inner.engine.loaded_shard_ids();
-        let mut removed = 0usize;
-        for shard_id in shard_ids {
-            let (hot_cursor, cold_cursor) = self
-                .inner
-                .expiry_cursors
-                .lock()
-                .expect("expiry cursor lock poisoned")
-                .get(&shard_id)
-                .cloned()
-                .unwrap_or((None, None));
-            let Ok(report) = self.inner.engine.sweep_expired_records_with_request(
-                crate::engine::reports::ShardExpirySweepRequest {
-                    shard_id,
-                    hot_cursor,
-                    cold_cursor,
-                    max_hot_buckets_per_round: hot_limit,
-                    max_cold_buckets_per_round: cold_limit,
-                    load_cold_buckets: true,
-                },
-            ) else {
-                continue;
-            };
-            removed = removed.saturating_add(report.expired_records_removed);
-            self.inner
-                .expiry_cursors
-                .lock()
-                .expect("expiry cursor lock poisoned")
-                .insert(
-                    shard_id,
-                    (report.next_hot_cursor.clone(), report.next_cold_cursor.clone()),
-                );
-        }
+    /// `hot_limit` / `cold_limit` of 0 disable that residency class. A round takes at most that many
+    /// due keys from the front of the deadline-ordered view, so there is nothing to resume: what
+    /// is due is always the front, and a key not reached this round is still there next round.
+    pub fn sweep_expired_records_bounded(
+        &self,
+        shard_id: ShardId,
+        hot_limit: usize,
+        cold_limit: usize,
+    ) -> usize {
+        // THIS SHARD ONLY. The storage manager runs one round per shard, and this used to sweep
+        // every loaded shard from each of them: with S shards a tick took S sweeps of the whole
+        // table, each under the shard-table write guard, and the removals of the other shards
+        // were counted in this shard's report.
+        let removed = self
+            .inner
+            .engine
+            .sweep_expired_records_for_maintenance(crate::engine::reports::ShardExpirySweepRequest {
+                shard_id,
+                max_hot_buckets_per_round: hot_limit,
+                max_cold_buckets_per_round: cold_limit,
+                load_cold_buckets: true,
+            })
+            .map(|report| report.expired_records_removed)
+            .unwrap_or(0);
         let mut stats = self
             .inner
             .stats
@@ -1805,6 +2712,8 @@ impl DataNodeRuntime {
         removed
     }
 
+    /// Test-only: sweeps every loaded shard, unbounded. The loop's expire stage sweeps its own
+    /// shard through `sweep_expired_records_bounded`.
     pub fn sweep_expired_records(&self) -> usize {
         let reports = self.inner.engine.sweep_all_expired_records();
         let removed = reports
@@ -1821,6 +2730,8 @@ impl DataNodeRuntime {
         removed
     }
 
+    /// Test-only: a second driver that sweeps every loaded shard on its own timer. Nothing in the
+    /// server starts it; the storage manager's expire stage is the driver.
     pub fn start_expiry_sweep_scheduler(&self, interval: Duration) -> ExpirySweepScheduler {
         let runtime = self.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1842,6 +2753,271 @@ impl DataNodeRuntime {
     }
 }
 
+/// Whether the index stage must dump now, whatever the byte gate says: the index log has grown to
+/// the larger of the collector's floor and the last dump's image.
+///
+/// The invariant is that a dump costs about one image of bytes, so waiting until the log is as long
+/// as the image keeps the bytes written per index-log byte at or below one. A fixed floor alone
+/// would force a dump per floor's worth of log however large the image had grown, which makes bytes
+/// written per operation grow with the key count. Below the floor the collector declines anyway, so
+/// the floor is the lower bound and the image the scaling term.
+fn index_log_forces_dump(index_log_bytes: u64, floor: u64, last_image_bytes: u64) -> bool {
+    index_log_bytes >= floor.max(last_image_bytes)
+}
+
+#[cfg(test)]
+mod index_log_forces_dump_guards {
+    use super::index_log_forces_dump;
+
+    const FLOOR: u64 = 1 << 20;
+
+    /// A log between the floor and a larger image must not force a dump; one at the image must.
+    ///
+    /// Planted fault: comparing against the floor alone (`index_log_bytes >= floor`) makes the
+    /// first assertion fail, because the log is past the floor and the image is not yet matched.
+    #[test]
+    fn a_log_shorter_than_the_last_image_does_not_force_a_dump() {
+        let image = 8 * FLOOR;
+        assert!(
+            !index_log_forces_dump(2 * FLOOR, FLOOR, image),
+            "a log past the floor but shorter than the image forced a dump"
+        );
+        assert!(!index_log_forces_dump(image - 1, FLOOR, image));
+        assert!(index_log_forces_dump(image, FLOOR, image));
+    }
+
+    /// With no image (or a small one) the floor decides, so a log below it never forces a dump.
+    ///
+    /// Planted fault: comparing against the image alone makes a zero image force a dump on an
+    /// empty log, and this fails on the first assertion.
+    #[test]
+    fn the_floor_bounds_the_decision_from_below() {
+        assert!(!index_log_forces_dump(0, FLOOR, 0));
+        assert!(!index_log_forces_dump(FLOOR - 1, FLOOR, 0));
+        assert!(index_log_forces_dump(FLOOR, FLOOR, 0));
+        assert!(!index_log_forces_dump(FLOOR - 1, FLOOR, FLOOR / 2));
+    }
+}
+
+#[cfg(test)]
+#[path = "maintenance_report_tests.rs"]
+mod maintenance_report_tests;
+
+#[cfg(all(test, unix))]
+mod periodic_index_prefix_tests {
+    use super::*;
+    use crate::engine::reports::DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD;
+    use crate::types::{Command, CommandResponse, ExecuteRequest};
+    use std::sync::mpsc;
+
+    fn put(engine: &TemporalEngine, shard_id: u64, key: &str, value: &[u8]) {
+        let response = engine.execute(ExecuteRequest {
+            shard_id,
+            command: Command::StringSet { key: key.into(), value: value.to_vec() },
+        });
+        assert!(response.status.ok, "{response:?}");
+    }
+
+    #[test]
+    fn default_index_round_resumes_pinned_manifest_cut_and_allows_peer_writer() {
+        struct ResetRoll;
+        impl Drop for ResetRoll {
+            fn drop(&mut self) {
+                crate::index_log::set_index_log_segment_bytes_for_test(None);
+            }
+        }
+        let _roll = ResetRoll;
+        let _placement = crate::engine::value_once_in_test(false);
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        let root = tempfile::tempdir().unwrap();
+        let open = |cache: &str| {
+            let engine = TemporalEngine::with_local_dirs(
+                2 << 20, root.path().join(cache), root.path().join("blocks"), root.path().join("index"),
+            );
+            engine.load_shard(1);
+            engine.load_shard(2);
+            engine
+        };
+        let engine = open("cache");
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions {
+                worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
+            },
+        );
+        // Exercise the actual shipped byte gate with ordinary String deltas.
+        let mut noise = 0x7265_636c_6169_6d01u64;
+        let key = (0..16_384).map(|_| {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            char::from(b'!' + (noise % 91) as u8)
+        }).collect::<String>();
+        for version in 0..205u16 {
+            put(&engine, 1, &key, &version.to_be_bytes());
+        }
+        let log = engine.index_log_store();
+        let first_piece_records = log.record_count(1).unwrap();
+        let first_piece_bytes = log.log_len_bytes(1);
+        assert!(first_piece_records > 200 && first_piece_records <= 400);
+        assert_eq!(log.piece_count(1), 1);
+        // Roll the first piece through an actual append, then fill a second.
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
+        put(&engine, 1, &key, &205u16.to_be_bytes());
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        for version in 206..410u16 {
+            put(&engine, 1, &key, &version.to_be_bytes());
+        }
+        let prefix_records = log.record_count(1).unwrap();
+        let prefix_bytes = log.log_len_bytes(1);
+        let second_piece_records = prefix_records - first_piece_records;
+        let second_piece_bytes = prefix_bytes - first_piece_bytes;
+        let prefix_last = log.stats_without_rescan(1).last_sequence;
+        assert!(second_piece_records > 200 && second_piece_records <= 400);
+        assert!(prefix_bytes >= DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD);
+        assert_eq!(log.piece_count(1), 2);
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
+        put(&engine, 1, "retained", b"late");
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        assert_eq!(log.piece_count(1), 3);
+        let options = StorageManagerOptions {
+            enable_prepare: false, enable_wal_reclaim: false, enable_memory_reclaim: false,
+            enable_expire: false, enable_block_gc: false, enable_block_compaction: false,
+            enable_evict: false, enable_metrics_reap: false,
+            ..Default::default()
+        };
+        assert!(options.enable_index_gc);
+        assert_eq!(options.index_gc_max_entries_per_round, 200);
+        crate::index_log::take_prefix_work_for_test();
+        let first = runtime.run_storage_manager_once_with_report_details(1, options.clone(), false);
+        let admitted_work = crate::index_log::take_prefix_work_for_test();
+        assert!(first.status.ok, "{first:?}");
+        assert_eq!(admitted_work.frames, 200, "{admitted_work:?}");
+        assert_eq!(admitted_work.removed_records, 0);
+        assert_eq!(admitted_work.writer_acquisitions, 2);
+        assert_eq!(admitted_work.cold_inventory_pieces, 2);
+        assert!(admitted_work.cold_directory_entries >= 2);
+        let first_manifest = first.lifecycle_report.as_ref().unwrap().dump_manifest.as_ref().unwrap();
+        let manifest_wal = first_manifest.wal_sequence;
+        let counts_before = log.record_count(1).unwrap();
+        assert!(counts_before > prefix_records);
+        assert!(log.read_delta_records(1, 0).unwrap().iter().any(|row| row.sequence <= prefix_last));
+
+        // A newly lower follower and then a snapshot each retain the paused prefix.
+        let mut held = options.clone();
+        held.follower_replay_cursors.push(BucketDumpFollowerReplayCursor {
+            shard_id: 1, follower_id: "slow-reader".into(), ..Default::default()
+        });
+        let follower = runtime.run_storage_manager_once_with_report_details(1, held.clone(), false);
+        assert!(follower.status.ok);
+        assert!(follower.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
+        assert_eq!(log.record_count(1).unwrap(), counts_before);
+        assert_eq!(crate::index_log::take_prefix_work_for_test().frames, 0);
+        held.follower_replay_cursors.clear();
+        held.raft_snapshot_refs.push(crate::engine::reports::BucketDumpRaftSnapshotRef {
+            shard_id: 1, snapshot_id: "slow-snapshot".into(), ..Default::default()
+        });
+        let snapshot = runtime.run_storage_manager_once_with_report_details(1, held, false);
+        assert!(snapshot.status.ok);
+        assert!(snapshot.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
+        assert_eq!(log.record_count(1).unwrap(), counts_before);
+        assert_eq!(crate::index_log::take_prefix_work_for_test().frames, 0);
+
+        // Pause real scanner decode with no Index writer held. A peer can
+        // complete an ordinary write before the productive resume returns.
+        let (parked_tx, parked_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let running = runtime.clone();
+        let resumed_options = options.clone();
+        let collector = std::thread::spawn(move || {
+            crate::index_log::BEFORE_PREFIX_SCAN.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    parked_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                })));
+            });
+            let response = running.run_storage_manager_once_with_report_details(1, resumed_options, false);
+            (response, crate::index_log::take_prefix_work_for_test())
+        });
+        parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let writer_engine = engine.clone();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let writer = std::thread::spawn(move || {
+            let _placement = crate::engine::value_once_in_test(false);
+            crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+            let started = std::time::Instant::now();
+            put(&writer_engine, 1, "during-index-scan", b"same writer");
+            let same_ns = started.elapsed().as_nanos();
+            let started = std::time::Instant::now();
+            put(&writer_engine, 2, "peer", b"progress");
+            done_tx.send((same_ns, started.elapsed().as_nanos())).unwrap();
+        });
+        let writer_progress = done_rx.recv_timeout(Duration::from_secs(5));
+        let retained_frames = writer_progress.as_ref().ok().map(|_| {
+            log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
+                .skip(prefix_records).map(|(_, raw)| raw).collect::<Vec<_>>()
+        });
+        release_tx.send(()).unwrap();
+        let (continued, removed_first) = collector.join().unwrap();
+        writer.join().unwrap();
+        let writer_progress = writer_progress.expect("both writers finish while decode is parked");
+        assert!(continued.status.ok);
+        assert!(continued.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
+        assert_eq!(engine.storage_dump_wal_sequence(1), Some(manifest_wal));
+        assert_eq!(removed_first.frames, first_piece_records - 200);
+        assert_eq!(removed_first.removed_records, first_piece_records);
+        assert_eq!(removed_first.removed_bytes, first_piece_bytes);
+        assert_eq!(admitted_work.framed_bytes + removed_first.framed_bytes, first_piece_bytes);
+        assert_eq!(log.record_count(1).unwrap(), counts_before + 1 - first_piece_records);
+
+        let partial = runtime.run_storage_manager_once_with_report_details(1, options.clone(), false);
+        let partial_work = crate::index_log::take_prefix_work_for_test();
+        assert!(partial.status.ok);
+        assert!(partial.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
+        assert_eq!(partial_work.frames, 200);
+        assert_eq!(partial_work.removed_records, 0);
+        let drained = runtime.run_storage_manager_once_with_report_details(1, options, false);
+        let removed_second = crate::index_log::take_prefix_work_for_test();
+        assert!(drained.status.ok);
+        assert!(drained.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
+        assert_eq!(removed_second.frames, second_piece_records - 200);
+        assert_eq!(removed_second.removed_records, second_piece_records);
+        assert_eq!(removed_second.removed_bytes, second_piece_bytes);
+        assert_eq!(partial_work.framed_bytes + removed_second.framed_bytes, second_piece_bytes);
+        assert_eq!(engine.storage_dump_wal_sequence(1), Some(manifest_wal));
+        for work in [removed_first, partial_work, removed_second] {
+            assert_eq!(work.writer_acquisitions, 2, "{work:?}");
+            assert_eq!(work.cold_inventory_pieces, 0, "{work:?}");
+            assert_eq!(work.cold_directory_entries, 0, "{work:?}");
+            assert!(work.file_read_bytes >= work.framed_bytes, "{work:?}");
+            assert_eq!(work.copied_bytes, 0, "{work:?}");
+        }
+        assert_eq!(admitted_work.copied_bytes, 0);
+        eprintln!("Index GC frames and bytes {admitted_work:?} {removed_first:?} {partial_work:?} {removed_second:?}, parked writer completion ns {writer_progress:?}");
+        assert_eq!(log.record_count(1).unwrap(), counts_before + 1 - prefix_records);
+        let remaining = log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
+            .map(|(_, raw)| raw).collect::<Vec<_>>();
+        assert_eq!(remaining, retained_frames.unwrap());
+        assert!(log.read_delta_records(1, 0).unwrap().iter().all(|row| row.sequence > prefix_last));
+        drop(log);
+        drop(runtime);
+        drop(engine);
+
+        let reopened = open("restart-cache");
+        for (shard_id, key, expected) in [
+            (1, key.as_str(), 409u16.to_be_bytes().to_vec()),
+            (1, "retained", b"late".to_vec()),
+            (1, "during-index-scan", b"same writer".to_vec()),
+            (2, "peer", b"progress".to_vec()),
+        ] {
+            let read = reopened.execute(ExecuteRequest {
+                shard_id, command: Command::StringGet { key: key.into() },
+            });
+            assert!(read.status.ok);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(expected) });
+        }
+    }
+}
 
 #[cfg(test)]
 mod eviction_loop_terms_tests {
@@ -1857,42 +3033,28 @@ mod eviction_loop_terms_tests {
         }
     }
 
-    /// THE THRESHOLD IS STILL THE VACUOUS ONE, AND THE SHIPPED ROUND NO LONGER USES IT.
-    ///
-    /// RESTATED, not re-goldened. This asserted `!options.enable_evict` and read "the threshold of
-    /// 0 is only safe because the stage does not run by default". The stage now runs by default,
-    /// and the thing that makes a threshold of 0 safe is no longer the stage being off -- it is
-    /// that `index_resident_limit_bytes` is the higher bar, so `stage_threshold` in the loop above
-    /// is 64 MiB and not 0. All four claims above are read against whichever bar the gate used.
-    ///
-    /// Three facts, each of which the vacuity reasoning needs, and each pinned separately so a
-    /// later edit to the `Default` impl has to come past the one it breaks.
     #[test]
-    fn the_shipped_bar_is_the_bound_and_the_vacuous_threshold_is_not_the_one_in_force() {
+    fn the_batch_loop_stops_exactly_at_its_configured_limit() {
+        let report = crate::engine::reports::StorageEvictionReport {
+            pressure_gate_open: true,
+            pressure_after: 64,
+            ..Default::default()
+        };
+        let terms = super::eviction_loop_terms_for_batch(&report, 64, 100, 1, 1);
+        assert!(!terms.still_over);
+        assert!(!terms.should_continue());
+        assert!(super::eviction_loop_terms_for_batch(&report, 63, 100, 1, 1).still_over);
+    }
+
+    #[test]
+    fn the_shipped_configuration_has_no_implicit_memory_limit() {
         let options = StorageManagerOptions::default();
-        assert_eq!(
-            options.eviction_memory_pressure_threshold, 0,
-            "the vacuity documented at the eviction loop is derived from a threshold of 0",
-        );
-        assert!(
-            options.enable_evict,
-            "enable_evict ships off again; the loop above describes a stage that runs",
-        );
-        // THE BAR IN FORCE. `index_bound_is_the_gate` in the loop above is exactly this
-        // comparison, so asserting it here is asserting that the shipped round takes the bound.
-        assert!(
-            options.index_resident_limit_bytes > options.eviction_memory_pressure_threshold,
-            "the bound ({}) is no longer above the threshold ({}), so the shipped round falls back \
-             on the wide arm, where both terms above ARE vacuous and nothing closes the gate",
-            options.index_resident_limit_bytes,
-            options.eviction_memory_pressure_threshold,
-        );
-        assert_eq!(
-            options.index_resident_limit_bytes,
-            crate::engine::reports::DEFAULT_INDEX_RESIDENT_LIMIT_BYTES,
-            "the periodic loop's bound has drifted off the named constant the cycle request uses, \
-             so the two pipelines no longer agree on it",
-        );
+        assert!(options.enable_evict);
+        assert_eq!(options.eviction_memory_pressure_threshold, 0);
+        assert_eq!(options.index_resident_limit_bytes, 0);
+        assert_eq!(crate::engine::reports::configured_eviction_memory_limit(
+            options.eviction_memory_pressure_threshold, options.index_resident_limit_bytes,
+        ), None);
     }
 
     /// The denominator: 2 of the 4 terms can stop the loop at the shipped default, 4 of 4 above
@@ -2063,10 +3225,80 @@ mod eviction_loop_termination_guards {
     /// The shipped victim budget, which is also the round limit derived from it.
     const BUDGET: usize = crate::data_node::DEFAULT_EVICTION_COUNT_LIMIT;
 
+    #[test]
+    fn the_terminal_batch_keeps_all_resident_release_work() {
+        for gate_closed in [false, true] {
+            let first = StorageEvictionReport {
+                pressure_before: 1100, pressure_after: 700,
+                bucket_index_bytes_before: 1000, bucket_index_bytes_after: 700,
+                bucket_index_buckets_released: 2, bucket_index_blocks_released: 4,
+                bucket_index_release_refused: 1, batch_limit: 10, dump_before_evict: true,
+                ..batch(2)
+            };
+            let mut calls = 0;
+            let stage = run_eviction_stage(400, 100, first, |_| {
+                calls += 1;
+                match calls {
+                    1 => StorageEvictionReport {
+                        pressure_before: 700, pressure_after: 500,
+                        bucket_index_bytes_before: 700, bucket_index_bytes_after: 500,
+                        bucket_index_buckets_released: 3, bucket_index_blocks_released: 7,
+                        bucket_index_release_refused: 2, batch_limit: 5, ..batch(3)
+                    },
+                    2 => StorageEvictionReport {
+                        pressure_before: if gate_closed { 301 } else { 500 },
+                        pressure_after: if gate_closed { 301 } else { 500 },
+                        bucket_index_bytes_before: if gate_closed { 300 } else { 500 },
+                        bucket_index_bytes_after: if gate_closed { 300 } else { 500 },
+                        pressure_gate_open: !gate_closed,
+                        cooldown: !gate_closed,
+                        skipped_reason: if gate_closed { "memory_pressure_below_threshold" } else { "" }.into(),
+                        batch_limit: 5, ..Default::default()
+                    },
+                    _ => panic!("the terminal batch must stop the stage"),
+                }
+            }).into_stage_report();
+            assert_eq!(calls, 2);
+            assert_eq!(stage.selected_victims.len(), 5);
+            assert_eq!(stage.bucket_index_buckets_released, 5);
+            assert_eq!(stage.bucket_index_blocks_released, 11);
+            assert_eq!(stage.bucket_index_release_refused, 3);
+            assert_eq!(stage.bucket_index_bytes_before, 1000);
+            assert_eq!(stage.bucket_index_bytes_after, if gate_closed { 300 } else { 500 });
+            assert_eq!(stage.pressure_before, 1100);
+            assert_eq!(stage.pressure_after, if gate_closed { 301 } else { 500 });
+            assert_eq!(stage.batch_limit, 10);
+            assert!(stage.pressure_gate_open);
+            assert!(stage.dump_before_evict);
+            assert!(!stage.cooldown);
+            assert!(stage.skipped_reason.is_empty());
+        }
+    }
+
+    #[test]
+    fn accumulated_resident_release_counts_saturate() {
+        let first = StorageEvictionReport {
+            bucket_index_buckets_released: usize::MAX,
+            bucket_index_blocks_released: usize::MAX,
+            bucket_index_release_refused: usize::MAX,
+            ..batch(1)
+        };
+        let stage = run_eviction_stage(0, 2, first, |_| StorageEvictionReport {
+            bucket_index_buckets_released: 1,
+            bucket_index_blocks_released: 1,
+            bucket_index_release_refused: 1,
+            ..batch(1)
+        }).into_stage_report();
+        assert_eq!(stage.bucket_index_buckets_released, usize::MAX);
+        assert_eq!(stage.bucket_index_blocks_released, usize::MAX);
+        assert_eq!(stage.bucket_index_release_refused, usize::MAX);
+    }
+
     /// A batch that took `victims` victims, was not in cooldown, and did not take the pressure
     /// gate's early return -- i.e. every term except `made_progress` says continue.
     fn batch(victims: usize) -> StorageEvictionReport {
         StorageEvictionReport {
+            batch_limit: victims.max(1),
             pressure_gate_open: true,
             cooldown: false,
             selected_victims: vec![StorageEvictionVictim::default(); victims],
@@ -2131,6 +3363,27 @@ mod eviction_loop_termination_guards {
             tally.rounds,
         );
         assert_eq!(calls, BUDGET - 1, "batches taken and rounds counted disagree");
+    }
+
+    #[test]
+    fn sparse_selection_spends_the_requested_batch_budget() {
+        for (budget, requested, expected_remaining) in [
+            (100, 10, vec![90, 80, 70, 60, 50, 40, 30, 20, 10]),
+            (25, 10, vec![15, 5]),
+            (10, 10, vec![]),
+            (0, 10, vec![]),
+            (usize::MAX, usize::MAX, vec![]),
+        ] {
+            let mut remaining_budgets = Vec::new();
+            let first = StorageEvictionReport { batch_limit: requested, ..batch(1) };
+            let tally = run_eviction_stage(0, budget, first, |remaining| {
+                remaining_budgets.push(remaining);
+                StorageEvictionReport { batch_limit: requested.min(remaining), ..batch(1) }
+            });
+            assert_eq!(remaining_budgets, expected_remaining, "budget={budget}");
+            assert_eq!(tally.rounds, expected_remaining.len());
+            assert_eq!(tally.victims.len(), expected_remaining.len() + 1);
+        }
     }
 
     /// The ROUND half of `more_budget`, asserted where the victim half cannot reach it: `taken`
@@ -2221,5 +3474,428 @@ mod eviction_loop_termination_guards {
             report.pressure_before, 1_775_000,
             "pressure_before must come from the FIRST batch",
         );
+    }
+}
+
+
+/// The longest a bounded page-GC step is meant to run. The window of candidates a round examines is
+/// the real bound; this is the time budget the driver hands the step.
+const PAGE_GC_STEP_TIME: Duration = Duration::from_millis(10);
+
+/// Block collection as a bounded, resumable stage: each step examines a window of candidate slabs
+/// starting behind the cursor, and reports whether more remain.
+pub(crate) struct BlockGcStage<'a> {
+    runtime: &'a DataNodeRuntime,
+}
+
+impl BlockGcStage<'_> {
+    /// One bounded step, with the loop report the legacy tick also returns.
+    pub(crate) fn run(
+        &self,
+        shard: ShardId,
+        cursor: &mut BlockGcCursor,
+        budget: &mut StageBudget,
+        context: &StageContext<'_>,
+    ) -> (StageStep, StorageManagerLoopReport) {
+        let mut options = options_for_slot(context.options, HeavySlot::PageGc);
+        // The work budget can only shrink the window, and never to nothing: a step that examines
+        // no candidate could not make progress.
+        let window = match context.options.block_gc_max_scan_slabs_per_round {
+            0 => 0,
+            cap => cap.min(budget.work_left().min(usize::MAX as u64) as usize).max(1),
+        };
+        options.block_gc_scan_window = Some(super::BlockGcScanWindow {
+            after_block_slab_id: cursor.after_slab_id,
+            max_slabs: window,
+        });
+        // A round that starts a fresh pass asks the gate first: refresh the per-slab tally, then ask
+        // whether the live fraction over noncurrent slabs is under the threshold. Both are O(slabs)
+        // with no file opened. A pass already underway finishes; an unpublished tally reads as due.
+        let mut scan_page_slabs = true;
+        if options.enable_block_gc && cursor.after_slab_id.is_none() {
+            // TIMED AS ITS OWN ROW. A round the gate declines runs no collection and is charged to no
+            // other row, so without this a stage that is asked every tick and always declines leaves
+            // no trace in the per-stage timing table. The row says how often the gate was asked and
+            // what asking cost; its absence next to a `reclaim_page` row says nothing was collected.
+            let gate_started = std::time::Instant::now();
+            let engine = &self.runtime.inner.engine;
+            engine.publish_block_slab_live_bytes();
+            let gate = engine
+                .block_store()
+                .reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS);
+            scan_page_slabs = gate.due;
+            super::task_execution::record_gc_phase(&self.runtime.inner, "gate", gate_started);
+        }
+        // The picker gate applies only to new slab collection. Eligible log
+        // retirement and delayed destruction keep their own retention checks.
+        let (report, cleanup_progress) = self.runtime
+            .run_storage_manager_round(shard, options, false, scan_page_slabs);
+        let (progress, work_done, status) = match report.gc_report.as_ref() {
+            None => {
+                *cursor = BlockGcCursor::default();
+                (cleanup_progress, 0, report.status.clone())
+            }
+            Some(gc) => {
+                let examined = gc.block_gc_scan_examined_slabs as u64;
+                budget.spend(examined);
+                let more = !gc.block_gc_scan_complete && gc.block_gc_scan_last_block_slab_id.is_some();
+                *cursor = if more {
+                    BlockGcCursor { after_slab_id: gc.block_gc_scan_last_block_slab_id }
+                } else {
+                    BlockGcCursor::default()
+                };
+                (
+                    if more { StageProgress::More } else { StageProgress::Done },
+                    examined,
+                    gc.status.clone(),
+                )
+            }
+        };
+        (StageStep { progress, work_done, status }, report)
+    }
+}
+
+impl BoundedStage for BlockGcStage<'_> {
+    type Cursor = BlockGcCursor;
+    const NAME: &'static str = "reclaim_page";
+
+    fn step(
+        &self,
+        shard: ShardId,
+        cursor: &mut BlockGcCursor,
+        budget: &mut StageBudget,
+        context: &StageContext<'_>,
+    ) -> StageStep {
+        self.run(shard, cursor, budget, context).0
+    }
+}
+
+#[cfg(test)]
+mod maintenance_expiry_budget_routes {
+    use super::*;
+
+    fn fixture(root: &std::path::Path) -> (TemporalEngine, DataNodeRuntime) {
+        let engine = TemporalEngine::with_local_dirs(1 << 20,
+            root.join("cache"), root.join("blocks"), root.join("indexes"));
+        engine.load_shard(1);
+        for index in 0..8 {
+            assert!(engine.execute(crate::types::ExecuteRequest { shard_id: 1,
+                command: crate::types::Command::StringSetEx {
+                    key: format!("budget-due-{index}"), value: vec![index; 16], ttl_ms: 1,
+                },
+            }).status.ok);
+        }
+        engine.write_ahead_log_store().flush(1).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4,
+                max_background_queue_depth: 2 });
+        (engine, runtime)
+    }
+
+    fn options() -> StorageManagerOptions {
+        StorageManagerOptions {
+            enable_prepare: false, enable_wal_reclaim: false, enable_memory_reclaim: false,
+            enable_expire: true, enable_block_gc: false, enable_block_compaction: false,
+            enable_index_gc: false, enable_metrics_reap: false, enable_evict: false,
+            max_expire_hot_buckets_per_round: 0, max_expire_cold_buckets_per_round: 0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn full_maintenance_round_preserves_due_records_at_zero_expiry_budgets() {
+        let root = tempfile::tempdir().unwrap();
+        let (engine, runtime) = fixture(root.path());
+        let writes = engine.write_ahead_log_store().stats(1).writes;
+        let report = runtime.run_storage_manager_once(1, options());
+        assert!(report.status.ok, "{report:?}");
+        assert_eq!(report.expired_records_removed, 0);
+        assert_eq!(runtime.stats().storage_manager_expire_runs, 1);
+        assert_eq!(engine.write_ahead_log_store().stats(1).writes, writes);
+        assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 8);
+    }
+
+    #[test]
+    fn cheap_maintenance_tick_preserves_due_records_at_zero_expiry_budgets() {
+        let root = tempfile::tempdir().unwrap();
+        let (engine, runtime) = fixture(root.path());
+        let writes = engine.write_ahead_log_store().stats(1).writes;
+        let period = Duration::from_secs(3600);
+        let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+        assert!(runtime.run_storage_manager_tick(1, &options(), &mut state, period).is_none());
+        assert_eq!(runtime.stats().storage_manager_expire_runs, 1);
+        assert_eq!(runtime.stats().expired_records_removed, 0);
+        assert_eq!(engine.write_ahead_log_store().stats(1).writes, writes);
+        assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 8);
+    }
+}
+
+#[cfg(test)]
+mod page_gate_is_timed {
+    use super::*;
+
+    #[test]
+    fn a_closed_slab_gate_still_purges_mature_quarantine() {
+        use crate::types::{Command, CommandResponse, ExecuteRequest};
+
+        let _physical = crate::engine::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            64 * 1024 * 1024, root.path().join("cache"),
+            root.path().join("blocks"), root.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        let store = engine.block_store();
+        let victim = store.append_block_of_object_for_shard(1, &[17; 128], None, None, 0)
+            .unwrap().block_slab_id();
+        let roll = store.roll_slab_for_shard(1).unwrap();
+        assert_eq!(roll.previous_block_slab_id, victim);
+        let quarantined = store.gc_slabs_before_with_live_refs_policy_limited(
+            roll.new_block_slab_id, Vec::<u64>::new(),
+            crate::block_store::BlockStoreGcPolicy::max_slabs(1), true,
+            Some(std::collections::BTreeSet::from([victim])),
+        ).unwrap();
+        assert_eq!(quarantined.delayed_destroy_block_slab_ids, vec![victim]);
+
+        // Give the utility gate a real sealed serving slab. Quarantine can
+        // retain a descriptor in the denominator until final destruction.
+        let mut seed = 0x3d6f_819bu32;
+        let value: Vec<u8> = (0..4096).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        }).collect();
+        let written = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: "live".into(), value: value.clone() },
+        });
+        assert!(written.status.ok, "{:?}", written.status);
+        let survivor = store.roll_slab_for_shard(1).unwrap().previous_block_slab_id;
+        assert_ne!(survivor, victim);
+        assert!(engine.live_block_slab_ids(1).contains(&survivor));
+        assert!(!store.active_block_slab_ids().contains(&survivor));
+        engine.publish_block_slab_live_bytes();
+        let gate = store.reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS);
+        assert!(gate.ready && gate.logical_bytes > 0 && gate.live_bytes > 0 && !gate.due, "{gate:?}");
+
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let step = |enabled| {
+            let options = StorageManagerOptions { enable_block_gc: enabled, ..Default::default() };
+            let context = StageContext { options: &options, plan: None };
+            let (step, report) = BlockGcStage { runtime: &runtime }.run(
+                1, &mut BlockGcCursor::default(), &mut StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX),
+                &context,
+            );
+            assert!(report.status.ok, "{report:?}");
+            assert!(report.gc_report.is_none(), "the physical picker must remain closed");
+            (step, report)
+        };
+        let _ = step(true);
+        assert_eq!(store.delayed_destroy_slab_ids().unwrap(), vec![victim], "grace must hold");
+        assert_eq!(store.backdate_delayed_destroy_stamps_for_test(
+            crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS.saturating_add(60_000),
+        ).unwrap(), 1);
+        let _ = step(false);
+        assert_eq!(store.delayed_destroy_slab_ids().unwrap(), vec![victim], "explicit disable must hold");
+        let (result, report) = step(true);
+        assert!(matches!(result.progress, StageProgress::Done));
+        assert!(report.executed_stages.iter().any(|name| name == "reclaim_page"));
+        assert!(store.delayed_destroy_slab_ids().unwrap().is_empty());
+        assert!(!store.slab_ids().unwrap().contains(&victim));
+        assert!(store.slab_ids().unwrap().contains(&survivor));
+        engine.cache().invalidate_shard(1).unwrap();
+        let read = engine.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: "live".into() },
+        });
+        assert!(read.status.ok, "{:?}", read.status);
+        assert_eq!(read.response, CommandResponse::Bytes { value: Some(value) });
+    }
+
+
+    #[test]
+    fn a_closed_slab_gate_retires_rolled_wal_after_follower_release() {
+        use crate::engine::reports::BucketDumpFollowerReplayCursor;
+        use crate::types::{Command, CommandResponse, ExecuteRequest};
+
+        const CHILD_ROOT: &str = "TS_TEST_PAGE_GATE_WAL_REOPEN";
+        let check_values = |engine: &TemporalEngine| {
+            for index in 0..64u8 {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1, command: Command::StringGet { key: format!("owner-{index:04}") },
+                });
+                assert!(response.status.ok, "{:?}", response.status);
+                assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![index + 1; 64]) });
+            }
+        };
+        let open = |root: &std::path::Path, cache: &str| {
+            let engine = TemporalEngine::with_local_dirs(
+                64 * 1024 * 1024, root.join(cache), root.join("blocks"), root.join("indexes"),
+            );
+            engine.load_shard(1);
+            engine
+        };
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let engine = open(std::path::Path::new(&root), "child-cache");
+            check_values(&engine);
+            eprintln!("verified 64 Page GC WAL survivor values after reopen");
+            return;
+        }
+
+        struct RestoreWalRoll;
+        impl Drop for RestoreWalRoll {
+            fn drop(&mut self) {
+                crate::wal::set_wal_segment_bytes_for_test(None);
+            }
+        }
+        let _roll = RestoreWalRoll;
+        crate::wal::set_wal_segment_bytes_for_test(Some(1024));
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path(), "seed-cache");
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        for version in 0..2 {
+            for index in 0..64u8 {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("owner-{index:04}"),
+                        value: vec![if version == 0 { 0 } else { index + 1 }; 64],
+                    },
+                });
+                assert!(response.status.ok, "{:?}", response.status);
+            }
+        }
+        let wal = engine.write_ahead_log_store();
+        wal.flush(1).unwrap();
+        let info = wal.info(1).unwrap();
+        let pieces = crate::wal::wal_piece_extents_for_test(info.path.parent().unwrap(), 1);
+        assert!(pieces.iter().filter(|(_, named, _, _)| named.is_some()).count() >= 2);
+
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let dump_options = StorageManagerOptions {
+            enable_wal_reclaim: true, min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
+            max_dump_buckets_per_round: 0, ..Default::default()
+        };
+        let dump = runtime.run_storage_manager_once_with_report_details(
+            1, options_for_slot(&dump_options, HeavySlot::WalReclaim), false,
+        );
+        assert!(dump.status.ok && dump.wal_reclaim_round.dumped, "{dump:?}");
+        assert_eq!(engine.storage_dump_wal_sequence(1), Some(128));
+        assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()));
+
+        engine.publish_block_slab_live_bytes();
+        let gate = engine.block_store().reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS);
+        assert!(gate.ready && !gate.due, "{gate:?}");
+        let step = |options: &StorageManagerOptions| {
+            let context = StageContext { options, plan: None };
+            let (step, report) = BlockGcStage { runtime: &runtime }.run(
+                1, &mut BlockGcCursor::default(), &mut StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX),
+                &context,
+            );
+            assert!(report.status.ok, "{report:?}");
+            assert!(report.gc_report.is_none(), "WAL cleanup must not open the slab picker");
+            (step, report)
+        };
+        let mut options = StorageManagerOptions { enable_block_gc: true, ..Default::default() };
+        options.follower_replay_cursors.push(BucketDumpFollowerReplayCursor {
+            shard_id: 1, follower_id: "page-gate-reader".into(), ..Default::default()
+        });
+        let (_, held) = step(&options);
+        let held = held.page_log_reclaim.unwrap();
+        assert!(held.plan.follower_cursor_block_count > 0);
+        assert_eq!(held.wal_records_removed, 0);
+        assert_eq!(held.wal_segments_dropped, 0);
+        assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()));
+
+        options.follower_replay_cursors.clear();
+        let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
+        let (progress, released) = step(&options);
+        assert_eq!(
+            crate::engine::calling_thread_wal_reclaim_plan_builds() - plans_before,
+            1,
+            "the bounded page step must build exactly one WAL reclaim plan",
+        );
+        let reclaimed = released.page_log_reclaim.unwrap();
+        assert!(reclaimed.applied && reclaimed.wal_segments_dropped > 0, "{reclaimed:?}");
+        assert!(matches!(progress.progress, StageProgress::Done));
+        assert!(pieces.iter().any(|(path, named, _, _)| named.is_some() && !path.exists()));
+        drop(wal);
+        drop(runtime);
+        drop(engine);
+
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let selector = format!("{module}::a_closed_slab_gate_retires_rolled_wal_after_follower_release");
+        let stdout_path = root.path().join("child-stdout.log");
+        let stderr_path = root.path().join("child-stderr.log");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &selector, "--nocapture"])
+            .env(CHILD_ROOT, root.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(&stdout_path).unwrap())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let result = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => break Err("child reopen timed out".to_string()),
+                Err(error) => break Err(format!("child reopen wait failed: {error}")),
+            }
+        };
+        if result.is_err() {
+            let _ = child.kill();
+            child.wait().expect("reap the child after a failed reopen wait");
+        }
+        let stdout = std::fs::read_to_string(stdout_path).unwrap();
+        let stderr = std::fs::read_to_string(stderr_path).unwrap();
+        assert!(result.as_ref().is_ok_and(|status| status.success())
+            && stderr.contains("verified 64 Page GC WAL survivor values after reopen"),
+            "reopen result={result:?} stdout={stdout} stderr={stderr}");
+    }
+
+
+
+    /// A tick page step on a store with nothing to collect must still be visible: the gate that
+    /// declined it is charged to `reclaim_page.gate`, one round per fresh pass, and no collection
+    /// row appears (the control: the gate really did decline). Planted fault: drop the
+    /// `record_gc_phase` call and the row is absent.
+    #[test]
+    fn a_declined_page_step_reports_its_gate() {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        assert!(
+            runtime.stats().storage_manager_stage_timing.keys().all(|name| !name.starts_with("reclaim_page")),
+            "a page row existed before any step ran"
+        );
+        let options = StorageManagerOptions::default();
+        for round in 1..=3u64 {
+            let mut cursor = BlockGcCursor::default();
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            let context = StageContext { options: &options, plan: None };
+            let (_, report) = BlockGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context);
+            assert!(report.gc_report.is_none(), "the gate was expected to decline: {report:?}");
+            let timing = runtime.stats().storage_manager_stage_timing;
+            let gate = timing.get("reclaim_page.gate").expect("a declined step reports its gate");
+            assert_eq!(gate.rounds_executed, round);
+            assert!(gate.max_us <= gate.total_us, "{gate:?}");
+            assert!(timing.get("reclaim_page").is_none(), "a declined step must not claim a collection row");
+        }
     }
 }

@@ -7,37 +7,37 @@
 //
 //! WHY THIS MODULE EXISTS, AND WHAT IT REPLACES.
 //!
-//! #2078 set out to prove that the durable container `shard.hashes` holds every field the fold
-//! installs, by comparing it against the page index after a reload. IT DOES NOT PROVE THAT. The
-//! LOAD PATH BUILDS A HASH FIELD MAP BY WALKING THE PAGE INDEX AND MERGES IT INTO THE CONTAINER,
+//! #2078 set out to prove that the durable container `shard.bucket_index.hashes` holds every field the fold
+//! installs, by comparing it against the block index after a reload. IT DOES NOT PROVE THAT. The
+//! LOAD PATH BUILDS A HASH FIELD MAP BY WALKING THE BLOCK INDEX AND MERGES IT INTO THE CONTAINER,
 //! from BOTH of the two functions in `storage_bucket_internals` that do it:
 //! `rebuild_unserialized_model_maps_from_bucket_index` and
 //! `reconcile_secondary_views_from_bucket_index`, each through
 //! `RecordedHashContainer::reconcile_from_durable`. So after a
 //! reload the container names everything the index names BY CONSTRUCTION, and the fixture compares
 //! the index against a structure derived from it. Disabling the container carry outright leaves
-//! that test passing. Measured while establishing this: `2 checks, 0 REBUILDS, 6 pages walked`, so
+//! that test passing. Measured while establishing this: `2 checks, 0 REBUILDS, 6 blocks walked`, so
 //! the reverse mechanism -- the index being rebuilt from the map -- did not fire either and a
 //! decoded index does not rescue the comparison.
 //!
 //! THE CITATION THIS MODULE WAS FIRST WRITTEN WITH WAS WRONG TWICE, and is recorded here because
 //! the wrong one is the plausible one. It named `reconcile_secondary_views_from_bucket_index`
-//! alone, and it named the merge `shard.hashes = fill_absent_elements(hashes, persisted, ..)`.
-//! There is no such expression: `fill_absent_elements` is assigned to `shard.lists`, `shard.zsets`
-//! and `shard.sets` (`:5195`, `:5204`, `:5213`) and never to `hashes`, which takes the merge
+//! alone, and it named the merge `shard.bucket_index.hashes = fill_absent_elements(hashes, persisted, ..)`.
+//! There is no such expression: `fill_absent_elements` is assigned to `shard.bucket_index.lists`, `shard.bucket_index.zsets`
+//! and `shard.bucket_index.sets` (`:5195`, `:5204`, `:5213`) and never to `hashes`, which takes the merge
 //! through `reconcile_from_durable` instead. The refutation does not depend on either detail --
 //! it is stronger without them, because it holds on BOTH load paths rather than one.
 //!
 //! AND ONE TRAP WORTH NAMING, because grepping for the wrong expression leads straight into it.
 //! `recorded_hash_container_invariant.rs` asserts that
-//! `assignments("    shard.hashes = fill_absent_elements(")` is NOT empty, which reads like
+//! `assignments("    shard.bucket_index.hashes = fill_absent_elements(")` is NOT empty, which reads like
 //! evidence that the tree contains such an assignment. It is not: the argument is a PLANTED
 //! STRING LITERAL and the assertion is a self-test on the matcher, checking it can still see a
-//! multi-line assignment. A sweep of `engine/` for `shard.hashes = ` finds only comments and test
+//! multi-line assignment. A sweep of `engine/` for `shard.bucket_index.hashes = ` finds only comments and test
 //! prose. Read a guard's matcher and its arguments, not the shape of its name.
 //!
 //! WHAT IS HERE INSTEAD. `Command::HashGetAll` resolves field names from the container, still
-//! consults the page index, and serves the UNION; and it counts, at read time, each field the
+//! consults the block index, and serves the UNION; and it counts, at read time, each field the
 //! INDEX named that the CONTAINER lacked. That is a run-time measurement against real traffic,
 //! which is strictly stronger than a fixture in one specific way: it samples whatever route each
 //! request took, including routes no fixture drives, and there is no load path between the two
@@ -148,7 +148,7 @@ fn seed(engine: &TemporalEngine, fields: &[&str]) {
     }
 }
 
-/// A FIELD THE PAGE INDEX NO LONGER NAMES IS STILL SERVED, AND NOTHING IS COUNTED.
+/// A FIELD THE BLOCK INDEX NO LONGER NAMES IS STILL SERVED, AND NOTHING IS COUNTED.
 ///
 /// RESTATED DOWN TO ITS ONE REMAINING DIRECTION, AND THE OTHER TWO WERE NOT DROPPED -- THEY ARE
 /// HELD ELSEWHERE. This was `the_hash_read_serves_both_sources_and_counts_what_only_the_index_names`
@@ -159,7 +159,7 @@ fn seed(engine: &TemporalEngine, fields: &[&str]) {
 /// control's "the counter did not move" could only ever pass, and the plant's "the counter moved"
 /// could only ever fail -- which is how it failed, at "the divergence counter did not move (0 ->
 /// 0); a counter that is never seen to move is not evidence". Its own in-function comment had
-/// already diagnosed that and held the arm on "the ungated route". The one-entry-a-page flag is
+/// already diagnosed that and held the arm on "the ungated route". The one-entry-a-block flag is
 /// retired, so there is no ungated route left to hold it on.
 ///
 /// THOSE TWO ARE HELD, WITH THE REASONS THAT MAKE THEM MEAN SOMETHING, BY
@@ -178,10 +178,10 @@ fn seed(engine: &TemporalEngine, fields: &[&str]) {
 ///
 /// THE UNION IS ONE-SIDED NOW, AND THAT IS THE FINDING THIS ARM CARRIES. The module header still
 /// describes `HashGetAll` as serving the union of two sources. Its index half answers from
-/// `shard.hashes` -- it was one of the four consumers that had to move before the element name
+/// `shard.bucket_index.hashes` -- it was one of the four consumers that had to move before the element name
 /// could come off the entry -- so the index contributes no NAMES, only the divergence observation
 /// that can no longer observe anything. What protects the single remaining source is
-/// `fold_hash_map_completeness`, which compares the durable map against the pages' own payloads.
+/// `fold_hash_map_completeness`, which compares the durable map against the blocks' own payloads.
 ///
 /// rust-internal: drives the engine's own served path and its own report surface
 #[test]
@@ -205,7 +205,7 @@ fn an_index_entry_marked_deleted_loses_no_field_and_is_not_counted() {
         fields.len(),
         live_before,
         "the object holds {live_before} live index entries for {} fields written; every element \
-         gets its own page on the write path, so this arm is not in the state it says",
+         gets its own block on the write path, so this arm is not in the state it says",
         fields.len()
     );
 
@@ -213,15 +213,14 @@ fn an_index_entry_marked_deleted_loses_no_field_and_is_not_counted() {
     // it. The blocks are untouched, so the container's own addresses still resolve.
     //
     // IT CANNOT SELECT BY FIELD NAME, AND IT NO LONGER NEEDS TO. It read
-    // `entry.component.as_deref() == Some(INDEX_PLANTED_FIELD)` and then, after the field left the
-    // entry, selected "the object's one live entry" on the belief that one entry a page meant one
-    // entry an OBJECT. It does not: each element is written to its own page, so this object holds
+    // `entry.element_name.as_deref() == Some(INDEX_PLANTED_FIELD)` and then, after the field left the
+    // entry, selected "the object's one live entry" on the belief that one entry a block meant one
+    // entry an OBJECT. It does not: each element is written to its own block, so this object holds
     // three. Marking all of them is the stronger plant anyway -- it leaves the container answering
     // with no help from the index at all -- and the count below pins it to exactly the three above
     // rather than to whatever the walk happened to find.
-    let marked = {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard is loaded");
+    let marked = engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.expect("shard is loaded");
         // THE HANDLES FIRST, THEN THE MARK. `BlockIndexMap` has no `values_mut` -- it is an enum
         // over an inline entry and a sorted vector -- so the matching handles are collected under
         // the read side of the walk and marked through `get_mut` one at a time.
@@ -235,8 +234,8 @@ fn an_index_entry_marked_deleted_loses_no_field_and_is_not_counted() {
                     .block_index
                     .iter()
                     .filter(|(handle, block)| {
-                        !block.deleted
-                            && block.model_id.as_str() == "hash"
+                        !block.deleted()
+                            && block.model_id().as_str() == "hash"
                             && &**named.at(*routing_bucket, **handle) == PLANTED_KEY
                     })
                     .map(|(handle, _)| (*routing_bucket, *handle))
@@ -245,19 +244,19 @@ fn an_index_entry_marked_deleted_loses_no_field_and_is_not_counted() {
             .collect();
         let mut marked = 0usize;
         for (routing_bucket, handle) in targets {
-            let Some(bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) else {
+            let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) else {
                 continue;
             };
             let Some(block) = bucket.block_index.get_mut(&handle) else {
                 continue;
             };
-            if !block.deleted {
-                block.deleted = true;
+            if !block.deleted() {
+                block.set_deleted(true);
                 marked += 1;
             }
         }
         marked
-    };
+    });
     assert_eq!(
         live_before, marked,
         "the plant marked {marked} of {live_before} live entries; a partial plant leaves the index \
@@ -270,6 +269,13 @@ fn an_index_entry_marked_deleted_loses_no_field_and_is_not_counted() {
     );
 
     let before = divergences(&engine);
+    use crate::engine::execute_on_shard::hash_read_divergence::{
+        note_read, sampled_reads_on_this_thread_for_test,
+    };
+    let control_before = sampled_reads_on_this_thread_for_test();
+    note_read();
+    assert_eq!(sampled_reads_on_this_thread_for_test(), control_before + 1);
+    let sampled_reads_before = sampled_reads_on_this_thread_for_test();
     let served_after = served(&engine, PLANTED_KEY);
     let after = divergences(&engine);
 
@@ -290,37 +296,37 @@ fn an_index_entry_marked_deleted_loses_no_field_and_is_not_counted() {
         after - before
     );
 
-    // THE DENOMINATOR IS PUBLISHED AND NON-ZERO, because a count without one is unreadable.
-    let report = engine.hash_read_divergence_report();
-    assert!(
-        report.reads_served >= 2,
-        "the report says {} reads were served over {} divergences; a zero or missing denominator \
-         makes the count say nothing either way",
-        report.reads_served,
-        report.index_named_fields_the_container_lacked
+    // This counter measures dual-source sampling, not every served hash read. The container-only
+    // path cannot compare field names with the block index, so it must not inflate that sample.
+    // Read completeness is established by the exact returned fields above, not by this counter.
+    assert_eq!(
+        sampled_reads_on_this_thread_for_test(),
+        sampled_reads_before,
+        "a container-only read must not count as a dual-source sample"
     );
 }
 
-/// The live hash page entries this object holds.
+/// The live hash block entries this object holds.
 fn live_hash_entries(engine: &TemporalEngine, key: &str) -> usize {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut live = 0usize;
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if !block.deleted
-                && block.model_id.as_str() == "hash"
-                && &**named.at(bucket.routing_bucket, *handle) == key
-            {
-                live += 1;
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut live = 0usize;
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if !block.deleted()
+                    && block.model_id().as_str() == "hash"
+                    && &**named.at(bucket.routing_bucket, *handle) == key
+                {
+                    live += 1;
+                }
             }
         }
-    }
-    live
+        live
+    })
 }
 
-/// Holds the one-entry-a-page gate OFF and puts back whatever was there -- on a normal drop AND
+/// Holds the one-entry-a-block gate OFF and puts back whatever was there -- on a normal drop AND
 /// while unwinding, so a failing arm cannot leak it into every later test in the process.
 ///
 /// `remove_var` IS THE CORRECT RESTORE when the variable was absent: the gate reads through
@@ -331,9 +337,9 @@ fn live_hash_entries(engine: &TemporalEngine, key: &str) -> usize {
 
 /// UNDER THE GATE THERE IS NOTHING FOR THIS COUNTER TO COUNT, AND THAT IS ASSERTED.
 ///
-/// The arm above holds the gate OFF because that is the only route on which a hash page entry still
+/// The arm above holds the gate OFF because that is the only route on which a hash block entry still
 /// names a field. This states the other half: with the gate at its shipped default every hash entry
-/// is page-named, so the same plant -- a field taken off the container and left on the index --
+/// is block-named, so the same plant -- a field taken off the container and left on the index --
 /// produces NO named-only field, the read serves the container's remaining fields and nothing else,
 /// and the counter cannot move.
 ///
@@ -362,15 +368,14 @@ fn under_the_gate_a_hash_entry_names_no_field_so_the_divergence_is_unreachable()
     // counter asserted to zero -- is gone, because an entry has no field name to count and the
     // zero could only ever pass. What is left is the denominator it was a denominator FOR, kept
     // because the serving assertions below are about an index that holds something.
-    let live = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let live = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
         let named = super::BlockObjects::of(&shard.bucket_index);
         let mut live = 0usize;
         for bucket in shard.bucket_index.bucket_map.values() {
             for (handle, block) in &bucket.block_index {
-                if block.deleted
-                    || block.model_id.as_str() != "hash"
+                if block.deleted()
+                    || block.model_id().as_str() != "hash"
                     || &**named.at(bucket.routing_bucket, *handle) != PLANTED_KEY
                 {
                     continue;
@@ -379,7 +384,7 @@ fn under_the_gate_a_hash_entry_names_no_field_so_the_divergence_is_unreachable()
             }
         }
         live
-    };
+    });
     assert!(
         live > 0,
         "the index holds no live hash entry for this object, so a zero below says nothing about \
@@ -390,18 +395,17 @@ fn under_the_gate_a_hash_entry_names_no_field_so_the_divergence_is_unreachable()
     // something for this object -- and it is kept.
 
     const PLANTED_FIELD: &str = "beta";
-    {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("shard is loaded");
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.expect("shard is loaded");
         let fields_of = shard
-            .hashes
+            .bucket_index.hashes
             .elements_mut_for_test(PLANTED_KEY)
             .expect("the container holds the seeded object");
         assert!(
             fields_of.remove(PLANTED_FIELD).is_some(),
             "the container did not hold `{PLANTED_FIELD}`, so this test plants nothing"
         );
-    }
+    });
 
     let before = divergences(&engine);
     let served_after = served(&engine, PLANTED_KEY);
@@ -421,7 +425,7 @@ fn under_the_gate_a_hash_entry_names_no_field_so_the_divergence_is_unreachable()
     );
     assert!(
         !served_after.iter().any(|(name, _)| name.is_empty()),
-        "a field named `\"\"` is being served: {served_after:?}. That is a nameless page entry \
-         defaulted through `unwrap_or_default()`, whose value is the raw page frame"
+        "a field named `\"\"` is being served: {served_after:?}. That is a nameless block entry \
+         defaulted through `unwrap_or_default()`, whose value is the raw block frame"
     );
 }
