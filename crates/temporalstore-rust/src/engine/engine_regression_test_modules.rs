@@ -682,3 +682,5 @@ mod a_block_key_spells_its_numbers_without_the_formatter;
 mod a_list_write_records_its_block_once;
 #[path = "tests/a_feature_aggregate_takes_a_typed_reducer.rs"]
 mod a_feature_aggregate_takes_a_typed_reducer;
+#[path = "tests/the_distinct_bound_is_the_keys_not_one_buckets.rs"]
+mod the_distinct_bound_is_the_keys_not_one_buckets;
