@@ -7,6 +7,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from http.client import HTTPException
 import logging
 from math import isfinite
 import threading
@@ -26,10 +27,14 @@ from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import create_event_notifier
 
-from .blob import BlobClient
+from .blob import BlobClient, BlobMutationDeferred
 
 logger = logging.getLogger(__name__)
 _DELETE_BATCH_SIZE = 128
+_STORE_UPLOAD_BATCH_SIZE = 32
+_INVENTORY_RETRY_INITIAL_SECONDS = 0.25
+_INVENTORY_RETRY_MAX_SECONDS = 2.0
+_MUTATION_COOLDOWN_SECONDS = 1.0
 
 
 def _names(key: ObjectKey, namespace: str = "") -> tuple[str, str]:
@@ -53,6 +58,7 @@ class TemporalStoreL2AdapterConfig(L2AdapterConfigBase):
     remote_storage: bool = False
     lookup_timeout_seconds: float | None = None
     recover_capacity: bool = False
+    payload_metadata: bool = False
 
     @classmethod
     def from_dict(cls, values: dict) -> "TemporalStoreL2AdapterConfig":
@@ -62,6 +68,9 @@ class TemporalStoreL2AdapterConfig(L2AdapterConfigBase):
         recover_capacity = values.get("recover_capacity", cls.recover_capacity)
         if not isinstance(recover_capacity, bool):
             raise ValueError("recover_capacity must be a boolean")
+        payload_metadata = values.get("payload_metadata", cls.payload_metadata)
+        if not isinstance(payload_metadata, bool):
+            raise ValueError("payload_metadata must be a boolean")
         lookup_timeout = values.get("lookup_timeout_seconds")
         config = cls(
             blob_url=str(values.get("blob_url", cls.blob_url)),
@@ -73,6 +82,7 @@ class TemporalStoreL2AdapterConfig(L2AdapterConfigBase):
             namespace=str(values.get("namespace", cls.namespace)),
             remote_storage=remote_storage,
             recover_capacity=recover_capacity,
+            payload_metadata=payload_metadata,
             lookup_timeout_seconds=float(lookup_timeout) if lookup_timeout is not None else None,
         )
         if config.max_capacity_gb <= 0 or config.ttl_seconds < 0:
@@ -88,6 +98,8 @@ class TemporalStoreL2AdapterConfig(L2AdapterConfigBase):
             "namespace isolates one LMCache server's keys and eviction budget; "
             "remote_storage marks a datanode on another host; "
             "recover_capacity enables inventory-backed accounting in a named namespace; "
+            "payload_metadata probes files in a separate namespace and requires "
+            "recover_capacity and ttl_seconds=0; "
             "lookup_timeout_seconds bounds metadata lookup "
             "(defaults to at most one second for remote storage)"
         )
@@ -117,11 +129,21 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
             raise ValueError("lookup_timeout_seconds must be finite and positive")
         if config.recover_capacity and not config.namespace:
             raise ValueError("recover_capacity requires a named namespace")
+        if config.payload_metadata and (not config.recover_capacity or config.ttl_seconds):
+            raise ValueError("payload_metadata requires recover_capacity and ttl_seconds=0")
         super().__init__(capacity)
-        self._inventory_scope = (
-            sha256(config.namespace.encode("utf-8")).digest() if config.recover_capacity else b""
-        )
+        namespace = config.namespace.encode("utf-8") if config.recover_capacity else b""
+        if config.payload_metadata:
+            # Legacy namespaces are valid UTF-8. The leading byte separates the disk layouts.
+            namespace = b"\xff" + namespace
+        self._inventory_scope = sha256(namespace).digest() if config.recover_capacity else b""
         self._inventory_namespace = self._inventory_scope.hex()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._inventory_ready = not config.recover_capacity
+        self._inventory_error: str | None = None
+        self._inventory_stop = threading.Event()
+        self._inventory_thread: threading.Thread | None = None
         self._entries: OrderedDict[ObjectKey | bytes, int] = OrderedDict()
         self._object_keys: dict[bytes, ObjectKey] = {}
         self._uncertain: set[bytes] = set()
@@ -129,6 +151,8 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
         self._blob = BlobClient(
             config.blob_url, config.timeout_seconds,
             reuse_read_connection=True, reuse_mutation_connection=True,
+            legacy_names=not config.recover_capacity,
+            mutation_cooldown_seconds=_MUTATION_COOLDOWN_SECONDS if config.remote_storage else 0.0,
         )
         from urllib.parse import urlsplit
         data = urlsplit(config.data_url)
@@ -144,25 +168,40 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
                 host=data.hostname, port=data.port or 80,
                 shard_id=config.shard_id, timeout_seconds=lookup_timeout,
             )
+        self._lookup_blob = (
+            BlobClient(config.blob_url, lookup_timeout, reuse_read_connection=True, legacy_names=False)
+            if config.payload_metadata else None
+        )
+        retry_inventory = None
         if self._inventory_namespace:
+            inventory_blob = BlobClient(
+                config.blob_url, min(config.timeout_seconds, lookup_timeout),
+                reuse_mutation_connection=True,
+            )
             try:
-                self._entries.update(self._blob.inventory(self._inventory_namespace))
-                self._used = sum(self._entries.values())
+                self._restore_inventory(inventory_blob)
+            except (OSError, HTTPException) as error:
+                self._inventory_error = type(error).__name__
+                logger.warning("TemporalStore L2 inventory unavailable at startup: %s", error)
+                retry_inventory = inventory_blob
             except Exception:
+                if self._lookup_blob is not None:
+                    self._lookup_blob.close()
                 self._blob.close()
                 self._data.close()
                 if self._lookup_data is not self._data:
                     self._lookup_data.close()
                 raise
+            finally:
+                if retry_inventory is None:
+                    inventory_blob.close()
         self._store_event = create_event_notifier()
         self._lookup_event = create_event_notifier()
         self._load_event = create_event_notifier()
         self._store_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ts-l2-store")
         self._lookup_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ts-l2-lookup")
         self._load_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ts-l2-load")
-        self._lock = threading.Lock()
         self._next_id = 0
-        self._closed = False
         self._locked: dict[ObjectKey | bytes, int] = {}
         self._evicting: set[ObjectKey | bytes] = set()
         self._publishing: set[ObjectKey | bytes] = set()
@@ -172,6 +211,45 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
         self._done_store: dict[L2TaskId, L2StoreResult] = {}
         self._done_lookup: dict[L2TaskId, Bitmap] = {}
         self._done_load: dict[L2TaskId, Bitmap] = {}
+        if retry_inventory is not None:
+            self._inventory_thread = threading.Thread(
+                target=self._retry_inventory, args=(retry_inventory,), name="ts-l2-inventory", daemon=True,
+            )
+            self._inventory_thread.start()
+
+    def _restore_inventory(self, blob: BlobClient) -> None:
+        if self._config.payload_metadata:
+            blob.probe_many([])
+        entries = OrderedDict(blob.inventory(self._inventory_namespace, self._inventory_stop))
+        used = sum(entries.values())
+        with self._lock:
+            if self._closed:
+                return
+            self._entries = entries
+            self._used = used
+            self._inventory_error = None
+            self._inventory_ready = True
+
+    def _retry_inventory(self, blob: BlobClient) -> None:
+        delay = _INVENTORY_RETRY_INITIAL_SECONDS
+        try:
+            while not self._inventory_stop.wait(delay):
+                try:
+                    self._restore_inventory(blob)
+                except (OSError, HTTPException) as error:
+                    with self._lock:
+                        self._inventory_error = type(error).__name__
+                    delay = min(delay * 2, _INVENTORY_RETRY_MAX_SECONDS)
+                except Exception as error:
+                    with self._lock:
+                        self._inventory_error = type(error).__name__
+                    logger.exception("TemporalStore L2 inventory could not be loaded")
+                    return
+                else:
+                    return
+        finally:
+            blob.close()
+
 
     def get_store_event_fd(self) -> int:
         return self._store_event.fileno()
@@ -193,8 +271,10 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
     ) -> L2TaskId:
         with self._lock:
             task_id = self._allocate_task_id()
-            if self._closed:
+            if self._closed or not self._inventory_ready:
                 self._done_store[task_id] = L2StoreResult(False, 0)
+                if not self._closed:
+                    self._store_event.notify()
             else:
                 self._store_pool.submit(self._store, task_id, list(keys), list(objects))
         return task_id
@@ -209,8 +289,16 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
     ) -> L2TaskId:
         with self._lock:
             task_id = self._allocate_task_id()
-            if self._closed:
+            # An empty recovered inventory cannot produce a hit.
+            if (
+                self._closed
+                or not self._inventory_ready
+                or not keys
+                or (self._inventory_scope and not self._entries)
+            ):
                 self._done_lookup[task_id] = Bitmap(len(keys))
+                if not self._closed:
+                    self._lookup_event.notify()
             else:
                 self._lookup_pool.submit(self._lookup, task_id, list(keys))
         return task_id
@@ -234,8 +322,10 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
     ) -> L2TaskId:
         with self._lock:
             task_id = self._allocate_task_id()
-            if self._closed:
+            if self._closed or not self._inventory_ready:
                 self._done_load[task_id] = Bitmap(len(keys))
+                if not self._closed:
+                    self._load_event.notify()
             else:
                 self._load_pool.submit(self._load, task_id, list(keys), list(objects))
         return task_id
@@ -251,8 +341,13 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
     def report_status(self) -> dict:
         with self._lock:
             return {
-                "is_healthy": not self._closed,
+                "is_healthy": not self._closed and self._inventory_ready,
                 "adapter": "temporalstore",
+                "inventory_ready": self._inventory_ready,
+                "inventory_error": self._inventory_error,
+                "mutations_available": (
+                    not self._closed and self._inventory_ready and self._blob.mutations_available()
+                ),
                 "stores": self._stores,
                 "loads": self._loads,
                 "lookups": self._lookups,
@@ -281,28 +376,28 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
         digest = key.hex()
         return f"lmcache/v2/{namespace}/{digest[:2]}/{digest}", f"lmcache:v2:{namespace}:{digest}"
 
-    def _delete_key(self, key: ObjectKey | bytes) -> None:
-        blob_name, metadata_name = self._key_names(key)
-        self._blob.delete(blob_name)
-        self._data.execute({"kind": "common_delete", "key": metadata_name})
-
-    def _remove_unconfirmed_store(self, key: ObjectKey | bytes, size: int) -> None:
-        try:
-            self._delete_key(key)
-        except Exception:
-            logger.exception("TemporalStore L2 failed to remove incomplete entry")
-            if isinstance(key, bytes):
-                # A lost upload receipt can leave a complete file on disk.
-                # Charge its full size until a delete confirms reclamation.
-                with self._lock:
-                    self._entries[key] = size
-                    self._uncertain.add(key)
-                    self._used += size
+    def _remove_unconfirmed_stores(self, items: list[tuple[ObjectKey | bytes, int]]) -> None:
+        for offset in range(0, len(items), _DELETE_BATCH_SIZE):
+            group = items[offset:offset + _DELETE_BATCH_SIZE]
+            targets = [key for key, _ in group]
+            cleanup = self._blob.mutations_available()
+            with self._lock:
+                if cleanup:
+                    self._evicting.update(targets)
+                for key, size in group:
+                    if isinstance(key, bytes):
+                        # A lost receipt can leave a complete file on disk.
+                        # Hold its capacity until both deletions are confirmed.
+                        self._used += size - self._entries.get(key, 0)
+                        self._entries[key] = size
+                        self._uncertain.add(key)
+            if cleanup:
+                self._delete_reserved(targets)
 
     def _make_room(self, needed: int) -> bool:
         if needed > self._max_capacity_bytes:
             return False
-        while True:
+        while self._blob.mutations_available():
             with self._lock:
                 shortage = self._used + needed - self._max_capacity_bytes
                 if shortage <= 0:
@@ -318,14 +413,17 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
                 self._evicting.update(victims)
             if not victims or not self._delete_reserved(victims):
                 return False
+        return False
 
     def delete(self, keys: list[ObjectKey]) -> None:
         with self._lock:
-            if not self._closed:
+            if not self._closed and self._inventory_ready:
                 self._store_pool.submit(self._delete_many, list(keys))
 
     def _delete_many(self, keys: list[ObjectKey]) -> None:
         for offset in range(0, len(keys), _DELETE_BATCH_SIZE):
+            if not self._blob.mutations_available():
+                break
             self._delete_batch(keys[offset:offset + _DELETE_BATCH_SIZE])
 
     def _delete_batch(self, keys: list[ObjectKey]) -> None:
@@ -342,10 +440,15 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
 
     def _delete_reserved(self, reserved: list[ObjectKey | bytes]) -> int:
         deleted = []
+        attempted = False
         try:
             names = [self._key_names(key) for key in reserved]
             try:
+                attempted = True
                 removed = self._blob.delete_many([blob for blob, _ in names])
+            except BlobMutationDeferred:
+                attempted = False
+                return 0
             except Exception:
                 logger.exception("TemporalStore L2 blob delete batch failed")
                 return 0
@@ -358,20 +461,28 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
                 return 0
 
             deleted = list(commands)
-            try:
-                self._data.batch_execute(list(commands.values()))
-            except Exception:
-                # A batch error can follow a partial commit. Deleting metadata
-                # again is idempotent while this store worker owns the keys.
-                logger.exception("TemporalStore L2 metadata delete batch failed")
-                deleted = []
-                for key, command in commands.items():
-                    try:
-                        self._data.execute(command)
-                    except Exception:
-                        logger.exception("TemporalStore L2 metadata delete failed")
-                    else:
-                        deleted.append(key)
+            if not self._config.payload_metadata:
+                try:
+                    self._data.batch_execute(list(commands.values()))
+                except Exception as error:
+                    if isinstance(error, (OSError, HTTPException)):
+                        self._blob.defer_mutations()
+                    # A batch error can follow a partial commit. Deleting metadata
+                    # again is idempotent while this store worker owns the keys.
+                    logger.exception("TemporalStore L2 metadata delete batch failed")
+                    deleted = []
+                    for key, command in commands.items():
+                        if not self._blob.mutations_available():
+                            break
+                        try:
+                            self._data.execute(command)
+                        except Exception as error:
+                            logger.exception("TemporalStore L2 metadata delete failed")
+                            if self._config.remote_storage and isinstance(error, (OSError, HTTPException)):
+                                self._blob.defer_mutations()
+                                break
+                        else:
+                            deleted.append(key)
 
             with self._lock:
                 accounted = []
@@ -391,7 +502,7 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
             return len(deleted)
         finally:
             with self._lock:
-                if self._inventory_namespace:
+                if self._inventory_namespace and attempted:
                     confirmed = set(deleted)
                     self._uncertain.update(
                         key for key in reserved
@@ -399,7 +510,7 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
                     )
                 self._evicting.difference_update(reserved)
 
-    def _publish_stores(self, pending: dict[ObjectKey | bytes, tuple[int, bool, ObjectKey]]) -> int:
+    def _publish_metadata(self, pending: dict[ObjectKey | bytes, tuple[int, bool, ObjectKey]]) -> None:
         commands = []
         for key, (size, _, _) in pending.items():
             command = {
@@ -411,15 +522,22 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
                 command["ttl_ms"] = self._config.ttl_seconds * 1000
             commands.append(command)
         try:
+            if not self._blob.mutations_available():
+                raise BlobMutationDeferred("metadata publication is waiting for the datanode")
             self._data.batch_execute(commands)
-        except Exception:
+        except Exception as error:
+            if isinstance(error, (OSError, HTTPException)):
+                self._blob.defer_mutations()
             # A failed batch may have committed some commands. Remove any new
             # entries from this batch so a later lookup cannot see a partial write.
-            for key, (size, uploaded, _) in pending.items():
-                if uploaded:
-                    self._remove_unconfirmed_store(key, size)
+            self._remove_unconfirmed_stores([
+                (key, size) for key, (size, uploaded, _) in pending.items() if uploaded
+            ])
             raise
 
+    def _publish_stores(self, pending: dict[ObjectKey | bytes, tuple[int, bool, ObjectKey]]) -> int:
+        if not self._config.payload_metadata:
+            self._publish_metadata(pending)
         uploaded = [(key, size, original) for key, (size, wrote, original) in pending.items() if wrote]
         total = sum(size for _, size, _ in uploaded)
         with self._lock:
@@ -443,9 +561,39 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
         success = len(keys) == len(objects)
         pending: dict[ObjectKey | bytes, tuple[int, bool, ObjectKey]] = {}
         pending_bytes = 0
+        uploads: list[tuple[ObjectKey | bytes, str, memoryview]] = []
+
+        def upload() -> None:
+            nonlocal success, pending_bytes
+            if not uploads:
+                return
+            try:
+                written = self._blob.put_many([(name, payload) for _, name, payload in uploads])
+                if len(written) != len(uploads):
+                    raise OSError("blob receipt count differs from the upload count")
+            except Exception:
+                logger.exception("TemporalStore L2 payload write failed")
+                written = [False] * len(uploads)
+            failed = []
+            unconfirmed = []
+            for (key, _, _), stored in zip(uploads, written, strict=True):
+                if stored:
+                    continue
+                size, _, _ = pending.pop(key)
+                pending_bytes -= size
+                success = False
+                failed.append(key)
+                if stored is False and isinstance(key, bytes):
+                    unconfirmed.append((key, size))
+            if failed:
+                self._remove_unconfirmed_stores(unconfirmed)
+                with self._lock:
+                    self._publishing.difference_update(failed)
+            uploads.clear()
 
         def publish() -> None:
             nonlocal success, transferred, pending_bytes
+            upload()
             if not pending:
                 return
             try:
@@ -460,16 +608,19 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
                 pending_bytes = 0
 
         try:
+            if self._uncertain:
+                self._delete_many([key for key in keys if self._identity(key) in self._uncertain])
             for original, obj in zip(keys, objects):
+                if not self._blob.mutations_available():
+                    success = False
+                    break
                 key = self._identity(original)
                 size = obj.get_size()
                 if key in pending:
                     continue
                 if key in self._uncertain:
-                    self._delete_batch([original])
-                    if key in self._uncertain:
-                        success = False
-                        continue
+                    success = False
+                    continue
                 with self._lock:
                     known_size = self._entries.get(key)
                 if known_size is not None:
@@ -497,17 +648,18 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
                     payload = memoryview(obj.byte_array).cast("B")[:size]
                     if len(payload) != size:
                         raise ValueError("memory object length changed during store")
-                    self._blob.put(self._key_names(key)[0], payload)
+                    name, _ = self._key_names(key)
                 except Exception:
                     success = False
                     logger.exception("TemporalStore L2 payload write failed")
-                    if isinstance(key, bytes):
-                        self._remove_unconfirmed_store(key, size)
                     with self._lock:
                         self._publishing.discard(key)
                     continue
                 pending[key] = (size, True, original)
                 pending_bytes += size
+                uploads.append((key, name, payload))
+                if len(uploads) == _STORE_UPLOAD_BATCH_SIZE:
+                    upload()
         except Exception:
             success = False
             logger.exception("TemporalStore L2 store task failed")
@@ -532,13 +684,19 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
                 self._locked[key] = self._locked.get(key, 0) + 1
                 reserved.append((index, key))
         try:
-            commands = [
-                {"kind": "common_exists", "key": self._key_names(key)[1]}
-                for _, key in reserved
-            ]
-            answers = self._lookup_data.batch_execute(commands) if commands else []
-            for (index, _), answer in zip(reserved, answers):
-                if answer.get("kind") == "integer" and answer.get("value") == 1:
+            if self._lookup_blob is not None:
+                found = self._lookup_blob.probe_many([
+                    (self._key_names(key)[0], self._entries[key]) for _, key in reserved
+                ]) if reserved else []
+            else:
+                commands = [
+                    {"kind": "common_exists", "key": self._key_names(key)[1]}
+                    for _, key in reserved
+                ]
+                answers = self._lookup_data.batch_execute(commands) if commands else []
+                found = (answer.get("kind") == "integer" and answer.get("value") == 1 for answer in answers)
+            for (index, _), present in zip(reserved, found):
+                if present:
                     bitmap.set(index)
         except Exception:
             logger.exception("TemporalStore L2 lookup failed")
@@ -586,11 +744,16 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
             if self._closed:
                 return
             self._closed = True
+            self._inventory_stop.set()
+        if self._inventory_thread is not None:
+            self._inventory_thread.join()
         for pool in (self._store_pool, self._lookup_pool, self._load_pool):
             pool.shutdown(wait=True)
         if self._lookup_data is not self._data:
             self._lookup_data.close()
         self._data.close()
+        if self._lookup_blob is not None:
+            self._lookup_blob.close()
         self._blob.close()
         self._store_event.close()
         self._lookup_event.close()

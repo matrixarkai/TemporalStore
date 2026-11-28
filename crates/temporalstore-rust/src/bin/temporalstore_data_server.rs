@@ -29,7 +29,7 @@ use temporalstore_rust::http::{
     post_json_with_options_and_headers, serve_with_stream_handler, HttpRequest,
     HttpRequestOptions, StreamAction, StreamTransfer,
 };
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use temporalstore_rust::ingestion::{FlinkCheckpointStatus, IngestionBatchRequest};
 use temporalstore_rust::meta::{
     AckResponse, GetTableTopologyRequest, LoadFinishRequest, ShardStatLoad, RegisterServerRequest,
@@ -737,7 +737,10 @@ fn main() {
                 lmcache_blob_inventory::handle(&request.body, &blob_store)
             }
             ("POST", "/batch_delete_blobs") => {
-                handle_blob_batch_delete(&request.body, &blob_store, &handler_block_runtime)
+                handle_blob_batch_delete(&request.body, &blob_store)
+            }
+            ("POST", "/batch_probe_blobs") => {
+                handle_blob_batch_probe(&request.body, &blob_store)
             }
 
             ("GET", "/metrics") => {
@@ -1393,7 +1396,6 @@ struct BlobDeleteBatchRequest {
 fn handle_blob_batch_delete(
     body: &[u8],
     blob_store: &FileObjectStore,
-    runtime: &tokio::runtime::Runtime,
 ) -> (u16, Vec<u8>) {
     if body.len() > MAX_BLOB_DELETE_BATCH_BODY {
         return json_response(
@@ -1416,32 +1418,165 @@ fn handle_blob_batch_delete(
             &Status::error("blob_delete_batch_too_large", "at most 256 blob keys per batch"),
         );
     }
-    let deleted = runtime.block_on(async {
-        let mut deleted = Vec::with_capacity(request.keys.len());
-        for key in request.keys {
-            deleted.push(!key.is_empty() && blob_store.delete(&key).await.is_ok());
-        }
-        deleted
-    });
+    // The HTTP listener already runs this request on its own thread.
+    let deleted: Vec<_> = request
+        .keys
+        .iter()
+        .map(|key| !key.is_empty() && delete_local_blob(blob_store, key).is_ok())
+        .collect();
     json_response(200, &serde_json::json!({ "deleted": deleted }))
 }
 
-const MAX_BLOB_READ_BATCH_KEYS: usize = 32;
-const MAX_BLOB_READ_BATCH_BODY: usize = 64 * 1024;
-const MAX_BLOB_READ_BATCH_PAYLOAD: usize = 512 * 1024 * 1024;
+fn handle_blob_batch_probe(body: &[u8], store: &FileObjectStore) -> (u16, Vec<u8>) {
+    if body.len() > MAX_BLOB_BATCH_BODY {
+        return json_response(
+            413,
+            &Status::error("batch_too_large", "blob probe body exceeds 64 KiB"),
+        );
+    }
+    let items: Vec<BlobBatchItem> = match serde_json::from_slice::<Vec<BlobBatchItem>>(body) {
+        Ok(items) if items.len() <= MAX_BLOB_DELETE_BATCH_KEYS => items,
+        _ => {
+            return json_response(
+                400,
+                &Status::error("bad_request", "invalid blob probe batch"),
+            )
+        }
+    };
+    let mut found = Vec::with_capacity(items.len());
+    for item in items {
+        let path = match store.object_path(&item.key) {
+            Ok(path) if !item.key.is_empty() => path,
+            _ => {
+                return json_response(400, &Status::error("bad_request", "invalid blob probe key"))
+            }
+        };
+        match fs::symlink_metadata(path) {
+            Ok(meta) => found.push(meta.is_file() && meta.len() == item.length as u64),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => found.push(false),
+            Err(_) => {
+                return json_response(
+                    500,
+                    &Status::error("blob_probe_failed", "unable to inspect blob"),
+                )
+            }
+        }
+    }
+    json_response(200, &found)
+}
+
+fn delete_local_blob(blob_store: &FileObjectStore, key: &str) -> std::io::Result<()> {
+    let path = blob_store.object_path(key).map_err(std::io::Error::other)?;
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+const MAX_BLOB_BATCH_KEYS: usize = 32;
+const MAX_BLOB_BATCH_BODY: usize = 64 * 1024;
+const MAX_BLOB_BATCH_PAYLOAD: usize = 512 * 1024 * 1024;
 
 #[derive(serde::Deserialize)]
-struct BlobBatchReadItem {
+struct BlobBatchItem {
     key: String,
     length: usize,
+}
+
+fn read_blob_body_exact(
+    transfer: &mut StreamTransfer,
+    mut buffer: &mut [u8],
+) -> std::io::Result<()> {
+    while !buffer.is_empty() {
+        let count = transfer.read_body(buffer)?;
+        if count == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buffer = &mut buffer[count..];
+    }
+    Ok(())
+}
+
+fn stream_blob_batch_write(
+    transfer: &mut StreamTransfer,
+    store: &FileObjectStore,
+    chunk_bytes: usize,
+) -> std::io::Result<()> {
+    let mut encoded_length = [0u8; 4];
+    read_blob_body_exact(transfer, &mut encoded_length)?;
+    let control_len = u32::from_be_bytes(encoded_length) as usize;
+    let items = if control_len <= MAX_BLOB_BATCH_BODY
+        && control_len <= transfer.body_len().saturating_sub(encoded_length.len())
+    {
+        let mut control = vec![0; control_len];
+        read_blob_body_exact(transfer, &mut control)?;
+        serde_json::from_slice::<Vec<BlobBatchItem>>(&control).ok()
+    } else {
+        None
+    };
+    let paths = items.and_then(|items| {
+        if items.is_empty() || items.len() > MAX_BLOB_BATCH_KEYS {
+            return None;
+        }
+        let payload_len = items
+            .iter()
+            .try_fold(0usize, |sum, item| sum.checked_add(item.length))?;
+        if payload_len > MAX_BLOB_BATCH_PAYLOAD
+            || transfer.body_len() != encoded_length.len() + control_len + payload_len
+        {
+            return None;
+        }
+        let mut names = BTreeSet::new();
+        items
+            .iter()
+            .map(|item| {
+                if item.key.is_empty() || !names.insert(item.key.as_str()) {
+                    return None;
+                }
+                Some((store.object_path(&item.key).ok()?, item.length))
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let Some(paths) = paths else {
+        transfer.drain_body()?;
+        write_stream_json(
+            transfer,
+            400,
+            &Status::error("bad_request", "invalid blob write batch"),
+        );
+        return Ok(());
+    };
+
+    let largest = paths.iter().map(|(_, length)| *length).max().unwrap_or(0);
+    let mut buffer = vec![0; largest.min(chunk_bytes.max(1))];
+    let mut statuses = Vec::with_capacity(paths.len());
+    for (path, length) in paths {
+        let mut remaining = length;
+        let result = replace_blob_with_buffer(&path, length, &mut buffer, |out| {
+            let count = transfer.read_body(out)?;
+            remaining -= count;
+            Ok(count)
+        });
+        // A filesystem error can occur before all bytes for this entry arrive.
+        // Consume the rest of that entry before beginning the next file.
+        while remaining > 0 {
+            let count = remaining.min(buffer.len());
+            read_blob_body_exact(transfer, &mut buffer[..count])?;
+            remaining -= count;
+        }
+        statuses.push(u8::from(result.is_ok()));
+    }
+
+    transfer.send_head(200, "application/octet-stream", statuses.len())?;
+    transfer.write_chunk(&statuses)?;
+    transfer.flush()
 }
 
 fn stream_blob_batch_read(
     transfer: &mut StreamTransfer,
     store: &FileObjectStore,
-    chunk_bytes: usize,
 ) -> std::io::Result<()> {
-    if transfer.body_len() > MAX_BLOB_READ_BATCH_BODY {
+    if transfer.body_len() > MAX_BLOB_BATCH_BODY {
         transfer.drain_body()?;
         write_stream_json(
             transfer,
@@ -1455,15 +1590,8 @@ fn stream_blob_batch_read(
     }
 
     let mut body = vec![0; transfer.body_len()];
-    let mut offset = 0;
-    while offset < body.len() {
-        let count = transfer.read_body(&mut body[offset..])?;
-        if count == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        offset += count;
-    }
-    let Ok(items) = serde_json::from_slice::<Vec<BlobBatchReadItem>>(&body) else {
+    read_blob_body_exact(transfer, &mut body)?;
+    let Ok(items) = serde_json::from_slice::<Vec<BlobBatchItem>>(&body) else {
         write_stream_json(
             transfer,
             400,
@@ -1477,8 +1605,8 @@ fn stream_blob_batch_read(
     let expected = items
         .iter()
         .try_fold(0usize, |sum, item| sum.checked_add(item.length));
-    if items.len() > MAX_BLOB_READ_BATCH_KEYS
-        || expected.is_none_or(|length| length > MAX_BLOB_READ_BATCH_PAYLOAD)
+    if items.len() > MAX_BLOB_BATCH_KEYS
+        || expected.is_none_or(|length| length > MAX_BLOB_BATCH_PAYLOAD)
     {
         write_stream_json(
             transfer,
@@ -1503,29 +1631,19 @@ fn stream_blob_batch_read(
         }
     }
     let payload_len = files.iter().map(|(_, length)| *length).sum::<usize>();
-    let max_file = files.iter().map(|(_, length)| *length).max().unwrap_or(0);
     transfer.send_head(
         200,
         "application/octet-stream",
         statuses.len() + payload_len,
     )?;
     transfer.write_chunk(&statuses)?;
-    let mut buffer = vec![0u8; chunk_bytes.max(1).min(max_file)];
-    for (mut file, mut remaining) in files {
-        while remaining > 0 {
-            let n = remaining.min(buffer.len());
-            file.read_exact(&mut buffer[..n])?;
-            transfer.write_chunk(&buffer[..n])?;
-            remaining -= n;
-        }
+    for (file, length) in files {
+        transfer.write_file(file, length as u64)?;
     }
     transfer.flush()
 }
 
-fn open_blob_for_batch(
-    store: &FileObjectStore,
-    item: &BlobBatchReadItem,
-) -> (u8, Option<fs::File>) {
+fn open_blob_for_batch(store: &FileObjectStore, item: &BlobBatchItem) -> (u8, Option<fs::File>) {
     if item.key.is_empty() {
         return (2, None);
     }
@@ -1545,12 +1663,12 @@ fn open_blob_for_batch(
     }
 }
 
-/// Streamed attachment endpoint (zero-copy / no full-body buffering).
+/// Streamed attachment endpoint.
 ///
 /// `POST|PUT /blob/<key>` copies the request body into a staging file in
 /// `chunk_bytes` slices and publishes the replacement once the full body has
-/// arrived. It returns a JSON receipt. `GET /blob/<key>` `stat`s the stored object, sends the
-/// `Content-Length`, then streams the file to the socket in `chunk_bytes` slices.
+/// arrived. It returns a JSON receipt. `GET /blob/<key>` checks the stored object, sends
+/// its content length and streams exactly that many bytes to the socket.
 ///
 /// The handler owns every `/blob/<key>` request (always returns
 /// `StreamAction::Handled`); any other path is `Declined` so the buffered handler
@@ -1573,8 +1691,23 @@ fn handle_blob_stream(
     peer_addrs: Option<&[String]>,
     peer_timeout_ms: u64,
 ) -> StreamAction {
+    if head.path == "/batch_write_blobs" {
+        let result = match head.method.as_str() {
+            "GET" => transfer.drain_body().and_then(|_| {
+                transfer.send_head(200, "application/octet-stream", 0)?;
+                transfer.flush()
+            }),
+            "POST" => stream_blob_batch_write(transfer, blob_store, chunk_bytes),
+            _ => return StreamAction::Declined,
+        };
+        if let Err(error) = result {
+            debug!(%error, "blob batch write ended early");
+            transfer.abort_response();
+        }
+        return StreamAction::Handled;
+    }
     if head.method == "POST" && head.path == "/batch_read_blobs" {
-        if let Err(error) = stream_blob_batch_read(transfer, blob_store, chunk_bytes) {
+        if let Err(error) = stream_blob_batch_read(transfer, blob_store) {
             debug!(%error, "blob batch read ended early");
             transfer.abort_response();
         }
@@ -1627,7 +1760,7 @@ fn handle_blob_stream(
                 );
                 return StreamAction::Handled;
             }
-            match stream_blob_download(transfer, blob_store, chunk_bytes, key) {
+            match stream_blob_download(transfer, blob_store, key) {
                 Ok(true) => {}
                 Ok(false) => {
                     // Local miss. Try cross-peer fetch unless this request is
@@ -1663,7 +1796,7 @@ fn handle_blob_stream(
                 }
                 // A mid-stream socket error: the head is already sent, nothing to
                 // recover; drop the connection.
-                Err(_) => {}
+                Err(_) => transfer.abort_response(),
             }
             StreamAction::Handled
         }
@@ -1677,7 +1810,7 @@ fn handle_blob_stream(
                 );
                 return StreamAction::Handled;
             }
-            match runtime.block_on(blob_store.delete(key)) {
+            match delete_local_blob(blob_store, key) {
                 Ok(()) => write_stream_json(transfer, 200, &Status::ok()),
                 Err(err) => write_stream_json(
                     transfer,
@@ -2020,6 +2153,16 @@ fn replace_blob_from_body(
     path: &std::path::Path,
     length: usize,
     chunk_bytes: usize,
+    read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+) -> std::io::Result<(u64, u64, u64)> {
+    let mut buffer = vec![0u8; chunk_bytes.max(1).min(length)];
+    replace_blob_with_buffer(path, length, &mut buffer, read)
+}
+
+fn replace_blob_with_buffer(
+    path: &std::path::Path,
+    length: usize,
+    buffer: &mut [u8],
     mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
 ) -> std::io::Result<(u64, u64, u64)> {
     let parent = path
@@ -2030,7 +2173,6 @@ fn replace_blob_from_body(
     let mut file = tempfile::Builder::new()
         .prefix(".blob-upload-")
         .tempfile_in(parent)?;
-    let mut buffer = vec![0u8; chunk_bytes.max(1).min(length)];
     let mut remaining = length;
     let mut chunks = 0u64;
     while remaining > 0 {
@@ -2063,28 +2205,20 @@ fn replace_blob_from_body(
 fn stream_blob_download(
     transfer: &mut StreamTransfer,
     blob_store: &Arc<FileObjectStore>,
-    chunk_bytes: usize,
     key: &str,
 ) -> std::io::Result<bool> {
     let path = match blob_store.object_path(key) {
         Ok(path) => path,
         Err(_) => return Ok(false),
     };
-    let mut file = match std::fs::File::open(&path) {
+    let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err),
     };
     let length = file.metadata()?.len() as usize;
     transfer.send_head(200, "application/octet-stream", length)?;
-    let mut buf = vec![0u8; chunk_bytes.min(length)];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        transfer.write_chunk(&buf[..n])?;
-    }
+    transfer.write_file(file, length as u64)?;
     transfer.flush()?;
     Ok(true)
 }
@@ -3110,7 +3244,7 @@ mod tests {
         ] {
             let (status, file) = open_blob_for_batch(
                 &store,
-                &BlobBatchReadItem {
+                &BlobBatchItem {
                     key: key.to_string(),
                     length,
                 },
@@ -3121,6 +3255,8 @@ mod tests {
 
     #[test]
     fn a_blob_replacement_requires_every_declared_byte_before_publishing() {
+        use std::io::Read as _;
+
         let work = tempdir().unwrap();
         let key = work.path().join("nested").join("cache");
         std::fs::create_dir_all(key.parent().unwrap()).unwrap();
@@ -3152,24 +3288,25 @@ mod tests {
         std::fs::write(root.join("valid"), b"blob").unwrap();
         std::fs::write(work.path().join("outside"), b"keep").unwrap();
         let store = FileObjectStore::new(root.clone());
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        fs::create_dir(root.join("directory")).unwrap();
 
         let oversized = serde_json::to_vec(
             &serde_json::json!({"keys": vec!["valid"; MAX_BLOB_DELETE_BATCH_KEYS + 1]}),
         )
         .unwrap();
-        assert_eq!(400, handle_blob_batch_delete(&oversized, &store, &runtime).0);
+        assert_eq!(400, handle_blob_batch_delete(&oversized, &store).0);
         assert!(root.join("valid").is_file());
 
-        let request = br#"{"keys":["valid","missing","../outside","","valid"]}"#;
-        let (status, reply) = handle_blob_batch_delete(request, &store, &runtime);
+        let request = br#"{"keys":["valid","missing","directory","../outside","","valid"]}"#;
+        let (status, reply) = handle_blob_batch_delete(request, &store);
         assert_eq!(200, status);
         let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(
             reply["deleted"],
-            serde_json::json!([true, true, false, false, true])
+            serde_json::json!([true, true, false, false, false, true])
         );
         assert!(!root.join("valid").exists());
+        assert!(root.join("directory").is_dir());
         assert!(work.path().join("outside").is_file());
     }
 
