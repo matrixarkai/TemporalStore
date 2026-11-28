@@ -188,3 +188,72 @@ fn the_write_path_leaves_the_bucket_ttl_alone_where_it_takes_the_targeted_loop()
         );
     }
 }
+
+#[test]
+fn ttl_finish_indexes_only_expiring_owners_as_clean_buckets_grow() {
+    use crate::engine::state::measure_block_identity_visits_for_test;
+    use crate::engine::storage_bucket_internals::refresh_bucket_runtime_flags_after_reconstruct;
+
+    for count in [256, 8_192] {
+        let mut shard = a_shard_with_blocks(count, false);
+        let expiring = count - 1;
+        crate::engine::set_expiry(&mut shard, format!("expiring-{expiring}"), FAR_FUTURE_MS);
+        let before = crate::engine::now_ms();
+        let (_, scoped_visits) = measure_block_identity_visits_for_test(|| {
+            refresh_bucket_runtime_flags_after_reconstruct(&mut shard);
+        });
+        assert_eq!(scoped_visits, 1);
+        let observed = ttl_of(&shard, expiring).expect("the expiring bucket has a TTL");
+        let after = crate::engine::now_ms();
+        assert!((FAR_FUTURE_MS - after..=FAR_FUTURE_MS - before).contains(&observed));
+        assert_eq!(ttl_of(&shard, 0), None);
+        let before = crate::engine::now_ms();
+        let (_, full_visits) = measure_block_identity_visits_for_test(|| {
+            refresh_bucket_runtime_flags(&mut shard);
+        });
+        assert_eq!(full_visits, count as usize);
+        let observed = ttl_of(&shard, expiring).expect("the expiring bucket has a TTL");
+        let after = crate::engine::now_ms();
+        assert!((FAR_FUTURE_MS - after..=FAR_FUTURE_MS - before).contains(&observed));
+        assert_eq!(ttl_of(&shard, 0), None);
+        eprintln!("TTL identity visits: {count} buckets, reconstruct {scoped_visits}, full {full_visits}");
+    }
+}
+
+#[test]
+fn ttl_finish_resolves_live_positions_and_tombstone_only_keys() {
+    use crate::engine::storage_bucket_internals::{
+        refresh_bucket_runtime_flags_after_reconstruct, StoredModelKind,
+    };
+    use std::sync::Arc;
+
+    let mut shard = a_shard_with_blocks(3, false);
+    let tombstone_key: Arc<str> = Arc::from("deleted-element");
+    let kind = StoredModelKind::from_stored_name("hash").unwrap();
+    let block = BlockIndex::new(kind, Default::default(), true, true);
+    let index = &mut shard.bucket_index;
+    let mut bucket = index.bucket_map.get_mut(&1).unwrap();
+    bucket.record_tombstone_element(&tombstone_key, kind, "field", &block.address);
+    bucket.insert_block(&tombstone_key, block, &mut index.block_slab_live);
+    drop(bucket);
+
+    crate::engine::set_expiry(&mut shard, "expiring-0".to_owned(), FAR_FUTURE_MS);
+    crate::engine::set_expiry(&mut shard, tombstone_key.to_string(), FAR_FUTURE_MS);
+    crate::engine::set_expiry(&mut shard, "expiring-2".to_owned(), 1);
+    let before = crate::engine::now_ms();
+    refresh_bucket_runtime_flags_after_reconstruct(&mut shard);
+    let after = crate::engine::now_ms();
+    for routing_bucket in [0, 1] {
+        let ttl = ttl_of(&shard, routing_bucket).unwrap();
+        assert!((FAR_FUTURE_MS - after..=FAR_FUTURE_MS - before).contains(&ttl));
+    }
+    assert_eq!(ttl_of(&shard, 2), Some(0));
+    refresh_bucket_runtime_flags(&mut shard);
+    assert_eq!(ttl_of(&shard, 2), Some(0));
+
+    // Removing the expiry from the live key must clear its prior summary.
+    assert!(crate::engine::clear_expiry(&mut shard, "expiring-0"));
+    refresh_bucket_runtime_flags_after_reconstruct(&mut shard);
+    assert_eq!(ttl_of(&shard, 0), None);
+    assert!(ttl_of(&shard, 1).is_some());
+}

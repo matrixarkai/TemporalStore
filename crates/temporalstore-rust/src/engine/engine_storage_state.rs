@@ -1598,10 +1598,37 @@ mod checkpoint_identity_tests {
         let index = index_with_live_and_deleted_blocks();
         let full = index.block_identities();
         let encoding = BlockKeysByPosition::for_encoding(&index);
+        assert_eq!(full.by_position, encoding.by_position);
+        assert!(!full.by_handle.is_empty());
+        assert_eq!(encoding.by_handle.capacity(), 0);
         let old = BucketMapAt { buckets: &index.bucket_map, keys: &full };
         let new = BucketMapAt { buckets: &index.bucket_map, keys: &encoding };
         assert_eq!(serde_json::to_vec(&new).unwrap(), serde_json::to_vec(&old).unwrap());
         assert_eq!(rmp_serde::to_vec_named(&new).unwrap(), rmp_serde::to_vec_named(&old).unwrap());
+    }
+
+    #[test]
+    fn ttl_identity_selection_keeps_positions_and_deleted_bucket_rows() {
+        let index = index_with_live_and_deleted_blocks();
+        let full = index.block_identities();
+        let names = ["key-0", "key-1"];
+        let selected = BlockKeysByPosition::from_parts_for_keys_by_position(
+            &index.objects,
+            &index.object_block_lookup,
+            names,
+        );
+        assert_eq!(selected.by_position.len(), names.len());
+        assert_eq!(selected.by_handle.capacity(), 0);
+        for bucket in index.bucket_map.values() {
+            for (handle, block) in bucket.block_index.iter() {
+                let expected = full.identity_of(bucket, *handle, block)
+                    .map(|row| &**row.object_key)
+                    .filter(|key| block.deleted() || names.contains(key));
+                let actual = selected.identity_of(bucket, *handle, block)
+                    .map(|row| &**row.object_key);
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]
@@ -1698,7 +1725,18 @@ impl<'a> BlockKeysByPosition<'a> {
     // Encoding names blocks at their filed positions. Only ownership validation needs
     // the second index that can name a block independently of its routing bucket.
     fn for_encoding(index: &'a CoreIndex) -> Self {
-        Self::from_parts_filtered::<false>(&index.objects, &index.object_block_lookup, None)
+        Self::from_parts_by_position(&index.objects, &index.object_block_lookup)
+    }
+
+    /// Encoding and runtime flag refresh only resolve identities by filed position.
+    pub(super) fn from_parts_by_position(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+    ) -> Self {
+        Self::from_parts_filtered::<false>(objects, lookup, None)
     }
 
     pub(super) fn from_parts_for_bucket(
@@ -1867,15 +1905,46 @@ impl<'a> BlockKeysByPosition<'a> {
         keys: impl IntoIterator<Item = &'k str>,
     ) -> Self {
         KEYED_INVERSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
+        Self::from_parts_for_keys_impl::<true>(objects, lookup, keys)
+    }
+
+    /// TTL recomputation only needs identities for expiring keys and uses filed positions.
+    pub(super) fn from_parts_for_keys_by_position<'k>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self {
+        #[cfg(test)]
+        BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
+        Self::from_parts_for_keys_impl::<false>(objects, lookup, keys)
+    }
+
+    fn from_parts_for_keys_impl<'k, const WITH_HANDLES: bool>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            HashMap<ModelKey, super::object_record::ObjectSlot>,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self {
         let mut by_position = std::collections::HashMap::new();
         let mut by_handle = std::collections::HashMap::new();
         let mut file = |model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
+            #[cfg(test)]
+            if !WITH_HANDLES {
+                BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
+            }
             for block_ref in refs.iter() {
                 by_position.insert(
                     (block_ref.routing_bucket, block_ref.block_ref_key),
                     (model_id, object_key),
                 );
-                by_handle.insert(block_ref.block_ref_key, (model_id, object_key));
+                if WITH_HANDLES {
+                    by_handle.insert(block_ref.block_ref_key, (model_id, object_key));
+                }
             }
         };
         for key in keys {
@@ -1898,6 +1967,11 @@ impl<'a> BlockKeysByPosition<'a> {
             by_handle,
             restricted: true,
         }
+    }
+
+    /// Filed live identities in this projection. Check that the block still occupies the position.
+    pub(super) fn filed_positions(&self) -> impl Iterator<Item = (u32, u64, &'a str)> + '_ {
+        self.by_position.iter().map(|(&(bucket, handle), &(_, key))| (bucket, handle, key.as_ref()))
     }
 
     /// THE IDENTITY OF A LIVE BLOCK AT A POSITION, AND ONLY OF A LIVE ONE.

@@ -7206,6 +7206,8 @@ pub(super) fn note_bucket_flags_stale(shard: &mut ShardState, routing_bucket: u3
 /// not being a bare `bool` beside another bare `bool`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum BucketTtlRollup {
+    /// The minimum remaining TTL across verified live positions in a bucket without tombstones.
+    KnownMinimum(Option<u64>),
     /// Recompute the minimum from the shard's expiry map. One map lookup per block in the bucket.
     Recompute,
     /// Leave the field exactly as it stands, accepting that it may be out of date.
@@ -7331,6 +7333,9 @@ fn refresh_one_bucket_runtime_flags(
          rebuild would have had to invent its own source"
     );
     match ttl_rollup {
+        BucketTtlRollup::KnownMinimum(minimum) => {
+            bucket.ttl_ms = BucketTtl::from_ms(minimum);
+        }
         BucketTtlRollup::LeaveStale => {}
         BucketTtlRollup::Recompute => {
             // When nothing in the shard has an expiry the whole pass is dead work -- the minimum
@@ -7433,36 +7438,63 @@ fn refresh_all_bucket_runtime_flags(
     // method that would borrow the whole index. Built ONCE above a whole-shard pass, which is the
     // order that pass already pays; built per bucket it would be that order per bucket.
     //
-    // AND ONLY WHEN THE SWEEP IS GOING TO REBUILD. A sweep that is not rebuilding the object list
-    // has no use for the identities and must not pay for them: this is the write path's traversal
-    // as well as the maintenance one.
-    let has_expiry = !shard.expires_at_ms().is_empty();
     let index = &mut shard.bucket_index;
-    // BUILT WHENEVER A CONSUMER NEEDS IT, WHICH IS NOT THE SAME QUESTION AS WHETHER THE OBJECT
-    // INDEX IS BEING REBUILT. A nonempty TTL rollup needs identities even on the reconstruct
-    // path. With no expiries, that arm simply clears the minimum and needs no identities.
-    let keys = if rebuild_object_index
-        || (matches!(ttl_rollup, BucketTtlRollup::Recompute) && has_expiry)
-    {
-        Some(crate::engine::state::BlockKeysByPosition::from_parts(&index.objects, &index.object_block_lookup))
-    } else {
-        None
-    };
-    // THE EXPIRY TABLE AS A FIELD, TAKEN BEFORE THE LOOP. `expires_at_ms()` borrows the whole
-    // shard, which cannot coexist with the mutable walk of `index.bucket_map` below;
-    // `u64_ledgers` is a different field from `bucket_index`, so reaching it directly keeps the
-    // two borrows disjoint.
-    // `BTreeMap::new()` IS CONST, so the empty table a domain-less shard borrows needs no
-    // `OnceLock` and no allocation -- and a function-local static keeps it from inviting an
-    // unrelated third borrower.
-    static EMPTY_EXPIRY: std::collections::BTreeMap<crate::engine::state::ModelKey, u64> =
-        std::collections::BTreeMap::new();
+    static EMPTY_EXPIRY: BTreeMap<crate::engine::state::ModelKey, u64> = BTreeMap::new();
     let expiry = crate::engine::state::u64s_ref(
         &shard.side_tables,
         crate::engine::state::SideTable::Expiry,
     )
     .unwrap_or(&EMPTY_EXPIRY);
-    for bucket in index.bucket_map.values_mut() {
+    let keys = if rebuild_object_index {
+        Some(crate::engine::state::BlockKeysByPosition::from_parts_by_position(
+            &index.objects,
+            &index.object_block_lookup,
+        ))
+    } else if matches!(ttl_rollup, BucketTtlRollup::Recompute) && !expiry.is_empty() {
+        Some(crate::engine::state::BlockKeysByPosition::from_parts_for_keys_by_position(
+            &index.objects,
+            &index.object_block_lookup,
+            expiry.keys().map(|key| &**key),
+        ))
+    } else {
+        None
+    };
+    // In the TTL-only sweep, visit just the filed positions of expiring keys. Deleted blocks
+    // are named by tombstone rows, so buckets carrying such rows keep the per-block rollup.
+    let live_expiry_minima = keys.as_ref().filter(|_| !rebuild_object_index).map(|keys| {
+        let mut minima = BTreeMap::<u32, u64>::new();
+        let mut checked = 0;
+        for (routing_bucket, handle, key) in keys.filed_positions() {
+            let Some(bucket) = index.bucket_map.get(&routing_bucket) else {
+                continue;
+            };
+            if bucket.routing_bucket != routing_bucket || !bucket.tombstone_elements.is_empty() {
+                continue;
+            }
+            checked += 1;
+            if bucket.block_index.get(&handle).is_some_and(|block| !block.deleted()) {
+                if let Some(&expires_at) = expiry.get(key) {
+                    minima.entry(routing_bucket)
+                        .and_modify(|minimum| *minimum = (*minimum).min(expires_at))
+                        .or_insert(expires_at);
+                }
+            }
+        }
+        note_site(&bucket_visit_sites::REFRESH_FLAGS, checked);
+        minima
+    });
+    for (&routing_bucket, bucket) in index.bucket_map.iter_mut() {
+        let bucket_rollup = if let Some(minima) = &live_expiry_minima {
+            if routing_bucket == bucket.routing_bucket && bucket.tombstone_elements.is_empty() {
+                BucketTtlRollup::KnownMinimum(
+                    minima.get(&routing_bucket).map(|expiry| expiry.saturating_sub(now)),
+                )
+            } else {
+                ttl_rollup
+            }
+        } else {
+            ttl_rollup
+        };
         refresh_one_bucket_runtime_flags(
             shard_id,
             bucket,
@@ -7471,7 +7503,7 @@ fn refresh_all_bucket_runtime_flags(
             expiry,
             keys.as_ref(),
             rebuild_object_index,
-            ttl_rollup,
+            bucket_rollup,
         );
     }
     // The sweep covered everything, so nothing is left outstanding.
