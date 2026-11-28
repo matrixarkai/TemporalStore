@@ -83,47 +83,48 @@ fn engine_with_gate(on: bool) -> TemporalEngine {
 
 /// (exact buckets, sketched buckets) for the key.
 fn shape(engine: &TemporalEngine) -> (usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("the shard is loaded");
-    let series = match shard.control_state_changes.get(KEY) {
-        Some(series) => series,
-        None => return (0, 0),
-    };
-    let sketched = series
-        .values()
-        .filter(|bucket| matches!(bucket, DistinctBucket::Sketch(_)))
-        .count();
-    (series.len() - sketched, sketched)
+    engine.shards.with_state(SHARD, |shard| {
+        let shard = shard.expect("the shard is loaded");
+        let series = match shard.control_state_changes.get(KEY) {
+            Some(series) => series,
+            None => return (0, 0),
+        };
+        let sketched = series
+            .values()
+            .filter(|bucket| matches!(bucket, DistinctBucket::Sketch(_)))
+            .count();
+        (series.len() - sketched, sketched)
+    })
 }
 
 /// Fill buckets `[from, to)` with `PER_BUCKET` distinct members each.
 fn fill(engine: &TemporalEngine, from: u64, to: u64) {
-    let mut shards = engine.shards.write().expect("engine lock poisoned");
-    let shard = shards.get_mut(&SHARD).expect("the shard is loaded");
-    for bucket in from..to {
-        for member in 0..PER_BUCKET {
-            record_change(
-                shard,
-                KEY,
-                // 1-based so bucket 0 stays the seed's own bucket.
-                (bucket + 1) * 1_000,
-                format!("b{bucket}-m{member}").into_bytes(),
-            );
+    engine.shards.with_state_mut(SHARD, |shard| {
+        let shard = shard.expect("the shard is loaded");
+        for bucket in from..to {
+            for member in 0..PER_BUCKET {
+                record_change(
+                    shard,
+                    KEY,
+                    // 1-based so bucket 0 stays the seed's own bucket.
+                    (bucket + 1) * 1_000,
+                    format!("b{bucket}-m{member}").into_bytes(),
+                );
+            }
         }
-    }
+    });
 }
 
 #[test]
 fn a_key_spread_over_many_small_buckets_is_still_bounded() {
     let engine = engine_with_gate(true);
-    {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&SHARD).expect("the shard is loaded");
+    engine.shards.with_state(SHARD, |shard| {
+        let shard = shard.expect("the shard is loaded");
         assert!(
             shard.control_distinct_sketch,
             "DENOMINATOR: the gate has to be on the shard or nothing can convert"
         );
-    }
+    });
 
     // UNDER the threshold: 40 * 25 = 1,000 members. Nothing may convert yet -- otherwise the claim
     // below is satisfied by a change that sketches everything regardless.
