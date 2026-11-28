@@ -182,6 +182,8 @@ pub use compaction::{
     reset_container_batch_counts, CONTAINER_BATCH_ELEMENT_CAP,
 };
 mod storage_reporting;
+mod selected_owner_absence;
+mod qualified_empty_owners;
 #[path = "engine/engine_hashing.rs"]
 pub(crate) mod hashing;
 mod bucket_store;
@@ -1425,7 +1427,9 @@ impl TemporalEngine {
             // post-apply.
             let touched_container_elements =
                 command_touched_container_elements(&command, shard);
-            if object_keys.is_empty() {
+            // A mutating TTL has already filed its lazy-expiry deletions.
+            let expiry_maintained_index = matches!(&command, Command::CommonTtl { .. });
+            if object_keys.is_empty() && !expiry_maintained_index {
                 rebuild_bucket_block_ownership(
                     request.shard_id,
                     shard,
@@ -1525,7 +1529,7 @@ impl TemporalEngine {
                     Command::HashDelete { .. } => storage_bucket_internals::hash_delete_maintained(),
                     _ => false,
                 };
-            let maintained_bucket_index = hash_index_filed.is_some()
+            let maintained_bucket_index = expiry_maintained_index || hash_index_filed.is_some()
                 || (!shard.bucket_index.bucket_map.is_empty()
                     && !object_keys.is_empty()
                     && (matches!(&command, Command::SetAdd { .. } | Command::SetAddMany { .. })
@@ -4241,7 +4245,7 @@ pub(crate) fn visibility_publish_index_flush_interval_from_env() -> u64 {
 /// the cost of the step is one replay for each existing store, spent deliberately.
 ///
 /// `SHARD_INDEX_FORMAT_VERSION` 26 and below is what every paragraph below describes.
-pub(super) const SHARD_INDEX_FORMAT_VERSION: u32 = 33;
+pub(super) const SHARD_INDEX_FORMAT_VERSION: u32 = 35;
 
 /// Whether `key`, or one of the control-state family keys the ordinary read would also drop with
 /// it, has a deadline that lapsed. The same three families `remove_if_expired_with` examines, asked
@@ -5023,10 +5027,9 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
                     .try_into()
                     .map_err(|_| "served index version stamp is malformed".to_string())?,
             );
-            // Version 32 has the same outer layout and stores String rows as maps.
-            // ObjectRows reads those maps before reconstructing their filed ownership.
-            // Keep that base usable even when its covered WAL prefix was reclaimed.
-            if version != 32 && version != SHARD_INDEX_FORMAT_VERSION {
+            // Versions 32 and 34 use flat String maps. Version 33 uses the
+            // same ordered String rows as version 35, without source-range authority.
+            if !matches!(version, 32 | 33 | 34 | SHARD_INDEX_FORMAT_VERSION) {
                 return Err(format!(
                     "served index was written from struct version {version}, this binary is {}",
                     SHARD_INDEX_FORMAT_VERSION
@@ -5036,8 +5039,11 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
                 .map_err(|error| format!("served index payload did not decompress: {error}"))?;
             let mut state = rmp_serde::from_slice::<ShardState>(&decoded)
                 .map_err(|error| error.to_string())?;
-            // Conversion changes only the in-memory format stamp. Accepted WAL cuts,
-            // original image bytes and manifest digests remain unchanged.
+            if matches!(version, 32 | 33) {
+                // Neither format can certify the source range for the full image.
+                state.source_owner_range = None;
+            }
+            // Keep the covered WAL cut and physical image intact.
             state.index_format_version = SHARD_INDEX_FORMAT_VERSION;
             Ok(state)
         }
@@ -5051,12 +5057,13 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
 mod owner_rows_checkpoint_tests {
     use super::*;
 
-    fn legacy_map_checkpoint() -> Vec<u8> {
+    fn legacy_map_checkpoint(version: u32) -> Vec<u8> {
         use super::object_record::ObjectSlot;
         use super::object_rows::ObjectRows;
         use super::storage_bucket_internals::StoredModelKind;
         let mut shard = ShardState::default();
-        shard.index_format_version = 32;
+        shard.index_format_version = version;
+        shard.source_owner_range = Some((10, 20));
         shard.applied_wal_sequence = Some(77);
         let mut slot = ObjectSlot::default();
         // The packed size class stores 91 bytes as 92.
@@ -5068,14 +5075,14 @@ mod owner_rows_checkpoint_tests {
         let payload = rmp_serde::to_vec_named(&shard).unwrap();
         let mut bytes = INDEX_CONTAINER_MAGIC.to_vec();
         bytes.push(INDEX_CODEC_ZSTD_MSGPACK);
-        bytes.extend_from_slice(&32_u32.to_be_bytes());
+        bytes.extend_from_slice(&version.to_be_bytes());
         bytes.extend(zstd::stream::encode_all(payload.as_slice(), INDEX_ZSTD_LEVEL).unwrap());
         bytes
     }
 
     #[test]
     fn legacy_map_checkpoint_preserves_its_cut_and_unresolved_filing() {
-        let bytes = legacy_map_checkpoint();
+        let bytes = legacy_map_checkpoint(32);
         let decoded = decode_index_bytes_inner(&bytes).unwrap();
         assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
         assert_eq!(decoded.applied_wal_sequence, Some(77));
@@ -5083,14 +5090,137 @@ mod owner_rows_checkpoint_tests {
         assert!(decoded.strings().selected_strings(0).is_none());
         let current = encode_index_bytes(&decoded);
         let offset = INDEX_CONTAINER_MAGIC.len() + 1;
-        assert_eq!(&current[offset..offset + 4], &33_u32.to_be_bytes());
+        assert_eq!(&current[offset..offset + 4], &SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
         assert_eq!(decode_index_bytes_inner(&current).unwrap().applied_wal_sequence, Some(77));
     }
 
     #[test]
+    fn legacy_string_upgrade_preserves_only_authenticated_owner_range() {
+        let converted_v32 = decode_index_bytes_inner(&legacy_map_checkpoint(32)).unwrap();
+        assert_eq!(converted_v32.source_owner_range, None);
+        let mut converted_v34 = decode_index_bytes_inner(&legacy_map_checkpoint(34)).unwrap();
+        assert_eq!(converted_v34.applied_wal_sequence, Some(77));
+        assert_eq!(converted_v34.source_owner_range, Some((10, 20)));
+        converted_v34.set_routing_range(10, 20);
+        assert_eq!(converted_v34.source_owner_range, Some((10, 20)));
+        converted_v34.set_routing_range(11, 20);
+        assert_eq!(converted_v34.source_owner_range, None);
+    }
+
+    // The named map written by the released v33 ShardState encoder. This fixture
+    // writes predecessor fields directly, using the shared v1 String row codec
+    // and the predecessor's compact WAL coordinates.
+    fn released_v33_checkpoint(
+        shard: &ShardState,
+        unexpected_source_range: Option<(u32, u32)>,
+    ) -> Vec<u8> {
+        #[derive(serde::Serialize)]
+        struct ServedIndexV33<'a> {
+            index_format_version: u32,
+            wal_resident_blocks: BTreeMap<u64, (u64, u64)>,
+            #[serde(serialize_with = "state::side_table_serde::serialize")]
+            side_tables: &'a HashMap<SideTable, SideTableData>,
+            #[serde(serialize_with = "seen_index_serde::serialize")]
+            seen: &'a HashMap<ModelKey, SeenSet>,
+            buckets: &'a HashMap<ModelKey, (f64, u64)>,
+            object_block_layouts: &'a object_record::BlockLayoutStore,
+            control_state_changes: &'a HashMap<ModelKey, BTreeMap<u64, hll::DistinctBucket>>,
+            control_state_selection: &'a HashMap<ModelKey, ControlStateSelectionValue>,
+            context_event_timeline: &'a HashMap<ModelKey, BTreeMap<u64, u64>>,
+            slot_index: &'a CoreIndex,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            applied_wal_sequence: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            file_restore_frontier: Option<(String, u64)>,
+            captured_relocation_sequence: u64,
+            // Populated only by the hostile-field control. The v33 writer omitted it.
+            #[serde(rename = "source_owner_range", skip_serializing_if = "Option::is_none")]
+            unexpected_source_range: Option<(u32, u32)>,
+        }
+
+        let predecessor = ServedIndexV33 {
+            index_format_version: 33,
+            wal_resident_blocks: shard
+                .wal_resident_blocks
+                .iter()
+                .map(|(&id, block)| (id, (block.log_id, block.sequence)))
+                .collect(),
+            side_tables: &shard.side_tables,
+            seen: &shard.seen,
+            buckets: &shard.buckets,
+            object_block_layouts: &shard.object_block_layouts,
+            control_state_changes: &shard.control_state_changes,
+            control_state_selection: &shard.control_state_selection,
+            context_event_timeline: &shard.context_event_timeline,
+            slot_index: &shard.bucket_index,
+            applied_wal_sequence: shard.applied_wal_sequence,
+            file_restore_frontier: shard.file_restore_frontier.clone(),
+            captured_relocation_sequence: shard.captured_relocation_sequence,
+            unexpected_source_range,
+        };
+        let payload = rmp_serde::to_vec_named(&predecessor).unwrap();
+        let mut bytes = INDEX_CONTAINER_MAGIC.to_vec();
+        bytes.push(INDEX_CODEC_ZSTD_MSGPACK);
+        bytes.extend_from_slice(&33_u32.to_be_bytes());
+        bytes.extend(zstd::stream::encode_all(payload.as_slice(), INDEX_ZSTD_LEVEL).unwrap());
+        bytes
+    }
+
+    #[test]
+    fn released_v33_checkpoint_preserves_filing_and_coordinates_without_source_authority() {
+        let mut shard = ShardState::default();
+        shard.set_routing_range(10, 20);
+        let key: ModelKey = Arc::from("filed-v33-string");
+        let address = ElementEntry::from_parts(3, 128, 64, Some(11), None);
+        let mut slot = object_record::ObjectSlot::default();
+        slot.set_address(&address);
+        slot.set_logical_size(91);
+        let address = slot.address();
+        shard.strings_mut().insert(Arc::clone(&key), slot);
+        assert!(shard.strings_mut().file_string(&key, 17));
+        shard.expires_at_ms_mut().insert(Arc::clone(&key), 9_000);
+        shard.wal_resident_blocks.insert(11, WalResidentBlock {
+            log_id: 2_481,
+            sequence: 76,
+        });
+        shard.applied_wal_sequence = Some(77);
+        shard.file_restore_frontier = Some(("wal-0003".to_owned(), 73));
+        shard.captured_relocation_sequence = 102;
+
+        // File the String at 17 regardless of hash routing. A later target stamp
+        // cannot turn this per-row filing into full-image source authority.
+        for source_field in [None, Some((10, 20))] {
+            let bytes = released_v33_checkpoint(&shard, source_field);
+            let mut decoded = decode_index_bytes_inner(&bytes).unwrap();
+            assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
+            assert_eq!(decoded.source_owner_range, None);
+            assert_eq!(decoded.applied_wal_sequence, Some(77));
+            assert_eq!(decoded.file_restore_frontier, shard.file_restore_frontier);
+            assert_eq!(decoded.captured_relocation_sequence, 102);
+            assert_eq!(decoded.wal_resident_blocks, shard.wal_resident_blocks);
+            assert_eq!(decoded.expires_at_ms().get(&key), Some(&9_000));
+            let mut selected = decoded.strings().selected_strings(17).unwrap();
+            let (filed_key, slot) = selected.next().expect("the filed String survived");
+            assert_eq!(filed_key, &key);
+            assert_eq!(slot.address(), address);
+            assert_eq!(slot.logical_size(), Some(92));
+            assert!(selected.next().is_none());
+            drop(selected);
+
+            decoded.set_routing_range(10, 20);
+            assert_eq!(decoded.source_owner_range, None);
+            let current = encode_index_bytes(&decoded);
+            let decoded = decode_index_bytes_inner(&current).unwrap();
+            assert_eq!(decoded.source_owner_range, None);
+            assert_eq!(decoded.applied_wal_sequence, Some(77));
+            assert_eq!(decoded.strings().selected_strings(17).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn owner_checkpoint_reader_still_refuses_unsupported_versions() {
-        for version in [0_u32, 31, 34, u32::MAX] {
-            let mut bytes = legacy_map_checkpoint();
+        for version in [0_u32, 31, u32::MAX] {
+            let mut bytes = legacy_map_checkpoint(32);
             let offset = INDEX_CONTAINER_MAGIC.len() + 1;
             bytes[offset..offset + 4].copy_from_slice(&version.to_be_bytes());
             assert!(decode_index_bytes_inner(&bytes).unwrap_err().contains("struct version"));

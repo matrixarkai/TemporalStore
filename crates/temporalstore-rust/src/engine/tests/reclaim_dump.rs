@@ -2008,6 +2008,328 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
 }
 
 #[test]
+fn a_durable_manifest_reopens_clean_without_losing_models_deletions_or_ttl() {
+    durable_manifest_clean_prefix_case(false);
+}
+
+#[test]
+fn a_durable_manifest_is_cleaned_before_its_real_wal_suffix_is_replayed() {
+    durable_manifest_clean_prefix_case(true);
+}
+
+fn durable_manifest_clean_prefix_case(with_tail: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = dir.path().join("blocks");
+    let indexes = dir.path().join("indexes");
+    let open = |cache: &str| TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join(cache), &blocks, &indexes,
+    );
+    let load = |engine: &TemporalEngine| {
+        let result = engine.load_shard_with(LoadShardRequest {
+            shard_id: RECLAIM_DUMP_SHARD, load_version: 0, local_node_id: None,
+            shard_uri: String::new(), start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+            readonly: false, table_name: String::new(),
+        });
+        assert!(result.status.ok, "{:?}", result.status);
+    };
+    let write = |engine: &TemporalEngine, commands: Vec<Command>| {
+        for command in commands {
+            let result = engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD, command });
+            assert!(result.status.ok, "{:?}", result.status);
+        }
+    };
+    let read = |engine: &TemporalEngine| {
+        [
+            Command::StringGet { key: "image-string".into() },
+            Command::StringGet { key: "image-deleted".into() },
+            Command::HashGet { key: "image-hash".into(), field: "field".into() },
+            Command::HashGet { key: "image-hash".into(), field: "tail".into() },
+            Command::SetMembers { key: "image-set".into() },
+            Command::SetMembers { key: "image-removed".into() },
+            Command::ListRange { key: "image-list".into(), start: 0, stop: -1 },
+            Command::ZSetScore { key: "image-zset".into(), member: b"member".to_vec() },
+            Command::FeatureQuery { key: "image-feature".into(), start_ms: 0, end_ms: 10, count: Some(16) },
+            Command::ControlStateFamilyQuery { family: crate::types::ControlStateFamily::Counter,
+                key: "image-control".into(), start_ms: 0, end_ms: 10, aggregator: "sum".into() },
+        ].into_iter().map(|command| {
+            let result = engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD, command });
+            assert!(result.status.ok, "{:?}", result.status);
+            result.response
+        }).collect::<Vec<_>>()
+    };
+    let engine = open("prefix-cache");
+    load(&engine);
+    assert!(engine.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
+        config: Config { version: 2, async_storage: true, ..Config::default() },
+    }).ok);
+    write(&engine, vec![
+        Command::StringSet { key: "image-string".into(), value: b"prefix".to_vec() },
+        Command::CommonExpire { key: "image-string".into(), ttl_ms: 3_600_000 },
+        Command::StringSet { key: "image-deleted".into(), value: b"gone".to_vec() },
+        Command::CommonDelete { key: "image-deleted".into() },
+        Command::HashSet { key: "image-hash".into(), field: "field".into(), value: b"value".to_vec() },
+        Command::SetAdd { key: "image-set".into(), member: b"member".to_vec() },
+        Command::SetAdd { key: "image-removed".into(), member: b"gone".to_vec() },
+        Command::SetRemove { key: "image-removed".into(), member: b"gone".to_vec() },
+        Command::ListPush { key: "image-list".into(), member: b"item".to_vec(), left: false },
+        Command::ZSetAdd { key: "image-zset".into(), member: b"member".to_vec(), score: 7.0 },
+        Command::FeatureAppend { key: "image-feature".into(),
+            points: vec![crate::types::FeaturePoint { timestamp_ms: 1, value: b"point".to_vec() }] },
+        Command::ControlStateSet { family: crate::types::ControlStateFamily::Counter,
+            key: "image-control".into(), timestamp_ms: 1, amount: 9 },
+    ]);
+    let prefix = read(&engine);
+    assert_eq!(prefix[0], CommandResponse::Bytes { value: Some(b"prefix".to_vec()) });
+    assert_eq!(prefix[1], CommandResponse::Bytes { value: None });
+    assert_eq!(prefix[5], CommandResponse::Members { members: Vec::new() });
+    let string_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "image-string");
+    engine.shards.with_state_mut(RECLAIM_DUMP_SHARD, |state| {
+        let shard = state.unwrap();
+        let release = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[string_bucket]);
+        assert_eq!(release.released_buckets, vec![string_bucket]);
+        assert!(release.released_blocks > 0);
+        assert_eq!(shard.strings().get("image-string").unwrap().record.retained_page_state(), (true, false));
+    });
+    let manifest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
+    let snapshot = decode_index_bytes(installable_image(&manifest).unwrap()).unwrap();
+    assert_eq!(snapshot.strings().get("image-string").unwrap().record.retained_page_state(), (true, false),
+        "the actual encoded image must carry the released String's dirty bit");
+    assert!(snapshot.bucket_index.bucket_map.values().any(|bucket| bucket.dirty()),
+        "the real captured image must exercise dirty-flag normalization");
+    let image_locations = snapshot.wal_resident_blocks.clone();
+    assert!(!image_locations.is_empty());
+    assert!(snapshot.bucket_index.bucket_map.values().any(|bucket| !bucket.tombstone_elements.is_empty()));
+    if with_tail {
+        write(&engine, vec![
+            Command::StringSet { key: "image-string".into(), value: b"tail".to_vec() },
+            Command::CommonExpire { key: "image-string".into(), ttl_ms: 7_200_000 },
+            Command::HashSet { key: "image-hash".into(), field: "tail".into(), value: b"later".to_vec() },
+            Command::SetRemove { key: "image-set".into(), member: b"member".to_vec() },
+            Command::CommonDelete { key: "image-list".into() },
+            Command::FeatureAppend { key: "image-feature".into(),
+                points: vec![crate::types::FeaturePoint { timestamp_ms: 2, value: b"later-point".to_vec() }] },
+            Command::ControlStateSet { family: crate::types::ControlStateFamily::Counter,
+                key: "image-control".into(), timestamp_ms: 2, amount: 4 },
+        ]);
+    }
+    let expected = read(&engine);
+    let deadlines = engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().expires_at_ms().clone()
+    });
+    assert!(!deadlines.is_empty());
+    let last_sequence = engine.wal_store().stats_without_rescan(RECLAIM_DUMP_SHARD).last_sequence;
+    assert_eq!(last_sequence > manifest.wal_sequence, with_tail);
+    let (records, truncated) = engine.wal_store().scan_decoded(RECLAIM_DUMP_SHARD, 0, u64::MAX, 1 << 20).unwrap();
+    assert!(!truncated);
+    let mut tail_claims = std::collections::BTreeMap::<u32, u64>::new();
+    for (_, record) in records.iter().filter(|(_, record)| record.sequence > manifest.wal_sequence) {
+        assert!(!record.outcomes.is_empty(), "this actual producer must exercise recorded-outcome replay");
+        for item in &record.outcomes {
+            let id = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, &item.object_key);
+            tail_claims.entry(id).or_insert(record.sequence);
+        }
+    }
+    assert_eq!(tail_claims.is_empty(), !with_tail);
+    if with_tail {
+        let control_key = control_state_family_key(crate::types::ControlStateFamily::Counter, "image-control");
+        for key in ["image-string", "image-hash", "image-set", "image-list", "image-feature", control_key.as_str()] {
+            let sequence = tail_claims.get(&engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, key))
+                .expect("every actual tail writer must have a recorded claim");
+            assert!(*sequence > manifest.wal_sequence && *sequence <= last_sequence);
+        }
+        let string_records: Vec<u64> = records.iter().map(|(_, record)| record)
+            .filter(|record| record.sequence > manifest.wal_sequence
+                && record.outcomes.iter().any(|item| item.object_key == "image-string"))
+            .map(|record| record.sequence).collect();
+        assert!(string_records.len() >= 2, "the real String write and TTL update must both be present");
+        assert_eq!(tail_claims[&string_bucket], string_records[0]);
+        assert!(string_records[0] < *string_records.last().unwrap());
+    }
+    assert!(!engine.index_path(RECLAIM_DUMP_SHARD).exists(),
+        "this fresh async case must reopen from its real manifest, not an equal-anchor base");
+    drop(engine);
+    let restored = open("restore-cache");
+    load(&restored);
+    assert_eq!(read(&restored), expected);
+    let image_string_bucket = restored.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "image-string");
+    restored.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        let shard = state.unwrap();
+        assert_eq!(shard.expires_at_ms(), &deadlines);
+        assert_eq!(shard.applied_wal_sequence, Some(last_sequence));
+        if with_tail {
+            assert!(shard.bucket_index.bucket_map.get(&image_string_bucket).unwrap().dirty(),
+                "post-image dirt must not be cleared after replay");
+            for (id, sequence) in &tail_claims {
+                let node = shard.bucket_index.bucket_map.get(id).unwrap();
+                assert!(node.dirty());
+                assert!(shard.dirty_objects.has_bucket(*id));
+                assert_eq!(node.first_dirty_wal_sequence, *sequence,
+                    "replay must preserve the earliest actual tail record, including repeated TTL writes");
+                assert_eq!(node.first_dirty_index_log_sequence, 0,
+                    "these async records never produced an IndexLog receipt");
+            }
+        } else {
+            assert_eq!(shard.strings().get("image-string").unwrap().record.retained_page_state(), (false, false));
+            assert!(shard.dirty_objects.is_empty());
+            assert!(shard.bucket_index.bucket_map.values().all(|bucket| {
+                !bucket.dirty() && bucket.first_dirty_wal_sequence == 0
+                    && bucket.first_dirty_index_log_sequence == 0
+                    && bucket.block_index.values().all(|block| !block.dirty())
+            }));
+            assert_eq!(shard.wal_resident_blocks, image_locations,
+                "cleaning image flags must not retire WAL-backed frames");
+            assert!(shard.bucket_index.bucket_map.values().any(|bucket| !bucket.tombstone_elements.is_empty()));
+        }
+    });
+    if !with_tail {
+        let plan = restored.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
+        assert!(plan.safe_to_reclaim, "{plan:?}");
+        let report = restored.apply_storage_wal_reclaim(plan);
+        assert!(report.applied, "{report:?}");
+        assert_eq!(read(&restored), expected);
+    } else {
+        restored.shards.with_state_mut(RECLAIM_DUMP_SHARD, |state| {
+            let shard = state.unwrap();
+            let release = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[image_string_bucket]);
+            assert_eq!(release.released_buckets, vec![image_string_bucket]);
+            assert!(release.released_blocks > 0);
+            assert_eq!(shard.strings().get("image-string").unwrap().record.retained_page_state(), (true, false),
+                "real replay dirt must survive; image normalization must not run after replay");
+        });
+        let cycle = restored.run_storage_manager_cycle(StorageManagerCycleRequest {
+            shard_id: RECLAIM_DUMP_SHARD,
+            min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
+            max_dump_buckets_per_round: 0,
+            enable_prepare: false, enable_evict: false, enable_expire: false,
+            enable_block_reclaim: true, enable_block_compaction: false, enable_index_gc: false,
+            ..StorageManagerCycleRequest::default()
+        });
+        let published = cycle.lifecycle_report.as_ref().and_then(|stage| stage.dump_manifest.as_ref())
+            .expect("replayed pending work must publish actual durable coverage");
+        assert_eq!(published.wal_sequence, last_sequence);
+        assert!(cycle.wal_reclaim_report.as_ref().expect("reclaim report").applied, "{cycle:?}");
+        assert_eq!(read(&restored), expected);
+        restored.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+            assert_eq!(state.unwrap().expires_at_ms(), &deadlines);
+        });
+    }
+    // A new live write must earn its claims from its own actual WAL/index append.
+    assert!(restored.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
+        config: Config { version: 3, async_storage: false, ..Config::default() },
+    }).ok);
+    write(&restored, vec![Command::SetAdd { key: "post-reopen-write".into(), member: b"new".to_vec() }]);
+    let post_reopen_bucket = restored.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "post-reopen-write");
+    restored.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        let node = state.unwrap().bucket_index.bucket_map.get(&post_reopen_bucket).unwrap();
+        assert!(node.dirty());
+        assert!(node.first_dirty_wal_sequence > manifest.wal_sequence);
+        assert!(node.first_dirty_index_log_sequence > 0);
+    });
+}
+
+#[test]
+fn installing_a_durable_image_cleans_its_prefix_before_replaying_current_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = dir.path().join("blocks");
+    let indexes = dir.path().join("indexes");
+    let open = |cache: &str| TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join(cache), &blocks, &indexes,
+    );
+    let engine = open("install-cache");
+    engine.load_shard(RECLAIM_DUMP_SHARD);
+    assert!(engine.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
+        config: Config { version: 2, async_storage: false, ..Config::default() },
+    }).ok);
+    for command in [
+        Command::SetAdd { key: "install-prefix".into(), member: b"kept".to_vec() },
+        Command::SetAdd { key: "install-removed".into(), member: b"gone".to_vec() },
+        Command::SetRemove { key: "install-removed".into(), member: b"gone".to_vec() },
+        Command::StringSet { key: "install-inline".into(), value: b"kept-inline".to_vec() },
+    ] {
+        assert!(engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD, command }).status.ok);
+    }
+    let inline_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "install-inline");
+    engine.shards.with_state_mut(RECLAIM_DUMP_SHARD, |state| {
+        let shard = state.unwrap();
+        let release = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[inline_bucket]);
+        assert_eq!(release.released_buckets, vec![inline_bucket]);
+        assert_eq!(shard.strings().get("install-inline").unwrap().record.retained_page_state(), (true, false));
+    });
+    let manifest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
+    assert_eq!(decode_index_bytes(installable_image(&manifest).unwrap()).unwrap()
+        .strings().get("install-inline").unwrap().record.retained_page_state(), (true, false));
+    engine.validate_bucket_dump_manifest(&manifest).unwrap();
+    assert_eq!(manifest.object_lifecycle.live_object_ids, 2);
+    assert_eq!(manifest.object_lifecycle.live_block_refs, 2);
+    let restored = decode_index_bytes(installable_image(&manifest).unwrap()).unwrap();
+    assert!(restored.bucket_index.bucket_map.values()
+        .any(|bucket| !bucket.tombstone_elements.is_empty()));
+    let mut legacy = manifest.clone();
+    legacy.version = 3;
+    legacy.object_lifecycle.live_object_ids += 1;
+    legacy.object_lifecycle.live_block_refs += 1;
+    legacy.dump_generation_id = bucket_dump_generation_id(&legacy);
+    legacy.checksum = bucket_dump_manifest_checksum(&legacy).unwrap();
+    engine.validate_bucket_dump_manifest(&legacy).unwrap();
+    legacy.object_lifecycle.live_block_refs += 1;
+    legacy.dump_generation_id = bucket_dump_generation_id(&legacy);
+    legacy.checksum = bucket_dump_manifest_checksum(&legacy).unwrap();
+    assert_eq!(engine.validate_bucket_dump_manifest(&legacy).unwrap_err().code,
+        "slot_dump_object_lifecycle_mismatch");
+    assert!(engine.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
+        config: Config { version: 3, async_storage: true, ..Config::default() },
+    }).ok);
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: RECLAIM_DUMP_SHARD,
+        command: Command::SetAdd { key: "install-tail".into(), member: b"later".to_vec() },
+    }).status.ok);
+    let tail_sequence = engine.wal_store().stats_without_rescan(RECLAIM_DUMP_SHARD).last_sequence;
+    assert!(tail_sequence > manifest.wal_sequence);
+    let prefix_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "install-prefix");
+    let tail_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "install-tail");
+    assert_ne!(prefix_bucket, tail_bucket);
+    engine.install_bucket_dump_manifest(&manifest).unwrap();
+    engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        let shard = state.unwrap();
+        assert_eq!(shard.strings().get("install-inline").unwrap().record.retained_page_state(), (false, false));
+        assert!(!shard.bucket_index.bucket_map.get(&prefix_bucket).unwrap().dirty());
+        assert!(shard.bucket_index.bucket_map.get(&tail_bucket).unwrap().dirty(),
+            "installation must not clear the actual suffix after replay");
+        assert_eq!(shard.bucket_index.bucket_map.get(&tail_bucket).unwrap().first_dirty_wal_sequence, tail_sequence);
+        assert_eq!(shard.bucket_index.bucket_map.get(&tail_bucket).unwrap().first_dirty_index_log_sequence, 0);
+        assert!(shard.dirty_objects.has_bucket(tail_bucket));
+        assert!(shard.bucket_index.bucket_map.values().any(|bucket| !bucket.tombstone_elements.is_empty()));
+    });
+    let check = |engine: &TemporalEngine| {
+        let inline = engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD,
+            command: Command::StringGet { key: "install-inline".into() } });
+        assert!(inline.status.ok);
+        assert_eq!(inline.response, CommandResponse::Bytes { value: Some(b"kept-inline".to_vec()) });
+        for (key, members) in [
+            ("install-prefix", vec![b"kept".to_vec()]),
+            ("install-removed", Vec::new()),
+            ("install-tail", vec![b"later".to_vec()]),
+        ] {
+            let result = engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD,
+                command: Command::SetMembers { key: key.into() },
+            });
+            assert!(result.status.ok);
+            assert_eq!(result.response, CommandResponse::Members { members });
+        }
+    };
+    check(&engine);
+    drop(engine);
+    let reopened = open("install-reopen-cache");
+    let load = reopened.load_shard_with(LoadShardRequest {
+        shard_id: RECLAIM_DUMP_SHARD, load_version: 0, local_node_id: None,
+        shard_uri: String::new(), start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+        readonly: false, table_name: String::new(),
+    });
+    assert!(load.status.ok, "{:?}", load.status);
+    check(&reopened);
+}
+
+#[test]
 fn batched_tombstones_rehydrate_from_one_wal_record() {
     const MEMBERS: usize = 64;
     let dir = tempfile::tempdir().unwrap();

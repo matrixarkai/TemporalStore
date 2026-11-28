@@ -782,6 +782,10 @@ pub(super) struct ShardState {
     shard_id: u64,
     #[serde(skip)]
     shard_id_known: bool,
+    /// Qualified source filing for this complete image, not its consumer's target range.
+    /// Named image field: v32/v33 images lack this authority and cannot authorize cleanup.
+    #[serde(default)]
+    pub(super) source_owner_range: Option<(u32, u32)>,
 }
 
 impl ShardState {
@@ -829,11 +833,15 @@ impl ShardState {
             routing_range_known: self.routing_range_known,
             shard_id: self.shard_id,
             shard_id_known: self.shard_id_known,
+            source_owner_range: self.source_owner_range,
         }
     }
 
     /// Record the range this shard is loaded on. Called once, by `install_shard_state`.
     pub(super) fn set_routing_range(&mut self, start_routing_bucket: u32, end_routing_bucket: u32) {
+        if self.source_owner_range.is_some_and(|source| source != (start_routing_bucket, end_routing_bucket)) {
+            self.source_owner_range = None;
+        }
         if let Some(strings) = self.bucket_index.objects.get_mut(
             &super::storage_bucket_internals::StoredModelKind::String,
         ) {
@@ -1786,7 +1794,7 @@ impl<'a> BlockKeysByPosition<'a> {
     pub(super) fn from_parts_by_position(
         objects: &'a BTreeMap<
             super::storage_bucket_internals::StoredModelKind,
-            HashMap<ModelKey, super::object_record::ObjectSlot>,
+            ObjectRows,
         >,
         lookup: &'a ObjectBlockLookup,
     ) -> Self {
@@ -10691,6 +10699,7 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         routing_range_start: _,
         routing_range_end: _,
         routing_range_known: _,
+        source_owner_range: _,
         shard_id: _,
         shard_id_known: _,
         applied_wal_sequence: _,

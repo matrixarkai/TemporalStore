@@ -450,6 +450,9 @@ impl TemporalEngine {
         let Some((mut shard, base_present)) = self.read_index_base(shard_id) else {
             return Ok(None);
         };
+        if base_present {
+            qualified_empty_owners::reconcile_covered_image(&mut shard);
+        }
         if fold_deltas {
             self.fold_index_log_deltas(shard_id, &mut shard, false)?;
         } else {
@@ -474,7 +477,8 @@ impl TemporalEngine {
         // deltas below.
         let shard = match read {
             Ok(bytes) => match decode(&bytes) {
-                Ok(shard) => {
+                Ok(mut shard) => {
+                    clear_durable_image_dirty_flags(&mut shard);
                     note_index_load(IndexLoadPath::Accepted);
                     shard
                 }
@@ -547,12 +551,7 @@ impl TemporalEngine {
         // dirty purely from the live (empty on load) dirty_objects set. This follows
         // the clear-dirty-on-load contract and keeps `bucket.dirty |= ...` from
         // resurrecting a stale persisted dirty flag.
-        for bucket in shard.bucket_index.bucket_map.values_mut() {
-            bucket.set_dirty(false);
-            for block in bucket.block_index.blocks_mut_unaccounted() {
-                block.set_dirty(false);
-            }
-        }
+        clear_durable_image_dirty_flags(&mut shard);
         refresh_bucket_runtime_flags(&mut shard);
         Some(shard)
     }
@@ -599,12 +598,16 @@ impl TemporalEngine {
         };
         if present {
             crate::engine::state::repack_decoded_btrees(&mut state);
+            qualified_empty_owners::reconcile_covered_image(&mut state);
         }
         let catalog = self.fold_relocations_and_catalog(shard_id, &mut state);
         let loaded = if from_manifest {
             clear_durable_image_dirty_flags(&mut state);
             rebuild_unserialized_model_maps_from_bucket_index(&mut state);
             rebuild_bucket_block_ownership(shard_id, &mut state, 0, u32::MAX);
+            if state.source_owner_range != Some((0, u32::MAX)) {
+                state.source_owner_range = None;
+            }
             Some(state)
         } else {
             self.finish_index_load(shard_id, state, present, warm_cache)
@@ -621,6 +624,9 @@ impl TemporalEngine {
             let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
             return Ok((None, catalog));
         };
+        if present {
+            qualified_empty_owners::reconcile_covered_image(&mut state);
+        }
         let catalog = self.fold_index_log_deltas(shard_id, &mut state, true)?;
         Ok((self.finish_index_load(shard_id, state, present, warm_cache), catalog))
     }

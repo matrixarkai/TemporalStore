@@ -106,6 +106,10 @@ impl ObjectLifecycleAccumulator {
         self.observe_identity(object_id, term);
     }
 
+    pub(super) fn observe_including_tombstones(&mut self, shard_id: ShardId, entry: &LiveBlockEntry) {
+        self.observe(shard_id, entry);
+    }
+
     pub(super) fn merge(&mut self, other: Self) {
         self.live_block_refs += other.live_block_refs;
         self.reused.extend(other.reused);
