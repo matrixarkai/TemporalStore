@@ -27,16 +27,16 @@ class SourceChecks(unittest.TestCase):
                     {"name": "temporalstore", "pkg": "lib"}]}]}}
 
     def test_manifest_path_slot_is_unique_and_escaped(self):
-        template = 'path = PRODUCT_PATH_JSON\n'
+        template = 'path = "PRODUCT_PATH_JSON"\n'
         for name in ('simple', 'quote"slash\\', 'line\nnext', 'unicode-\u00e9-\U0001f642'):
             path = self.library.parent / name
             rendered = ci.render_manifest(template, path)
             self.assertEqual(json.loads(rendered.removeprefix("path = ").strip()), str(path))
-        for template in ("", "PRODUCT_PATH_JSON PRODUCT_PATH_JSON"):
+        for template in ("", "PRODUCT_PATH_JSON PRODUCT_PATH_JSON", 'path = PRODUCT_PATH_JSON'):
             with self.assertRaises(ValueError):
                 ci.render_manifest(template, self.library.parent)
         with self.assertRaises(ValueError):
-            ci.render_manifest('path = PRODUCT_PATH_JSON', Path("relative"))
+            ci.render_manifest('path = "PRODUCT_PATH_JSON"', Path("relative"))
 
     def test_checkout_revision_tree_and_root_refused(self):
         from tempfile import TemporaryDirectory
