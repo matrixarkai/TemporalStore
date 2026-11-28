@@ -1123,10 +1123,13 @@ impl TemporalEngine {
 
         #[cfg(test)]
         restore_phase_probe::begin();
-        let (loaded, replay_watermark, catalog) = if wal_single_barrier() {
+        let (loaded, replay_watermark, catalog, _wal_proof) = if wal_single_barrier() {
             // Only the selected durable image sets the replay frontier. Ordinary unsynced
             // deltas cannot advance it; the same scan recovers relocations and slab metadata.
-            self.load_durable_index_with_catalog(request.shard_id, self.eager_cache_warm())
+            match self.load_durable_index_with_catalog(request.shard_id, self.eager_cache_warm()) {
+                Ok(loaded) => loaded,
+                Err(status) => return LoadShardResponse { status },
+            }
         } else {
             // If the latest durable dump manifest is newer than the served index, install
             // it as the load base first (recovers data already dumped into a manifest and
@@ -1161,7 +1164,7 @@ impl TemporalEngine {
                         .unwrap_or_else(|| self.wal_store.stats(request.shard_id).last_sequence),
                 },
             };
-            (loaded, replay_watermark, catalog)
+            (loaded, replay_watermark, catalog, None)
         };
         // What this load decided to SKIP. A recovery that loses a write loses it by choosing a
         // watermark, and that choice is invisible from outside: the shard loads clean, no error
@@ -2799,6 +2802,29 @@ impl TemporalEngine {
         self.materialize_resident_blocks_where(shard_id, |object_id| retiring.contains(&object_id))
     }
 
+    pub(crate) fn materialize_periodic_resident_blocks(
+        &self,
+        shard_id: ShardId,
+        max_blocks: usize,
+    ) -> usize {
+        let resident = self.wal_resident_block_count(shard_id);
+        if resident == 0 {
+            return 0;
+        }
+        if max_blocks != 0 {
+            // A bounded pass cannot release the WAL tail just by copying its last live frame.
+            let last = self.wal_store.cached_last_sequence(shard_id);
+            let registered = super::block_in_wal::min_registered_sequence(
+                &self.block_store, shard_id, &self.wal_store,
+            );
+            if last != 0 && registered == Some(last) {
+                return 0;
+            }
+        }
+        let keep = if max_blocks == 0 { 0 } else { resident.saturating_sub(max_blocks) };
+        self.materialize_oldest_resident_blocks(shard_id, keep)
+    }
+
     pub fn materialize_synthetic_blocks(&self, shard_id: ShardId) -> usize {
         self.materialize_resident_blocks_where(shard_id, |_| true)
     }
@@ -3390,7 +3416,14 @@ impl TemporalEngine {
                         ),
                     ));
                 };
-                let response = self.execute(ExecuteRequest { shard_id, command });
+                // An operation-only record has no carried block or placement to install.
+                // Write its reconstructed bytes to a slab so the next checkpoint can name them.
+                let response = self.execute_with_storage_override(
+                    ExecuteRequest { shard_id, command },
+                    Some(false),
+                    Vec::new(),
+                    false,
+                );
                 if !response.status.ok {
                     return Err(Status::error(
                         "wal_replay_failed",
