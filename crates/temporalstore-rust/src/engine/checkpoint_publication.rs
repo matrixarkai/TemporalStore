@@ -6,6 +6,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::index_log::{CatalogIndexGc, IndexPrefixCut};
 use crate::types::ShardId;
 
 #[derive(Debug)]
@@ -13,7 +14,21 @@ struct PublicationState {
     revision: AtomicU64,
     last_dump_time_ms: AtomicU64,
     closing: AtomicBool,
-    active: Mutex<bool>,
+    active: Mutex<ActivePublication>,
+}
+
+#[derive(Debug)]
+struct ActivePublication {
+    open: bool,
+    catalog_prefix: Option<Arc<CatalogIndexGc>>,
+    periodic_prefix_cut: Option<IndexPrefixCut>,
+}
+
+pub(super) struct PublishedCatalogPrefix {
+    state: Arc<PublicationState>,
+    revision: u64,
+    pub(super) authority: Arc<CatalogIndexGc>,
+    pub(super) periodic_cut: Option<IndexPrefixCut>,
 }
 
 impl PublicationState {
@@ -83,7 +98,9 @@ impl ClosingPublication {
     pub(super) fn drain(self) -> DrainedPublication {
         {
             let mut active = self.state.active.lock().expect("checkpoint publication lock poisoned");
-            *active = false;
+            active.open = false;
+            active.catalog_prefix = None;
+            active.periodic_prefix_cut = None;
         }
         DrainedPublication(self)
     }
@@ -100,7 +117,7 @@ impl CheckpointPublications {
                     revision: AtomicU64::new(0),
                     last_dump_time_ms: AtomicU64::new(0),
                     closing: AtomicBool::new(false),
-                    active: Mutex::new(true),
+                    active: Mutex::new(ActivePublication { open: true, catalog_prefix: None, periodic_prefix_cut: None }),
                 })
             })
             .clone()
@@ -123,6 +140,14 @@ impl CheckpointPublications {
         captured: &CheckpointPublication,
         write: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<Option<T>> {
+        self.publish_with_catalog_prefix(captured, || write().map(|value| (value, None)))
+    }
+
+    pub(super) fn publish_with_catalog_prefix<T>(
+        &self,
+        captured: &CheckpointPublication,
+        write: impl FnOnce() -> io::Result<(T, Option<CatalogIndexGc>)>,
+    ) -> io::Result<Option<T>> {
         let current = self
             .states
             .lock()
@@ -135,20 +160,30 @@ impl CheckpointPublications {
         {
             return Ok(None);
         }
-        let active = captured
+        let mut active = captured
             .state
             .active
             .lock()
             .expect("checkpoint publication lock poisoned");
-        if !*active || captured.state.is_closing() || captured.state.revision.load(Ordering::Acquire) != captured.revision {
+        if !active.open || captured.state.is_closing() || captured.state.revision.load(Ordering::Acquire) != captured.revision {
             return Ok(None);
         }
         // An I/O error may follow a successful rename. Invalidate older captures before
         // attempting publication, including when its final durability step fails.
         captured.state.advance()?;
-        let result = write()?;
-        captured.published_successfully.store(true, Ordering::Release);
-        Ok(Some(result))
+        let previous_prefix = active.catalog_prefix.take();
+        active.periodic_prefix_cut = None;
+        let result = write().map(|(value, prefix)| {
+            if let Some(mut prefix) = prefix {
+                prefix.continue_manifest_scan_from(previous_prefix.as_deref());
+                active.catalog_prefix = Some(Arc::new(prefix));
+            }
+            captured.published_successfully.store(true, Ordering::Release);
+            Some(value)
+        });
+        drop(active);
+        drop(previous_prefix);
+        result
     }
 
     pub(super) fn publish_current<T>(
@@ -157,18 +192,102 @@ impl CheckpointPublications {
         write: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
         let publication = self.state(shard_id);
-        let active = publication
+        let mut active = publication
             .active
             .lock()
             .expect("checkpoint publication lock poisoned");
-        if !*active || publication.is_closing() {
+        if !active.open || publication.is_closing() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "checkpoint generation is closed",
             ));
         }
         publication.advance()?;
+        active.catalog_prefix = None;
+        active.periodic_prefix_cut = None;
         write()
+    }
+
+    pub(super) fn remember_catalog_prefix(
+        &self,
+        completed: &CheckpointPublication,
+        authority: CatalogIndexGc,
+    ) -> Option<PublishedCatalogPrefix> {
+        let revision = completed.revision.checked_add(1)?;
+        let mut active = completed.state.active.lock().expect("checkpoint publication lock poisoned");
+        if !active.open || !completed.is_completed_for_captured_owner()
+            || completed.state.revision.load(Ordering::Acquire) != revision
+        {
+            return None;
+        }
+        let authority = Arc::new(authority);
+        active.catalog_prefix = Some(Arc::clone(&authority));
+        active.periodic_prefix_cut = None;
+        Some(PublishedCatalogPrefix {
+            state: Arc::clone(&completed.state), revision, authority, periodic_cut: None,
+        })
+    }
+
+    pub(super) fn current_catalog_prefix(&self, shard_id: ShardId) -> Option<PublishedCatalogPrefix> {
+        let state = self.states.lock().expect("checkpoint map lock poisoned")
+            .get(&shard_id)?.clone();
+        let active = state.active.try_lock().ok()?;
+        if !active.open || state.is_closing() {
+            return None;
+        }
+        let authority = active.catalog_prefix.as_ref()?.clone();
+        let revision = state.revision.load(Ordering::Acquire);
+        let periodic_cut = active.periodic_prefix_cut;
+        drop(active);
+        Some(PublishedCatalogPrefix { state, revision, authority, periodic_cut })
+    }
+
+    /// Activate a manifest-backed cursor only after the real periodic planner
+    /// has returned a safe protected pair of frontiers.
+    pub(super) fn admit_periodic_prefix(
+        &self,
+        mut pending: PublishedCatalogPrefix,
+        cut: IndexPrefixCut,
+    ) -> Option<PublishedCatalogPrefix> {
+        if !pending.authority.is_manifest() {
+            return None;
+        }
+        let mut active = pending.state.active.lock().expect("checkpoint publication lock poisoned");
+        if !active.open || pending.state.is_closing()
+            || pending.state.revision.load(Ordering::Acquire) != pending.revision
+            || !active.catalog_prefix.as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &pending.authority))
+        {
+            return None;
+        }
+        active.periodic_prefix_cut = Some(cut);
+        pending.periodic_cut = Some(cut);
+        drop(active);
+        Some(pending)
+    }
+
+    /// Check the same successful base installation and keep replacement out of
+    /// the adoption window. The callback must never acquire an engine owner guard.
+    pub(super) fn with_catalog_prefix<T>(
+        &self,
+        pending: &PublishedCatalogPrefix,
+        adopt: impl FnOnce() -> (T, bool),
+    ) -> Option<T> {
+        let mut active = pending.state.active.lock().expect("checkpoint publication lock poisoned");
+        if !active.open || pending.state.is_closing()
+            || pending.state.revision.load(Ordering::Acquire) != pending.revision
+            || active.periodic_prefix_cut != pending.periodic_cut
+            || !active.catalog_prefix.as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &pending.authority))
+        {
+            return None;
+        }
+        let (outcome, keep_pending) = adopt();
+        if !keep_pending {
+            active.catalog_prefix = None;
+            active.periodic_prefix_cut = None;
+        }
+        Some(outcome)
     }
 
     /// Keep recovery-image replacement out of the WAL proof and truncation window.
@@ -178,7 +297,7 @@ impl CheckpointPublications {
     ) -> Option<T> {
         let state = self.state(shard_id);
         let active = state.active.lock().expect("checkpoint publication lock poisoned");
-        if !*active || state.is_closing() {
+        if !active.open || state.is_closing() {
             return None;
         }
         Some(reclaim())
@@ -225,15 +344,25 @@ impl CheckpointPublications {
     pub(super) fn forget(&self, shard_id: ShardId) {
         let state = self.states.lock().expect("checkpoint map lock poisoned")
             .get(&shard_id).cloned();
-        if let Some(state) = state {
+        let retired = state.and_then(|state| {
             let mut active = state.active.lock().expect("checkpoint publication lock poisoned");
             let mut states = self.states.lock().expect("checkpoint map lock poisoned");
             if states.get(&shard_id).is_some_and(|current| Arc::ptr_eq(current, &state) && !current.is_closing()) {
                 state.closing.store(true, Ordering::Release);
-                *active = false;
-                states.remove(&shard_id);
+                active.open = false;
+                let prefix = active.catalog_prefix.take();
+                active.periodic_prefix_cut = None;
+                Some((prefix, states.remove(&shard_id)))
+            } else {
+                None
             }
+        });
+        #[cfg(test)]
+        {
+            let hook = BEFORE_FORGET_PREFIX_DROP.with(|slot| slot.borrow_mut().take());
+            if let Some(hook) = hook { hook(); }
         }
+        drop(retired);
     }
 
     #[cfg(test)]
@@ -243,8 +372,58 @@ impl CheckpointPublications {
 }
 
 #[cfg(test)]
+thread_local! {
+    static BEFORE_FORGET_PREFIX_DROP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgotten_prefix_is_destroyed_after_map_and_owner_publication_unlock() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::index_log::LocalIndexLogStore::new(root.path().join("index"));
+        let path = root.path().join("retained-root");
+        std::fs::write(&path, b"retained file lifetime control").unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        // This control exercises retained FD destruction, not manifest validity or GC admission.
+        let authority = CatalogIndexGc::published_manifest(&store, 1, path, &metadata, 1, 1).unwrap();
+        let publications = Arc::new(CheckpointPublications::default());
+        let captured = publications.capture(1);
+        assert!(publications.publish(&captured, || Ok(())).unwrap().is_some());
+        let pending = publications.remember_catalog_prefix(&captured, authority).unwrap();
+        let prefix = Arc::downgrade(&pending.authority);
+        drop(pending);
+        let ran = Arc::new(AtomicBool::new(false));
+        let replacement = Arc::new(Mutex::new(None));
+        BEFORE_FORGET_PREFIX_DROP.with(|slot| {
+            let source = Arc::clone(&publications);
+            let old_state = Arc::clone(&captured.state);
+            let retained = prefix.clone();
+            let checked = Arc::clone(&ran);
+            let replacement = Arc::clone(&replacement);
+            *slot.borrow_mut() = Some(Box::new(move || {
+                assert!(retained.upgrade().is_some(), "authority must remain alive until off-lock cleanup");
+                assert!(source.states.try_lock().is_ok(), "global map lock must be released before destruction");
+                assert!(old_state.active.try_lock().is_ok(), "owner publication lock must be released");
+                assert!(old_state.is_closing());
+                let peer = source.capture(2);
+                assert!(source.publish(&peer, || Ok(())).unwrap().is_some());
+                let next = source.capture(1);
+                assert!(!Arc::ptr_eq(&next.state, &old_state));
+                *replacement.lock().unwrap() = Some(Arc::clone(&next.state));
+                checked.store(true, Ordering::Release);
+            }));
+        });
+        publications.forget(1);
+        assert!(ran.load(Ordering::Acquire));
+        assert!(prefix.upgrade().is_none(), "forgotten authority must not be retained");
+        let replacement = replacement.lock().unwrap().take().unwrap();
+        assert!(publications.states.lock().unwrap().get(&1)
+            .is_some_and(|current| Arc::ptr_eq(current, &replacement)));
+    }
 
     #[test]
     fn captured_owner_check_requires_own_success_and_allows_later_publications() {

@@ -743,6 +743,7 @@ impl CompactionLayoutIndexRefs for ShardCompactionModelLayoutReport {
 thread_local! {
     static FAIL_BLOCK_READ_AFTER: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    static FEATURE_ADDRESS_REMAP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Fault seam: make exactly ONE block read inside a compaction round fail, the `n`th (0-based),
@@ -1392,7 +1393,12 @@ pub(super) fn compact_feature_block_addresses(
         rewritten.insert(old_address, new_address);
         rewrite_stats.record(model_id, cold_block);
     }
+    if rewritten.is_empty() {
+        return Ok(());
+    }
     for (_, address) in series.points_mut() {
+        #[cfg(test)]
+        FEATURE_ADDRESS_REMAP_VISITS.with(|visits| visits.set(visits.get() + 1));
         if let Some(new_address) = rewritten.get(address) {
             *address = new_address.clone();
         }
@@ -1593,6 +1599,47 @@ pub fn compaction_relocatable_block_refs(reclaim_candidates: &[StorageReclaimCan
 #[cfg(test)]
 mod compaction_selection_tests {
     use super::*;
+
+    #[test]
+    fn unchanged_feature_pages_skip_the_mutable_timestamp_remap() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"),
+            root.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAppend {
+                key: "series".into(),
+                points: (0..1024).map(|timestamp_ms| FeaturePoint {
+                    timestamp_ms, value: b"value".to_vec(),
+                }).collect(),
+            },
+        }).status.ok);
+        let writes = engine.block_store.stats().writes;
+        FEATURE_ADDRESS_REMAP_VISITS.with(|visits| visits.set(0));
+        engine.shards.with_state_mut(1, |state| {
+            let state = state.unwrap();
+            let before = serialize_index(state);
+            let (start, end) = state.routing_range();
+            let route = super::super::hashing::block_routing_bucket("series", start, end);
+            let mut stats = CompactionRewriteStats::for_drain_round(
+                u64::MAX, u64::MAX, usize::MAX, BTreeSet::new(),
+            );
+            let series = state.features_mut().get_mut("series").unwrap();
+            assert_eq!(series.len(), 1024);
+            compact_feature_block_addresses(
+                &engine.block_store, &engine.cache, 1, "feature", "series", series, &mut stats, route,
+            ).unwrap();
+            assert!(stats.decisions > 0, "the fixture must contain actual filed pages");
+            assert_eq!(stats.rewritten_block_refs, 0);
+            assert!(stats.moved.is_empty());
+            assert_eq!(serialize_index(state), before);
+        });
+        FEATURE_ADDRESS_REMAP_VISITS.with(|visits| assert_eq!(visits.get(), 0));
+        assert_eq!(engine.block_store.stats().writes, writes);
+    }
 
     fn address_on(block_slab_id: u64, length: u64) -> ElementEntry {
         ElementEntry::from_parts(block_slab_id, 0, length, Some(0), Some(1))

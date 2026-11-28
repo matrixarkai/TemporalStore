@@ -58,6 +58,10 @@ pub(super) fn with_dirty_plan_captures<R>(run: impl FnOnce() -> R) -> (R, Vec<Di
     (result, captures)
 }
 
+#[cfg(test)]
+#[path = "eviction_owner_recency_tests.rs"]
+mod eviction_owner_recency_tests;
+
 /// How many dirty-object keys the dump drain has looked at, across every call.
 ///
 /// The drain's cost is not visible from outside -- it is a closure inside a `retain` -- and
@@ -236,6 +240,17 @@ pub(crate) static LIFECYCLE_PLAN_BUILDS: std::sync::atomic::AtomicU64 =
 /// single total would hide which one a change moved.
 pub(crate) static WAL_RECLAIM_PLAN_BUILDS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn calling_thread_wal_reclaim_plan_builds() -> u64 {
+    CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS.with(std::cell::Cell::get)
+}
 
 /// Both counters, for a probe measuring one round.
 pub fn storage_plan_build_counts() -> (u64, u64) {
@@ -820,9 +835,10 @@ impl TemporalEngine {
                 reasons.push("block_gc_dependency_blocked".to_string());
             }
         }
-        let manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_follower_cursors(
+        let manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_retention_refs(
             request.shard_id,
             request.follower_replay_cursors.clone(),
+            request.block_gc_raft_snapshot_refs.clone(),
         );
         if !manifest_prune_plan.prunable_manifest_ids.is_empty()
             || !manifest_prune_plan.prunable_marker_manifest_ids.is_empty()
@@ -1288,9 +1304,10 @@ impl TemporalEngine {
             self.bucket_dump_install_roll_forward_reports(request.shard_id)
         };
         let manifest_prune_report = request.prune_bucket_dump_manifests.then(|| {
-            self.apply_bucket_dump_manifest_prune_with_follower_cursors(
+            self.apply_bucket_dump_manifest_prune_with_retention_refs(
                 request.shard_id,
                 request.follower_replay_cursors.clone(),
+                request.block_gc_raft_snapshot_refs.clone(),
             )
         });
         // ONE listing of the live blocks for the object lifecycle and the four report samples below,
@@ -1634,6 +1651,8 @@ impl TemporalEngine {
         scope: ReclaimPlanScope,
     ) -> StorageWalReclaimPlan {
         WAL_RECLAIM_PLAN_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS.with(|plans| plans.set(plans.get() + 1));
         let follower_replay_cursors = follower_replay_cursors.into_iter().collect::<Vec<_>>();
         let raft_snapshot_refs = raft_snapshot_refs.into_iter().collect::<Vec<_>>();
         // Both tails from the sequence each log's appenders keep, not by reading the active piece
@@ -1791,7 +1810,7 @@ impl TemporalEngine {
                                         // The retention check consumes this same immutable image.
                                         // Share its floor before dropping the validated decode.
                                         let _ = bucket_dump_io::manifest_wal_floor_memoised(
-                                            manifest, || Ok(wal_floor_of_index_image(&manifest_state)),
+                                            manifest, || self.retained_dump_wal_floor(manifest, &manifest_state),
                                         );
                                         // The shard this plan is FOR. A decoded manifest state
                                         // carries no stamp of its own -- only `install_shard_state`
@@ -1920,7 +1939,7 @@ impl TemporalEngine {
                 bucket_dump_io::manifest_wal_floor_memoised(manifest, || {
                     let image = decode_index_bytes(installable_image(manifest).map_err(|_| ())?)
                         .map_err(|_| ())?;
-                    Ok(wal_floor_of_index_image(&image))
+                    self.retained_dump_wal_floor(manifest, &image)
                 }).is_ok()
             });
             let manifest_anchor = recovery_manifest.map_or(0, |manifest| manifest.wal_sequence);
@@ -2061,14 +2080,31 @@ impl TemporalEngine {
     /// and what the persisted served index names. An image counts only when a served block in it
     /// still names a WAL-resident address; placement metadata that outlived its frames does not.
     pub(crate) fn refresh_wal_retention_floor(&self, shard_id: ShardId) -> Result<(), ()> {
+        let revision = self.wal_store.manifest_floor_revision(shard_id);
         let persisted = self.persisted_images_wal_floor(shard_id)?;
         let registered =
             super::block_in_wal::min_registered_sequence(&self.block_store, shard_id, &self.wal_store);
-        match registered.into_iter().chain(persisted).min() {
-            Some(sequence) => self.wal_store.set_block_retention_floor(shard_id, sequence),
-            None => self.wal_store.clear_block_retention_floor(shard_id),
+        self.wal_store.replace_manifest_floor_if_current(
+            shard_id,
+            revision,
+            registered.into_iter().chain(persisted).min(),
+        )
+    }
+
+    fn retained_dump_wal_floor(
+        &self,
+        manifest: &BucketDumpManifest,
+        snapshot: &ShardState,
+    ) -> Result<Option<u64>, ()> {
+        if manifest.version < 4 && manifest.wal_frames.is_empty() {
+            return Ok(wal_floor_of_index_image(snapshot));
         }
-        Ok(())
+        let entries = super::storage_bucket_internals::collect_live_block_entries(snapshot);
+        let proof = self
+            .verify_committed_dump_wal(manifest, snapshot, &entries)
+            .map_err(|_| ())?
+            .ok_or(())?;
+        Ok(proof.floor())
     }
 
     /// The lowest WAL sequence any PERSISTED image still needs, or `None` when none needs the log.
@@ -2084,7 +2120,7 @@ impl TemporalEngine {
             let image = bucket_dump_io::manifest_wal_floor_memoised(manifest, || {
                 let snapshot = decode_index_bytes(installable_image(manifest).map_err(|_| ())?)
                     .map_err(|_| ())?;
-                Ok(wal_floor_of_index_image(&snapshot))
+                self.retained_dump_wal_floor(manifest, &snapshot)
             })?;
             if let Some(sequence) = image {
                 floor = Some(floor.map_or(sequence, |old: u64| old.min(sequence)));
@@ -2125,6 +2161,7 @@ impl TemporalEngine {
     fn apply_storage_wal_reclaim_under_publication(
         &self, mut plan: StorageWalReclaimPlan,
     ) -> StorageWalReclaimReport {
+        let revision = self.wal_store.manifest_floor_revision(plan.shard_id);
         let manifests = match list_bucket_dump_manifests_shared_at(&self.index_dir, plan.shard_id) {
             Ok(manifests) => manifests,
             Err(_) => {
@@ -2139,7 +2176,7 @@ impl TemporalEngine {
             let floor = bucket_dump_io::manifest_wal_floor_memoised(manifest, || {
                 let snapshot = decode_index_bytes(installable_image(manifest).map_err(|_| ())?)
                     .map_err(|_| ())?;
-                Ok(wal_floor_of_index_image(&snapshot))
+                self.retained_dump_wal_floor(manifest, &snapshot)
             });
             match floor {
                 Ok(Some(sequence)) => manifest_floor = Some(manifest_floor.map_or(sequence, |old: u64| old.min(sequence))),
@@ -2187,9 +2224,19 @@ impl TemporalEngine {
             plan.shard_id,
             &self.wal_store,
         );
-        match registered_floor.into_iter().chain(manifest_floor).min() {
-            Some(sequence) => self.wal_store.set_block_retention_floor(plan.shard_id, sequence),
-            None => self.wal_store.clear_block_retention_floor(plan.shard_id),
+        let retention_floor = registered_floor.into_iter().chain(manifest_floor).min();
+        if self
+            .wal_store
+            .replace_manifest_floor_if_current(plan.shard_id, revision, retention_floor)
+            .is_err()
+        {
+            plan.safe_to_reclaim = false;
+            plan.blocker_reasons.push("reclaim_manifest_floor_changed".into());
+            return StorageWalReclaimReport {
+                plan,
+                applied: false,
+                ..StorageWalReclaimReport::default()
+            };
         }
         #[cfg(test)]
         planning_order_tests::before_wal_reclaim_truncate();
@@ -2282,7 +2329,7 @@ impl TemporalEngine {
         let plan = self.storage_lifecycle_plan_with_inventory(request, false, true);
         let wal_plan =
             self.storage_wal_reclaim_plan(shard_id, follower_replay_cursors, raft_snapshot_refs);
-        self.storage_index_gc_report(
+        self.storage_index_gc_report_inner(
             &plan,
             &wal_plan,
             lifecycle_report,
@@ -2291,6 +2338,7 @@ impl TemporalEngine {
                 index_gc_max_entries_per_round: max_entries_per_round,
                 ..StorageManagerCycleRequest::default()
             },
+            true,
         )
     }
 
@@ -2300,6 +2348,17 @@ impl TemporalEngine {
         wal_plan: &StorageWalReclaimPlan,
         lifecycle_report: Option<&StorageLifecycleReport>,
         request: &StorageManagerCycleRequest,
+    ) -> StorageIndexGcReport {
+        self.storage_index_gc_report_inner(plan, wal_plan, lifecycle_report, request, false)
+    }
+
+    fn storage_index_gc_report_inner(
+        &self,
+        plan: &StorageLifecyclePlan,
+        wal_plan: &StorageWalReclaimPlan,
+        lifecycle_report: Option<&StorageLifecycleReport>,
+        request: &StorageManagerCycleRequest,
+        periodic: bool,
     ) -> StorageIndexGcReport {
         // THE CHEAP QUESTIONS FIRST.
         //
@@ -2404,24 +2463,52 @@ impl TemporalEngine {
             && safe_to_truncate
             && threshold_triggered
             && usage_ratio_triggered;
-        let gc = should_apply
-            .then(|| {
-                self.index_log_store
-                    .gc_before_sequence_limited(
-                        request.shard_id,
-                        wal_plan.retain_from_index_log_sequence,
-                        request.index_gc_max_entries_per_round,
-                    )
-                    .ok()
-            })
-            .flatten();
+        use crate::index_log::CatalogPrefixStep;
+        let bounded = (should_apply && periodic)
+            .then(|| self.start_periodic_index_prefix(wal_plan, request.index_gc_max_entries_per_round));
+        let mut bounded_applied = false;
+        let mut bounded_reason = None;
+        let gc = match bounded {
+            Some(Ok(Some(CatalogPrefixStep::Removed(report)))) => {
+                bounded_applied = true;
+                Some(report)
+            }
+            Some(Ok(Some(CatalogPrefixStep::Pending))) => {
+                bounded_reason = Some("covered sealed prefix continuation pending");
+                None
+            }
+            Some(Ok(Some(CatalogPrefixStep::Pinned))) => {
+                bounded_reason = Some("covered sealed prefix retained for a follower or snapshot");
+                None
+            }
+            Some(Ok(Some(CatalogPrefixStep::Blocked | CatalogPrefixStep::Stale))) => {
+                bounded_reason = Some("covered sealed prefix has no current retirement proof");
+                None
+            }
+            Some(Err(error)) => {
+                tracing::warn!(shard_id = request.shard_id, %error, "periodic Index prefix failed");
+                None
+            }
+            None | Some(Ok(None | Some(CatalogPrefixStep::Ineligible))) if should_apply => {
+                self.index_log_store.gc_before_sequence_limited(
+                    request.shard_id,
+                    wal_plan.retain_from_index_log_sequence,
+                    request.index_gc_max_entries_per_round,
+                ).ok()
+            }
+            _ => None,
+        };
         let bytes_after = gc
             .as_ref()
             .map(|report| report.bytes_after)
             .unwrap_or(bytes_before);
         let records_after = gc
             .as_ref()
-            .map(|report| report.records_after)
+            .map(|report| if bounded_applied {
+                records_before.saturating_sub(report.records_removed)
+            } else {
+                report.records_after
+            })
             .unwrap_or(records_before);
         let skipped_reason = if !request.enable_index_gc {
             "index GC disabled"
@@ -2439,6 +2526,8 @@ impl TemporalEngine {
             "index-log byte threshold not reached"
         } else if !usage_ratio_triggered {
             "index-log usage ratio trigger not reached"
+        } else if let Some(reason) = bounded_reason {
+            reason
         } else if gc.is_none() {
             "index-log truncation failed"
         } else {
@@ -2800,9 +2889,6 @@ impl TemporalEngine {
         dump_before_evict: bool,
         delete_drop: bool,
     ) -> StorageEvictionReport {
-        // Reads served under the shared shard lock left their recency stamps aside; bring them into
-        // the shards before any bucket is ranked, or a bucket read all day would look idle.
-        self.fold_fast_read_recency();
         // THE SIGNAL, AND IT IS THIS SHARD'S. One term, `bucket_index_resident_bytes(shard_id)`,
         // and that is the whole input.
         //
@@ -2857,6 +2943,9 @@ impl TemporalEngine {
                 ..StorageEvictionReport::default()
             };
         }
+        // Recency does not contribute to resident index bytes. A declined gate need not fold it;
+        // an admitted round must fold this owner before ranking, without waiting on peer owners.
+        self.fold_fast_read_recency_for_shard(shard_id);
         let victims = if self
             .evict_sampled_lru
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -2987,13 +3076,17 @@ impl TemporalEngine {
         let mut release = crate::engine::storage_bucket_internals::BucketReleaseOutcome::default();
         if !delete_drop && !victims.is_empty() {
             let candidates = victims.iter().map(|victim| victim.routing_bucket).collect::<Vec<_>>();
+            let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(candidates.len());
             self.shards.with_state_mut(shard_id, |shard| {
                 if let Some(shard) = shard {
-                    let retained = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &candidates);
+                    let retained = storage_bucket_internals::detach_bucket_blocks(
+                        shard, &candidates, true, &mut retired,
+                    );
                     release.released_buckets = retained.released_buckets;
                     release.released_blocks = retained.released_blocks;
                 }
             });
+            drop(retired);
         }
         let retained_inline = release.released_buckets.iter().copied().collect::<BTreeSet<_>>();
         let mut dump_manifest_ids = Vec::new();
@@ -3029,11 +3122,11 @@ impl TemporalEngine {
                 .collect::<Vec<_>>();
             #[cfg(test)]
             EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(count.get() + 1));
+            let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(candidates.len());
             self.shards.with_state_mut(shard_id, |shard| {
                 if let Some(shard) = shard {
-                    let remaining = crate::engine::storage_bucket_internals::release_bucket_blocks(
-                        shard,
-                        &candidates,
+                    let remaining = storage_bucket_internals::detach_bucket_blocks(
+                        shard, &candidates, false, &mut retired,
                     );
                     release.released_buckets.extend(remaining.released_buckets);
                     release.released_buckets.sort_unstable();
@@ -3042,6 +3135,7 @@ impl TemporalEngine {
                     release.refusals = remaining.refusals;
                 }
             });
+            drop(retired);
         }
         let mut dropped_object_count = 0usize;
         let mut deletion_log_failed = false;
@@ -5303,10 +5397,35 @@ pub(super) fn wal_floor_of_index_image(snapshot: &ShardState) -> Option<u64> {
         .bucket_index
         .bucket_map
         .values()
-        .flat_map(|bucket| bucket.block_index.values())
-        .any(|block| {
-            visited += 1;
-            crate::wal_record::is_wal_resident(block.address.block_slab_id())
+        .any(|bucket| {
+            let mut portable_rows = None;
+            bucket.block_index.values().any(|block| {
+                visited += 1;
+                let slab = block.address.block_slab_id();
+                if !crate::wal_record::is_wal_resident(slab) {
+                    return false;
+                }
+                if !block.deleted() || slab != super::HOT_BLOCK_SLAB_ID {
+                    return true;
+                }
+                // A legacy deletion without a unique, valid description may still name
+                // a frame that recovery needs. Build the lookup only for WAL tombstones.
+                let rows = portable_rows.get_or_insert_with(|| {
+                    let mut rows = std::collections::BTreeMap::new();
+                    for row in bucket.tombstone_elements.iter()
+                        .filter(|row| row.block.0 == super::HOT_BLOCK_SLAB_ID)
+                    {
+                        rows.entry(row.block).and_modify(|entry| *entry = None).or_insert(Some(row));
+                    }
+                    rows
+                });
+                let address = super::live_block_key(&block.address);
+                !rows.get(&address).copied().flatten().is_some_and(|row| {
+                    super::dump_wal_dependencies::verify_hot_tombstone(
+                        snapshot, row, block.model_id().as_str(), &block.address,
+                    )
+                })
+            })
         });
     storage_bucket_internals::note_bucket_block_visits(visited);
     let needs_wal = indexed_wal || {

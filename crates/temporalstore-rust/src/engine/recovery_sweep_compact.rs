@@ -1349,7 +1349,8 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     return (Vec::new(), None);
                 }
                 crate::engine::due_window_after(
-                    shard, now, limit, scan_budget, shard.expiry_scan_positions[class].as_ref(), keep,
+                    shard, now, limit, Self::expiry_scan_budget(limit),
+                    shard.expiry_scan_positions[class].as_ref(), keep,
                 )
             };
             let (hot_selected, next_hot) = select(0, hot_limit, true);
