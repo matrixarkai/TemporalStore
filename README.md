@@ -41,7 +41,32 @@ others; choose the API and acknowledgement policy before measuring a workload.
 | **Control state** | Set/get online state, atomic single-key counters, quotas, pacing, suppression, and risk/fraud decisions | [Control-state guide](https://github.com/matrixarkai/TemporalStore/blob/main/docs/blog_control_state_frequency_caps.md) |
 | **Frequency caps** | Per-user, campaign, or placement exposure limits using windowed counters | [Frequency-cap guide](https://github.com/matrixarkai/TemporalStore/blob/main/docs/blog_control_state_frequency_caps.md) |
 | **LLM context and agent memory** | Conversations, resources, entities, reusable memory, retrieval, and token-budgeted context assembly | [Context guide](https://github.com/matrixarkai/TemporalStore/blob/main/docs/context_management_on_temporalstore.md) |
+| **vLLM KV cache** | Reuse prompt KV blocks across requests and worker processes with LMCache | [KV cache setup](#llm-kv-cache-with-lmcache-and-vllm) |
 | **Collections, blobs, and streams** | Membership/deduplication, sorted sets, lists, multipart blobs, range reads, and batch/stream ingestion | [Command surface](https://github.com/matrixarkai/TemporalStore/blob/main/docs/redis_compatibility_matrix.md) |
+
+### LLM KV cache with LMCache and vLLM
+
+TemporalStore provides a shared L2 cache for LMCache and vLLM. vLLM's
+`LMCacheMPConnector` exchanges KV blocks with its local LMCache server.
+LMCache uses the same TemporalStore Python SDK as the Feast integration.
+TemporalStore places each model and parallel layout in a table and stores
+each KV chunk as one binary value. The table owns placement, expiry, and
+replication. Workers using the same model and layout reuse a shared table.
+
+1. Install the SDK and adapter from this checkout with
+   `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
+2. Create a namespace and a replicated table for the model layout. Configure
+   each worker's LMCache adapter with the metaserver's `meta_url` and the
+   shared `namespace`. The SDK discovers the owning shard and sends native
+   gRPC requests to its datanode.
+3. Start vLLM with `LMCacheMPConnector`. For a cross-worker smoke test, disable
+   vLLM prefix caching, send a fresh prompt, and wait for the sum of the
+   writer's `stores` and `stores_confirmed_by_read` counters to increase.
+   Clear LMCache L1 on both workers with `POST /cache/clear`. Repeat the
+   prompt on the second worker and check that its L2 `loads` counter increased.
+
+See the [LMCache integration guide](integrations/lmcache/README.md) for
+model-layout naming, adapter configuration, and benchmarking commands.
 
 ### Feast API support
 
@@ -70,7 +95,7 @@ Start the data node with the [quick start](#quick-start). From this checkout,
 install Feast and enable the native provider on Python's import path:
 
 ```bash
-pip install feast msgpack
+pip install feast msgpack 'aiohttp>=3.9,<4'
 export PYTHONPATH="$PWD/integrations/feast${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
@@ -145,6 +170,10 @@ In an existing async application, await `read_features()` on its running event
 loop instead of calling `asyncio.run`. An entity with no materialized value
 returns a missing feature, not a numeric zero. Both APIs serve the latest online
 values; enabling history does not turn them into point-in-time training queries.
+Async reads reuse loop-owned HTTP pools. Reuse the store during serving and await
+`store._get_provider().online_store.aclose()` once at application shutdown;
+applications managing loops manually must shut down async generators before
+closing those loops. Async writes retain their blocking-worker path.
 See the [provider API coverage](integrations/feast/feast_temporalstore_command/README.md#what-of-feasts-onlinestore-contract-is-covered)
 for supported hooks and the separate history and aggregate extensions.
 
@@ -415,7 +444,9 @@ docker compose -f docker-compose.single-node.yml up --build -d
 curl -fsS http://127.0.0.1:17102/health
 ```
 
-The Compose setup runs a metaserver on `17101` and a data node on `17102`.
+The Compose setup exposes gRPC on `127.0.0.1:17201` for metadata and
+`127.0.0.1:17202` for commands. HTTP health and compatibility endpoints are
+available on ports `17101` and `17102`.
 A named volume preserves data across container restarts. `/health` checks process
 liveness, not whether every shard can serve requests.
 
@@ -486,7 +517,7 @@ with deployment guides and readiness reports for the chosen configuration.
 
 All six projects are public under **Apache-2.0**, available worldwide for anyone
 to use, fork, modify, test, and contribute to under the license. The storage,
-cache, consensus, and object-store components are Rust; MatrixArk is Python
+cache, consensus, and object-store parts are Rust; MatrixArk is Python
 companion tooling. MatrixAdsDemo is a standalone Python demonstration using
 generated data. Context-management code and serving remain in TemporalStore.
 
