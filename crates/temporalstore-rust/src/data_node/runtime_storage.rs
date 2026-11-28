@@ -3532,7 +3532,13 @@ mod page_gate_is_timed {
         assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()));
 
         options.follower_replay_cursors.clear();
+        let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
         let (progress, released) = step(&options);
+        assert_eq!(
+            crate::engine::calling_thread_wal_reclaim_plan_builds() - plans_before,
+            1,
+            "the bounded page step must build exactly one WAL reclaim plan",
+        );
         let reclaimed = released.page_log_reclaim.unwrap();
         assert!(reclaimed.applied && reclaimed.wal_segments_dropped > 0, "{reclaimed:?}");
         assert!(matches!(progress.progress, StageProgress::Done));

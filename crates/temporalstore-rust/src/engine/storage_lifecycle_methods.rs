@@ -237,6 +237,17 @@ pub(crate) static LIFECYCLE_PLAN_BUILDS: std::sync::atomic::AtomicU64 =
 pub(crate) static WAL_RECLAIM_PLAN_BUILDS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn calling_thread_wal_reclaim_plan_builds() -> u64 {
+    CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS.with(std::cell::Cell::get)
+}
+
 /// Both counters, for a probe measuring one round.
 pub fn storage_plan_build_counts() -> (u64, u64) {
     (
@@ -1634,6 +1645,8 @@ impl TemporalEngine {
         scope: ReclaimPlanScope,
     ) -> StorageWalReclaimPlan {
         WAL_RECLAIM_PLAN_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS.with(|plans| plans.set(plans.get() + 1));
         let follower_replay_cursors = follower_replay_cursors.into_iter().collect::<Vec<_>>();
         let raft_snapshot_refs = raft_snapshot_refs.into_iter().collect::<Vec<_>>();
         // Both tails from the sequence each log's appenders keep, not by reading the active piece
