@@ -68,7 +68,35 @@ loads a paginated inventory before admitting writes, counts existing payloads
 even if their metadata expired, and evicts unlocked entries when it needs
 space. Accesses in the current process update eviction order. This mode
 uses a versioned key layout. Plan for a cold cache when switching an existing
-namespace to it. Legacy payloads remain accessible with the previous setting.
+namespace to it. Recovery namespaces use their canonical blob paths for reads
+and deletes. Legacy payloads remain accessible with the previous setting.
+If a datanode is temporarily unreachable during startup, LMCache can
+start with the healthy datanodes. The affected adapter retries its inventory
+in the background and reports `inventory_ready: false` in `GET /status` until
+recovery completes. During that interval it reports cache misses and declines
+writes and deletes. It starts using the retained payloads after accounting for
+them, without restarting LMCache.
+
+The plugin uses direct HTTP to the datanode. Metadata batches prefer
+MessagePack and fall back to JSON when an older datanode lacks that route.
+KV payloads use the datanode's binary blob routes. The Redis-compatible RESP
+proxy is optional and is configured separately through LMCache's RESP adapter.
+
+For caches with `ttl_seconds` set to `0`, enable `"payload_metadata": true`
+alongside `recover_capacity` and a named namespace. On a datanode that supports
+batch blob probes, the adapter checks file presence and size during lookup and
+uses the blob write or delete receipt to update capacity. Stores and deletes
+in this mode need no metadata command. Both settings for the same namespace
+name use separate on-disk prefixes. Enabling the mode starts with an empty
+cache unless that prefix was already populated by this mode. Configure one
+writer per namespace on each datanode and use the same mode across replicas.
+Older datanodes reject this mode at startup.
+
+After a transport failure on a remote datanode, the adapter pauses mutations
+to that datanode for one second. A batch that never reached the datanode does
+not consume the capacity budget. A batch that may have reached it remains
+charged until cleanup is confirmed. Other configured datanodes continue to
+serve requests. The adapter reports `mutations_available` in `GET /status`.
 
 Save the adapter JSON above in `temporalstore-l2.json`, set its URLs and
 `namespace`, set `remote_storage` to `true` for a datanode on another

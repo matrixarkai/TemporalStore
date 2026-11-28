@@ -261,6 +261,20 @@ class BlobClientTest(unittest.TestCase):
         self.assertEqual(BlobHandler.blobs, {})
         self.assertEqual(len(BlobHandler.mutation_addresses), 3)
 
+    def test_canonical_namespace_uses_only_one_path_for_reads_and_deletes(self):
+        self.client.close()
+        self.client = BlobClient(f"http://127.0.0.1:{self.server.server_port}", legacy_names=False)
+        BlobHandler.supports_batch_deletes = True
+        self.client.put("anonymous/owned", memoryview(b"legacy"))
+        out = memoryview(bytearray(6))
+        self.assertFalse(self.client.get_into("owned", out))
+        self.assertEqual(len(BlobHandler.read_addresses), 1)
+
+        self.client.put("owned", memoryview(b"new"))
+        self.assertEqual(self.client.delete_many(["owned", "missing"]), [True, True])
+        self.assertEqual(BlobHandler.batch_deletes, [["owned", "missing"]])
+        self.assertEqual(BlobHandler.blobs, {"/blob/anonymous/owned": b"legacy"})
+
     def test_batch_write_matches_ordered_receipts_and_binary_payloads(self):
         BlobHandler.supports_batch_writes = True
         items = [("first", memoryview(b"abc")), ("blocked", memoryview(b"longer")),
@@ -288,6 +302,38 @@ class BlobClientTest(unittest.TestCase):
         self.assertEqual(BlobHandler.blobs, {"/blob/first": b"abc", "/blob/last": b"def"})
         self.assertEqual(len(BlobHandler.batch_writes), 1)
         self.assertEqual(BlobHandler.mutation_addresses, [])
+
+    def test_transport_failure_cools_down_without_replaying_pending_writes(self):
+        self.client.close()
+        self.client = BlobClient(
+            f"http://127.0.0.1:{self.server.server_port}",
+            reuse_mutation_connection=True, mutation_cooldown_seconds=1,
+        )
+        BlobHandler.supports_batch_writes = True
+        BlobHandler.lose_write_receipt = True
+        items = [("first", memoryview(b"abc")), ("last", memoryview(b"def"))]
+        with patch("lmcache_temporalstore.blob.monotonic", return_value=100):
+            self.assertEqual(self.client.put_many(items), [False, False])
+            self.assertFalse(self.client.mutations_available())
+            self.assertEqual(self.client.put_many(items), [None, None])
+            self.assertEqual(len(BlobHandler.batch_writes), 1)
+        BlobHandler.lose_write_receipt = False
+        with patch("lmcache_temporalstore.blob.monotonic", return_value=102):
+            self.assertEqual(self.client.put_many(items), [True, True])
+            self.assertTrue(self.client.mutations_available())
+            self.assertEqual(len(BlobHandler.batch_writes), 2)
+
+    def test_connection_refusal_never_marks_upload_as_attempted(self):
+        self.client.close()
+        self.client = BlobClient(
+            f"http://127.0.0.1:{self.server.server_port}", mutation_cooldown_seconds=1,
+        )
+        with patch.object(http.client.HTTPConnection, "connect", side_effect=ConnectionRefusedError):
+            items = [("first", memoryview(b"abc")), ("last", memoryview(b"def"))]
+            self.assertEqual(self.client.put_many(items), [None, None])
+            self.assertFalse(self.client.mutations_available())
+        self.assertEqual(BlobHandler.batch_writes, [])
+        self.assertEqual(BlobHandler.blobs, {})
 
     def test_batch_load_preserves_positions_and_uses_legacy_paths_for_local_misses(self):
         BlobHandler.supports_batch_reads = True
@@ -328,6 +374,7 @@ class BlobClientTest(unittest.TestCase):
         self.client.put("other", memoryview(b"copy"))
         values = [memoryview(bytearray(4)) for _ in range(2)]
         self.assertEqual(self.client.get_many_into(list(zip(("key", "other"), values))), [False, False])
+        self.assertEqual([bytes(value) for value in values], [bytes(4), bytes(4)])
         self.assertTrue(self.client.get_into("other", values[1]))
         self.assertEqual(values[1], b"copy")
 
