@@ -4697,6 +4697,31 @@ pub(super) fn visit_model_live_blocks(
     shard: &ShardState,
     tally: ModelWalkTally,
     accept: impl Fn(&str, &ElementEntry) -> bool,
+    emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
+) {
+    visit_model_live_blocks_inner::<true>(shard, tally, accept, emit);
+}
+
+/// Retention accumulates object IDs, so repeated container-page references need no scratch set.
+/// Canonical entry producers must keep using `visit_model_live_blocks` and its address dedup.
+#[track_caller]
+pub(super) fn visit_model_retention_blocks(
+    shard: &ShardState,
+    mut emit: impl FnMut(ModelKind, KeyRef<'_>, &ElementEntry),
+) {
+    visit_model_live_blocks_inner::<false>(
+        shard,
+        ModelWalkTally::WholeShardEntries,
+        |_, _| true,
+        |kind, key, _, address| emit(kind, key, address),
+    );
+}
+
+#[track_caller]
+fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
+    shard: &ShardState,
+    tally: ModelWalkTally,
+    accept: impl Fn(&str, &ElementEntry) -> bool,
     mut emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
 ) {
     #[cfg(test)]
@@ -4743,13 +4768,21 @@ pub(super) fn visit_model_live_blocks(
     /// generic arm cannot produce one, but these four simply were never asked. Deferring this as
     /// "every caller would need a handle, and two provably do not" was true of the walk's arms in
     /// general and NOT of this helper's callers -- checking beat the inference.
-    fn emit_one_entry_a_block<'addr>(
+    fn emit_one_entry_a_block<'addr, const DEDUP_BLOCKS: bool>(
         kind: ModelKind,
         key: &ModelKey,
         addresses: impl Iterator<Item = &'addr ElementEntry>,
         accept: &impl Fn(&str, &ElementEntry) -> bool,
         emit: &mut impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
     ) {
+        if !DEDUP_BLOCKS {
+            for address in addresses {
+                if accept(key, address) {
+                    emit(kind, KeyRef::Shared(key), None, address);
+                }
+            }
+            return;
+        }
         // THE SET WAITS FOR A SECOND BLOCK, because most keys never have one.
         //
         // Measured per arm: this helper's dedup cost the hashes arm 1.01 allocations per entry,
@@ -4819,7 +4852,7 @@ pub(super) fn visit_model_live_blocks(
         }
     }
 
-    fn arms(
+    fn arms<const DEDUP_BLOCKS: bool>(
         shard: &ShardState,
         accept: impl Fn(&str, &ElementEntry) -> bool,
         mut emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
@@ -4847,7 +4880,7 @@ pub(super) fn visit_model_live_blocks(
         let list_names_a_block = index_entry_names_a_block(ModelKind::List.as_str());
         for (key, fields) in &shard.bucket_index.hashes {
             if hash_names_a_block {
-                emit_one_entry_a_block(ModelKind::Hash, key, fields.values(), &accept, &mut emit);
+                emit_one_entry_a_block::<DEDUP_BLOCKS>(ModelKind::Hash, key, fields.values(), &accept, &mut emit);
             } else {
                 for (field, address) in fields.iter() {
                     if accept(key, address) {
@@ -4889,7 +4922,7 @@ pub(super) fn visit_model_live_blocks(
                 // That test's own doc records the predicate going through exactly this cleanup
                 // once before: "the old name itself asserted the false claim, which is why it
                 // could not stay". This comment is a survivor of that pass.
-                emit_one_entry_a_block(
+                emit_one_entry_a_block::<DEDUP_BLOCKS>(
                     ModelKind::Zset,
                     key,
                     members.values().map(|(_biased, address)| address),
@@ -4918,7 +4951,7 @@ pub(super) fn visit_model_live_blocks(
                 // a biased sequence word to sixteen hex digits, once per element on every walk,
                 // for a name the collapsed entry does not carry -- so the allocation goes with it
                 // rather than being built and then discarded.
-                emit_one_entry_a_block(ModelKind::List, key, elements.values(), &accept, &mut emit);
+                emit_one_entry_a_block::<DEDUP_BLOCKS>(ModelKind::List, key, elements.values(), &accept, &mut emit);
             } else {
                 for (seq, address) in elements.iter() {
                     if accept(key, address) {
@@ -4961,7 +4994,7 @@ pub(super) fn visit_model_live_blocks(
             if set_names_a_block {
                 // The dedup, and the note explaining why it is correctness and not bookkeeping,
                 // both live on `emit_one_entry_a_block` now -- shared with the zset and list arms.
-                emit_one_entry_a_block(ModelKind::Set, key, members.values(), &accept, &mut emit);
+                emit_one_entry_a_block::<DEDUP_BLOCKS>(ModelKind::Set, key, members.values(), &accept, &mut emit);
             } else {
                 for (member, address) in members.iter() {
                     if accept(key, address) {
@@ -5068,7 +5101,7 @@ pub(super) fn visit_model_live_blocks(
         accept(object_key, address)
     };
     let mut emitted = 0usize;
-    arms(
+    arms::<DEDUP_BLOCKS>(
         shard,
         counting_accept,
         |kind, object_key, element_name, address| {

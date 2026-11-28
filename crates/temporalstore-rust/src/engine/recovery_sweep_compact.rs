@@ -2697,14 +2697,12 @@ fn retained_objects_outside_slab(
     shard_id: ShardId,
     target_block_slab_id: u64,
 ) -> std::collections::HashSet<u64> {
-    use storage_bucket_internals::{visit_model_live_blocks, ModelWalkTally};
+    use storage_bucket_internals::visit_model_retention_blocks;
 
     let mut retained = std::collections::HashSet::new();
-    visit_model_live_blocks(
+    visit_model_retention_blocks(
         shard,
-        ModelWalkTally::WholeShardEntries,
-        |_, _| true,
-        |kind, key, _, address| {
+        |kind, key, address| {
             if address.block_slab_id() != target_block_slab_id {
                 retained.insert(stable_block_object_id(shard_id, kind.as_str(), key.as_str()));
             }

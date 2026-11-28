@@ -99,6 +99,36 @@ fn empty_and_fully_moved_shards_retain_no_objects() {
     );
 }
 
+#[test]
+fn retention_repeated_container_pages_do_not_change_canonical_entries() {
+    let mut shard = ShardState::default();
+    let moved = ElementEntry::from_parts(3, 128, 64, Some(0), None);
+    let unmoved = ElementEntry::from_parts(4, 128, 64, Some(0), None);
+    shard.bucket_index.hashes.insert_elements_for_test(
+        "catalog",
+        (0..8)
+            .map(|i| (format!("field-{i}"), if i % 2 == 0 { moved.clone() } else { unmoved.clone() }))
+            .collect(),
+    );
+    let canonical = collect_model_live_block_entries(&shard);
+    assert_eq!(canonical.len(), 2);
+    assert!(canonical.iter().all(|entry| entry.element_name.is_none()));
+    let mut references = 0;
+    storage_bucket_internals::visit_model_retention_blocks(&shard, |kind, key, address| {
+        assert_eq!(kind, ModelKind::Hash);
+        assert_eq!(key.as_str(), "catalog");
+        assert!(address == &moved || address == &unmoved);
+        references += 1;
+    });
+    assert_eq!(references, 8);
+    for shard_id in [1, 17] {
+        for target in [3, 4, 99] {
+            assert_eq!(retained_objects_outside_slab(&shard, shard_id, target), materialized(&shard, shard_id, target));
+        }
+    }
+    assert_eq!(collect_model_live_block_entries(&shard).len(), 2);
+}
+
 #[cfg(feature = "alloc-probe")]
 #[test]
 fn wide_object_retention_does_not_materialize_its_fields() {
