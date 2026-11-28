@@ -30,6 +30,19 @@ fn read(engine: &TemporalEngine, key: &str, value: &[u8]) {
     assert_eq!(response.response, CommandResponse::Bytes { value: Some(value.to_vec()) });
 }
 
+fn assert_replayed_operation_has_readable_slab_bytes(
+    engine: &TemporalEngine,
+    key: &str,
+    value: &[u8],
+) {
+    let address = engine.shards.with_state(1, |state| {
+        state.expect("replayed shard is loaded").string_address(key)
+    }).expect("replayed command installed the value");
+    assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
+    engine.cache.invalidate_shard(1).unwrap();
+    read(engine, key, value);
+}
+
 #[test]
 fn wal_application_receipts_track_single_and_batch_writes_in_both_modes() {
     for asynchronous in [false, true] {
@@ -113,6 +126,7 @@ fn wal_application_discontinuous_images_refuse_publication_until_reload() {
         for (key, value) in [("first", b"one".as_slice()), ("pending", b"two"), ("last", b"three")] {
             read(&restored, key, value);
         }
+        assert_replayed_operation_has_readable_slab_bytes(&restored, "pending", b"two");
         if let Err(status) = restored.create_bucket_dump_manifest(1, []) {
             panic!("checkpoint after WAL replay failed with async_storage={asynchronous}: {status:?}");
         }
@@ -173,6 +187,7 @@ fn wal_application_maintenance_does_not_cover_an_unapplied_prefix() {
             });
             assert!(response.status.ok);
             assert_eq!(response.response, CommandResponse::Bytes { value: None });
+            assert_replayed_operation_has_readable_slab_bytes(&restored, "pending", b"tail");
             if let Err(status) = restored.create_bucket_dump_manifest(1, []) {
                 panic!("checkpoint after maintenance replay failed with async_storage={asynchronous}, expire={expire}: {status:?}");
             }

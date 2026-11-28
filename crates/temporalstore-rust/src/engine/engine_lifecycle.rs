@@ -3393,7 +3393,14 @@ impl TemporalEngine {
                         ),
                     ));
                 };
-                let response = self.execute(ExecuteRequest { shard_id, command });
+                // An operation-only record has no carried block or placement to install.
+                // Write its reconstructed bytes to a slab so the next checkpoint can name them.
+                let response = self.execute_with_storage_override(
+                    ExecuteRequest { shard_id, command },
+                    Some(false),
+                    Vec::new(),
+                    false,
+                );
                 if !response.status.ok {
                     return Err(Status::error(
                         "wal_replay_failed",
