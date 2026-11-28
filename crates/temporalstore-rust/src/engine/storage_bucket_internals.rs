@@ -4702,17 +4702,18 @@ pub(super) fn visit_model_live_blocks(
     visit_model_live_blocks_inner::<true>(shard, tally, accept, emit);
 }
 
-/// Retention accumulates object IDs, so repeated container-page references need no scratch set.
+/// Retention needs only the first container page outside the excluded slab.
 /// Canonical entry producers must keep using `visit_model_live_blocks` and its address dedup.
 #[track_caller]
 pub(super) fn visit_model_retention_blocks(
     shard: &ShardState,
+    excluded_slab: u64,
     mut emit: impl FnMut(ModelKind, KeyRef<'_>, &ElementEntry),
 ) {
     visit_model_live_blocks_inner::<false>(
         shard,
         ModelWalkTally::WholeShardEntries,
-        |_, _| true,
+        |_, address| address.block_slab_id() != excluded_slab,
         |kind, key, _, address| emit(kind, key, address),
     );
 }
@@ -4779,6 +4780,7 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
             for address in addresses {
                 if accept(key, address) {
                     emit(kind, KeyRef::Shared(key), None, address);
+                    break;
                 }
             }
             return;
@@ -5091,8 +5093,8 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         );
     }
 
-    // WHAT THE WALK LOOKED AT, as opposed to what it kept. `accept` runs on every live address
-    // in the shard whatever the caller asked for, so this is the term that tracks the store; the
+    // WHAT THE WALK LOOKED AT, as opposed to what it kept. Canonical walks test every live
+    // address; retention container walks stop after the first accepted address. The
     // three tallies below track what came out. Counted in a local cell and charged once, so the
     // walk pays one atomic rather than one per address.
     let visited = std::cell::Cell::new(0u64);

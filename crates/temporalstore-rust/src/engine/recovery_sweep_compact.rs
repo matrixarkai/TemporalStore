@@ -2702,10 +2702,9 @@ fn retained_objects_outside_slab(
     let mut retained = std::collections::HashSet::new();
     visit_model_retention_blocks(
         shard,
-        |kind, key, address| {
-            if address.block_slab_id() != target_block_slab_id {
-                retained.insert(stable_block_object_id(shard_id, kind.as_str(), key.as_str()));
-            }
+        target_block_slab_id,
+        |kind, key, _| {
+            retained.insert(stable_block_object_id(shard_id, kind.as_str(), key.as_str()));
         },
     );
     retained
