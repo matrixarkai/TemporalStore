@@ -9,11 +9,14 @@ use crate::engine::storage_bucket_internals::{
 use std::collections::{BTreeMap, HashSet};
 
 fn materialized(shard: &ShardState, shard_id: ShardId, target: u64) -> HashSet<u64> {
-    collect_model_live_block_entries(shard)
-        .into_iter()
-        .filter(|entry| entry.address.block_slab_id() != target)
-        .map(|entry| stable_block_object_id(shard_id, entry.kind.as_str(), &entry.object_key))
-        .collect()
+    // Match the borrowed path's collector so the allocation comparison isolates owned rows.
+    let mut retained = HashSet::new();
+    for entry in collect_model_live_block_entries(shard) {
+        if entry.address.block_slab_id() != target {
+            retained.insert(stable_block_object_id(shard_id, entry.kind.as_str(), &entry.object_key));
+        }
+    }
+    retained
 }
 
 #[test]
