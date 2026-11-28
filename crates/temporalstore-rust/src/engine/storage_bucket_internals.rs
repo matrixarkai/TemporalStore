@@ -4,6 +4,95 @@
 //! Storage snapshot/sample reporting + bucket-index maintenance internals, split from engine.rs.
 use crate::engine::timestamped_series::TimestampedSeries as _;
 use super::*;
+
+#[path = "affected_bucket_survivors.rs"]
+mod affected_bucket_survivors;
+
+#[path = "rebuild_dirty_capture.rs"]
+mod rebuild_dirty_capture;
+use rebuild_dirty_capture::{DirtyPositions, DirtyRebuildFailure};
+
+#[cfg(test)]
+#[path = "checked_rebuild_page_flags_tests.rs"]
+mod checked_rebuild_page_flags_tests;
+
+struct PreparedRebuildPages {
+    entries: Vec<LiveBlockEntry>,
+    known_clean: HashSet<(StoredModelKind, Arc<str>, ElementEntry)>,
+}
+
+fn prepare_rebuild_pages(shard: &ShardState, start: u32, end: u32)
+    -> Result<PreparedRebuildPages, DirtyRebuildFailure>
+{
+    let mut dirty = DirtyPositions::default();
+    for (bucket_id, bucket) in &shard.bucket_index.bucket_map {
+        for (handle, block) in bucket.block_index.iter() {
+            dirty.observe(*bucket_id, *handle, block);
+        }
+    }
+    let qualified = dirty.qualify(&shard.bucket_index, &shard.dirty_objects)?;
+    let mut entries = collect_model_live_block_entries_with_retained::<true>(shard);
+    let known_clean = qualified.apply_for_first_index(&mut entries, start, end)?;
+    Ok(PreparedRebuildPages { entries, known_clean })
+}
+
+pub(super) fn try_rebuild_bucket_block_ownership(
+    shard_id: ShardId, shard: &mut ShardState, start: u32, end: u32,
+) -> Result<(), DirtyRebuildFailure> {
+    let prepared = prepare_rebuild_pages(shard, start, end)?;
+    rebuild_bucket_block_ownership_from_entries(shard_id, shard, start, end, Some(prepared.entries));
+    Ok(())
+}
+
+pub(super) fn try_rebuild_bucket_first_index(
+    shard_id: ShardId, shard: &mut ShardState, start: u32, end: u32,
+) -> Result<(), DirtyRebuildFailure> {
+    let prepared = prepare_rebuild_pages(shard, start, end)?;
+    rebuild_bucket_first_index_from_prepared::<true>(
+        shard_id, shard, start, end, update_bucket_layout_with_live_objects, Some(prepared),
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static SET_WRITE_SCANS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static VACATED_BLOCK_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times retiring a vacated block had to WALK the object's refs because the block it
+/// computed was not the one filed, on this thread since the last reset.
+#[cfg(test)]
+pub(in crate::engine) fn vacated_block_walks_for_test(reset: bool) -> u64 {
+    VACATED_BLOCK_WALKS.with(|walks| {
+        let now = walks.get();
+        if reset {
+            walks.set(0);
+        }
+        now
+    })
+}
+
+#[cfg(test)]
+pub(super) fn note_set_write_scan(dirty: bool) {
+    SET_WRITE_SCANS.with(|counts| {
+        let (supersede, propagation) = counts.get();
+        counts.set((supersede + u64::from(!dirty), propagation + u64::from(dirty)));
+    });
+}
+
+#[cfg(test)]
+#[path = "set_batch_work_tests.rs"]
+mod set_batch_work_tests;
+
+#[cfg(test)]
+pub(super) fn dirty_propagation_visits() -> u64 {
+    SET_WRITE_SCANS.with(|counts| counts.get().1)
+}
 use crate::engine::reports::StageWalkCharges;
 use std::sync::Arc;
 
@@ -170,6 +259,15 @@ pub(super) fn storage_reclaim_candidates_from_slab_reports(
                 .saturating_mul(10_000_u64.saturating_sub(report.live_ref_density_basis_points))
                 .saturating_div(10_000)
                 .saturating_add(stale_block_estimate);
+            // An entirely live owned slab includes a fixed format header in its physical
+            // extent. Those bytes cannot be reclaimed by relocating its live records.
+            if !fully_stale
+                && reclaim_score == 0
+                && report.live_block_refs == report.block_count
+                && report.block_count != 0
+            {
+                return None;
+            }
             Some(StorageReclaimCandidate {
                 block_slab_id: report.block_slab_id,
                 physical_bytes: report.physical_bytes,
@@ -935,27 +1033,22 @@ pub(super) fn storage_topology_snapshot_with_samples_from_entries(
         }
     }
 
-    // THE IDENTITY COMES FROM BESIDE THE BLOCK. The delete marker below states an object, and
-    // the entry is losing its own copy; the inversion is built once for the whole walk, which
-    // `shard` being immutable here makes free of any borrow to split.
-    let identities = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+    // Deleted identities come directly from the bucket rows, never from the live lookup.
     for (bucket_id, runtime_bucket) in &shard.bucket_index.bucket_map {
         let bucket = buckets.entry(*bucket_id).or_default();
         bucket.dirty_generation = bucket.dirty_generation.max(runtime_bucket.dirty_generation);
         bucket.object_refs
             .extend(runtime_bucket.object_index.iter().copied());
-        for (handle, block) in runtime_bucket.block_index.iter() {
+        for (_, block) in runtime_bucket.block_index.iter() {
             if bucket.block_refs.len() >= MAX_STORAGE_TOPOLOGY_SAMPLES {
                 break;
             }
             bucket.block_refs
                 .push(storage_page_address_sample(shard_id, &block.address));
-            // A DELETED BLOCK IS NAMED BY THIS BUCKET'S OWN TOMBSTONE ROW, which is the source
-            // `identity_of` reaches for one -- the lookup never holds a deleted block. A marker for
-            // a block nothing names would name no object, so it is not written.
+            // Keep the scalar reader's first-row semantics without inverting every live ref.
             if let Some(beside) = block
                 .deleted()
-                .then(|| identities.identity_of(runtime_bucket, *handle, block))
+                .then(|| runtime_bucket.tombstone_element_at(&block.address))
                 .flatten()
             {
                 bucket.delete_markers
@@ -1139,14 +1232,13 @@ pub fn reset_bucket_release_model_derivations() {
     BUCKET_RELEASE_MODEL_DERIVATIONS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Bucket-index entries visited by [`bucket_index_resident_bytes`]: one per node plus one per
-/// resident block.
+/// Actual bucket nodes visited while initializing resident-size accounting.
 ///
 /// Deliberately its own counter rather than a site on [`BUCKET_BLOCK_INDEX_VISITS`]. That total
 /// is asserted on by existing guards around maintenance rounds, and folding a new walk into it
 /// would move their numbers without any of them being about this walk. What this one is for is
-/// the eviction round, which reads resident bytes twice -- once before its gate and once after
-/// its actuator -- and pays the whole bucket index each time.
+/// the eviction round, which reads resident bytes before and after its actuator. Warm reads use
+/// the maintained total; a bulk mutable borrow invalidates it and the next read rebuilds it.
 static BUCKET_INDEX_RESIDENT_BYTES_VISITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -1261,7 +1353,7 @@ pub fn plant_live_block_scan_entries_for_test(count: u64) {
 /// these three, so a walk added later cannot compile without saying where it is counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModelWalkTally {
-    /// Materializing every live block in the shard: [`LIVE_BLOCK_SCAN_ENTRIES`].
+    /// Walking every live block, owned or borrowed: [`LIVE_BLOCK_SCAN_ENTRIES`].
     WholeShardEntries,
     /// Materializing the blocks of NAMED routing buckets: [`BUCKET_SCOPED_MODEL_ENTRIES`].
     BucketScopedEntries,
@@ -1285,7 +1377,7 @@ fn note_live_block_scan(count: usize) {
     }
 }
 
-fn note_bucket_block_visits(count: usize) {
+pub(super) fn note_bucket_block_visits(count: usize) {
     BUCKET_BLOCK_INDEX_VISITS.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
     STAGE_BUCKET_BLOCK_INDEX_VISITS.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1389,16 +1481,127 @@ pub fn reset_live_block_scan_sites() {
     if let Ok(mut sites) = live_block_scan_sites().lock() {
         sites.clear();
     }
+    #[cfg(test)]
+    {
+        if let Ok(mut times) = live_block_walk_times().lock() {
+            times.clear();
+        }
+    }
+}
+
+/// How long each whole-shard walk ran, per calling site, in test builds: `file:line -> (calls,
+/// total microseconds, longest microseconds)`. The entry counts above say how MANY blocks a site
+/// walked; this says how long it held whatever guard its caller held while it did, which is what a
+/// writer waiting on that guard sees. Also names the writer-stall probe's phase for the duration of
+/// each walk (`walk file:line`), so a write that began inside a walk is attributed to it.
+#[cfg(test)]
+fn live_block_walk_times(
+) -> &'static std::sync::Mutex<std::collections::BTreeMap<String, (u64, u128, u128)>> {
+    static TIMES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<String, (u64, u128, u128)>>,
+    > = std::sync::OnceLock::new();
+    TIMES.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+#[cfg(test)]
+pub fn live_block_walk_times_snapshot() -> std::collections::BTreeMap<String, (u64, u128, u128)> {
+    live_block_walk_times()
+        .lock()
+        .map(|times| times.clone())
+        .unwrap_or_default()
+}
+
+/// Whether walks are timed. OFF unless a harness switches it on: a timer allocates (a site label,
+/// a map entry), and the allocation guards that count a walk's bytes to the byte must not see it.
+#[cfg(test)]
+static WALK_TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Switch the per-site walk timing on or off. Test builds only; the writer-wait harness turns it on
+/// for its own rounds and off again.
+#[cfg(test)]
+pub fn set_walk_timing(on: bool) {
+    WALK_TIMING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Times one whole-shard walk for the writer-stall probe. Test builds only, and a no-op that
+/// allocates nothing unless [`set_walk_timing`] switched it on.
+#[cfg(test)]
+pub(super) struct WalkTimer {
+    previous: &'static str,
+    site: String,
+    started: std::time::Instant,
+    armed: bool,
+}
+
+#[cfg(test)]
+impl WalkTimer {
+    #[track_caller]
+    pub(super) fn start() -> Self {
+        if !WALK_TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+            return Self {
+                previous: "",
+                site: String::new(),
+                started: std::time::Instant::now(),
+                armed: false,
+            };
+        }
+        let caller = std::panic::Location::caller();
+        let site = format!("{}:{}", caller.file(), caller.line());
+        // The probe's phase is a `&'static str`; one leaked label per distinct site, in tests only.
+        static LABELS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, &'static str>>,
+        > = std::sync::OnceLock::new();
+        let label = *LABELS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .entry(site.clone())
+            .or_insert_with(|| Box::leak(format!("walk {site}").into_boxed_str()));
+        let previous = super::writer_stall_probe::current_phase();
+        super::writer_stall_probe::set_phase(label);
+        Self {
+            previous,
+            site,
+            started: std::time::Instant::now(),
+            armed: true,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for WalkTimer {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let elapsed = self.started.elapsed().as_micros();
+        if let Ok(mut times) = live_block_walk_times().lock() {
+            let entry = times.entry(self.site.clone()).or_insert((0, 0, 0));
+            entry.0 += 1;
+            entry.1 += elapsed;
+            entry.2 = entry.2.max(elapsed);
+        }
+        super::writer_stall_probe::set_phase(self.previous);
+    }
 }
 
 /// Both arms charge themselves, so this wrapper is no longer the only counted way in. It stays
 /// `#[track_caller]` so a charge made further down still attributes to ITS caller.
 #[track_caller]
 pub(super) fn collect_live_block_entries(shard: &ShardState) -> Vec<LiveBlockEntry> {
+    let mut entries = Vec::new();
+    visit_live_block_entries(shard, |entry| entries.push(entry));
+    entries
+}
+
+#[track_caller]
+pub(super) fn visit_live_block_entries(shard: &ShardState, mut visit: impl FnMut(LiveBlockEntry)) {
     if !shard.bucket_index.bucket_map.is_empty() {
-        collect_bucket_index_live_block_entries(shard)
+        visit_bucket_index_live_block_entries(shard, visit);
     } else {
-        collect_model_live_block_entries(shard)
+        for entry in collect_model_live_block_entries(shard) {
+            visit(entry);
+        }
     }
 }
 
@@ -1429,6 +1632,49 @@ pub(super) fn mark_object_dirty_at_bucket(
     object_key: &str,
     routing_bucket: u32,
 ) {
+    mark_object_dirty_at_bucket_with_policy::<true>(shard, object_key, routing_bucket);
+}
+
+/// Marks the object dirty and answers whether its existing blocks still need the push: false when
+/// the object was already marked under this bucket, in which case an earlier mark already reached
+/// every block it had.
+pub(super) fn mark_object_dirty_at_bucket_deferred(
+    shard: &mut ShardState,
+    object_key: &str,
+    routing_bucket: u32,
+) -> bool {
+    mark_object_dirty_at_bucket_with_policy::<false>(shard, object_key, routing_bucket)
+}
+
+fn mark_object_dirty_at_bucket_with_policy<const PROPAGATE: bool>(
+    shard: &mut ShardState,
+    object_key: &str,
+    routing_bucket: u32,
+) -> bool {
+    // A MARK ON AN OBJECT THAT IS ALREADY MARKED HAS NOTHING LEFT TO PUSH.
+    //
+    // The push below visits every block the object has, so a write to a collection of N elements
+    // cost N bucket and block lookups to set a flag that was already set: measured with callgrind
+    // at 53% of the instructions of a run of single-element writes into sets of 10,000, and the
+    // reason a write took 140 microseconds at 100 elements and 5,500 at 100,000.
+    //
+    // It is skipped only when the object is in the dirty index under THIS bucket, and that is
+    // enough because the two ways a block stops being dirty both remove the object from the index
+    // in the same step (the dump clears the blocks of each bucket it cleared and then drains
+    // exactly those buckets; the per-object clear drops the key and then clears its blocks), and a
+    // block filed after the mark is filed dirty by the writer that files it. The first mark after
+    // either of those finds the object absent and pushes, as before.
+    //
+    // WHAT A BLOCK'S OWN BIT STILL MEANS INSIDE A MARKED OBJECT. A block filed or re-filed after the
+    // mark (a rebuild of the ownership, a compaction move) may be clean while its object is marked.
+    // That changes no answer, because the dirty index is what keeps the bucket dirty: the flag
+    // refresh combines it with the blocks, and `clear_published_object_dirty_state`, which used to
+    // assign from the blocks alone, now does too. This mark also sets the bucket dirty below.
+    //
+    // The deferred form is used only inside a batch, which pushes once at its end while it still
+    // holds the shard, so the dirty index never holds an object whose push is outstanding when a
+    // single write looks at it.
+    let already_marked = shard.dirty_objects.is_marked_at(object_key, routing_bucket);
     // Recorded WITH the bucket that was just computed for it. Every consumer that asks which
     // bucket a dirty object belongs to used to recompute this hash for itself.
     // ONE COPY OF THE CHARACTERS -- see `DirtyObjectIndex::insert_shared`. The handle is read out
@@ -1441,7 +1687,9 @@ pub(super) fn mark_object_dirty_at_bucket(
     // PUSHED, NOT PULLED -- see `push_object_dirty_onto_its_existing_blocks`. This is the second of
     // exactly two sites that mark an object dirty, and the invariant the tests pin is that BOTH
     // push: a mark that does not reach its blocks leaves the bucket reading clean.
-    super::push_object_dirty_onto_its_existing_blocks(shard, object_key);
+    if PROPAGATE && !already_marked {
+        super::push_object_dirty_onto_its_existing_blocks(shard, object_key);
+    }
     let mut bucket = shard
         .bucket_index
         .bucket_map
@@ -1455,6 +1703,233 @@ pub(super) fn mark_object_dirty_at_bucket(
     bucket.dirty_generation = bucket.dirty_generation.saturating_add(1).max(1);
     drop(bucket);
     note_bucket_flags_stale(shard, routing_bucket);
+    !already_marked
+}
+
+fn collect_rebuild_tombstones<const INDEXED: bool>(shard: &ShardState)
+    -> Vec<(u32, BlockIndex, Option<TombstoneElement>)>
+{
+    let mut entries = Vec::new();
+    for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
+        let indexed = INDEXED.then(|| {
+            let mut rows = HashMap::new();
+            for row in bucket.tombstone_elements.iter() {
+                rows.entry(row.block).or_insert(row);
+            }
+            rows
+        });
+        for block in bucket.block_index.values().filter(|block| block.deleted()) {
+            let row = match &indexed {
+                Some(rows) => rows.get(&crate::engine::state::tombstone_block_key(&block.address)).copied(),
+                None => bucket.tombstone_element_at(&block.address),
+            };
+            entries.push((*routing_bucket, block.clone(), row.cloned()));
+        }
+    }
+    entries
+}
+
+fn file_rebuilt_block_refs(
+    index: &mut CoreIndex,
+    filed_blocks: &mut [(u32, u64, Arc<str>, BlockIndex)],
+) {
+    // The same ordering as BlockLookupRef. Each object's subsequence is ascending,
+    // so fresh ref vectors append instead of shifting an ever-growing suffix.
+    filed_blocks.sort_unstable_by_key(|row| (row.0, row.1));
+    for (routing_bucket, handle, object_key, block) in filed_blocks {
+        index.insert_object_block_lookup(*routing_bucket, *handle, object_key, block);
+    }
+}
+
+#[cfg(test)]
+#[path = "rebuilt_ref_filing_tests.rs"]
+mod rebuilt_ref_filing_tests;
+
+/// File a block at its new address, once. Several elements of a folded container point at one new
+/// block, and a block whose handle is already held is not in the map twice, so it must not be in the
+/// lookup twice either: the filing is skipped when the handle is already there.
+#[allow(clippy::too_many_arguments)]
+fn file_moved_block(
+    shard: &mut ShardState,
+    kind: StoredModelKind,
+    object_key: &str,
+    routing_bucket: u32,
+    new: &ElementEntry,
+    dirty: bool,
+    deleted: bool,
+) {
+    let key: Arc<str> = shard
+        .bucket_index
+        .shared_object_key(kind.as_str(), object_key)
+        .or_else(|| shard.bucket_index.any_shared_object_key(object_key))
+        .unwrap_or_else(|| Arc::from(object_key));
+    let entry = BlockIndex::new(kind, new.clone(), dirty, deleted);
+    let handle = {
+        let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) else {
+            return;
+        };
+        if bucket.block_index.get(&crate::engine::state::block_index_handle(&key, &entry)).is_some() {
+            return;
+        }
+        bucket.insert_block(&key, entry.clone(), &mut shard.bucket_index.block_slab_live)
+    };
+    shard.bucket_index.insert_object_block_lookup(routing_bucket, handle, &key, &entry);
+}
+
+/// Replace, in the bucket index, the entry of each block a round moved. Returns false, having
+/// changed nothing it cannot account for, when any block's old entry is not where the index should
+/// hold it -- the caller then rebuilds from the model maps, which is always correct.
+///
+/// A relocation changes one thing about a block: its address. The handle a block is filed under
+/// hashes the address, so the entry is removed under its old handle (which discharges the old slab
+/// from the live tally) and filed under the new one (which charges the new slab), and the object's
+/// lookup ref follows. The flags the entry carried travel with it. Nothing is staged for the WAL:
+/// compaction records no outcome, the durable index is the only record of a move.
+///
+/// THE ENTRY IS FOUND THROUGH THE LOOKUP, the object's own slot, so the cost follows the blocks
+/// moved and not the size of the shard. An entry that cannot be found there -- a released bucket,
+/// or a folded block another element of the same object already moved -- is the fallback, not an
+/// error.
+pub(super) fn apply_relocations_in_place(
+    shard: &mut ShardState,
+    moved: &[super::compaction::MovedBlock],
+) -> bool {
+    if moved.is_empty() {
+        return true;
+    }
+    if shard.bucket_index.names_no_object_blocks() {
+        return false;
+    }
+    let mut touched: Vec<u32> = Vec::with_capacity(moved.len());
+    // What each old block was, once it has been taken out: several elements can name one old block
+    // (a folded container block), and each of them still has a new block to file.
+    let mut taken: HashMap<(String, String, ElementEntry), (u32, bool, bool)> = HashMap::new();
+    for block in moved {
+        let taken_key = (block.model_id.clone(), block.object_key.clone(), block.old.clone());
+        if let Some(&(routing_bucket, dirty, deleted)) = taken.get(&taken_key) {
+            let kind = stored_model_kind(&block.model_id);
+            file_moved_block(shard, kind, &block.object_key, routing_bucket, &block.new, dirty, deleted);
+            continue;
+        }
+        let kind = stored_model_kind(&block.model_id);
+        let found = shard
+            .bucket_index
+            .block_refs_for(kind.as_str(), &block.object_key, None)
+            .and_then(|refs| {
+                refs.iter()
+                    .find(|block_ref| {
+                        shard
+                            .bucket_index
+                            .bucket_map
+                            .get(&block_ref.routing_bucket)
+                            .and_then(|bucket| bucket.block_index.get(&block_ref.block_ref_key))
+                            .is_some_and(|held| held.address == block.old)
+                    })
+                    .cloned()
+            });
+        let Some(block_ref) = found else {
+            return false;
+        };
+        shard.bucket_index.remove_object_block_lookup_ref(
+            kind.as_str(),
+            &block.object_key,
+            None,
+            &block_ref,
+        );
+        let removed = {
+            let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&block_ref.routing_bucket) else {
+                return false;
+            };
+            // Taken out against a throwaway tally and discharged from the real one WITHOUT a stale
+            // record: a block a round moved did not retire, its bytes are still where the old slab
+            // is read from until the slab is dropped whole, and the funnel that records staleness
+            // would claim them as garbage pending discard.
+            bucket.block_index.remove(
+                &block_ref.block_ref_key,
+                &mut crate::engine::state::BlockSlabLiveIndex::default(),
+                crate::engine::state::StaleCause::Overwrite,
+            )
+        };
+        let Some(removed) = removed else {
+            return false;
+        };
+        shard.bucket_index.block_slab_live.remove_address_unrecorded(&removed.address);
+        taken.insert(taken_key, (block_ref.routing_bucket, removed.dirty(), removed.deleted()));
+        file_moved_block(
+            shard,
+            kind,
+            &block.object_key,
+            block_ref.routing_bucket,
+            &block.new,
+            removed.dirty(),
+            removed.deleted(),
+        );
+        touched.push(block_ref.routing_bucket);
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    for routing_bucket in touched {
+        note_bucket_flags_stale(shard, routing_bucket);
+    }
+    true
+}
+
+/// Build from the actual stores when a decoded owner is installed or its range changes.
+pub(super) fn rebuild_live_blockless_owners(shard: &mut ShardState) {
+    let (start, end) = shard.routing_range();
+    let mut by_bucket = BTreeMap::<u32, BTreeSet<Arc<str>>>::new();
+    for key in shard.seen.keys().chain(shard.buckets.keys())
+        .chain(shard.control_state_changes.keys()).chain(shard.control_state_selection.keys())
+    {
+        let id = block_routing_bucket(key, start, end);
+        by_bucket.entry(id).or_default().insert(Arc::clone(key));
+    }
+    shard.blockless_owners = by_bucket;
+    for id in shard.blockless_owners.keys() {
+        if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(id) {
+            if bucket.deleted() {
+                bucket.set_deleted(false);
+            }
+        }
+    }
+}
+
+/// Reconcile one logical key after its accepted metadata change or removal.
+/// Several metadata models at one key contribute one live owner.
+pub(super) fn refresh_live_blockless_owner(shard: &mut ShardState, key: &str, start: u32, end: u32) {
+    let routing_bucket = block_routing_bucket(key, start, end);
+    let live_key = shard.seen.get_key_value(key).map(|(key, _)| key)
+        .or_else(|| shard.buckets.get_key_value(key).map(|(key, _)| key))
+        .or_else(|| shard.control_state_changes.get_key_value(key).map(|(key, _)| key))
+        .or_else(|| shard.control_state_selection.get_key_value(key).map(|(key, _)| key));
+    let had_owner = shard.blockless_owners.contains_key(&routing_bucket);
+    let changed = match live_key {
+        Some(key) => shard.blockless_owners.entry(routing_bucket).or_default().insert(Arc::clone(key)),
+        None => {
+            let Some(keys) = shard.blockless_owners.get_mut(&routing_bucket) else { return; };
+            let removed = keys.remove(key);
+            if keys.is_empty() {
+                shard.blockless_owners.remove(&routing_bucket);
+            }
+            removed
+        }
+    };
+    if changed || had_owner {
+        let released = shard.bucket_index.released_buckets.contains(&routing_bucket);
+        if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
+            if shard.blockless_owners.contains_key(&routing_bucket) {
+                bucket.set_deleted(false);
+            } else {
+                // Release retains the object identities after dropping the resident block map.
+                // Deleted identities can also remain in that index, so count only live ones.
+                let has_released_live_object = released
+                    && bucket.object_index.iter().any(|id| !bucket.deleted_object_index.contains(id));
+                let deleted = !has_released_live_object
+                    && bucket.block_index.values().all(|block| block.deleted());
+                bucket.set_deleted(deleted);
+            }
+        }
+    }
 }
 
 pub(super) fn rebuild_bucket_block_ownership(
@@ -1463,22 +1938,18 @@ pub(super) fn rebuild_bucket_block_ownership(
     start_routing_bucket: u32,
     end_routing_bucket: u32,
 ) {
-    // Preserve the durable per-bucket watermark across the clear+rebuild. load_index keeps
-    // dirty_generation; rebuilding with a fresh BucketNode::default() would zero it, making a
-    // restored shard (e.g. after a manifest install) mismatch its own dump-manifest generation
-    // and forcing unnecessary re-dumps (and mis-driving the index/GC reclaim watermarks). Carry
-    // the prior value over via the snapshot below.
-    //
-    // ONE watermark, where this carried two. `last_dump_sequence` used to ride along and no
-    // longer exists on the node: it was read into two reports and nothing else, and the report
-    // takes it from the newest dump manifest instead. Nothing here has to preserve a figure a
-    // manifest already holds.
-    let preserved_dirty_generations: HashMap<u32, u64> = shard
-        .bucket_index
-        .bucket_map
-        .iter()
-        .map(|(routing_bucket, bucket)| (*routing_bucket, bucket.dirty_generation))
-        .collect();
+    rebuild_bucket_block_ownership_from_entries(
+        shard_id, shard, start_routing_bucket, end_routing_bucket, None,
+    );
+}
+
+fn rebuild_bucket_block_ownership_from_entries(
+    shard_id: ShardId,
+    shard: &mut ShardState,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    prepared_entries: Option<Vec<LiveBlockEntry>>,
+) {
     // AND THE TOMBSTONE ENTRIES, WHICH THE MODEL MAPS CANNOT RE-DERIVE.
     //
     // This function rebuilds every bucket from `collect_model_live_block_entries`, and those maps hold
@@ -1501,24 +1972,28 @@ pub(super) fn rebuild_bucket_block_ownership(
     // carried across without its row survives as an entry nothing can identify: the next re-add
     // cannot find it to clear, so the removal is restated for ever and the retention stops being
     // bounded at one row per distinct element removed.
-    let preserved_tombstones: Vec<(u32, BlockIndex, Option<TombstoneElement>)> = shard
-        .bucket_index
-        .bucket_map
-        .iter()
-        .flat_map(|(routing_bucket, bucket)| {
-            bucket
-                .block_index
-                .values()
-                .filter(|block| block.deleted())
-                .map(move |block| {
-                    (
-                        *routing_bucket,
-                        block.clone(),
-                        bucket.tombstone_element_at(&block.address).cloned(),
-                    )
-                })
+    let preserved_tombstones = collect_rebuild_tombstones::<true>(shard);
+    // A physical rebuild has no durable publication receipt for either log.
+    // Move the bucket's exact outstanding claims and deleted IDs to the
+    // rebuilt node, including owners with no surviving block.
+    let retained_owners = shard.bucket_index.bucket_map.iter_mut().filter_map(|(id, bucket)| {
+        let dirty = bucket.dirty() || shard.dirty_objects.has_bucket(*id);
+        let deleted = bucket.deleted();
+        let has_empty_identity = bucket.block_index.is_empty() && !bucket.object_index.is_empty();
+        (dirty || deleted || has_empty_identity || bucket.dirty_generation != 0
+            || bucket.first_dirty_wal_sequence != 0 || bucket.first_dirty_index_log_sequence != 0
+            || !bucket.deleted_object_index.is_empty()).then(|| {
+            (*id, (
+                bucket.dirty_generation,
+                bucket.first_dirty_wal_sequence,
+                bucket.first_dirty_index_log_sequence,
+                std::mem::take(&mut bucket.deleted_object_index),
+                has_empty_identity.then(|| std::mem::take(&mut bucket.object_index)),
+                dirty,
+                deleted,
+            ))
         })
-        .collect();
+    }).collect::<BTreeMap<_, _>>();
     shard.bucket_index.bucket_map.clear();
     // AND THE LOOKUP WITH IT, because it describes the map that was just emptied.
     //
@@ -1544,7 +2019,7 @@ pub(super) fn rebuild_bucket_block_ownership(
     // the loop holds one bucket out of it, so it cannot happen there -- the same shape
     // `reload_released_bucket` already uses for the same reason.
     let mut filed_blocks: Vec<(u32, u64, Arc<str>, BlockIndex)> = Vec::new();
-    for entry in collect_model_live_block_entries(shard) {
+    for entry in prepared_entries.unwrap_or_else(|| collect_model_live_block_entries(shard)) {
         let routing_bucket =
             block_routing_bucket(&entry.object_key, start_routing_bucket, end_routing_bucket);
         // THE OUT-OF-RANGE FILTER THAT STOOD HERE CANNOT FIRE ANY MORE, so it is gone rather than
@@ -1567,14 +2042,9 @@ pub(super) fn rebuild_bucket_block_ownership(
             .bucket_map
             .entry(routing_bucket)
             .or_insert_with(|| {
-                let dirty_generation = preserved_dirty_generations
-                    .get(&routing_bucket)
-                    .copied()
-                    .unwrap_or_default();
                 BucketNode {
                     routing_bucket,
                     flags: BucketFlags::default().with(BucketFlags::META_LOADED, true).with(BucketFlags::IN_MEMORY, true),
-                    dirty_generation,
                     ..BucketNode::default()
                 }
             });
@@ -1597,11 +2067,7 @@ pub(super) fn rebuild_bucket_block_ownership(
             filed_blocks.push((routing_bucket, handle, object_key, placed.clone()));
         }
     }
-    for (routing_bucket, handle, object_key, block) in &filed_blocks {
-        shard
-            .bucket_index
-            .insert_object_block_lookup(*routing_bucket, *handle, object_key, block);
-    }
+    file_rebuilt_block_refs(&mut shard.bucket_index, &mut filed_blocks);
     // FILE THE TOMBSTONE ENTRIES BACK, after the live rebuild and before the flag pass below, so the
     // `every_block_deleted` computation sees the finished bucket rather than a half-built one.
     //
@@ -1617,6 +2083,7 @@ pub(super) fn rebuild_bucket_block_ownership(
     // state or it would resurrect a removal the store has already undone -- the mirror image of the
     // defect this whole change is about, and the one direction nothing else here would catch.
     let mut tombstones_refiled = 0usize;
+    let mut rebuilt_rows = BTreeMap::<u32, Vec<TombstoneElement>>::new();
     for (routing_bucket, tombstone, element) in preserved_tombstones {
         let Some(element) = element else {
             // A TOMBSTONE NAMING NO ELEMENT CANNOT BE REFILED, and this is where that becomes
@@ -1659,16 +2126,11 @@ pub(super) fn rebuild_bucket_block_ownership(
             .bucket_map
             .entry(routing_bucket)
             .or_insert_with(|| {
-                let dirty_generation = preserved_dirty_generations
-                    .get(&routing_bucket)
-                    .copied()
-                    .unwrap_or_default();
                 BucketNode {
                     routing_bucket,
                     flags: BucketFlags::default()
                         .with(BucketFlags::META_LOADED, true)
                         .with(BucketFlags::IN_MEMORY, true),
-                    dirty_generation,
                     ..BucketNode::default()
                 }
             });
@@ -1683,13 +2145,31 @@ pub(super) fn rebuild_bucket_block_ownership(
         // row was dropped above rather than refiled. Without the row the tombstone survives the
         // rebuild as an entry whose element nothing can name, so the next re-add cannot find it to
         // clear and the retention bound is gone.
-        bucket.record_tombstone_element(
-            &element.object_key,
-            model_id,
-            &element.element_name,
-            &address,
-        );
+        let mut element = element;
+        element.model_id = model_id;
+        element.block = crate::engine::state::tombstone_block_key(&address);
+        rebuilt_rows.entry(routing_bucket).or_default().push(element);
         tombstones_refiled += 1;
+    }
+    for (routing_bucket, rows) in rebuilt_rows {
+        let mut bucket = shard.bucket_index.bucket_map.get_mut(&routing_bucket).expect("refiled bucket exists");
+        bucket.rebuild_tombstone_elements(rows);
+    }
+    for (routing_bucket, (generation, wal_claim, index_claim, deleted_ids, empty_identity, dirty, deleted)) in retained_owners {
+        let mut bucket = shard.bucket_index.bucket_map.entry(routing_bucket)
+            .or_insert_with(|| BucketNode { routing_bucket, ..BucketNode::default() });
+        bucket.dirty_generation = generation;
+        bucket.first_dirty_wal_sequence = wal_claim;
+        bucket.first_dirty_index_log_sequence = index_claim;
+        bucket.deleted_object_index = deleted_ids;
+        let dirty = dirty || bucket.dirty();
+        bucket.set_dirty(dirty);
+        if bucket.block_index.is_empty() {
+            if let Some(objects) = empty_identity {
+                bucket.object_index = objects;
+            }
+            bucket.set_deleted(deleted && !shard.blockless_owners.contains_key(&routing_bucket));
+        }
     }
     note_tombstones_refiled(tombstones_refiled);
     // THE WHOLE-SHARD REBUILD IS GONE FROM HERE, and the claim it stood for is checked instead.
@@ -1715,15 +2195,367 @@ pub(super) fn rebuild_bucket_block_ownership(
         bucket.set_meta_loaded(true);
         bucket.set_loading(false);
         bucket.set_in_memory(!bucket.block_index.is_empty());
-        let every_block_deleted =
-            !bucket.block_index.is_empty() && bucket.block_index.values().all(|block| block.deleted());
-        bucket.set_deleted(every_block_deleted);
+        if !bucket.block_index.is_empty() {
+            let every_block_deleted = bucket.block_index.values().all(|block| block.deleted());
+            let has_live_blockless_owner = shard.blockless_owners.contains_key(&bucket.routing_bucket);
+            bucket.set_deleted(every_block_deleted && !has_live_blockless_owner);
+        }
         update_bucket_layout(shard_id, bucket, &keys);
     }
     // Every block above was charged as it was filed, and the tally started empty, so it now
     // describes exactly what `bucket_map` holds. Declaring that is the last step; confirming it
     // with a walk would cost a compaction round two whole-shard scans it does not need.
     shard.bucket_index.block_slab_live.mark_ready();
+}
+
+#[cfg(test)]
+#[test]
+fn physical_ownership_rebuild_preserves_pending_claims_and_empty_owner_state() {
+    let mut shard = ShardState::default();
+    let key = "restored-live-key";
+    shard.set_routing_range(17, 19);
+    let (start, end) = shard.routing_range();
+    let live = block_routing_bucket(key, start, end);
+    let mut empty = (start..=end).filter(|id| *id != live);
+    let deleted_empty = empty.next().unwrap();
+    let live_empty = empty.next().unwrap();
+    // A physical inline String has ordinal zero. Check the complete stored address
+    // before rebuild so the oracle measures rebuild, rather than inline encoding.
+    let address = ElementEntry::try_from_parts(3, 16, 32, Some(0), None).unwrap();
+    shard.set_string_address(key.into(), &address);
+    assert_eq!(shard.string_address(key), Some(address.clone()));
+    for (id, generation, wal, index, deleted) in [
+        (live, 7, 41, 19, false),
+        (deleted_empty, 8, 42, 20, true),
+        (live_empty, 9, 43, 21, false),
+    ] {
+        let mut node = BucketNode {
+            routing_bucket: id, dirty_generation: generation,
+            first_dirty_wal_sequence: wal, first_dirty_index_log_sequence: index,
+            ..BucketNode::default()
+        };
+        node.set_dirty(true);
+        node.set_deleted(deleted);
+        if deleted {
+            node.deleted_object_index.insert(17);
+        }
+        shard.bucket_index.bucket_map.insert(id, node);
+    }
+    rebuild_bucket_block_ownership(1, &mut shard, start, end);
+    refresh_bucket_runtime_flags_after_reconstruct(&mut shard);
+    for (id, generation, wal, index, deleted) in [
+        (live, 7, 41, 19, false),
+        (deleted_empty, 8, 42, 20, true),
+        (live_empty, 9, 43, 21, false),
+    ] {
+        let node = shard.bucket_index.bucket_map.get(&id).unwrap();
+        assert!(node.dirty());
+        assert_eq!(node.deleted(), deleted);
+        assert_eq!(node.dirty_generation, generation);
+        assert_eq!(node.first_dirty_wal_sequence, wal);
+        assert_eq!(node.first_dirty_index_log_sequence, index);
+        assert_eq!(node.deleted_object_index.contains(&17), deleted);
+        assert_eq!(node.block_index.is_empty(), id != live);
+    }
+    assert_eq!(shard.string_address(key), Some(address));
+}
+
+#[cfg(test)]
+#[test]
+fn a_real_wal_resident_readd_clears_the_empty_deleted_owner_before_refresh() {
+    let root = tempfile::tempdir().unwrap();
+    let _value_once = super::value_once_in_test(true);
+    let engine = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, root.path().join("cache"), root.path().join("blocks"),
+        root.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    let key = "compaction-owner-readd";
+    let execute = |command| {
+        let response = engine.execute_durable(ExecuteRequest { shard_id: 1, command });
+        assert!(response.status.ok, "{:?}", response.status);
+    };
+    execute(Command::StringSet { key: key.into(), value: vec![1; 96] });
+    let (start, end) = engine.shards.with_state(1, |shard| shard.unwrap().routing_range());
+    let bucket = block_routing_bucket(key, start, end);
+    let id = stable_block_object_id(1, "string", key);
+    engine.shards.with_state(1, |shard| {
+        let address = shard.unwrap().string_address(key).unwrap();
+        assert!(crate::wal_record::is_wal_resident(address.block_slab_id()));
+    });
+    execute(Command::StringDelete { key: key.into() });
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.unwrap();
+        assert!(shard.string_address(key).is_none());
+        let node = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(node.block_index.is_empty() && node.deleted());
+        assert!(node.deleted_object_index.contains(&id));
+        assert!(node.object_index.contains(&id));
+        rebuild_bucket_block_ownership(1, shard, start, end);
+        refresh_bucket_runtime_flags_after_reconstruct(shard);
+        let node = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(node.deleted());
+        assert!(node.object_index.contains(&id));
+        assert!(node.deleted_object_index.contains(&id));
+    });
+    assert_eq!(engine.object_manager_runtime_report(1).delete_marker_object_count, 1);
+    execute(Command::StringSet { key: key.into(), value: vec![2; 96] });
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.unwrap();
+        let address = shard.string_address(key).unwrap();
+        assert!(crate::wal_record::is_wal_resident(address.block_slab_id()));
+        let node = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(!node.deleted());
+        assert!(!node.deleted_object_index.contains(&id));
+        refresh_bucket_runtime_flags_after_reconstruct(shard);
+        let node = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(!node.deleted());
+    });
+    assert_eq!(
+        engine.execute(ExecuteRequest { shard_id: 1, command: Command::StringGet { key: key.into() } }).response,
+        CommandResponse::Bytes { value: Some(vec![2; 96]) },
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn accepted_blockless_request_revives_owner_without_erasing_deleted_string_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, root.path().join("cache"), root.path().join("blocks"),
+        root.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    let key = "compaction-blockless-readd";
+    let execute = |command| {
+        let response = engine.execute_durable(ExecuteRequest { shard_id: 1, command });
+        assert!(response.status.ok, "{:?}", response.status);
+        response.response
+    };
+    execute(Command::StringSet { key: key.into(), value: vec![1; 96] });
+    execute(Command::StringDelete { key: key.into() });
+    let (start, end) = engine.shards.with_state(1, |shard| shard.unwrap().routing_range());
+    let bucket = block_routing_bucket(key, start, end);
+    let id = stable_block_object_id(1, "string", key);
+    engine.shards.with_state(1, |state| {
+        let node = state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(node.block_index.is_empty() && node.deleted());
+        assert!(node.object_index.contains(&id));
+    });
+    assert_eq!(
+        execute(Command::SeenCheck { key: key.into(), member: b"first".to_vec(), window_ms: 60000 }),
+        CommandResponse::Integer { value: 0 },
+    );
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        rebuild_bucket_block_ownership(1, shard, start, end);
+        refresh_bucket_runtime_flags_after_reconstruct(shard);
+        let node = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(node.block_index.is_empty() && !node.deleted());
+        assert!(node.object_index.contains(&id));
+        assert!(node.deleted_object_index.contains(&id));
+    });
+    assert_eq!(execute(Command::SeenCard { key: key.into() }), CommandResponse::Integer { value: 1 });
+    assert_eq!(engine.object_manager_runtime_report(1).delete_marker_object_count, 1);
+}
+
+#[cfg(test)]
+#[test]
+fn deleting_the_last_physical_key_preserves_a_live_blockless_peer_in_its_bucket() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, root.path().join("cache"), root.path().join("blocks"),
+        root.path().join("indexes"),
+    );
+    assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1, load_version: 0, local_node_id: None, shard_uri: String::new(),
+        start_routing_bucket: 17, end_routing_bucket: 17, readonly: false, table_name: String::new(),
+    }).status.ok);
+    let execute = |command| {
+        let response = engine.execute_durable(ExecuteRequest { shard_id: 1, command });
+        assert!(response.status.ok, "{:?}", response.status);
+        response.response
+    };
+    let physical = "physical";
+    let metadata = "metadata";
+    execute(Command::StringSet { key: physical.into(), value: vec![1; 96] });
+    execute(Command::SeenCheck { key: metadata.into(), member: b"accepted".to_vec(), window_ms: 60000 });
+    execute(Command::StringDelete { key: physical.into() });
+    let id = stable_block_object_id(1, "string", physical);
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        let node = shard.bucket_index.bucket_map.get(&17).unwrap();
+        assert!(node.block_index.is_empty() && !node.deleted());
+        let claims = (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence, node.dirty_generation);
+        rebuild_bucket_block_ownership(1, shard, 17, 17);
+        refresh_bucket_runtime_flags_after_reconstruct(shard);
+        let node = shard.bucket_index.bucket_map.get(&17).unwrap();
+        assert!(node.block_index.is_empty() && !node.deleted());
+        assert_eq!((node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence, node.dirty_generation), claims);
+        assert!(node.deleted_object_index.contains(&id) && node.object_index.contains(&id));
+    });
+    assert_eq!(execute(Command::SeenCard { key: metadata.into() }), CommandResponse::Integer { value: 1 });
+    assert_eq!(engine.object_manager_runtime_report(1).delete_marker_object_count, 1);
+    drop(engine);
+    let reopened = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, root.path().join("cache"), root.path().join("blocks"),
+        root.path().join("indexes"),
+    );
+    assert!(reopened.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1, load_version: 0, local_node_id: None, shard_uri: String::new(),
+        start_routing_bucket: 17, end_routing_bucket: 17, readonly: false, table_name: String::new(),
+    }).status.ok);
+    assert_eq!(reopened.execute(ExecuteRequest {
+        shard_id: 1, command: Command::SeenCard { key: metadata.into() },
+    }).response, CommandResponse::Integer { value: 1 });
+    reopened.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        assert!(shard.blockless_owners.get(&17).is_some_and(|keys| keys.contains(metadata)));
+        assert!(shard.bucket_index.bucket_map.get(&17).is_none_or(|bucket| !bucket.deleted()));
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn deleting_last_metadata_keeps_released_physical_owner_live() {
+    let _physical = crate::engine::value_once_in_test(false);
+    let root = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024,
+        root.path().join("cache"),
+        root.path().join("blocks"),
+        root.path().join("indexes"),
+    );
+    assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1, load_version: 0, local_node_id: None, shard_uri: String::new(),
+        start_routing_bucket: 17, end_routing_bucket: 17, readonly: false, table_name: String::new(),
+    }).status.ok);
+    let execute = |command| {
+        let response = engine.execute_durable(ExecuteRequest { shard_id: 1, command });
+        assert!(response.status.ok, "{:?}", response.status);
+        response.response
+    };
+    let physical = "released-physical";
+    let metadata = "last-metadata";
+    let value = vec![7; 128];
+    execute(Command::StringSet { key: physical.into(), value: value.clone() });
+    execute(Command::SeenCheck {
+        key: metadata.into(), member: b"accepted".to_vec(), window_ms: 60000,
+    });
+    assert_eq!(execute(Command::SeenCard { key: metadata.into() }), CommandResponse::Integer { value: 1 });
+
+    // Complete the durable manifest and acknowledge the two published records before ordinary release.
+    engine.create_bucket_dump_manifest(1, [17]).expect("durable bucket image");
+    let id = stable_block_object_id(1, "string", physical);
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        clear_published_object_dirty_state(shard, metadata);
+        clear_published_object_dirty_state(shard, physical);
+        let node = shard.bucket_index.bucket_map.get(&17).unwrap();
+        assert!(node.in_memory() && !node.dirty() && !node.deleted());
+        assert!(node.object_index.contains(&id));
+        let address = shard.strings().get(physical).unwrap();
+        assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
+    });
+    assert_eq!(engine.release_bucket_index_blocks(1, vec![17]), (1, 1, 0));
+    assert_eq!(engine.released_bucket_index_buckets(1), vec![17]);
+
+    execute(Command::StringDelete { key: metadata.into() });
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        assert!(!shard.seen.contains_key(metadata));
+        assert!(!shard.blockless_owners.contains_key(&17));
+        assert!(shard.bucket_index.released_buckets.contains(&17));
+        let node = shard.bucket_index.bucket_map.get(&17).unwrap();
+        assert!(node.block_index.is_empty() && !node.deleted());
+        assert!(node.object_index.contains(&id) && !node.deleted_object_index.contains(&id));
+        let claims = (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence, node.dirty_generation);
+        refresh_bucket_runtime_flags_after_reconstruct(shard);
+        let node = shard.bucket_index.bucket_map.get(&17).unwrap();
+        assert!(!node.deleted() && node.object_index.contains(&id));
+        assert_eq!((node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence, node.dirty_generation), claims);
+    });
+    assert_eq!(engine.object_manager_runtime_report(1).delete_marker_object_count, 0);
+    engine.cache.invalidate_shard(1).unwrap();
+    assert_eq!(execute(Command::StringGet { key: physical.into() }), CommandResponse::Bytes { value: Some(value) });
+}
+
+#[cfg(test)]
+#[test]
+fn element_tombstone_keeps_a_live_blockless_peer_in_both_orders() {
+    for metadata_first in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            64 * 1024 * 1024, root.path().join("cache"), root.path().join("blocks"),
+            root.path().join("indexes"),
+        );
+        assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1, load_version: 0, local_node_id: None, shard_uri: String::new(),
+            start_routing_bucket: 17, end_routing_bucket: 17, readonly: false, table_name: String::new(),
+        }).status.ok);
+        let execute = |command| {
+            let response = engine.execute_durable(ExecuteRequest { shard_id: 1, command });
+            assert!(response.status.ok, "{:?}", response.status);
+            response.response
+        };
+        let physical = "physical";
+        let metadata = "metadata";
+        let member = vec![1; 96];
+        execute(Command::SetAdd { key: physical.into(), member: member.clone() });
+        let add_metadata = || execute(Command::SeenCheck {
+            key: metadata.into(), member: b"accepted".to_vec(), window_ms: 60000,
+        });
+        if metadata_first {
+            add_metadata();
+        }
+        execute(Command::SetRemove { key: physical.into(), member: member.clone() });
+        if !metadata_first {
+            engine.shards.with_state_mut(1, |state| {
+                let shard = state.unwrap();
+                refresh_bucket_runtime_flags_after_reconstruct(shard);
+                let node = shard.bucket_index.bucket_map.get(&17).unwrap();
+                assert!(!node.block_index.is_empty() && node.block_index.values().all(|block| block.deleted()));
+                assert!(node.deleted());
+            });
+            add_metadata();
+        }
+        assert_eq!(execute(Command::SetCard { key: physical.into() }), CommandResponse::Integer { value: 0 });
+        let id = stable_block_object_id(1, "set", physical);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            let node = shard.bucket_index.bucket_map.get(&17).unwrap();
+            assert!(!node.block_index.is_empty() && node.block_index.values().all(|block| block.deleted()));
+            assert!(!node.deleted());
+            let claims = (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence, node.dirty_generation);
+            rebuild_bucket_block_ownership(1, shard, 17, 17);
+            assert!(!shard.bucket_index.bucket_map.get(&17).unwrap().deleted());
+            refresh_bucket_runtime_flags_after_reconstruct(shard);
+            let node = shard.bucket_index.bucket_map.get(&17).unwrap();
+            assert!(!node.block_index.is_empty() && node.block_index.values().all(|block| block.deleted()));
+            assert!(!node.deleted());
+            assert_eq!((node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence, node.dirty_generation), claims);
+            assert!(node.deleted_object_index.contains(&id));
+        });
+        assert_eq!(execute(Command::SeenCard { key: metadata.into() }), CommandResponse::Integer { value: 1 });
+        drop(engine);
+        let reopened = TemporalEngine::with_local_dirs(
+            64 * 1024 * 1024, root.path().join("cache"), root.path().join("blocks"),
+            root.path().join("indexes"),
+        );
+        assert!(reopened.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1, load_version: 0, local_node_id: None, shard_uri: String::new(),
+            start_routing_bucket: 17, end_routing_bucket: 17, readonly: false, table_name: String::new(),
+        }).status.ok);
+        assert_eq!(reopened.execute(ExecuteRequest {
+            shard_id: 1, command: Command::SeenCard { key: metadata.into() },
+        }).response, CommandResponse::Integer { value: 1 });
+        assert_eq!(reopened.execute(ExecuteRequest { shard_id: 1, command: Command::SetCard { key: physical.into() } }).response, CommandResponse::Integer { value: 0 });
+        reopened.shards.with_state(1, |state| {
+            let shard = state.unwrap();
+            assert!(shard.blockless_owners.get(&17).is_some_and(|keys| keys.contains(metadata)));
+            assert!(shard.bucket_index.bucket_map.get(&17).is_none_or(|bucket| !bucket.deleted()));
+        });
+    }
 }
 
 /// Tombstone entries carried across an index rebuild.
@@ -1820,11 +2652,30 @@ pub(super) fn reset_promote_model_map_check_counts() {
 /// the part that costs more than a field read. On the path this was measured on nothing is ever
 /// missing, so the early exit was never reached and removing it costs nothing measured.
 pub(super) fn promote_model_maps_to_bucket_index_authority(
+    shard_id: ShardId, shard: &mut ShardState, start: u32, end: u32,
+) -> bool {
+    match promote_model_maps_with_rebuild(shard_id, shard, start, end, |id, state, first, last| {
+        rebuild_bucket_block_ownership(id, state, first, last);
+        Ok::<(), std::convert::Infallible>(())
+    }) {
+        Ok(promoted) => promoted,
+        Err(never) => match never {},
+    }
+}
+
+pub(super) fn try_promote_model_maps_to_bucket_index_authority(
+    shard_id: ShardId, shard: &mut ShardState, start: u32, end: u32,
+) -> Result<bool, DirtyRebuildFailure> {
+    promote_model_maps_with_rebuild(shard_id, shard, start, end, try_rebuild_bucket_block_ownership)
+}
+
+fn promote_model_maps_with_rebuild<E>(
     shard_id: ShardId,
     shard: &mut ShardState,
     start_routing_bucket: u32,
     end_routing_bucket: u32,
-) -> bool {
+    mut rebuild: impl FnMut(ShardId, &mut ShardState, u32, u32) -> Result<(), E>,
+) -> Result<bool, E> {
     PROMOTE_MODEL_MAP_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (saw_model_entry, bucket_index_missing_entry) = {
         let shard: &ShardState = shard;
@@ -1852,19 +2703,19 @@ pub(super) fn promote_model_maps_to_bucket_index_authority(
                 // release would find every released block "missing" from the index and rebuild the
                 // whole shard -- which is a correct index and a release that never survives one
                 // execute.
-                let released = shard.bucket_index.released_buckets.contains(
-                    &block_routing_bucket(
-                        object_key.as_str(),
-                        start_routing_bucket,
-                        end_routing_bucket,
-                    ),
+                let routing_bucket = block_routing_bucket(
+                    object_key.as_str(),
+                    start_routing_bucket,
+                    end_routing_bucket,
                 );
+                let released = shard.bucket_index.released_buckets.contains(&routing_bucket);
                 if !released
-                    && !shard.bucket_index.contains_object_block_address(
+                    && !shard.bucket_index.contains_object_block_address_with_bucket_hint(
                         kind.as_str(),
                         object_key.as_str(),
                         element_name,
                         address,
+                        routing_bucket,
                     )
                 {
                     missing_entry = true;
@@ -1874,15 +2725,15 @@ pub(super) fn promote_model_maps_to_bucket_index_authority(
         (saw_model_entry, bucket_map_empty || missing_entry)
     };
     if !saw_model_entry {
-        return false;
+        return Ok(false);
     }
     if !bucket_index_missing_entry {
-        return false;
+        return Ok(false);
     }
     PROMOTE_MODEL_MAP_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    rebuild_bucket_block_ownership(shard_id, shard, start_routing_bucket, end_routing_bucket);
+    rebuild(shard_id, shard, start_routing_bucket, end_routing_bucket)?;
     refresh_bucket_runtime_flags(shard);
-    true
+    Ok(true)
 }
 
 /// Rebuild ONLY the model maps that are `skip_serializing`, from the durable bucket index. A
@@ -1956,12 +2807,19 @@ pub(super) fn rebuild_unserialized_model_maps_from_bucket_index(shard: &mut Shar
     let hashes = HashMap::<super::state::ModelKey, super::hash_field_map::HashFieldMap>::new();
     // THE SAME LIVE-ADDRESS SET THE RECONCILE BUILDS, and built from the same walk the derived view
     // below is built from, so the filter can only ever remove what the derived view also lacks.
-    let walked = collect_bucket_index_live_block_entries(shard);
-    let live_blocks_by_address: std::collections::HashSet<super::LiveBlockKey> = walked
-        .iter()
-        .filter(|entry| !entry.deleted)
-        .map(|entry| super::live_block_key(&entry.address))
-        .collect();
+    // An empty persisted map has no fields to filter. Reconciliation still runs below to
+    // invalidate its cached ordinals and timestamp hints, without naming unrelated blocks.
+    let live_blocks_by_address: std::collections::HashSet<super::LiveBlockKey> =
+        if shard.bucket_index.hashes.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            let walked = collect_bucket_index_live_block_entries(shard);
+            walked
+                .iter()
+                .filter(|entry| !entry.deleted)
+                .map(|entry| super::live_block_key(&entry.address))
+                .collect()
+        };
     // MERGED, NOT ASSIGNED, AND THE `is_empty` GATE WENT WITH THE ASSIGNMENT. While `hashes` was
     // `skip_serializing` there was nothing in `shard.bucket_index.hashes` to protect, so overwriting it whenever
     // the index said anything was harmless and the gate only avoided clearing it to empty. It is
@@ -1977,7 +2835,7 @@ pub(super) fn rebuild_unserialized_model_maps_from_bucket_index(shard: &mut Shar
     );
     if resurrections_refused > 0 {
         eprintln!(
-            "rebuild_unserialized_model_maps: {resurrections_refused} persisted hash field(s) named              a block the bucket index does not hold and were not restored"
+            "rebuild_unserialized_model_maps: {resurrections_refused} persisted hash field(s) named a block the bucket index does not hold and were not restored"
         );
     }
 }
@@ -1985,67 +2843,13 @@ pub(super) fn rebuild_unserialized_model_maps_from_bucket_index(shard: &mut Shar
 #[track_caller]
 pub(super) fn collect_bucket_index_live_block_entries(shard: &ShardState) -> Vec<LiveBlockEntry> {
     let mut entries = Vec::new();
-    // Charged here rather than by whoever called: three production callers reach this walk
-    // without going through `collect_live_block_entries`, and the wrapper's charge could not see
-    // the supplement walk below either -- it charged what was RETURNED, while the walk
-    // materializes the indexed blocks and then, whenever anything is released, the whole shard.
-    let mut from_index = 0usize;
-    // THE IDENTITY COMES FROM BESIDE THE BLOCK, once for the walk. `shard` is immutable here.
-    let identities = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
-    for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
-        for (handle, block) in bucket.block_index.iter() {
-            // A ROW THIS WALK CANNOT NAME IS NOT EMITTED. `LiveBlockEntry::object_key` is the
-            // whole point of the row -- five readers downstream key off it -- so a row carrying
-            // no object would be worse than an absent one. The skip is refused outside the one
-            // window that explains it.
-            // NAMED WHEREVER IT IS FILED, which is what this walk's consumer needs.
-            //
-            // `identity_of` asks by POSITION and so cannot name a block filed in a bucket the
-            // lookup does not record it under -- and that block is exactly the subject of
-            // `validate_bucket_ownership_index_from_entries`, which these rows feed. Dropping it
-            // would hand that check an empty set and have it report a damaged index as healthy.
-            // So: the position index first, for a deleted block's tombstone row as well, then the
-            // handle index for a live block the lookup names somewhere else.
-            let beside = identities
-                .identity_of(bucket, *handle, block)
-                .map(|named| named.object_key)
-                .or_else(|| identities.identity_anywhere(*handle).map(|(_, key)| key));
-            let Some(beside) = beside else {
-                debug_assert!(
-                    identities.names_no_position(),
-                    "bucket {} holds a block the index cannot name at any position while the \
-                     lookup DOES name positions, so this walk is dropping a row outside the one \
-                     window that explains it",
-                    bucket.routing_bucket
-                );
-                continue;
-            };
-            from_index += 1;
-            entries.push(LiveBlockEntry {
-                object_key: Arc::clone(beside),
-                kind: block.model_id(),
-                // `None`: THIS WALK IS OVER THE INDEX, AND AN INDEX ENTRY NAMES A BLOCK.
-                //
-                // This cloned `block.element_name`, under a note about avoiding a double allocation
-                // through a `String`. There is no name on an entry to clone, and there was no
-                // value in it before the field was removed either -- every entry's element name was
-                // `None`. So a `LiveBlockEntry` produced from the INDEX carries no element name,
-                // which is what makes the two derived-view rebuilds below unable to recover a
-                // container element from it: see `rebuild_unserialized_model_maps_from_bucket_index`.
-                element_name: None,
-                address: block.address.clone(),
-                dirty: block.dirty(),
-                deleted: block.deleted(),
-                log_backed: block.log_backed(),
-                // The key of the map being walked. This walk always knew it; it was iterating
-                // `.values()` and throwing it away, which is why five readers downstream had to
-                // guess it back out of the object key.
-                filed_routing_bucket: *routing_bucket,
-                filing_is_known: true,
-            });
-        }
-    }
-    note_live_block_scan(from_index);
+    visit_bucket_index_live_block_entries(shard, |entry| entries.push(entry));
+    entries
+}
+
+#[track_caller]
+fn visit_bucket_index_live_block_entries(shard: &ShardState, mut visit: impl FnMut(LiveBlockEntry)) {
+    visit_bucket_nodes_live_block_entries(shard, shard.bucket_index.bucket_map.iter(), &mut visit);
     // A RELEASED bucket holds no block entries, and every caller of this walk -- the dump
     // manifest, WAL reclaim, compaction, the GC snapshot -- reads "no entries" as "no live
     // blocks". Left alone that is not a cheaper index, it is a block whose backing record may be
@@ -2071,11 +2875,131 @@ pub(super) fn collect_bucket_index_live_block_entries(shard: &ShardState) -> Vec
                 // WHOLE keyspace and name a bucket a narrow shard does not hold.
                 entry.filed_routing_bucket = routing_bucket;
                 entry.filing_is_known = true;
-                entries.push(entry);
+                restore_retained_inline_page_state(shard, &mut entry);
+                visit(entry);
             }
         }
     }
-    entries
+}
+
+/// The live blocks of the buckets `buckets` yields, as the whole walk emits them for those buckets,
+/// charged the same way. A sweep that holds a bucket cursor walks a few buckets per step through
+/// this and pays for those buckets only. It does NOT supplement released buckets: a caller that
+/// can meet one must use the whole walk.
+#[track_caller]
+pub(super) fn visit_bucket_nodes_live_block_entries<'a>(
+    shard: &ShardState,
+    buckets: impl Iterator<Item = (&'a u32, &'a BucketNode)>,
+    visit: impl FnMut(LiveBlockEntry),
+) {
+    visit_bucket_nodes_live_block_entries_inner(shard, buckets, None, visit);
+}
+
+pub(super) fn visit_owned_bucket_live_block_entries(
+    shard: &ShardState,
+    routing_bucket: &u32,
+    bucket: &BucketNode,
+    visit: impl FnMut(LiveBlockEntry),
+) {
+    visit_bucket_nodes_live_block_entries_inner(
+        shard, std::iter::once((routing_bucket, bucket)), Some(*routing_bucket), visit,
+    );
+}
+
+#[track_caller]
+fn visit_bucket_nodes_live_block_entries_inner<'a>(
+    shard: &ShardState,
+    buckets: impl Iterator<Item = (&'a u32, &'a BucketNode)>,
+    scoped_bucket: Option<u32>,
+    mut visit: impl FnMut(LiveBlockEntry),
+) {
+    #[cfg(test)]
+    let _walk_timer = WalkTimer::start();
+    // Charged here rather than by whoever called: three production callers reach this walk
+    // without going through `collect_live_block_entries`, and the wrapper's charge could not see
+    // the supplement walk below either -- it charged what was RETURNED, while the walk
+    // materializes the indexed blocks and then, whenever anything is released, the whole shard.
+    let mut from_index = 0usize;
+    // THE IDENTITY COMES FROM BESIDE THE BLOCK, once for the walk. `shard` is immutable here.
+    let identities = match scoped_bucket {
+        Some(bucket) => crate::engine::state::BlockKeysByPosition::from_owned_buckets(
+            &shard.bucket_index.objects, &shard.bucket_index.object_block_lookup,
+            shard.bucket_index.bucket_owners.get(), &[bucket],
+        ),
+        None => shard.bucket_index.block_identities(),
+    };
+    // A misfiled block may be absent from the scoped owners. Name it through the complete
+    // index so ownership validation still reports it, rather than dropping the damaged row.
+    let fallback = std::cell::OnceCell::new();
+    for (routing_bucket, bucket) in buckets {
+        // Preserve the scalar lookup's first match without rescanning all tombstones per block.
+        // This borrowed map lives for one bucket only, not for the shard's lifetime.
+        let mut deleted_keys = HashMap::new();
+        for row in bucket.tombstone_elements.iter() {
+            deleted_keys.entry(row.block).or_insert(&row.object_key);
+        }
+        for (handle, block) in bucket.block_index.iter() {
+            // A ROW THIS WALK CANNOT NAME IS NOT EMITTED. `LiveBlockEntry::object_key` is the
+            // whole point of the row -- five readers downstream key off it -- so a row carrying
+            // no object would be worse than an absent one. The skip is refused outside the one
+            // window that explains it.
+            // NAMED WHEREVER IT IS FILED, which is what this walk's consumer needs.
+            //
+            // `identity_of` asks by POSITION and so cannot name a block filed in a bucket the
+            // lookup does not record it under -- and that block is exactly the subject of
+            // `validate_bucket_ownership_index_from_entries`, which these rows feed. Dropping it
+            // would hand that check an empty set and have it report a damaged index as healthy.
+            // So: the position index first, for a deleted block's tombstone row as well, then the
+            // handle index for a live block the lookup names somewhere else.
+            let beside = if block.deleted() {
+                deleted_keys.get(&live_block_key(&block.address)).copied()
+            } else {
+                identities
+                    .identity_of(bucket, *handle, block)
+                    .map(|named| named.object_key)
+            }
+                .or_else(|| {
+                    let complete = if scoped_bucket.is_some() {
+                        fallback.get_or_init(|| shard.bucket_index.block_identities())
+                    } else { &identities };
+                    complete.identity_anywhere(*handle).map(|(_, key)| key)
+                });
+            let Some(beside) = beside else {
+                debug_assert!(
+                    fallback.get().unwrap_or(&identities).names_no_position(),
+                    "bucket {} holds a block the index cannot name at any position while the \
+                     lookup DOES name positions, so this walk is dropping a row outside the one \
+                     window that explains it",
+                    bucket.routing_bucket
+                );
+                continue;
+            };
+            from_index += 1;
+            visit(LiveBlockEntry {
+                object_key: Arc::clone(beside),
+                kind: block.model_id(),
+                // `None`: THIS WALK IS OVER THE INDEX, AND AN INDEX ENTRY NAMES A BLOCK.
+                //
+                // This cloned `block.element_name`, under a note about avoiding a double allocation
+                // through a `String`. There is no name on an entry to clone, and there was no
+                // value in it before the field was removed either -- every entry's element name was
+                // `None`. So a `LiveBlockEntry` produced from the INDEX carries no element name,
+                // which is what makes the two derived-view rebuilds below unable to recover a
+                // container element from it: see `rebuild_unserialized_model_maps_from_bucket_index`.
+                element_name: None,
+                address: block.address.clone(),
+                dirty: block.dirty(),
+                deleted: block.deleted(),
+                log_backed: block.log_backed(),
+                // The key of the map being walked. This walk always knew it; it was iterating
+                // `.values()` and throwing it away, which is why five readers downstream had to
+                // guess it back out of the object key.
+                filed_routing_bucket: *routing_bucket,
+                filing_is_known: true,
+            });
+        }
+    }
+    note_live_block_scan(from_index);
 }
 
 /// The identity a released block is compared by, so a release can prove it is reversible.
@@ -2314,6 +3238,10 @@ pub(super) fn settle_released_bucket_object_delete(
             classify_bucket_layout_in_place(&mut bucket);
             settled = true;
         }
+        drop(bucket);
+        if let Some(owners) = shard.bucket_index.bucket_owners.get_mut() {
+            owners.forget_key(routing_bucket, object_key);
+        }
     }
     settled
 }
@@ -2335,8 +3263,7 @@ pub(super) struct BucketReleaseRefusals {
     pub(super) not_in_memory: usize,
     /// A load is in flight and the block list is not settled.
     pub(super) loading: usize,
-    /// The bucket still pins the log. Releasing it while `eviction_dump_before_evict` is false
-    /// would strand undumped writes with nothing to rebuild them from.
+    /// The bucket still pins the log and this release route cannot retain its exact dirty state.
     pub(super) bucket_dirty: usize,
     /// Deleted: its blocks are not a set a reload should rebuild.
     pub(super) bucket_deleted: usize,
@@ -2444,10 +3371,76 @@ pub(super) fn release_bucket_blocks(
     shard: &mut ShardState,
     candidates: &[u32],
 ) -> BucketReleaseOutcome {
+    release_bucket_blocks_inner(shard, candidates, false, None)
+}
+
+/// Derived bucket indexes removed from serving state. Drop these after releasing the shard owner.
+pub(super) struct RetiredBucketIndexes(Vec<crate::engine::state::BlockIndexMap>);
+
+impl RetiredBucketIndexes {
+    pub(super) fn with_capacity(candidates: usize) -> Self {
+        Self(Vec::with_capacity(candidates))
+    }
+}
+
+#[cfg(test)]
+type BeforeRetiredBucketDrop = Box<dyn FnOnce(usize)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_RETIRED_BUCKET_DROP: std::cell::RefCell<Option<BeforeRetiredBucketDrop>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl Drop for RetiredBucketIndexes {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let hook = BEFORE_RETIRED_BUCKET_DROP.with(|hook| hook.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook(self.0.len());
+            }
+        }
+    }
+}
+
+pub(super) fn detach_bucket_blocks(
+    shard: &mut ShardState,
+    candidates: &[u32],
+    preserve_inline_pages: bool,
+    retired: &mut RetiredBucketIndexes,
+) -> BucketReleaseOutcome {
+    release_bucket_blocks_inner(shard, candidates, preserve_inline_pages, Some(retired))
+}
+
+#[cfg(test)]
+#[path = "inline_page_eviction_tests.rs"]
+mod inline_page_eviction_tests;
+
+/// Inline string records retain the address and exact page flags while the derived list is cold.
+pub(super) fn release_bucket_blocks_preserving_inline_pages(
+    shard: &mut ShardState,
+    candidates: &[u32],
+) -> BucketReleaseOutcome {
+    release_bucket_blocks_inner(shard, candidates, true, None)
+}
+
+fn inline_string_pages(bucket: &BucketNode) -> bool {
+    !bucket.block_index.is_empty()
+        && bucket.block_index.values().all(|block| block.model_id().as_str() == "string" && !block.deleted())
+}
+
+fn release_bucket_blocks_inner(
+    shard: &mut ShardState,
+    candidates: &[u32],
+    preserve_inline_pages: bool,
+    mut retired: Option<&mut RetiredBucketIndexes>,
+) -> BucketReleaseOutcome {
     let mut outcome = BucketReleaseOutcome::default();
     if candidates.is_empty() {
         return outcome;
     }
+    shard.bucket_index.ensure_bucket_owners();
     let wanted: BTreeSet<u32> = candidates.iter().copied().collect();
     // One model-map walk for the whole batch, not one per bucket. This is the set a reload would
     // rebuild from, so comparing the resident blocks against it is the proof the release is
@@ -2479,7 +3472,7 @@ pub(super) fn release_bucket_blocks(
     // that was built eagerly, at the same shard state, and every outcome field is identical.
     // `refuse` is a set of counters with no ordering, and `released_buckets` is still pushed in
     // candidate order.
-    let mut derived: Option<BTreeMap<u32, BTreeSet<ReleasedBlockIdentity>>> = None;
+    let mut names_by_bucket = None;
     let lookup_established = !shard.bucket_index.names_no_object_blocks();
     // The shard's own range, for the per-block routing term below.
     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
@@ -2489,6 +3482,7 @@ pub(super) fn release_bucket_blocks(
         let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) else {
             continue;
         };
+        let inline_pages = preserve_inline_pages && inline_string_pages(bucket);
         // The residency terms, tested in order so a refusal can name the one that decided it.
         // Same set, same order, same answer as the `||` chain this replaces -- what is new is
         // that the outcome can say WHICH, which is what makes one guard per term possible.
@@ -2496,7 +3490,7 @@ pub(super) fn release_bucket_blocks(
             Some(BucketReleaseRefusal::NotInMemory)
         } else if bucket.loading() {
             Some(BucketReleaseRefusal::Loading)
-        } else if bucket.dirty() {
+        } else if bucket.dirty() && !inline_pages {
             Some(BucketReleaseRefusal::BucketDirty)
         } else if bucket.deleted() {
             Some(BucketReleaseRefusal::BucketDeleted)
@@ -2517,10 +3511,29 @@ pub(super) fn release_bucket_blocks(
         // All four asked each block which object it belonged to. The projection is OWNED, so it
         // outlives the immutable borrow of the bucket and is still in hand when the un-filing
         // further down takes the index mutably.
-        let names = crate::engine::state::block_identities_in(
-            bucket,
-            &crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup),
-        );
+        // Keep only owned candidate identities across mutations. A successful release removes
+        // lookup rows local to that bucket, so it cannot change another candidate's identities.
+        let names = names_by_bucket.get_or_insert_with(|| {
+            // ONE INVERSION FOR THE BATCH, from the owners of every wanted bucket.
+            let wanted_buckets: Vec<u32> = wanted.iter().copied().collect();
+            let keys = crate::engine::state::BlockKeysByPosition::from_owned_buckets(
+                &shard.bucket_index.objects,
+                &shard.bucket_index.object_block_lookup,
+                shard.bucket_index.bucket_owners.get(),
+                &wanted_buckets,
+            );
+            wanted.iter().filter_map(|routing_bucket| {
+                shard.bucket_index.bucket_map.get(routing_bucket)
+                    .filter(|node| {
+                        node.in_memory() && !node.loading()
+                            && (!node.dirty() || preserve_inline_pages && inline_string_pages(node))
+                            && !node.deleted() && !node.block_index.is_empty()
+                    })
+                    .map(|node| {
+                        (*routing_bucket, crate::engine::state::block_identities_in(node, &keys))
+                    })
+            }).collect::<BTreeMap<_, _>>()
+        }).get(&routing_bucket).expect("candidate bucket was read above");
         let block_refusal = bucket.block_index.iter().find_map(|(handle, block)| {
             let Some(beside) = names.get(handle) else {
                 // A BLOCK THE INDEX CANNOT NAME REFUSES THE RELEASE, and `LookupNotLocal` is
@@ -2528,7 +3541,7 @@ pub(super) fn release_bucket_blocks(
                 // bucket's lookup entries cannot be shown to drop only its own.
                 return Some(BucketReleaseRefusal::LookupNotLocal);
             };
-            if block.dirty() {
+            if block.dirty() && !inline_pages {
                 Some(BucketReleaseRefusal::BlockDirty)
             } else if block.deleted() {
                 Some(BucketReleaseRefusal::BlockDeleted)
@@ -2546,6 +3559,10 @@ pub(super) fn release_bucket_blocks(
                 Some(BucketReleaseRefusal::BlockRoutingMismatch)
             } else if !released_model_kind_is_addressable(block.model_id().as_str()) {
                 Some(BucketReleaseRefusal::BlockKindNotAddressable)
+            } else if inline_pages && !shard.strings().get(beside.as_ref()).is_some_and(|slot| {
+                matches!(slot.record.block_address(), super::object_record::BlockAddress::One(_))
+            }) {
+                Some(BucketReleaseRefusal::ModelMapDisagreement)
             } else {
                 None
             }
@@ -2574,46 +3591,46 @@ pub(super) fn release_bucket_blocks(
             outcome.refuse(BucketReleaseRefusal::LookupNotLocal);
             continue;
         }
-        let resident: BTreeSet<ReleasedBlockIdentity> = bucket
-            .block_index
-            .iter()
-            .filter_map(|(handle, block)| {
-                // A BLOCK NOTHING NAMES CONTRIBUTES NO IDENTITY, which makes the resident set
-                // smaller than the derived one and refuses the release below. That is the safe
-                // direction: releasing across a disagreement loses blocks.
-                names.get(handle).map(|beside| {
-                    released_block_identity(
-                        block.model_id().as_str(),
-                        beside,
-                        // `None`: the identity an entry can state is its block's, not its
-                        // element's.
-                        None,
-                        &block.address,
-                    )
+        // NO WHOLE-STORE PASS ON THIS PATH. A release is the local act of clearing one bucket's
+        // block list; a reload rebuilds it from the model maps, so a block the maps hold and the
+        // bucket does not is added back, not lost. The comparison of the two sets is
+        // `verify_release_matches_model_maps`, run by tests and by verify, not per batch.
+        //
+        // The one set comparison that stays is local to the bucket: with inline pages, two blocks
+        // that state the same identity would collapse into one and a reload would not restore
+        // both, so the resident identities must be as many as the resident blocks.
+        if inline_pages {
+            let resident: BTreeSet<ReleasedBlockIdentity> = bucket
+                .block_index
+                .iter()
+                .filter_map(|(handle, block)| {
+                    names.get(handle).map(|beside| {
+                        released_block_identity(block.model_id().as_str(), beside, None, &block.address)
+                    })
                 })
-            })
-            .collect();
-        // THE WHOLE-STORE PASS, on first demand and once. Nothing above this line consulted it.
-        let derived = derived.get_or_insert_with(|| {
-            BUCKET_RELEASE_MODEL_DERIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            derive_released_block_identities(shard, &wanted)
-        });
-        if derived.get(&routing_bucket) != Some(&resident) {
-            // The model maps would not rebuild what is resident. Whatever the disagreement is,
-            // it is not this function's to resolve -- and releasing across it would lose blocks.
-            outcome.refuse(BucketReleaseRefusal::ModelMapDisagreement);
-            continue;
+                .collect();
+            if resident.len() != bucket.block_index.len() {
+                outcome.refuse(BucketReleaseRefusal::ModelMapDisagreement);
+                continue;
+            }
         }
-        let dropped: Vec<(StoredModelKind, Arc<str>)> = bucket
+        let dropped: Vec<(StoredModelKind, Arc<str>, bool, bool)> = bucket
             .block_index
             .iter()
             .filter_map(|(handle, block)| {
-                names.get(handle).map(|beside| (block.model_id(), Arc::clone(beside)))
+                names.get(handle).map(|beside| (block.model_id(), Arc::clone(beside), block.dirty(), block.deleted()))
             })
             .collect();
         let block_count = dropped.len();
+        for (kind, key, dirty, deleted) in &dropped {
+            if kind.as_str() == "string" {
+                if let Some(slot) = shard.strings_mut().get_mut(key.as_ref()) {
+                    slot.record.retain_page_state(*dirty, *deleted);
+                }
+            }
+        }
         if lookup_established {
-            for (model_id, object_key) in &dropped {
+            for (model_id, object_key, _, _) in &dropped {
                 shard.bucket_index.remove_object_block_lookup_entry(
                     model_id.as_str(),
                     object_key,
@@ -2629,7 +3646,14 @@ pub(super) fn release_bucket_blocks(
             .bucket_map
             .get_mut(&routing_bucket)
             .expect("bucket read immutably above");
-        bucket.block_index = crate::engine::state::BlockIndexMap::Empty;
+        if let Some(retired) = retired.as_deref_mut() {
+            retired.0.push(std::mem::replace(
+                &mut bucket.block_index,
+                crate::engine::state::BlockIndexMap::Empty,
+            ));
+        } else {
+            bucket.block_index = crate::engine::state::BlockIndexMap::Empty;
+        }
         bucket.set_meta_loaded(true);
         bucket.set_loading(false);
         bucket.set_in_memory(false);
@@ -2656,6 +3680,46 @@ pub(super) fn reload_released_bucket(
     if !shard.bucket_index.released_buckets.contains(&routing_bucket) {
         return false;
     }
+    let entries = collect_model_live_block_entries_in_bucket(shard, routing_bucket);
+    install_released_bucket_entries(shard, shard_id, routing_bucket, entries)
+}
+
+/// Complete an owned checkpoint before memory-only release markers leave its stored form.
+pub(super) fn restore_released_buckets_in_checkpoint(shard: &mut ShardState, shard_id: ShardId) {
+    if shard.bucket_index.released_buckets.is_empty() {
+        return;
+    }
+    let released = shard.bucket_index.released_buckets.clone();
+    let (start, end) = shard.routing_range();
+    let mut by_bucket = BTreeMap::<u32, Vec<LiveBlockEntry>>::new();
+    // One pass regardless of how many buckets were released. Single-bucket reloads
+    // each inspect the model maps, so calling them in a loop multiplies that work.
+    visit_model_live_blocks(
+        shard,
+        ModelWalkTally::BucketScopedEntries,
+        |key, _| released.contains(&block_routing_bucket(key, start, end)),
+        |kind, key, element, address| {
+            let bucket = block_routing_bucket(key.as_str(), start, end);
+            let mut entry = live_block_entry_filed(
+                key.to_handle(), kind.as_str(), element.map(str::to_string), address.clone(), bucket,
+            );
+            restore_retained_inline_page_state(shard, &mut entry);
+            by_bucket.entry(bucket).or_default().push(entry);
+        },
+    );
+    for bucket in released {
+        install_released_bucket_entries(
+            shard, shard_id, bucket, by_bucket.remove(&bucket).unwrap_or_default(),
+        );
+    }
+}
+
+fn install_released_bucket_entries(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    routing_bucket: u32,
+    entries: Vec<LiveBlockEntry>,
+) -> bool {
     if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
         // Held across the derivation below. Under the shard write lock nothing can observe it
         // today; it is the state a queued concurrent loader would wait on if this ever became
@@ -2668,24 +3732,12 @@ pub(super) fn reload_released_bucket(
     // THE IDENTITY TRAVELS WITH THE BLOCK, in the tuple, because the model-map entry it is read
     // off is the only place it exists on this path and the block is about to stop carrying one.
     let mut blocks: Vec<(Arc<str>, BlockIndex, u64)> = Vec::new();
-    // ONE bucket's blocks, filtered inside the walk. This used to materialize every live block in
-    // the shard and then drop all but this bucket's -- a batch reload over N released buckets
-    // would have paid the whole store N times. The walk now filters by bucket, so one reload
-    // costs one bucket's blocks.
-    for entry in collect_model_live_block_entries_in_bucket(shard, routing_bucket) {
+    for entry in entries {
         let object_id = expected_live_block_object_id(shard_id, &entry);
         let address = entry.address;
         blocks.push((
             Arc::clone(&entry.object_key),
-            BlockIndex::new(
-                entry.kind,
-                address,
-                // The model maps carry no per-block dirty/deleted bit, which is exactly why
-                // release refuses a bucket holding either. Reloaded blocks are clean and live,
-                // which is the state they were released in.
-                false,
-                false,
-            ),
+            BlockIndex::new(entry.kind, address, entry.dirty, entry.deleted),
             object_id,
         ));
     }
@@ -2713,6 +3765,9 @@ pub(super) fn reload_released_bucket(
         drop(bucket);
         shard.bucket_index.bucket_map.remove(&routing_bucket);
         shard.bucket_index.released_buckets.remove(&routing_bucket);
+        if let Some(owners) = shard.bucket_index.bucket_owners.get_mut() {
+            owners.forget_bucket(routing_bucket);
+        }
         return true;
     }
     // THE LIVE SET FROM WHAT WAS JUST INSTALLED, which is every block this bucket now holds: the
@@ -2732,6 +3787,9 @@ pub(super) fn reload_released_bucket(
         .collect();
     update_bucket_layout_with_live_objects(&mut bucket, &live_object_ids);
     drop(bucket);
+    if let Some(owners) = shard.bucket_index.bucket_owners.get_mut() {
+        owners.reset_bucket(routing_bucket);
+    }
     for (handle, object_key, block) in installed {
         shard
             .bucket_index
@@ -2797,24 +3855,11 @@ pub(super) fn bucket_index_node_bytes(shard: &ShardState) -> u64 {
 ///      this index never owns them, so charging them here would double-count the model maps that
 ///      do.
 pub(super) fn bucket_index_resident_bytes(shard: &ShardState) -> u64 {
-    let nodes = shard.bucket_index.bucket_map.len() as u64;
-    let mut blocks = 0u64;
-    let mut block_heap = 0u64;
-    for bucket in shard.bucket_index.bucket_map.values() {
-        blocks = blocks.saturating_add(bucket.block_index.len() as u64);
-        block_heap = block_heap.saturating_add(bucket.block_index.resident_heap_bytes());
+    let (block_heap, visits) = shard.bucket_index.bucket_map.resident_block_heap_bytes();
+    if visits != 0 {
+        BUCKET_INDEX_RESIDENT_BYTES_VISITS
+            .fetch_add(visits, std::sync::atomic::Ordering::Relaxed);
     }
-    // One entry per node plus one per resident block, which is what the walk above touched.
-    // Charged here rather than at the call sites: the eviction round reaches this twice per
-    // round and the lifecycle plan reaches it again, and a charge at any one of those would
-    // describe a fraction of the walking that actually happens.
-    //
-    // UNCHANGED BY THE BLOCK-TERM FIX, ON PURPOSE. Both the old arithmetic and this one visit one
-    // node per bucket and read a length that is O(1) on every arm; neither has ever walked the
-    // blocks one by one. The charge names the entries the index HOLDS, which this change does not
-    // move, so the eviction round's pinned visit counts stay comparable across it.
-    BUCKET_INDEX_RESIDENT_BYTES_VISITS
-        .fetch_add(nodes.saturating_add(blocks), std::sync::atomic::Ordering::Relaxed);
     bucket_index_node_bytes(shard).saturating_add(block_heap)
 }
 
@@ -2999,6 +4044,7 @@ pub(super) fn sync_written_hash_fields_at_bucket<'a>(
     if fields.peek().is_none() {
         return false;
     }
+    let mut previous_address = None;
     for field in fields {
         let address = shard
             .bucket_index.hashes
@@ -3008,6 +4054,21 @@ pub(super) fn sync_written_hash_fields_at_bucket<'a>(
         let Some(address) = address else {
             return false;
         };
+        // Packed fields share one block, but each re-added field must still sweep its tombstone.
+        if previous_address.as_ref() == Some(&address)
+            && shard
+                .bucket_index
+                .bucket_map
+                .get(&routing_bucket)
+                .is_none_or(|bucket| {
+                    bucket
+                        .tombstone_element_block(object_key, stored_model_kind("hash"), field)
+                        .is_none()
+                })
+        {
+            continue;
+        }
+        previous_address = Some(address.clone());
         // dirty: true, stage: false -- the flags the whole-object sync uses for a hash field: the
         // write staged its own outcome already and a second would have replay install the same
         // block twice.
@@ -3625,19 +4686,47 @@ pub(super) fn model_report_code(model_id: &str) -> u8 {
 /// The timestamped-series kinds dedup and sort their addresses, and that helper allocates, so the
 /// series is first asked -- without allocating -- whether ANY of its addresses is accepted. The
 /// addresses emitted, and their order within a series, are unchanged.
-/// Walk every live model-map block, and CHARGE what the walk materializes.
+/// Walk every live model-map block, and CHARGE what the walk emits.
 ///
 /// The charge is here, not at the call sites, and `tally` has no uncounted variant -- so a new
 /// way of walking the model maps cannot compile without saying which counter it belongs to.
 /// That is the whole point: [`LIVE_BLOCK_SCAN_ENTRIES`] was charged by one wrapper while seven
 /// production call sites reached the same walks around it, and nothing failed.
 #[track_caller]
-fn visit_model_live_blocks(
+pub(super) fn visit_model_live_blocks(
+    shard: &ShardState,
+    tally: ModelWalkTally,
+    accept: impl Fn(&str, &ElementEntry) -> bool,
+    emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
+) {
+    visit_model_live_blocks_inner::<true>(shard, tally, accept, emit);
+}
+
+/// Retention needs only the first container page outside the excluded slab.
+/// Canonical entry producers must keep using `visit_model_live_blocks` and its address dedup.
+#[track_caller]
+pub(super) fn visit_model_retention_blocks(
+    shard: &ShardState,
+    excluded_slab: u64,
+    mut emit: impl FnMut(ModelKind, KeyRef<'_>, &ElementEntry),
+) {
+    visit_model_live_blocks_inner::<false>(
+        shard,
+        ModelWalkTally::WholeShardEntries,
+        |_, address| address.block_slab_id() != excluded_slab,
+        |kind, key, _, address| emit(kind, key, address),
+    );
+}
+
+#[track_caller]
+fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
     shard: &ShardState,
     tally: ModelWalkTally,
     accept: impl Fn(&str, &ElementEntry) -> bool,
     mut emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
 ) {
+    #[cfg(test)]
+    let _walk_timer = WalkTimer::start();
     // THE ARM LIST. Nested so that `visit_model_live_blocks` is the only thing in the tree that
     // can reach it, and so the count wraps all fifteen arms at once instead of being repeated
     // in each -- an arm added below is charged without being told to be.
@@ -3680,13 +4769,22 @@ fn visit_model_live_blocks(
     /// generic arm cannot produce one, but these four simply were never asked. Deferring this as
     /// "every caller would need a handle, and two provably do not" was true of the walk's arms in
     /// general and NOT of this helper's callers -- checking beat the inference.
-    fn emit_one_entry_a_block<'addr>(
+    fn emit_one_entry_a_block<'addr, const DEDUP_BLOCKS: bool>(
         kind: ModelKind,
         key: &ModelKey,
         addresses: impl Iterator<Item = &'addr ElementEntry>,
         accept: &impl Fn(&str, &ElementEntry) -> bool,
         emit: &mut impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
     ) {
+        if !DEDUP_BLOCKS {
+            for address in addresses {
+                if accept(key, address) {
+                    emit(kind, KeyRef::Shared(key), None, address);
+                    break;
+                }
+            }
+            return;
+        }
         // THE SET WAITS FOR A SECOND BLOCK, because most keys never have one.
         //
         // Measured per arm: this helper's dedup cost the hashes arm 1.01 allocations per entry,
@@ -3756,7 +4854,7 @@ fn visit_model_live_blocks(
         }
     }
 
-    fn arms(
+    fn arms<const DEDUP_BLOCKS: bool>(
         shard: &ShardState,
         accept: impl Fn(&str, &ElementEntry) -> bool,
         mut emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
@@ -3784,7 +4882,7 @@ fn visit_model_live_blocks(
         let list_names_a_block = index_entry_names_a_block(ModelKind::List.as_str());
         for (key, fields) in &shard.bucket_index.hashes {
             if hash_names_a_block {
-                emit_one_entry_a_block(ModelKind::Hash, key, fields.values(), &accept, &mut emit);
+                emit_one_entry_a_block::<DEDUP_BLOCKS>(ModelKind::Hash, key, fields.values(), &accept, &mut emit);
             } else {
                 for (field, address) in fields.iter() {
                     if accept(key, address) {
@@ -3826,7 +4924,7 @@ fn visit_model_live_blocks(
                 // That test's own doc records the predicate going through exactly this cleanup
                 // once before: "the old name itself asserted the false claim, which is why it
                 // could not stay". This comment is a survivor of that pass.
-                emit_one_entry_a_block(
+                emit_one_entry_a_block::<DEDUP_BLOCKS>(
                     ModelKind::Zset,
                     key,
                     members.values().map(|(_biased, address)| address),
@@ -3855,7 +4953,7 @@ fn visit_model_live_blocks(
                 // a biased sequence word to sixteen hex digits, once per element on every walk,
                 // for a name the collapsed entry does not carry -- so the allocation goes with it
                 // rather than being built and then discarded.
-                emit_one_entry_a_block(ModelKind::List, key, elements.values(), &accept, &mut emit);
+                emit_one_entry_a_block::<DEDUP_BLOCKS>(ModelKind::List, key, elements.values(), &accept, &mut emit);
             } else {
                 for (seq, address) in elements.iter() {
                     if accept(key, address) {
@@ -3898,7 +4996,7 @@ fn visit_model_live_blocks(
             if set_names_a_block {
                 // The dedup, and the note explaining why it is correctness and not bookkeeping,
                 // both live on `emit_one_entry_a_block` now -- shared with the zset and list arms.
-                emit_one_entry_a_block(ModelKind::Set, key, members.values(), &accept, &mut emit);
+                emit_one_entry_a_block::<DEDUP_BLOCKS>(ModelKind::Set, key, members.values(), &accept, &mut emit);
             } else {
                 for (member, address) in members.iter() {
                     if accept(key, address) {
@@ -3995,8 +5093,8 @@ fn visit_model_live_blocks(
         );
     }
 
-    // WHAT THE WALK LOOKED AT, as opposed to what it kept. `accept` runs on every live address
-    // in the shard whatever the caller asked for, so this is the term that tracks the store; the
+    // WHAT THE WALK LOOKED AT, as opposed to what it kept. Canonical walks test every live
+    // address; retention container walks stop after the first accepted address. The
     // three tallies below track what came out. Counted in a local cell and charged once, so the
     // walk pays one atomic rather than one per address.
     let visited = std::cell::Cell::new(0u64);
@@ -4005,7 +5103,7 @@ fn visit_model_live_blocks(
         accept(object_key, address)
     };
     let mut emitted = 0usize;
-    arms(
+    arms::<DEDUP_BLOCKS>(
         shard,
         counting_accept,
         |kind, object_key, element_name, address| {
@@ -4069,13 +5167,17 @@ fn visit_timestamped_series<S>(
 
 #[track_caller]
 pub(super) fn collect_model_live_block_entries(shard: &ShardState) -> Vec<LiveBlockEntry> {
+    collect_model_live_block_entries_with_retained::<false>(shard)
+}
+
+fn collect_model_live_block_entries_with_retained<const RETAINED: bool>(shard: &ShardState) -> Vec<LiveBlockEntry> {
     let mut entries = Vec::new();
     visit_model_live_blocks(
         shard,
         ModelWalkTally::WholeShardEntries,
         |_, _| true,
         |kind, object_key, element_name, address| {
-            entries.push(live_block_entry(
+            let mut entry = live_block_entry(
                 // THE HANDLE, LENT RATHER THAN REBUILT. This was `object_key.to_string()`, which
                 // the constructor then turned into an `Arc` -- two allocations of characters the
                 // map already held.
@@ -4083,7 +5185,9 @@ pub(super) fn collect_model_live_block_entries(shard: &ShardState) -> Vec<LiveBl
                 kind.as_str(),
                 element_name.map(str::to_string),
                 address.clone(),
-            ));
+            );
+            if RETAINED { restore_retained_inline_page_state(shard, &mut entry); }
+            entries.push(entry);
         },
     );
     entries
@@ -4114,17 +5218,88 @@ pub(super) fn collect_model_live_block_entries_in_bucket(
                 == routing_bucket
         },
         |kind, object_key, element_name, address| {
-            entries.push(live_block_entry_filed(
+            let mut entry = live_block_entry_filed(
                 // Lent, not rebuilt -- see `collect_model_live_block_entries`.
                 object_key.to_handle(),
                 kind.as_str(),
                 element_name.map(str::to_string),
                 address.clone(),
                 routing_bucket,
-            ));
+            );
+            restore_retained_inline_page_state(shard, &mut entry);
+            entries.push(entry);
         },
     );
     entries
+}
+
+fn restore_retained_inline_page_state(shard: &ShardState, entry: &mut LiveBlockEntry) {
+    if entry.kind.as_str() != "string" { return; }
+    let (start, end) = shard.routing_range();
+    let bucket = entry.filed_bucket().unwrap_or_else(|| block_routing_bucket(&entry.object_key, start, end));
+    if !shard.bucket_index.released_buckets.contains(&bucket) { return; }
+    if let Some(slot) = shard.strings().get(entry.object_key.as_ref()) {
+        (entry.dirty, entry.deleted) = slot.record.retained_page_state();
+    }
+}
+
+pub(super) fn clear_retained_inline_page_dirty_state(shard: &mut ShardState, buckets: &[u32]) {
+    let wanted = buckets.iter().copied()
+        .filter(|bucket| shard.bucket_index.released_buckets.contains(bucket)).collect::<BTreeSet<_>>();
+    if wanted.is_empty() { return; }
+    let owners = shard.bucket_index.bucket_owners.get();
+    let complete = owners.is_some_and(|owners| wanted.iter().all(|bucket| owners.owners_of(*bucket).is_some()));
+    let keys = if complete {
+        wanted.iter().flat_map(|bucket| owners.unwrap().owners_of(*bucket).unwrap().iter())
+            .filter(|(kind, _)| kind.as_str() == "string")
+            .map(|(_, key)| Arc::clone(key)).collect::<Vec<_>>()
+    } else {
+        let (start, end) = shard.routing_range();
+        shard.strings().keys().filter(|key| wanted.contains(&block_routing_bucket(key, start, end)))
+            .cloned().collect::<Vec<_>>()
+    };
+    for key in keys {
+        if let Some(slot) = shard.strings_mut().get_mut(key.as_ref()) {
+            let (_, deleted) = slot.record.retained_page_state();
+            slot.record.retain_page_state(false, deleted);
+        }
+    }
+}
+
+/// Whether each wanted bucket's resident blocks are exactly what a reload would rebuild.
+///
+/// The check `release_bucket_blocks` used to run once per batch under the write lock. It walks the
+/// model maps, so it belongs to verification, not to the eviction hot path.
+pub(super) fn verify_release_matches_model_maps(
+    shard: &ShardState,
+    buckets: &[u32],
+) -> bool {
+    let wanted: BTreeSet<u32> = buckets.iter().copied().collect();
+    let wanted_list: Vec<u32> = wanted.iter().copied().collect();
+    let keys = crate::engine::state::BlockKeysByPosition::from_owned_buckets(
+        &shard.bucket_index.objects,
+        &shard.bucket_index.object_block_lookup,
+        shard.bucket_index.bucket_owners.get(),
+        &wanted_list,
+    );
+    BUCKET_RELEASE_MODEL_DERIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let derived = derive_released_block_identities(shard, &wanted);
+    wanted.iter().all(|routing_bucket| {
+        let Some(bucket) = shard.bucket_index.bucket_map.get(routing_bucket) else {
+            return true;
+        };
+        let names = crate::engine::state::block_identities_in(bucket, &keys);
+        let resident: BTreeSet<ReleasedBlockIdentity> = bucket
+            .block_index
+            .iter()
+            .filter_map(|(handle, block)| {
+                names.get(handle).map(|beside| {
+                    released_block_identity(block.model_id().as_str(), beside, None, &block.address)
+                })
+            })
+            .collect();
+        derived.get(routing_bucket) == Some(&resident)
+    })
 }
 
 /// What a reload would rebuild for each of the WANTED buckets, and nothing else.
@@ -4263,8 +5438,7 @@ pub(super) fn index_entry_names_a_block(kind: &str) -> bool {
         || kind == ModelKind::Zset.as_str()
 }
 
-/// THE BLOCK A WRITE REPLACES -- the address the element's resident map held for it before this
-/// write, and only when that write leaves the block EMPTY.
+/// Blocks a write vacates, included only when no surviving element uses them.
 ///
 /// # WHY A TYPE AND NOT AN `Option<ElementEntry>`
 ///
@@ -4279,28 +5453,109 @@ pub(super) fn index_entry_names_a_block(kind: &str) -> bool {
 /// A first write replaces no block. A rewrite that lands back on its own block is superseded through
 /// the landing address and needs nothing extra. A rewrite off a block a SIBLING element is still on
 /// replaces nothing either -- that block is still live, and its entry is what keeps the sibling
-/// reachable. `recorded_map::RecordedMap::block_an_element_vacates` is the one producer of a
-/// non-empty one, and it asks all three questions.
+/// reachable. Scalar installs ask `RecordedMap::block_an_element_vacates`; packed installs
+/// exclude blocks held by any untouched field before filing the replacement.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct ReplacedBlock(Option<ElementEntry>);
+pub(super) enum ReplacedBlock {
+    #[default]
+    None,
+    Appended,
+    One(super::LiveBlockKey),
+    Many(HashSet<super::LiveBlockKey>),
+}
 
 impl ReplacedBlock {
     pub(super) fn of(block: Option<ElementEntry>) -> Self {
-        Self(block)
+        block.map_or(Self::None, |block| Self::One(super::live_block_key(&block)))
+    }
+
+    pub(super) fn from_keys(keys: impl Iterator<Item = super::LiveBlockKey>) -> Self {
+        let mut held = Self::None;
+        for key in keys {
+            match &mut held {
+                Self::None | Self::Appended => held = Self::One(key),
+                Self::One(first) if *first == key => {},
+                Self::One(first) => held = Self::Many(HashSet::from([*first, key])),
+                Self::Many(keys) => { keys.insert(key); },
+            }
+        }
+        held
+    }
+
+    pub(super) fn remove(&mut self, key: super::LiveBlockKey) {
+        match self {
+            Self::None | Self::Appended => {},
+            Self::One(held) if *held == key => *self = Self::None,
+            Self::One(_) => {},
+            Self::Many(keys) => {
+                keys.remove(&key);
+                if keys.len() <= 1 {
+                    *self = keys.iter().next().copied().map_or(Self::None, Self::One);
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::None | Self::Appended => true,
+            Self::One(_) => false,
+            Self::Many(keys) => keys.is_empty(),
+        }
+    }
+
+    pub(super) fn visit(&self, mut visit: impl FnMut(super::LiveBlockKey)) {
+        match self {
+            Self::None | Self::Appended => {},
+            Self::One(key) => visit(*key),
+            Self::Many(keys) => keys.iter().copied().for_each(visit),
+        }
     }
 
     /// NO PAGE REPLACED, SPELLED RATHER THAN DEFAULTED. A filer that cannot know -- a projection
     /// rebuilding an object's live set from scratch, a tombstone, a whole-object restate -- says so
     /// at its call site instead of leaving a reader to infer it from an absent argument.
     pub(super) fn none() -> Self {
-        Self(None)
+        Self::None
     }
 
-    /// The block key the supersede compares against: slab, offset and length, which is what an
-    /// entry's identity is once it no longer names an element.
-    fn block_key(&self) -> Option<super::LiveBlockKey> {
-        self.0.as_ref().map(super::live_block_key)
+    /// Physical keys contain slab, offset and length, matching the entry's identity.
+    fn contains(&self, key: super::LiveBlockKey) -> bool {
+        match self {
+            Self::None | Self::Appended => false,
+            Self::One(held) => *held == key,
+            Self::Many(held) => held.contains(&key),
+        }
     }
+}
+
+pub(super) fn sweep_packed_hash_tombstones(
+    shard: &mut ShardState,
+    routing_bucket: u32,
+    object_key: &str,
+    contains_field: impl Fn(&str) -> bool,
+) {
+    let kind = stored_model_kind("hash");
+    let swept: HashSet<_> = shard.bucket_index.bucket_map.get(&routing_bucket)
+        .into_iter()
+        .flat_map(|bucket| bucket.tombstone_elements.iter())
+        .filter(|row| row.object_key.as_ref() == object_key && row.model_id == kind
+            && contains_field(row.element_name.as_ref()))
+        .map(|row| row.block)
+        .collect();
+    if swept.is_empty() {
+        return;
+    }
+    if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
+        bucket.block_index.retain(
+            &mut shard.bucket_index.block_slab_live,
+            crate::engine::state::StaleCause::Swept,
+            |_, block| !(block.deleted()
+                && swept.contains(&crate::engine::state::tombstone_block_key(&block.address))),
+        );
+        classify_bucket_layout_in_place(&mut bucket);
+    }
+    shard.buckets_pending_flag_refresh.insert(routing_bucket);
 }
 
 /// [`upsert_bucket_index_block`], carrying one extra byte string onto the WAL outcome it stages.
@@ -4361,8 +5616,14 @@ pub(super) fn upsert_bucket_index_block_filed_at_bucket(
 pub(super) fn mark_bucket_index_object_deleted_filed(
     shard: &mut ShardState,
     object_key: &str,
+    identities: Option<&mut super::maintenance_log::DeletionIdentityBatch>,
 ) -> (bool, ObjectDeletionFiled) {
-    let marked = super::mark_bucket_index_object_deleted(shard, object_key);
+    let marked = match identities {
+        Some(batch) => super::mark_bucket_index_object_deleted_with_identity_batch(
+            shard, object_key, Some(batch),
+        ),
+        None => super::mark_bucket_index_object_deleted(shard, object_key),
+    };
     (marked, ObjectDeletionFiled(()))
 }
 
@@ -4481,7 +5742,7 @@ pub(super) fn drop_live_object_entries(shard: &mut ShardState, kind: &str, objec
         })
         .unwrap_or_default();
     // AND THE BUCKETS HOLDING ONLY A TOMBSTONE OF IT, which no ref can name. The old walk set
-    // `holds_a_page_of_the_object` from deleted pages as well as live ones, and filed the object's
+    // `holds_a_page_of_the_object` from deleted blocks as well as live ones, and filed the object's
     // id in that bucket's tombstone list for either -- so a bucket whose only block of the object
     // was already deleted still got the id. The rows are what state that now.
     let tombstoned: Vec<u32> = shard
@@ -4533,6 +5794,73 @@ pub(super) fn drop_live_object_entries(shard: &mut ShardState, kind: &str, objec
         let _ = shard
             .bucket_index
             .remove_object_from_block_lookup(model_id.as_str(), object_key);
+    }
+}
+
+/// Retire only the vacated data block; deletion markers and sibling blocks stay filed.
+pub(super) fn drop_vacated_live_block(
+    shard: &mut ShardState,
+    kind: &str,
+    object_key: &str,
+    address: &ElementEntry,
+) {
+    let target = super::live_block_key(address);
+    // THE BLOCK IS NAMED BY ITS HANDLE, NOT FOUND BY A WALK. A block's handle is derived from its
+    // object key and its address, and every block of an object is filed in the one bucket its key
+    // routes to, so the ref this retires is computed from the vacated address in O(log n). The walk
+    // below asked every ref of the object whether its block sat at that address, which made every
+    // removal from a collection cost a pair of lookups per element it held (the term that grew a
+    // removal from 1.7 ms at 10,000 members to 16.7 ms at 100,000). `retire_object_blocks` names
+    // its block the same way. The walk remains for the case where the computed ref is not the one
+    // filed (a block that moved buckets, or whose address differs in a field the handle hashes), so
+    // a miss costs what it always did and the answer is unchanged.
+    let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
+    let routing_bucket = block_routing_bucket(object_key, start_routing_bucket, end_routing_bucket);
+    let direct_handle = crate::engine::state::block_index_handle(
+        object_key,
+        &BlockIndex::new(stored_model_kind(kind), address.clone(), false, false),
+    );
+    let direct = crate::engine::state::BlockLookupRef {
+        routing_bucket,
+        block_ref_key: direct_handle,
+    };
+    let direct_is_filed = shard
+        .bucket_index
+        .bucket_map
+        .get(&routing_bucket)
+        .and_then(|bucket| bucket.block_index.get(&direct_handle))
+        .is_some_and(|block| !block.deleted() && super::live_block_key(&block.address) == target)
+        && shard
+            .bucket_index
+            .object_block_refs(kind, object_key)
+            .is_some_and(|refs| refs.as_slice().binary_search(&direct).is_ok());
+    let targets: Vec<_> = if direct_is_filed {
+        vec![direct]
+    } else {
+        #[cfg(test)]
+        VACATED_BLOCK_WALKS.with(|walks| walks.set(walks.get() + 1));
+        shard.bucket_index.object_block_refs(kind, object_key).into_iter()
+        .flat_map(|refs| refs.iter())
+        .filter(|block_ref| shard.bucket_index.bucket_map.get(&block_ref.routing_bucket)
+            .and_then(|bucket| bucket.block_index.get(&block_ref.block_ref_key))
+            .is_some_and(|block| !block.deleted() && super::live_block_key(&block.address) == target))
+        .cloned().collect()
+    };
+    for block_ref in targets {
+        let removed = if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&block_ref.routing_bucket) {
+            let removed = bucket.block_index.remove(&block_ref.block_ref_key,
+                &mut shard.bucket_index.block_slab_live, crate::engine::state::StaleCause::Removed);
+            if let Some(removed) = &removed {
+                bucket.set_dirty(true);
+                bucket.dirty_generation = bucket.dirty_generation.saturating_add(1);
+                classify_bucket_layout_after_block_removal(&mut bucket, removed);
+            }
+            removed.is_some()
+        } else { false };
+        if removed {
+            shard.bucket_index.remove_object_block_lookup_ref(kind, object_key, None, &block_ref);
+            shard.buckets_pending_flag_refresh.insert(block_ref.routing_bucket);
+        }
     }
 }
 
@@ -4683,7 +6011,7 @@ pub(super) fn insert_container_tombstone_entry(
     // being a deleted one, the filing above was removed deliberately and has to come back.
     debug_assert!(
         block.deleted(),
-        "a tombstone block is no longer `deleted`, so the object-lookup filing removed here is          needed again: a non-deleted block DOES belong in the lookup"
+        "a tombstone block is no longer `deleted`, so the object-lookup filing removed here is needed again: a non-deleted block DOES belong in the lookup"
     );
     shard.buckets_pending_flag_refresh.insert(routing_bucket);
 }
@@ -4968,7 +6296,7 @@ fn upsert_bucket_index_block_inner(
         // shape of mis-attribution that makes an index look like it is growing when a log is.
         crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::StagedOutcome, || {
             super::block_in_wal::stage_outcome(crate::wal::WalOutcomeItem {
-                kind: kind.to_string(),
+                kind: kind.into(),
                 object_key: object_key.to_string(),
                 // THE ELEMENT, NOT WHAT ITS ENTRY WAS FILED UNDER, and this is the one place
                 // where that distinction costs something if it is got wrong in the other
@@ -5028,7 +6356,11 @@ fn upsert_bucket_index_block_inner(
         element_name: None,
         log_backed: address.block_id().is_none(),
         address,
-        dirty,
+        // A BLOCK FILED INTO AN OBJECT THAT IS ALREADY MARKED DIRTY IS FILED DIRTY. The mark of a
+        // repeat write skips the walk over the object's blocks (see
+        // `mark_object_dirty_at_bucket_with_policy`), which holds only if no block of a marked
+        // object is clean; this is the door every single-block writer files through.
+        dirty: dirty || shard.dirty_objects.contains(object_key),
         deleted: false,
         // Where this upsert is about to file it, computed ten lines up.
         filed_routing_bucket: routing_bucket,
@@ -5057,7 +6389,6 @@ fn upsert_bucket_index_block_inner(
     // hash serving one element more than was written, and as a zset rescore leaving two live
     // entries for one member. `ReplacedBlock` is the caller's answer to which block that is, and it
     // is empty unless the write really is a rewrite that leaves its old block empty.
-    let vacated = replaces.block_key();
     let here = super::live_block_key(&entry.address);
     // FILTERED WHERE THE REFS LIVE, INSTEAD OF COPIED AND THEN FILTERED.
     //
@@ -5078,7 +6409,10 @@ fn upsert_bucket_index_block_inner(
     // then run after both loans end, exactly as before. Same defect and same remedy as the dirty
     // mark in #2239.
     let superseded: Option<Vec<crate::engine::state::BlockLookupRef>> = if names_a_block {
-        let mine = if lookup_enabled {
+        let mine = if matches!(replaces, ReplacedBlock::Appended) {
+            // The caller just appended this frame and no prior frame became vacant.
+            Some(Vec::new())
+        } else if lookup_enabled {
             shard
                 .bucket_index
                 .block_refs_for(entry.kind.as_str(), &entry.object_key, None)
@@ -5086,6 +6420,8 @@ fn upsert_bucket_index_block_inner(
                     block_refs
                         .iter()
                         .filter(|block_ref| {
+                            #[cfg(test)]
+                            note_set_write_scan(false);
                             shard
                                 .bucket_index
                                 .bucket_map
@@ -5095,7 +6431,7 @@ fn upsert_bucket_index_block_inner(
                                 })
                                 .is_some_and(|block| {
                                     let key = super::live_block_key(&block.address);
-                                    key == here || (!block.deleted() && Some(key) == vacated)
+                                    key == here || (!block.deleted() && replaces.contains(key))
                                 })
                         })
                         .cloned()
@@ -5145,7 +6481,7 @@ fn upsert_bucket_index_block_inner(
         );
         all
     };
-    if let Some(block_refs) = superseded {
+    if let Some(block_refs) = superseded.filter(|refs| !refs.is_empty()) {
         // WHICH BUCKETS THIS OBJECT STILL HAS A BLOCK IN, asked ONCE, from its own slot.
         //
         // What the loop below needs, per block it removes, is whether the object is still
@@ -5170,7 +6506,9 @@ fn upsert_bucket_index_block_inner(
             shard
                 .bucket_index
                 .block_refs_for(entry.kind.as_str(), &entry.object_key, None)
-                .map(|refs| refs.iter().map(|block_ref| block_ref.routing_bucket).collect())
+                .map(|refs| {
+                    affected_bucket_survivors::find(&block_refs, refs, |at| at.routing_bucket)
+                })
                 .unwrap_or_default()
         } else {
             // Without the lookup there is no slot to ask, so keep the old question rather than
@@ -5193,15 +6531,14 @@ fn upsert_bucket_index_block_inner(
                     &block_ref.block_ref_key,
                     &mut shard.bucket_index.block_slab_live,
                     crate::engine::state::StaleCause::Overwrite,
-                )
-                .is_some();
-            if removed {
+                );
+            if let Some(removed) = &removed {
                 // AND WHETHER ANY SURVIVOR STILL CARRIES IT IS A QUESTION ABOUT THIS OBJECT,
                 // answered from its slot above rather than by naming every block in the bucket.
                 if !buckets_still_holding.contains(&block_ref.routing_bucket) {
                     bucket.object_index.remove(&object_id);
                 }
-                classify_bucket_layout_in_place(&mut bucket);
+                classify_bucket_layout_after_block_removal(&mut bucket, removed);
             }
         }
     }
@@ -5326,12 +6663,20 @@ fn upsert_bucket_index_block_inner(
         // the whole defect; this is the same line, on the per-element door.
         bucket.deleted_object_index.remove(&object_id);
         // The handle the map assigns is what the lookup records, so the two cannot disagree.
+        let blocks_before_insert = bucket.block_index.len();
         block_ref_key = bucket.insert_block(
             &filed_object_key,
             block_index.clone(),
             &mut shard.bucket_index.block_slab_live,
         );
-        classify_bucket_layout_in_place(&mut bucket);
+        if matches!(replaces, ReplacedBlock::Appended)
+            && bucket.block_index.len() > blocks_before_insert
+        {
+            // This frame is fresh. Any deleted block swept above was already reconciled there.
+            classify_bucket_layout_preserving_tombstones(&mut bucket);
+        } else {
+            classify_bucket_layout_in_place(&mut bucket);
+        }
         touched_buckets.push(routing_bucket);
     }
     shard
@@ -5348,6 +6693,267 @@ fn upsert_bucket_index_block_inner(
     // lookup holds the handle, turns that second copy of the characters into a refcount bump.
     shard.dirty_objects.adopt_shared_key(&filed_object_key);
     shard.buckets_pending_flag_refresh.extend(touched_buckets);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test switch: file a series write by restating the whole live set, as every write that
+    /// replaced or trimmed a point did before [`file_series_blocks_after_write`]. The differential
+    /// test replays one sequence with this on and off and compares what was stored.
+    pub(super) static RESTATE_SERIES_BLOCKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// File what a series write did to the object's blocks: publish the blocks it wrote and retire
+/// the ones it left with no point.
+///
+/// `vacated` is every address a dropped, replaced or trimmed point held. A restating publish
+/// drops all of the object's blocks and files the live ones back -- the object's whole block
+/// count, per write, for a write that changed one. This asks the series which of the vacated
+/// blocks nobody maps to ([`addresses_no_point_names`]) and removes exactly those, by the handle
+/// their identity hashes to. A write that vacated nothing publishes only the new blocks, as a
+/// pure append always has.
+///
+/// WHAT IT FALLS BACK TO. A retired block that is not where its identity says it is filed leaves
+/// the index in a state this cannot narrow, so the whole live set is restated -- the old path, for
+/// the case the index and the series already disagree.
+#[derive(Default)]
+struct SeriesGenerationEdits {
+    first: Option<(u32, u64)>,
+    spill: BTreeMap<u32, u64>,
+}
+
+impl SeriesGenerationEdits {
+    fn record(&mut self, routing_bucket: u32, generation: u64) {
+        match self.first {
+            None => self.first = Some((routing_bucket, generation)),
+            Some((first_bucket, prior)) if first_bucket == routing_bucket => {
+                self.first = Some((first_bucket, prior.max(generation)));
+            }
+            Some(_) => {
+                self.spill.entry(routing_bucket)
+                    .and_modify(|prior| *prior = (*prior).max(generation))
+                    .or_insert(generation);
+            }
+        }
+    }
+
+    fn for_each(self, mut visit: impl FnMut(u32, u64)) {
+        let Self { mut first, spill } = self;
+        for (routing_bucket, generation) in spill {
+            if let Some((first_bucket, prior)) = first {
+                if first_bucket < routing_bucket {
+                    first = None;
+                    visit(first_bucket, prior);
+                }
+            }
+            visit(routing_bucket, generation);
+        }
+        if let Some((routing_bucket, generation)) = first {
+            visit(routing_bucket, generation);
+        }
+    }
+
+    fn finish(self, shard: &mut ShardState) {
+        self.for_each(|routing_bucket, prior| {
+            if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
+                bucket.dirty_generation = bucket.dirty_generation.max(prior).saturating_add(1);
+            }
+        });
+    }
+}
+
+enum FilingGeneration<'a> {
+    Immediate,
+    Series(&'a mut SeriesGenerationEdits),
+}
+
+impl FilingGeneration<'_> {
+    fn changed(&mut self, routing_bucket: u32, bucket: &mut BucketNode, advance: bool) {
+        match self {
+            Self::Immediate => {
+                if advance {
+                    bucket.dirty_generation = bucket.dirty_generation.saturating_add(1);
+                }
+            }
+            Self::Series(changed) => {
+                changed.record(routing_bucket, bucket.dirty_generation);
+            }
+        }
+    }
+
+    fn reload(&mut self, shard: &mut ShardState, shard_id: ShardId, routing_bucket: u32) {
+        let prior = match self {
+            Self::Immediate => None,
+            Self::Series(_) => shard.bucket_index.bucket_map.get(&routing_bucket)
+                .map(|bucket| bucket.dirty_generation),
+        };
+        if reload_released_bucket(shard, shard_id, routing_bucket) {
+            if let (Self::Series(changed), Some(prior)) = (self, prior) {
+                changed.record(routing_bucket, prior);
+            }
+        }
+    }
+}
+
+pub(super) fn file_series_blocks_after_write(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    kind: &str,
+    object_key: &str,
+    published: Vec<ElementEntry>,
+    vacated: Vec<ElementEntry>,
+    dirty: bool,
+) {
+    // The caller holds the canonical owner exclusively until this complete edit returns.
+    // Internal filing cannot publish/capture an intermediate generation. Empty edits allocate
+    // no entries; the first bucket stays inline, including repeated touches. Only a second
+    // distinct bucket uses spill storage; partial retirement and fallback share this collector.
+    let mut changed = SeriesGenerationEdits::default();
+    file_series_blocks_after_write_inner(
+        shard, shard_id, kind, object_key, published, vacated, dirty,
+        &mut FilingGeneration::Series(&mut changed),
+    );
+    changed.finish(shard);
+}
+
+fn file_series_blocks_after_write_inner(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    kind: &str,
+    object_key: &str,
+    published: Vec<ElementEntry>,
+    vacated: Vec<ElementEntry>,
+    dirty: bool,
+    generation: &mut FilingGeneration<'_>,
+) {
+    if vacated.is_empty() {
+        sync_bucket_index_object_blocks_with_generation(
+            shard, shard_id, kind, object_key, published, dirty, false, generation,
+        );
+        return;
+    }
+    #[cfg(test)]
+    let restate = RESTATE_SERIES_BLOCKS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let restate = false;
+    let retired = {
+        let series = shard.objects_of_kind(stored_model_kind(kind)).get(object_key);
+        match series {
+            Some(series) => super::addresses_no_point_names(series, vacated),
+            None => vacated,
+        }
+    };
+    // A removed point can leave its shared block live. That is a real membership edit
+    // even when no block needs filing/retirement; the restating path must not acquire
+    // an extra epoch merely for refiling that same block. Never mint an empty owner.
+    if published.is_empty() && retired.is_empty() {
+        let (start, end) = shard.routing_range();
+        let routing_bucket = block_routing_bucket(object_key, start, end);
+        if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
+            generation.changed(routing_bucket, &mut bucket, false);
+        }
+    }
+    if !restate {
+        sync_bucket_index_object_blocks_with_generation(
+            shard, shard_id, kind, object_key, published, dirty, false, generation,
+        );
+        if retire_object_blocks_with_generation(shard, shard_id, kind, object_key, &retired, dirty, generation) {
+            return;
+        }
+    }
+    let live_addresses = shard
+        .objects_of_kind(stored_model_kind(kind))
+        .get(object_key)
+        .map(|series| series.addresses().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    sync_bucket_index_object_blocks_with_generation(
+        shard, shard_id, kind, object_key, live_addresses, dirty, true, generation,
+    );
+}
+
+/// Remove the named blocks of one object from the bucket index, and from the object's block refs.
+///
+/// Returns false, having removed nothing it was not asked to, when a block is not filed where its
+/// identity says: the caller restates the live set then.
+pub(super) fn retire_object_blocks(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    kind: &str,
+    object_key: &str,
+    retired: &[ElementEntry],
+    dirty: bool,
+) -> bool {
+    retire_object_blocks_with_generation(
+        shard, shard_id, kind, object_key, retired, dirty, &mut FilingGeneration::Immediate,
+    )
+}
+
+fn retire_object_blocks_with_generation(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    kind: &str,
+    object_key: &str,
+    retired: &[ElementEntry],
+    dirty: bool,
+    generation: &mut FilingGeneration<'_>,
+) -> bool {
+    if retired.is_empty() {
+        return true;
+    }
+    let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
+    let routing_bucket = block_routing_bucket(object_key, start_routing_bucket, end_routing_bucket);
+    if !shard.bucket_index.released_buckets.is_empty() {
+        generation.reload(shard, shard_id, routing_bucket);
+    }
+    let entry_kind = stored_model_kind(kind);
+    let mut all_found = true;
+    for address in retired {
+        let handle = crate::engine::state::block_index_handle(
+            object_key,
+            &BlockIndex::new(entry_kind, address.clone(), false, false),
+        );
+        let removed = {
+            let CoreIndex {
+                bucket_map,
+                block_slab_live,
+                ..
+            } = &mut shard.bucket_index;
+            match bucket_map.get_mut(&routing_bucket) {
+                None => None,
+                Some(mut bucket) => {
+                    let removed = bucket.block_index.remove(
+                        &handle,
+                        block_slab_live,
+                        crate::engine::state::StaleCause::Overwrite,
+                    );
+                    if let Some(removed) = &removed {
+                        let next_flag = bucket.dirty() | dirty;
+                        bucket.set_dirty(next_flag);
+                        let next_flag = bucket.block_index.is_empty() && !shard.blockless_owners.contains_key(&routing_bucket);
+                        bucket.set_deleted(next_flag);
+                        generation.changed(routing_bucket, &mut bucket, dirty);
+                        classify_bucket_layout_after_block_removal(&mut bucket, removed);
+                    }
+                    removed
+                }
+            }
+        };
+        if removed.is_none() {
+            all_found = false;
+            continue;
+        }
+        shard.bucket_index.remove_object_block_lookup_ref(
+            kind,
+            object_key,
+            None,
+            &crate::engine::state::BlockLookupRef {
+                routing_bucket,
+                block_ref_key: handle,
+            },
+        );
+    }
+    shard.buckets_pending_flag_refresh.insert(routing_bucket);
+    all_found
 }
 
 pub(super) fn sync_bucket_index_object_blocks(
@@ -5386,6 +6992,22 @@ pub(super) fn sync_bucket_index_object_blocks_with_mode(
     addresses: Vec<ElementEntry>,
     dirty: bool,
     replace_existing: bool,
+) {
+    sync_bucket_index_object_blocks_with_generation(
+        shard, shard_id, kind, object_key, addresses, dirty, replace_existing,
+        &mut FilingGeneration::Immediate,
+    );
+}
+
+fn sync_bucket_index_object_blocks_with_generation(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    kind: &str,
+    object_key: &str,
+    addresses: Vec<ElementEntry>,
+    dirty: bool,
+    replace_existing: bool,
+    generation: &mut FilingGeneration<'_>,
 ) {
     // THE FEATURE NUMERIC VIEW DIES HERE, AND IT IS HERE BECAUSE THIS IS THE CHOKE POINT.
     //
@@ -5433,7 +7055,7 @@ pub(super) fn sync_bucket_index_object_blocks_with_mode(
             block_routing_bucket(object_key, start_routing_bucket, end_routing_bucket)
         })];
         for routing_bucket in landing {
-            reload_released_bucket(shard, shard_id, routing_bucket);
+            generation.reload(shard, shard_id, routing_bucket);
         }
     }
     // TWO QUESTIONS WERE BEING ANSWERED BY ONE FLAG, AND ONLY ONE OF THEM SURVIVES.
@@ -5512,9 +7134,19 @@ pub(super) fn sync_bucket_index_object_blocks_with_mode(
             continue;
         };
         // NAMED BEFORE THE MUTATION, for the reason at `state::block_identities_in`.
+        //
+        // THIS BUCKET'S BLOCKS ARE ALL IT NAMES. The projection below reads `(routing_bucket,
+        // handle)` for the blocks of ONE bucket, and an inversion restricted to that bucket holds
+        // exactly those positions, so the names are the same. Built over the whole shard it grew
+        // two hash maps to the shard's block count on every restating write and dropped them: at
+        // 2,000 context nodes one event write allocated about 606 KB for it.
         let names = crate::engine::state::block_identities_in(
             &bucket,
-            &crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup),
+            &crate::engine::state::BlockKeysByPosition::from_parts_for_bucket(
+                &shard.bucket_index.objects,
+                &shard.bucket_index.object_block_lookup,
+                routing_bucket,
+            ),
         );
         let before = bucket.block_index.len();
         bucket.block_index.retain(
@@ -5542,11 +7174,9 @@ pub(super) fn sync_bucket_index_object_blocks_with_mode(
             touched_buckets.insert(routing_bucket);
             let next_flag = bucket.dirty() | dirty;
             bucket.set_dirty(next_flag);
-            let next_flag = bucket.block_index.is_empty();
+            let next_flag = bucket.block_index.is_empty() && !shard.blockless_owners.contains_key(&routing_bucket);
             bucket.set_deleted(next_flag);
-            if dirty {
-                bucket.dirty_generation = bucket.dirty_generation.saturating_add(1);
-            }
+            generation.changed(routing_bucket, &mut bucket, dirty);
             let next_flag = !bucket.block_index.is_empty();
             bucket.set_in_memory(next_flag);
             // THE REPAIR AT THE REMOVAL SITE. A delta over the id this call superseded stood
@@ -5615,7 +7245,9 @@ pub(super) fn sync_bucket_index_object_blocks_with_mode(
             element_name: None,
             log_backed: address.block_id().is_none(),
             address,
-            dirty,
+            // Filed dirty into an object that is already marked dirty, as `upsert_bucket_index_block_inner`
+            // does: a repeat mark skips the walk over the object's blocks.
+            dirty: dirty || shard.dirty_objects.contains(object_key),
             deleted: false,
             // Where this publish is about to file it, computed five lines up.
             filed_routing_bucket: routing_bucket,
@@ -5633,9 +7265,10 @@ pub(super) fn sync_bucket_index_object_blocks_with_mode(
         let next_flag = bucket.dirty() | dirty;
         bucket.set_dirty(next_flag);
         bucket.set_deleted(false);
-        if dirty || touched_buckets.insert(routing_bucket) {
-            bucket.dirty_generation = bucket.dirty_generation.saturating_add(1);
-        }
+        let advance = dirty || touched_buckets.insert(routing_bucket);
+        // The edit collector observes every filed address, independently of the
+        // legacy cleanup set's short-circuit and the external caller's epoch rule.
+        generation.changed(routing_bucket, &mut bucket, advance);
         bucket.set_meta_loaded(true);
         bucket.set_loading(false);
         bucket.set_in_memory(true);
@@ -5774,14 +7407,36 @@ pub(super) fn bucket_layout_name(layout: BucketLayoutState) -> &'static str {
 /// inserts, superseding overwrites, expiries and deletes. Reconstruct paths, which build
 /// `bucket_map` from block entries where nothing maintained the set, keep the full rebuild.
 pub(super) fn classify_bucket_layout_in_place(bucket: &mut BucketNode) {
-    // THE TOMBSTONE ROWS ARE PUT BACK IN STEP HERE, which is the lighter of the two passes every
-    // bucket mutation funnels through. A row whose block carries no deleted entry any more
-    // describes a tombstone that is gone, and deriving that from the blocks is what keeps the rows
-    // from being a second statement of the entries that can drift from them. Early-returns on an
-    // empty row list, so a bucket that has never had a removal pays one `is_empty`.
+    // Reconcile when a mutation can orphan a marker. Live-only additions/removals use the
+    // narrower layout update below: they cannot invalidate an already-reconciled deleted row.
     bucket.reconcile_tombstone_elements();
+    #[cfg(test)]
+    TOMBSTONE_LAYOUT_PASSES.with(|count| count.set(count.get() + 1));
+    classify_bucket_layout_preserving_tombstones(bucket);
+}
+
+// Only for mutations that leave every existing tombstone's deleted block present.
+fn classify_bucket_layout_preserving_tombstones(bucket: &mut BucketNode) {
     bucket.layout = classify_bucket_layout(bucket.object_index.object_count(), bucket.block_index.len());
 }
+
+pub(super) fn classify_bucket_layout_after_block_removal(bucket: &mut BucketNode, removed: &BlockIndex) {
+    if removed.deleted() {
+        classify_bucket_layout_in_place(bucket);
+    } else {
+        // Removing a live block cannot orphan a row that names a deleted block.
+        classify_bucket_layout_preserving_tombstones(bucket);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TOMBSTONE_LAYOUT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "live_block_layout_tests.rs"]
+mod live_block_layout_tests;
 
 /// Blocks visited by `update_bucket_layout`, attributed to the CALL SITE that asked for it.
 ///
@@ -6110,9 +7765,10 @@ fn reconcile_object_index_with_live_blocks(bucket: &mut BucketNode, live: &BTree
         return;
     }
 
-    let held: Vec<u64> = bucket.object_index.iter().copied().collect();
+    let mut held: Vec<u64> = bucket.object_index.iter().copied().collect();
+    held.sort_unstable();
     for id in live {
-        if !held.contains(id) {
+        if held.binary_search(id).is_err() {
             object_index_divergence::note_block_named_an_object_the_list_lacked(*id);
             bucket.object_index.insert(*id);
         }
@@ -6229,6 +7885,8 @@ pub(super) fn note_bucket_flags_stale(shard: &mut ShardState, routing_bucket: u3
 /// not being a bare `bool` beside another bare `bool`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum BucketTtlRollup {
+    /// The minimum remaining TTL across verified live positions in a bucket without tombstones.
+    KnownMinimum(Option<u64>),
     /// Recompute the minimum from the shard's expiry map. One map lookup per block in the bucket.
     Recompute,
     /// Leave the field exactly as it stands, accepting that it may be out of date.
@@ -6262,6 +7920,7 @@ fn refresh_one_bucket_runtime_flags(
     // `set_shard_id` is called -- so the rebuild always runs where it matters.
     shard_id: Option<ShardId>,
     bucket: &mut BucketNode,
+    has_live_blockless_owner: bool,
     now: u64,
     // KEPT IN THE SIGNATURE DELIBERATELY, AND NO LONGER READ HERE. The dirty rollup below is
     // `any(block.dirty)` now. The parameter stays because removing it would touch every caller for
@@ -6302,13 +7961,13 @@ fn refresh_one_bucket_runtime_flags(
     // any store without an expiry. `inspect` charges what the fold stepped over, which is the only
     // honest figure given the short-circuit the comment above describes.
     let mut fold_visits = 0u64;
-    let every_block_deleted = !bucket.block_index.is_empty()
-        && bucket
-            .block_index
-            .values()
-            .inspect(|_| fold_visits += 1)
-            .all(|block| block.deleted());
-    bucket.set_deleted(every_block_deleted);
+    let deleted = !has_live_blockless_owner
+        && if bucket.block_index.is_empty() {
+            bucket.deleted()
+        } else {
+            bucket.block_index.values().inspect(|_| fold_visits += 1).all(|block| block.deleted())
+        };
+    bucket.set_deleted(deleted);
     // ASKED OF THE INDEX, NOT FOLDED OVER THE BLOCKS. The dirty-object index already records which
     // routing bucket each dirty object belongs to -- it is recorded there at mark time, beside the
     // bucket that was just computed for the key -- so this is one ordered-map lookup where it was
@@ -6354,6 +8013,9 @@ fn refresh_one_bucket_runtime_flags(
          rebuild would have had to invent its own source"
     );
     match ttl_rollup {
+        BucketTtlRollup::KnownMinimum(minimum) => {
+            bucket.ttl_ms = BucketTtl::from_ms(minimum);
+        }
         BucketTtlRollup::LeaveStale => {}
         BucketTtlRollup::Recompute => {
             // When nothing in the shard has an expiry the whole pass is dead work -- the minimum
@@ -6456,42 +8118,74 @@ fn refresh_all_bucket_runtime_flags(
     // method that would borrow the whole index. Built ONCE above a whole-shard pass, which is the
     // order that pass already pays; built per bucket it would be that order per bucket.
     //
-    // AND ONLY WHEN THE SWEEP IS GOING TO REBUILD. A sweep that is not rebuilding the object list
-    // has no use for the identities and must not pay for them: this is the write path's traversal
-    // as well as the maintenance one.
     let index = &mut shard.bucket_index;
-    // BUILT WHENEVER A CONSUMER NEEDS IT, WHICH IS NOT THE SAME QUESTION AS WHETHER THE OBJECT
-    // INDEX IS BEING REBUILT. The TTL rollup selects blocks by the object held BESIDE them, so a
-    // `Recompute` needs the inversion even on the reconstruct path, which skips the rescan.
-    let keys = if rebuild_object_index || matches!(ttl_rollup, BucketTtlRollup::Recompute) {
-        Some(crate::engine::state::BlockKeysByPosition::from_parts(&index.objects, &index.object_block_lookup))
-    } else {
-        None
-    };
-    // THE EXPIRY TABLE AS A FIELD, TAKEN BEFORE THE LOOP. `expires_at_ms()` borrows the whole
-    // shard, which cannot coexist with the mutable walk of `index.bucket_map` below;
-    // `u64_ledgers` is a different field from `bucket_index`, so reaching it directly keeps the
-    // two borrows disjoint.
-    // `BTreeMap::new()` IS CONST, so the empty table a domain-less shard borrows needs no
-    // `OnceLock` and no allocation -- and a function-local static keeps it from inviting an
-    // unrelated third borrower.
-    static EMPTY_EXPIRY: std::collections::BTreeMap<crate::engine::state::ModelKey, u64> =
-        std::collections::BTreeMap::new();
+    static EMPTY_EXPIRY: BTreeMap<crate::engine::state::ModelKey, u64> = BTreeMap::new();
     let expiry = crate::engine::state::u64s_ref(
         &shard.side_tables,
         crate::engine::state::SideTable::Expiry,
     )
     .unwrap_or(&EMPTY_EXPIRY);
-    for bucket in index.bucket_map.values_mut() {
+    let keys = if rebuild_object_index {
+        Some(crate::engine::state::BlockKeysByPosition::from_parts_by_position(
+            &index.objects,
+            &index.object_block_lookup,
+        ))
+    } else if matches!(ttl_rollup, BucketTtlRollup::Recompute) && !expiry.is_empty() {
+        Some(crate::engine::state::BlockKeysByPosition::from_parts_for_keys_by_position(
+            &index.objects,
+            &index.object_block_lookup,
+            expiry.keys().map(|key| &**key),
+        ))
+    } else {
+        None
+    };
+    // In the TTL-only sweep, visit just the filed positions of expiring keys. Deleted blocks
+    // are named by tombstone rows, so buckets carrying such rows keep the per-block rollup.
+    let live_expiry_minima = keys.as_ref().filter(|_| !rebuild_object_index).map(|keys| {
+        let mut minima = BTreeMap::<u32, u64>::new();
+        let mut checked = 0;
+        for (routing_bucket, handle, key) in keys.filed_positions() {
+            let Some(bucket) = index.bucket_map.get(&routing_bucket) else {
+                continue;
+            };
+            if bucket.routing_bucket != routing_bucket || !bucket.tombstone_elements.is_empty() {
+                continue;
+            }
+            checked += 1;
+            if bucket.block_index.get(&handle).is_some_and(|block| !block.deleted()) {
+                if let Some(&expires_at) = expiry.get(key) {
+                    minima.entry(routing_bucket)
+                        .and_modify(|minimum| *minimum = (*minimum).min(expires_at))
+                        .or_insert(expires_at);
+                }
+            }
+        }
+        note_site(&bucket_visit_sites::REFRESH_FLAGS, checked);
+        minima
+    });
+    for (&routing_bucket, bucket) in index.bucket_map.iter_mut() {
+        let bucket_rollup = if let Some(minima) = &live_expiry_minima {
+            if routing_bucket == bucket.routing_bucket && bucket.tombstone_elements.is_empty() {
+                BucketTtlRollup::KnownMinimum(
+                    minima.get(&routing_bucket).map(|expiry| expiry.saturating_sub(now)),
+                )
+            } else {
+                ttl_rollup
+            }
+        } else {
+            ttl_rollup
+        };
+        let has_live_blockless_owner = shard.blockless_owners.contains_key(&bucket.routing_bucket);
         refresh_one_bucket_runtime_flags(
             shard_id,
             bucket,
+            has_live_blockless_owner,
             now,
             &shard.dirty_objects,
             expiry,
             keys.as_ref(),
             rebuild_object_index,
-            ttl_rollup,
+            bucket_rollup,
         );
     }
     // The sweep covered everything, so nothing is left outstanding.
@@ -6558,6 +8252,7 @@ pub(super) fn refresh_pending_bucket_runtime_flags(shard: &mut ShardState) {
         refresh_one_bucket_runtime_flags(
             shard_id,
             &mut bucket,
+            shard.blockless_owners.contains_key(&routing_bucket),
             now,
             &shard.dirty_objects,
             expiry,
@@ -6591,6 +8286,13 @@ pub(super) fn object_still_has_hot_block(shard: &ShardState, object_key: &str) -
 pub(super) fn clear_published_object_dirty_state(shard: &mut ShardState, object_key: &str) {
     if object_still_has_hot_block(shard, object_key) {
         return;
+    }
+    if shard.strings().contains_key(object_key) {
+        let (start, end) = shard.routing_range();
+        let bucket = block_routing_bucket(object_key, start, end);
+        if let Some(shard_id) = shard.shard_id() {
+            reload_released_bucket(shard, shard_id, bucket);
+        }
     }
     // Clearing a dirty bit needs no shard; re-deriving the object index does. Resolved here so the
     // loop below can rebuild when the state is stamped and reclassify when it is not.
@@ -6666,7 +8368,10 @@ pub(super) fn clear_published_object_dirty_state(shard: &mut ShardState, object_
                 // `any(block.dirty)` alone; the keys were just dropped from the dirty set and
                 // this object's blocks were just cleared, so the two halves agree by construction.
                 .any(|block| block.dirty());
-            bucket.set_dirty(any_block_dirty);
+            // A BUCKET THAT STILL HOLDS A DIRTY OBJECT STAYS DIRTY, WHATEVER ITS BLOCKS SAY. A repeat
+            // mark of an already-marked object does not walk that object's blocks, so the dirty index
+            // is what keeps its bucket dirty; this assignment used to read the blocks alone.
+            bucket.set_dirty(any_block_dirty || shard.dirty_objects.has_bucket(routing_bucket));
             match shard_id {
                 Some(shard_id) => update_bucket_layout(shard_id, &mut bucket, &keys),
                 None => classify_bucket_layout_in_place(&mut bucket),
@@ -6675,24 +8380,65 @@ pub(super) fn clear_published_object_dirty_state(shard: &mut ShardState, object_
     }
 }
 
+#[cfg(test)]
+thread_local! { static FIRST_INDEX_REBUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(super) fn first_index_rebuilds_for_test() -> u64 {
+    FIRST_INDEX_REBUILDS.with(std::cell::Cell::get)
+}
+
 pub(super) fn rebuild_bucket_first_index(
     shard_id: ShardId,
     shard: &mut ShardState,
     start_routing_bucket: u32,
     end_routing_bucket: u32,
 ) {
-    // Preserve tombstone (deleted) object ids across the rebuild. A delete removes the object
-    // from the model maps (strings/hashes/...), so collect_model_live_block_entries no longer
-    // sees it, but the object manager must keep reporting it as a tombstone until GC reclaims
-    // the slot. The deserialize + reconcile load path keeps deleted_object_index; a
-    // promote/rebuild reconstruct (flush or the WAL-replay tail) would otherwise silently drop
-    // it, undercounting objects after a reconstruct-based reload.
-    let prior_deleted_object_index: BTreeMap<u32, DeletedObjectIndex> = shard
+    rebuild_bucket_first_index_with_layout::<true>(
+        shard_id, shard, start_routing_bucket, end_routing_bucket,
+        update_bucket_layout_with_live_objects,
+    );
+}
+
+fn rebuild_bucket_first_index_with_layout<const BATCHED: bool>(
+    shard_id: ShardId,
+    shard: &mut ShardState,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    finalize: impl FnMut(&mut BucketNode, &BTreeSet<u64>),
+) {
+    rebuild_bucket_first_index_from_prepared::<BATCHED>(
+        shard_id, shard, start_routing_bucket, end_routing_bucket, finalize, None,
+    );
+}
+
+fn rebuild_bucket_first_index_from_prepared<const BATCHED: bool>(
+    shard_id: ShardId,
+    shard: &mut ShardState,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    mut finalize: impl FnMut(&mut BucketNode, &BTreeSet<u64>),
+    prepared: Option<PreparedRebuildPages>,
+) {
+    let (prepared_entries, known_clean) = match prepared {
+        Some(prepared) => (Some(prepared.entries), prepared.known_clean),
+        None => (None, HashSet::new()),
+    };
+    #[cfg(test)]
+    FIRST_INDEX_REBUILDS.with(|count| count.set(count.get().saturating_add(1)));
+    // Model-derived blocks cannot reconstruct pending owner receipts or whole-object
+    // deletions. Carry only those fields in the existing owner capture pass, never
+    // old BlockIndex entries or their addresses. Rebuild is not durable completion.
+    let prior_owners: BTreeMap<u32, (bool, bool, u64, u64, u64, DeletedObjectIndex)> = shard
         .bucket_index
         .bucket_map
         .iter()
-        .filter(|(_, bucket)| !bucket.deleted_object_index.is_empty())
-        .map(|(routing_bucket, bucket)| (*routing_bucket, bucket.deleted_object_index.clone()))
+        .map(|(routing_bucket, bucket)| (*routing_bucket, (
+            bucket.dirty() || shard.dirty_objects.has_bucket(*routing_bucket),
+            bucket.deleted(), bucket.dirty_generation,
+            bucket.first_dirty_wal_sequence, bucket.first_dirty_index_log_sequence,
+            bucket.deleted_object_index.clone(),
+        )))
         .collect();
     // AND THE TOMBSTONE ENTRIES, FOR THE SAME REASON ONE STEP DOWN.
     //
@@ -6716,24 +8462,7 @@ pub(super) fn rebuild_bucket_first_index(
     // bucket all-tombstone and made ownership validation refuse the round.
     // AND THE ELEMENT ROW BESIDE EACH, for the reason stated on the other rebuild: an entry that
     // survives without its row is a tombstone nothing can identify.
-    let prior_tombstone_entries: Vec<(u32, BlockIndex, Option<TombstoneElement>)> = shard
-        .bucket_index
-        .bucket_map
-        .iter()
-        .flat_map(|(routing_bucket, bucket)| {
-            bucket
-                .block_index
-                .values()
-                .filter(|block| block.deleted())
-                .map(move |block| {
-                    (
-                        *routing_bucket,
-                        block.clone(),
-                        bucket.tombstone_element_at(&block.address).cloned(),
-                    )
-                })
-        })
-        .collect();
+    let prior_tombstone_entries = collect_rebuild_tombstones::<BATCHED>(shard);
     // THE LIVE OBJECT IDS THIS RECONSTRUCT FILES, ACCUMULATED PER BUCKET AS IT GOES.
     //
     // A reconstruct has no lookup to invert -- it builds one at the END, out of what it filed --
@@ -6750,7 +8479,7 @@ pub(super) fn rebuild_bucket_first_index(
     // `rebuild_bucket_block_ownership`. The index starts empty here, so the filing below is the
     // whole of what the lookup should hold.
     let mut filed_blocks: Vec<(u32, u64, Arc<str>, BlockIndex)> = Vec::new();
-    for entry in collect_model_live_block_entries(shard) {
+    for entry in prepared_entries.unwrap_or_else(|| collect_model_live_block_entries(shard)) {
         let routing_bucket =
             block_routing_bucket(&entry.object_key, start_routing_bucket, end_routing_bucket);
         let object_id = expected_live_block_object_id(shard_id, &entry);
@@ -6769,8 +8498,10 @@ pub(super) fn rebuild_bucket_first_index(
                 flags: BucketFlags::default().with(BucketFlags::META_LOADED, true).with(BucketFlags::IN_MEMORY, true),
                 ..BucketNode::default()
             });
-        let block_dirty = shard.dirty_objects.contains(entry.object_key.as_ref()) || entry.dirty;
-        let next_flag = bucket.dirty() | block_dirty;
+        let owner_dirty = shard.dirty_objects.contains(entry.object_key.as_ref());
+        let was_clean = known_clean.contains(&(entry.kind, Arc::clone(&entry.object_key), entry.address.clone()));
+        let block_dirty = entry.dirty || (owner_dirty && !was_clean);
+        let next_flag = bucket.dirty() | block_dirty | owner_dirty;
         bucket.set_dirty(next_flag);
         if block_dirty {
             bucket.dirty_generation = bucket.dirty_generation.saturating_add(1);
@@ -6791,35 +8522,26 @@ pub(super) fn rebuild_bucket_first_index(
         if let Some(placed) = bucket.block_index.get(&handle) {
             filed_blocks.push((routing_bucket, handle, object_key, placed.clone()));
         }
-        update_bucket_layout_with_live_objects(
+        if !BATCHED { finalize(
             &mut bucket,
             live_object_ids_by_bucket
                 .get(&routing_bucket)
                 .unwrap_or(&no_live_objects),
-        );
+        ); }
     }
-    // Re-attach the tombstone ids captured above. Keep them in object_index too so the object
-    // manager's object_count matches the deserialize/reconcile load path (which never dropped
-    // them); a live block entry re-adding the same id is a no-op (BTreeSet).
-    for (routing_bucket, deleted) in prior_deleted_object_index {
-        let mut bucket = bucket_index
-            .bucket_map
-            .entry(routing_bucket)
-            .or_insert_with(|| BucketNode {
-                routing_bucket,
-                flags: BucketFlags::default().with(BucketFlags::META_LOADED, true),
-                ..BucketNode::default()
-            });
-        for object_id in &deleted {
-            bucket.object_index.insert(*object_id);
+    // Finalize live buckets before restoring deleted-object ids, preserving the original phase
+    // ordering without reconciling each growing block prefix.
+    if BATCHED {
+        for (routing_bucket, mut bucket) in bucket_index.bucket_map.iter_mut() {
+            finalize(&mut bucket, live_object_ids_by_bucket.get(routing_bucket).unwrap_or(&no_live_objects));
         }
-        bucket.deleted_object_index.extend(deleted);
     }
     // Re-attach the tombstone ENTRIES captured above, skipping any whose element the rebuild has just
     // filed as LIVE. A re-add clears its tombstone through the upsert's retain, and a rebuild has to
     // reach the same state or it would restate a removal the store has already undone -- the mirror
     // image of the defect this exists to prevent, and the direction nothing else here would catch.
     let mut refiled = 0usize;
+    let mut rebuilt_rows = BTreeMap::<u32, Vec<TombstoneElement>>::new();
     for (routing_bucket, tombstone, element) in prior_tombstone_entries {
         let Some(element) = element else {
             // A TOMBSTONE NAMING NO ELEMENT CANNOT BE REFILED, and this is where that becomes
@@ -6867,12 +8589,19 @@ pub(super) fn rebuild_bucket_first_index(
             tombstone,
             &mut bucket_index.block_slab_live,
         );
-        bucket.record_tombstone_element(
-            &element.object_key,
-            model_id,
-            &element.element_name,
-            &address,
-        );
+        if BATCHED {
+            let mut element = element;
+            element.model_id = model_id;
+            element.block = crate::engine::state::tombstone_block_key(&address);
+            rebuilt_rows.entry(routing_bucket).or_default().push(element);
+        } else {
+            bucket.record_tombstone_element(
+                &element.object_key,
+                model_id,
+                &element.element_name,
+                &address,
+            );
+        }
         refiled += 1;
         // THE SHARD COMES FROM THE CALLER. `rebuild_bucket_first_index` takes `shard_id`, and this
         // is a RECONSTRUCT path -- `object_index` is being rebuilt from block entries, where no
@@ -6881,12 +8610,19 @@ pub(super) fn rebuild_bucket_first_index(
         // A TOMBSTONE CONTRIBUTES NOTHING LIVE, so the set is the one accumulated above for this
         // bucket -- and for a bucket that holds only refiled tombstones it is empty, which is the
         // clear arm of the reconcile firing exactly where it used to.
-        update_bucket_layout_with_live_objects(
+        if !BATCHED { finalize(
             &mut bucket,
             live_object_ids_by_bucket
                 .get(&routing_bucket)
                 .unwrap_or(&no_live_objects),
-        );
+        ); }
+    }
+    if BATCHED {
+        for (routing_bucket, rows) in rebuilt_rows {
+            let mut bucket = bucket_index.bucket_map.get_mut(&routing_bucket).expect("refiled bucket exists");
+            bucket.rebuild_tombstone_elements(rows);
+            finalize(&mut bucket, live_object_ids_by_bucket.get(&routing_bucket).unwrap_or(&no_live_objects));
+        }
     }
     note_tombstones_refiled(refiled);
     // FILED FROM WHAT THIS RECONSTRUCT PLACED, where a whole-shard rebuild used to re-derive it.
@@ -6895,8 +8631,32 @@ pub(super) fn rebuild_bucket_first_index(
     // in the order they already had: a tombstone is never in this structure --
     // `insert_object_block_lookup` returns early on a deleted block -- so nothing the second loop
     // files could belong here anyway.
-    for (routing_bucket, handle, object_key, block) in &filed_blocks {
-        bucket_index.insert_object_block_lookup(*routing_bucket, *handle, object_key, block);
+    file_rebuilt_block_refs(&mut bucket_index, &mut filed_blocks);
+    for (routing_bucket, (dirty, deleted, generation, wal_claim, index_claim, deleted_ids)) in prior_owners {
+        let live_ids = live_object_ids_by_bucket.get(&routing_bucket);
+        let deleted_ids: DeletedObjectIndex = deleted_ids.into_iter()
+            .filter(|id| !live_ids.is_some_and(|live| live.contains(id))).collect();
+        let pending = dirty || deleted || wal_claim != 0 || index_claim != 0 || !deleted_ids.is_empty();
+        if !pending && !bucket_index.bucket_map.contains_key(&routing_bucket) {
+            continue;
+        }
+        let mut bucket = bucket_index.bucket_map.entry(routing_bucket).or_insert_with(|| BucketNode {
+            routing_bucket,
+            flags: BucketFlags::default().with(BucketFlags::META_LOADED, true),
+            ..BucketNode::default()
+        });
+        bucket.dirty_generation = bucket.dirty_generation.max(generation);
+        bucket.first_dirty_wal_sequence = wal_claim;
+        bucket.first_dirty_index_log_sequence = index_claim;
+        let remains_dirty = bucket.dirty() || dirty;
+        bucket.set_dirty(remains_dirty);
+        bucket.object_index.extend(deleted_ids.iter().copied());
+        bucket.deleted_object_index.extend(deleted_ids);
+        if bucket.block_index.is_empty() {
+            bucket.set_deleted(deleted && !shard.blockless_owners.contains_key(&routing_bucket));
+        } else if shard.blockless_owners.contains_key(&routing_bucket) {
+            bucket.set_deleted(false);
+        }
     }
     // The same removal as in `rebuild_bucket_block_ownership`, and the verification that stood in
     // its place is spent with its scaffold: it read the blocks' own copies of the identity, which
@@ -6912,6 +8672,10 @@ pub(super) fn rebuild_bucket_first_index(
     // confirm it is the walk being removed.
     shard.bucket_index.block_slab_live.mark_ready();
 }
+
+#[cfg(test)]
+#[path = "tests/bucket_rebuild_finalize.rs"]
+mod bucket_rebuild_finalize_tests;
 
 /// Merge a block-derived timestamped-series view against the pre-existing (deserialized /
 /// in-memory) model map, which is AUTHORITATIVE for membership. reconcile re-reads packed
@@ -7921,6 +9685,15 @@ pub(super) fn validate_bucket_ownership_index(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static OWNERSHIP_INDEX_BLOCK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "ownership_validation_lookup_tests.rs"]
+mod ownership_validation_lookup_tests;
+
 /// The same validation against live-block entries the caller ALREADY has.
 ///
 /// `collect_live_block_entries` materializes every live block in the shard, and callers that need
@@ -7934,6 +9707,31 @@ pub(super) fn validate_bucket_ownership_index_from_entries(
     end_routing_bucket: u32,
 ) -> StorageBlockOwnershipValidation {
     let mut validation = StorageBlockOwnershipValidation::default();
+    let expected_buckets = entries
+        .iter()
+        .map(|entry| block_routing_bucket(&entry.object_key, start_routing_bucket, end_routing_bucket))
+        .collect::<BTreeSet<_>>();
+    // Index each relevant bucket once rather than scanning its blocks for every entry.
+    // Keep exactly the fields checked below; generation and deletion were not presence filters.
+    let mut indexed_blocks = Vec::new();
+    for routing_bucket in expected_buckets {
+        if let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) {
+            indexed_blocks.extend(bucket.block_index.values().map(|block| {
+                #[cfg(test)]
+                OWNERSHIP_INDEX_BLOCK_VISITS.with(|visits| visits.set(visits.get() + 1));
+                (
+                    routing_bucket,
+                    block.model_id(),
+                    block.address.block_slab_id(),
+                    block.address.offset(),
+                    block.address.length(),
+                    block.address.block_id(),
+                )
+            }));
+        }
+    }
+    indexed_blocks.sort_unstable();
+    indexed_blocks.dedup();
     for entry in entries {
         let expected_object_id = expected_live_block_object_id(shard_id, entry);
         let expected_routing_bucket =
@@ -7964,13 +9762,16 @@ pub(super) fn validate_bucket_ownership_index_from_entries(
             .get(&expected_routing_bucket)
             .is_some_and(|bucket| {
                 bucket.object_index.contains(&expected_object_id)
-                    && bucket.block_index.values().any(|block| {
-                        block.address.block_slab_id() == entry.address.block_slab_id()
-                            && block.address.offset() == entry.address.offset()
-                            && block.address.length() == entry.address.length()
-                            && block.address.block_id() == expected_block_id
-                            && block.model_id() == entry.kind
-                    })
+                    && indexed_blocks
+                        .binary_search(&(
+                            expected_routing_bucket,
+                            entry.kind,
+                            entry.address.block_slab_id(),
+                            entry.address.offset(),
+                            entry.address.length(),
+                            expected_block_id,
+                        ))
+                        .is_ok()
             });
         if !bucket_block_present {
             validation.missing_owner_block_refs =
@@ -8706,30 +10507,32 @@ mod release_refusal_guards {
         assert!(released_model_kind_is_addressable("context_node"));
     }
 
-    /// TERM: the resident set must EQUAL what the model maps derive. Here the map holds the same
-    /// block at a different length, so a reload would rebuild a different address than the one
-    /// released -- the disagreement this term exists to refuse across.
+    /// The resident set is compared with what the model maps derive at VERIFY time, not per
+    /// release. Here the map holds the same block at a different length: the verify function says
+    /// so, and a release does not walk the store to find out -- the release path never derives.
     #[test]
-    fn a_model_map_disagreement_is_refused_and_the_refusal_names_the_map_term() {
+    fn a_model_map_disagreement_is_found_by_verify_and_the_release_does_not_walk() {
         let (mut shard, key) = releasable_shard(7, "disagreement-key");
+        assert!(
+            super::verify_release_matches_model_maps(&shard, &[7]),
+            "the fixture must agree with the maps before the disagreement is planted",
+        );
         shard.set_string_address(std::sync::Arc::from(key.as_str()), &address(7, 4_096));
+        assert!(
+            !super::verify_release_matches_model_maps(&shard, &[7]),
+            "verify did not see a block whose map entry has a different length",
+        );
 
+        super::reset_bucket_release_model_derivations();
+        let before = super::bucket_release_model_derivations();
         let outcome = release_bucket_blocks(&mut shard, &[7]);
 
-        assert!(
-            outcome.released_buckets.is_empty(),
-            "released across a model-map disagreement: {outcome:?}",
-        );
-        assert_eq!(outcome.released_blocks, 0, "{outcome:?}");
-        assert_eq!(outcome.refused_buckets, 1, "{outcome:?}");
         assert_eq!(
-            outcome.refusals,
-            BucketReleaseRefusals {
-                model_map_disagreement: 1,
-                ..BucketReleaseRefusals::default()
-            },
-            "the refusal was not attributed to the model-map term",
+            super::bucket_release_model_derivations(),
+            before,
+            "the release walked the model maps; the walk belongs to verify: {outcome:?}",
         );
+        assert_eq!(outcome.refusals.model_map_disagreement, 0, "{outcome:?}");
     }
 
     /// All four in ONE batch beside a releasable bucket. This is the guard that the four terms
@@ -8757,15 +10560,15 @@ mod release_refusal_guards {
 
         assert_eq!(
             outcome.released_buckets,
-            vec![1],
-            "expected exactly the releasable bucket of {} candidates: {outcome:?}",
+            vec![1, 5],
+            "expected the releasable bucket and the map-disagreeing one (verify's term, not              release's) of {} candidates: {outcome:?}",
             candidates.len(),
         );
-        assert_eq!(outcome.released_blocks, 1, "{outcome:?}");
+        assert_eq!(outcome.released_blocks, 2, "{outcome:?}");
         assert_eq!(
             outcome.refused_buckets,
-            4,
-            "expected 4 refusals of {} candidates: {outcome:?}",
+            3,
+            "expected 3 refusals of {} candidates: {outcome:?}",
             candidates.len(),
         );
         assert_eq!(
@@ -8774,10 +10577,9 @@ mod release_refusal_guards {
                 bucket_dirty: 1,
                 block_dirty: 1,
                 block_kind_not_addressable: 1,
-                model_map_disagreement: 1,
                 ..BucketReleaseRefusals::default()
             },
-            "the four refusals were not attributed one to each term",
+            "the three refusals were not attributed one to each term",
         );
         assert_eq!(
             outcome.refusals.total(),
@@ -8840,16 +10642,62 @@ mod release_walk_scale {
         (shard, landed)
     }
 
+    #[test]
+    fn a_release_batch_builds_at_most_one_identity_projection() {
+        for count in [64, 512] {
+            for victims in [1, 4, 16] {
+                let (mut shard, landed) = shard_with(count);
+                let candidates = &landed[..victims];
+                let (outcome, builds) =
+                    crate::engine::state::measure_block_identity_builds_for_test(|| {
+                        release_bucket_blocks(&mut shard, candidates)
+                    });
+                assert_eq!(outcome.refused_buckets, 0, "{outcome:?}");
+                assert_eq!(outcome.released_blocks, victims);
+                assert_eq!(outcome.released_buckets.len(), victims);
+                assert!(builds <= 1, "records={count} victims={victims} builds={builds}");
+                println!("records={count} victims={victims} identity_builds={builds}");
+                for &bucket in candidates {
+                    assert!(reload_released_bucket(&mut shard, 1, bucket));
+                    assert_eq!(shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len(), 1);
+                }
+                assert_eq!(shard.strings().len(), count as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dirty_release_batch_builds_no_identity_projection() {
+        let (mut shard, landed) = shard_with(64);
+        let candidates = &landed[..16];
+        for bucket in candidates {
+            shard.bucket_index.bucket_map.get_mut(bucket).unwrap().set_dirty(true);
+        }
+        let (outcome, builds) =
+            crate::engine::state::measure_block_identity_builds_for_test(|| {
+                release_bucket_blocks(&mut shard, candidates)
+            });
+        assert_eq!(outcome.refused_buckets, candidates.len());
+        assert_eq!(outcome.released_blocks, 0);
+        assert_eq!(builds, 0);
+    }
+
     /// What one release of the SAME four victims costs out of a store of `buckets`.
     ///
     /// Returns `(entries materialized, live blocks in the store, blocks released, buckets
     /// released)`. The live-block count is the denominator: it is what the walk used to
     /// materialize, and a fixture whose two sizes did not differ in it would make the claim below
     /// a comparison of a store with itself.
-    fn release_four_of(buckets: u32) -> (u64, usize, usize, usize) {
+    fn release_four_of(buckets: u32) -> (u64, u64, usize, usize, usize) {
         let (mut shard, landed) = shard_with(buckets);
         let live_blocks = shard.strings().len();
         let candidates = [landed[0], landed[1], landed[2], landed[3]];
+
+        // THE CONTROL ARM FIRST: the verify-time comparison is the one place that still walks the
+        // model maps, so it is what proves the counter can see a walk on this fixture.
+        reset_bucket_scoped_model_entries();
+        assert!(super::verify_release_matches_model_maps(&shard, &candidates));
+        let verified = bucket_scoped_model_entries();
 
         reset_bucket_scoped_model_entries();
         let outcome = release_bucket_blocks(&mut shard, &candidates);
@@ -8861,6 +10709,7 @@ mod release_walk_scale {
         );
         (
             materialized,
+            verified,
             live_blocks,
             outcome.released_blocks,
             outcome.released_buckets.len(),
@@ -8874,24 +10723,24 @@ mod release_walk_scale {
     /// derivation that built nothing at all, both read zero at every store size -- and zero
     /// satisfies "does not grow with the store" perfectly while measuring nothing.
     #[test]
-    fn the_release_derivation_materializes_the_four_victims_blocks() {
-        let (materialized, live_blocks, released_blocks, released_buckets) = release_four_of(64);
+    fn the_verify_walk_materializes_the_four_victims_blocks_and_the_release_materializes_none() {
+        let (materialized, verified, live_blocks, released_blocks, released_buckets) =
+            release_four_of(64);
 
         assert_eq!(
             released_buckets, 4,
-            "the four victims must have been released, or there was nothing to derive for",
+            "the four victims must have been released, or there was nothing to compare",
         );
         assert_eq!(released_blocks, 4, "one block per victim");
         assert!(
             live_blocks > released_blocks,
-            "the store must hold more than the victims, or the claim below is untestable; \
-             {live_blocks} live blocks against {released_blocks} released",
+            "the store must hold more than the victims; {live_blocks} live against              {released_blocks} released",
         );
         assert_eq!(
-            materialized, 4,
-            "the derivation must materialize the four victims' blocks; it materialized \
-             {materialized} out of {live_blocks} live in the store",
+            verified, 4,
+            "the verify walk must materialize the four victims' blocks (the control that the              counter can see a walk); it materialized {verified} out of {live_blocks}",
         );
+        assert_eq!(materialized, 0, "the release itself must walk nothing");
     }
 
     /// THE CLAIM: releasing four buckets costs the four buckets, not the store.
@@ -8904,36 +10753,28 @@ mod release_walk_scale {
     /// The whole-shard WALK remains, and remains necessary: `derive_released_block_identities`
     /// says why. What is asserted here is what it materializes.
     #[test]
-    fn releasing_four_buckets_materializes_the_same_entries_however_large_the_store() {
+    fn releasing_four_buckets_walks_nothing_however_large_the_store() {
         const SMALL: u32 = 500;
         const LARGE: u32 = 4_000;
 
-        let (small, small_live, small_blocks, small_buckets) = release_four_of(SMALL);
-        let (large, large_live, large_blocks, large_buckets) = release_four_of(LARGE);
+        let (small, small_verified, small_live, small_blocks, small_buckets) =
+            release_four_of(SMALL);
+        let (large, large_verified, large_live, large_blocks, large_buckets) =
+            release_four_of(LARGE);
 
-        // VACUITY FLOOR, on the measured denominator rather than on the constants.
         assert!(
             large_live > small_live,
             "the two stores must differ in live blocks, got {small_live} and {large_live}",
         );
+        assert_eq!((small_buckets, large_buckets), (4, 4));
+        assert_eq!((small_blocks, large_blocks), (4, 4));
+        // The control: the verify walk sees exactly the four victims' blocks at both sizes, so a
+        // counter that read zero because it was not wired would fail here, not pass below.
+        assert_eq!((small_verified, large_verified), (4, 4));
         assert_eq!(
-            (small_buckets, large_buckets),
-            (4, 4),
-            "both sizes must release the same four victims to be compared at all",
-        );
-        assert_eq!(
-            (small_blocks, large_blocks),
-            (4, 4),
-            "both sizes must release the same four blocks",
-        );
-        assert!(
-            small > 0 && large > 0,
-            "a derivation that materializes nothing at either size measured nothing",
-        );
-        assert_eq!(
-            small, large,
-            "releasing four buckets materialized {small} entries out of {small_live} live blocks \
-             and {large} out of {large_live}; the release must cost the victims, not the store",
+            (small, large),
+            (0, 0),
+            "releasing four buckets materialized {small} entries out of {small_live} live blocks              and {large} out of {large_live}; the release must walk nothing",
         );
     }
 
@@ -8991,6 +10832,81 @@ mod release_walk_scale {
     }
 }
 
+
+#[cfg(test)]
+mod maintenance_tombstone_walk_tests {
+    use super::*;
+    use crate::engine::state::{BlockIndex, BucketNode, TombstoneElement};
+
+    #[test]
+    fn report_walk_preserves_first_deleted_identity_across_buckets() {
+        for count in [0usize, 1, 128, 2048] {
+            let mut shard = ShardState::default();
+            for bucket_id in [23, 42] {
+                let mut bucket = BucketNode {
+                    routing_bucket: bucket_id,
+                    ..BucketNode::default()
+                };
+                let mut rows = Vec::new();
+                for index in 0..count {
+                    let key: Arc<str> = Arc::from(format!("deleted-{bucket_id}-{index}"));
+                    // Equal physical addresses in different buckets must not share identities.
+                    let address = ElementEntry::from_parts(7, index as u64 * 64, 64, None, None);
+                    rows.push(TombstoneElement {
+                        object_key: key.clone(),
+                        model_id: StoredModelKind::Set,
+                        element_name: Arc::from("member"),
+                        block: live_block_key(&address),
+                    });
+                    bucket.block_index.insert_released(
+                        &key,
+                        BlockIndex::new(StoredModelKind::Set, address.clone(), false, true),
+                    );
+                    rows.push(TombstoneElement {
+                        object_key: Arc::from("later-duplicate"),
+                        model_id: StoredModelKind::Set,
+                        element_name: Arc::from(format!("duplicate-{index}")),
+                        block: live_block_key(&address),
+                    });
+                }
+                bucket.rebuild_tombstone_elements(rows);
+                shard.bucket_index.bucket_map.insert(bucket_id, bucket);
+            }
+            let entries = collect_bucket_index_live_block_entries(&shard);
+            assert_eq!(entries.len(), count * 2);
+            for entry in entries {
+                assert!(entry.deleted);
+                let bucket_id = entry.filed_bucket().unwrap();
+                let bucket = shard.bucket_index.bucket_map.get(&bucket_id).unwrap();
+                let scalar = bucket.tombstone_element_at(&entry.address).unwrap();
+                assert_eq!(entry.object_key, scalar.object_key);
+                assert_eq!(entry.object_key.as_ref(), format!(
+                    "deleted-{bucket_id}-{}", entry.address.offset() / 64
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn report_walk_still_names_live_blocks_filed_in_the_wrong_bucket() {
+        let mut shard = ShardState::default();
+        let mut bucket = BucketNode { routing_bucket: 23, ..BucketNode::default() };
+        let address = ElementEntry::from_parts(7, 0, 64, None, None);
+        let handle = bucket.block_index.insert_released(
+            "misfiled", BlockIndex::new(StoredModelKind::Set, address, false, false),
+        );
+        shard.bucket_index.object_block_lookup.file(
+            &Arc::from("set"), &Arc::from("misfiled"),
+            crate::engine::state::BlockLookupRef { routing_bucket: 42, block_ref_key: handle },
+        );
+        shard.bucket_index.bucket_map.insert(23, bucket);
+        let entries = collect_bucket_index_live_block_entries(&shard);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].object_key.as_ref(), "misfiled");
+        assert_eq!(entries[0].filed_bucket(), Some(23));
+        assert!(!entries[0].deleted);
+    }
+}
 
 /// Which live-block walks the scan counter can see.
 ///
@@ -9235,7 +11151,7 @@ mod live_block_scan_coverage {
 ///      control that the refusal is not simply "anything unusual panics";
 ///   4. no code is 0 and no two collide, live and retired together.
 #[cfg(test)]
-mod model_kind_registry_guards {
+pub(super) mod model_kind_registry_guards {
     use super::{
         collect_model_live_block_entries, model_report_code, ModelKind,
         RETIRED_MODEL_REPORT_CODES,
@@ -9262,7 +11178,7 @@ mod model_kind_registry_guards {
     /// filing one of these kinds would make the completeness check below pass by holding fewer
     /// kinds, which is the failure it exists to catch. Every field here is a field of
     /// `ShardState` that an arm of `visit_model_live_blocks` reads.
-    fn shard_holding_one_block_of_every_kind() -> ShardState {
+    pub(in crate::engine) fn shard_holding_one_block_of_every_kind() -> ShardState {
         let mut shard = ShardState::default();
         let at = address(7);
         shard.set_string_address("s".into(), &at.clone());
@@ -9275,7 +11191,7 @@ mod model_kind_registry_guards {
         assert_eq!(
             shard.string_address("s").as_ref(),
             Some(&at),
-            "the string map did not hand back the address this fixture filed: the row narrowed it,              so every kind below is being compared against an address the store does not hold",
+            "the string map did not hand back the address this fixture filed: the row narrowed it, so every kind below is being compared against an address the store does not hold",
         );
         shard
             .bucket_index.hashes
@@ -9542,5 +11458,357 @@ mod model_kind_registry_guards {
         for (name, code) in RETIRED_MODEL_REPORT_CODES {
             assert_eq!(model_report_code(name), *code);
         }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn detached_bucket_index_drops_off_owner_and_preserves_physical_gc_liveness() {
+    use crate::{Command, CommandResponse, ExecuteRequest, TemporalEngine};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _physical = crate::engine::value_once_in_test(false);
+    let root = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        1 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    engine.load_shard(2);
+    let key = "detached-physical-index";
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: 1, command: Command::StringSet { key: key.into(), value: vec![7; 128] },
+    }).status.ok);
+    let bucket = engine.routing_bucket_for_key(1, key);
+    let slab = engine.shards.with_state(1, |state| {
+        let state = state.unwrap();
+        let address = state.strings().get(key).expect("serving address");
+        assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
+        address.block_slab_id()
+    });
+
+    BEFORE_RETIRED_BUCKET_DROP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_| panic!("dirty release detached the index")));
+    });
+    assert_eq!(engine.release_bucket_index_blocks(1, vec![bucket]), (0, 0, 1));
+    assert!(BEFORE_RETIRED_BUCKET_DROP.with(|slot| slot.borrow_mut().take().is_some()));
+    engine.create_bucket_dump_manifest(1, [bucket]).expect("durable bucket image");
+    engine.shards.with_state_mut(1, |state| {
+        clear_published_object_dirty_state(state.unwrap(), key);
+    });
+
+    let peer = engine.clone();
+    BEFORE_RETIRED_BUCKET_DROP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |indexes| {
+            assert_eq!(indexes, 1);
+            let (send, receive) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                peer.shards.with_state(1, |state| {
+                    let state = state.unwrap();
+                    assert!(state.bucket_index.released_buckets.contains(&bucket));
+                    let node = state.bucket_index.bucket_map.get(&bucket).unwrap();
+                    assert!(!node.in_memory() && node.block_index.is_empty());
+                });
+                let gc = peer.storage_block_gc_dependency_plan(1, [slab], [], [], None, None, 0);
+                assert!(gc.live_block_slab_ids.contains(&slab));
+                assert!(gc.blocked_block_slab_ids.contains(&slab));
+                assert!(!gc.reclaimable_block_slab_ids.contains(&slab));
+                assert!(peer.execute(ExecuteRequest {
+                    shard_id: 2, command: Command::StringSet { key: "detach-peer".into(), value: vec![3; 64] },
+                }).status.ok);
+                send.send(()).unwrap();
+            });
+            receive.recv_timeout(Duration::from_secs(10)).expect("bucket drop retained the owner");
+            worker.join().unwrap();
+        }));
+    });
+    assert_eq!(engine.release_bucket_index_blocks(1, vec![bucket]), (1, 1, 0));
+    assert!(BEFORE_RETIRED_BUCKET_DROP.with(|slot| slot.borrow().is_none()));
+    engine.cache.invalidate_shard(1).unwrap();
+    assert_eq!(engine.execute(ExecuteRequest {
+        shard_id: 1, command: Command::StringGet { key: key.into() },
+    }).response, CommandResponse::Bytes { value: Some(vec![7; 128]) });
+    assert!(engine.reload_released_bucket_index_blocks(1, bucket));
+    assert!(engine.live_block_slab_ids(1).contains(&slab));
+}
+
+#[cfg(test)]
+mod series_generation_tracker_tests {
+    use super::*;
+
+    #[test]
+    fn inline_tracker_retains_max_spills_by_distinct_bucket_and_finishes_survivors() {
+        let mut edits = SeriesGenerationEdits::default();
+        assert!(edits.first.is_none());
+        assert!(edits.spill.is_empty());
+        edits.record(9, 4);
+        edits.record(9, 2);
+        edits.record(9, 7);
+        assert_eq!(edits.first, Some((9, 7)));
+        assert!(edits.spill.is_empty(), "repeated first-bucket edits must stay inline");
+        edits.record(3, 11);
+        edits.record(3, 1);
+        edits.record(3, 14);
+        edits.record(17, 2);
+        edits.record(9, 6);
+        assert_eq!(edits.first, Some((9, 7)));
+        assert_eq!(edits.spill.len(), 2);
+        assert_eq!(edits.spill.get(&3), Some(&14));
+        assert!(!edits.spill.contains_key(&9));
+
+        let mut shard = ShardState::default();
+        for (id, generation, wal, index) in [(9, 20, 5, 7), (3, 10, 11, 13)] {
+            shard.bucket_index.bucket_map.entry(id).or_insert_with(|| BucketNode {
+                routing_bucket: id, dirty_generation: generation,
+                first_dirty_wal_sequence: wal, first_dirty_index_log_sequence: index,
+                ..BucketNode::default()
+            });
+        }
+        edits.finish(&mut shard);
+        assert_eq!(shard.bucket_index.bucket_map.get(&9).unwrap().dirty_generation, 21);
+        assert_eq!(shard.bucket_index.bucket_map.get(&3).unwrap().dirty_generation, 15);
+        assert!(!shard.bucket_index.bucket_map.contains_key(&17), "do not recreate an absent bucket");
+        let node = shard.bucket_index.bucket_map.get(&3).unwrap();
+        assert_eq!((node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence), (11, 13));
+        drop(node);
+
+        // A partial removal/recreated-node fallback keeps the pre-edit maximum, not its new default.
+        let mut fallback = SeriesGenerationEdits::default();
+        fallback.record(9, 21);
+        shard.bucket_index.bucket_map.remove(&9);
+        shard.bucket_index.bucket_map.entry(9).or_insert_with(|| BucketNode {
+            routing_bucket: 9, dirty_generation: 1, ..BucketNode::default()
+        });
+        fallback.record(9, 1);
+        fallback.record(3, 100);
+        shard.bucket_index.bucket_map.remove(&3);
+        fallback.finish(&mut shard);
+        assert_eq!(shard.bucket_index.bucket_map.get(&9).unwrap().dirty_generation, 22);
+        assert!(!shard.bucket_index.bucket_map.contains_key(&3));
+        assert_eq!(shard.bucket_index.bucket_map.len(), 1);
+
+        // First observed bucket can be anywhere in the order; no canonical landing assumption.
+        for ids in [[9, 3, 17], [3, 17, 9], [17, 9, 3]] {
+            let mut order = SeriesGenerationEdits::default();
+            for id in ids { order.record(id, u64::from(id)); }
+            let mut observed = Vec::new();
+            order.for_each(|id, generation| observed.push((id, generation)));
+            assert_eq!(observed, vec![(3, 3), (9, 9), (17, 17)]);
+        }
+    }
+
+    #[cfg(feature = "alloc-probe")]
+    #[test]
+    fn only_a_second_distinct_bucket_allocates_tracker_storage() {
+        use crate::alloc_probe::Probe;
+        use std::hint::black_box;
+
+        let warm = Probe::start();
+        warm.stop();
+        let canary = Probe::start();
+        let live = black_box(Box::new(black_box(23_u64)));
+        let positive = canary.stop();
+        assert!(positive.allocs > 0, "the real allocation counter must observe the control");
+        drop(live);
+
+        let single = Probe::start();
+        let mut edits = SeriesGenerationEdits::default();
+        for generation in 0..256 {
+            edits.record(black_box(9), black_box(generation));
+        }
+        black_box(&edits);
+        let single_counts = single.stop();
+        assert_eq!(single_counts.allocs, 0, "tracker-only first/repeated bucket allocated");
+        assert_eq!(edits.first, Some((9, 255)));
+        assert!(edits.spill.is_empty());
+
+        let spill = Probe::start();
+        edits.record(black_box(3), black_box(700));
+        black_box(&edits);
+        let spill_counts = spill.stop();
+        assert!(spill_counts.allocs > 0, "a second distinct bucket must exercise real spill storage");
+        assert_eq!(edits.spill.len(), 1);
+
+        let repeats = Probe::start();
+        for generation in 0..128 {
+            edits.record(black_box(9), black_box(generation));
+            edits.record(black_box(3), black_box(generation));
+        }
+        black_box(&edits);
+        let repeated_counts = repeats.stop();
+        assert_eq!(repeated_counts.allocs, 0, "existing inline/spill buckets must update in place");
+        assert_eq!(edits.first, Some((9, 255)));
+        assert_eq!(edits.spill.get(&3), Some(&700));
+        // These intervals cover only the tracker, not engine writes, refiling or the whole command.
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn eviction_drops_detached_index_after_releasing_its_owner() {
+    use crate::{Command, CommandResponse, ExecuteRequest, TemporalEngine};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        1 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    let key = "eviction-detached-index";
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: 1, command: Command::StringSet { key: key.into(), value: vec![7; 128] },
+    }).status.ok);
+    let bucket = engine.routing_bucket_for_key(1, key);
+    let peer = engine.clone();
+    BEFORE_RETIRED_BUCKET_DROP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |indexes| {
+            assert_eq!(indexes, 1);
+            let (send, receive) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                peer.shards.with_state_mut(1, |state| {
+                    let state = state.unwrap();
+                    assert!(state.bucket_index.released_buckets.contains(&bucket));
+                    assert!(state.bucket_index.bucket_map.get(&bucket).unwrap().block_index.is_empty());
+                });
+                send.send(()).unwrap();
+            });
+            receive.recv_timeout(Duration::from_secs(10)).expect("eviction held the owner during index drop");
+            worker.join().unwrap();
+        }));
+    });
+    let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+    assert_eq!(report.bucket_index_buckets_released, 1);
+    assert_eq!(report.bucket_index_blocks_released, 1);
+    assert!(report.dump_manifest_ids.is_empty());
+    assert!(BEFORE_RETIRED_BUCKET_DROP.with(|slot| slot.borrow().is_none()));
+    engine.cache.invalidate_shard(1).unwrap();
+    assert_eq!(engine.execute(ExecuteRequest {
+        shard_id: 1, command: Command::StringGet { key: key.into() },
+    }).response, CommandResponse::Bytes { value: Some(vec![7; 128]) });
+}
+
+#[cfg(test)]
+#[test]
+fn dirty_hash_eviction_releases_only_after_a_current_durable_dump() {
+    use crate::{Command, CommandResponse, ExecuteRequest, TemporalEngine};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    enum Case { Productive, FailedDump, Redirtied }
+    let _physical = crate::engine::value_once_in_test(false);
+    for case in [Case::Productive, Case::FailedDump, Case::Redirtied] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || TemporalEngine::with_local_dirs(
+            1 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        let engine = open();
+        engine.load_shard(1);
+        let key = "retry-dirty-hash";
+        let set = move |engine: &TemporalEngine, value| {
+            assert!(engine.execute_durable(ExecuteRequest {
+                shard_id: 1,
+                command: Command::HashSet { key: key.into(), field: "field".into(), value },
+            }).status.ok);
+        };
+        set(&engine, vec![7; 128]);
+        let bucket = engine.routing_bucket_for_key(1, key);
+        engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            let node = state.bucket_index.bucket_map.get(&bucket).unwrap();
+            assert!(node.dirty() && node.in_memory());
+            assert!(!node.block_index.is_empty() && !inline_string_pages(node));
+        });
+
+        let manifest_dir = super::bucket_dump_io::bucket_dump_manifest_dir(&engine.index_dir, 1);
+        let saved_dir = manifest_dir.with_extension("fixture-saved");
+        let mut saved = false;
+        match case {
+            Case::Productive => {
+                let peer = engine.clone();
+                BEFORE_RETIRED_BUCKET_DROP.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |indexes| {
+                        assert_eq!(indexes, 1);
+                        let (send, receive) = mpsc::channel();
+                        let writer = std::thread::spawn(move || {
+                            peer.shards.with_state_mut(1, |state| {
+                                let state = state.unwrap();
+                                let node = state.bucket_index.bucket_map.get(&bucket).unwrap();
+                                assert!(state.bucket_index.released_buckets.contains(&bucket));
+                                assert!(!node.dirty() && node.block_index.is_empty());
+                            });
+                            send.send(()).unwrap();
+                        });
+                        receive.recv_timeout(Duration::from_secs(10)).expect("retry held the owner during disposal");
+                        writer.join().unwrap();
+                    }));
+                });
+            }
+            Case::FailedDump => {
+                std::fs::create_dir_all(manifest_dir.parent().unwrap()).unwrap();
+                if manifest_dir.exists() {
+                    std::fs::rename(&manifest_dir, &saved_dir).unwrap();
+                    saved = true;
+                }
+                std::fs::write(&manifest_dir, b"manifest directory collision").unwrap();
+            }
+            Case::Redirtied => {
+                let writer = engine.clone();
+                super::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || set(&writer, vec![9; 128])));
+                });
+            }
+        }
+        let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+        if matches!(case, Case::FailedDump) {
+            std::fs::remove_file(&manifest_dir).unwrap();
+            if saved {
+                std::fs::rename(&saved_dir, &manifest_dir).unwrap();
+            }
+        }
+        assert_eq!(report.selected_victims.len(), 1);
+        assert_eq!(report.selected_victims[0].routing_bucket, bucket);
+        let productive = matches!(case, Case::Productive);
+        assert_eq!(report.bucket_index_buckets_released, usize::from(productive));
+        assert_eq!(report.bucket_index_release_refused, usize::from(!productive));
+        if productive {
+            assert!(report.bucket_index_blocks_released > 0);
+            assert!(BEFORE_RETIRED_BUCKET_DROP.with(|slot| slot.borrow_mut().take().is_none()));
+        } else {
+            assert_eq!(report.bucket_index_blocks_released, 0);
+            engine.shards.with_state(1, |state| {
+                let state = state.unwrap();
+                let node = state.bucket_index.bucket_map.get(&bucket).unwrap();
+                assert!(node.dirty() && node.in_memory() && !node.block_index.is_empty());
+                assert!(!state.bucket_index.released_buckets.contains(&bucket));
+            });
+        }
+        if matches!(case, Case::FailedDump) {
+            assert!(report.dump_manifest_ids.is_empty());
+        } else {
+            assert_eq!(report.dump_manifest_ids.len(), 1);
+            let path = super::bucket_dump_io::bucket_dump_manifest_path(
+                &engine.index_dir, 1, &report.dump_manifest_ids[0],
+            );
+            assert!(path.is_file());
+        }
+        assert!(super::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION.with(|slot| {
+            slot.borrow_mut().take().is_none()
+        }));
+        let expected = if matches!(case, Case::Redirtied) { 9 } else { 7 };
+        let assert_value = |engine: &TemporalEngine| {
+            let read = engine.execute(ExecuteRequest {
+                shard_id: 1, command: Command::HashGet { key: key.into(), field: "field".into() },
+            });
+            assert!(read.status.ok);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![expected; 128]) });
+        };
+        engine.cache.invalidate_shard(1).unwrap();
+        assert_value(&engine);
+        drop(engine);
+        let reopened = open();
+        reopened.load_shard(1);
+        assert_value(&reopened);
     }
 }

@@ -101,6 +101,7 @@ fn exposed_surface(source: &str) -> Vec<String> {
         .filter(|line| {
             line.starts_with("pub(super) fn ")
                 || line.starts_with("pub(super) struct ")
+                || line.starts_with("pub(super) enum ")
                 || line.starts_with("pub(super) trait ")
         })
         .map(|line| {
@@ -108,6 +109,7 @@ fn exposed_surface(source: &str) -> Vec<String> {
                 .trim_start_matches("pub(super) ")
                 .trim_start_matches("fn ")
                 .trim_start_matches("struct ")
+                .trim_start_matches("enum ")
                 .trim_start_matches("trait ");
             let end = after
                 .find(|c: char| !(c.is_alphanumeric() || c == '_'))
@@ -120,6 +122,7 @@ fn exposed_surface(source: &str) -> Vec<String> {
 /// THE SURFACE IS THE INVARIANT, SO THE SURFACE IS PINNED BY NAME -- ONCE, FOR EVERY KIND.
 #[test]
 fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
+    assert_eq!(exposed_surface("pub(super) enum ReadValue { Empty }"), vec!["ReadValue"]);
     // CONTROLS on the matchers.
     assert!(
         !mutable_borrows_of_the_inner_map(PLANTED_HATCH).is_empty(),
@@ -183,14 +186,26 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "ReplaysInstallsUnrecorded",
         "RepacksAfterDecode",
         "RecordedMap",
+        // Immutable derived values: inline bytes or a parsed comparator, never model entries.
+        "TimestampHintValue",
+        "from_bytes",
+        "parsed",
+        "raw_bytes",
         // The proofs. Generic, each carrying the identity of what was recorded.
         "RecordedElement",
         "RecordedElementRemoval",
         "RecordedObjectRemoval",
         // THE OPERATIONS, written once for every kind.
         "install_element",
+        // Fresh append placement still obtains a filing witness before changing the map.
+        "install_appended_element",
+        "install_element_at_bucket",
+        "install_packed_hash_block_at_bucket",
         "install_element_staged_only",
         "remove_element",
+        // Wraps the existing replay removal and returns its vacated address. The caller has
+        // already recorded the deletion; this adds no new unrecorded mutation capability.
+        "remove_replayed_element",
         "drop_object",
         // What a level-2 container must supply, declared beside the operation that needs it.
         "RemovableElementMap",
@@ -208,6 +223,8 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "adopt_key",
         // Reads, all borrows.
         "get",
+        // A scalar read with a bounded derived cache; it cannot change resident model entries.
+        "highest_block_id",
         // IN SOURCE ORDER, which is what the matcher returns -- so an entry goes where its
         // DECLARATION is, not where it reads best in this list.
         // THE SAME SHAPE ONE LEVEL DOWN, and the same answer. `adopt_element_names` points
@@ -242,6 +259,8 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "fold_carried_elements",
         "replay_remove_element",
         "element_values_mut",
+        // Selected compaction has the same value-only lend and cannot change membership.
+        "try_visit_element_values_mut",
         // The two PER-KIND exceptions, each gated by its marker trait.
         "replay_install_element",
         "repack_decoded",
@@ -266,6 +285,11 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         // The kinds themselves -- ALL FOUR container kinds now, which is the whole point: adding
         // one is a `RecordedKind` impl plus markers, and it appears HERE rather than as a new type.
         "HashKind",
+        // Derived comparator reads and updates only. Neither lends mutable model entries or
+        // changes payloads, serialized state, or ordering records; every hit checks its source.
+        "cached_timestamp",
+        "cached_timestamp_bytes",
+        "remember_timestamp_value",
         "SetKind",
         "ZSetKind",
         "ListKind",
@@ -535,7 +559,7 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
         .map(|b| b.deleted_object_index.object_count())
         .sum();
     let staged_before = staged();
-    let (marked, deletion) = mark_bucket_index_object_deleted_filed(&mut shard, "rec-hash");
+    let (marked, deletion) = mark_bucket_index_object_deleted_filed(&mut shard, "rec-hash", None);
     let deleted_after: usize = shard
         .bucket_index
         .bucket_map
@@ -637,7 +661,7 @@ fn reading_any_kind_hands_back_borrows_and_not_copies() {
 /// Those three caught it, and they are the right kind of guard to have -- but they caught it
 /// DOWNSTREAM, as a reload that lost data, and the message named neither the codec nor the kind.
 /// This asserts the mechanism directly, per kind, so the next person sees "the set codec does not
-/// round-trip" rather than "a framed page did not read back".
+/// round-trip" rather than "a framed block did not read back".
 #[test]
 fn every_kind_round_trip_uses_the_codec_its_field_always_used() {
     // HASH: a plain map, which is what the field always was.
@@ -815,7 +839,7 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
     );
     // CONTROL: the slice really is that arm.
     assert!(
-        arm.contains("install_element::<super::recorded_map::ListKind>("),
+        arm.contains("install_appended_element::<super::recorded_map::ListKind>("),
         "the slice taken is not the ListPush arm -- it does not install a list element"
     );
     // COMMENT LINES COME OUT FIRST, because the note explaining the fix QUOTES the shape it
@@ -836,7 +860,7 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
     let planted = "let list = shard.bucket_index.lists.entry(key.clone()).or_default();";
     assert!(
         planted.contains(".lists.entry(") && planted.contains("or_default()"),
-        "the needles this test asserts the ABSENCE of do not match the shape they were written          for, so their absence from the arm proves nothing"
+        "the needles this test asserts the ABSENCE of do not match the shape they were written for, so their absence from the arm proves nothing"
     );
 
     // CONTROL on the strip: the comment WAS there, so the filter is doing work rather than

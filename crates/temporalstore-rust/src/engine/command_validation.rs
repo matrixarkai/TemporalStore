@@ -21,14 +21,23 @@ pub(super) fn command_read_key(command: &Command) -> Option<&str> {
         Command::CommonTtl { key, .. }
         | Command::CommonExists { key, .. }
         | Command::StringGet { key, .. }
+        | Command::StringLen { key }
+        | Command::StringGetRange { key, .. }
         | Command::HashGet { key, .. }
         | Command::HashMultiGet { key, .. }
         | Command::HashGetAll { key, .. }
         | Command::HashLen { key, .. }
+        | Command::HashFieldExists { key, .. }
         | Command::SetMembers { key, .. }
+        | Command::SetCard { key }
+        | Command::SetIsMember { key, .. }
+        | Command::SetScan { key, .. }
+        | Command::ZSetScan { key, .. }
         | Command::FeatureQuery { key, .. }
+        | Command::FeatureAggQuery { key, .. }
+        | Command::FeatureProtoAggQuery { key, .. }
         | Command::SequenceQuery { key, .. }
-        | Command::CellRankQuery { key, .. } => Some(key.as_str()),
+        | Command::WindowReduceRank { key, .. } => Some(key.as_str()),
         _ => None,
     }
 }
@@ -142,25 +151,38 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::StringSet { key, .. }
         | Command::StringSetEx { key, .. }
         | Command::StringSetConditional { key, .. }
+        | Command::StringIncrBy { key, .. }
+        | Command::StringAppend { key, .. }
         | Command::StringDelete { key }
         | Command::HashSet { key, .. }
         | Command::HashMultiSet { key, .. }
+        | Command::HashMultiSetWithTtl { key, .. }
         | Command::HashMultiSetIfTimestampOlder { key, .. }
         | Command::HashIncrBy { key, .. }
         | Command::HashDelete { key, .. }
         | Command::SetAdd { key, .. }
         | Command::SetRemove { key, .. }
+        | Command::SetAddMany { key, .. }
+        | Command::SetRemoveMany { key, .. }
         | Command::ListPush { key, .. }
         | Command::ListPop { key, .. }
+        | Command::ListPushMany { key, .. }
+        | Command::ListPopMany { key, .. }
         | Command::ListRange { key, .. }
         | Command::ListLen { key }
+        | Command::ListSet { key, .. }
+        | Command::ListRemove { key, .. }
+        | Command::ListTrim { key, .. }
         | Command::ZSetAdd { key, .. }
+        | Command::ZSetAddMany { key, .. }
+        | Command::ZSetRemoveMany { key, .. }
         | Command::ZSetScore { key, .. }
         | Command::ZSetRemove { key, .. }
         | Command::ZSetCard { key }
         | Command::ZSetRange { key, .. }
         | Command::ZSetRangeByScore { key, .. }
         | Command::ZSetIncrBy { key, .. }
+        | Command::ZSetCountAdjust { key, .. }
         | Command::ZSetPop { key, .. }
         | Command::ZSetRank { key, .. }
         | Command::BucketTake { key, .. }
@@ -168,8 +190,11 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::SeenCheck { key, .. }
         | Command::SeenCard { key }
         | Command::FeatureAppend { key, .. }
+        | Command::FeatureAppendWithTtl { key, .. }
         | Command::FeatureAppendWithPolicy { key, .. }
         | Command::FeatureReplace { key, .. }
+        | Command::WindowReduceRollup { key, .. }
+        | Command::WindowReduceRemove { key, .. }
         | Command::FeatureDelete { key }
         | Command::SequenceAdd { key, .. }
         | Command::ControlStateIncrement { key, .. }
@@ -331,19 +356,30 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
             ..
         } => CommandObjectKeys::one(context_compression_key(*tenant_hash, *node_hash)),
         Command::SequenceBatchQuery { .. }
+        | Command::WindowReduceFanInRank { .. }
+        | Command::WindowReduceRankBatch { .. }
         | Command::CommonTtl { .. }
         | Command::CommonExists { .. }
         | Command::StringGet { .. }
+        | Command::StringLen { .. }
+        | Command::StringGetRange { .. }
         | Command::HashGet { .. }
         | Command::HashMultiGet { .. }
         | Command::HashGetAll { .. }
         | Command::HashLen { .. }
+        | Command::HashFieldExists { .. }
         | Command::SetMembers { .. }
+        | Command::SetCard { .. }
+        | Command::SetIsMember { .. }
+        | Command::SetScan { .. }
+        | Command::ZSetScan { .. }
         | Command::FeatureQuery { .. }
         | Command::FeatureQueryFiltered { .. }
         | Command::FeatureAggQuery { .. }
+        | Command::FeatureProtoAggQuery { .. }
+        | Command::FeatureReduceQuery { .. }
         | Command::SequenceQuery { .. }
-        | Command::CellRankQuery { .. }
+        | Command::WindowReduceRank { .. }
         | Command::ControlStateCount { .. }
         | Command::ControlStateQuery { .. }
         | Command::ControlStateDetail { .. }
@@ -354,6 +390,7 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::ContextGetNode { .. }
         | Command::ContextGetNodes { .. }
         | Command::ContextQueryEvents { .. }
+        | Command::ContextQueryEventsByIds { .. }
         | Command::ContextQueryIndex { .. }
         | Command::ContextQueryIndexIntersection { .. }
         | Command::ContextQueryPackAudit { .. }
@@ -380,22 +417,38 @@ pub(super) fn command_updates_bucket_index_directly(command: &Command) -> bool {
     matches!(
         command,
         Command::CommonDelete { .. }
+            // TTL edits leave blocks in place; lazy expiry uses the same filed deletion path.
+            | Command::CommonExpire { .. }
+            | Command::CommonPersist { .. }
             | Command::StringDelete { .. }
             | Command::StringSet { .. }
             | Command::StringSetEx { .. }
             | Command::StringSetConditional { .. }
+            | Command::StringIncrBy { .. }
+            | Command::StringAppend { .. }
             | Command::HashSet { .. }
             | Command::HashMultiSet { .. }
+            | Command::HashMultiSetWithTtl { .. }
             | Command::HashMultiSetIfTimestampOlder { .. }
             | Command::HashIncrBy { .. }
             | Command::HashDelete { .. }
             | Command::SetAdd { .. }
             | Command::SetRemove { .. }
+            | Command::SetAddMany { .. }
+            | Command::SetRemoveMany { .. }
             | Command::ListPush { .. }
             | Command::ListPop { .. }
+            | Command::ListPushMany { .. }
+            | Command::ListPopMany { .. }
+            | Command::ListSet { .. }
+            | Command::ListRemove { .. }
+            | Command::ListTrim { .. }
             | Command::ZSetAdd { .. }
+            | Command::ZSetAddMany { .. }
+            | Command::ZSetRemoveMany { .. }
             | Command::ZSetRemove { .. }
             | Command::ZSetIncrBy { .. }
+            | Command::ZSetCountAdjust { .. }
             | Command::ZSetPop { .. }
             | Command::ControlStateIncrement { .. }
             | Command::ControlStateIncrementWithOptions { .. }
@@ -408,8 +461,11 @@ pub(super) fn command_updates_bucket_index_directly(command: &Command) -> bool {
             // so a one-point feature append into a 1,024-key store cost 12,717 allocations, none of
             // it about the point being appended.
             | Command::FeatureAppend { .. }
+            | Command::FeatureAppendWithTtl { .. }
             | Command::FeatureAppendWithPolicy { .. }
             | Command::FeatureReplace { .. }
+            | Command::WindowReduceRollup { .. }
+            | Command::WindowReduceRemove { .. }
             | Command::FeatureDelete { .. }
             | Command::SequenceAdd { .. }
     )
@@ -443,25 +499,41 @@ pub(crate) fn is_write_command(command: &Command) -> bool {
             | Command::StringSet { .. }
             | Command::StringSetEx { .. }
             | Command::StringSetConditional { .. }
+            | Command::StringIncrBy { .. }
+            | Command::StringAppend { .. }
             | Command::StringDelete { .. }
             | Command::HashSet { .. }
             | Command::HashMultiSet { .. }
+            | Command::HashMultiSetWithTtl { .. }
             | Command::HashMultiSetIfTimestampOlder { .. }
             | Command::HashIncrBy { .. }
             | Command::HashDelete { .. }
             | Command::SetAdd { .. }
             | Command::SetRemove { .. }
+            | Command::SetAddMany { .. }
+            | Command::SetRemoveMany { .. }
             | Command::ListPush { .. }
             | Command::ListPop { .. }
+            | Command::ListPushMany { .. }
+            | Command::ListPopMany { .. }
+            | Command::ListSet { .. }
+            | Command::ListRemove { .. }
+            | Command::ListTrim { .. }
             | Command::ZSetAdd { .. }
+            | Command::ZSetAddMany { .. }
+            | Command::ZSetRemoveMany { .. }
             | Command::ZSetRemove { .. }
             | Command::ZSetIncrBy { .. }
+            | Command::ZSetCountAdjust { .. }
             | Command::ZSetPop { .. }
             | Command::BucketTake { .. }
             | Command::SeenCheck { .. }
             | Command::FeatureAppend { .. }
+            | Command::FeatureAppendWithTtl { .. }
             | Command::FeatureAppendWithPolicy { .. }
             | Command::FeatureReplace { .. }
+            | Command::WindowReduceRollup { .. }
+            | Command::WindowReduceRemove { .. }
             | Command::FeatureDelete { .. }
             | Command::SequenceAdd { .. }
             | Command::ControlStateIncrement { .. }
@@ -603,6 +675,78 @@ pub(super) fn validate_command_preconditions(
     command: &Command,
 ) -> Result<(), Status> {
     match command {
+        Command::ListPushMany { members, .. }
+            if members.is_empty() || members.len() > crate::types::MAX_LIST_ELEMENTS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a list push names between 1 and {} elements, not {}",
+                    crate::types::MAX_LIST_ELEMENTS_PER_COMMAND,
+                    members.len()
+                ),
+            ));
+        }
+        Command::ListPopMany { count, .. }
+            if *count == 0 || *count > crate::types::MAX_LIST_ELEMENTS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a list pop takes between 1 and {} elements, not {}",
+                    crate::types::MAX_LIST_ELEMENTS_PER_COMMAND,
+                    count
+                ),
+            ));
+        }
+        Command::ZSetAddMany { members, .. }
+            if members.is_empty() || members.len() > crate::types::MAX_ZSET_MEMBERS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a sorted set command names between 1 and {} members, not {}",
+                    crate::types::MAX_ZSET_MEMBERS_PER_COMMAND,
+                    members.len()
+                ),
+            ));
+        }
+        Command::ZSetRemoveMany { members, .. }
+            if members.is_empty() || members.len() > crate::types::MAX_ZSET_MEMBERS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a sorted set command names between 1 and {} members, not {}",
+                    crate::types::MAX_ZSET_MEMBERS_PER_COMMAND,
+                    members.len()
+                ),
+            ));
+        }
+        Command::SetAddMany { members, .. } | Command::SetRemoveMany { members, .. }
+            if members.is_empty() || members.len() > crate::types::MAX_SET_MEMBERS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a set command names between 1 and {} members, not {}",
+                    crate::types::MAX_SET_MEMBERS_PER_COMMAND,
+                    members.len()
+                ),
+            ));
+        }
+        Command::SetScan { limit, .. } if *limit == 0 || *limit > 10_000 => {
+            return Err(Status::error(
+                "invalid_argument",
+                "set scan limit must be between 1 and 10000",
+            ));
+        }
+        Command::ZSetScan { limit, .. } if *limit == 0 || *limit > 10_000 => {
+            return Err(Status::error(
+                "invalid_argument",
+                "zset scan limit must be between 1 and 10000",
+            ));
+        }
         Command::HashMultiSetIfTimestampOlder {
             timestamp_nanos, ..
         } if !(0..1_000_000_000).contains(timestamp_nanos) => {
@@ -611,11 +755,29 @@ pub(super) fn validate_command_preconditions(
                 "timestamp_nanos must be between 0 and 999999999",
             ));
         }
-        // A ranked cell read is refused at admission for everything that needs no snapshot: the
+        // A ranked cell read is refused at admission for everything that needs no sample: the
         // bounds, the window, the score parameters. Names are checked against the key's header when
         // the read runs.
-        Command::CellRankQuery { spec, .. } => {
-            if let Err(why) = super::cell_rank::validate_spec(spec) {
+        Command::WindowReduceRank { spec, .. } => {
+            if let Err(why) = super::window_reduce_rank::validate_spec(spec) {
+                return Err(Status::error("invalid_argument", why));
+            }
+        }
+        // A batch is refused at admission for how many reads it carries and for any one read a
+        // single-key read would be refused for (its member set, anchor and quota included): the
+        // whole request, before any key is read.
+        Command::WindowReduceRankBatch { queries } => {
+            if let Err(why) = super::window_reduce_fan_in::validate_batch(queries) {
+                return Err(Status::error("invalid_argument", why));
+            }
+        }
+        // A fan-in read is refused at admission for what needs no sample too: how many keys,
+        // a key named twice (it would count twice), and everything a one-key read is refused for.
+        Command::WindowReduceFanInRank { keys, spec } => {
+            if let Err(why) = super::window_reduce_fan_in::validate_keys(keys) {
+                return Err(Status::error("invalid_argument", why));
+            }
+            if let Err(why) = super::window_reduce_rank::validate_spec(spec) {
                 return Err(Status::error("invalid_argument", why));
             }
         }
@@ -636,7 +798,13 @@ pub(super) fn validate_command_preconditions(
                 return Err(Status::error("not_found", "key not found"));
             }
         }
-        Command::FeatureAppend { key, points } => {
+        Command::FeatureReduceQuery { reducer, scale, .. } => {
+            if let Err(error) = super::window_aggregate::check_typed(reducer, *scale) {
+                return Err(Status::error("invalid_argument", error.0));
+            }
+        }
+        Command::FeatureAppend { key, points }
+        | Command::FeatureAppendWithTtl { key, points, .. } => {
             let current = shard
                 .features()
                 .get(&key[..])
@@ -653,16 +821,45 @@ pub(super) fn validate_command_preconditions(
             key,
             points,
             policy,
+            retry_token,
         } => {
             if *policy == FeatureWritePolicy::Block {
                 return Err(Status::error("invalid_argument", "Invalid write policy"));
             }
+            // A token means something to the merge only: under any other policy it would be
+            // silently ignored, and a client that believed its retry was protected would not be.
+            if retry_token.is_some() && *policy != FeatureWritePolicy::MergeReduce {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "a retry token needs the merge-reduce policy",
+                ));
+            }
+            // A key past its deadline reads as absent, as it does everywhere else.
+            let expired = shard
+                .expires_at_ms()
+                .get(key.as_str())
+                .map(|expires_at| *expires_at <= resolve_now_ms())
+                .unwrap_or(false);
+            // A REPLAY IS ADMITTED BEFORE ANYTHING ELSE IS CHECKED. It will write nothing and answer
+            // the receipt the first application landed, so the ceiling and the merge, which a
+            // request that is applied again must pass, have nothing to say about it: a retry of a
+            // request that was accepted is never refused for what the key has grown into since.
+            let replay = !expired
+                && retry_token.is_some_and(|token| {
+                    shard.features().get(&key[..]).is_some_and(|series| series.len() > 0)
+                        && matches!(
+                            shard
+                                .retry_ring(key)
+                                .map(|ring| ring.admit(token)),
+                            Some(crate::engine::cell_retry_ring::Admission::Replay(_))
+                        )
+                });
             let current = shard
                 .features()
                 .get(&key[..])
                 .map(|series| series.len())
                 .unwrap_or(0);
-            if current.saturating_add(points.len()) > FEATURE_ADD_HARD_MAX_SIZE {
+            if !replay && current.saturating_add(points.len()) > FEATURE_ADD_HARD_MAX_SIZE {
                 return Err(Status::error(
                     "invalid_argument",
                     format!("{key} size bigger than {FEATURE_ADD_HARD_MAX_SIZE}"),
@@ -670,14 +867,8 @@ pub(super) fn validate_command_preconditions(
             }
             // Merge-reduce is refused HERE, like `Block`, so a bad request writes nothing and
             // reaches no log. The plan is thrown away; execution plans again (see the module note).
-            if *policy == FeatureWritePolicy::MergeReduce {
+            if *policy == FeatureWritePolicy::MergeReduce && !replay {
                 let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
-                // A key past its deadline reads as absent, as it does everywhere else.
-                let expired = shard
-                    .expires_at_ms()
-                    .get(key.as_str())
-                    .map(|expires_at| *expires_at <= resolve_now_ms())
-                    .unwrap_or(false);
                 crate::engine::cell_merge_append::plan_cell_merge(
                     cache,
                     block_store,
@@ -690,8 +881,52 @@ pub(super) fn validate_command_preconditions(
                         end_routing_bucket,
                     ),
                     points,
+                    crate::engine::cell_merge_append::PlanOutput::CountOnly,
                 )?;
             }
+        }
+        // A rollup is refused HERE, before the log, like a merge-reduce append: the plan reads the
+        // samples below the cutoff and runs the pure rollup, so a name the key does not declare,
+        // a bucket over the sample limit and a sample that is not a cell sample all write
+        // nothing. The plan is thrown away; execution plans again (see `window_reduce_rollup_apply`).
+        Command::WindowReduceRollup { key, spec } => {
+            let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
+            // A key past its deadline reads as absent, as it does everywhere else.
+            let expired = shard
+                .expires_at_ms()
+                .get(key.as_str())
+                .map(|expires_at| *expires_at <= resolve_now_ms())
+                .unwrap_or(false);
+            crate::engine::window_reduce_rollup_apply::plan_window_reduce_rollup(
+                cache,
+                block_store,
+                shard_id,
+                shard.features().get(&key[..]).filter(|_| !expired),
+                key,
+                crate::engine::hashing::block_routing_bucket(key, start_routing_bucket, end_routing_bucket),
+                spec,
+            )?;
+        }
+        // A removal is refused HERE, before the log, as a rollup is: the plan counts the samples
+        // inside the window, reads them and selects the cells, so a name the key does not declare,
+        // a window over the sample limit and a sample that is not a cell sample all write
+        // nothing. The plan is thrown away; execution plans again (see `window_reduce_remove_apply`).
+        Command::WindowReduceRemove { key, spec } => {
+            let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
+            let expired = shard
+                .expires_at_ms()
+                .get(key.as_str())
+                .map(|expires_at| *expires_at <= resolve_now_ms())
+                .unwrap_or(false);
+            crate::engine::window_reduce_remove_apply::plan_window_reduce_remove(
+                cache,
+                block_store,
+                shard_id,
+                shard.features().get(&key[..]).filter(|_| !expired),
+                key,
+                crate::engine::hashing::block_routing_bucket(key, start_routing_bucket, end_routing_bucket),
+                spec,
+            )?;
         }
         Command::FeatureReplace { key, points, .. } => {
             let current = shard
@@ -806,6 +1041,20 @@ pub(super) fn validate_command_preconditions(
             validate_context_limit(*max_scan)?;
             validate_context_range(*start_time_ms, *end_time_ms)?;
             validate_context_filters(kinds, statuses, *min_confidence, *min_importance)?;
+        }
+        Command::ContextQueryEventsByIds {
+            tenant_hash,
+            node_hash,
+            event_id_hashes,
+            limit,
+        } => {
+            validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
+            validate_context_required(*node_hash != 0, "node_hash is required")?;
+            validate_context_required(!event_id_hashes.is_empty(), "event ids are required")?;
+            validate_context_limit(*limit)?;
+            for event_id_hash in event_id_hashes {
+                validate_context_required(*event_id_hash != 0, "event id is required")?;
+            }
         }
         Command::ContextWriteIndexRef {
             tenant_hash,
@@ -1127,6 +1376,27 @@ pub(super) fn validate_command_preconditions(
             .map(|_| ())
             .ok_or_else(|| Status::error("out_of_range", "hash increment overflows i64"))?;
     }
+    if let Command::StringIncrBy { key, increment } = command {
+        // A lapsed key is about to be collected, so the stored bytes are not the caller's to be
+        // refused over: the increment starts from nothing, as the hash one does above.
+        if shard
+            .expires_at_ms()
+            .get(key.as_str())
+            .map(|expires_at| *expires_at <= resolve_now_ms())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        // The reader `StringGet` uses, so the value refused here is the value a read returns.
+        let current = match read_bucket_index_value(cache, block_store, shard_id, shard, "string", key, None) {
+            None => 0_i64,
+            Some(bytes) => parse_i64(&bytes)
+                .ok_or_else(|| Status::error("unmatched", "value is not an integer"))?,
+        };
+        current.checked_add(*increment).ok_or_else(|| {
+            Status::error("out_of_range", "increment or decrement would overflow")
+        })?;
+    }
     Ok(())
 }
 
@@ -1186,6 +1456,26 @@ struct CachedValues {
     values: Vec<Option<Vec<u8>>>,
 }
 
+#[derive(serde::Deserialize)]
+struct CachedFeaturePoints {
+    points: Vec<crate::types::FeaturePoint>,
+}
+
+#[derive(serde::Deserialize)]
+struct CachedFeaturePointGroups {
+    groups: Vec<(String, Vec<crate::types::FeaturePoint>)>,
+}
+
+#[derive(serde::Deserialize)]
+struct CachedSequenceRows {
+    rows: Vec<crate::types::SequenceFeatureRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct CachedSequenceRowGroups {
+    groups: Vec<(String, Vec<crate::types::SequenceFeatureRow>)>,
+}
+
 /// Encode a cached response.
 ///
 /// Nothing on disk depends on this being msgpack rather than anything else, but it does depend on
@@ -1214,9 +1504,19 @@ pub(super) fn decode_cached_response(bytes: &[u8]) -> Option<CommandResponse> {
         "values" => Some(CommandResponse::Values {
             values: rmp_serde::from_slice::<CachedValues>(bytes).ok()?.values,
         }),
-        // Every other shape carries no bulk payload, so the buffering costs nothing worth avoiding
-        // and the whole enum reads back as itself. A variant added later lands here: slower than it
-        // could be, never wrong.
+        "feature_points" => Some(CommandResponse::FeaturePoints {
+            points: rmp_serde::from_slice::<CachedFeaturePoints>(bytes).ok()?.points,
+        }),
+        "feature_point_groups" => Some(CommandResponse::FeaturePointGroups {
+            groups: rmp_serde::from_slice::<CachedFeaturePointGroups>(bytes).ok()?.groups,
+        }),
+        "sequence_rows" => Some(CommandResponse::SequenceRows {
+            rows: rmp_serde::from_slice::<CachedSequenceRows>(bytes).ok()?.rows,
+        }),
+        "sequence_row_groups" => Some(CommandResponse::SequenceRowGroups {
+            groups: rmp_serde::from_slice::<CachedSequenceRowGroups>(bytes).ok()?.groups,
+        }),
+        // Retain the general decoder for the other response shapes.
         _ => rmp_serde::from_slice::<CommandResponse>(bytes).ok(),
     }
 }
@@ -1227,7 +1527,7 @@ pub(super) fn cached_response(
     source: impl FnOnce() -> CommandResponse,
 ) -> CommandResponse {
     let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
-        cache.get(&key)
+        cache.get_shared(&key)
     });
     if let Ok(Some(bytes)) = cached {
         if let Some(response) = decode_cached_response(&bytes) {
@@ -1242,8 +1542,85 @@ pub(super) fn cached_response(
     response
 }
 
-pub(super) fn invalidate_if_cached(cache: &MultiLayerCache, key: CacheKey) {
-    if cache.peek(&key) {
+#[derive(serde::Deserialize)]
+struct BorrowedCachedBytes<'a> {
+    #[serde(borrow)]
+    kind: &'a str,
+    #[serde(borrow)]
+    value: Option<&'a [u8]>,
+}
+
+pub(super) fn decode_borrowed_cached_bytes(bytes: &[u8]) -> Option<Option<&[u8]>> {
+    let response = rmp_serde::from_slice::<BorrowedCachedBytes<'_>>(bytes).ok()?;
+    (response.kind == "bytes").then_some(response.value)
+}
+
+/// Consume cached bytes in place; older payload encodings retain the owned decoder.
+pub(super) fn cached_bytes_with<R>(
+    cache: &MultiLayerCache,
+    key: CacheKey,
+    source: impl FnOnce() -> Option<Vec<u8>>,
+    consume: impl FnOnce(Option<&[u8]>) -> R,
+) -> R {
+    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
+        cache.get_shared(&key)
+    });
+    if let Ok(Some(bytes)) = cached {
+        if let Some(value) = decode_borrowed_cached_bytes(&bytes) {
+            return consume(value);
+        }
+        if let Some(CommandResponse::Bytes { value }) = decode_cached_response(&bytes) {
+            return consume(value.as_deref());
+        }
         let _ = cache.invalidate(&key);
     }
+    let response = CommandResponse::Bytes { value: source() };
+    if let Some(bytes) = encode_cached_response(&response) {
+        cache.put_memory_only(key, bytes);
+    }
+    let CommandResponse::Bytes { value } = response else { unreachable!() };
+    consume(value.as_deref())
 }
+
+#[cfg(test)]
+#[path = "tests/borrowed_cache.rs"]
+mod borrowed_cache_tests;
+
+#[cfg(test)]
+#[path = "tests/series_cache.rs"]
+mod series_cache_tests;
+
+pub(super) fn invalidate_if_cached(cache: &MultiLayerCache, key: CacheKey) {
+    invalidate_if_cached_ref(cache, &key);
+}
+
+#[inline]
+fn invalidate_if_cached_ref(cache: &MultiLayerCache, key: &CacheKey) {
+    if cache.peek(key) {
+        let _ = cache.invalidate(key);
+    }
+}
+
+/// Reuse one detached key while invalidating fields of the same hash record.
+pub(super) struct HashFieldCacheInvalidator<'a> {
+    cache: &'a MultiLayerCache,
+    key: CacheKey,
+}
+
+impl<'a> HashFieldCacheInvalidator<'a> {
+    pub(super) fn new(cache: &'a MultiLayerCache, shard_id: ShardId, key: &str) -> Self {
+        Self { cache, key: CacheKey::hash(shard_id, key, "") }
+    }
+
+    #[inline]
+    pub(super) fn invalidate(&mut self, field: &str) {
+        let selector = self.key.selector.to_mut();
+        selector.clear();
+        selector.push_str(field);
+        invalidate_if_cached_ref(self.cache, &self.key);
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/hash_invalidation_keys.rs"]
+mod hash_invalidation_key_tests;

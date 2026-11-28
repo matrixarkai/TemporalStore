@@ -203,48 +203,50 @@ fn read(engine: &TemporalEngine, command: Command) -> crate::types::CommandRespo
 
 /// (live entries, tombstone entries) for one object, counted off the block index itself.
 fn entry_counts(engine: &TemporalEngine, kind: &str, key: &str) -> (usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut live = 0usize;
-    let mut tombstoned = 0usize;
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.model_id().as_str() != kind
-                || &**named.at(bucket.routing_bucket, *handle) != key
-            {
-                continue;
-            }
-            if block.deleted() {
-                tombstoned += 1;
-            } else {
-                live += 1;
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut live = 0usize;
+        let mut tombstoned = 0usize;
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.model_id().as_str() != kind
+                    || &**named.at(bucket.routing_bucket, *handle) != key
+                {
+                    continue;
+                }
+                if block.deleted() {
+                    tombstoned += 1;
+                } else {
+                    live += 1;
+                }
             }
         }
-    }
-    (live, tombstoned)
+        (live, tombstoned)
+    })
 }
 
 /// The element names the tombstone entries of one object name.
 fn tombstoned_element_names(engine: &TemporalEngine, kind: &str, key: &str) -> BTreeSet<String> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let named = super::BlockObjects::of(&shard.bucket_index);
-    let mut held = BTreeSet::new();
-    for bucket in shard.bucket_index.bucket_map.values() {
-        for (handle, block) in &bucket.block_index {
-            if block.deleted()
-                && block.model_id().as_str() == kind
-                && &**named.at(bucket.routing_bucket, *handle) == key
-            {
-                // AN ENTRY NAMES NO ELEMENT, so this set is always empty. It is restated where
-                // it is read -- the element a tombstone is about is recorded in the bucket's
-                // `tombstone_elements` rows, not on the entry.
-                let _ = block;
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        let named = super::BlockObjects::of(&shard.bucket_index);
+        let mut held = BTreeSet::new();
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for (handle, block) in &bucket.block_index {
+                if block.deleted()
+                    && block.model_id().as_str() == kind
+                    && &**named.at(bucket.routing_bucket, *handle) == key
+                {
+                    // AN ENTRY NAMES NO ELEMENT, so this set is always empty. It is restated where
+                    // it is read -- the element a tombstone is about is recorded in the bucket's
+                    // `tombstone_elements` rows, not on the entry.
+                    let _ = block;
+                }
             }
         }
-    }
-    held
+        held
+    })
 }
 
 /// rust-internal: drives SetAdd/SetRemove and the readers #2025 enumerated
@@ -287,54 +289,23 @@ fn no_index_reader_answers_from_a_tombstone_entry() {
         1, tombstoned,
         "DENOMINATOR: {tombstoned} tombstone entries, so this module is not testing what it claims"
     );
-    // THREE, NOT TWO: A REMOVAL DOES NOT RETIRE THE LIVE ENTRY OVER THE BLOCK IT VACATES.
-    //
-    // This asserted 2 -- one entry per surviving MEMBER. Under one entry a block the live entries
-    // are the object's BLOCKS, and a gated removal deliberately keeps the block entry because the
-    // block may still hold siblings; the tombstone is added BESIDE it. So the live count does not
-    // fall on a removal, and this fixture's three members are three blocks before and after.
-    //
-    // THE ASYMMETRY IS KNOWN AND RECORDED, not discovered here:
-    // `index_entry_names_a_block`'s doc calls it "a defect of footprint rather than of answers" and
-    // names the fix -- ask the resident map whether any sibling is still on the vacated block,
-    // which `RecordedMap::block_an_element_vacates` is -- and why a removal cannot reach it, since
-    // it enters the index through a door that takes no element type. What this arm still holds is
-    // the half that is about ANSWERS: every reader below must refuse to answer FROM the tombstone,
-    // and that is asserted member by member rather than by a count.
+    // These members occupy separate frames. Removing one retires that empty data frame,
+    // while retaining its deletion marker. Shared frames with surviving members stay live.
     assert_eq!(
-        3, live,
-        "{live} live entries after removing one of three. One entry a block means the live count is \
-         the BLOCK count, which a removal does not reduce -- if this is 2 the removal has started \
-         retiring the vacated block's entry, which is the footprint fix the doc describes, and the \
-         comment above it should be read rather than this number adjusted"
+        2, live,
+        "{live} live entries after removing one of three separately stored members"
     );
 
     // READER 1: the block index reader every serving path resolves through.
-    let named: BTreeSet<Vec<u8>> =
-        crate::engine::bucket_store::bucket_index_element_name_block_addresses(
-            &engine
-                .shards
-                .read()
-                .expect("engine lock poisoned")
-                .get(&1)
-                .expect("shard is loaded"),
-            "set",
-            key,
-        )
-        .iter()
-        .filter_map(|(element_name, _)| element_name.as_deref().and_then(|c| hex::decode(c).ok()))
-        .collect();
-    let returned = crate::engine::bucket_store::bucket_index_element_name_block_addresses(
-        &engine
-            .shards
-            .read()
-            .expect("engine lock poisoned")
-            .get(&1)
-            .expect("shard is loaded"),
-        "set",
-        key,
-    )
-    .len();
+    let (named, returned): (BTreeSet<Vec<u8>>, _) = engine.shards.with_state(1, |shard| {
+        let entries = crate::engine::bucket_store::bucket_index_element_name_block_addresses(
+            shard.expect("shard is loaded"), "set", key,
+        );
+        let named = entries.iter()
+            .filter_map(|(element_name, _)| element_name.as_deref().and_then(|c| hex::decode(c).ok()))
+            .collect();
+        (named, entries.len())
+    });
     println!("  index reader returns {returned} pair(s), naming {} member(s)", named.len());
 
     // THE QUESTION IS SHARPER NOW: NOT "DOES IT NAME THE REMOVED MEMBER" BUT "DOES IT RETURN THE
@@ -346,10 +317,8 @@ fn no_index_reader_answers_from_a_tombstone_entry() {
     // every other member: vacuously.
     //
     // What can still fail, and is what the arm was really about: the reader must not hand back the
-    // tombstone's block. It filters `!block.deleted`, so it returns one pair per LIVE block -- three
-    // here, since a removal retains the vacated block's entry -- and never the fourth. If that
-    // filter were lost this returns 4 and reddens, which is the defect "answering from a tombstone
-    // entry" actually consists of.
+    // tombstone's block. It returns the two surviving data frames, never the deletion marker.
+    // Losing the `deleted` filter would return three entries instead of two.
     assert_eq!(
         0,
         named.len(),
@@ -438,17 +407,13 @@ fn no_index_reader_answers_from_a_tombstone_entry() {
 /// rust-internal: drives SetAdd/SetRemove and counts index entries
 #[test]
 fn a_removal_retains_one_entry_and_nothing_yet_collects_it() {
-    // ONE ENTRY PER LIVE MEMBER IS THE UNGATED COST MODEL. Gated, the live entry is retained
-    // BESIDE the tombstone rather than replaced by it -- dropping it would take every other
-    // member of the block with it -- so the counts here are not the gated ones. See
-    // `removal_the_index_can_find`.
+    // Each seeded member has its own frame, so its removal vacates that frame completely.
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
     load_on(&engine, "cte-cost");
 
-    // THE COST IS STATED AS A NUMBER RATHER THAN DESCRIBED. A removal used to FREE an entry and now
-    // retains one, so a workload that adds and removes distinct members holds one entry per element
-    // ever written rather than one per live element.
+    // Retained markers still cost one entry per removed member. Empty data frames must no
+    // longer add another live entry beside those markers.
     const MEMBERS: usize = 8;
     const REMOVED: usize = 3;
     let key = "cte-cost-set";
@@ -488,44 +453,22 @@ fn a_removal_retains_one_entry_and_nothing_yet_collects_it() {
         live_after + tombstoned_after,
         MEMBERS - REMOVED
     );
-    // THE LIVE COUNT IS THE BLOCK COUNT, AND A REMOVAL DOES NOT REDUCE IT.
-    //
-    // This asserted `MEMBERS - REMOVED` -- one live entry per surviving member. Under one entry a
-    // block the live entries are the object's BLOCKS, and a removal keeps the block entry and adds a
-    // tombstone beside it, so the live count stays at `MEMBERS` and the TOMBSTONE count is what
-    // moves. Asserting the per-member figure made this an entry-per-element test wearing a
-    // block-named label.
-    //
-    // THE COST THIS MODULE IS NAMED FOR IS STILL ITS SUBJECT, and it is now stated more sharply
-    // than before: `MEMBERS` live plus `REMOVED` tombstones for a live membership of
-    // `MEMBERS - REMOVED`, which is the retained-entry cost nothing yet collects. The printed line
-    // above says exactly that, and the two assertions here are its two halves.
     assert_eq!(
-        MEMBERS, live_after,
-        "{live_after} live entries where {MEMBERS} blocks were written. A removal retains the block \
-         entry, so the live count must not fall -- if it has, the vacated block's entry is being \
-         retired and this module's cost figure needs remeasuring rather than this number adjusting"
+        MEMBERS - REMOVED, live_after,
+        "empty data frames must retire while all surviving member frames remain live"
     );
     assert_eq!(
         REMOVED, tombstoned_after,
         "{tombstoned_after} tombstone entries for {REMOVED} removals -- one per removal is the cost \
          this change pays, and a different number means removals are not filing one each"
     );
-    // THE TOTAL IS `MEMBERS + REMOVED`, NOT `MEMBERS`, AND THE DIFFERENCE IS THE WHOLE COST.
-    //
-    // This asserted the total was unchanged at `MEMBERS`, which was right while a removal REPLACED
-    // a live entry with a tombstone -- net zero. A removal now ADDS a tombstone beside a retained
-    // live entry, so each one costs a whole entry and the total rises by `REMOVED`.
-    //
-    // Stated as the sum of the two halves above rather than as a literal, so the three assertions
-    // cannot drift apart: if a removal ever starts retiring the vacated block's entry, the live
-    // half falls and this total falls with it, and both say so instead of one absorbing it.
+    // Remeasured: eight separate member frames become five live frames plus three markers.
+    // This is index-entry accounting, not a claim that physical data bytes were reclaimed.
     assert_eq!(
-        MEMBERS + REMOVED,
+        MEMBERS,
         live_after + tombstoned_after,
-        "the total entry count is {} where {MEMBERS} blocks were written and {REMOVED} removed. A \
-         removal adds a tombstone rather than replacing an entry, so the cost is exactly one entry \
-         per removed element and the total must be their sum",
+        "the total entry count is {} where {MEMBERS} separate member frames were written and \
+         {REMOVED} were replaced by retained deletion markers",
         live_after + tombstoned_after
     );
 
@@ -560,9 +503,8 @@ fn a_removal_retains_one_entry_and_nothing_yet_collects_it() {
     let (batches, folded) = crate::engine::container_batch_counts();
     let refiled = crate::engine::storage_bucket_internals::tombstones_refiled_count();
     let (live_folded, tombstoned_folded) = entry_counts(&engine, "set", key);
-    let (resident_live, resident_holds_removed) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let (resident_live, resident_holds_removed) = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
         let set = shard.bucket_index.sets.get(key);
         (
             set.map_or(0, |members| members.len()),
@@ -572,7 +514,7 @@ fn a_removal_retains_one_entry_and_nothing_yet_collects_it() {
                 })
             }),
         )
-    };
+    });
     println!(
         "  after a fold round ({batches} batches, {folded} blocks folded): {live_folded} live + \
          {tombstoned_folded} tombstone; {refiled} tombstone(s) carried across the rebuild"
@@ -618,9 +560,8 @@ fn a_removal_retains_one_entry_and_nothing_yet_collects_it() {
     //
     // Pinned against the folded BLOCK count rather than a literal 1, so a fixture that folds
     // differently cannot make this vacuous -- and so that it still reads as "one entry a block".
-    let live_blocks_folded = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
+    let live_blocks_folded = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
         let named = super::BlockObjects::of(&shard.bucket_index);
         shard
             .bucket_index
@@ -646,7 +587,7 @@ fn a_removal_retains_one_entry_and_nothing_yet_collects_it() {
             })
             .collect::<BTreeSet<_>>()
             .len()
-    };
+    });
     assert!(
         live_blocks_folded < MEMBERS - REMOVED,
         "DENOMINATOR: the survivors resolve to {live_blocks_folded} live block(s) for {} members, so \
@@ -706,15 +647,16 @@ fn a_keys_last_element_still_files_its_object_id() {
     // that bucket's blocks -- so an id filed anywhere else answers nothing. Scoped to a bucket that
     // actually holds a block of this object, which is the set the report consults.
     let filed = |engine: &TemporalEngine| -> bool {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        let named = super::BlockObjects::of(&shard.bucket_index);
-        shard.bucket_index.bucket_map.values().any(|bucket| {
-            bucket.deleted_object_index.contains(&object_id)
-                && bucket
-                    .block_index
-                    .iter()
-                    .any(|(handle, _)| &**named.at(bucket.routing_bucket, *handle) == key)
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("shard is loaded");
+            let named = super::BlockObjects::of(&shard.bucket_index);
+            shard.bucket_index.bucket_map.values().any(|bucket| {
+                bucket.deleted_object_index.contains(&object_id)
+                    && bucket
+                        .block_index
+                        .iter()
+                        .any(|(handle, _)| &**named.at(bucket.routing_bucket, *handle) == key)
+            })
         })
     };
 
@@ -950,85 +892,65 @@ fn a_removed_member_does_not_make_its_object_deleted() {
         },
     );
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
-    let report = crate::engine::object_manager::runtime_report(shard);
-    let object = report
-        .objects
-        .iter()
-        .find(|object| object.object_id == object_id)
-        .expect("the object appears in the runtime report");
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard is loaded");
+        let report = crate::engine::object_manager::runtime_report(shard);
+        let object = report
+            .objects
+            .iter()
+            .find(|object| object.object_id == object_id)
+            .expect("the object appears in the runtime report");
 
-    println!("=== the runtime report, after removing one of {MEMBERS} ===");
-    println!(
-        "  live_block_ref_count {} | object: block_refs {} hot {} cold {} deleted {} | deleted={} \
+        println!("=== the runtime report, after removing one of {MEMBERS} ===");
+        println!(
+            "  live_block_ref_count {} | object: block_refs {} hot {} cold {} deleted {} | deleted={} \
          residency={}",
-        report.live_block_ref_count,
-        object.block_ref_count,
-        object.hot_block_ref_count,
-        object.cold_block_ref_count,
-        object.deleted_block_ref_count,
-        object.deleted,
-        object.residency
-    );
+            report.live_block_ref_count,
+            object.block_ref_count,
+            object.hot_block_ref_count,
+            object.cold_block_ref_count,
+            object.deleted_block_ref_count,
+            object.deleted,
+            object.residency
+        );
 
-    // DENOMINATOR: the tombstone has to be in the index for this report to be about anything.
-    //
-    // RESTATED FOR THE COLLAPSED PROJECTION, AND STATED AS THE INVARIANT RATHER THAN AS A NUMBER.
-    // A gated removal KEEPS the block entry -- the block still holds the object's other members, and
-    // dropping the entry would take them with it -- and files ONE tombstone naming the member
-    // removed. So the live count does not fall on a removal here, where ungated it does.
-    //
-    // The arm this describes had never executed before the write path stopped naming live entries:
-    // while it did, `remove_container_element`'s retain matched the element's own entry, dropped
-    // it, and the UNGATED arm ran. So this expectation is not adjusted to fit new behaviour -- the
-    // behaviour's correctness is established independently, by
-    // `write_after_fold::a_gated_removal_leaves_every_other_member_whole_across_a_reload` (the
-    // member is gone and the other eleven are whole, by membership, across a reload) and by
-    // `write_after_fold::gated_removals_file_one_tombstone_per_distinct_element_and_do_not_
-    // accumulate` (one tombstone per distinct element, however many times the removal is issued).
-    // Without those two this would be a test asserting whatever the code does.
-    let (live, tombstoned) = entry_counts(&engine, "set", key);
-    // ONE LIVE ENTRY, UNCONDITIONALLY. This read the gate and chose between `MEMBERS` and
-    // `MEMBERS - 1`; the per-element projection it was choosing against no longer exists, so the
-    // collapsed figure is the only one. The collapsed projection KEEPS the object's block entry and
-    // ADDS one tombstone, which is why this is `MEMBERS` live and not `MEMBERS - 1`.
-    let expected_live = MEMBERS;
-    assert_eq!(
-        (expected_live, 1),
-        (live, tombstoned),
-        "the fixture holds {live} live and {tombstoned} tombstone entries; the collapsed \
-         projection keeps the block entry and adds one tombstone, the per-element one replaces it"
-    );
+        // DENOMINATOR: the tombstone has to be in the index for this report to be about anything.
+        //
+        // The deleted member's separate frame is retired. Its marker must not make the other
+        // eleven live frames, or the containing object, read as deleted.
+        let (live, tombstoned) = entry_counts(&engine, "set", key);
+        let expected_live = MEMBERS - 1;
+        assert_eq!(
+            (expected_live, 1),
+            (live, tombstoned),
+            "the fixture must retain {expected_live} live frames and one deletion marker"
+        );
 
-    assert!(
-        !object.deleted,
-        "ONE REMOVED MEMBER MADE THE WHOLE OBJECT READ AS DELETED. `object.deleted |= block.deleted` \
+        assert!(
+            !object.deleted,
+            "ONE REMOVED MEMBER MADE THE WHOLE OBJECT READ AS DELETED. `object.deleted |= block.deleted` \
          said it from a single block, which was right while the only writer of that flag deleted an \
          object's blocks together and is wrong the moment one removed member carries it."
-    );
-    assert_eq!(
-        1, object.deleted_block_ref_count,
-        "the tombstone is not counted as a deleted block ref ({} of them), which it is",
-        object.deleted_block_ref_count
-    );
-    // THE SAME RESTATEMENT AS THE DENOMINATOR ABOVE, and for the same reason: this counts LIVE
-    // entries, and under the collapsed projection a removal keeps the block entry because the block
-    // still holds the object's other members. What the field must never count is the tombstone,
-    // which is what the name asserts and what the two assertions above this one are actually for --
-    // both of those pass unchanged under either projection.
-    assert_eq!(
-        expected_live,
-        report.live_block_ref_count,
-        "live_block_ref_count is {} where {expected_live} entries are live -- the field is named \
+        );
+        assert_eq!(
+            1, object.deleted_block_ref_count,
+            "the tombstone is not counted as a deleted block ref ({} of them), which it is",
+            object.deleted_block_ref_count
+        );
+        // The report counts surviving data frames, not the retired frame or its marker.
+        assert_eq!(
+            expected_live,
+            report.live_block_ref_count,
+            "live_block_ref_count is {} where {expected_live} entries are live -- the field is named \
          `live` and a tombstone is not one",
-        report.live_block_ref_count
-    );
-    assert_ne!(
-        "deleted", object.residency,
-        "the object's residency reads deleted while {} of its refs are live",
-        MEMBERS - 1
-    );
+            report.live_block_ref_count
+        );
+        assert_ne!(
+            "deleted", object.residency,
+            "the object's residency reads deleted while {} of its refs are live",
+            MEMBERS - 1
+        );
+    });
 }
 
 /// rust-internal: drives SetAdd/SetRemove/SetAdd on ONE member
@@ -1089,11 +1011,10 @@ fn a_re_add_clears_the_tombstone_entry_so_churn_on_one_element_does_not_accumula
             // rebuild has nothing to read a key from.
             let _ = &engine;
         }
-        let is_established = {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&1).expect("shard is loaded");
+        let is_established = engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("shard is loaded");
             !shard.bucket_index.object_block_lookup.is_empty()
-        };
+        });
         println!("=== lookup established = {is_established} (wanted {established}) ===");
         if established {
             assert!(

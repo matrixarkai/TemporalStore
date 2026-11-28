@@ -58,6 +58,20 @@ fn carried_slabs(engine: &TemporalEngine, shard_id: ShardId) -> BTreeSet<u64> {
         .collect()
 }
 
+#[test]
+fn unavailable_physical_capture_is_an_explicit_snapshot_error() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(64 * 1024 * 1024,
+        root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"));
+    engine.load_shard(1);
+    write_records(&engine, 1, "captured", 2);
+    let captured = engine.export_portable_checkpoint_index(1).unwrap();
+    let id = *captured.block_slab_ids.first().expect("fixture needs a physical slab");
+    std::fs::remove_file(root.path().join("blocks").join(format!("block_segment_{id:020}.seg"))).unwrap();
+    assert!(matches!(build_state_image(&engine, 1),
+        Err(RaftError::SnapshotReadUnavailable { shard_id: 1, block_slab_id: Some(missing), .. }) if missing == id));
+}
+
 /// One engine hosting `shards` shards, each shard's writes separated by a slab roll so the
 /// store ends up holding several shards' slabs at once. Shard 2 is deliberately given a roll
 /// mid-window, so it owns a DIFFERENT NUMBER of slabs from every other shard -- that is the

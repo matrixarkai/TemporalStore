@@ -30,7 +30,7 @@
 //!
 //! ```text
 //!     magic            7 bytes   b"TSCPG1\n"
-//!     key spelling     1 byte    how a key in this page spells its index element name
+//!     key spelling     1 byte    how a key in this block spells its index element name
 //!     item count       varint
 //!     per item:
 //!       key length     varint
@@ -54,7 +54,7 @@
 //! An EMPTY value needs no case of its own -- the empty slice is the tail starting at the key's
 //! end, so it encodes in two varints and decodes back to empty.
 //!
-//! ## WHY THE KEY SPELLING IS IN THE PAGE AND NOT IN THE SIGNATURE
+//! ## WHY THE KEY SPELLING IS IN THE BLOCK AND NOT IN THE SIGNATURE
 //!
 //! The obvious alternative was to key each item by the element name STRING, so that selecting an
 //! element is a string compare and nothing has to know the kind. Measured on the shapes this store
@@ -91,7 +91,7 @@
 //!
 //! # WHAT DOES NOT MOVE
 //!
-//! No stored format is retired and no version stamp is spent. The magic DISCRIMINATES: a page
+//! No stored format is retired and no version stamp is spent. The magic DISCRIMINATES: a block
 //! written before this module has no magic, [`decode_container_block`] answers `NotFramed`, and the
 //! read funnel hands the bytes back exactly as it always did. That is the same trade
 //! `encode_feature_block` already makes with `TSFPB1\n` against the JSON blocks that came before it,
@@ -106,7 +106,7 @@
 //! rather than guarded because a guard would have to be a length or checksum the block record
 //! already provides.
 
-/// How a key inside a container page spells the element name its index entry is filed under.
+/// How a key inside a container block spells the element name its index entry is filed under.
 ///
 /// One byte in the block, because the block has to be interpretable WITHOUT the entry that names it
 /// -- that is the entire point of the module -- and the kind is not recoverable from the bytes.
@@ -160,7 +160,7 @@ impl ElementKeySpelling {
         }
     }
 
-    /// The spelling the given stored kind uses, or `None` for a kind whose page is its whole
+    /// The spelling the given stored kind uses, or `None` for a kind whose block is its whole
     /// object and carries no element key.
     ///
     /// Derived from the kind string the write sites already hold, in ONE place, so a fifth
@@ -334,6 +334,42 @@ pub(super) enum Utf8ContainerRangeProjection {
     Values(Vec<Option<std::ops::Range<usize>>>),
     /// The frame could not be walked.
     Corrupt(String),
+}
+
+/// Immutable field names and membership shared by a homogeneous write batch.
+pub(super) struct SharedHashFields {
+    names: Vec<std::sync::Arc<str>>,
+    sorted_names: Vec<std::sync::Arc<str>>,
+    membership: std::collections::HashSet<std::sync::Arc<str>>,
+}
+
+impl SharedHashFields {
+    pub(super) fn new<'a>(fields: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let names: Vec<std::sync::Arc<str>> = fields.map(std::sync::Arc::from).collect();
+        let membership: std::collections::HashSet<_> = names.iter().cloned().collect();
+        if membership.len() != names.len() {
+            return None;
+        }
+        let mut sorted_names = names.clone();
+        sorted_names.sort_unstable();
+        Some(Self { names, sorted_names, membership })
+    }
+
+    pub(super) fn names(&self) -> &[std::sync::Arc<str>] {
+        &self.names
+    }
+
+    pub(super) fn sorted_names(&self) -> &[std::sync::Arc<str>] {
+        &self.sorted_names
+    }
+
+    pub(super) fn matches<'a>(&self, fields: impl Iterator<Item = &'a str>) -> bool {
+        self.names.iter().map(|name| name.as_ref()).eq(fields)
+    }
+
+    pub(super) fn contains(&self, field: &str) -> bool {
+        self.membership.contains(field)
+    }
 }
 
 /// The requested-name index shared by every row in one hash projection batch.
@@ -535,16 +571,17 @@ where
     K: AsRef<[u8]>,
     V: AsRef<[u8]>,
 {
+    encode_utf8_container_iter(items.iter().map(|(key, value)| (key.as_ref(), value.as_ref())))
+}
+
+pub(super) fn encode_utf8_container_iter<'a>(
+    items: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone + ExactSizeIterator,
+) -> Vec<u8> {
     encode_live_container_block(
         ElementKeySpelling::Utf8,
         items.len(),
-        items
-            .iter()
-            .map(|(key, value)| (key.as_ref(), value.as_ref())),
-        items
-            .iter()
-            .map(|(key, value)| key.as_ref().len() + value.as_ref().len() + 6)
-            .sum(),
+        items.clone(),
+        items.map(|(key, value)| key.len() + value.len() + 6).sum(),
     )
 }
 
@@ -710,12 +747,12 @@ fn frame_header(
     };
     let Some(byte) = bytes.get(CONTAINER_BLOCK_MAGIC.len()).copied() else {
         return Some(Err(String::from(
-            "container page is the magic and nothing else, so it names no key spelling",
+            "container block is the magic and nothing else, so it names no key spelling",
         )));
     };
     Some(
         ElementKeySpelling::from_byte(byte)
-            .ok_or_else(|| format!("container page names key spelling {byte}, which is not one"))
+            .ok_or_else(|| format!("container block names key spelling {byte}, which is not one"))
             .map(|spelling| (shape, spelling)),
     )
 }
@@ -768,6 +805,25 @@ fn take_item<'a>(
         .map(|(key, value, deleted)| (key, value.to_vec(), deleted))
 }
 
+/// Match a complete UTF-8 field projection without allocating keys or values.
+pub(super) fn matches_utf8_projection(bytes: &[u8], fields: &[std::sync::Arc<str>]) -> bool {
+    let Some(Ok((shape, ElementKeySpelling::Utf8))) = frame_header(bytes) else {
+        return false;
+    };
+    let mut cursor = CONTAINER_BLOCK_MAGIC.len() + 1;
+    let Ok(count) = take_varint(bytes, &mut cursor, "item count") else { return false };
+    if count != fields.len() as u64 {
+        return false;
+    }
+    for (index, field) in fields.iter().enumerate() {
+        match take_item_bytes(bytes, &mut cursor, index as u64, shape) {
+            Ok((key, _, false)) if key == field.as_bytes() => {}
+            _ => return false,
+        }
+    }
+    cursor == bytes.len()
+}
+
 /// Ask a payload for one element's value, without building every other item.
 ///
 /// `element_name` is the index's spelling, which is what every reader has in hand: the read funnel is
@@ -787,10 +843,16 @@ pub(super) fn select_container_element(bytes: &[u8], element_name: &str) -> Cont
     // block's own first eight bytes, real score or placeholder alike, are never examined. Every
     // other spelling keeps the exact-key comparison, which stays correct because none of them
     // dropped anything from what the element name spells.
-    enum Wanted {
-        Key(Vec<u8>),
+    //
+    // THE EXACT-KEY ARM BORROWS ITS KEY. A hash field and a list word are compared as the bytes
+    // their element name already holds (or eight bytes on the stack), so a point read of one of
+    // those does not build a `Vec` to search with -- one allocation per read, one per field of a
+    // whole-hash read. Only the arms that decode a member still own one.
+    enum Wanted<'k> {
+        Key(std::borrow::Cow<'k, [u8]>),
         Member(Vec<u8>),
     }
+    let mut key_scratch = [0_u8; 8];
     let wanted = if matches!(
         spelling,
         ElementKeySpelling::ScoreThenMember | ElementKeySpelling::ScoreThenMemberName
@@ -802,7 +864,7 @@ pub(super) fn select_container_element(bytes: &[u8], element_name: &str) -> Cont
             None => return ContainerElementRead::Absent,
         }
     } else {
-        match element_key_from_element_name(spelling, element_name) {
+        match element_key_view(spelling, element_name, &mut key_scratch) {
             Some(key) => Wanted::Key(key),
             // The frame is fine and this element name is not one its spelling can name, so no item
             // in it can be the one asked for. An answer, not a corruption.
@@ -818,7 +880,7 @@ pub(super) fn select_container_element(bytes: &[u8], element_name: &str) -> Cont
         match take_item_bytes(bytes, &mut cursor, index, shape) {
             Ok((key, value, deleted)) => {
                 let matched = match &wanted {
-                    Wanted::Key(key_wanted) => key == key_wanted.as_slice(),
+                    Wanted::Key(key_wanted) => key == key_wanted.as_ref(),
                     // THE MEMBER SUFFIX ONLY -- never the first eight bytes, which this spelling's
                     // element name no longer names.
                     Wanted::Member(member) => key.get(8..) == Some(member.as_slice()),
@@ -975,7 +1037,7 @@ pub(super) fn member_from_element_name(element_name: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// The index element name a page key spells.
+/// The index element name a block key spells.
 ///
 /// Inverse of [`element_key_from_element_name`]. `None` where the key cannot spell one at all -- a
 /// hash field that is not valid UTF-8, a list word that is not eight bytes -- which is a corrupt
@@ -1016,7 +1078,7 @@ pub(super) fn element_name_from_element_key(
     }
 }
 
-/// The page key an element name spells.
+/// The block key an element name spells.
 ///
 /// Inverse of [`element_name_from_element_key`]. `None` where the element name is not one this spelling
 /// can produce -- which is how a reader asking a set block for an element name that is not hex gets
@@ -1025,13 +1087,33 @@ pub(super) fn element_key_from_element_name(
     spelling: ElementKeySpelling,
     element_name: &str,
 ) -> Option<Vec<u8>> {
+    let mut scratch = [0_u8; 8];
+    element_key_view(spelling, element_name, &mut scratch).map(std::borrow::Cow::into_owned)
+}
+
+/// The same key, borrowed wherever the spelling already holds its bytes.
+///
+/// A hash field IS its element name, and a list element name is sixteen hex digits that read back as
+/// one eight-byte word, so neither needs a heap allocation to be compared against a stored key: the
+/// first lends the name's own bytes and the second is written into `scratch`. Only the spellings that
+/// decode a member (set and zset hex or tagged names) build a `Vec`. This is the one home of the
+/// rule: [`element_key_from_element_name`] is this function with the borrow turned into a copy, so
+/// the owned key and the borrowed key cannot disagree.
+pub(super) fn element_key_view<'a>(
+    spelling: ElementKeySpelling,
+    element_name: &'a str,
+    scratch: &'a mut [u8; 8],
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    use std::borrow::Cow;
     match spelling {
-        ElementKeySpelling::Utf8 => Some(element_name.as_bytes().to_vec()),
+        ElementKeySpelling::Utf8 => Some(Cow::Borrowed(element_name.as_bytes())),
         // BOTH SPELLINGS, for `Hex` as well as for `Name`. A hex element name is what every block on
         // disk today is filed under; a tagged one is what a later writer will file. Accepting both
         // in the one arm is what makes the two interchangeable for a reader, and it cannot widen
         // what `Hex` accepts by accident, because a hex string never begins with the tag.
-        ElementKeySpelling::Hex | ElementKeySpelling::Name => member_from_element_name(element_name),
+        ElementKeySpelling::Hex | ElementKeySpelling::Name => {
+            member_from_element_name(element_name).map(Cow::Owned)
+        }
         ElementKeySpelling::ScoreThenMember | ElementKeySpelling::ScoreThenMemberName => {
             // LOSSY BY DESIGN, IN THIS ONE ARM ONLY. The element name used to be the score and the
             // member both; it is the member alone now, so this direction cannot recover the score
@@ -1053,14 +1135,15 @@ pub(super) fn element_key_from_element_name(
             let mut key = Vec::with_capacity(8 + member.len());
             key.extend_from_slice(&[0u8; 8]);
             key.extend_from_slice(&member);
-            Some(key)
+            Some(Cow::Owned(key))
         }
         ElementKeySpelling::BiasedWord => {
             if element_name.len() != 16 {
                 return None;
             }
             let biased = u64::from_str_radix(element_name, 16).ok()?;
-            Some(biased.to_be_bytes().to_vec())
+            *scratch = biased.to_be_bytes();
+            Some(Cow::Borrowed(&scratch[..]))
         }
     }
 }
@@ -1185,6 +1268,31 @@ pub(super) fn tombstone_block(kind: &str, element_name: &str) -> Option<Vec<u8>>
 #[cfg(test)]
 mod member_element_name_tests {
     use super::*;
+
+    #[test]
+    fn shared_registration_projection_requires_a_complete_live_frame() {
+        let fields = [std::sync::Arc::from("first"), std::sync::Arc::from("second")];
+        let payload = vec![b'x'; 16 * 1024];
+        let frame = encode_container_block(ElementKeySpelling::Utf8,
+            &[(b"first".as_slice(), payload.as_slice()), (b"second", b"second")]);
+        assert!(matches_utf8_projection(&frame, &fields));
+        assert!(!matches_utf8_projection(&frame, &[fields[1].clone(), fields[0].clone()]));
+        assert!(!matches_utf8_projection(&frame, &fields[..1]));
+        assert!(!matches_utf8_projection(&frame, &[]));
+        for end in 0..frame.len() {
+            assert!(!matches_utf8_projection(&frame[..end], &fields), "cut at {end}");
+        }
+        let mut trailing = frame.clone();
+        trailing.push(0);
+        assert!(!matches_utf8_projection(&trailing, &fields));
+        let removed = encode_container_block_items(ElementKeySpelling::Utf8,
+            &[ContainerBlockWrite::live(b"first", b"one"), ContainerBlockWrite::removed(b"second")]);
+        assert!(!matches_utf8_projection(&removed, &fields));
+        let other = encode_container_block(ElementKeySpelling::Hex,
+            &[(b"first".as_slice(), b"one".as_slice()), (b"second", b"two")]);
+        assert!(!matches_utf8_projection(&other, &fields));
+        assert!(!matches_utf8_projection(b"plain bytes", &fields));
+    }
 
     #[test]
     fn owned_utf8_rows_encode_identically_without_pair_vectors() {

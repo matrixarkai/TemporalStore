@@ -24,6 +24,9 @@ use crate::block_store::ElementEntry;
 use crate::sdk::v1;
 use crate::wal::{StagedBlock, WalOutcomeItem, WriteAheadLogRecord, WriteAheadLogRecordMetadata};
 
+#[path = "wal_indexed.rs"]
+pub(crate) mod indexed;
+
 /// Marks a payload as protobuf.
 ///
 /// A text payload always starts with `{`, so one byte separates the two and a log written before
@@ -225,6 +228,9 @@ fn decompress_payload(framed: &[u8]) -> Result<Vec<u8>, String> {
 
 /// The decompressed length this frame declares, when it declares one this will size for.
 fn declared_inflated_len(framed: &[u8]) -> Option<usize> {
+    if let Some(length) = indexed::inflated_len(framed) {
+        return capacity_within_bound(length);
+    }
     capacity_within_bound(zstd::zstd_safe::get_frame_content_size(framed).ok()??)
 }
 
@@ -282,7 +288,7 @@ fn unescape_newlines(bytes: &[u8]) -> Result<Vec<u8>, String> {
 ///
 /// Order is the wire contract: a code means the same kind forever. A kind missing from this list
 /// travels as its name, which is what keeps the list from having to be exhaustive.
-const KIND_CODES: &[&str] = &[
+pub(crate) const KIND_CODES: &[&str] = &[
     "string",
     "hash",
     "set",
@@ -579,7 +585,7 @@ fn item_to_proto_with_object_id(
         // A known kind travels as a code; anything else keeps its name.
         kind_name: match kind_code(&item.kind) {
             Some(_) => None,
-            None => Some(item.kind.clone()),
+            None => Some(item.kind.clone().into()),
         },
         kind_code: kind_code(&item.kind),
         routing_bucket: Some(item.routing_bucket),
@@ -819,12 +825,13 @@ fn item_from_proto_with_object_id(
     command_key: Option<&str>,
     derived_object_id: Option<u64>,
 ) -> WalOutcomeItem {
+    // A coded kind is a borrow of the roster, so replay builds no string for it.
     let kind = item
         .kind_code
         .and_then(kind_from_code)
-        .map(str::to_string)
-        .or(item.kind_name)
-        .unwrap_or_default();
+        .map(crate::wal_outcome_kind::OutcomeKind::of)
+        .or_else(|| item.kind_name.map(crate::wal_outcome_kind::OutcomeKind::from))
+        .unwrap_or_else(|| crate::wal_outcome_kind::OutcomeKind::of(""));
     // Absent means the record's own command says it, which is the only thing it can mean:
     // the writer omits it exactly when the two agree. This stays FIRST because `object_id` is
     // derived from it below -- restoring later would derive an id against an empty key, which is
@@ -1094,6 +1101,15 @@ fn record_parts(record: &WriteAheadLogRecord) -> Result<RecordParts<'_>, String>
 
 impl RecordParts<'_> {
     fn put(&self, record: &WriteAheadLogRecord, out: &mut Vec<u8>) -> Result<(), String> {
+        self.put_header(record, out)?;
+        let implied = implied_staged_object_id(record);
+        for block in &record.staged_blocks {
+            crate::raft::wal_proto::put_staged_block(6, block, implied, out);
+        }
+        Ok(())
+    }
+
+    fn put_header(&self, record: &WriteAheadLogRecord, out: &mut Vec<u8>) -> Result<(), String> {
         crate::raft::wal_proto::put_varint_field(1, record.shard_id, out);
         crate::raft::wal_proto::put_varint_field(2, record.sequence, out);
         if let Some(command) = self.command.as_ref() {
@@ -1104,10 +1120,6 @@ impl RecordParts<'_> {
         self.tail.encode(out).map_err(|err| err.to_string())?;
         for (item, derived) in record.outcomes.iter().zip(self.items.iter()) {
             put_wal_item(5, item, derived, out);
-        }
-        let implied = implied_staged_object_id(record);
-        for block in &record.staged_blocks {
-            crate::raft::wal_proto::put_staged_block(6, block, implied, out);
         }
         Ok(())
     }
@@ -1181,9 +1193,93 @@ pub(crate) fn encode(record: &WriteAheadLogRecord) -> Result<Vec<u8>, String> {
     })
 }
 
+/// Encode a complete binary frame while retaining the caller's output allocation.
+pub(crate) fn encode_binary_frame_into(
+    record: &WriteAheadLogRecord,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    out.clear();
+    let result = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::LogRecord, || {
+        let prepared = prepare(record)?;
+        if !compress_records_enabled() || prepared.parts.len < COMPRESSION_MIN_BYTES {
+            return crate::log_framing::encode_framed_into(
+                prepared.payload_len(), |out| prepared.put(record, out), out,
+            ).map_err(|err| err.to_string())?;
+        }
+        let parts = prepared.parts;
+        if indexed::eligible(record, parts.len) {
+            indexed::encode(record, &parts, out)?;
+            crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
+            return Ok(());
+        }
+        ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.clear();
+            reserve_encode_capacity(&mut scratch, parts.len);
+            let result = (|| {
+                parts.put(record, &mut scratch)?;
+                if compress_payload_into(&scratch, out) {
+                    crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
+                    Ok(())
+                } else {
+                    // The failed compression trial already encoded the record; do not encode it twice.
+                    crate::log_framing::encode_framed_into(scratch.len() + 1,
+                        |out| {
+                            out.push(RAW_PAYLOAD_MARKER);
+                            out.extend_from_slice(&scratch);
+                            Ok::<(), String>(())
+                        }, out,
+                    ).map_err(|err| err.to_string())?
+                }
+            })();
+            if scratch.capacity() > MAX_ENCODE_SCRATCH_BYTES {
+                *scratch = Vec::new();
+            }
+            result
+        })
+    });
+    if result.is_err() {
+        out.clear();
+    }
+    result
+}
+
+fn reserve_encode_capacity(out: &mut Vec<u8>, required: usize) {
+    if out.capacity() < required {
+        let step = 64 * 1024;
+        let capacity = if required <= step {
+            required.next_power_of_two()
+        } else {
+            required.div_ceil(step).saturating_mul(step)
+        };
+        // Avoid doubling a nearly full scratch past its retention limit for a few extra bytes.
+        out.reserve_exact(capacity.saturating_sub(out.len()));
+    }
+}
+
+fn compress_payload_into(encoded: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if encoded.len() < COMPRESSION_MIN_BYTES {
+        return false;
+    }
+    reserve_encode_capacity(out, zstd::zstd_safe::compress_bound(encoded.len())
+        + crate::log_framing::MAX_BINARY_HEADER_BYTES + 1);
+    RECORD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok();
+        }
+        slot.as_mut()?.compress_to_buffer(encoded, out).ok()
+    }).is_some_and(|written| written < encoded.len())
+}
+
+#[cfg(test)]
+#[path = "wal_proto_frame_buffer_tests.rs"]
+mod frame_buffer_tests;
+
 fn encode_inner(record: &WriteAheadLogRecord) -> Result<Vec<u8>, String> {
     let parts = record_parts(record)?;
-    if compress_records_enabled() {
+    if compress_records_enabled() && parts.len >= COMPRESSION_MIN_BYTES {
         // Compression cannot use the borrowing writer above: that path reserves the frame from
         // `payload_len()` before the payload exists, and how long a compressed payload will be is
         // not knowable until it has been compressed. So this arm builds the payload first and the
@@ -1205,20 +1301,18 @@ fn encode_inner(record: &WriteAheadLogRecord) -> Result<Vec<u8>, String> {
             }
             Ok(compressed)
         })?;
-        if let Some(compressed) = compressed {
+        if let Some(mut compressed) = compressed {
             let escaping = !crate::log_framing::binary_frame_enabled();
-            let mut out = Vec::with_capacity(compressed.len() + 8);
-            out.push(if escaping {
-                COMPRESSED_ESCAPED_PAYLOAD_MARKER
-            } else {
-                COMPRESSED_RAW_PAYLOAD_MARKER
-            });
             if escaping {
+                let mut out = Vec::with_capacity(compressed.len() + 8);
+                out.push(COMPRESSED_ESCAPED_PAYLOAD_MARKER);
                 out.extend_from_slice(&escape_newlines(&compressed));
-            } else {
-                out.extend_from_slice(&compressed);
+                return Ok(out);
             }
-            return Ok(out);
+            // Compression keeps only frames shorter than the input, leaving room in its
+            // compress_bound-sized buffer for the marker without another allocation.
+            compressed.insert(0, COMPRESSED_RAW_PAYLOAD_MARKER);
+            return Ok(compressed);
         }
         // Not worth compressing. Fall through and write it the way it would have been written
         // anyway, under its own marker -- a reader cannot tell that this record was considered.
@@ -1244,6 +1338,22 @@ fn encode_inner(record: &WriteAheadLogRecord) -> Result<Vec<u8>, String> {
 
 /// Decode a payload this module wrote. The caller has already checked the marker byte.
 pub(crate) fn decode(payload: &[u8]) -> Result<WriteAheadLogRecord, String> {
+    record_from_proto(decode_message(payload)?)
+}
+
+/// Read carried data without rebuilding outcomes that only recovery consumes.
+pub(crate) fn decode_carried_blocks(payload: &[u8]) -> Result<Vec<StagedBlock>, String> {
+    let message = decode_message(payload)?;
+    // Commands and omitted identities can supply a block's identity. Keep their full restore
+    // path, including its validation, instead of guessing at an implied object id.
+    if message.command.is_some() || message.staged_blocks.iter().any(|block| block.object_id.is_none()) {
+        return record_from_proto(message).map(|record| record.staged_blocks);
+    }
+    let _ = message.metadata.map(metadata_from_proto).transpose()?;
+    Ok(staged_blocks_from_proto(message.staged_blocks, None))
+}
+
+fn decode_message(payload: &[u8]) -> Result<v1::EngineWalRecord, String> {
     let body = &payload[1..];
     let marker = payload.first().copied();
     let escaped = marker == Some(BINARY_PAYLOAD_MARKER)
@@ -1264,7 +1374,10 @@ pub(crate) fn decode(payload: &[u8]) -> Result<WriteAheadLogRecord, String> {
     } else {
         framed
     };
-    let message = v1::EngineWalRecord::decode(bytes).map_err(|err| err.to_string())?;
+    v1::EngineWalRecord::decode(bytes).map_err(|err| err.to_string())
+}
+
+fn record_from_proto(message: v1::EngineWalRecord) -> Result<WriteAheadLogRecord, String> {
     // Absent is a legitimate record now, not a malformed one: it carries results instead.
     let command = match message.command.and_then(|command| command.kind) {
         Some(kind) => Some(
@@ -1308,22 +1421,23 @@ pub(crate) fn decode(payload: &[u8]) -> Result<WriteAheadLogRecord, String> {
         sequence: message.sequence,
         command,
         metadata: message.metadata.map(metadata_from_proto).transpose()?,
-        staged_blocks: message
-            .staged_blocks
-            .into_iter()
-            .map(|block| StagedBlock {
-                object_id: block.object_id.or(implied).unwrap_or_default(),
-                // Never defaulted the way the object id is. An absent element name MEANS the block is
-                // its whole object, and inventing one would make a string block claim to be an
-                // element; an absent one on a record written before this field existed means the
-                // same thing that record has always meant.
-                element_name: block.element_name.map(std::sync::Arc::from),
-                bytes: block.block,
-            })
-            .collect(),
+        staged_blocks: staged_blocks_from_proto(message.staged_blocks, implied),
         outcomes,
     })
 }
+
+fn staged_blocks_from_proto(blocks: Vec<v1::WalStagedBlock>, implied: Option<u64>) -> Vec<StagedBlock> {
+    blocks.into_iter().map(|block| StagedBlock {
+        object_id: block.object_id.or(implied).unwrap_or_default(),
+        // An absent name denotes the whole object, not an unnamed container element.
+        element_name: block.element_name.map(std::sync::Arc::from),
+        bytes: block.block,
+    }).collect()
+}
+
+#[cfg(test)]
+#[path = "wal_carried_read_tests.rs"]
+mod carried_read_tests;
 
 
 #[cfg(test)]
@@ -1334,7 +1448,7 @@ mod command_key_tests {
 
     fn outcome(key: &str, element_name: Option<&str>) -> WalOutcomeItem {
         WalOutcomeItem {
-            kind: "string".to_string(),
+            kind: "string".into(),
             object_key: key.to_string(),
             element_name: element_name.map(str::to_string),
             object_id: crate::engine::hashing::stable_block_object_id(
@@ -1555,7 +1669,7 @@ mod tests {
             value: (0..4096u32).map(|index| (index % 7) as u8).collect(),
         }));
         record.outcomes = vec![crate::wal::WalOutcomeItem {
-            kind: "page".to_string(),
+            kind: "page".into(),
             object_key: "tenant/1/object/9".to_string(),
             element_name: Some("body".to_string()),
             object_id: 9,
@@ -1643,10 +1757,8 @@ mod tests {
 
     /// What `encode` allocates, compressed against raw.
     ///
-    /// The compressed arm builds three buffers per record: the payload, the compressed copy of it,
-    /// and the output the compressed copy is then memcpy'd into. `compress_to_buffer` could put the
-    /// compressor straight into the output and remove the middle one. This measures what that is
-    /// worth before anyone writes it.
+    /// The compressed binary arm retains a payload scratch buffer and the compressor output.
+    /// The marker is inserted into that output rather than copied into a third buffer.
     #[test]
     #[ignore]
     #[cfg(feature = "alloc-probe")]
@@ -1703,7 +1815,7 @@ mod tests {
                 value: vec![1u8; 16],
             }));
             record.outcomes = vec![crate::wal::WalOutcomeItem {
-                kind: "page".to_string(),
+                kind: "page".into(),
                 object_key: "tenant/1/object/9".to_string(),
                 element_name: Some("body".to_string()),
                 object_id: 9,
@@ -1794,7 +1906,7 @@ mod tests {
                                     for routing_bucket in [0u32, 8539] {
                                         for address in addresses.iter() {
                                             let item = crate::wal::WalOutcomeItem {
-                                                kind: kind.to_string(),
+                                                kind: kind.into(),
                                                 object_key: object_key.to_string(),
                                                 element_name: element_name.map(str::to_string),
                                                 object_id,
@@ -1942,6 +2054,15 @@ mod tests {
 
         std::env::set_var("TS_WAL_COMPRESS_RECORDS", "1");
         let compressed = encode(&record).expect("encodes with compression on");
+        if compressed.first() == Some(&COMPRESSED_RAW_PAYLOAD_MARKER) {
+            let mut encoded = Vec::new();
+            record_parts(&record)
+                .unwrap()
+                .put(&record, &mut encoded)
+                .unwrap();
+            let expected = compress_payload(&encoded).expect("compresses");
+            assert_eq!(&compressed[1..], expected.as_slice());
+        }
         // "0", not unset. Unset is ON now, and this line said "off" while meaning "default" -- the
         // kind of test that keeps passing through exactly the change it should have caught.
         std::env::set_var("TS_WAL_COMPRESS_RECORDS", "0");
@@ -2043,7 +2164,7 @@ mod tests {
             value: vec![4; 20],
         }));
         with_outcomes.outcomes = vec![crate::wal::WalOutcomeItem {
-            kind: "page".to_string(),
+            kind: "page".into(),
             object_key: "tenant/1/object/9".to_string(),
             element_name: Some("body".to_string()),
             object_id: 9,
@@ -2068,7 +2189,7 @@ mod tests {
             batch_index: Some(0),
         });
         everything.outcomes = vec![crate::wal::WalOutcomeItem {
-            kind: "page".to_string(),
+            kind: "page".into(),
             object_key: "tenant/1/object/10".to_string(),
             element_name: None,
             object_id: 10,
@@ -2193,7 +2314,7 @@ mod tests {
     /// both paths and untouched by this change.
     fn outcome_with_object_id(object_id: u64) -> crate::wal::WalOutcomeItem {
         crate::wal::WalOutcomeItem {
-            kind: "page".to_string(),
+            kind: "page".into(),
             object_key: "tenant/1/object/9".to_string(),
             element_name: None,
             object_id,
