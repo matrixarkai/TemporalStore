@@ -2802,6 +2802,29 @@ impl TemporalEngine {
         self.materialize_resident_blocks_where(shard_id, |object_id| retiring.contains(&object_id))
     }
 
+    pub(crate) fn materialize_periodic_resident_blocks(
+        &self,
+        shard_id: ShardId,
+        max_blocks: usize,
+    ) -> usize {
+        let resident = self.wal_resident_block_count(shard_id);
+        if resident == 0 {
+            return 0;
+        }
+        if max_blocks != 0 {
+            // A bounded pass cannot release the WAL tail just by copying its last live frame.
+            let last = self.wal_store.cached_last_sequence(shard_id);
+            let registered = super::block_in_wal::min_registered_sequence(
+                &self.block_store, shard_id, &self.wal_store,
+            );
+            if last != 0 && registered == Some(last) {
+                return 0;
+            }
+        }
+        let keep = if max_blocks == 0 { 0 } else { resident.saturating_sub(max_blocks) };
+        self.materialize_oldest_resident_blocks(shard_id, keep)
+    }
+
     pub fn materialize_synthetic_blocks(&self, shard_id: ShardId) -> usize {
         self.materialize_resident_blocks_where(shard_id, |_| true)
     }

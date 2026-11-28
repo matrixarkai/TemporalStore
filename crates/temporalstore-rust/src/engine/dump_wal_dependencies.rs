@@ -1087,6 +1087,7 @@ mod tests {
         use crate::data_node::{DataNodeRuntime, DataNodeRuntimeOptions, StorageManagerOptions};
         let root = tempfile::tempdir().unwrap();
         let source = engine_at(root.path());
+        source.wal_store.disable_background_flush_for_test();
         source.load_shard(1);
         assert!(source.set_config(SetConfigRequest {
             shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
@@ -1098,8 +1099,8 @@ mod tests {
             state.unwrap().string_address("selected").unwrap()
         });
         assert!(crate::wal_record::is_wal_resident(resident.block_slab_id()));
-        let runtime = DataNodeRuntime::new(source.clone(), DataNodeRuntimeOptions {
-            worker_threads: 1, max_queue_depth: 4, max_background_queue_depth: 2,
+        let runtime = DataNodeRuntime::new_without_workers_with_options(source.clone(), DataNodeRuntimeOptions {
+            worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
         });
         let mut options = StorageManagerOptions::default();
         options.dirty_bucket_pressure = 1;
@@ -1134,9 +1135,11 @@ mod tests {
         assert_eq!(source.wal_store.block_retention_floor(1), floor);
         let idle_after = source.block_store.stats();
         assert_eq!((after.writes, after.bytes_written), (idle_after.writes, idle_after.bytes_written));
+        // The inline stage needs no queue worker holding the original engine and its WAL lock.
         drop(runtime);
         drop(source);
         let reopened = engine_at(root.path());
+        reopened.wal_store.disable_background_flush_for_test();
         reopened.load_shard(1);
         reopened.validate_bucket_dump_manifest(&manifests[0]).unwrap();
         let got = reopened.execute(ExecuteRequest {
@@ -1144,6 +1147,45 @@ mod tests {
         });
         assert!(got.status.ok);
         assert_eq!(got.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
+
+        let previous_tail = reopened.wal_store.stats_without_rescan(1).last_sequence;
+        let write = reopened.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: "later".into(), value: vec![9; 64] },
+        });
+        assert!(write.status.ok, "{:?}", write.status);
+        reopened.shards.with_state(1, |state| {
+            let later = state.unwrap().string_address("later").unwrap();
+            assert!(crate::wal_record::is_wal_resident(later.block_slab_id()));
+        });
+        let flush = reopened.wal_store.flush(1).unwrap();
+        assert!(flush.synced && flush.last_sequence > previous_tail, "{previous_tail} {flush:?}");
+        assert!(
+            super::super::block_in_wal::min_registered_sequence(&reopened.block_store, 1, &reopened.wal_store)
+                .is_some_and(|floor| floor < flush.last_sequence),
+            "the earlier block must pin a sequence before the durable tail",
+        );
+        let runtime = DataNodeRuntime::new_without_workers_with_options(reopened.clone(), DataNodeRuntimeOptions {
+            worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
+        });
+        let next = runtime.run_wal_reclaim_slot_for_test(1, &options);
+        assert!(next.status.ok && next.wal_reclaim_round.dumped, "{next:?}");
+        assert_eq!(next.wal_reclaim_round.moved_blocks, 1);
+        reopened.shards.with_state(1, |state| {
+            let shard = state.unwrap();
+            let earlier = shard.string_address("selected").unwrap();
+            let later = shard.string_address("later").unwrap();
+            assert!(!crate::wal_record::is_wal_resident(earlier.block_slab_id()));
+            assert!(crate::wal_record::is_wal_resident(later.block_slab_id()));
+        });
+        reopened.cache.invalidate_shard(1).unwrap();
+        for (key, value) in [("selected", 7), ("later", 9)] {
+            let got = reopened.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: key.into() },
+            });
+            assert!(got.status.ok);
+            assert_eq!(got.response, CommandResponse::Bytes { value: Some(vec![value; 64]) });
+        }
     }
 
     #[test]
