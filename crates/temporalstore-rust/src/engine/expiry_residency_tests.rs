@@ -357,7 +357,21 @@ fn bounded_expiry_resumes_past_a_resident_prefix_when_hot_expiry_is_disabled() {
     assert_bounded_expiry_crosses_residency_prefix(true);
 }
 
+#[test]
+fn scheduled_cold_expiry_does_not_borrow_the_hot_scan_budget() {
+    assert_bounded_expiry_crosses_residency_prefix_with_hot_limit(true, 100);
+}
+
 fn assert_bounded_expiry_crosses_residency_prefix(cold_target: bool) {
+    assert_bounded_expiry_crosses_residency_prefix_with_hot_limit(
+        cold_target, usize::from(!cold_target),
+    );
+}
+
+fn assert_bounded_expiry_crosses_residency_prefix_with_hot_limit(
+    cold_target: bool,
+    hot_limit: usize,
+) {
     const PREFIX: usize = 1_025;
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_at(dir.path(), "cache");
@@ -392,22 +406,76 @@ fn assert_bounded_expiry_crosses_residency_prefix(cold_target: bool) {
     }
     let request = ShardExpirySweepRequest {
         shard_id: 1,
-        max_hot_buckets_per_round: usize::from(!cold_target),
-        max_cold_buckets_per_round: 1,
+        max_hot_buckets_per_round: hot_limit,
+        max_cold_buckets_per_round: if hot_limit > 1 { 5 } else { 1 },
         load_cold_buckets: cold_target,
         ..Default::default()
     };
     let before = engine.block_store.stats().bytes_read;
-    assert_eq!(engine.sweep_expired_records_for_maintenance(request.clone())
-        .unwrap().expired_records_removed, 0);
-    assert_eq!(engine.sweep_expired_records_for_maintenance(request)
-        .unwrap().expired_records_removed, 1);
+    if hot_limit > 1 {
+        let wal_before = engine.write_ahead_log_store().cached_last_sequence(1);
+        let disabled = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+            max_hot_buckets_per_round: 0, max_cold_buckets_per_round: 0, ..request.clone()
+        }).unwrap();
+        assert_eq!((disabled.hot_buckets_scanned, disabled.cold_buckets_scanned,
+            disabled.scanned_records, disabled.expired_records_removed), (0, 0, 0, 0));
+        assert_eq!(engine.write_ahead_log_store().cached_last_sequence(1), wal_before);
+    }
+    let first = engine.sweep_expired_records_for_maintenance(request.clone()).unwrap();
+    if hot_limit > 1 {
+        engine.shards.with_state(1, |state| {
+            let shard = state.unwrap();
+            let [hot_cursor, cold_cursor] = &shard.expiry_scan_positions;
+            // The resident pass filled its 100-selection limit. The cold pass
+            // saw no cold keys and stopped at its independent 1,024-entry cap.
+            assert_eq!(hot_cursor.as_ref().map(|(at, key)| (*at, key.as_ref())),
+                Some((1, cold[99].as_str())));
+            assert_eq!(cold_cursor.as_ref().map(|(at, key)| (*at, key.as_ref())),
+                Some((1, cold[1023].as_str())));
+        });
+    }
+    assert_eq!(first.cold_buckets_scanned, usize::from(!cold_target));
+    let first_removed = if cold_target { hot_limit } else { 0 };
+    assert_eq!(first.expired_records_removed, first_removed);
+    // Replace a key from the committed hot prefix through the ordinary TTL writer.
+    let renewed = if hot_limit > 1 {
+        let key = &cold[0];
+        engine.shards.with_state(1, |state| {
+            assert!(!state.unwrap().strings().contains_key(key.as_str()));
+        });
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSetEx {
+                key: key.clone(), value: b"renewed".to_vec(), ttl_ms: 3_600_000,
+            },
+        }).status.ok);
+        Some(engine.shards.with_state(1, |state| {
+            state.unwrap().expires_at_ms()[key.as_str()]
+        }))
+    } else {
+        None
+    };
+    let second = engine.sweep_expired_records_for_maintenance(request).unwrap();
+    assert_eq!(second.cold_buckets_scanned, 1);
+    let second_hot_removed = if cold_target { hot_limit } else { 0 };
+    assert_eq!(second.expired_records_removed, second_hot_removed + 1);
     assert_eq!(engine.block_store.stats().bytes_read, before);
-    engine.shards.with_state(1, |shard| {
+    let retained = PREFIX - first_removed - second_hot_removed + usize::from(renewed.is_some());
+    let assert_survivors = |engine: &TemporalEngine| engine.shards.with_state(1, |shard| {
         let shard = shard.unwrap();
         assert!(!shard.strings().contains_key(hot));
-        assert!(cold.iter().all(|key| shard.strings().contains_key(key.as_str())));
+        if let Some(deadline) = renewed {
+            assert_eq!(shard.expires_at_ms()[cold[0].as_str()], deadline);
+        }
+        assert_eq!(cold.iter().filter(|key| shard.strings().contains_key(key.as_str())).count(), retained);
     });
+    assert_survivors(&engine);
+    if hot_limit > 1 {
+        engine.write_ahead_log_store().flush(1).unwrap();
+        drop(engine);
+        let reopened = engine_at(dir.path(), "cache-reopened");
+        assert_survivors(&reopened);
+    }
 }
 
 #[test]

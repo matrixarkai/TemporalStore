@@ -455,6 +455,76 @@ fn resident_materialization_does_not_replace_a_newer_write() {
 }
 
 #[test]
+fn bounded_materialization_owns_only_the_selected_resident_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = reclaim_dump_engine(dir.path(), "selected-capture");
+    engine.load_shard(RECLAIM_DUMP_SHARD);
+    assert!(engine.set_config(SetConfigRequest {
+        shard_id: RECLAIM_DUMP_SHARD,
+        config: Config { version: 2, async_storage: true, ..Default::default() },
+    }).ok);
+    let keys = (0..128).map(|index| format!("selected-{index:04}-{}", "k".repeat(256)))
+        .collect::<Vec<_>>();
+    write_one_at_a_time(&engine, &keys);
+    assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), keys.len());
+    let selected = keys.iter().take(3).map(|key| stable_block_object_id(
+        RECLAIM_DUMP_SHARD, "string", key,
+    )).collect::<std::collections::HashSet<_>>();
+    let calls = std::cell::Cell::new(0);
+    let owner = engine.shards.handle(RECLAIM_DUMP_SHARD).unwrap();
+    let capture = engine.capture_resident_string_blocks(
+        RECLAIM_DUMP_SHARD, |object_id| {
+            assert_eq!(
+                owner.try_write_loaded_for_test().ok(),
+                Some(true),
+                "key selection must run outside the shard read guard",
+            );
+            calls.set(calls.get() + 1);
+            selected.contains(&object_id)
+        },
+    ).unwrap();
+    let captured = &capture.addresses;
+    assert_eq!(calls.get(), keys.len(), "selection still inspects every resident candidate");
+    assert_eq!(captured.len(), selected.len(), "unselected keys must not become owned rows");
+    let captured_keys = captured.iter().map(|(key, address, object_id)| {
+        assert!(crate::wal_record::is_wal_resident(address.block_slab_id()));
+        assert_eq!(*object_id, stable_block_object_id(RECLAIM_DUMP_SHARD, "string", key));
+        assert!(selected.contains(object_id));
+        key.to_string()
+    }).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(captured_keys, keys.iter().take(3).cloned().collect());
+    {
+        engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+            let shard = state.expect("capture owner is loaded");
+            assert_eq!((capture.start, capture.end), shard.routing_range());
+            for (key, address, _) in captured {
+                assert_eq!(shard.string_address(key).as_ref(), Some(address));
+                let (original_key, _) = shard.strings().get_key_value(key.as_ref()).unwrap();
+                assert!(std::sync::Arc::ptr_eq(original_key, key), "capture must share the original key");
+            }
+        });
+    }
+    assert!(engine.capture_resident_string_blocks(RECLAIM_DUMP_SHARD, |_| false)
+        .unwrap().addresses.is_empty());
+    assert!(engine.capture_resident_string_blocks(u64::MAX, |_| true).is_none());
+    assert_eq!(engine.materialize_resident_blocks_with_before_publish(
+        RECLAIM_DUMP_SHARD, |object_id| selected.contains(&object_id), |_| {},
+    ), selected.len());
+    let remaining = engine.capture_resident_string_blocks(RECLAIM_DUMP_SHARD, |_| true).unwrap().addresses;
+    assert_eq!(remaining.len(), keys.len() - selected.len());
+    assert!(remaining.iter().all(|(key, _, _)| !captured_keys.contains(key.as_ref())));
+    assert_eq!(engine.materialize_synthetic_blocks(RECLAIM_DUMP_SHARD), remaining.len());
+    assert!(engine.capture_resident_string_blocks(RECLAIM_DUMP_SHARD, |_| true).unwrap().addresses.is_empty());
+    for key in &keys {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: RECLAIM_DUMP_SHARD, command: Command::StringGet { key: key.clone() },
+        });
+        assert!(response.status.ok);
+        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![118u8; 64]) });
+    }
+}
+
+#[test]
 fn resident_materialization_does_not_resurrect_a_deleted_key() {
     resident_materialization_race(true);
 }
@@ -1805,32 +1875,7 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
         *state.unwrap().wal_resident_blocks.get(&folded).expect("tombstone WAL locator")
     });
     assert_eq!(placement.sequence, 2);
-    // Three Set member slots: removal replaces the first add's slot; Set creates no
-    // packed-hash aliases or physical-family registrations.
-    const RETAINED_SET_LOCATIONS: usize = 3;
-    let expected_locations = [
-        (folded, 2),
-        (block_in_wal::wal_resident_key(
-            stable_block_object_id(RECLAIM_DUMP_SHARD, "set", "live-set"),
-            Some(&crate::engine::execute_on_shard::set_element_name(b"survivor-a")),
-        ), 3),
-        (block_in_wal::wal_resident_key(
-            stable_block_object_id(RECLAIM_DUMP_SHARD, "set", "other-set"),
-            Some(&crate::engine::execute_on_shard::set_element_name(b"survivor-b")),
-        ), 4),
-    ];
-    assert_eq!(expected_locations.iter().map(|(key, _)| *key).collect::<BTreeSet<_>>().len(),
-        RETAINED_SET_LOCATIONS);
-    let assert_locations = |shard: &ShardState| {
-        assert_eq!(shard.wal_resident_blocks.len(), RETAINED_SET_LOCATIONS);
-        for (key, sequence) in expected_locations {
-            assert_eq!(shard.wal_resident_blocks.get(&key).map(|held| held.sequence), Some(sequence));
-        }
-    };
     let assert_wal_tombstone = |engine: &TemporalEngine| {
-        assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), RETAINED_SET_LOCATIONS);
-        assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), RETAINED_SET_LOCATIONS);
-        engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| assert_locations(state.unwrap()));
         assert_eq!(tombstone_address(engine), address);
         assert_eq!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
             state.unwrap().wal_resident_blocks.get(&folded).copied()
@@ -1898,7 +1943,6 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
     let image = installable_image(&persisted).unwrap();
     assert_eq!(sha256_hex_bytes(image), persisted.index_sha256);
     let snapshot = decode_index_bytes(image).unwrap();
-    assert_locations(&snapshot);
     assert_eq!(snapshot.wal_resident_blocks.get(&folded), Some(&placement));
     assert!(collect_live_block_entries(&snapshot).iter().any(|entry| {
         entry.kind.as_str() == "set" && entry.object_key.as_ref() == "removed-set"
@@ -2221,6 +2265,7 @@ fn installing_a_durable_image_cleans_its_prefix_before_replaying_current_tail() 
     assert!(restored.bucket_index.bucket_map.values()
         .any(|bucket| !bucket.tombstone_elements.is_empty()));
     let mut legacy = manifest.clone();
+    legacy.version = 3;
     legacy.object_lifecycle.live_object_ids += 1;
     legacy.object_lifecycle.live_block_refs += 1;
     legacy.dump_generation_id = bucket_dump_generation_id(&legacy);

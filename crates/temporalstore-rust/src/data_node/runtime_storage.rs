@@ -499,7 +499,7 @@ impl EvictionLoopTerms {
 /// that stage and not to the one before it.
 struct LoopSpans {
     started: std::time::Instant,
-    clock: std::time::Instant,
+    next_start_us: u64,
     rows: Vec<StorageManagerLoopStageSpan>,
     io: super::stage_io_probe::StageIoProbe,
 }
@@ -511,7 +511,7 @@ impl LoopSpans {
         let now = std::time::Instant::now();
         Self {
             started: now,
-            clock: now,
+            next_start_us: 0,
             rows: Vec::new(),
             io,
         }
@@ -520,19 +520,58 @@ impl LoopSpans {
     /// A stage ran when its name is the last thing pushed on `executed`; stages push exactly once
     /// and in order, so no earlier entry can be mistaken for it.
     fn close(&mut self, stage: &str, executed: &[String]) {
+        self.close_with_clock(stage, executed, std::time::Instant::now);
+    }
+
+    fn close_with_clock(
+        &mut self,
+        stage: &str,
+        executed: &[String],
+        now: impl FnOnce() -> std::time::Instant,
+    ) {
         self.io.mark();
-        let elapsed = self.clock.elapsed();
-        let start_offset = self.clock.saturating_duration_since(self.started);
-        self.clock = std::time::Instant::now();
+        // Both adjacent rows share this boundary. Quantize the absolute
+        // offsets before subtracting so rounding cannot leave a gap.
+        let end_offset_us = now().duration_since(self.started).as_micros() as u64;
+        let start_offset_us = std::mem::replace(&mut self.next_start_us, end_offset_us);
         self.rows.push(StorageManagerLoopStageSpan {
             stage: stage.to_string(),
             executed: executed.last().map(String::as_str) == Some(stage),
-            start_offset_us: start_offset.as_micros() as u64,
-            duration_us: elapsed.as_micros() as u64,
+            start_offset_us,
+            duration_us: end_offset_us - start_offset_us,
             walk: crate::engine::take_stage_walk_charges(),
         });
     }
 }
+#[cfg(test)]
+mod loop_span_boundary_tests {
+    use super::LoopSpans;
+    use std::time::Duration;
+
+    #[test]
+    fn stage_rows_tile_one_clock_even_with_fractional_boundaries() {
+        let mut spans = LoopSpans::start();
+        let origin = spans.started;
+        let mut reads = 0;
+        for (stage, boundary_ns) in [
+            ("reclaim_page", 539_999),
+            ("reclaim_index", 560_001),
+            ("compact_pages", 560_900),
+            ("reap_metrics", 561_001),
+        ] {
+            spans.close_with_clock(stage, &[], || {
+                reads += 1;
+                origin + Duration::from_nanos(boundary_ns)
+            });
+        }
+        assert_eq!(reads, 4);
+        let rows: Vec<_> = spans.rows.iter()
+            .map(|row| (row.start_offset_us, row.duration_us)).collect();
+        assert_eq!(rows, [(0, 539), (539, 21), (560, 0), (560, 1)]);
+        assert_eq!(rows.iter().map(|(_, duration)| duration).sum::<u64>(), 561);
+    }
+}
+
 impl DataNodeRuntime {
     pub fn storage_lifecycle_plan(&self, request: StorageLifecycleRequest) -> StorageLifecyclePlan {
         self.inner.engine.storage_lifecycle_plan(request)
@@ -664,6 +703,15 @@ impl DataNodeRuntime {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn run_wal_reclaim_slot_for_test(
+        &self, shard_id: ShardId, options: &StorageManagerOptions,
+    ) -> StorageManagerLoopReport {
+        self.run_storage_manager_once_with_report_details(
+            shard_id, options_for_slot(options, HeavySlot::WalReclaim), false,
+        )
+    }
+
     pub fn run_storage_manager_once(
         &self,
         shard_id: ShardId,
@@ -777,7 +825,7 @@ impl DataNodeRuntime {
                 Err(error) => {
                     tracing::warn!(
                         %error,
-                        "storage manager could not pre-allocate the next data slab;                          the next append will roll inline"
+                        "storage manager could not pre-allocate the next data slab; the next append will roll inline"
                     );
                 }
             }
@@ -842,19 +890,9 @@ impl DataNodeRuntime {
         if options.enable_wal_reclaim && dump_pressure {
             let dump_started = std::time::Instant::now();
             // Publish relocated addresses before the dump captures their generations.
-            let resident = self.inner.engine.wal_resident_block_count(shard_id);
-            let moved_blocks = if resident > 0 {
-                self.inner.engine.materialize_oldest_resident_blocks(
-                    shard_id,
-                    resident.saturating_sub(if options.max_dump_buckets_per_round == 0 {
-                        usize::MAX
-                    } else {
-                        options.max_dump_buckets_per_round
-                    }),
-                )
-            } else {
-                0
-            };
+            let moved_blocks = self.inner.engine.materialize_periodic_resident_blocks(
+                shard_id, options.max_dump_buckets_per_round,
+            );
             wal_reclaim_round.moved_blocks = moved_blocks;
             let response = self.apply_storage_lifecycle_with_report_details(StorageLifecycleRequest {
                 item_amplification_full_dump_ppm: 0,
@@ -1519,6 +1557,38 @@ impl DataNodeRuntime {
         let index_gc_pressure = lifecycle_plan.reasons.iter().any(|reason| {
             reason == "slot_dump_manifest_prune" || reason == "slot_dump_install_roll_forward_check"
         });
+        // The first round obtains authority through the normal lifecycle and
+        // GC gates. An admitted continuation can finish that immutable cut
+        // before another lifecycle dump. Give install and prune their normal
+        // stage when either has work.
+        let resumed_index_prefix = if options.enable_index_gc && !index_gc_pressure {
+            match self.inner.engine.resume_periodic_index_prefix(
+                shard_id,
+                options.index_gc_max_entries_per_round,
+                &options.follower_replay_cursors,
+                &options.raft_snapshot_refs,
+            ) {
+                Ok(None) => false,
+                Ok(Some(step)) => {
+                    if let crate::index_log::CatalogPrefixStep::Removed(report) = step {
+                        tracing::debug!(
+                            shard_id,
+                            index_log_records_removed = report.records_removed,
+                            index_log_bytes_removed = report.dropped_segment_bytes,
+                            "storage manager resumed a covered index prefix"
+                        );
+                    }
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(shard_id, %error, "periodic Index prefix failed");
+                    // Unlink may have happened before a failed barrier.
+                    true
+                }
+            }
+        } else {
+            false
+        };
         // THE CHEAP QUESTIONS FIRST, answered from what this round already holds.
         //
         // This stage dumps the dirty set, prunes manifests, rolls installs forward, purges delayed
@@ -1551,7 +1621,7 @@ impl DataNodeRuntime {
             pressure.undumped_wal_records,
             pressure.wal_bytes,
         );
-        let index_gc_idle_apart_from_quarantine = options.enable_index_gc
+        let index_gc_idle_apart_from_quarantine = !resumed_index_prefix && options.enable_index_gc
             && index_log_floor != 0
             && ((pressure.dirty_bucket_count == 0 && pressure.undumped_wal_records == 0)
                 || index_dump_held_back)
@@ -1564,7 +1634,7 @@ impl DataNodeRuntime {
                 < index_log_floor;
         // The quarantine is the block stage's: this stage no longer purges, so a waiting slab is not its work.
         let index_gc_has_no_work = index_gc_idle_apart_from_quarantine;
-        if index_gc_has_no_work {
+        if resumed_index_prefix || index_gc_has_no_work {
             self.inner
                 .stats
                 .lock()
@@ -2737,6 +2807,222 @@ mod index_log_forces_dump_guards {
 #[path = "maintenance_report_tests.rs"]
 mod maintenance_report_tests;
 
+#[cfg(all(test, unix))]
+mod periodic_index_prefix_tests {
+    use super::*;
+    use crate::engine::reports::DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD;
+    use crate::types::{Command, CommandResponse, ExecuteRequest};
+    use std::sync::mpsc;
+
+    fn put(engine: &TemporalEngine, shard_id: u64, key: &str, value: &[u8]) {
+        let response = engine.execute(ExecuteRequest {
+            shard_id,
+            command: Command::StringSet { key: key.into(), value: value.to_vec() },
+        });
+        assert!(response.status.ok, "{response:?}");
+    }
+
+    #[test]
+    fn default_index_round_resumes_pinned_manifest_cut_and_allows_peer_writer() {
+        struct ResetRoll;
+        impl Drop for ResetRoll {
+            fn drop(&mut self) {
+                crate::index_log::set_index_log_segment_bytes_for_test(None);
+            }
+        }
+        let _roll = ResetRoll;
+        let _placement = crate::engine::value_once_in_test(false);
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        let root = tempfile::tempdir().unwrap();
+        let open = |cache: &str| {
+            let engine = TemporalEngine::with_local_dirs(
+                2 << 20, root.path().join(cache), root.path().join("blocks"), root.path().join("index"),
+            );
+            engine.load_shard(1);
+            engine.load_shard(2);
+            engine
+        };
+        let engine = open("cache");
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions {
+                worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
+            },
+        );
+        // Exercise the actual shipped byte gate with ordinary String deltas.
+        let mut noise = 0x7265_636c_6169_6d01u64;
+        let key = (0..16_384).map(|_| {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            char::from(b'!' + (noise % 91) as u8)
+        }).collect::<String>();
+        for version in 0..205u16 {
+            put(&engine, 1, &key, &version.to_be_bytes());
+        }
+        let log = engine.index_log_store();
+        let first_piece_records = log.record_count(1).unwrap();
+        let first_piece_bytes = log.log_len_bytes(1);
+        assert!(first_piece_records > 200 && first_piece_records <= 400);
+        assert_eq!(log.piece_count(1), 1);
+        // Roll the first piece through an actual append, then fill a second.
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
+        put(&engine, 1, &key, &205u16.to_be_bytes());
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        for version in 206..410u16 {
+            put(&engine, 1, &key, &version.to_be_bytes());
+        }
+        let prefix_records = log.record_count(1).unwrap();
+        let prefix_bytes = log.log_len_bytes(1);
+        let second_piece_records = prefix_records - first_piece_records;
+        let second_piece_bytes = prefix_bytes - first_piece_bytes;
+        let prefix_last = log.stats_without_rescan(1).last_sequence;
+        assert!(second_piece_records > 200 && second_piece_records <= 400);
+        assert!(prefix_bytes >= DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD);
+        assert_eq!(log.piece_count(1), 2);
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
+        put(&engine, 1, "retained", b"late");
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        assert_eq!(log.piece_count(1), 3);
+        let options = StorageManagerOptions {
+            enable_prepare: false, enable_wal_reclaim: false, enable_memory_reclaim: false,
+            enable_expire: false, enable_block_gc: false, enable_block_compaction: false,
+            enable_evict: false, enable_metrics_reap: false,
+            ..Default::default()
+        };
+        assert!(options.enable_index_gc);
+        assert_eq!(options.index_gc_max_entries_per_round, 200);
+        crate::index_log::take_prefix_work_for_test();
+        let first = runtime.run_storage_manager_once_with_report_details(1, options.clone(), false);
+        let admitted_work = crate::index_log::take_prefix_work_for_test();
+        assert!(first.status.ok, "{first:?}");
+        assert_eq!(admitted_work.frames, 200, "{admitted_work:?}");
+        assert_eq!(admitted_work.removed_records, 0);
+        assert_eq!(admitted_work.writer_acquisitions, 2);
+        assert_eq!(admitted_work.cold_inventory_pieces, 2);
+        assert!(admitted_work.cold_directory_entries >= 2);
+        let first_manifest = first.lifecycle_report.as_ref().unwrap().dump_manifest.as_ref().unwrap();
+        let manifest_wal = first_manifest.wal_sequence;
+        let counts_before = log.record_count(1).unwrap();
+        assert!(counts_before > prefix_records);
+        assert!(log.read_delta_records(1, 0).unwrap().iter().any(|row| row.sequence <= prefix_last));
+
+        // A newly lower follower and then a snapshot each retain the paused prefix.
+        let mut held = options.clone();
+        held.follower_replay_cursors.push(BucketDumpFollowerReplayCursor {
+            shard_id: 1, follower_id: "slow-reader".into(), ..Default::default()
+        });
+        let follower = runtime.run_storage_manager_once_with_report_details(1, held.clone(), false);
+        assert!(follower.status.ok);
+        assert!(follower.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
+        assert_eq!(log.record_count(1).unwrap(), counts_before);
+        assert_eq!(crate::index_log::take_prefix_work_for_test().frames, 0);
+        held.follower_replay_cursors.clear();
+        held.raft_snapshot_refs.push(crate::engine::reports::BucketDumpRaftSnapshotRef {
+            shard_id: 1, snapshot_id: "slow-snapshot".into(), ..Default::default()
+        });
+        let snapshot = runtime.run_storage_manager_once_with_report_details(1, held, false);
+        assert!(snapshot.status.ok);
+        assert!(snapshot.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
+        assert_eq!(log.record_count(1).unwrap(), counts_before);
+        assert_eq!(crate::index_log::take_prefix_work_for_test().frames, 0);
+
+        // Pause real scanner decode with no Index writer held. A peer can
+        // complete an ordinary write before the productive resume returns.
+        let (parked_tx, parked_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let running = runtime.clone();
+        let resumed_options = options.clone();
+        let collector = std::thread::spawn(move || {
+            crate::index_log::BEFORE_PREFIX_SCAN.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    parked_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                })));
+            });
+            let response = running.run_storage_manager_once_with_report_details(1, resumed_options, false);
+            (response, crate::index_log::take_prefix_work_for_test())
+        });
+        parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let writer_engine = engine.clone();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let writer = std::thread::spawn(move || {
+            let _placement = crate::engine::value_once_in_test(false);
+            crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+            let started = std::time::Instant::now();
+            put(&writer_engine, 1, "during-index-scan", b"same writer");
+            let same_ns = started.elapsed().as_nanos();
+            let started = std::time::Instant::now();
+            put(&writer_engine, 2, "peer", b"progress");
+            done_tx.send((same_ns, started.elapsed().as_nanos())).unwrap();
+        });
+        let writer_progress = done_rx.recv_timeout(Duration::from_secs(5));
+        let retained_frames = writer_progress.as_ref().ok().map(|_| {
+            log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
+                .skip(prefix_records).map(|(_, raw)| raw).collect::<Vec<_>>()
+        });
+        release_tx.send(()).unwrap();
+        let (continued, removed_first) = collector.join().unwrap();
+        writer.join().unwrap();
+        let writer_progress = writer_progress.expect("both writers finish while decode is parked");
+        assert!(continued.status.ok);
+        assert!(continued.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
+        assert_eq!(engine.storage_dump_wal_sequence(1), Some(manifest_wal));
+        assert_eq!(removed_first.frames, first_piece_records - 200);
+        assert_eq!(removed_first.removed_records, first_piece_records);
+        assert_eq!(removed_first.removed_bytes, first_piece_bytes);
+        assert_eq!(admitted_work.framed_bytes + removed_first.framed_bytes, first_piece_bytes);
+        assert_eq!(log.record_count(1).unwrap(), counts_before + 1 - first_piece_records);
+
+        let partial = runtime.run_storage_manager_once_with_report_details(1, options.clone(), false);
+        let partial_work = crate::index_log::take_prefix_work_for_test();
+        assert!(partial.status.ok);
+        assert!(partial.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
+        assert_eq!(partial_work.frames, 200);
+        assert_eq!(partial_work.removed_records, 0);
+        let drained = runtime.run_storage_manager_once_with_report_details(1, options, false);
+        let removed_second = crate::index_log::take_prefix_work_for_test();
+        assert!(drained.status.ok);
+        assert!(drained.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
+        assert_eq!(removed_second.frames, second_piece_records - 200);
+        assert_eq!(removed_second.removed_records, second_piece_records);
+        assert_eq!(removed_second.removed_bytes, second_piece_bytes);
+        assert_eq!(partial_work.framed_bytes + removed_second.framed_bytes, second_piece_bytes);
+        assert_eq!(engine.storage_dump_wal_sequence(1), Some(manifest_wal));
+        for work in [removed_first, partial_work, removed_second] {
+            assert_eq!(work.writer_acquisitions, 2, "{work:?}");
+            assert_eq!(work.cold_inventory_pieces, 0, "{work:?}");
+            assert_eq!(work.cold_directory_entries, 0, "{work:?}");
+            assert!(work.file_read_bytes >= work.framed_bytes, "{work:?}");
+            assert_eq!(work.copied_bytes, 0, "{work:?}");
+        }
+        assert_eq!(admitted_work.copied_bytes, 0);
+        eprintln!("Index GC frames and bytes {admitted_work:?} {removed_first:?} {partial_work:?} {removed_second:?}, parked writer completion ns {writer_progress:?}");
+        assert_eq!(log.record_count(1).unwrap(), counts_before + 1 - prefix_records);
+        let remaining = log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
+            .map(|(_, raw)| raw).collect::<Vec<_>>();
+        assert_eq!(remaining, retained_frames.unwrap());
+        assert!(log.read_delta_records(1, 0).unwrap().iter().all(|row| row.sequence > prefix_last));
+        drop(log);
+        drop(runtime);
+        drop(engine);
+
+        let reopened = open("restart-cache");
+        for (shard_id, key, expected) in [
+            (1, key.as_str(), 409u16.to_be_bytes().to_vec()),
+            (1, "retained", b"late".to_vec()),
+            (1, "during-index-scan", b"same writer".to_vec()),
+            (2, "peer", b"progress".to_vec()),
+        ] {
+            let read = reopened.execute(ExecuteRequest {
+                shard_id, command: Command::StringGet { key: key.into() },
+            });
+            assert!(read.status.ok);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(expected) });
+        }
+    }
+}
+
 #[cfg(test)]
 mod eviction_loop_terms_tests {
     use super::{eviction_loop_live_stopping_conditions, EvictionLoopTerms};
@@ -3536,7 +3822,13 @@ mod page_gate_is_timed {
         assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()));
 
         options.follower_replay_cursors.clear();
+        let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
         let (progress, released) = step(&options);
+        assert_eq!(
+            crate::engine::calling_thread_wal_reclaim_plan_builds() - plans_before,
+            1,
+            "the bounded page step must build exactly one WAL reclaim plan",
+        );
         let reclaimed = released.page_log_reclaim.unwrap();
         assert!(reclaimed.applied && reclaimed.wal_segments_dropped > 0, "{reclaimed:?}");
         assert!(matches!(progress.progress, StageProgress::Done));

@@ -324,7 +324,7 @@ fn readd_with_real_ttl_after_capture_keeps_new_claims_and_owner() {
 }
 
 #[test]
-fn current_format_roundtrips_source_authority_and_does_not_alias_string_version33() {
+fn current_format_roundtrips_source_authority_and_refuses_unsupported_version31() {
     let root = tempfile::tempdir().unwrap();
     let (engine, _, _) = seed(root.path());
     let image = engine.capture_shard_checkpoint(1).unwrap().0;
@@ -332,8 +332,8 @@ fn current_format_roundtrips_source_authority_and_does_not_alias_string_version3
     let offset = INDEX_CONTAINER_MAGIC.len() + 1;
     assert_eq!(&bytes[offset..offset + 4], &SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
     assert_eq!(decode_index_bytes(&bytes).unwrap().source_owner_range, Some((0, u32::MAX)));
-    bytes[offset..offset + 4].copy_from_slice(&33_u32.to_be_bytes());
-    assert!(decode_index_bytes(&bytes).is_err(), "String33 is not this payload schema");
+    bytes[offset..offset + 4].copy_from_slice(&31_u32.to_be_bytes());
+    assert!(decode_index_bytes(&bytes).is_err(), "unsupported version31 must be refused");
 }
 
 #[test]

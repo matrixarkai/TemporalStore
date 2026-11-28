@@ -878,7 +878,7 @@ fn the_legacy_spelling_of_the_one_wire_field_still_loads_and_an_unknown_one_does
         for field in ["hashes", "lists", "sets", "zsets"] {
             assert_eq!(written.get(field), encoded.get(field), "durable field {field}");
         }
-        // A legacy flat String map is intentionally upgraded to an ordered owner tuple. Compare
+        // A legacy flat String map is intentionally upgraded to a v33 owner tuple. Compare
         // every original typed key and complete slot, not two normalizations of the same input.
         assert_eq!(restored.objects.len(), index.objects.len());
         for (kind, original) in &index.objects {

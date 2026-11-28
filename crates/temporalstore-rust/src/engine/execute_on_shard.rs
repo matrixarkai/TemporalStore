@@ -90,6 +90,16 @@ pub(super) mod hash_read_divergence {
     static DIVERGENCES_LOGGED: AtomicU64 = AtomicU64::new(0);
     static LAST: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
+    #[cfg(test)]
+    thread_local! {
+        static LOCAL_SAMPLED_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sampled_reads_on_this_thread_for_test() -> u64 {
+        LOCAL_SAMPLED_READS.with(std::cell::Cell::get)
+    }
+
     /// Log every one of the first this many, so a divergence that happens once is still named.
     const LOG_BURST: u64 = 8;
     /// After the burst, log one in this many.
@@ -102,6 +112,8 @@ pub(super) mod hash_read_divergence {
     /// have diverged.
     pub(crate) fn note_read() {
         READS_SERVED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        LOCAL_SAMPLED_READS.with(|count| count.set(count.get().saturating_add(1)));
     }
 
     /// One field the block index named and the container did not hold.
@@ -2961,6 +2973,7 @@ pub(crate) fn execute_on_shard(
                 }
                 seen.by_time.insert((now, member), ());
             }
+            storage_bucket_internals::refresh_live_blockless_owner(shard, &key, start_routing_bucket, end_routing_bucket);
             mutated = true;
             CommandResponse::Integer {
                 value: i64::from(duplicate),
@@ -3019,6 +3032,7 @@ pub(crate) fn execute_on_shard(
                 false,
             );
             store_for_write(&mut shard.buckets, &key, next);
+            storage_bucket_internals::refresh_live_blockless_owner(shard, &key, start_routing_bucket, end_routing_bucket);
             mutated = true;
             CommandResponse::Members {
                 members: bucket_answer(allowed, remaining, retry_after_ms),
@@ -3376,7 +3390,7 @@ pub(crate) fn execute_on_shard(
             ) {
                 // THE INSTALL BELOW FILES THIS BLOCK, and records its outcome once. Filing it here as
                 // well wrote the same outcome into the log record twice.
-                super::recorded_map::install_element::<super::recorded_map::ListKind>(
+                super::recorded_map::install_appended_element::<super::recorded_map::ListKind>(
                     shard,
                     shard_id,
                     &key,
@@ -4601,6 +4615,61 @@ pub(crate) fn execute_on_shard(
                 CommandResponse::Aggregate { value }
             }
         }
+        Command::FeatureReduceQuery {
+            key,
+            start_ms,
+            end_ms,
+            reducer,
+            rounding,
+            scale,
+            count,
+        } => {
+            if drop_if_expired(cache, shard_id, shard, &key) {
+                mutated = true;
+                return ExecuteOutcome {
+                    response: CommandResponse::Aggregate { value: 0 },
+                    mutated,
+                };
+            }
+            // The same points the name-based aggregate reads, in the same order, each parsed in
+            // place and dropped when it is not a number.
+            let mut block_keys = crate::engine::BlockKeys::new();
+            let value = shard
+                .features()
+                .get(&key[..])
+                .map(|series| {
+                    let points = series
+                        .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
+                        .take(count.unwrap_or(feature_max_size))
+                        .filter_map(|(timestamp_ms, address)| {
+                            read_feature_value_with(
+                                cache,
+                                block_store,
+                                shard_id,
+                                timestamp_ms,
+                                address,
+                                BlockIdentity::of(shard_id, "feature", &key, None),
+                                Some(block_routing_bucket(
+                                    &key,
+                                    start_routing_bucket,
+                                    end_routing_bucket,
+                                )),
+                                &mut block_keys,
+                                parse_i64_slice,
+                            )
+                            .flatten()
+                            .map(|number| (timestamp_ms, number))
+                        });
+                    super::window_aggregate::reduce_typed(
+                        &reducer, rounding, scale, start_ms, end_ms, points,
+                    )
+                })
+                .unwrap_or(Ok(0));
+            match value {
+                Ok(value) => CommandResponse::Aggregate { value },
+                Err(_) => CommandResponse::Empty,
+            }
+        }
         Command::SequenceAdd { key, rows } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
             let routing_bucket =
@@ -5091,6 +5160,7 @@ pub(crate) fn execute_on_shard(
                 Some(value.clone()),
             );
             hll::record_change(shard, &key, bucket_ms, value);
+            storage_bucket_internals::refresh_live_blockless_owner(shard, &key, start_routing_bucket, end_routing_bucket);
             if let Some(ttl_ms) = ttl_ms {
                 let expires_at = resolve_now_ms().saturating_add(ttl_ms);
                 crate::engine::set_expiry(shard, key.clone(), expires_at);
@@ -5464,6 +5534,7 @@ pub(crate) fn execute_on_shard(
                         selection_type,
                     },
                 );
+                storage_bucket_internals::refresh_live_blockless_owner(shard, &key, start_routing_bucket, end_routing_bucket);
             }
             if ttl_ms > 0 {
                 let expires_at = resolve_now_ms().saturating_add(ttl_ms);

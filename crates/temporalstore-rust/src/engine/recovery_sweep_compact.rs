@@ -1349,7 +1349,8 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     return (Vec::new(), None);
                 }
                 crate::engine::due_window_after(
-                    shard, now, limit, scan_budget, shard.expiry_scan_positions[class].as_ref(), keep,
+                    shard, now, limit, Self::expiry_scan_budget(limit),
+                    shard.expiry_scan_positions[class].as_ref(), keep,
                 )
             };
             let (hot_selected, next_hot) = select(0, hot_limit, true);
@@ -2708,17 +2709,14 @@ fn retained_objects_outside_slab(
     shard_id: ShardId,
     target_block_slab_id: u64,
 ) -> std::collections::HashSet<u64> {
-    use storage_bucket_internals::{visit_model_live_blocks, ModelWalkTally};
+    use storage_bucket_internals::visit_model_retention_blocks;
 
     let mut retained = std::collections::HashSet::new();
-    visit_model_live_blocks(
+    visit_model_retention_blocks(
         shard,
-        ModelWalkTally::WholeShardEntries,
-        |_, _| true,
-        |kind, key, _, address| {
-            if address.block_slab_id() != target_block_slab_id {
-                retained.insert(stable_block_object_id(shard_id, kind.as_str(), key.as_str()));
-            }
+        target_block_slab_id,
+        |kind, key, _| {
+            retained.insert(stable_block_object_id(shard_id, kind.as_str(), key.as_str()));
         },
     );
     retained
