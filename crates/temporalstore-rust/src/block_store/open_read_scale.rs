@@ -58,6 +58,10 @@ const PAYLOAD: &[u8] = &[7u8; 128];
 
 /// A store built the way a store gets large: real appends, real rolls.
 fn build_appended_store(root: &std::path::Path, slabs: u64) -> u64 {
+    build_appended_store_with_extra(root, slabs, None)
+}
+
+fn build_appended_store_with_extra(root: &std::path::Path, slabs: u64, extra: Option<(u64, &[u8])>) -> u64 {
     let store = BlockStore::new(root);
     let mut slab = 0_u64;
     let mut records = 0_u64;
@@ -74,6 +78,7 @@ fn build_appended_store(root: &std::path::Path, slabs: u64) -> u64 {
         }
         slab += 1;
     }
+    if let Some((id, bytes)) = extra { store.install_slab(id, bytes).unwrap(); }
     records
 }
 
@@ -90,7 +95,8 @@ fn bytes_on_disk(root: &std::path::Path) -> (u64, u64, u64) {
     let manifest = std::fs::metadata(slab_manifest_path(root))
         .map(|meta| meta.len())
         .unwrap_or(0);
-    (slab_bytes, manifest, slab_files)
+    let marker = std::fs::metadata(durable_namespace::marker(root)).map_or(0, |meta| meta.len());
+    (slab_bytes, manifest + marker, slab_files)
 }
 
 /// One reading of `rchar` for this PROCESS, with the size of the text it came from.
@@ -206,7 +212,7 @@ fn the_open_read_counter_is_the_bytes_on_disk_at_two_corpus_sizes() {
         );
         assert_eq!(
             open_reads,
-            slabs + 1,
+            slabs + 2,
             "one read per slab plus one for the manifest"
         );
         // AND THE OLD ROW IS UNMOVED, which is the point of putting this on its own counter: an
@@ -229,8 +235,8 @@ fn the_open_read_counter_is_the_bytes_on_disk_at_two_corpus_sizes() {
          the reading: {small_bytes} -> {large_bytes}"
     );
     assert_eq!(
-        large_reads - 1,
-        (small_reads - 1) * 4,
+        large_reads - 2,
+        (small_reads - 2) * 4,
         "one read per slab, so the slab reads must scale exactly with the slab count"
     );
 }
@@ -257,8 +263,8 @@ fn an_open_of_an_empty_store_reads_nothing_and_one_slab_reads_exactly_that_slab(
     let store = BlockStore::new(dir.path());
     assert_eq!(
         store.open_file_read_counts(),
-        (slab_bytes + manifest_bytes, 2),
-        "one slab and one manifest, and nothing else"
+        (slab_bytes + manifest_bytes, 3),
+        "one slab, its manifest, and the identity-format marker"
     );
 }
 
@@ -279,11 +285,10 @@ fn the_open_read_counter_recovers_a_planted_slab_exactly() {
     let plain_open = BlockStore::new(plain.path()).open_file_read_counts();
 
     let planted_dir = tempfile::tempdir().expect("tempdir");
-    build_appended_store(planted_dir.path(), 3);
     // A slab whose length THIS TEST decides, written straight to disk so that no open happens
     // before the one being measured.
     let planted = vec![0_u8; 100_003];
-    std::fs::write(slab_path(planted_dir.path(), 9_999), &planted).expect("plant a slab");
+    build_appended_store_with_extra(planted_dir.path(), 3, Some((9_999, &planted)));
     let (_, planted_manifest, _) = bytes_on_disk(planted_dir.path());
     let planted_open = BlockStore::new(planted_dir.path()).open_file_read_counts();
 

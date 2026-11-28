@@ -552,12 +552,11 @@ fn what_a_large_store_costs_at_two_slab_counts() {
         large.slabs_asked
     );
     assert_eq!(
-        small.manifest_writes, small.slabs_asked,
-        "one whole-manifest write per roll and not one per record -- the manifest persist is \
-         deferred on the append path"
+        small.manifest_writes, 2 * small.slabs_asked + 2,
+        "two publications per physical birth, plus the initial format and descriptor publications"
     );
     assert_eq!(
-        large.manifest_writes, large.slabs_asked,
+        large.manifest_writes, 2 * large.slabs_asked + 2,
         "and the same at ten times the slabs"
     );
     assert_eq!(
@@ -566,14 +565,13 @@ fn what_a_large_store_costs_at_two_slab_counts() {
          `rolled_store_fixture` says about the append path"
     );
     assert_eq!(0, large.descriptors_summarised, "and the same at ten times the slabs");
-    // Per ROLL and not per slab, and asserted as an exact integer rather than a ratio: a store of
-    // S slabs rolls S-1 times, each roll fsyncs the store root twice -- once for the new slab file
-    // and once for the manifest rename -- and the OPEN fsyncs it once more for the manifest
-    // persist its reconcile does. So 2(S-1)+1 exactly, at both sizes.
+    // Four directory barriers per physical birth (including the first append):
+    // intent, anchor, installed alias, completion. Initial format publication
+    // and descriptor setup contribute four more, independent of slab count.
     // `a_roll_costs_the_same_directory_fsyncs_at_any_slab_count` already pins that a roll's
     // barrier count does not move with the store; this reads the same property at a thousand and
     // ten thousand slabs, where an accidental per-slab fsync inside the roll would be unmissable.
-    let expected_fsyncs = |slabs: u64| 2 * (slabs - 1) + 1;
+    let expected_fsyncs = |slabs: u64| 4 * slabs + 4;
     assert_eq!(
         expected_fsyncs(small.slabs_asked),
         small.directory_fsyncs,

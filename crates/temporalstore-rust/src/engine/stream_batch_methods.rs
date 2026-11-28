@@ -1020,7 +1020,8 @@ impl TemporalEngine {
                     true,
                     snapshot.cache_budget(),
                 );
-                plan.pin_records(&mut wal_snapshot, &mut slab_snapshot, &self.block_store, shard_id, key, &fields, keys.len());
+                plan.pin_records(&mut wal_snapshot, &mut slab_snapshot, &self.block_store, shard_id, key, &fields, keys.len())
+                    .map_err(|error| Status::error("slab_read_unavailable", error.to_string()))?;
                 crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::RecencyStamp, || {
                     shard.bucket_recency.insert(routing_bucket, recency_now);
                 });

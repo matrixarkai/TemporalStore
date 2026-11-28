@@ -2510,7 +2510,13 @@ impl TemporalEngine {
                 _ => return Err(None),
             };
             let wal_snapshot = plan.pin_log_locations(&self.block_store, request.shard_id);
-            let slab_snapshot = plan.pin_feature_slabs(&self.block_store);
+            let slab_snapshot = match plan.pin_feature_slabs(&self.block_store) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return Err(Some(ExecuteResponse {
+                    status: Status::error("slab_read_unavailable", error.to_string()),
+                    response: CommandResponse::Empty,
+                })),
+            };
             if hold_guard_across_reads {
                 return Err(self.serve_fast_path_read(request, plan, &owner));
             }
@@ -4424,27 +4430,31 @@ impl FastPathRead<'_> {
         }
     }
 
-    fn pin_feature_slabs(&self, blocks: &BlockStore) -> Option<crate::block_store::BlockStoreReadSnapshot> {
+    fn pin_feature_slabs(&self, blocks: &BlockStore) -> Result<Option<crate::block_store::BlockStoreReadSnapshot>, BlockStoreError> {
         let ranked = self.rank_entries();
         if !ranked.is_empty() {
             let mut snapshot = None;
             for (_, address) in ranked {
                 if !crate::wal_record::is_wal_resident(address.block_slab_id()) {
-                    snapshot.get_or_insert_with(|| crate::block_store::BlockStoreReadSnapshot::new(blocks))
-                        .pin(address.block_slab_id());
+                    let retained = snapshot.get_or_insert_with(|| crate::block_store::BlockStoreReadSnapshot::new(blocks));
+                    if !retained.covers(address.block_slab_id()) {
+                        retained.pin(blocks.capture_slab_read(address.block_slab_id())?)?;
+                    }
                 }
             }
-            return snapshot;
+            return Ok(snapshot);
         }
-        let Self::FeatureRange { window, .. } = self else { return None; };
+        let Self::FeatureRange { window, .. } = self else { return Ok(None); };
         let mut snapshot = None;
         for (_, address) in window {
             if !crate::wal_record::is_wal_resident(address.block_slab_id()) {
-                snapshot.get_or_insert_with(|| crate::block_store::BlockStoreReadSnapshot::new(blocks))
-                    .pin(address.block_slab_id());
+                let retained = snapshot.get_or_insert_with(|| crate::block_store::BlockStoreReadSnapshot::new(blocks));
+                if !retained.covers(address.block_slab_id()) {
+                    retained.pin(blocks.capture_slab_read(address.block_slab_id())?)?;
+                }
             }
         }
-        snapshot
+        Ok(snapshot)
     }
 
     fn pin_log_locations(

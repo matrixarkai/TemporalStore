@@ -27,13 +27,17 @@ struct Paused {
 
 impl Paused {
     fn start(store: &BlockStore, point: ScanPoint) -> Self {
+        Self::start_with_live(store, point, Vec::new())
+    }
+
+    fn start_with_live(store: &BlockStore, point: ScanPoint, live: Vec<u64>) -> Self {
         let (entered, ready) = mpsc::channel();
         let (resume, wait) = mpsc::channel();
         let store = store.clone();
         let worker = std::thread::spawn(move || with_hook(point, move || {
             entered.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(10)).expect("test did not release the scan");
-        }, || store.purge_delayed_destroy_slabs_with_report()));
+        }, || store.purge_delayed_destroy_slabs_checked(DELAYED_DESTROY_MIN_AGE_MS, live)));
         let paused = Self { resume: Some(resume), worker: Some(worker) };
         if let Err(error) = ready.recv_timeout(Duration::from_secs(5)) {
             drop(paused);
@@ -118,19 +122,21 @@ fn a_concurrent_arrival_invalidates_scan_and_empty_memo() {
 }
 
 #[test]
-fn a_pin_admitted_after_discovery_restores_before_destroying() {
+fn an_unqualified_late_pin_is_refused_and_authorized_live_restore_still_works() {
     let dir = tempfile::tempdir().unwrap();
     let (store, victim, peer) = fixture(dir.path());
-    let paused = Paused::start(&store, ScanPoint::Planned);
-    let mut retained = BlockStoreReadSnapshot::new(&store);
-    retained.pin(victim.block_slab_id());
+    // Use the real discovery hook while retaining the authoritative caller live set.
+    let paused = Paused::start_with_live(&store, ScanPoint::Planned, vec![victim.block_slab_id()]);
+    assert!(store.capture_slab_read(victim.block_slab_id()).is_err());
     let result = paused.finish().unwrap();
     assert!(result.purged_block_slab_ids.is_empty());
     assert_eq!(result.restored_block_slab_ids, [victim.block_slab_id()]);
     assert_eq!(store.read(&victim).unwrap(), b"quarantined-exact");
     assert_eq!(store.read(&peer).unwrap(), b"peer-exact");
     assert!(store.inner.lock().unwrap().quarantine_known_empty);
-    drop(retained);
+    let mut retained = BlockStoreReadSnapshot::new(&store);
+    retained.pin(store.capture_slab_read(victim.block_slab_id()).unwrap()).unwrap();
+    assert_eq!(store.read(&victim).unwrap(), b"quarantined-exact");
 }
 
 #[test]
@@ -168,8 +174,7 @@ fn scan_keeps_selected_successful_work_cap_and_live_restore_priority() {
     assert_eq!(result.processed_block_slabs, 2);
     assert_eq!(result.purged_block_slab_ids.into_iter().collect::<BTreeSet<_>>(), selected);
     assert_eq!(store.delayed_destroy_slab_ids().unwrap().len(), 4);
-    let mut retained = BlockStoreReadSnapshot::new(&store);
-    retained.pin(old[0].block_slab_id());
+    assert!(store.capture_slab_read(old[0].block_slab_id()).is_err());
     let untouched = store.purge_delayed_destroy_slabs_selected(
         DELAYED_DESTROY_MIN_AGE_MS, [old[0].block_slab_id()], Some(BTreeSet::new()),
     ).unwrap();

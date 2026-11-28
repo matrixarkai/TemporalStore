@@ -627,9 +627,8 @@ impl RaftCluster {
     /// three such attempts; the final attempt builds under the read lock, which is consistent
     /// by construction and no less available than the always-locked build this replaces.
     ///
-    /// `Ok(None)` means "no image snapshot here" -- nothing applied yet, or the engine could
-    /// not serve some part of the image -- and the caller falls through to the entry-carrying
-    /// form.
+    /// `Ok(None)` means nothing has applied yet. Unavailable physical authority is an
+    /// explicit retryable error, not an entry-image fallback from detached numeric IDs.
     fn create_state_image_snapshot(&self) -> Result<Option<RaftSnapshot>, RaftError> {
         for _ in 0..3 {
             let (shard_id, watermark, engine) = {
@@ -644,9 +643,7 @@ impl RaftCluster {
                 }
                 (inner.shard_id, leader.applied_index, leader.engine.clone())
             };
-            let Some(image) = build_state_image(&engine, shard_id) else {
-                return Ok(None);
-            };
+            let image = build_state_image(&engine, shard_id)?;
             let inner = self.inner.read().expect("raft cluster lock poisoned");
             let leader = inner
                 .nodes
@@ -675,9 +672,8 @@ impl RaftCluster {
         if leader.applied_index == 0 {
             return Ok(None);
         }
-        Ok(build_state_image(&leader.engine, inner.shard_id).map(|image| {
-            state_image_snapshot_at(inner.shard_id, leader, leader.applied_index, image)
-        }))
+        let image = build_state_image(&leader.engine, inner.shard_id)?;
+        Ok(Some(state_image_snapshot_at(inner.shard_id, leader, leader.applied_index, image)))
     }
 
     /// Test hook: how many indexes a node's applied SET holds, and whether one specific index
@@ -806,9 +802,7 @@ impl RaftCluster {
 
         // Built off the cluster lock, then confirmed by watermark -- the same discipline the
         // leader's image build uses.
-        let Some(image) = build_state_image(&engine, shard_id) else {
-            return Ok(None);
-        };
+        let image = build_state_image(&engine, shard_id)?;
         // And the engine this compaction publishes is rebuilt here too, still holding nothing.
         // It is a pure function of the snapshot, and the snapshot is fully determined by the
         // image and the watermark -- both already in hand -- so nothing about it needs the guard.
@@ -1568,76 +1562,46 @@ fn install_targets(inner: &RaftClusterInner, snapshot_index: u64) -> Vec<RaftNod
         .collect()
 }
 
-/// Read the served index and THIS SHARD's slabs out of the engine. `None` when the engine
-/// cannot serve some part of it, which sends the caller to the entry-carrying snapshot instead.
-///
-/// The slab set is scoped to `shard_id`. One engine owns a single block store shared by every
-/// shard it hosts -- the append cursor and the slab counter are global to the store -- so
-/// `BlockStore::slab_ids()` answers for the whole NODE and knows nothing of shards. Walking it
-/// built a per-shard snapshot out of every shard's bytes paired with one shard's index: the
-/// image grew with the node's shard count rather than with the shard, and the receiving replica
-/// installed slabs belonging to shards it does not host.
-///
-/// The scope is the shard's LIVE slab set rather than a name or manifest partition, because
-/// there is no partition to read: two shards' blocks can land in the same slab, and such a slab
-/// is carried here for both. That set is already the authority on what a shard's index can
-/// reach -- reclaim DELETES every slab outside the union of it across loaded shards -- so a
-/// slab outside this shard's live set is one the installed index cannot address. The union is
-/// the right basis for deleting (a slab live only in shard B must survive shard A's cycle); a
-/// single shard's set is the right basis for shipping, because the replica receives that shard
-/// alone and its own union is then exactly this set.
-///
-/// Two things keep this from ever shipping less than the index can address. The live set is
-/// INTERSECTED with what the store actually holds, so a synthetic address that is not a slab
-/// file (`HOT_BLOCK_SLAB_ID`, the un-spilled hot-block sentinel, is `u32::MAX as u64`) cannot turn a
-/// readable store into an aborted image. And an empty live set means the shard is not loaded
-/// here and the index came off disk, leaving nothing to scope by, so the whole store is carried
-/// exactly as before.
+/// Capture this shard's portable image and physical leases under its serving owner.
+/// Retain those exact leases until every slab has been copied into the owned image.
+/// Missing/busy/uncertain authority is an explicit error; a directory intersection
+/// must not silently omit an image dependency or recapture its replacement by ID.
 pub(super) fn build_state_image(
     engine: &TemporalEngine,
     shard_id: ShardId,
-) -> Option<RaftSnapshotStateImage> {
-    let index_bytes = engine.export_index_bytes(shard_id).ok()?;
+) -> Result<RaftSnapshotStateImage, RaftError> {
+    let image = engine.export_portable_checkpoint_index(shard_id).map_err(|error| {
+        let block_slab_id = error.get_ref().and_then(|source| source.downcast_ref::<crate::block_store::BlockStoreError>())
+            .and_then(|error| match error {
+                crate::block_store::BlockStoreError::SlabReadUnavailable { block_slab_id, .. } => Some(*block_slab_id),
+                _ => None,
+            });
+        RaftError::SnapshotReadUnavailable { shard_id, block_slab_id, reason: error.to_string() }
+    })?;
     let block_store = engine.block_store();
     #[cfg(test)]
     install_probe::note_state_image_build();
     #[cfg(test)]
     crate::snapshot_probe::note_image_build();
-    // Read the store's slab set first, so an unreadable store still aborts the image exactly
-    // as it did before rather than silently shipping a scoped subset of nothing.
-    let present = block_store.slab_ids().ok()?;
-    let scoped = engine
-        .live_block_slab_ids(shard_id)
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>();
-    let slab_ids = if scoped.is_empty() {
-        present
-    } else {
-        present
-            .into_iter()
-            .filter(|block_slab_id| scoped.contains(block_slab_id))
-            .collect::<Vec<_>>()
-    };
-    let mut slabs = Vec::with_capacity(slab_ids.len());
-    for block_slab_id in slab_ids {
-        let (bytes, owner_shard_id) = block_store.read_slab_for_transfer(block_slab_id).ok()?;
+    let mut slabs = Vec::with_capacity(image.block_slab_ids.len());
+    for &block_slab_id in &image.block_slab_ids {
+        let (bytes, owner_shard_id) = block_store.read_slab_for_transfer_retained(&image.retained_slabs, block_slab_id)
+            .map_err(|error| RaftError::SnapshotReadUnavailable {
+                shard_id, block_slab_id: Some(block_slab_id), reason: error.to_string(),
+            })?;
         slabs.push(RaftSnapshotStateImageSlab {
             block_slab_id,
             bytes,
             owner_shard_id,
         });
     }
-    let (start_routing_bucket, end_routing_bucket) = engine.shard_routing_range(shard_id);
-    Some(RaftSnapshotStateImage {
-        index_bytes,
+    Ok(RaftSnapshotStateImage {
+        index_bytes: image.index_bytes,
         next_block_id: block_store.next_block_id(),
         slabs,
         // The range this engine serves the shard on, which is the range the index being shipped
         // was built on: the same function decides where a write is filed.
-        routing_range: Some(crate::engine::routing_range_stamp::RoutingRangeStamp {
-            start_routing_bucket,
-            end_routing_bucket,
-        }),
+        routing_range: Some(image.routing_range),
     })
 }
 

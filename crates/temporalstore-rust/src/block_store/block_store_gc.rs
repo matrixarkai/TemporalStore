@@ -17,7 +17,7 @@ impl BlockStore {
     pub fn publish_live_block_bytes(&self, live: BTreeMap<u64, BlockStoreSlabLive>) {
         let live = Arc::new(live);
         let retired = {
-            let mut inner = self.inner.lock().expect("block store lock poisoned");
+            let mut inner = self.catalog();
             inner.live_block_bytes.replace(live)
         };
         drop(retired);
@@ -542,12 +542,15 @@ impl BlockStore {
         delayed_destroy: bool,
         selected_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<BlockStoreGcReport, BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        std::fs::create_dir_all(&inner.root)?;
+        let root = self.read_view.root.clone();
+        std::fs::create_dir_all(&root)?;
         if delayed_destroy {
-            std::fs::create_dir_all(delayed_destroy_dir(&inner.root))?;
+            std::fs::create_dir_all(delayed_destroy_dir(&root))?;
         }
-        inner.check_owned_recovery()?;
+        self.catalog().check_owned_recovery()?;
+        self.retry_namespace_debt()?;
+        let mut tickets = Vec::new();
+        let mut plans = Vec::new();
         let live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
         let mut removed = Vec::new();
         let mut retained = Vec::new();
@@ -561,12 +564,19 @@ impl BlockStore {
         let mut retained_live_physical_bytes = 0;
         let mut retained_current_physical_bytes = 0;
         let mut retained_live_bytes_physical_bytes = 0;
-        for block_slab_id in slab_ids_at(&inner.root)? {
-            let slab_physical_bytes = slab_path(&inner.root, block_slab_id)
+        for block_slab_id in slab_ids_at(&root)? {
+            let slab_physical_bytes = slab_path(&root, block_slab_id)
                 .metadata()
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
+            let Some(mut ticket) = self.try_slab_operation(block_slab_id) else {
+                retained.push(block_slab_id);
+                retained_physical_bytes += slab_physical_bytes;
+                continue;
+            };
+            self.recover_namespace(std::slice::from_ref(&ticket))?;
             let below_retention_floor = block_slab_id < retain_from_block_slab_id;
+            let mut inner = self.catalog();
             let is_current = inner.protects_writer_slab(block_slab_id);
             let is_live = live_block_slab_ids.contains(&block_slab_id)
                 || inner.read_pins.contains_key(&block_slab_id);
@@ -611,16 +621,15 @@ impl BlockStore {
                 && !is_live
                 && is_selected
                 && !holds_tallied_live_bytes
+                && ticket.begin_irreversible()
             {
+                drop(inner);
+                plans.push(self.namespace_plan(block_slab_id, if delayed_destroy {
+                    durable_namespace::Action::Quarantine
+                } else { durable_namespace::Action::DestroyRoot })?);
                 removed_physical_bytes += slab_physical_bytes;
-                inner.note_quarantine_scan_change();
+                self.catalog().note_quarantine_scan_change();
                 if delayed_destroy {
-                    move_slab_to_delayed_destroy_unsynced(&inner.root, block_slab_id)?;
-                    set_slab_state(
-                        &mut inner.slabs,
-                        block_slab_id,
-                        BlockStoreSlabState::DelayedDestroy,
-                    );
                     // THE ONLY PLACE A SLAB ENTERS QUARANTINE, so the only place the purge's
                     // earliest-arrival can be made to under-state the truth.
                     //
@@ -637,30 +646,13 @@ impl BlockStore {
                     // clock that only moves forwards there is no input on which the `min` changes
                     // the value, and the crate has no seam for stepping the clock backwards
                     // between two quarantines. It is kept for the case that seam would expose.
-                    if let Some(arrived_at) =
-                        inner.slabs.get(&block_slab_id).and_then(|s| s.updated_unix_ms)
-                    {
-                        inner.delayed_destroy_earliest_unix_ms = inner
-                            .delayed_destroy_earliest_unix_ms
-                            .map(|earliest| earliest.min(arrived_at));
-                    } else {
-                        inner.delayed_destroy_earliest_unix_ms = None;
-                    }
                     // A slab nobody has checked against a live set yet. See
                     // `BlockStore::quarantine_waits_for_age`.
-                    inner.quarantine_arrivals += 1;
-                    inner.quarantine_known_empty = false;
                     delayed_destroy_ids.push(block_slab_id);
                     delayed_destroy_physical_bytes += slab_physical_bytes;
-                } else {
-                    std::fs::remove_file(slab_path(&inner.root, block_slab_id))?;
-                    set_slab_state(
-                        &mut inner.slabs,
-                        block_slab_id,
-                        BlockStoreSlabState::Purged,
-                    );
                 }
                 removed.push(block_slab_id);
+                tickets.push(ticket);
             } else {
                 if below_retention_floor && is_current {
                     retained_current.push(block_slab_id);
@@ -708,14 +700,28 @@ impl BlockStore {
         // loop makes the same renames durable. See `sync_delayed_destroy_dirs` for why widening
         // the crash window reaches no state the manifest-written-once shape did not already
         // reach.
-        if !delayed_destroy_ids.is_empty() {
-            sync_delayed_destroy_dirs(&inner.root)?;
-        }
         if !removed.is_empty() {
-            inner.persist_slab_manifest_counted()?;
-            if !delayed_destroy {
-                inner.cleanup_purged_reservations(&removed, &inner.root)?;
+            let batch = self.prepare_namespace(plans, &mut tickets)?;
+            for ticket in &tickets { batch.execute(self, ticket)?; }
+            durable_namespace::sync_names(&root, true, delayed_destroy)?;
+            let mut inner = self.catalog();
+            for ticket in &tickets {
+                let completion = ticket.completion();
+                if completion.current(self) {
+                    set_slab_state(&mut inner.slabs, completion.slab(), if delayed_destroy {
+                        BlockStoreSlabState::DelayedDestroy
+                    } else { BlockStoreSlabState::Purged });
+                    if delayed_destroy {
+                        inner.quarantine_arrivals += 1;
+                    }
+                }
             }
+            batch.commit(&mut inner, &tickets)?;
+            drop(inner);
+            if !delayed_destroy {
+                self.cleanup_purged_reservations(&removed, &root, &tickets)?;
+            }
+            batch.cleanup(self, &tickets)?;
         }
         Ok(BlockStoreGcReport {
             retain_from_block_slab_id,

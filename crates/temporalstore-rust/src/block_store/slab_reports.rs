@@ -121,7 +121,10 @@ impl BlockStore {
         catalog: &[crate::index_log::SlabCatalogEntry],
     ) -> Result<bool, BlockStoreError> {
         let mut retired = Vec::new();
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
+        let ids = catalog.iter().map(|entry| entry.block_slab_id).collect::<BTreeSet<_>>();
+        let mut tickets = ids.into_iter().map(|id| self.slab_operation(id)).collect::<Result<Vec<_>, _>>()?;
+        self.recover_namespace(&tickets)?;
+        let mut inner = self.catalog();
         let mut changed = false;
         for entry in catalog {
             let state = catalog_state_to_slab_state(entry.state);
@@ -170,9 +173,22 @@ impl BlockStore {
                     changed = true;
             }
         }
+        let namespace = inner.namespace.clone();
+        for entry in catalog {
+            let id = entry.block_slab_id;
+            let active = inner.protects_writer_slab(id);
+            let mut row = inner.slabs.get_mut(&id).expect("folded descriptor");
+            changed |= namespace.apply_lifecycle_row(id, &mut row);
+            if !namespace.current.contains_key(&id) && !active {
+                changed |= row.state != BlockStoreSlabState::Purged;
+                row.state = BlockStoreSlabState::Purged;
+            }
+        }
         if changed {
             inner.persist_slab_manifest_counted()?;
         }
+        drop(inner);
+        drop(tickets);
         Ok(changed)
     }
 
@@ -191,6 +207,11 @@ impl BlockStore {
         &self,
     ) -> Result<StreamBackedSlabRuntimeReport, BlockStoreError> {
         let inner = self.inner.lock().expect("block store lock poisoned");
+        inner.check_owned_recovery()?;
+        if !inner.namespace.pending.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "slab namespace recovery is pending").into());
+        }
+        let namespace_epoch = inner.quarantine_epoch;
         let slabs = inner.slabs.snapshot();
         let root = inner.root.clone();
         let options = inner.owned_directory.options();
@@ -214,6 +235,7 @@ impl BlockStore {
             let mut tally = BlockStoreReadTally::start();
             let mut reports = Vec::new();
             for id in slab_ids_at(&root)? {
+                let _incarnation = self.slab_read_guard(id)?;
                 let bytes = LocalSlabBackend::new(&root)
                     .read_all(id, &mut tally)?
                     .into_bytes_charged_to_the_process_only();
@@ -393,6 +415,13 @@ impl BlockStore {
             blockers.push("stream block ids are not contiguous across bands".to_string());
         }
 
+        {
+            let inner = self.inner.lock().expect("block store lock poisoned");
+            inner.check_owned_recovery()?;
+            if inner.quarantine_epoch != namespace_epoch || !inner.namespace.pending.is_empty() {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "slab namespace changed while building the runtime report").into());
+            }
+        }
         let runtime_ready = blockers.is_empty();
         Ok(StreamBackedSlabRuntimeReport {
             runtime_ready,

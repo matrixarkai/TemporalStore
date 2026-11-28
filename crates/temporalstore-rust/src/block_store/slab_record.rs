@@ -280,6 +280,35 @@ impl SlabCatalog {
         drop(entries);
         retired.extend(detached);
     }
+    pub(super) fn remove_descriptor(&mut self, id: u64, retired: &mut Vec<Arc<SlabRecord>>) {
+        let mut entries = self.active.lock();
+        if let Some(record) = self.records.get(&id) {
+            assert!(!record.protected(), "cannot remove a leased physical slab");
+            record.retired.store(true, Ordering::Release);
+            ActiveLeaseIndex::remove_if_current(&mut entries, record);
+        }
+        let detached = self.records.remove(&id);
+        drop(entries);
+        retired.extend(detached);
+    }
+
+    pub(super) fn restore_descriptor(
+        &mut self,
+        id: u64,
+        descriptor: Option<&BlockStoreSlabDescriptor>,
+        retired: &mut Vec<Arc<SlabRecord>>,
+    ) {
+        if let Some(descriptor) = descriptor {
+            if self.contains_key(&id) {
+                *self.get_mut(&id).expect("existing slab descriptor") = descriptor.clone();
+            } else {
+                self.insert(id, descriptor.clone(), retired);
+            }
+        } else {
+            self.remove_descriptor(id, retired);
+        }
+    }
+
     pub(super) fn ensure_with(
         &mut self,
         id: u64,
@@ -559,19 +588,20 @@ mod tests {
                     drops: drops.clone(),
                 });
                 let weak = Arc::downgrade(record);
-                if fail_persist {
-                    inner.slabs_unwritten = SLABS_UNWRITTEN_BEFORE_PERSIST - 1;
-                }
                 weak
             };
-            if fail_persist {
-                std::fs::remove_file(slab_manifest_path(root.path())).unwrap();
-                std::fs::create_dir(slab_manifest_path(root.path())).unwrap();
-            }
             let outcome = std::thread::scope(|scope| {
                 let source = &store;
                 let (done_tx, done_rx) = mpsc::channel();
                 let import = scope.spawn(move || {
+                    if fail_persist {
+                        slab_operations::HOOK.with(|slot| {
+                            *slot.borrow_mut() = Some(("identity_after_transition", Box::new(move |id| {
+                                assert_eq!(id, target_id);
+                                catalog_publication::PUBLICATION_ERROR.with(|error| error.set(Some("temp_sync")));
+                            })));
+                        });
+                    }
                     done_tx
                         .send(source.install_slab(target_id, &bytes))
                         .unwrap();
@@ -615,8 +645,23 @@ mod tests {
                 outcome.4,
                 "import has reached final destruction and awaits explicit release"
             );
-            assert_eq!(outcome.5.is_err(), fail_persist);
+            if fail_persist {
+                let failure = outcome.5.expect_err("expected the injected manifest write failure");
+                let BlockStoreError::Io(error) = failure else {
+                    panic!("expected a manifest I/O error, got {failure:?}");
+                };
+                assert_eq!(error.kind(), std::io::ErrorKind::Other);
+                assert_eq!(error.to_string(), "injected slab manifest temp_sync failure");
+            } else {
+                outcome.5.expect("ordinary import must succeed");
+            }
             assert_eq!(drops.load(Ordering::Relaxed), 1);
+            if fail_persist {
+                let bytes = store.read_slab(peer.block_slab_id()).unwrap();
+                assert!(!bytes.is_empty());
+                let ticket = store.slab_operation(target_id).unwrap();
+                store.recover_namespace(std::slice::from_ref(&ticket)).unwrap();
+            }
             assert_eq!(
                 store.read(&address).unwrap(),
                 b"same-ID exact legacy payload"

@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::record::{encode_slab_owner, slab_owner, OWNED_SLAB_HEADER_LEN};
 use super::{make_block_address_word, BlockAddress, ElementEntry, MAX_ADDRESSABLE_BLOCK_SLAB_ID};
-use super::{BlockStoreError, BlockStoreInner};
+use super::{BlockStoreError, catalog_publication::CatalogGuard};
 
 const MAGIC: &[u8; 8] = b"TSBIND02";
 const MAX_IDENTITY_BYTES: usize = 4096;
@@ -125,7 +125,7 @@ pub(super) fn has_lazy_manifests(root: &Path) -> io::Result<bool> {
 }
 
 pub(super) fn load_or_bind_checkpoint(
-    inner: &mut BlockStoreInner,
+    inner: &mut CatalogGuard<'_>,
     generation: &str,
     source_ids: &[u32],
     allow_reserve: bool,
@@ -145,8 +145,13 @@ pub(super) fn load_or_bind_checkpoint(
     let path = inner
         .root
         .join(format!("slab-restore-{generation}.bindings"));
-    match std::fs::read(&path) {
-        Ok(bytes) => {
+    let bytes = inner.unlocked(|| Ok(match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    }))?;
+    match bytes {
+        Some(bytes) => {
             let bindings = SlabRestoreBindings::decode(&bytes, max)?;
             let valid = bindings.by_source.len() == 1
                 && bindings.by_source.get(generation).is_some_and(|slabs| {
@@ -160,7 +165,7 @@ pub(super) fn load_or_bind_checkpoint(
             }
             Ok(bindings)
         }
-        Err(error) if error.kind() == ErrorKind::NotFound && allow_reserve => {
+        None if allow_reserve => {
             let reserved = inner.reserve_checkpoint_slab_ids(source_ids.len() as u64)?;
             let mut bindings = SlabRestoreBindings::default();
             for (slab_id, local_id) in source_ids.into_iter().zip(reserved) {
@@ -173,10 +178,10 @@ pub(super) fn load_or_bind_checkpoint(
                     max,
                 )?;
             }
-            persist_restore_metadata(&path, &bindings.encode())?;
+            inner.unlocked(|| Ok(persist_restore_metadata(&path, &bindings.encode())?))?;
             Ok(bindings)
         }
-        Err(error) => Err(error.into()),
+        None => Err(io::Error::new(ErrorKind::NotFound, "checkpoint bindings not found").into()),
     }
 }
 
