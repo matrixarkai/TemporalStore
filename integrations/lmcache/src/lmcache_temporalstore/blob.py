@@ -3,13 +3,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import nullcontext
 import http.client
-from itertools import chain
+import io
 import json
 import logging
 from select import select
+import socket
+import sys
 from threading import Event, Lock
 from time import monotonic
 from urllib.parse import quote, urlsplit
@@ -22,6 +24,79 @@ _BLOB_SMALL_READ_BYTES = 512 * 1024
 _BATCH_RECHECK_SECONDS = 30
 _BATCH_UNAVAILABLE = (404, 405, 501)
 _MAX_BATCH_CONTROL_BYTES = 64 * 1024
+_SENDMSG_AVAILABLE = sys.platform == "linux" and hasattr(socket.socket, "sendmsg")
+_RECVMSG_AVAILABLE = (
+    sys.platform == "linux"
+    and sys.implementation.name == "cpython"
+    and hasattr(socket.socket, "recvmsg_into")
+)
+
+
+def _send_buffers(sock: socket.socket, body: tuple[bytes | memoryview, ...]) -> None:
+    # A blob write batch has at most 34 buffers, below Linux's iovec limit.
+    buffers = [memoryview(part).cast("B") for part in body if part]
+    first = 0
+    while first < len(buffers):
+        sent = sock.sendmsg(buffers[first:])
+        if sent == 0:
+            raise ConnectionError("socket closed during blob batch upload")
+        while first < len(buffers) and sent >= len(buffers[first]):
+            sent -= len(buffers[first])
+            first += 1
+        if sent:
+            buffers[first] = buffers[first][sent:]
+
+
+def _receive_buffers(
+    sock: socket.socket, response: http.client.HTTPResponse, buffers: list[memoryview],
+    payload_length: int,
+) -> None:
+    # Parsing the status table may have buffered the start of the payload.
+    # Drain those bytes through the HTTP reader before receiving from its socket.
+    pending = len(response.fp.peek(1))
+    if not 0 < pending <= payload_length:
+        raise OSError("invalid buffered blob batch length")
+    prefix = memoryview(response.read(pending))
+    if len(prefix) != pending:
+        raise OSError("incomplete blob batch read")
+
+    first = 0
+    while prefix:
+        size = min(len(prefix), len(buffers[first]))
+        buffers[first][:size] = prefix[:size]
+        prefix = prefix[size:]
+        if size == len(buffers[first]):
+            first += 1
+        else:
+            buffers[first] = buffers[first][size:]
+
+    while first < len(buffers):
+        received, _, _, _ = sock.recvmsg_into(buffers[first:])
+        if not received:
+            raise OSError("incomplete blob batch read")
+        while first < len(buffers) and received >= len(buffers[first]):
+            received -= len(buffers[first])
+            first += 1
+        if received:
+            buffers[first] = buffers[first][received:]
+    # The declared body has been drained. Release the response file so
+    # HTTPConnection can use its socket for the next request.
+    response.close()
+
+
+class _CoalescingHTTPConnection(http.client.HTTPConnection):
+    def _send_output(self, message_body=None, encode_chunked=False):
+        # Coalesce small requests to avoid a separate write for the body.
+        if (
+            encode_chunked
+            or type(message_body) is not bytes
+            or len(message_body) > _MAX_BATCH_CONTROL_BYTES
+        ):
+            return super()._send_output(message_body, encode_chunked)
+        self._buffer.extend((b"", message_body))
+        request = b"\r\n".join(self._buffer)
+        self._buffer.clear()
+        self.send(request)
 
 
 class BlobMutationDeferred(RuntimeError):
@@ -33,6 +108,7 @@ class BlobClient:
         self, base_url: str, timeout_seconds: float = 10.0, *,
         reuse_read_connection: bool = False, reuse_mutation_connection: bool = False,
         legacy_names: bool = True, mutation_cooldown_seconds: float = 0.0,
+        coalesce_small_requests: bool = False,
     ) -> None:
         parsed = urlsplit(base_url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -43,6 +119,12 @@ class BlobClient:
             http.client.HTTPSConnection if parsed.scheme == "https"
             else http.client.HTTPConnection
         )
+        if (
+            coalesce_small_requests
+            and self._connection_type is http.client.HTTPConnection
+            and sys.implementation.name == "cpython"
+        ):
+            self._connection_type = _CoalescingHTTPConnection
         self._prefix = parsed.path.rstrip("/")
         self._timeout = timeout_seconds
         self._legacy_names = legacy_names
@@ -60,7 +142,7 @@ class BlobClient:
 
     def _request(
         self, method: str, path: str,
-        body: bytes | memoryview | Iterable[bytes | memoryview] | None = None, *,
+        body: bytes | memoryview | tuple[bytes | memoryview, ...] | None = None, *,
         connection: http.client.HTTPConnection | None = None,
         content_type: str = "application/octet-stream", body_length: int | None = None,
     ):
@@ -77,7 +159,19 @@ class BlobClient:
                         raise ValueError("streaming request requires a content length")
                     body_length = len(body)
                 connection.putheader("Content-Length", str(body_length))
-            connection.endheaders(body)
+            if (
+                _SENDMSG_AVAILABLE
+                and type(connection) is http.client.HTTPConnection
+                and isinstance(body, tuple)
+            ):
+                connection.endheaders()
+                if type(connection.sock) is socket.socket:
+                    _send_buffers(connection.sock, body)
+                else:
+                    for part in body:
+                        connection.send(part)
+            else:
+                connection.endheaders(body)
             response = connection.getresponse()
             return connection, response
         except BaseException:
@@ -93,7 +187,7 @@ class BlobClient:
 
     def _mutate(
         self, method: str, path: str,
-        body: bytes | memoryview | Iterable[bytes | memoryview] | None = None, *,
+        body: bytes | memoryview | tuple[bytes | memoryview, ...] | None = None, *,
         content_type: str = "application/octet-stream", body_length: int | None = None,
         allowed_status: tuple[int, ...] = (200,),
     ) -> tuple[int, bytes]:
@@ -159,7 +253,7 @@ class BlobClient:
         if len(control) > _MAX_BATCH_CONTROL_BYTES:
             return None
         prefix = len(control).to_bytes(4, "big")
-        body = chain((prefix, control), (payload for _, payload in items))
+        body = (prefix, control, *(payload for _, payload in items))
         status, reply = self._mutate(
             "POST", "/batch_write_blobs", body, body_length=len(prefix) + len(control) + size,
             allowed_status=(200, *_BATCH_UNAVAILABLE),
@@ -273,7 +367,9 @@ class BlobClient:
                     self._finish_read(connection, consumed)
         return False
 
-    def _read_batch(self, items: list[tuple[str, memoryview]]) -> bytes | None:
+    def _read_batch(
+        self, items: list[tuple[str, memoryview]], *, staging: bool,
+    ) -> bytes | None:
         with self._read_lock:
             if monotonic() < self._batch_read_retry_at:
                 return None
@@ -302,7 +398,22 @@ class BlobClient:
                     if int(response.getheader("Content-Length", "-1")) != length:
                         raise OSError("invalid blob batch read length")
                     payload_length = length - len(statuses)
-                    if payload_length <= _BLOB_SMALL_READ_BYTES:
+                    if (
+                        staging
+                        and 0 < payload_length <= _BLOB_SMALL_READ_BYTES
+                        and _RECVMSG_AVAILABLE
+                        and type(connection.sock) is socket.socket
+                        and type(response) is http.client.HTTPResponse
+                        and isinstance(response.fp, io.BufferedReader)
+                        and not response.chunked
+                        and response.length == payload_length
+                    ):
+                        buffers = [
+                            destination for status, (_, destination) in zip(statuses, items)
+                            if status == 1 and destination
+                        ]
+                        _receive_buffers(connection.sock, response, buffers, payload_length)
+                    elif payload_length <= _BLOB_SMALL_READ_BYTES:
                         # Small reads share one bounded buffer to reduce calls into the HTTP reader.
                         payload = memoryview(response.read(payload_length))
                         if len(payload) != payload_length:
@@ -322,14 +433,17 @@ class BlobClient:
             finally:
                 self._finish_read(connection, consumed)
 
-    def get_many_into(self, items: list[tuple[str, memoryview]]) -> list[bool]:
+    def get_many_into(
+        self, items: list[tuple[str, memoryview]], *, staging: bool = False,
+    ) -> list[bool]:
+        """Read blobs in order. Failed loads may partially overwrite staging buffers."""
         found = []
         for offset in range(0, len(items), _BLOB_BATCH_KEYS):
             group = items[offset:offset + _BLOB_BATCH_KEYS]
             statuses = None
             if len(group) > 1 and sum(len(out) for _, out in group) <= _BLOB_BATCH_BYTES:
                 try:
-                    statuses = self._read_batch(group)
+                    statuses = self._read_batch(group, staging=staging)
                 except (OSError, ValueError, http.client.HTTPException):
                     logger.exception("TemporalStore L2 blob read batch failed")
                     found.extend([False] * len(group))
