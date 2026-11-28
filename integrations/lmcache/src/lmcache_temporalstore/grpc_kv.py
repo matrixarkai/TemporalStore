@@ -43,13 +43,14 @@ def _command(document: dict) -> pb.Command:
     kind = document["kind"]
     key = document["key"]
     if kind == "string_set_conditional":
-        command = pb.StringSetConditional(
-            key=key, value=bytes(document["value"]),
-            condition=pb.STRING_SET_CONDITION_IF_NOT_EXISTS,
-        )
+        command = pb.Command()
+        set_value = command.string_set_conditional
+        set_value.key = key
+        set_value.value = bytes(document["value"])
+        set_value.condition = pb.STRING_SET_CONDITION_IF_NOT_EXISTS
         if document["ttl_ms"] is not None:
-            command.ttl_ms = document["ttl_ms"]
-        return pb.Command(string_set_conditional=command)
+            set_value.ttl_ms = document["ttl_ms"]
+        return command
     if kind == "string_len":
         return pb.Command(string_len=pb.StringLen(key=key))
     if kind == "string_get":
@@ -274,6 +275,7 @@ class TableValueBackend(ValueBackend):
             # Proxy versions wrap unavailable data nodes in these status codes.
             retryable = retryable | {"status_error", "server_error"}
 
+        recheck_missing = True
         while (remaining := deadline - monotonic()) > 0:
             try:
                 replies = client.batch_execute([command], timeout_seconds=remaining)
@@ -291,8 +293,14 @@ class TableValueBackend(ValueBackend):
                 reply = replies[0]
                 if reply.status.ok:
                     value = reply.value
-                    return bool(value) and value == payload
-                if reply.status.code not in retryable:
+                    if value or reply.value_present:
+                        return bool(value) and value == payload
+                    if not recheck_missing:
+                        return False
+                    # A new leader may not have applied the uncertain write yet.
+                    # Recheck once within the existing deadline without writing again.
+                    recheck_missing = False
+                elif reply.status.code not in retryable:
                     return False
 
             remaining = deadline - monotonic()
