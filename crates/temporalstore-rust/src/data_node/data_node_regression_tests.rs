@@ -43,3 +43,5 @@ mod reclaim_page_reports_its_time_per_phase;
 
 #[path = "tests/the_shared_wal_sink_is_read_without_a_lock.rs"]
 mod the_shared_wal_sink_is_read_without_a_lock;
+#[path = "tests/the_shard_leadership_source_is_read_without_a_lock.rs"]
+mod the_shard_leadership_source_is_read_without_a_lock;
