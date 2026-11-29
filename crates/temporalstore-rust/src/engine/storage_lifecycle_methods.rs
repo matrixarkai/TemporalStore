@@ -1706,10 +1706,12 @@ impl TemporalEngine {
         // write sits and it holds the logs from there instead of from the beginning.
         // Dirty buckets the bounded listing could not pin down; see `dirty_bucket_plan_inputs`.
         let mut moved_while_listed = Vec::new();
+        let mut late_claims = BTreeMap::<u32, (u64, u64)>::new();
         let (bucket_summaries, current_bucket_fingerprints, dirty_claims, bucket_node_count) = match scope {
             ReclaimPlanScope::DirtyBuckets => {
                 let inputs = self.dirty_bucket_plan_inputs(shard_id);
                 moved_while_listed = inputs.moved;
+                late_claims = inputs.late_claims;
                 (inputs.summaries, inputs.digests, inputs.claims, inputs.bucket_node_count)
             }
             ReclaimPlanScope::EveryBucket => {
@@ -1949,6 +1951,16 @@ impl TemporalEngine {
             }
         }
 
+        // A bucket that became dirty while the listing was taken holds its own writes: the floors
+        // stay below its claim. A claim of 0 is no claim recorded, which a dump has not covered.
+        for (routing_bucket, &(wal_claim, index_log_claim)) in &late_claims {
+            if wal_claim > 0 && index_log_claim > 0 {
+                durable_wal_frontier = durable_wal_frontier.min(wal_claim.saturating_sub(1));
+                durable_index_log_frontier = durable_index_log_frontier.min(index_log_claim.saturating_sub(1));
+            } else {
+                missing_bucket_generations.push(*routing_bucket);
+            }
+        }
         let mut blocker_reasons = Vec::new();
         if bucket_node_count == 0 && bucket_summaries.is_empty() {
             blocker_reasons.push("no_slot_generations_to_anchor_reclaim".to_string());

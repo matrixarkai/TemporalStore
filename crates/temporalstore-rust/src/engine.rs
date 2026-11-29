@@ -3338,13 +3338,15 @@ impl TemporalEngine {
         };
         let dirty: Vec<u32> = claims.keys().copied().collect();
         let mut listing = self.capture_dirty_listing_in_bounded_holds(shard_id, &dirty);
-        // THE RE-CHECK, and one retry for the buckets it names.
-        let mut moved = self.dirty_buckets_that_moved(shard_id, &claims, &generations);
+        // THE RE-CHECK, and one retry for the buckets it names. The last check also returns the
+        // claims of buckets that became dirty after the first hold: their claims are the floor
+        // for appends that landed while the listing was taken, and the plan clamps below them.
+        let (mut moved, mut late_claims) = self.dirty_buckets_that_moved(shard_id, &claims, &generations);
         if !moved.is_empty() {
             listing.drop_buckets(&moved);
             let again = self.capture_dirty_listing_in_bounded_holds(shard_id, &moved);
             listing.extend(again);
-            moved = self.dirty_buckets_that_moved(shard_id, &claims, &generations);
+            (moved, late_claims) = self.dirty_buckets_that_moved(shard_id, &claims, &generations);
             listing.drop_buckets(&moved);
         }
         let (summaries, digests) = storage_reporting::build_summaries_and_digests(shard_id, listing, start, end, true);
@@ -3354,7 +3356,7 @@ impl TemporalEngine {
             } else {
                 summaries
             };
-        DirtyBucketPlanInputs { claims, summaries, digests, bucket_node_count, moved }
+        DirtyBucketPlanInputs { claims, summaries, digests, bucket_node_count, moved, late_claims }
     }
 
     /// The live listing of `buckets`, taken in reads of the shard that each list at most
@@ -3401,16 +3403,19 @@ impl TemporalEngine {
     }
 
     /// The dirty buckets whose claim or dirty generation is no longer what the first hold copied,
-    /// read under one hold: O(dirty buckets), no blocks listed.
+    /// and the claims of buckets that are dirty now and were not then, read under ONE hold:
+    /// O(dirty buckets), no blocks listed.
     fn dirty_buckets_that_moved(
         &self,
         shard_id: ShardId,
         claims: &BTreeMap<u32, (u64, u64)>,
         generations: &BTreeMap<u32, u64>,
-    ) -> Vec<u32> {
+    ) -> (Vec<u32>, BTreeMap<u32, (u64, u64)>) {
         self.shards.with_state(shard_id, |shard| {
-            let Some(shard) = shard else { return claims.keys().copied().collect() };
-            claims
+            let Some(shard) = shard else { return (claims.keys().copied().collect(), BTreeMap::new()) };
+            let mut late = storage_reporting::dirty_bucket_claims(shard);
+            late.retain(|routing_bucket, _| !claims.contains_key(routing_bucket));
+            let moved = claims
                 .iter()
                 .filter(|(routing_bucket, claim)| {
                     let Some(node) = shard.bucket_index.bucket_map.get(*routing_bucket) else { return true };
@@ -3419,7 +3424,8 @@ impl TemporalEngine {
                         || generations.get(*routing_bucket) != Some(&node.dirty_generation)
                 })
                 .map(|(routing_bucket, _)| *routing_bucket)
-                .collect()
+                .collect();
+            (moved, late)
         })
     }
 
@@ -11616,6 +11622,10 @@ pub(crate) struct DirtyBucketPlanInputs {
     /// Dirty buckets whose claim or generation moved while they were listed, twice. Not listed;
     /// the plan counts them as buckets without a durable dump, which refuses the round.
     pub(crate) moved: Vec<u32>,
+    /// Claims of buckets that were clean at the first hold and dirty at the last. Not listed; the
+    /// plan keeps its frontiers below each of them, so an append that landed while the listing
+    /// was taken is never behind the floor.
+    pub(crate) late_claims: BTreeMap<u32, (u64, u64)>,
 }
 
 /// The most blocks one read of the shard lists for the reclaim plan. A read hold blocks every
