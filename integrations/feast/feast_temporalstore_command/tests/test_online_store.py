@@ -19,6 +19,7 @@ not notice.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import sys
@@ -64,6 +65,7 @@ class RecordingClient(TemporalStoreClient):
         self._shared_field_ttl_write_supported = False
         self._conditional_shared_field_write_supported = False
         self._conditional_shared_field_ttl_write_supported = False
+        self._interleaved_conditional_write_supported = False
         self.sent = []
         self.shared_reads = []
         self.shared_writes = []
@@ -85,6 +87,25 @@ class RecordingClient(TemporalStoreClient):
     def _answer(self, path, document):
         self.sent.append((path, document))
         if self.tracking_members is not None:
+            if path == "/batch_execute" and all(
+                command["kind"] == "set_scan" for command in document["commands"]
+            ):
+                def page(command):
+                    after = decode_bytes(command["after"]) or b""
+                    members = sorted(set(self.tracking_members.get(command["key"], [])))
+                    return [
+                        list(member)
+                        for member in members
+                        if member > after
+                    ][: command["limit"]]
+
+                return {
+                    "status": {"ok": True, "code": "ok", "message": ""},
+                    "responses": [
+                        ok({"kind": "members", "members": page(command)})
+                        for command in document["commands"]
+                    ],
+                }
             if path == "/execute" and document["command"]["kind"] == "set_members":
                 key = document["command"]["key"]
                 return ok(
@@ -159,7 +180,56 @@ class ByteEncodingTest(unittest.TestCase):
         self.assertEqual(decode_bytes([]), b"")
 
 
+class TimestampPrefetchPolicyTest(unittest.TestCase):
+    def test_bulk_threshold_and_hysteresis(self):
+        client = TemporalStoreClient()
+        for total, skipped, expected in (
+            (7, 7, False), (8, 6, True), (8, 4, True),
+            (8, 2, False), (8, 8, True), (1, 0, False),
+        ):
+            client.observe_timestamp_dedup(total, skipped)
+            self.assertEqual(client.timestamp_prefetch_preferred(), expected)
+
+    def test_invalid_observations_do_not_change_policy(self):
+        client = TemporalStoreClient()
+        client.observe_timestamp_dedup(8, 8)
+        for total, skipped in ((0, 0), (-1, 0), (8, -1), (8, 9)):
+            client.observe_timestamp_dedup(total, skipped)
+            self.assertTrue(client.timestamp_prefetch_preferred())
+
+    def test_policy_is_per_thread_and_close_resets_it(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        client = TemporalStoreClient()
+        client.observe_timestamp_dedup(8, 8)
+
+        def other_thread():
+            before = client.timestamp_prefetch_preferred()
+            client.observe_timestamp_dedup(8, 0)
+            return before, client.timestamp_prefetch_preferred()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            self.assertEqual(pool.submit(other_thread).result(), (False, False))
+        self.assertTrue(client.timestamp_prefetch_preferred())
+        self.assertEqual(vars(client._local), {"prefer_timestamp_prefetch": True})
+        client.close()
+        self.assertFalse(client.timestamp_prefetch_preferred())
+
+
 class ClientProtocolTest(unittest.TestCase):
+    def test_set_scan_cursor_is_encoded_on_both_batch_routes(self):
+        client = TemporalStoreClient()
+        command = {"kind": "set_scan", "key": "tracking", "after": b"\x00\xff", "limit": 8}
+        _chunk, body = next(client._encoded_batches([command], 1))
+        self.assertEqual(
+            decode_bytes(json.loads(body)["commands"][0]["after"]), b"\x00\xff"
+        )
+        if msgpack is not None:
+            _chunk, body = next(client._binary_batches([command], 1))
+            self.assertEqual(
+                msgpack.unpackb(body, raw=False)["commands"][0]["after"], b"\x00\xff"
+            )
+
     def test_a_refusal_is_raised_with_its_code_and_not_swallowed(self):
         client = RecordingClient(
             [{"status": {"ok": False, "code": "shard_not_loaded", "message": "nope"}}]
@@ -477,6 +547,26 @@ class ClientProtocolTest(unittest.TestCase):
             msgpack.unpackb(timestamp_batches[0][1], raw=False)["rows"],
             [["entity", 20, 3, [b"stamp", b"value"]]],
         )
+
+    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
+    def test_bounded_shared_encoder_sizes_its_initial_arena_without_changing_bytes(self):
+        client = TemporalStoreClient()
+        real_pack = msgpack.packb
+        for document, upper_bound in (({"keys": ["\u4e00" * 20], "fields": ["f"]}, 256),
+                                      ({"keys": ["entity"], "fields": ["f"]}, 1024),
+                                      ({"values": [b"v" * 300000]}, 400000)):
+            expected = real_pack(document, use_bin_type=True)
+            with self.subTest(upper_bound=upper_bound):
+                with mock.patch("feast_temporalstore_command.client.msgpack.packb", wraps=real_pack) as pack:
+                    actual = client._pack_bounded_shared_request(document, upper_bound)
+                    self.assertEqual(actual, expected)
+                    pack.assert_called_once()
+                    self.assertEqual(pack.call_args.kwargs["buf_size"], min(256 * 1024, max(256, upper_bound)))
+        with mock.patch("feast_temporalstore_command.client.msgpack.packb", wraps=real_pack) as pack:
+            self.assertIsNone(client._pack_bounded_shared_request({}, client.max_batch_request_bytes + 1))
+            pack.assert_not_called()
+        client.max_batch_request_bytes = 64
+        self.assertIsNone(client._pack_bounded_shared_request({"values": [b"v" * 100]}, 1))
 
     @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_shared_batch_fast_path_keeps_the_encoded_byte_limit(self):
@@ -825,6 +915,63 @@ class ClientProtocolTest(unittest.TestCase):
         self.assertEqual(client.attempts, 2)
 
     @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
+    def test_interleaved_write_keeps_ttl_and_binary_rows(self):
+        client = TemporalStoreClient()
+        client._request_encoded = mock.Mock(return_value=msgpack.packb({
+            "status": {"ok": True}, "applied": 1, "skipped": 0, "errors": []
+        }, use_bin_type=True))
+        rows = [("a", 20, 0, [b"timestamp", b"\x00\xffvalue"])]
+        self.assertEqual(client.batch_hash_timestamp_set_interleaved(
+            ["ts", "f"], "ts", rows, ttl_ms=60_000), (1, 0))
+        path, raw, content_type = client._request_encoded.call_args.args
+        self.assertEqual(path, "/batch_hash_timestamp_set_interleaved_msgpack")
+        self.assertEqual(content_type, "application/msgpack")
+        document = msgpack.unpackb(raw, raw=False)
+        self.assertEqual(document["ttl_ms"], 60_000)
+        self.assertEqual(document["rows"][0], ["a", 20, 0, [b"timestamp", b"\x00\xffvalue"]])
+
+    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
+    def test_missing_interleaved_route_falls_back_once_to_the_atomic_route(self):
+        client = TemporalStoreClient()
+        paths = []
+        def request(path, body, content_type):
+            paths.append(path)
+            if "interleaved" in path:
+                raise TemporalStoreCommandError("http_404", "not found")
+            return msgpack.packb({"status": {"ok": True}, "applied": 1, "skipped": 0, "errors": []})
+        client._request_encoded = request
+        rows = [("a", 20, 0, [b"timestamp", b"value"])]
+        for _ in range(2):
+            self.assertEqual(client.batch_hash_timestamp_set_interleaved(["ts", "f"], "ts", rows), (1, 0))
+        self.assertEqual(paths, ["/batch_hash_timestamp_set_interleaved_msgpack",
+                                "/batch_hash_timestamp_set_msgpack", "/batch_hash_timestamp_set_msgpack"])
+
+    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
+    def test_interleaved_application_errors_never_trigger_route_fallback(self):
+        for code in ["http_404", "wal_commit_failed", "interleaved_write_unavailable"]:
+            with self.subTest(code=code):
+                client = TemporalStoreClient()
+                client._request_encoded = mock.Mock(return_value=msgpack.packb({
+                    "status": {"ok": False, "code": code, "message": "injected"}
+                }))
+                with self.assertRaises(TemporalStoreCommandError) as error:
+                    client.batch_hash_timestamp_set_interleaved(["ts"], "ts", [("a", 1, 0, [b"timestamp"])])
+                self.assertEqual(error.exception.code, code)
+                self.assertEqual(client._request_encoded.call_count, 1)
+
+    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
+    def test_interleaved_route_failure_after_an_acknowledged_chunk_does_not_fall_back(self):
+        client = TemporalStoreClient(max_write_batch_commands=1)
+        client._request_encoded = mock.Mock(side_effect=[
+            msgpack.packb({"status": {"ok": True}, "applied": 1, "skipped": 0, "errors": []}),
+            TemporalStoreCommandError("http_404", "route disappeared"),
+        ])
+        with self.assertRaises(TemporalStoreCommandError):
+            client.batch_hash_timestamp_set_interleaved(["ts"], "ts",
+                [("a", 1, 0, [b"timestamp"]), ("b", 1, 0, [b"timestamp"])])
+        self.assertEqual(client._request_encoded.call_count, 2)
+
+    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_missing_shared_field_write_endpoint_falls_back_once(self):
         class OlderNodeClient(RecordingClient):
             attempts = 0
@@ -947,6 +1094,219 @@ class ClientProtocolTest(unittest.TestCase):
         # assumed, because a dict here would be accepted by json and refused by
         # the node.
         self.assertIn('[["f","dg=="]]', json.dumps(document, separators=(",", ":")))
+
+
+class ClosedReadConnectionTest(unittest.TestCase):
+    @staticmethod
+    def connection(body, status=200):
+        conn = mock.Mock()
+        conn.getresponse.return_value.status = status
+        conn.getresponse.return_value.read.return_value = body
+        return conn
+
+    def test_known_read_reconnects_with_the_same_body_and_forgets_the_old_socket(self):
+        expected = {"kind": "bytes", "value": encode_bytes(b"value")}
+        body = json.dumps(ok(expected)).encode()
+        failures = [BrokenPipeError("closed"), ConnectionResetError("closed"),
+                    http.client.RemoteDisconnected("closed"), http.client.IncompleteRead(b"part", 4)]
+        for error in failures:
+            with self.subTest(error=type(error).__name__):
+                client = TemporalStoreClient()
+                first, second = self.connection(body), self.connection(body)
+                if isinstance(error, http.client.IncompleteRead):
+                    first.getresponse.return_value.read.side_effect = error
+                else:
+                    first.request.side_effect = error
+                with mock.patch("http.client.HTTPConnection", side_effect=[first, second]) as opened:
+                    self.assertEqual(client.execute({"kind": "hash_get", "key": "k", "field": "f"}), expected)
+                    self.assertEqual(opened.call_count, 2)
+                    self.assertIs(first.request.call_args.kwargs["body"], second.request.call_args.kwargs["body"])
+                    self.assertEqual(len(client._all_connections), 1)
+                    self.assertIs(client._all_connections[0], second)
+                    first.close.assert_called_once()
+                client.close()
+
+    def test_closed_read_retries_at_most_once(self):
+        client = TemporalStoreClient()
+        first, second = self.connection(b""), self.connection(b"")
+        first.request.side_effect = BrokenPipeError("first")
+        second.request.side_effect = ConnectionResetError("second")
+        with mock.patch("http.client.HTTPConnection", side_effect=[first, second]) as opened:
+            with self.assertRaises(ConnectionResetError):
+                client.execute({"kind": "hash_get", "key": "k", "field": "f"})
+            self.assertEqual(opened.call_count, 2)
+        self.assertEqual(client._all_connections, [])
+        client.close()
+
+    def test_incomplete_response_is_released_before_retry(self):
+        import weakref
+
+        class PartialBody:
+            def __init__(self):
+                self.data = bytearray(2 * 1024 * 1024)
+
+            def __len__(self):
+                return len(self.data)
+
+        for method in ("_request_read_encoded", "_post_read_encoded"):
+            with self.subTest(method=method):
+                partial = []
+
+                def interrupted_read():
+                    body = PartialBody()
+                    partial.append(weakref.ref(body))
+                    raise http.client.IncompleteRead(body, 1)
+
+                def retry_request(*args, **kwargs):
+                    self.assertEqual(len(partial), 1)
+                    self.assertIsNone(partial[0](), "failed response retained during retry")
+
+                client = TemporalStoreClient()
+                first, second = self.connection(b"{}"), self.connection(b"{}")
+                first.getresponse.return_value.read.side_effect = interrupted_read
+                second.request.side_effect = retry_request
+                with mock.patch("http.client.HTTPConnection", side_effect=[first, second]):
+                    try:
+                        answer = getattr(client, method)("/execute", b"{}")
+                        self.assertEqual(answer, b"{}" if method == "_request_read_encoded" else {})
+                        self.assertIs(first.request.call_args.kwargs["body"], second.request.call_args.kwargs["body"])
+                    finally:
+                        client.close()
+
+    def test_timeouts_protocol_errors_and_refusals_are_not_retried(self):
+        cases = [
+            (TimeoutError("late"), b"", 200, TimeoutError),
+            (http.client.BadStatusLine("invalid"), b"", 200, http.client.BadStatusLine),
+            (None, b"busy", 503, TemporalStoreCommandError),
+            (None, b"{", 200, json.JSONDecodeError),
+            (None, json.dumps({"status": {"ok": False, "code": "busy"}}).encode(), 200, TemporalStoreCommandError),
+        ]
+        for error, body, status, expected in cases:
+            with self.subTest(error=error, status=status):
+                client = TemporalStoreClient()
+                conn = self.connection(body, status)
+                conn.request.side_effect = error
+                with mock.patch("http.client.HTTPConnection", return_value=conn) as opened:
+                    with self.assertRaises(expected):
+                        client.execute({"kind": "hash_get", "key": "k", "field": "f"})
+                    self.assertEqual(opened.call_count, 1)
+                    self.assertEqual(conn.request.call_count, 1)
+                client.close()
+
+    def test_writes_mixed_batches_and_unknown_kinds_never_replay(self):
+        for operation in ("execute", "mixed", "unknown", "batch_write", "shared_write"):
+            with self.subTest(operation=operation):
+                client = TemporalStoreClient()
+                client._binary_batch_supported = False
+                client._binary_write_supported = False
+                conn = self.connection(b"")
+                conn.request.side_effect = BrokenPipeError("ambiguous write")
+                write = {"kind": "feature_append", "key": "k", "points": []}
+                with mock.patch("http.client.HTTPConnection", return_value=conn) as opened:
+                    with self.assertRaises(BrokenPipeError):
+                        if operation == "execute":
+                            client.execute(write)
+                        elif operation == "mixed":
+                            client.batch_execute([{"kind": "hash_get", "key": "k", "field": "f"}, write])
+                        elif operation == "unknown":
+                            client.execute({"kind": "future_query", "key": "k"})
+                        elif operation == "batch_write":
+                            client.batch_write([write])
+                        else:
+                            client.batch_hash_multi_set(["f"], [("k", [b"v"])])
+                    self.assertEqual(opened.call_count, 1)
+                    self.assertEqual(conn.request.call_count, 1)
+                client.close()
+
+    @unittest.skipUnless(msgpack is not None, "msgpack is not installed")
+    def test_compact_and_shared_hash_reads_reconnect_without_changing_capabilities(self):
+        for compact in (True, False):
+            with self.subTest(compact=compact):
+                client = TemporalStoreClient()
+                client._compact_shared_field_read_supported = None if compact else False
+                envelope = ({"status": {"ok": True}, "rows": [[b"v"]], "errors": []} if compact else
+                            {"status": {"ok": True}, "responses": [ok({"kind": "values", "values": [b"v"]})]})
+                body = msgpack.packb(envelope, use_bin_type=True)
+                first, second = self.connection(body), self.connection(body)
+                first.request.side_effect = BrokenPipeError("closed")
+                with mock.patch("http.client.HTTPConnection", side_effect=[first, second]) as opened:
+                    self.assertEqual(client.batch_hash_multi_get(["k"], ["f"]), [[b"v"]])
+                    self.assertEqual(opened.call_count, 2)
+                    self.assertEqual(first.request.call_args.args, second.request.call_args.args)
+                    self.assertIs(first.request.call_args.kwargs["body"], second.request.call_args.kwargs["body"])
+                self.assertIs(client._compact_shared_field_read_supported, True if compact else False)
+                if not compact:
+                    self.assertIs(client._shared_field_read_supported, True)
+                client.close()
+
+    def test_command_batches_recover_only_when_every_command_is_known_read_only(self):
+        for binary in ((False, True) if msgpack is not None else (False,)):
+            cases = (
+                ({"kind": "feature_agg_query", "key": "k", "start_ms": 0, "end_ms": 10, "aggregator": "sum"}, 7),
+                ({"kind": "common_exists", "key": "cache-metadata"}, 1),
+            )
+            for command, value in cases:
+                with self.subTest(binary=binary, kind=command["kind"]):
+                    client = TemporalStoreClient()
+                    client._binary_batch_supported = None if binary else False
+                    expected = {"kind": "integer", "value": value}
+                    envelope = {"status": {"ok": True}, "responses": [ok(expected)]}
+                    body = msgpack.packb(envelope, use_bin_type=True) if binary else json.dumps(envelope).encode()
+                    first, second = self.connection(body), self.connection(body)
+                    first.request.side_effect = BrokenPipeError("closed")
+                    with mock.patch("http.client.HTTPConnection", side_effect=[first, second]) as opened:
+                        self.assertEqual(client.batch_execute([command]), [expected])
+                        self.assertEqual(opened.call_count, 2)
+                        self.assertIs(first.request.call_args.kwargs["body"], second.request.call_args.kwargs["body"])
+                    client.close()
+
+    def test_a_real_closed_keepalive_socket_is_replaced_before_the_next_read_returns(self):
+        import http.server
+        import socket
+        import threading
+
+        expected = {"kind": "bytes", "value": encode_bytes(b"value")}
+        body = json.dumps(ok(expected)).encode()
+        closed = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.server.received.append(self.client_address)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                if len(self.server.received) == 1:
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    closed.set()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.received = []
+        worker = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+        worker.start()
+        client = TemporalStoreClient(host="127.0.0.1", port=server.server_port, timeout_seconds=2)
+        try:
+            command = {"kind": "hash_get", "key": "k", "field": "f"}
+            self.assertEqual(client.execute(command), expected)
+            self.assertTrue(closed.wait(2))
+            self.assertEqual(client.execute(command), expected)
+            self.assertEqual(len(server.received), 2)
+            self.assertNotEqual(server.received[0], server.received[1])
+            self.assertEqual(len(client._all_connections), 1)
+        finally:
+            client.close()
+            server.shutdown()
+            server.server_close()
+            worker.join(timeout=5)
 
 
 class ConnectionLifetimeTest(unittest.TestCase):
@@ -1099,8 +1459,256 @@ class OnlineStoreTest(unittest.TestCase):
             self.config.online_store.max_batch_commands,
             self.config.online_store.max_batch_request_bytes,
             self.config.online_store.max_write_batch_commands,
+            self.config.online_store.max_async_read_batches,
         )
         return client
+
+    def test_async_batch_concurrency_rebuilds_the_cached_client(self):
+        original = self._install()
+        self.config.online_store.max_async_read_batches = 2
+        with mock.patch.object(original, "close") as closed:
+            client = self.store._get_client(self.config)
+        self.assertIsNot(client, original)
+        self.assertEqual(client.max_async_read_batches, 2)
+        closed.assert_called_once_with()
+        client.close()
+
+    def _timestamp_client(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        class TimestampClient(RecordingClient):
+            def __init__(self):
+                super().__init__()
+                self.current = {}
+                self.conditional_calls = []
+                self.before_conditional = None
+
+            def batch_hash_multi_get(self, keys, fields):
+                self.shared_reads.append((list(keys), list(fields)))
+                return [[self.current.get(key)] for key in keys]
+
+            def batch_hash_timestamp_set(
+                self, fields, timestamp_field, rows, request_upper_bound=None, ttl_ms=None
+            ):
+                self.conditional_calls.append((list(fields), list(rows), ttl_ms))
+                if self.before_conditional is not None:
+                    self.before_conditional()
+                applied = 0
+                for key, seconds, nanos, values in rows:
+                    raw = self.current.get(key)
+                    if raw is not None:
+                        stored = Timestamp.FromString(raw)
+                        if (seconds, nanos) <= (stored.seconds, stored.nanos):
+                            continue
+                    self.current[key] = values[fields.index(timestamp_field)]
+                    applied += 1
+                return applied, len(rows) - applied
+
+            def batch_hash_multi_set(self, *args, **kwargs):
+                raise AssertionError("survivors must retain their atomic timestamp guard")
+
+        return self._install(client=TimestampClient())
+
+    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
+    def test_materialization_selects_interleaved_rows_unless_explicitly_disabled(self):
+        class NativeClient(RecordingClient):
+            def __init__(self):
+                super().__init__()
+                self._interleaved_conditional_write_supported = None
+                self._conditional_shared_field_write_supported = None
+            def _request_encoded(self, path, body, content_type="application/json"):
+                document = msgpack.unpackb(body, raw=False)
+                self.sent.append((path, document))
+                return msgpack.packb({"status": {"ok": True}, "applied": len(document["rows"]),
+                                     "skipped": 0, "errors": []})
+        for enabled in [True, False]:
+            client = self._install(client=NativeClient())
+            self.config.online_store.interleave_materialization = enabled
+            self.store.online_write_batch(self.config, self.view, self._timestamp_rows(20, range(1)), None)
+            self.assertEqual(len(client.sent), 1)
+            expected = "/batch_hash_timestamp_set_interleaved_msgpack" if enabled else "/batch_hash_timestamp_set_msgpack"
+            self.assertEqual(client.sent[0][0], expected)
+
+    def _timestamp_rows(self, seconds, ids=range(8), value=None):
+        from feast.protos.feast.types.Value_pb2 import Value as ValueProto
+
+        return [
+            (self._entity_key(i), {"trips": value if value is not None else ValueProto(int64_val=i)},
+             self.datetime.fromtimestamp(seconds, self.timezone.utc), None)
+            for i in ids
+        ]
+
+    def test_latest_row_timestamp_bytes_are_reused_only_within_each_batch(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        client = self._timestamp_client()
+        serializations = []
+
+        class CountedTimestamp:
+            def __init__(self):
+                self.proto = Timestamp()
+
+            def __getattr__(self, name):
+                return getattr(self.proto, name)
+
+            def SerializeToString(self):
+                serializations.append((self.proto.seconds, self.proto.nanos))
+                return self.proto.SerializeToString()
+
+        with mock.patch("feast_temporalstore_command.online_store.Timestamp", CountedTimestamp):
+            self.store.online_write_batch(self.config, self.view, self._timestamp_rows(20), None)
+            self.assertEqual(serializations, [(20, 0)])
+            self.store.online_write_batch(self.config, self.view, self._timestamp_rows(30), None)
+            self.assertEqual(serializations, [(20, 0), (30, 0)])
+        self.assertEqual(len(client.current), 8)
+        self.assertTrue(all(Timestamp.FromString(raw).seconds == 30 for raw in client.current.values()))
+
+    def test_prepared_rows_preserve_proto_bytes_and_newest_duplicate_values(self):
+        from datetime import timedelta
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast.protos.feast.types.Value_pb2 import Value as ValueProto
+
+        client = self._timestamp_client()
+        base = self.datetime.fromtimestamp(20, self.timezone.utc)
+        unknown = ValueProto.FromString(b"\xf8\x07\x01")
+        values = [ValueProto(bytes_val=b""), ValueProto(int64_val=-1), unknown,
+                  ValueProto(), ValueProto(int32_val=0)]
+        rows = [(self._entity_key(index), {"trips": value},
+                 base + timedelta(microseconds=index), None)
+                for index, value in enumerate(values)]
+        newest = ValueProto(bytes_val=b"newest")
+        rows.append((self._entity_key(1), {"trips": newest}, base + timedelta(seconds=1), None))
+        self.store.online_write_batch(self.config, self.view, rows, None)
+        fields, prepared, _ttl = client.conditional_calls[-1]
+        self.assertEqual(fields, ["_ts:stats", "stats:trips"])
+        self.assertEqual(len(prepared), len(values))
+        for index, (key, seconds, nanos, encoded) in enumerate(prepared):
+            expected = newest if index == 1 else values[index]
+            self.assertEqual(key, self.store._entity_hash_key(self.config, self._entity_key(index)))
+            self.assertEqual(encoded[1], expected.SerializeToString())
+            self.assertEqual(encoded[0], Timestamp(seconds=seconds, nanos=nanos).SerializeToString())
+
+    def _train_timestamp_prefetch(self, client):
+        for seconds in (20, 10):
+            self.store.online_write_batch(
+                self.config, self.view, self._timestamp_rows(seconds), None
+            )
+        self.assertTrue(client.timestamp_prefetch_preferred())
+
+    def test_adaptive_stale_batch_avoids_feature_serialization_and_payload_write(self):
+        client = self._timestamp_client()
+        self._train_timestamp_prefetch(client)
+        self.assertEqual(client.shared_reads, [])
+        self.assertEqual(len(client.conditional_calls), 2)
+
+        class UnserializableValue:
+            def SerializeToString(self):
+                raise AssertionError("stale feature must not be serialized")
+
+        progress = []
+        self.store.online_write_batch(
+            self.config, self.view, self._timestamp_rows(10, value=UnserializableValue()),
+            progress.append,
+        )
+        self.assertEqual(sum(progress), 8)
+        self.assertEqual(len(client.conditional_calls), 2)
+        self.assertEqual(len(client.shared_reads), 1)
+        self.assertEqual(client.shared_reads[0][1], ["_ts:stats"])
+
+    def test_adaptive_survivors_remain_atomic_and_ttl_is_preserved(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        client = self._timestamp_client()
+        self.config.online_store.key_ttl_seconds = 90
+        self._train_timestamp_prefetch(client)
+
+        def newer_concurrent_write():
+            client.current.update({key: Timestamp(seconds=40).SerializeToString()
+                                   for key in client.current})
+
+        client.before_conditional = newer_concurrent_write
+        self.store.online_write_batch(self.config, self.view, self._timestamp_rows(30), None)
+        self.assertTrue(all(Timestamp.FromString(v).seconds == 40 for v in client.current.values()))
+        self.assertTrue(client.timestamp_prefetch_preferred())
+        client.before_conditional = None
+        self.store.online_write_batch(self.config, self.view, self._timestamp_rows(50), None)
+        self.assertFalse(client.timestamp_prefetch_preferred())
+        reads = len(client.shared_reads)
+        self.store.online_write_batch(self.config, self.view, self._timestamp_rows(60), None)
+        self.assertEqual(len(client.shared_reads), reads)
+        self.assertTrue(all(call[2] == 90_000 for call in client.conditional_calls))
+
+    def test_adaptive_does_not_cache_timestamps_across_delete_or_expiry(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        client = self._timestamp_client()
+        self._train_timestamp_prefetch(client)
+        client.current.clear()
+        self.store.online_write_batch(self.config, self.view, self._timestamp_rows(10), None)
+        self.assertEqual(len(client.current), 8)
+        self.assertTrue(all(Timestamp.FromString(v).seconds == 10 for v in client.current.values()))
+        self.assertFalse(client.timestamp_prefetch_preferred())
+
+    def test_adaptive_counts_unique_keys_instead_of_local_duplicates(self):
+        client = self._timestamp_client()
+        self._train_timestamp_prefetch(client)
+        rows = self._timestamp_rows(10, ids=range(6)) * 20
+        rows += self._timestamp_rows(30, ids=range(6, 8)) * 20
+        self.store.online_write_batch(self.config, self.view, rows, None)
+        self.assertEqual(len(client.conditional_calls[-1][1]), 2)
+        self.assertTrue(client.timestamp_prefetch_preferred())
+        self.store.online_write_batch(self.config, self.view, self._timestamp_rows(40), None)
+        self.assertFalse(client.timestamp_prefetch_preferred())
+        client.shared_reads.clear()
+        rows = self._timestamp_rows(10, ids=[0]) * 20
+        self.store.online_write_batch(self.config, self.view, rows, None)
+        self.assertFalse(client.timestamp_prefetch_preferred())
+        self.assertEqual(client.shared_reads, [])
+
+    def test_adaptive_handles_epoch_zero_and_negative_event_times(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        client = self._timestamp_client()
+        client.observe_timestamp_dedup(8, 8)
+        for i, seconds in ((0, 0), (1, -10)):
+            key = self.store._entity_hash_key(self.config, self._entity_key(i))
+            client.current[key] = Timestamp(seconds=seconds).SerializeToString()
+        rows = self._timestamp_rows(0, ids=[0]) + self._timestamp_rows(-20, ids=[1])
+        rows += self._timestamp_rows(-5, ids=[2]) + self._timestamp_rows(-10, ids=[2])
+        rows += self._timestamp_rows(-4, ids=[3]) + self._timestamp_rows(-3, ids=[3])
+        self.store.online_write_batch(self.config, self.view, rows, None)
+        self.assertEqual([r[1] for r in client.conditional_calls[-1][1]], [-5, -3])
+
+    def test_adaptive_opt_out_and_augmented_paths_preserve_routing(self):
+        client = self._timestamp_client()
+        client.observe_timestamp_dedup(8, 8)
+        self.config.online_store.adaptive_timestamp_prefetch = False
+        self.store.online_write_batch(self.config, self.view, self._timestamp_rows(20), None)
+        self.assertEqual(client.shared_reads, [])
+        self.assertEqual(len(client.conditional_calls), 1)
+
+        for option in ("skip_dedup", "write_feature_history", "track_keys_for_teardown"):
+            with self.subTest(option=option):
+                client = self._install()
+                self.config.online_store.adaptive_timestamp_prefetch = True
+                for setting in ("skip_dedup", "write_feature_history", "track_keys_for_teardown"):
+                    setattr(self.config.online_store, setting, setting == option)
+                client.timestamp_prefetch_preferred = mock.Mock(side_effect=AssertionError("ineligible"))
+                self.store.online_write_batch(self.config, self.view, self._timestamp_rows(20), None)
+                client.timestamp_prefetch_preferred.assert_not_called()
+                self.assertEqual(len(client.shared_reads), 0 if option == "skip_dedup" else 1)
+
+    def test_fallback_timestamp_reads_distinguish_missing_from_epoch_zero(self):
+        client = self._install(answers=[{
+            "status": {"ok": True},
+            "responses": [ok({"kind": "values", "values": [[]]}),
+                          ok({"kind": "values", "values": [None]})],
+        }])
+        rows = self._timestamp_rows(-5, ids=[0, 1])
+        self.store.online_write_batch(self.config, self.view, rows, None)
+        commands = client.sent[-1][1]["commands"]
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0]["key"], self.store._entity_hash_key(self.config, self._entity_key(1)))
 
     def _install_tracking(self, members_by_key=None, legacy_members=None):
         client = self._install()
@@ -1198,6 +1806,27 @@ class OnlineStoreTest(unittest.TestCase):
             ["hash_multi_set", "hash_multi_set"],
         )
 
+    def test_mixed_feature_layouts_carry_ttl_without_expiry_commands(self):
+        from feast.protos.feast.types.Value_pb2 import Value as ValueProto
+
+        client = self._install()
+        self.config.online_store.skip_dedup = True
+        self.config.online_store.key_ttl_seconds = 90
+        now = self.datetime(2026, 1, 1, tzinfo=self.timezone.utc)
+        rows = [
+            (self._entity_key(1), {"trips": ValueProto(int64_val=1)}, now, None),
+            (self._entity_key(2), {"fares": ValueProto(int64_val=2)}, now, None),
+        ]
+
+        self.store.online_write_batch(self.config, self.view, rows, None)
+
+        commands = client.sent[0][1]["commands"]
+        self.assertEqual(
+            [command["kind"] for command in commands],
+            ["hash_multi_set_with_ttl", "hash_multi_set_with_ttl"],
+        )
+        self.assertEqual([command["ttl_ms"] for command in commands], [90_000, 90_000])
+
     def test_history_serializes_each_entity_and_value_once(self):
         class CountingValue:
             def __init__(self, number):
@@ -1260,7 +1889,7 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(read_commands[0]["fields"], ["_ts:stats"])
         self.assertEqual(client.shared_reads[0][1], ["_ts:stats"])
 
-    def test_ttl_write_falls_back_to_timestamp_read_and_expire(self):
+    def test_ttl_write_falls_back_to_timestamp_read_and_combined_write(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
         client = self._install(
@@ -1271,7 +1900,7 @@ class OnlineStoreTest(unittest.TestCase):
                 },
                 {
                     "status": {"ok": True, "code": "ok", "message": ""},
-                    "applied": 2,
+                    "applied": 1,
                     "errors": [],
                 },
             ]
@@ -1291,9 +1920,9 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(client.shared_reads[0][1], ["_ts:stats"])
         self.assertEqual(
             [command["kind"] for command in client.sent[1][1]["commands"]],
-            ["hash_multi_set", "common_expire"],
+            ["hash_multi_set_with_ttl"],
         )
-        self.assertEqual(client.sent[1][1]["commands"][1]["ttl_ms"], 90_000)
+        self.assertEqual(client.sent[1][1]["commands"][0]["ttl_ms"], 90_000)
 
     @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_default_write_uses_one_atomic_timestamp_request(self):
@@ -1834,8 +2463,75 @@ class OnlineStoreTest(unittest.TestCase):
                 self.store._entity_key_hex(self.config, integer_key)
                 self.assertEqual(encode.call_count, 1)
 
+    def test_single_view_plan_skips_cross_view_identity_serialization(self):
+        entity_keys = [object(), object()]
+        indexes = [[2, 0], [1]]
+        with mock.patch(
+            "feast_temporalstore_command.online_store.utils._get_unique_entities",
+            return_value=(["entities"], indexes, 3),
+        ), mock.patch(
+            "feast_temporalstore_command.online_store.utils._get_entity_key_protos",
+            return_value=entity_keys,
+        ), mock.patch.object(self.store, "_entity_hash_key", side_effect=["row1", "row2"]) as hash_key:
+            plans = list(self.store._grouped_read_plans(
+                self.config, [(self.view, ["trips", "trips", "other"])], {}, {}
+            ))
+        self.assertEqual(hash_key.call_count, 2)
+        self.assertEqual(len(plans), 1)
+        keys, fields, specs, layouts = plans[0]
+        self.assertEqual(keys, ["row1", "row2"])
+        self.assertEqual(fields, ["stats:trips", "stats:other", "_ts:stats"])
+        self.assertEqual(layouts, [(["trips", "trips", "other"], [0, 0, 1, 2])])
+        self.assertIs(specs[0][2], indexes)
+        self.assertEqual(specs[0][3], 3)
+        self.assertIs(specs[0][4], entity_keys)
+
+    def test_projection_cache_preserves_order_and_bounds_admission(self):
+        from feast_temporalstore_command.online_store import _cached_view_projection, _view_projection
+
+        _cached_view_projection.cache_clear()
+        self.addCleanup(_cached_view_projection.cache_clear)
+        first = _view_projection("stats@1", ("f", "f", "g"))
+        self.assertEqual(first, (("stats@1:f", "stats@1:g", "_ts:stats@1"), (0, 0, 1, 2)))
+        self.assertIs(_view_projection("stats@1", ("f", "f", "g")), first)
+        self.assertNotEqual(_view_projection("stats@2", ("f", "f", "g")), first)
+        self.assertNotEqual(_view_projection("stats@1", ("g", "f")), first)
+        before = _cached_view_projection.cache_info().currsize
+        for view, features in (("stats", tuple(str(i) for i in range(129))),
+                               ("stats", ("f" * 4096,)), ("s" * 4096, ("f",))):
+            fields, positions = _view_projection(view, features)
+            self.assertEqual(len(positions), len(features) + 1)
+            self.assertEqual(fields[-1], "_ts:" + view)
+            self.assertEqual(_cached_view_projection.cache_info().currsize, before)
+        for index in range(140):
+            _view_projection("stats@" + str(index), ("f",))
+        self.assertEqual(_cached_view_projection.cache_info().currsize, 128)
+
+    def test_single_view_plans_own_projection_lists_and_refresh_entities(self):
+        requested = ["trips"]
+        with mock.patch(
+            "feast_temporalstore_command.online_store.utils._get_unique_entities",
+            return_value=(["entities"], [[0]], 1),
+        ), mock.patch(
+            "feast_temporalstore_command.online_store.utils._get_entity_key_protos",
+            side_effect=[[self._entity_key(1)], [self._entity_key(2)], [self._entity_key(3)]],
+        ), mock.patch.object(self.store, "_view_name", return_value="stats@1") as view_name:
+            first = list(self.store._grouped_read_plans(self.config, [(self.view, requested)], {}, {}))[0]
+            first[1][0] = "changed"
+            first[3][0][1][0] = 99
+            second = list(self.store._grouped_read_plans(self.config, [(self.view, requested)], {}, {}))[0]
+            self.assertEqual(second[1], ["stats@1:trips", "_ts:stats@1"])
+            self.assertEqual(second[3][0][1], [0, 1])
+            self.assertNotEqual(first[0], second[0])
+            requested[:] = ["other"]
+            view_name.return_value = "stats@2"
+            third = list(self.store._grouped_read_plans(self.config, [(self.view, requested)], {}, {}))[0]
+            self.assertEqual(third[1], ["stats@2:other", "_ts:stats@2"])
+            self.assertEqual(second[2][0][1], ["trips"])
+
     def test_feature_views_with_the_same_entities_share_one_projection(self):
         from feast import FeatureView, Field
+        from feast.protos.feast.serving.ServingService_pb2 import FieldStatus, GetOnlineFeaturesResponse
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
         from feast.types import Int64
         from google.protobuf.timestamp_pb2 import Timestamp
@@ -1865,37 +2561,53 @@ class OnlineStoreTest(unittest.TestCase):
                 ]
 
         client = self._install(client=MultiViewClient())
-        populated = []
+        response = GetOnlineFeaturesResponse()
         with mock.patch(
             "feast_temporalstore_command.online_store.utils._get_unique_entities",
             return_value=(["entities"], [[0], [1]], 2),
-        ), mock.patch(
+        ) as unique_entities, mock.patch(
             "feast_temporalstore_command.online_store.utils._get_entity_key_protos",
             return_value=entity_keys,
-        ), mock.patch(
-            "feast_temporalstore_command.online_store.utils._populate_response_from_feature_data",
-            side_effect=lambda features, rows, *_args: populated.append((features, rows)),
         ):
             self.store._read_features_per_fv(
                 self.config,
                 [(self.view, ["trips"]), (fares, ["amount"])],
                 {},
                 {},
-                object(),
+                response,
                 False,
                 False,
             )
 
         self.assertEqual(len(client.shared_reads), 1)
+        self.assertEqual(unique_entities.call_count, 1)
         keys, fields = client.shared_reads[0]
         self.assertEqual(len(keys), 2)
         self.assertEqual(
             fields,
             ["stats:trips", "_ts:stats", "fares:amount", "_ts:fares"],
         )
-        self.assertEqual([item[0] for item in populated], [["trips"], ["amount"]])
-        self.assertEqual(populated[0][1][1][1]["trips"].int64_val, 2)
-        self.assertEqual(populated[1][1][1][1]["amount"].int64_val, 20)
+        self.assertEqual(list(response.metadata.feature_names.val), ["trips", "amount"])
+        self.assertEqual([value.int64_val for value in response.results[0].values], [1, 2])
+        self.assertEqual([value.int64_val for value in response.results[1].values], [10, 20])
+        for vector in response.results:
+            self.assertEqual(list(vector.statuses), [FieldStatus.PRESENT] * 2)
+            self.assertEqual(list(vector.event_timestamps), [stamp, stamp])
+
+        fares.projection.join_key_map["driver_id"] = "other_driver_id"
+        with mock.patch(
+            "feast_temporalstore_command.online_store.utils._get_unique_entities",
+            return_value=(["entities"], [[0], [1]], 2),
+        ) as unique_entities, mock.patch(
+            "feast_temporalstore_command.online_store.utils._get_entity_key_protos",
+            return_value=entity_keys,
+        ):
+            self.store._read_features_per_fv(
+                self.config,
+                [(self.view, ["trips"]), (fares, ["amount"])],
+                {}, {}, GetOnlineFeaturesResponse(), False, False,
+            )
+        self.assertEqual(unique_entities.call_count, 2)
 
     def test_a_short_field_answer_does_not_shift_values_onto_other_features(self):
         # A node that answers with fewer slots than fields requested must not
@@ -1937,6 +2649,82 @@ class OnlineStoreTest(unittest.TestCase):
         numeric = client.sent[0][1]["commands"][2]
         self.assertTrue(numeric["key"].startswith("fa:"))
         self.assertEqual(bytes(numeric["points"][0]["value"]), b"1")
+
+    def test_history_ttl_is_carried_by_each_append_without_extra_commands(self):
+        from feast.protos.feast.types.Value_pb2 import Value as ValueProto
+
+        self.config.online_store.skip_dedup = True
+        self.config.online_store.write_feature_history = True
+        self.config.online_store.key_ttl_seconds = 90
+        client = self._install()
+        timestamp = self.datetime(2026, 1, 1, tzinfo=self.timezone.utc)
+        self.store.online_write_batch(
+            self.config,
+            self.view,
+            [(self._entity_key(1), {"trips": ValueProto(int64_val=7)}, timestamp, None)],
+            None,
+        )
+        commands = client.sent[0][1]["commands"]
+        self.assertEqual(
+            [command["kind"] for command in commands],
+            [
+                "hash_multi_set_with_ttl",
+                "feature_append_with_ttl",
+                "feature_append_with_ttl",
+            ],
+        )
+        self.assertEqual([command["ttl_ms"] for command in commands], [90_000] * 3)
+
+        self.config.online_store.compact_numeric_history = True
+        client = self._install()
+        self.store.online_write_batch(
+            self.config,
+            self.view,
+            [(self._entity_key(1), {"trips": ValueProto(int64_val=7)}, timestamp, None)],
+            None,
+        )
+        self.assertEqual(
+            [command["kind"] for command in client.sent[0][1]["commands"]],
+            ["hash_multi_set_with_ttl", "feature_append_with_ttl"],
+        )
+
+    def test_compact_numeric_history_writes_one_series_and_queries_it(self):
+        from feast.protos.feast.types.Value_pb2 import Value as ValueProto
+
+        self.config.online_store.skip_dedup = True
+        self.config.online_store.write_feature_history = True
+        self.config.online_store.compact_numeric_history = True
+        key = self._entity_key(1)
+        timestamp = self.datetime(2026, 1, 1, tzinfo=self.timezone.utc)
+        client = self._install()
+        self.store.online_write_batch(
+            self.config,
+            self.view,
+            [(key, {"trips": ValueProto(int64_val=-7)}, timestamp, None)],
+            None,
+        )
+        commands = client.sent[0][1]["commands"]
+        self.assertEqual(
+            [command["kind"] for command in commands],
+            ["hash_multi_set", "feature_append"],
+        )
+        self.assertTrue(commands[1]["key"].startswith("fh:"))
+        self.assertEqual(
+            bytes(commands[1]["points"][0]["value"]),
+            ValueProto(int64_val=-7).SerializeToString(),
+        )
+
+        aggregate = self.store._feature_aggregate_command(
+            self.config, {"trips": self.view.features[0].dtype}, self.view.name,
+            key, "trips", 0, 100, "sum", None
+        )
+        count = self.store._feature_aggregate_command(
+            self.config, {"trips": self.view.features[0].dtype}, self.view.name,
+            key, "trips", 0, 100, "count", None
+        )
+        self.assertEqual(aggregate["kind"], "feature_proto_agg_query")
+        self.assertEqual(count["kind"], "feature_agg_query")
+        self.assertEqual(aggregate["key"], count["key"])
 
     def test_repeated_entity_history_is_consolidated_without_losing_points(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
@@ -2015,14 +2803,16 @@ class OnlineStoreTest(unittest.TestCase):
             ]
         )
         key = self._entity_key(1)
-        values = self.store.query_feature_aggregates(
-            self.config,
-            self.view,
-            [
-                (key, "trips", 1, 100, "sum", None),
-                (key, "trips", 1, 100, "count", None),
-            ],
-        )
+        with mock.patch.object(self.store, "_view_name", wraps=self.store._view_name) as view_name:
+            values = self.store.query_feature_aggregates(
+                self.config,
+                self.view,
+                [
+                    (key, "trips", 1, 100, "sum", None),
+                    (key, "trips", 1, 100, "count", None),
+                ],
+            )
+        self.assertEqual(view_name.call_count, 1)
         self.assertEqual(values, [13, 3])
         self.assertEqual(len(client.sent), 1)
         path, document = client.sent[0]
@@ -2109,21 +2899,24 @@ class OnlineStoreTest(unittest.TestCase):
             members_by_key.setdefault(command["key"], []).append(
                 decode_bytes(command["member"])
             )
-        # Now tear down: one legacy read plus bounded shard reads, then bounded
-        # batches of field deletes and the occupied tracking sets dropped last.
+        # Now tear down through bounded set pages and delete batches.
         client = self._install_tracking(members_by_key)
         self.store.teardown(self.config, [self.view], [self.entity])
-        self.assertEqual(client.sent[0][0], "/execute")
-        self.assertEqual(client.sent[0][1]["command"]["kind"], "set_members")
-        field_deletes, key_deletes = [], []
-        for path, document in client.sent[1:]:
+        self.assertEqual(client.sent[0][0], "/batch_execute")
+        self.assertTrue(
+            all(command["kind"] == "set_scan" for command in client.sent[0][1]["commands"])
+        )
+        field_deletes, history_deletes, key_deletes = [], [], []
+        for path, document in client.sent:
             self.assertEqual(path, "/batch_execute")
             for command in document["commands"]:
                 if command["kind"] == "hash_delete":
                     field_deletes.append((command["key"], command["field"]))
+                elif command["kind"] == "feature_delete":
+                    history_deletes.append(command["key"])
                 elif command["kind"] == "common_delete":
                     key_deletes.append(command["key"])
-                elif command["kind"] != "set_members":
+                elif command["kind"] != "set_scan":
                     self.fail(f"unexpected command {command['kind']}")
 
         # THE ROWS ARE NOT DELETED, THEIR FIELDS ARE. The row is shared by every
@@ -2153,6 +2946,9 @@ class OnlineStoreTest(unittest.TestCase):
             len(written) * 2,
             "one delete per (row, field), no field twice",
         )
+        self.assertEqual(len(history_deletes), len(written) * 2)
+        self.assertTrue(any(key.startswith("fh:proj:stats:") for key in history_deletes))
+        self.assertTrue(any(key.startswith("fa:proj:stats:") for key in history_deletes))
 
     def test_tearing_down_one_view_leaves_another_views_fields_on_a_shared_row(self):
         """FEAST ISSUE #2150, WHICH THIS LAYOUT IS EXPOSED TO BY CONSTRUCTION.
@@ -2182,15 +2978,11 @@ class OnlineStoreTest(unittest.TestCase):
         self.config.online_store.skip_dedup = True
         self.config.online_store.track_keys_for_teardown = True
         written_key = "somerow:proj"
-        client = self._install(
-            [
-                ok({"kind": "members", "members": [list(written_key.encode())]}),
-            ]
-        )
+        client = self._install_tracking(legacy_members=[written_key.encode()])
         self.store.teardown(self.config, [self.view], [self.entity])
 
         touched = []
-        for _path, document in client.sent[1:]:
+        for _path, document in client.sent:
             touched.extend(document["commands"])
 
         # DENOMINATOR: it really did emit deletes for the one tracked row.
@@ -2260,8 +3052,8 @@ class OnlineStoreTest(unittest.TestCase):
         self.store.teardown(self.config, [self.view], [self.entity])
 
         batches = [
-            [command for command in document["commands"] if command["kind"] != "set_members"]
-            for _, document in client.sent[1:]
+            [command for command in document["commands"] if command["kind"] != "set_scan"]
+            for _, document in client.sent
         ]
         batches = [batch for batch in batches if batch]
         self.assertTrue(batches, "teardown sent no deletes at all")
@@ -2283,6 +3075,178 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual({c["key"] for c in field_deletes}, written)
         self.assertEqual({c["key"] for c in key_deletes}, set(members_by_key))
         self.assertTrue(all(c["kind"] == "common_delete" for c in batches[-1]))
+
+    def test_teardown_scans_large_tracking_set_with_exclusive_cursors(self):
+        self.config.online_store.track_keys_for_teardown = True
+        self.config.online_store.teardown_batch_size = 16
+        set_key = self.store._teardown_shard_keys(self.config, "stats")[0]
+        members = [f"entity{i:04d}:proj".encode() for i in range(40)]
+        client = self._install_tracking({set_key: members})
+
+        self.store.teardown(self.config, [self.view], [self.entity])
+
+        commands = [
+            command
+            for _path, document in client.sent
+            for command in document["commands"]
+        ]
+        scans = [
+            command for command in commands
+            if command["kind"] == "set_scan" and command["key"] == set_key
+        ]
+        self.assertEqual([decode_bytes(command["after"]) for command in scans], [
+            b"", members[15], members[31],
+        ])
+        self.assertTrue(all(command["limit"] <= 16 for command in scans))
+        self.assertEqual(
+            len([command for command in commands if command["kind"] == "hash_delete"]),
+            80,
+        )
+        self.assertEqual(client.sent[-1][1]["commands"], [
+            {"kind": "common_delete", "key": set_key}
+        ])
+
+    def test_projected_response_matches_feast_columns_and_status_counts(self):
+        from types import SimpleNamespace
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast import utils
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command.projected_response import populate_projected_response
+
+        table = SimpleNamespace(name="stats", current_version_number=7, projection=SimpleNamespace(
+            name="stats", name_alias="shown", name_to_use=lambda: "shown@7"))
+        stamp = Timestamp(seconds=1720000000, nanos=123456789).SerializeToString() + b"\xa0\x06\x01"
+        values = [Value(int64_val=-3), Value(bytes_val=b"\x00payload"), Value(string_val=""),
+                  Value(bool_val=False), Value(double_val=float("nan")), Value(int64_list_val={"val": [1, -2, 0]})]
+        encoded = [value.SerializeToString() + b"\xa0\x06\x01" for value in values]
+        for feature_names, positions in (([f"f{i}" for i in range(6)], [2, 0, 5, 1, 4, 3, 6]),
+                                         (["f", "other", "f"], [1, 0, 1, 6]),
+                                         (["f", "other", "f", "other", "f"], [1, 0, 1, 0, 1, 6]), ([], [6])):
+            fields = feature_names + ["timestamp"]
+            for legacy in (False, True):
+                rows = [encoded + [stamp], [None] * 7, [b""] * 7, encoded + [b""]]
+                if legacy:
+                    rows = [[encode_bytes(value) if value is not None else None for value in row] for row in rows]
+                for indexes in ([[2, 0], [1], [], [4]], [[0, 1], [1], [2], [2, 4]]):
+                    for full_names in (False, True):
+                        for version_metadata in (False, True):
+                            with self.subTest(features=feature_names, legacy=legacy, indexes=indexes,
+                                              full=full_names, version=version_metadata):
+                                expected = GetOnlineFeaturesResponse()
+                                expected.metadata.feature_names.val.append("existing")
+                                expected.results.add().values.add().int64_val = 99
+                                expected.metadata.feature_view_metadata.add(name="other" if full_names else "shown", version=5)
+                                actual = GetOnlineFeaturesResponse()
+                                actual.CopyFrom(expected)
+                                decoded = [self.store._decode_online_response(
+                                    [row[position] for position in positions], fields, feature_names) for row in rows]
+                                with mock.patch("feast.metrics.track_feature_statuses") as tracked:
+                                    utils._populate_response_from_feature_data(feature_names, decoded, indexes,
+                                        expected, full_names, table, 5, version_metadata)
+                                    expected_counts = tracked.call_args_list
+                                with mock.patch("feast.metrics.track_feature_statuses") as tracked:
+                                    populate_projected_response(rows, positions, feature_names, indexes, actual,
+                                        full_names, table, 5, version_metadata)
+                                    self.assertEqual(tracked.call_args_list, expected_counts)
+                                self.assertEqual(actual.SerializeToString(deterministic=True),
+                                                 expected.SerializeToString(deterministic=True))
+
+    def test_projected_response_rolls_back_malformed_values_and_timestamps(self):
+        from types import SimpleNamespace
+        from google.protobuf.message import DecodeError
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command.projected_response import populate_projected_response
+
+        table = SimpleNamespace(name="stats", current_version_number=1, projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats"))
+        good = Value(int64_val=7).SerializeToString()
+        for existing in (False, True):
+            for rows, error in (([[good, b""], [b"\xff", b""]], DecodeError),
+                                ([[good, b"\xff"]], DecodeError),
+                                ([[good, Timestamp(nanos=1000000001).SerializeToString()]], ValueError)):
+                response = GetOnlineFeaturesResponse()
+                if existing:
+                    response.metadata.feature_names.val.append("existing")
+                    response.results.add().values.add().int64_val = 99
+                before = response.SerializeToString(deterministic=True)
+                with self.subTest(existing=existing, rows=rows):
+                    with mock.patch("feast.metrics.track_feature_statuses") as tracked:
+                        with self.assertRaises(error):
+                            populate_projected_response(rows, [0, 1], ["f"], [[i] for i in range(len(rows))],
+                                response, False, table, len(rows), True)
+                        tracked.assert_not_called()
+                    self.assertEqual(response.SerializeToString(deterministic=True), before)
+
+    def test_projected_response_duplicate_destinations_own_their_messages(self):
+        from types import SimpleNamespace
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command.projected_response import populate_projected_response
+
+        table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats"))
+        payload = bytearray(Value(bytes_val=b"original").SerializeToString())
+        response = GetOnlineFeaturesResponse()
+        populate_projected_response([[payload, Timestamp(seconds=10).SerializeToString()]],
+            [0, 1], ["f"], [[0, 1]], response, False, table, 2)
+        response.results[0].values[0].bytes_val = b"changed"
+        response.results[0].event_timestamps[0].seconds = 20
+        payload[:] = b"\x00" * len(payload)
+        self.assertEqual(response.results[0].values[1].bytes_val, b"original")
+        self.assertEqual(response.results[0].event_timestamps[1].seconds, 10)
+
+    def test_projected_templates_do_not_share_mutable_column_messages(self):
+        from types import SimpleNamespace
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast.protos.feast.serving.ServingService_pb2 import FieldStatus, GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command.projected_response import populate_projected_response
+
+        table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats"))
+        payload = bytearray(Value(bytes_val=b"original").SerializeToString())
+        response = GetOnlineFeaturesResponse()
+        populate_projected_response([[payload] * 4 + [Timestamp(seconds=10).SerializeToString()]],
+            [0, 1, 2, 3, 4], ["a", "b", "c", "d"], [[0, 1]], response, False, table, 2)
+        response.results[0].values[0].bytes_val = b"changed"
+        response.results[0].event_timestamps[0].seconds = 20
+        response.results[0].statuses[0] = FieldStatus.NOT_FOUND
+        payload[:] = b"\x00" * len(payload)
+        for column in response.results[1:]:
+            self.assertEqual(column.values[0].bytes_val, b"original")
+            self.assertEqual(column.event_timestamps[0].seconds, 10)
+            self.assertEqual(column.statuses[0], FieldStatus.PRESENT)
+        self.assertEqual(response.results[0].values[1].bytes_val, b"original")
+        self.assertEqual(response.results[0].event_timestamps[1].seconds, 10)
+        self.assertEqual(response.results[0].statuses[1], FieldStatus.PRESENT)
+
+    def test_projected_templates_roll_back_late_column_failures(self):
+        from types import SimpleNamespace
+        from google.protobuf.message import DecodeError
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command.projected_response import populate_projected_response
+
+        table = SimpleNamespace(name="stats", current_version_number=2, projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats"))
+        payload = Value(int64_val=7).SerializeToString()
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                response = GetOnlineFeaturesResponse()
+                if existing:
+                    response.metadata.feature_names.val.append("existing")
+                    response.results.add().values.add().int64_val = 99
+                before = response.SerializeToString(deterministic=True)
+                with mock.patch("feast.metrics.track_feature_statuses") as tracked:
+                    with self.assertRaises(DecodeError):
+                        populate_projected_response([[payload, payload, payload, b"\xff", b""]],
+                            [0, 1, 2, 3, 4], ["a", "b", "c", "d"], [[0]], response, False, table, 1, True)
+                    tracked.assert_not_called()
+                self.assertEqual(response.SerializeToString(deterministic=True), before)
 
     def test_the_async_read_answers_and_emits_the_same_one_round_trip(self):
         """Feast's async serving path calls this, and the base class raises.
@@ -2451,6 +3415,36 @@ class AdvertisedCapabilityTest(unittest.TestCase):
 # `skipUnless` either way, so a count of collected tests cannot tell a run with
 # Feast from a run without it, and cannot tell either from a run where the whole
 # Feast tier silently stopped executing.
+@unittest.skipUnless(FEAST_AVAILABLE, "Feast is required for response scheduling checks")
+class AsyncResponseWorkTests(unittest.IsolatedAsyncioTestCase):
+    def test_response_work_budget_accounts_for_output_cells_and_payload_size(self):
+        from feast_temporalstore_command import TemporalStoreCommandOnlineStore
+        needs_worker = TemporalStoreCommandOnlineStore._read_response_needs_worker
+        self.assertFalse(needs_worker([[None, b"value"]], 256))
+        self.assertTrue(needs_worker([[b"value"]], 257))
+        self.assertFalse(needs_worker([[b"x" * (256 * 1024)]], 1))
+        self.assertTrue(needs_worker([[b"x" * (256 * 1024 + 1)]], 1))
+
+    async def test_large_duplicate_expansion_uses_a_worker_but_point_rows_do_not(self):
+        import threading
+        from feast_temporalstore_command import TemporalStoreCommandOnlineStore
+        store = TemporalStoreCommandOnlineStore()
+        owner = threading.get_ident()
+        for output_len, value, offload in ((1, b"value", False), (1000, b"value", True),
+                                           (1, b"x" * (256 * 1024 + 1), True)):
+            seen, response = [], []
+            def populate(rows, specs, layouts, target, *args):
+                seen.append(threading.get_ident())
+                target.append(rows)
+            specs = [(None, ["f"], [[0]], output_len, [])]
+            with mock.patch.object(store, "_populate_grouped_response", side_effect=populate):
+                await store._populate_grouped_response_async([[value]], specs, [(["f"], [0])], response, False, False)
+            self.assertEqual(response, [[[value]]])
+            self.assertEqual(seen[0] != owner, offload)
+
+
+from feast_temporalstore_command.tests.test_async_transport import AsyncReadTransportTests
+
 MINIMUM_EXECUTED_WITHOUT_FEAST = 12
 MINIMUM_EXECUTED_WITH_FEAST = 29
 

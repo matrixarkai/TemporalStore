@@ -46,31 +46,51 @@ pub(super) fn command_key(command: &Command) -> Option<&str> {
         | Command::StringSet { key, .. }
         | Command::StringSetEx { key, .. }
         | Command::StringSetConditional { key, .. }
+        | Command::StringIncrBy { key, .. }
+        | Command::StringAppend { key, .. }
         | Command::StringGet { key }
+        | Command::StringLen { key }
+        | Command::StringGetRange { key, .. }
         | Command::StringDelete { key }
         | Command::HashSet { key, .. }
         | Command::HashGet { key, .. }
         | Command::HashMultiGet { key, .. }
         | Command::HashMultiSet { key, .. }
+        | Command::HashMultiSetWithTtl { key, .. }
         | Command::HashMultiSetIfTimestampOlder { key, .. }
         | Command::HashIncrBy { key, .. }
         | Command::HashGetAll { key }
         | Command::HashLen { key }
+        | Command::HashFieldExists { key, .. }
         | Command::HashDelete { key, .. }
         | Command::SetAdd { key, .. }
+        | Command::SetAddMany { key, .. }
         | Command::SetMembers { key }
+        | Command::SetCard { key }
+        | Command::SetIsMember { key, .. }
+        | Command::SetScan { key, .. }
         | Command::SetRemove { key, .. }
+        | Command::SetRemoveMany { key, .. }
         | Command::ListPush { key, .. }
         | Command::ListPop { key, .. }
+        | Command::ListPushMany { key, .. }
+        | Command::ListPopMany { key, .. }
         | Command::ListRange { key, .. }
         | Command::ListLen { key }
+        | Command::ListSet { key, .. }
+        | Command::ListRemove { key, .. }
+        | Command::ListTrim { key, .. }
         | Command::ZSetAdd { key, .. }
+        | Command::ZSetAddMany { key, .. }
         | Command::ZSetScore { key, .. }
         | Command::ZSetRemove { key, .. }
+        | Command::ZSetRemoveMany { key, .. }
         | Command::ZSetCard { key }
         | Command::ZSetRange { key, .. }
         | Command::ZSetRangeByScore { key, .. }
+        | Command::ZSetScan { key, .. }
         | Command::ZSetIncrBy { key, .. }
+        | Command::ZSetCountAdjust { key, .. }
         | Command::ZSetPop { key, .. }
         | Command::ZSetRank { key, .. }
         | Command::BucketTake { key, .. }
@@ -78,15 +98,20 @@ pub(super) fn command_key(command: &Command) -> Option<&str> {
         | Command::SeenCheck { key, .. }
         | Command::SeenCard { key }
         | Command::FeatureAppend { key, .. }
+        | Command::FeatureAppendWithTtl { key, .. }
         | Command::FeatureAppendWithPolicy { key, .. }
         | Command::FeatureQuery { key, .. }
         | Command::FeatureQueryFiltered { key, .. }
         | Command::FeatureReplace { key, .. }
+        | Command::WindowReduceRollup { key, .. }
+        | Command::WindowReduceRemove { key, .. }
         | Command::FeatureDelete { key }
         | Command::FeatureAggQuery { key, .. }
+        | Command::FeatureProtoAggQuery { key, .. }
+        | Command::FeatureReduceQuery { key, .. }
         | Command::SequenceAdd { key, .. }
         | Command::SequenceQuery { key, .. }
-        | Command::CellRankQuery { key, .. }
+        | Command::WindowReduceRank { key, .. }
         | Command::ControlStateIncrement { key, .. }
         | Command::ControlStateIncrementWithOptions { key, .. }
         | Command::ControlStateChangeAdd { key, .. }
@@ -101,6 +126,10 @@ pub(super) fn command_key(command: &Command) -> Option<&str> {
         | Command::ControlStateSelectionQuery { key }
         | Command::ControlStateManager { key, .. }
         | Command::ControlStateDebug { key, .. } => Some(key),
+        // Several keys that must live together: routed by the first, as the other reads that
+        // name many ids are.
+        Command::WindowReduceFanInRank { keys, .. } => keys.first().map(String::as_str),
+        Command::WindowReduceRankBatch { queries } => queries.first().map(|query| query.key.as_str()),
         Command::SequenceBatchQuery { .. }
         | Command::ContextUpsertNode { .. }
         | Command::ContextGetNode { .. }
@@ -108,6 +137,7 @@ pub(super) fn command_key(command: &Command) -> Option<&str> {
         | Command::ContextWriteEvent { .. }
         | Command::ContextWriteExtractedEvent { .. }
         | Command::ContextQueryEvents { .. }
+        | Command::ContextQueryEventsByIds { .. }
         | Command::ContextWriteIndexRef { .. }
         | Command::ContextQueryIndex { .. }
         | Command::ContextQueryIndexIntersection { .. }
@@ -182,6 +212,11 @@ pub(super) fn context_command_key(command: &Command) -> Option<String> {
             ..
         }
         | Command::ContextQueryEvents {
+            tenant_hash,
+            node_hash,
+            ..
+        }
+        | Command::ContextQueryEventsByIds {
             tenant_hash,
             node_hash,
             ..

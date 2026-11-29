@@ -307,10 +307,10 @@ class Memory:
 
     def add(self, messages: Any, *, user_id: Optional[str] = None,
             agent_id: Optional[str] = None, run_id: Optional[str] = None,
-            metadata: Optional[Json] = None, provider: Optional[str] = None,
+            metadata: Optional[Json] = None, provider: Optional[str | Json] = None,
             expires_at: Optional[float] = None, ttl: Optional[float] = None,
             identity_key: Optional[str] = None, truth_class: Optional[str] = None,
-            finalize: bool = True, **kw: Any) -> Json:
+            finalize: bool = True, infer: bool = True, **kw: Any) -> Json:
         """Ingest ``messages`` (mem0 ``add``). Maps ``run_id`` -> ``session_id``
         and ``agent_id`` -> ``scope.agent_id``; accepts a bare string.
 
@@ -337,7 +337,9 @@ class Memory:
         the idle commit close it, which is cheaper per call.
 
         Extra kwargs are ignored for mem0 signature compatibility."""
-        normalized = _normalize_messages(messages, provider)
+        normalized = _normalize_messages(messages, provider if isinstance(provider, str) else None)
+        if len(normalized) > MEM0_BATCH_LIMIT:
+            raise ValueError(f"add accepts at most {MEM0_BATCH_LIMIT} messages")
         # finalize so extraction runs INLINE and the memory is searchable when add returns.
         # Without it the gateway treats this as a streaming ingest and schedules an
         # idle-commit on a debounce (stream_idle_commit_timeout_ms, 1000ms by default),
@@ -353,6 +355,10 @@ class Memory:
         # the debounce).
         body: Json = {"kind": "message", "messages": normalized,
                       "finalize": bool(finalize)}
+        if not infer:
+            body["infer"] = False
+        if isinstance(provider, dict):
+            body["provider"] = provider
         scope = _scope_from_identity(user_id, agent_id, run_id)
         if scope:
             body["scope"] = scope
@@ -453,11 +459,20 @@ class Memory:
         return _get_json(self._base_url, self._api_key,
                          f"/memories/{quote(str(memory_id), safe='')}", self._timeout)
 
-    def update(self, memory_id: str, data: str, **kw: Any) -> Json:
-        """Update a memory's content (mem0 ``update``). Implemented server-side as a supersede: the
-        new ``data`` is ingested in the memory's own scope and the old id is tombstoned, so a later
-        ``search`` / ``get_all`` returns the new version."""
-        body: Json = {"memory_id": str(memory_id), "data": data}
+    def update(self, memory_id: str, data: Optional[str] = None, **kw: Any) -> Json:
+        """Update content or metadata under the same memory id. Metadata-only updates retain
+        the existing context revision and embeddings without calling a model."""
+        text = kw.get("text")
+        if text is not None:
+            data = text
+        if data is None and kw.get("metadata") is None:
+            raise ValueError("update requires data or metadata")
+        body: Json = {"memory_id": str(memory_id)}
+        if data is not None:
+            body["data"] = data
+        for field in ("metadata", "provider"):
+            if kw.get(field) is not None:
+                body[field] = kw[field]
         return _put_json(self._base_url, self._api_key,
                          f"/memories/{quote(str(memory_id), safe='')}", body, self._timeout)
 
@@ -516,8 +531,11 @@ class Memory:
                 raise ValueError("each batch_update entry must be a dict with a memory_id")
             if not entry.get("memory_id"):
                 raise ValueError("each batch_update entry requires memory_id")
+        body: Json = {"memories": entries}
+        if kw.get("provider") is not None:
+            body["provider"] = kw["provider"]
         return _post_json(self._base_url, self._api_key, "/memories/batch/update",
-                          {"memories": entries}, self._timeout)
+                          body, self._timeout)
 
     def batch_delete(self, memories: Any, **kw: Any) -> Json:
         """Delete many memories in one call (mem0 ``batch_delete``).

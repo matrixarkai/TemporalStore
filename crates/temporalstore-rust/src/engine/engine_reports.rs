@@ -298,12 +298,9 @@ pub struct ShardExpirySweepReport {
     pub scanned_records: usize,
     #[serde(default)]
     pub skipped_records: usize,
+    /// Actual payload or index reloads, excluding metadata-only expiry of released objects.
     #[serde(default)]
     pub loaded_for_expire: usize,
-    #[serde(default)]
-    pub next_hot_cursor: Option<String>,
-    #[serde(default)]
-    pub next_cold_cursor: Option<String>,
     #[serde(default)]
     pub round_limit: usize,
     #[serde(default)]
@@ -313,10 +310,6 @@ pub struct ShardExpirySweepReport {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardExpirySweepRequest {
     pub shard_id: ShardId,
-    #[serde(default)]
-    pub hot_cursor: Option<String>,
-    #[serde(default)]
-    pub cold_cursor: Option<String>,
     #[serde(default)]
     pub max_hot_buckets_per_round: usize,
     #[serde(default)]
@@ -838,7 +831,15 @@ pub struct ObjectManagerRuntimeReport {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DumpWalFrameCommitment {
+    pub log_id: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketDumpManifest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wal_frames: Vec<DumpWalFrameCommitment>,
     pub version: u32,
     pub shard_id: ShardId,
     pub manifest_id: String,
@@ -858,6 +859,10 @@ pub struct BucketDumpManifest {
     pub source_manifest_coverage: Vec<BucketDumpSourceCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_manifest_id: Option<String>,
+    /// The manifest a DELTA builds on. Unlike `parent_manifest_id`, which is lineage and may be
+    /// detached by retention, this is a recovery dependency: retention must keep the whole chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_manifest_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_version_handoff: Option<BucketDumpLoadVersionHandoff>,
     pub created_unix_ms: u64,
@@ -1019,6 +1024,8 @@ pub struct BucketDumpManifestPruneReport {
     pub plan: BucketDumpManifestPrunePlan,
     pub removed_manifest_ids: Vec<String>,
     pub removed_marker_files: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Status>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3112,10 +3119,21 @@ pub struct CatalogDumpReclaimReport {
     /// dropped with `.ok()` and each field then read through `unwrap_or_default()`.
     #[serde(default)]
     pub index_log_sweep_failed: bool,
+    /// Records removed from the active WAL file; sealed-segment retirement is counted below.
     pub wal_records_removed: usize,
+    /// Active WAL file sizes, excluding the sealed segments counted separately below.
     pub wal_bytes_before: u64,
     pub wal_bytes_after: u64,
-    /// The write-ahead-log sweep returned an error and the three fields above are defaults.
+    /// Whole WAL segments retired without rewriting their records.
+    #[serde(default)]
+    pub wal_segments_dropped: usize,
+    #[serde(default)]
+    pub wal_segment_bytes_dropped: u64,
+    #[serde(default)]
+    pub wal_bytes_copied: u64,
+    #[serde(default)]
+    pub wal_rewrite_skipped: bool,
+    /// The write-ahead-log sweep returned an error and its fields are defaults.
     ///
     /// This is the field that makes the difference sayable. An errored sweep and an empty one
     /// both report `(0, 0, 0)`, so a zero release could mean the log had nothing to give, or
@@ -3368,12 +3386,14 @@ pub struct StorageManagerCycleRequest {
     pub dry_run: bool,
     #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_prepare: bool,
+    /// Publish dirty-slot dumps. Physical log retirement is controlled by `enable_block_reclaim`.
     #[serde(rename = "enable_wal_reclaim", default = "default_storage_manager_stage_enabled")]
     pub enable_wal_reclaim: bool,
     #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_evict: bool,
     #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_expire: bool,
+    /// Collect page-store garbage and published log prefixes, subject to retention fences.
     #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_block_reclaim: bool,
     #[serde(default = "default_storage_manager_stage_enabled")]
@@ -3401,27 +3421,13 @@ pub struct StorageManagerCycleRequest {
     pub warm_cache: bool,
     #[serde(default = "default_storage_manager_eviction_threshold")]
     pub eviction_memory_pressure_threshold: u64,
-    /// Buckets evicted per round. **Zero means no limit**, as it does on every other bound in
-    /// this request -- not "evict nothing", which is what the sampled selection used to read it
-    /// as while the exhaustive selection read it as "evict everything".
+    /// Buckets evicted per round. Zero selects no victims and performs no eviction work.
     #[serde(default = "default_eviction_batch_limit")]
     pub eviction_batch_limit: usize,
     #[serde(default)]
     pub eviction_dump_before_evict: bool,
-    /// Dump and release a shard's resident block lists once THAT SHARD'S OWN index passes this
-    /// many bytes. **Zero means no bound**, as it does on every other bound here.
-    ///
-    /// GATED ON ITSELF, NOT ON `enable_evict`, and that is still the point of it even now that
-    /// `enable_evict` defaults on. The stage flag carries a threshold, and the shipped threshold is
-    /// 0 -- "evicts whenever it runs" -- so a trigger that inherited the flag's state would have
-    /// inherited an always-open gate. This bound reads `bucket_index_resident_bytes` and nothing
-    /// else: per-shard, and the only term a release can reduce. On the periodic loop the higher of
-    /// the two bars wins, which is how a non-zero value here closes the gate the flag opens.
-    ///
-    /// Measured at 40,040 keys on the shipped routing range: the per-key index falls from 223.2 to
-    /// 26.6 B/key and the whole resident index from 326.3 to 130.6 B/key, with every read still
-    /// answering. The shard's own index figure was 1,430,016 B there, so a bound below that fires;
-    /// a deployment sizing this picks the resident index it is willing to hold per shard.
+    /// Resident bucket-index limit in bytes. Zero disables this limit.
+    /// Requires `enable_evict`; the lower nonzero memory limit controls the stage.
     #[serde(default = "default_index_resident_limit_bytes")]
     pub index_resident_limit_bytes: u64,
     // `eviction_delete_drop` WAS HERE AND IS RETIRED. A stored request that still carries it parses
@@ -3432,11 +3438,8 @@ pub struct StorageManagerCycleRequest {
     pub max_expire_hot_buckets_per_round: usize,
     #[serde(default = "default_max_expire_cold_buckets_per_round")]
     pub max_expire_cold_buckets_per_round: usize,
-    #[serde(default)]
-    pub expire_hot_cursor: Option<String>,
-    #[serde(default)]
-    pub expire_cold_cursor: Option<String>,
-    #[serde(default)]
+    /// Periodic expiry includes released buckets unless explicitly disabled.
+    #[serde(default = "default_storage_manager_stage_enabled")]
     pub load_cold_buckets_for_expire: bool,
     #[serde(default)]
     pub follower_replay_cursors: Vec<BucketDumpFollowerReplayCursor>,
@@ -3546,16 +3549,16 @@ pub const DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND: usize = 5;
 /// Buckets evicted per round once the cache is over its memory pressure threshold.
 pub const DEFAULT_EVICTION_BATCH_LIMIT: usize = 10;
 
-/// The per-shard resident-index bound `StorageManagerCycleRequest` ships, named rather than
-/// written twice.
-///
-/// It was a literal here and the periodic loop had no field for it at all, so the two pipelines
-/// could not be compared on it. Measured on the shipped `0..1023` routing range, the resident index
-/// runs about 39.4 B a key (`data_node::tests::evict_live::\
-/// what_a_default_eviction_threshold_has_to_clear`), so this bound is reached at roughly 1.7 M keys
-/// in one shard. That is the scale it is a bound at -- stated here because a byte figure on its own
-/// says nothing about when it fires.
-pub const DEFAULT_INDEX_RESIDENT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+/// No implicit resident-index limit. A configured nonzero limit enables pressure checks.
+pub const DEFAULT_INDEX_RESIDENT_LIMIT_BYTES: u64 = 0;
+
+pub(crate) fn configured_eviction_memory_limit(pressure_limit: u64, index_limit: u64) -> Option<u64> {
+    match (pressure_limit, index_limit) {
+        (0, 0) => None,
+        (0, limit) | (limit, 0) => Some(limit),
+        (left, right) => Some(left.min(right)),
+    }
+}
 /// Garbage share a slab must carry before GC will reclaim it, in basis points.
 ///
 /// Expected to be INERT today, and set anyway so the policy is stated rather than implied: our
@@ -3587,6 +3590,8 @@ pub const DEFAULT_BLOCK_GC_MIN_SLAB_GARBAGE_BASIS_POINTS: u64 = 5_000;
 /// this stage -- the reason to have it is that `0` admitted an unbounded round at all, and the two
 /// `skipped_by_budget_*` figures the stage reports could never be anything but 0 while it did.
 pub const DEFAULT_BLOCK_GC_MAX_DESTROY_SLABS_PER_ROUND: usize = 500;
+/// Candidate slabs one periodic block-GC round examines before it yields.
+pub const DEFAULT_BLOCK_GC_MAX_SCAN_SLABS_PER_ROUND: usize = 500;
 
 /// The byte half of the same ceiling, and it is a SPENDING bound.
 ///
@@ -3725,9 +3730,7 @@ impl Default for StorageManagerCycleRequest {
             eviction_dump_before_evict: false,
             max_expire_hot_buckets_per_round: DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND,
             max_expire_cold_buckets_per_round: DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND,
-            expire_hot_cursor: None,
-            expire_cold_cursor: None,
-            load_cold_buckets_for_expire: false,
+            load_cold_buckets_for_expire: true,
             follower_replay_cursors: Vec::new(),
             raft_snapshot_refs: Vec::new(),
             block_gc_shared_store_cursors: Vec::new(),
@@ -3982,6 +3985,9 @@ pub struct StorageManagerCycleReport {
     pub duration_us: u64,
     pub dry_run: bool,
     pub native_stage_order: Vec<String>,
+    /// Stage boundaries reached by this round, including stages disabled by the request.
+    #[serde(default)]
+    pub stage_boundary_order: Vec<String>,
     pub completed: bool,
     pub production_parity_slice: bool,
     #[serde(default)]

@@ -250,9 +250,8 @@ fn tiny_memory_cache_eviction_refills_from_persistence_then_block_cache() {
         "persistent block read should populate block-cache files"
     );
 
-    let target_block_key = {
-        let shards = engine.shards.read().expect("shards lock poisoned");
-        let shard = shards.get(&1).expect("shard should exist");
+    let target_block_key = engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard should exist");
         let address = shard.string_address("target").expect("target address should exist");
         let (start, end) = shard.routing_range();
         CacheKey::page_with_slot(
@@ -262,7 +261,7 @@ fn tiny_memory_cache_eviction_refills_from_persistence_then_block_cache() {
             address.length(),
             Some(crate::engine::hashing::block_routing_bucket("target", start, end)),
         )
-    };
+    });
     assert_eq!(
         cache.get_memory(&target_block_key),
         None,
@@ -365,9 +364,8 @@ fn cache_replacement_policy_soak() {
         "pressure pass should leave a disk-cache tier for cold read refill"
     );
 
-    let target_block_key = {
-        let shards = engine.shards.read().expect("shards lock poisoned");
-        let shard = shards.get(&1).expect("loaded shard");
+    let target_block_key = engine.shards.with_state(1, |state| {
+        let shard = state.expect("loaded shard");
         let address = shard
             .strings()
             .get("soak-target")
@@ -381,8 +379,9 @@ fn cache_replacement_policy_soak() {
             address.length(),
             Some(crate::engine::hashing::block_routing_bucket("soak-target", start, end)),
         )
-    };
+    });
 
+    let cached_pages = engine.cache().entries_for_shard(1);
     let evict_report = engine.apply_storage_eviction(1, 1, 4, true, false);
     assert_eq!(evict_report.mode, "evict_cache");
     assert!(evict_report.pressure_gate_open, "{evict_report:?}");
@@ -392,13 +391,13 @@ fn cache_replacement_policy_soak() {
         "{evict_report:?}"
     );
     assert!(
-        !evict_report.dump_manifest_ids.is_empty(),
-        "dump-before-evict should durably dump dirty victim slots: {evict_report:?}"
+        evict_report.dump_manifest_ids.is_empty(),
+        "inline string eviction must not publish an unnecessary dump: {evict_report:?}"
     );
-    assert!(
-        evict_report.cache_entries_removed > 0 || evict_report.cache_disk_bytes_removed > 0,
-        "eviction should remove at least one cache entry or disk-cache block: {evict_report:?}"
-    );
+    assert!(evict_report.bucket_index_buckets_released > 0, "{evict_report:?}");
+    assert_eq!(evict_report.cache_entries_removed, 0);
+    assert_eq!(evict_report.cache_disk_bytes_removed, 0);
+    assert_eq!(engine.cache().entries_for_shard(1), cached_pages);
 
     let _ = engine.cache().invalidate(&target_block_key);
     engine.cache().clear_memory_for_test();
@@ -618,10 +617,8 @@ fn restarted_engine_refills_tiny_memory_cache_from_persistent_block_cache() {
     restarted.load_shard(1);
     let restarted_cache = restarted.cache();
     let restarted_block_store = restarted.block_store();
-    let target_block_key = {
-        let shards = restarted.shards.read().expect("shards lock poisoned");
-        let shard = shards
-            .get(&1)
+    let target_block_key = restarted.shards.with_state(1, |state| {
+        let shard = state
             .expect("shard should exist after index replay");
         let address = shard
             .strings()
@@ -636,7 +633,7 @@ fn restarted_engine_refills_tiny_memory_cache_from_persistent_block_cache() {
             address.length(),
             Some(crate::engine::hashing::block_routing_bucket("target", start, end)),
         )
-    };
+    });
 
     let first_read = restarted.execute(ExecuteRequest {
         shard_id: 1,
@@ -822,7 +819,12 @@ fn write_invalidates_cached_string() {
             value: Some(b"new".to_vec())
         }
     );
-    assert!(cache.stats().invalidations >= 2);
+    // ZERO, where this asserted `>= 2`. Nothing in this sequence ever caches the string's logical
+    // key (`StringGet` does not fill it), so the two writes have nothing to invalidate; the old
+    // `>= 2` was satisfied only by two invalidations that removed nothing. That a write still
+    // removes an entry that IS cached is pinned where it can fail:
+    // `a_cached_string_is_still_invalidated_by_a_write`.
+    assert_eq!(cache.stats().invalidations, 0);
 }
 
 #[test]
@@ -2951,12 +2953,13 @@ fn the_shipped_dump_cap_still_lets_the_log_be_reclaimed() {
 /// for ever while every round still reports success. Nothing else here would notice: the cycle
 /// completes, the stages report applied, and only the disk fills.
 ///
-/// So this writes the same working set every round and requires the floor to reach the head each
-/// time. Twelve rounds and 6,000 writes: every round removes exactly what that round wrote, the
-/// floor advances to `last_sequence + 1`, and the log's on-disk size never moves off the
-/// preallocated segment.
+/// Each burst rewrites the same working set, then drains it through the shipped bounded dump
+/// passes. Collection must reach the head within that budget, free real bytes, retain at most
+/// one working set of records, and preserve every latest value through a fresh reopen.
 #[test]
 fn the_log_stays_bounded_under_continuous_writing() {
+    const KEYS: usize = 500;
+    const ROUNDS: u64 = 12;
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         8 << 20,
@@ -2966,75 +2969,80 @@ fn the_log_stays_bounded_under_continuous_writing() {
     );
     engine.load_shard(1);
 
+    let cap = StorageManagerCycleRequest::default().max_dump_buckets_per_round;
+    assert!(cap > 0, "this fixture must exercise a bounded dump policy");
+    let max_passes = KEYS.div_ceil(cap);
     let mut bytes_seen: Vec<u64> = Vec::new();
-    for round in 1..=12u64 {
-        // The same 500 keys every round, so everything written is superseded and the whole log
-        // below the floor is reclaimable. A shard that cannot free THIS cannot free anything.
-        for index in 0..500 {
-            write_string(&engine, &format!("bound-{index:04}"), &[b'v'; 256]);
+    for round in 1..=ROUNDS {
+        for index in 0..KEYS {
+            write_string(&engine, &format!("bound-{index:04}"), &[round as u8; 256]);
         }
-        let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
-            shard_id: 1,
-            min_undumped_wal_records: 0,
-            min_undumped_wal_bytes: 0,
-            ..StorageManagerCycleRequest::default()
-        });
+        let bytes_before = engine.write_ahead_log_store().stats(1).persistent_bytes;
+        let mut removed = 0usize;
+        let mut last_floor = 0;
+        let mut drained = false;
+        for pass in 0..max_passes {
+            let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+                shard_id: 1,
+                min_undumped_wal_records: 0,
+                min_undumped_wal_bytes: 0,
+                ..StorageManagerCycleRequest::default()
+            });
+            assert!(report.completed && report.errors.is_empty(), "{report:?}");
+            if report.plan.selected_dump_buckets.len() > cap {
+                assert!(report.plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation"),
+                    "round {round} pass {pass}: dirty dump exceeded cap {cap}: {:?}", report.plan);
+                assert!(report.plan.dirty_buckets.is_empty());
+                let expected = report.plan.bucket_summaries.as_ref()
+                    .expect("a full relocation refresh must report its bucket inventory")
+                    .iter().map(|summary| summary.routing_bucket)
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(report.plan.selected_dump_buckets.len(), expected.len());
+                assert_eq!(report.plan.selected_dump_buckets.iter().copied()
+                    .collect::<std::collections::BTreeSet<_>>(), expected);
+            }
+            let wal = report.wal_reclaim_report.as_ref().expect("the pass must run WAL reclaim");
+            let floor = wal.plan.retain_from_wal_sequence;
+            assert!(floor >= last_floor, "round {round} pass {pass}: reclaim moved backwards");
+            last_floor = floor;
+            removed = removed.saturating_add(wal.wal_records_removed);
+            if floor == engine.write_ahead_log_store().stats(1).last_sequence.saturating_add(1) {
+                drained = true;
+                break;
+            }
+        }
         let stats = engine.write_ahead_log_store().stats(1);
-        let wal = report
-            .wal_reclaim_report
-            .as_ref()
-            .expect("the round must run WAL reclaim");
-        assert_eq!(
-            wal.plan.retain_from_wal_sequence,
-            stats.last_sequence.saturating_add(1),
-            "round {round}: the reclaim floor did not reach the head, so a bucket is starving \
-             the log: last_sequence={} retain_from={}",
-            stats.last_sequence,
-            wal.plan.retain_from_wal_sequence,
-        );
+        assert!(drained, "round {round}: floor {last_floor} did not reach {} in {max_passes} bounded passes",
+            stats.last_sequence.saturating_add(1));
         assert!(
-            wal.wal_records_removed > 0,
+            removed > 0,
             "round {round}: nothing was reclaimed, though 500 records were written into it"
         );
+        // A reservation-sized constant cannot pass this control, even if the settled encoded
+        // tail has the same length every burst.
+        assert!(stats.persistent_bytes < bytes_before,
+            "round {round}: retained log bytes did not fall: {bytes_before} -> {}", stats.persistent_bytes);
+        let retained = engine.write_ahead_log_store().record_count(1).unwrap();
+        assert!(retained <= KEYS + 1,
+            "round {round}: {retained} retained records exceed one working set plus the continuity tail");
         bytes_seen.push(stats.persistent_bytes);
     }
 
-    // The log warms up over the first rounds and then stops moving: measured
-    // [39898, 40602, 41602, 41605, 41605, ...], flat from round four to round twelve.
-    //
-    // This used to assert all twelve rounds were IDENTICAL, and they were -- at 262,144 every
-    // round, which is neither the log's size nor a quantity that could respond to anything.
-    // Under preallocation `persistent_bytes` reported the file's RESERVATION, a 256 KiB chunk
-    // boundary, so the bound this test exists to prove was being satisfied by a constant. A
-    // guard that holds a number which cannot move is not guarding.
-    //
-    // So the first assertion now is that the figure DOES move, which is what tells a live
-    // measurement from a constant, and only then that it settles and stays settled.
+    // Encoded sequence widths can change without accumulating records. Bound bytes across
+    // bursts as well as record counts, without requiring a particular encoding's warm-up.
     let first = bytes_seen[0];
-    let plateau = bytes_seen[bytes_seen.len() - 1];
-    assert_ne!(
-        first, plateau,
-        "the durable byte figure was the same in round 1 and round {} ({first}). That is what a \
-         reservation looks like -- a number fixed by the preallocation chunk rather than by the \
-         log -- and this test cannot bound a log through one: {bytes_seen:?}",
-        bytes_seen.len()
-    );
+    let maximum = *bytes_seen.iter().max().unwrap();
     assert!(
-        bytes_seen.windows(2).all(|pair| pair[1] >= pair[0]),
-        "the log did not settle monotonically, so neither the warm-up nor the plateau below \
-         describes it: {bytes_seen:?}"
+        maximum < first.saturating_mul(2),
+        "the log accumulated across bounded drain passes: {bytes_seen:?}"
     );
-    let tail = &bytes_seen[4..];
-    assert!(
-        tail.iter().all(|bytes| *bytes == plateau),
-        "the log was still growing after four rounds of rewriting the same 500 keys: \
-         {bytes_seen:?}"
-    );
-    assert!(
-        plateau < first.saturating_mul(2),
-        "the settled log ({plateau} bytes) is more than twice its first round ({first}), so the \
-         rewrites are accumulating rather than superseding: {bytes_seen:?}"
-    );
+    drop(engine);
+    let reader = TemporalEngine::with_local_dirs(8 << 20, dir.path().join("fresh-cache"),
+        dir.path().join("blocks"), dir.path().join("indexes"));
+    reader.load_shard(1);
+    for index in 0..KEYS {
+        assert_eq!(read_string(&reader, &format!("bound-{index:04}")), Some(vec![ROUNDS as u8; 256]));
+    }
 }
 
 /// A bucket remembers the log sequence of its OLDEST undumped write.
@@ -3178,72 +3186,174 @@ fn a_capped_dump_takes_the_oldest_undumped_bucket_first() {
     );
 }
 
-/// A capped dump still reclaims, because an undumped bucket holds the logs only from its own
-/// oldest write.
-///
-/// A bucket that is dirty and has no durable dump manifest is captured nowhere. The plan used to
-/// have no choice but to retain everything for it -- floor 0 -- so a round that dumped only some
-/// of the dirty buckets reclaimed NOTHING, for ever
-/// (`the_shipped_dump_cap_still_lets_the_log_be_reclaimed` is why the cap had to be turned off).
-///
-/// With `first_dirty_wal_sequence` and `first_dirty_index_log_sequence` such a bucket can say
-/// where its oldest undumped write sits in each log, and hold them only from there. Measured over
-/// 12 rounds of 500 dirty buckets:
-///
-/// | cap | records behind the head, before | after |
-/// |---|---|---|
-/// | 64 | 6001 (nothing reclaimed) | 436 |
-/// | 128 | 6001 | 372 |
-/// | 256 | 6001 | 244 |
-///
-/// Both claims are required and a zero in either still blocks: they count in different sequences,
-/// and a bucket that can place itself in one log but not the other has said nothing about the
-/// second. That is the assertion that matters here -- not the exact distance behind the head,
-/// which depends on the cap.
+/// A capped dump preserves every undumped claim, then drains within its bucket budget.
+/// Partial and fully drained publications must both reopen with exact latest values.
 #[test]
 fn a_capped_dump_still_reclaims() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = TemporalEngine::with_local_dirs(
-        8 << 20,
-        dir.path().join("cache"),
-        dir.path().join("blocks"),
-        dir.path().join("indexes"),
-    );
-    engine.load_shard(1);
+    const KEYS: usize = 200;
+    const CAP: usize = 16;
+    const ROUNDS: u64 = 4;
+    type Claims = std::collections::BTreeMap<u32, (u64, u64)>;
 
-    // Far more dirty buckets per round than the cap can cover, for several rounds.
-    let mut last_retain = 0u64;
-    for _round in 1..=4u64 {
-        for index in 0..200 {
-            write_string(&engine, &format!("capped-{index:04}"), &[b'v'; 128]);
-        }
+    fn claims(engine: &TemporalEngine) -> Claims {
+        engine.shards.with_state(1, |shard| {
+            crate::engine::storage_reporting::dirty_bucket_claims(shard.unwrap())
+        })
+    }
+
+    fn value(index: usize, round: u64) -> Vec<u8> {
+        let mut bytes = vec![round as u8; 128];
+        bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        bytes
+    }
+
+    fn capped_cycle(engine: &TemporalEngine) -> (u64, usize) {
+        let before = claims(engine);
+        assert!(!before.is_empty());
+        assert!(before.values().all(|&(wal, index)| wal > 0 && index > 0));
+        let mut ranked = before.iter().map(|(&bucket, &(wal, _))| (wal, bucket))
+            .collect::<Vec<_>>();
+        ranked.sort_unstable();
+        let selected = ranked.iter().take(CAP).map(|&(_, bucket)| bucket)
+            .collect::<std::collections::BTreeSet<_>>();
         let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
             shard_id: 1,
             min_undumped_wal_records: 0,
             min_undumped_wal_bytes: 0,
-            max_dump_buckets_per_round: 16,
+            max_dump_buckets_per_round: CAP,
             ..StorageManagerCycleRequest::default()
         });
-        let wal = report
-            .wal_reclaim_report
-            .as_ref()
-            .expect("the round must run WAL reclaim");
-        last_retain = wal.plan.retain_from_wal_sequence;
+        assert!(report.completed && report.errors.is_empty(), "{report:?}");
+        let lifecycle = report.lifecycle_report.as_ref().expect("actual dump stage");
+        let manifest = lifecycle.dump_manifest.as_ref().expect("actual durable manifest");
+        assert_eq!(lifecycle.plan.selected_dump_buckets.iter().copied().collect::<std::collections::BTreeSet<_>>(), selected);
+        assert_eq!(manifest.bucket_ids.iter().copied().collect::<std::collections::BTreeSet<_>>(), selected);
+        assert_eq!(manifest.bucket_ids.len(), selected.len());
+        assert!(selected.len() <= CAP);
+        assert!(engine.list_bucket_dump_manifests(1).iter().any(|stored| {
+            stored.manifest_id == manifest.manifest_id && stored.index_bytes == manifest.index_bytes
+        }), "the reported image must actually be persisted");
+
+        // A partial selection still publishes the whole index and every root it can install.
+        let image = crate::engine::decode_index_bytes(&manifest.index_bytes).unwrap();
+        assert_eq!(image.applied_wal_sequence, Some(manifest.wal_sequence));
+        assert_eq!(image.strings().len(), KEYS);
+        for (key, slot) in image.strings().iter() {
+            assert!(key.starts_with("capped-"));
+            assert!(manifest.block_slab_ids.contains(&slot.address().block_slab_id()));
+        }
+        assert_eq!(engine.wal_resident_block_count(1), 0);
+        assert_eq!(engine.persisted_images_wal_floor(1).unwrap(), None);
+
+        let mut expected = before;
+        for bucket in &selected {
+            expected.remove(bucket);
+        }
+        assert_eq!(claims(engine), expected, "only actually dumped owners may retire claims");
+        let wal = report.wal_reclaim_report.as_ref().expect("actual WAL reclaim stage");
+        let expected_wal = expected.values().map(|&(wal, _)| wal).min()
+            .unwrap_or(wal.plan.current_wal_sequence + 1);
+        let expected_index = expected.values().map(|&(_, index)| index).min()
+            .unwrap_or(wal.plan.current_index_log_sequence + 1);
+        assert!(wal.plan.safe_to_reclaim && wal.applied, "{wal:?}");
+        assert_eq!(wal.plan.retain_from_wal_sequence, expected_wal);
+        assert_eq!(wal.plan.durable_bucket_generation_frontier_wal_sequence, expected_wal - 1);
+        assert_eq!(wal.plan.retain_from_index_log_sequence, expected_index);
+        assert_eq!(wal.plan.durable_bucket_generation_frontier_index_log_sequence, expected_index - 1);
+        assert!(wal.plan.missing_bucket_generations.is_empty());
+        assert_eq!((wal.plan.follower_cursor_block_count, wal.plan.raft_snapshot_block_count), (0, 0));
+
+        let (records, truncated) = engine.write_ahead_log_store()
+            .scan_decoded(1, 0, u64::MAX, 16 << 20).unwrap();
+        assert!(!truncated);
+        let sequences = records.iter().map(|(_, record)| record.sequence).collect::<Vec<_>>();
+        if expected.is_empty() {
+            // GC may retain its last continuity record, never the covered prefix.
+            assert!(sequences.len() <= 1);
+            assert!(sequences.iter().all(|&sequence| sequence == wal.plan.current_wal_sequence));
+        } else {
+            assert_eq!(sequences, (expected_wal..=wal.plan.current_wal_sequence).collect::<Vec<_>>());
+        }
+        (expected_wal, wal.wal_records_removed)
     }
 
-    let stats = engine.write_ahead_log_store().stats(1);
-    assert!(
-        last_retain > 0,
-        "a capped round reclaimed nothing: the floor is still pinned at 0 with {} records \
-         written, which is the state a dump cap used to force",
-        stats.last_sequence,
-    );
-    // And it must be a real floor, not a token one: most of the log should be behind it.
-    assert!(
-        last_retain * 2 > stats.last_sequence,
-        "the floor advanced to {last_retain} of {}, which is too little to call reclaimable",
-        stats.last_sequence,
-    );
+    for drain in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            8 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        let mut removed = 0;
+        let mut last_retain = 0;
+        for round in 1..=ROUNDS {
+            let retained = claims(&engine);
+            for index in 0..KEYS {
+                assert!(engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: format!("capped-{index:04}"), value: value(index, round) },
+                }).status.ok);
+            }
+            let written = claims(&engine);
+            assert_eq!(written.len(), KEYS, "keys must occupy distinct dirty buckets");
+            for (bucket, claim) in retained {
+                assert_eq!(written.get(&bucket), Some(&claim), "overwrites must retain both early claims");
+            }
+            let (floor, freed) = capped_cycle(&engine);
+            assert_eq!(floor, round * CAP as u64 + 1);
+            assert!(floor > last_retain);
+            last_retain = floor;
+            removed += freed;
+        }
+        assert_eq!(last_retain, 65);
+        assert_eq!(engine.write_ahead_log_store().stats(1).last_sequence, 800);
+        let pending = claims(&engine);
+        assert_eq!(pending.len(), KEYS - CAP);
+        assert_eq!(pending.values().filter(|&&(wal, _)| wal <= KEYS as u64).count(),
+            KEYS - ROUNDS as usize * CAP, "never-dumped owners retain their first-burst claims");
+        assert_eq!(pending.values().filter(|&&(wal, _)| wal > KEYS as u64).count(),
+            (ROUNDS as usize - 1) * CAP, "previously dumped owners were dirtied again");
+        assert!(removed > 0, "partial rounds must reclaim real records");
+
+        if drain {
+            let bytes_before = engine.write_ahead_log_store().stats(1).persistent_bytes;
+            let tail = engine.write_ahead_log_store().stats(1).last_sequence;
+            let max_passes = claims(&engine).len().div_ceil(CAP);
+            assert_eq!(max_passes, 12);
+            let drain_floors = [81, 97, 113, 129, 145, 161, 177, 193, 209, 425, 641, 801];
+            let mut drained = false;
+            let mut drain_removed = 0;
+            for pass in 0..max_passes {
+                let (floor, freed) = capped_cycle(&engine);
+                assert_eq!(floor, drain_floors[pass]);
+                assert!(floor > last_retain);
+                last_retain = floor;
+                drain_removed += freed;
+                if floor == tail + 1 {
+                    drained = true;
+                    break;
+                }
+            }
+            assert!(drained, "no-write drain must finish within {max_passes} capped passes");
+            assert!(claims(&engine).is_empty());
+            assert!(drain_removed > 0);
+            let stats = engine.write_ahead_log_store().stats(1);
+            assert_eq!(stats.last_sequence, tail, "draining must not manufacture client writes");
+            assert!(stats.persistent_bytes < bytes_before, "real retained WAL bytes must fall");
+            assert!(last_retain * 2 > stats.last_sequence);
+        }
+
+        // Do not let an unload/full checkpoint repair the partial-publication arm.
+        drop(engine);
+        let reader = TemporalEngine::with_local_dirs(
+            8 << 20, dir.path().join("fresh-cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        reader.load_shard(1);
+        for index in 0..KEYS {
+            assert_eq!(read_string(&reader, &format!("capped-{index:04}")), Some(value(index, ROUNDS)),
+                "drain={drain}, key={index}: exact latest bytes after actual prefix reclamation");
+        }
+        assert_eq!(reader.write_ahead_log_store().stats(1).last_sequence, 800);
+    }
 }
 
 fn write_string(engine: &TemporalEngine, key: &str, value: &[u8]) {
@@ -3950,17 +4060,15 @@ fn feature_append_packs_many_timestamp_values_into_one_block() {
     });
     assert!(response.status.ok);
 
-    let (first_address, second_address) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let series = shards
-            .get(&1)
+    let (first_address, second_address) = engine.shards.with_state(1, |state| {
+        let series = state
             .and_then(|shard| shard.features().get("packed-feature"))
             .expect("feature series should exist");
         (
             series.get(10).expect("first point").clone(),
             series.get(20).expect("second point").clone(),
         )
-    };
+    });
     assert_eq!(first_address, second_address);
     // The address carries no object id; the entry derives one from its terms.
     let packed_bytes = engine.block_store().read(&first_address).unwrap();
@@ -4169,14 +4277,12 @@ fn feature_append_chunks_and_persists_timestamped_kv_blocks() {
     });
     assert!(response.status.ok);
 
-    let addresses = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let series = shards
-            .get(&1)
+    let addresses = engine.shards.with_state(1, |state| {
+        let series = state
             .and_then(|shard| shard.features().get("chunked-feature"))
             .expect("feature series should exist");
         unique_timestamped_kv_block_addresses(series)
-    };
+    });
     assert!(
         addresses.len() > 1,
         "large timestamped KV batch should be split into block chunks"
@@ -4228,14 +4334,12 @@ fn feature_append_keeps_oversized_single_timestamped_value_readable() {
     });
     assert!(response.status.ok);
 
-    let addresses = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let series = shards
-            .get(&1)
+    let addresses = engine.shards.with_state(1, |state| {
+        let series = state
             .and_then(|shard| shard.features().get("oversized-single-feature"))
             .expect("feature series should exist");
         unique_timestamped_kv_block_addresses(series)
-    };
+    });
     assert_eq!(addresses.len(), 1);
     let bytes = engine.block_store().read(&addresses[0]).unwrap();
     assert!(bytes.len() > TIMESTAMPED_KV_BLOCK_TARGET_BYTES);
@@ -4321,15 +4425,13 @@ fn feature_recovery_reports_index_timestamp_missing_from_packed_block() {
     });
     assert!(response.status.ok);
 
-    {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let series = shards
-            .get_mut(&1)
+    engine.shards.with_state_mut(1, |state| {
+        let series = state
             .and_then(|shard| shard.features_mut().get_mut("layout-feature"))
             .expect("feature series should exist");
         let address = series.get(10).expect("packed block").clone();
         series.set(30, address);
-    }
+    });
 
     let report = engine.storage_recovery_report(1);
     assert_eq!(
@@ -4370,16 +4472,14 @@ fn feature_recovery_reports_packed_timestamp_orphaned_from_index() {
     });
     assert!(response.status.ok);
 
-    {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let series = shards
-            .get_mut(&1)
+    engine.shards.with_state_mut(1, |state| {
+        let series = state
             .and_then(|shard| shard.features_mut().get_mut("layout-feature"))
             .expect("feature series should exist");
         // `clear` is the trait's spelling, and it returns nothing where `remove` returned
         // the removed value -- which this site discarded anyway.
         series.clear(20);
-    }
+    });
 
     let report = engine.storage_recovery_report(1);
     assert_eq!(
@@ -4425,16 +4525,15 @@ fn feature_recovery_reports_duplicate_timestamps_inside_packed_block() {
         )
         .expect("duplicate packed block append");
 
-    {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("loaded shard");
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.expect("loaded shard");
         let series = shard
             .features_mut()
             .entry("layout-feature".into())
             .or_default();
         series.set(10, address.clone());
         series.set(20, address);
-    }
+    });
 
     let report = engine.storage_recovery_report(1);
     assert_eq!(
@@ -4476,15 +4575,14 @@ fn feature_recovery_reports_corrupt_packed_timestamped_block() {
         )
         .expect("corrupt packed block append");
 
-    {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("loaded shard");
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.expect("loaded shard");
         shard
             .features_mut()
             .entry("corrupt-feature".into())
             .or_default()
             .set(10, address);
-    }
+    });
 
     let query = engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -4509,23 +4607,16 @@ fn feature_recovery_reports_corrupt_packed_timestamped_block() {
     assert!(
         readiness.feature_block_layout.corrupt_packed_feature_blocks[0]
             .error
-            .contains("invalid packed feature page payload")
+            .contains("retired JSON shape")
     );
 }
 
 #[test]
-fn feature_recovery_reports_unsupported_packed_timestamped_block_version() {
+fn feature_recovery_reports_a_packed_timestamped_block_in_the_retired_json_shape() {
     let engine = TemporalEngine::default();
     engine.load_shard(1);
-    let block = PackedFeatureBlock {
-        version: 2,
-        points: vec![FeaturePoint {
-            timestamp_ms: 10,
-            value: b"ten".to_vec(),
-        }],
-    };
     let mut bytes = FEATURE_BLOCK_MAGIC.to_vec();
-    bytes.extend_from_slice(&serde_json::to_vec(&block).unwrap());
+    bytes.extend_from_slice(br#"{"version":1,"points":[]}"#);
     let address = engine
         .block_store()
         .append_with_block_metadata(
@@ -4539,15 +4630,14 @@ fn feature_recovery_reports_unsupported_packed_timestamped_block_version() {
         )
         .expect("unsupported packed block append");
 
-    {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&1).expect("loaded shard");
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.expect("loaded shard");
         shard
             .features_mut()
             .entry("versioned-feature".into())
             .or_default()
             .set(10, address);
-    }
+    });
 
     let readiness = engine.storage_production_readiness_report(1);
     assert!(!readiness.production_ready);
@@ -4555,7 +4645,7 @@ fn feature_recovery_reports_unsupported_packed_timestamped_block_version() {
     assert!(
         readiness.feature_block_layout.corrupt_packed_feature_blocks[0]
             .error
-            .contains("unsupported packed feature block version 2")
+            .contains("retired JSON shape")
     );
 }
 
@@ -4587,17 +4677,15 @@ fn feature_compaction_rewrites_shared_packed_block_once() {
     assert_eq!(report.rewritten_block_refs, 1);
     assert_eq!(report.after.live_block_refs, 1);
 
-    let (first_address, second_address) = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let series = shards
-            .get(&1)
+    let (first_address, second_address) = engine.shards.with_state(1, |state| {
+        let series = state
             .and_then(|shard| shard.features().get("compact-packed-feature"))
             .expect("feature series should exist");
         (
             series.get(10).expect("first point").clone(),
             series.get(20).expect("second point").clone(),
         )
-    };
+    });
     assert_eq!(first_address, second_address);
 
     let query = engine.execute(ExecuteRequest {
@@ -4977,6 +5065,174 @@ fn common_expire_and_ttl_work() {
 }
 
 #[test]
+fn feature_append_with_ttl_expires_the_series_and_round_trips_through_protobuf() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let append = Command::FeatureAppendWithTtl {
+        key: "ttl-history".to_string(),
+        points: vec![FeaturePoint {
+            timestamp_ms: 10,
+            value: b"v".to_vec(),
+        }],
+        ttl_ms: 60_000,
+    };
+    let encoded = crate::shared_store::command_protobuf_bytes(&append).unwrap();
+    let decoded = crate::shared_store::command_from_protobuf_bytes(&encoded).unwrap();
+    assert!(matches!(decoded, Command::FeatureAppendWithTtl { ttl_ms: 60_000, .. }));
+    assert!(engine.execute(ExecuteRequest { shard_id: 1, command: decoded }).status.ok);
+    let ttl = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::CommonTtl { key: "ttl-history".to_string() },
+    });
+    assert!(matches!(ttl.response, CommandResponse::Integer { value } if value > 0));
+
+    let expire = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureAppendWithTtl {
+            key: "ttl-history".to_string(),
+            points: vec![FeaturePoint {
+                timestamp_ms: 20,
+                value: b"new".to_vec(),
+            }],
+            ttl_ms: 0,
+        },
+    });
+    assert!(expire.status.ok);
+    let read = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureQuery {
+            key: "ttl-history".to_string(),
+            start_ms: 0,
+            end_ms: 30,
+            count: None,
+        },
+    });
+    assert_eq!(read.response, CommandResponse::FeaturePoints { points: Vec::new() });
+}
+
+#[test]
+fn feature_append_with_ttl_survives_shard_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = dir.path().join("blocks");
+    let indexes = dir.path().join("indexes");
+    {
+        let engine = TemporalEngine::with_local_dirs(
+            1024 * 1024,
+            dir.path().join("cache-a"),
+            &blocks,
+            &indexes,
+        );
+        engine.load_shard(1);
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAppendWithTtl {
+                key: "reloaded-history".to_string(),
+                points: vec![FeaturePoint {
+                    timestamp_ms: 10,
+                    value: b"persisted".to_vec(),
+                }],
+                ttl_ms: 60_000,
+            },
+        });
+        assert!(response.status.ok);
+    }
+    let restarted = TemporalEngine::with_local_dirs(
+        1024 * 1024,
+        dir.path().join("cache-b"),
+        &blocks,
+        &indexes,
+    );
+    restarted.load_shard(1);
+    let ttl = restarted.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::CommonTtl { key: "reloaded-history".to_string() },
+    });
+    assert!(matches!(ttl.response, CommandResponse::Integer { value } if value > 0));
+    let read = restarted.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureQuery {
+            key: "reloaded-history".to_string(),
+            start_ms: 0,
+            end_ms: 20,
+            count: None,
+        },
+    });
+    assert_eq!(
+        read.response,
+        CommandResponse::FeaturePoints {
+            points: vec![FeaturePoint {
+                timestamp_ms: 10,
+                value: b"persisted".to_vec(),
+            }],
+        }
+    );
+}
+
+#[test]
+fn hash_multi_set_with_ttl_survives_shard_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = dir.path().join("blocks");
+    let indexes = dir.path().join("indexes");
+    let write = Command::HashMultiSetWithTtl {
+        key: "feature-row".to_string(),
+        entries: vec![("view:value".to_string(), b"seven".to_vec())],
+        ttl_ms: 60_000,
+    };
+    let encoded = crate::shared_store::command_protobuf_bytes(&write).unwrap();
+    let decoded = crate::shared_store::command_from_protobuf_bytes(&encoded).unwrap();
+    assert!(matches!(decoded, Command::HashMultiSetWithTtl { ttl_ms: 60_000, .. }));
+    {
+        let engine = TemporalEngine::with_local_dirs(
+            1024 * 1024,
+            dir.path().join("cache-a"),
+            &blocks,
+            &indexes,
+        );
+        engine.load_shard(1);
+        let response = engine.execute(ExecuteRequest { shard_id: 1, command: decoded });
+        assert!(response.status.ok);
+    }
+    let restarted = TemporalEngine::with_local_dirs(
+        1024 * 1024,
+        dir.path().join("cache-b"),
+        &blocks,
+        &indexes,
+    );
+    restarted.load_shard(1);
+    let ttl = restarted.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::CommonTtl { key: "feature-row".to_string() },
+    });
+    assert!(matches!(ttl.response, CommandResponse::Integer { value } if value > 0));
+    let read = restarted.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::HashGet {
+            key: "feature-row".to_string(),
+            field: "view:value".to_string(),
+        },
+    });
+    assert_eq!(read.response, CommandResponse::Bytes { value: Some(b"seven".to_vec()) });
+
+    let expire = restarted.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::HashMultiSetWithTtl {
+            key: "feature-row".to_string(),
+            entries: vec![("view:value".to_string(), b"eight".to_vec())],
+            ttl_ms: 0,
+        },
+    });
+    assert!(expire.status.ok);
+    let expired = restarted.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::HashGet {
+            key: "feature-row".to_string(),
+            field: "view:value".to_string(),
+        },
+    });
+    assert_eq!(expired.response, CommandResponse::Bytes { value: None });
+}
+
+#[test]
 fn common_expire_missing_key_matches_not_found() {
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -5178,16 +5434,17 @@ fn control_state_distinct_sketch_bounds_high_cardinality() {
     fn distinct_count(gate: bool, n: usize) -> i64 {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
-        if gate {
-            let mut config = Config {
-                version: 2,
-                ..Config::default()
-            };
-            config
-                .extend_config
-                .insert("control_distinct_sketch".to_string(), "on".to_string());
-            assert!(engine.set_config(SetConfigRequest { shard_id: 1, config }).ok);
-        }
+        // Both arms are set explicitly: the sketch is ON by default, so leaving the gate-off arm
+        // unset would silently measure the default and not the opt-out.
+        let mut config = Config {
+            version: 2,
+            ..Config::default()
+        };
+        config.extend_config.insert(
+            "control_distinct_sketch".to_string(),
+            if gate { "on" } else { "off" }.to_string(),
+        );
+        assert!(engine.set_config(SetConfigRequest { shard_id: 1, config }).ok);
         for i in 0..n {
             engine.execute(ExecuteRequest {
                 shard_id: 1,
@@ -5371,6 +5628,196 @@ fn feature_agg_rollup_matches_raw_scan() {
     let (raw, _) = run(false);
     assert_eq!(with_rollup, raw, "feature-aggregate rollup diverged from raw scan");
     assert!(raw.iter().any(|value| *value != 0), "test series should be non-trivial");
+}
+
+#[test]
+fn feature_proto_aggregate_reads_numeric_values() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let points = vec![
+        FeaturePoint {
+            timestamp_ms: 10,
+            value: hex::decode("20f9ffffffffffffffff01").unwrap(),
+        },
+        FeaturePoint {
+            timestamp_ms: 20,
+            value: hex::decode("182a").unwrap(),
+        },
+        FeaturePoint {
+            timestamp_ms: 30,
+            value: hex::decode("2011").unwrap(),
+        },
+    ];
+    assert!(engine
+        .execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAppend {
+                key: "numeric".to_string(),
+                points,
+            },
+        })
+        .status
+        .ok);
+    for (aggregator, expected) in [
+        ("sum", 52),
+        ("avg", 17),
+        ("min", -7),
+        ("max", 42),
+        ("first", -7),
+        ("last", 17),
+        ("count", 3),
+    ] {
+        let command = serde_json::from_value(serde_json::json!({
+            "kind": "feature_proto_agg_query",
+            "key": "numeric",
+            "start_ms": 0,
+            "end_ms": 30,
+            "aggregator": aggregator,
+        }))
+        .unwrap();
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command,
+        });
+        assert!(response.status.ok);
+        assert_eq!(response.response, CommandResponse::Aggregate { value: expected });
+    }
+    let capped = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureProtoAggQuery {
+            key: "numeric".to_string(),
+            start_ms: 0,
+            end_ms: 30,
+            aggregator: "sum".to_string(),
+            count: Some(2),
+        },
+    });
+    assert_eq!(capped.response, CommandResponse::Aggregate { value: 35 });
+    for (count, expected) in [(Some(0), 0), (Some(1), -7), (Some(2), 42), (None, 17)] {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureProtoAggQuery {
+                key: "numeric".to_string(),
+                start_ms: 0,
+                end_ms: 30,
+                aggregator: "last".to_string(),
+                count,
+            },
+        });
+        assert!(response.status.ok);
+        assert_eq!(response.response, CommandResponse::Aggregate { value: expected });
+    }
+    let empty = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureProtoAggQuery {
+            key: "numeric".to_string(),
+            start_ms: 31,
+            end_ms: 40,
+            aggregator: "sum".to_string(),
+            count: None,
+        },
+    });
+    assert_eq!(empty.response, CommandResponse::Aggregate { value: 0 });
+}
+
+#[test]
+fn feature_aggregate_stream_preserves_unparseable_point_semantics() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let points = [b"unknown".as_slice(), b"-7", b"42", b"17"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| FeaturePoint {
+            timestamp_ms: (index + 1) as u64 * 10,
+            value: value.to_vec(),
+        })
+        .collect();
+    assert!(engine
+        .execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAppend {
+                key: "stream".to_string(),
+                points,
+            },
+        })
+        .status
+        .ok);
+    for (aggregator, expected) in [
+        ("sum", 52),
+        ("avg", 17),
+        ("min", -7),
+        ("max", 42),
+        ("first", 0),
+        ("last", 17),
+        ("count", 4),
+        ("events", 4),
+        ("unknown", 4),
+    ] {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAggQuery {
+                key: "stream".to_string(),
+                start_ms: 0,
+                end_ms: 40,
+                aggregator: aggregator.to_string(),
+                count: None,
+            },
+        });
+        assert!(response.status.ok);
+        assert_eq!(response.response, CommandResponse::Aggregate { value: expected });
+    }
+    let capped = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureAggQuery {
+            key: "stream".to_string(),
+            start_ms: 0,
+            end_ms: 40,
+            aggregator: "sum".to_string(),
+            count: Some(2),
+        },
+    });
+    assert_eq!(capped.response, CommandResponse::Aggregate { value: -7 });
+    for (count, expected) in [(Some(0), 0), (Some(1), 0), (Some(2), -7), (None, 17)] {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAggQuery {
+                key: "stream".to_string(),
+                start_ms: 0,
+                end_ms: 40,
+                aggregator: "last".to_string(),
+                count,
+            },
+        });
+        assert!(response.status.ok);
+        assert_eq!(response.response, CommandResponse::Aggregate { value: expected });
+    }
+}
+
+#[test]
+fn feature_last_keeps_an_unparseable_newest_point_and_capped_prefix() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureAppend {
+            key: "last-boundary".to_string(),
+            points: vec![
+                FeaturePoint { timestamp_ms: 10, value: b"7".to_vec() },
+                FeaturePoint { timestamp_ms: 20, value: b"unknown".to_vec() },
+            ],
+        },
+    }).status.ok);
+    for (count, expected) in [(None, 0), (Some(0), 0), (Some(1), 7), (Some(2), 0)] {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAggQuery {
+                key: "last-boundary".to_string(), start_ms: 0, end_ms: 20,
+                aggregator: "last".to_string(), count,
+            },
+        });
+        assert!(response.status.ok);
+        assert_eq!(response.response, CommandResponse::Aggregate { value: expected });
+    }
 }
 
 // The gated control-state rollup ladder must return exactly the same sum-family window

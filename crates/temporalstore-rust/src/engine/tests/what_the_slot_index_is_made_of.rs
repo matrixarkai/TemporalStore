@@ -341,6 +341,9 @@ const TERMS: &[(&str, Scale, Nature, &str)] = &[
     ("objects/field_name", Scale::PerShard, Nature::Envelope, ""),
     ("objects/field_tail", Scale::PerShard, Nature::Envelope, ""),
     ("objects/subtree", Scale::PerShard, Nature::Payload, ""),
+    ("container_maps/field_name", Scale::PerShard, Nature::Envelope, ""),
+    ("container_maps/field_tail", Scale::PerShard, Nature::Envelope, ""),
+    ("container_maps/subtree", Scale::PerShard, Nature::Payload, ""),
     ("bucket_map/field_tail", Scale::PerShard, Nature::Envelope, ""),
     ("bucket_map/open_brace", Scale::PerShard, Nature::Envelope, ""),
     // ---- per-bucket: the map entry, the node envelope and the node's own eleven fields ----
@@ -384,7 +387,7 @@ const TERMS: &[(&str, Scale, Nature, &str)] = &[
     ("block/map_key/kind", Scale::PerBlock, Nature::Identity, ""),
     ("block/map_key/object_key", Scale::PerBlock, Nature::Identity, ""),
     (
-        "block/map_key/component_slot",
+        "block/map_key/element_name_slot",
         Scale::PerBlock,
         Nature::Envelope,
         "",
@@ -445,7 +448,7 @@ const TERMS: &[(&str, Scale, Nature, &str)] = &[
 ];
 
 /// The one term that is structurally empty and is asserted EXACTLY zero rather than non-zero.
-const STRUCTURALLY_EMPTY: &str = "block/map_key/component_slot";
+const STRUCTURALLY_EMPTY: &str = "block/map_key/element_name_slot";
 
 /// The declared scale and nature of a label, or a panic naming the label.
 fn declared(label: &str) -> (Scale, Nature, &'static str) {
@@ -538,7 +541,7 @@ const BLOCK_KEY_TERMS: &[&str] = &[
     "block/map_key_quotes",
     "block/map_key/kind",
     "block/map_key/object_key",
-    "block/map_key/component_slot",
+    "block/map_key/element_name_slot",
     "block/map_key/block_slab_id",
     "block/map_key/offset",
     "block/map_key/length",
@@ -647,6 +650,10 @@ struct Reading {
     json_len: usize,
     msgpack_len: usize,
     container_len: usize,
+    /// The shipped msgpack payload framed again at zstd-3, the level the codec-1 counterfactual is
+    /// taken at. The shipped container is written at a lower level, so the two container arms
+    /// differ by the level as well as by the format unless they are compared on this figure.
+    container_at_counterfactual_level_len: usize,
     /// Every block's written map key paired with the handle the live map files it under, joined on
     /// the renderer the encoder itself uses. Used to price a handle-keyed block index; NOT used for
     /// the reconstruction claim, which goes the other way, from the entry's written bytes.
@@ -689,74 +696,88 @@ fn reading_on(keys: usize, width: usize, shape: KeyShape, end_routing_bucket: u3
         assert!(response.status.ok, "the seed must ack at {ordinal}: {response:?}");
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&SHARD).expect("shard is loaded");
-    assert_eq!(
-        keys,
-        shard.strings().len(),
-        "[CLAUSE seed-landed] the fixture acked {keys} string object(s) and the index holds {}, so \
-         the denominator every figure below is taken against is not the corpus",
-        shard.strings().len()
-    );
+    engine.shards.with_state(SHARD, |shard_state| {
+        let shard = shard_state.expect("shard is loaded");
+        assert_eq!(
+            keys,
+            shard.strings().len(),
+            "[CLAUSE seed-landed] the fixture acked {keys} string object(s) and the index holds {}, so \
+             the denominator every figure below is taken against is not the corpus",
+            shard.strings().len()
+        );
 
-    let buckets = shard.bucket_index.bucket_map.len();
-    let blocks: usize = shard
-        .bucket_index
-        .bucket_map
-        .values()
-        .map(|node| node.block_index.len())
-        .sum();
+        let buckets = shard.bucket_index.bucket_map.len();
+        let blocks: usize = shard
+            .bucket_index
+            .bucket_map
+            .values()
+            .map(|node| node.block_index.len())
+            .sum();
 
-    // THE JOIN FROM A WRITTEN KEY TO THE HANDLE THE LIVE MAP FILES THE BLOCK UNDER.
-    //
-    // Built through the encoder's own renderer, which is legitimate HERE and nowhere else in this
-    // module: this is bookkeeping for a counterfactual, not the redundancy claim. The claim is
-    // taken in the other direction -- the key rebuilt from the entry's WRITTEN BYTES -- because a
-    // comparison against `block_index_written_key` would be a renderer compared with itself.
-    let identity_keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
-    let mut handles_by_written_key = BTreeMap::new();
-    for node in shard.bucket_index.bucket_map.values() {
-        let identities = crate::engine::state::block_identities_in(node, &identity_keys);
-        for (handle, block) in node.block_index.iter() {
-            let object_key = identities.get(handle).unwrap_or_else(|| {
-                panic!(
-                    "[CLAUSE join-total] the block at handle {handle} in bucket {} has no identity \
-                     beside it, so no counterfactual over block keys can be priced",
-                    node.routing_bucket
-                )
-            });
-            let written = crate::engine::state::block_index_written_key(object_key, block);
-            assert!(
-                handles_by_written_key.insert(written.clone(), *handle).is_none(),
-                "[CLAUSE join-total] two blocks render the written key `{written}`, so a key is not \
-                 a block's name and the join below is not one-to-one"
-            );
+        // THE JOIN FROM A WRITTEN KEY TO THE HANDLE THE LIVE MAP FILES THE BLOCK UNDER.
+        //
+        // Built through the encoder's own renderer, which is legitimate HERE and nowhere else in this
+        // module: this is bookkeeping for a counterfactual, not the redundancy claim. The claim is
+        // taken in the other direction -- the key rebuilt from the entry's WRITTEN BYTES -- because a
+        // comparison against `block_index_written_key` would be a renderer compared with itself.
+        let identity_keys = crate::engine::state::BlockKeysByPosition::from_homes(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup,
+            &shard.bucket_index.hashes,
+            &shard.bucket_index.sets,
+            &shard.bucket_index.zsets,
+            &shard.bucket_index.lists,);
+        let mut handles_by_written_key = BTreeMap::new();
+        for node in shard.bucket_index.bucket_map.values() {
+            let identities = crate::engine::state::block_identities_in(node, &identity_keys);
+            for (handle, block) in node.block_index.iter() {
+                let object_key = identities.get(handle).unwrap_or_else(|| {
+                    panic!(
+                        "[CLAUSE join-total] the block at handle {handle} in bucket {} has no identity \
+                         beside it, so no counterfactual over block keys can be priced",
+                        node.routing_bucket
+                    )
+                });
+                let written = crate::engine::state::block_index_written_key(object_key, block);
+                assert!(
+                    handles_by_written_key.insert(written.clone(), *handle).is_none(),
+                    "[CLAUSE join-total] two blocks render the written key `{written}`, so a key is not \
+                     a block's name and the join below is not one-to-one"
+                );
+            }
         }
-    }
-    assert_eq!(
-        handles_by_written_key.len(),
-        blocks,
-        "[CLAUSE join-total] the join names {} block(s) against {blocks} resident",
-        handles_by_written_key.len()
-    );
+        assert_eq!(
+            handles_by_written_key.len(),
+            blocks,
+            "[CLAUSE join-total] the join names {} block(s) against {blocks} resident",
+            handles_by_written_key.len()
+        );
 
-    let container = crate::engine::encode_index_bytes(shard);
-    let msgpack = msgpack_payload_of(&container);
-    let json = serde_json::to_vec(shard).expect("the index must serialize as JSON");
-    let value = serde_json::to_value(shard).expect("the index must serialize as a value");
+        let container = crate::engine::encode_index_bytes(shard);
+        let msgpack = msgpack_payload_of(&container);
+        let frame_start = container
+            .windows(4)
+            .position(|window| window == [0x28, 0xb5, 0x2f, 0xfd])
+            .expect("the container must hold a zstd frame");
+        let container_at_counterfactual_level_len = frame_start
+            + zstd::stream::encode_all(msgpack.as_slice(), COUNTERFACTUAL_ZSTD_LEVEL)
+                .expect("the payload compresses")
+                .len();
+        let json = serde_json::to_vec(shard).expect("the index must serialize as JSON");
+        let value = serde_json::to_value(shard).expect("the index must serialize as a value");
 
-    Reading {
-        objects: keys,
-        blocks,
-        buckets,
-        width,
-        shape,
-        value,
-        json_len: json.len(),
-        msgpack_len: msgpack.len(),
-        container_len: container.len(),
-        handles_by_written_key,
-    }
+        Reading {
+            objects: keys,
+            blocks,
+            buckets,
+            width,
+            shape,
+            value,
+            json_len: json.len(),
+            msgpack_len: msgpack.len(),
+            container_len: container.len(),
+            container_at_counterfactual_level_len,
+            handles_by_written_key,
+        }
+    })
 }
 
 /// The pre-compression payload the default codec writes, pulled back out of the container.
@@ -879,6 +900,9 @@ fn node_field_label(name: &str) -> &'static str {
     }
 }
 
+/// The four container maps the core index writes beside `objects`.
+const CONTAINER_MAPS: [&str; 4] = ["hashes", "sets", "zsets", "lists"];
+
 /// An address slot that is not one of the five the wire declares is a PANIC naming it.
 fn address_field_label(name: &str) -> &'static str {
     match name {
@@ -931,28 +955,60 @@ fn walk(reading: &Reading) -> Walked {
     tally.add("slot_index/open_brace", 1, 0);
 
     let core = slot_index.as_object().expect("the core index writes an object");
+    const CONTAINER_MAPS: [&str; 4] = ["hashes", "sets", "zsets", "lists"];
     for name in core.keys() {
         assert!(
-            name == "bucket_map" || name == "objects",
+            name == "bucket_map"
+                || name == "objects"
+                || CONTAINER_MAPS.contains(&name.as_str()),
             "[CLAUSE no-unclassified] the core index writes the key `{name}`, which this \
              decomposition does not name"
         );
     }
+    let container_maps_present: Vec<&str> =
+        CONTAINER_MAPS.iter().copied().filter(|name| core.contains_key(*name)).collect();
     assert_eq!(
         core.len(),
-        2,
+        2 + container_maps_present.len(),
         "[CLAUSE no-unclassified] the core index writes {} key(s); this walk charges the \
-         punctuation of exactly two -- `bucket_map` and `objects`, the latter since \
-         `SHARD_INDEX_FORMAT_VERSION` 30 moved the consolidated object map in from the top level",
-        core.len()
+         punctuation of `bucket_map`, `objects` and the container maps it finds ({:?})",
+        core.len(),
+        container_maps_present
     );
+    // THE FOUR CONTAINER MAPS, EACH CHARGED WHOLE. A store of string objects writes them empty,
+    // so they cost a fixed handful of bytes per shard; a store of containers charges their rows
+    // to `container_maps/subtree` and is not decomposed further here.
+    // ONE CHARGE PER TERM: a per-shard term is one instance, so the four maps are summed first.
+    let names_len: usize = container_maps_present.iter().map(|n| klen(n) + 1).sum();
+    let subtrees_len: usize = container_maps_present
+        .iter()
+        .map(|n| jlen(core.get(*n).expect("present")))
+        .sum();
+    tally.add("container_maps/field_name", names_len, names_len);
+    tally.add("container_maps/field_tail", container_maps_present.len(), 0);
+    tally.add("container_maps/subtree", subtrees_len, 0);
     // THE OBJECT ROWS, AS ONE SUBTREE. See the term table on why this is charged whole.
     let objects = core
         .get("objects")
         .expect("the core index writes `objects`");
-    tally.add("objects/field_name", klen("objects") + 1, klen("objects") + 1);
-    tally.add("objects/field_tail", 1, 0);
-    tally.add("objects/subtree", jlen(objects), 0);
+    // THE FOUR CONTAINER MAPS ARE ROW SUBTREES OF THE SAME KIND, so they are charged to the same
+    // terms -- a name, a tail, and the whole subtree -- SUMMED INTO ONE CHARGE PER TERM, because a
+    // term's instance count is part of what the scale clause reads: `objects/field_name` is a
+    // per-shard term and must be charged once, not once per map.
+    let mut name_bytes = klen("objects") + 1;
+    let mut tails = 1usize;
+    let mut subtree_bytes = jlen(objects);
+    for name in CONTAINER_MAPS {
+        let map = core
+            .get(name)
+            .unwrap_or_else(|| panic!("the core index writes `{name}`"));
+        name_bytes += klen(name) + 1;
+        tails += 1;
+        subtree_bytes += jlen(map);
+    }
+    tally.add("objects/field_name", name_bytes, name_bytes);
+    tally.add("objects/field_tail", tails, 0);
+    tally.add("objects/subtree", subtree_bytes, 0);
     tally.add("bucket_map/field_name", klen("bucket_map") + 1, klen("bucket_map") + 1);
     tally.add("bucket_map/field_tail", 1, 0);
 
@@ -1062,7 +1118,7 @@ fn walk(reading: &Reading) -> Walked {
             let slots = split_written_key(block_key);
             tally.add("block/map_key/kind", slots.kind.len(), 0);
             tally.add("block/map_key/object_key", slots.object_key.len(), 0);
-            tally.add("block/map_key/component_slot", slots.element_name.len(), 0);
+            tally.add("block/map_key/element_name_slot", slots.element_name.len(), 0);
             tally.add("block/map_key/block_slab_id", slots.block_slab_id.len(), 0);
             tally.add("block/map_key/offset", slots.offset.len(), 0);
             tally.add("block/map_key/length", slots.length.len(), 0);
@@ -1287,6 +1343,10 @@ fn report(reading: &Reading, walked: &Walked) {
 // THE COUNTERFACTUAL SURFACES
 // =================================================================================================
 
+/// The zstd level the codec-1 counterfactual is encoded at. The shipped container is written at a
+/// different, lower level, so any comparison between the two arms is made at THIS level.
+const COUNTERFACTUAL_ZSTD_LEVEL: i32 = 3;
+
 /// The container `TSIDX\x01` codec 1 writes: the magic, the codec id, and a zstd-3 frame over the
 /// struct's JSON.
 ///
@@ -1304,7 +1364,7 @@ fn report(reading: &Reading, walked: &Walked) {
 fn json_container_bytes(value: &serde_json::Value) -> usize {
     const MAGIC: &[u8] = b"TSIDX\x01";
     const CODEC_BYTE: usize = 1;
-    const ZSTD_LEVEL: i32 = 3;
+    const ZSTD_LEVEL: i32 = COUNTERFACTUAL_ZSTD_LEVEL;
     let json = serde_json::to_vec(value).expect("the doctored index serializes");
     let payload =
         zstd::stream::encode_all(json.as_slice(), ZSTD_LEVEL).expect("the payload compresses");
@@ -1758,7 +1818,7 @@ fn what_the_slot_index_is_made_of_on_the_shipped_routing_range() {
         (tally.bytes_of("block/map_key_quotes")
             + tally.bytes_of("block/map_key/kind")
             + tally.bytes_of("block/map_key/object_key")
-            + tally.bytes_of("block/map_key/component_slot")
+            + tally.bytes_of("block/map_key/element_name_slot")
             + tally.bytes_of("block/map_key/block_slab_id")
             + tally.bytes_of("block/map_key/offset")
             + tally.bytes_of("block/map_key/length")
@@ -2003,7 +2063,13 @@ fn how_each_term_of_the_slot_index_scales_with_the_store() {
     // The step is charged to one term, `objects/subtree`, and deliberately not decomposed: this
     // walk is a decomposition of the BLOCK index, and the object rows are a different structure
     // with their own arms. `one_record_per_object` is where their bytes are accounted.
-    let published = 242.51f64;
+    // 242.51 -> 218.51 B/OBJECT AT 8,000 OBJECTS: exactly 24.00 B/object less, and the cause is
+    // #3073, which wrote an object's row by position. The row was a keyed map
+    // `{"r":{"a":..,"n":..,"f":..,"m":..,"u":..}}` and is now `[[..,..,..,..,..]]`: 26 bytes of
+    // wrapper and field names are gone and 2 brackets are added, a net 24 per object. The figure is
+    // the measured division. The clause went unseen because the walk above panicked on the
+    // unnamed container maps before it reached this line.
+    let published = 218.51f64;
     assert!(
         (division - published).abs() / published < 0.005,
         "[CLAUSE matches-the-published-division] `slot_index` divides to {division:.2} B/object at \
@@ -2127,8 +2193,13 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
         let baseline_stream = slot_index_entry_bytes_of(&reading.value);
         let baseline_container = json_container_bytes(&reading.value);
         let shipped_container = reading.container_len;
-        let apart = (baseline_container as f64 - shipped_container as f64).abs()
-            / shipped_container as f64;
+        let shipped_at_counterfactual_level = reading.container_at_counterfactual_level_len;
+        // THE ARMS ARE COMPARED AT ONE COMPRESSION LEVEL. The shipped container moved from zstd-3
+        // to zstd-1, which grew it by up to 18% with the payload unchanged, so a comparison against
+        // the zstd-3 counterfactual was measuring the level and calling it the format. The limit
+        // below is unchanged; what moved is the figure it is applied to.
+        let apart = (baseline_container as f64 - shipped_at_counterfactual_level as f64).abs()
+            / shipped_at_counterfactual_level as f64;
 
         println!();
         println!(
@@ -2140,7 +2211,8 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
             "  baseline: json_stream `slot_index` {baseline_stream} B = {:.2} B/object; whole \
              json_stream {} B; codec-1 container {baseline_container} B = {:.2} B/object; SHIPPED \
              msgpack container {shipped_container} B = {:.2} B/object -- the two container arms are \
-             {:.2}% apart.",
+             {:.2}% apart at zstd-3 (the shipped payload at zstd-3 is \
+             {shipped_at_counterfactual_level} B).",
             baseline_stream as f64 / reading.objects as f64,
             reading.json_len,
             baseline_container as f64 / reading.objects as f64,
@@ -2520,7 +2592,7 @@ fn what_the_slot_index_is_made_of_on_the_unbounded_routing_range() {
             100.0 * bytes as f64 / whole as f64
         );
     }
-    // ---- AND THE DIFFERENCE BETWEEN THE TWO COLUMNS IS ONE CLASS, MEASURED SIDE BY SIDE ----
+    // ---- BUCKET COST PLUS THE EXPLICIT V33 OWNER/BOUNDS LEDGER, SIDE BY SIDE ----
     //
     // THE SAME CORPUS ON THE SHIPPED RANGE, so the comparison is between two ROUTING RANGES and not
     // between two store sizes. Without this the claim "the fall is the per-bucket class" would be a
@@ -2543,6 +2615,18 @@ fn what_the_slot_index_is_made_of_on_the_unbounded_routing_range() {
         shipped.buckets
     );
     let shipped_walk = walk(&shipped);
+    let owner_unbounded = owner_row_ledger(&reading, u32::MAX);
+    let owner_shipped = owner_row_ledger(&shipped, SHIPPED_END_BUCKET);
+    // The old coarse `objects/subtree` subtotal remains part of the full structural walk.
+    // This independent, closed ledger decomposes it before attributing the range delta.
+    assert_eq!(owner_unbounded.values().sum::<usize>(), walked.tally.bytes_of("objects/subtree"));
+    assert_eq!(owner_shipped.values().sum::<usize>(), shipped_walk.tally.bytes_of("objects/subtree"));
+    for term in owner_unbounded.keys() {
+        if *term != "owner/filed" && *term != "bounds/end" {
+            assert_eq!(owner_unbounded[term], owner_shipped[term],
+                "range-blind owner term {term}");
+        }
+    }
     let per_object = |bytes: usize| bytes as f64 / reading.objects as f64;
     println!();
     println!("================ THE SAME CORPUS ON BOTH RANGES, BY SCALE ================");
@@ -2567,9 +2651,8 @@ fn what_the_slot_index_is_made_of_on_the_unbounded_routing_range() {
         per_object(whole) - per_object(shipped.slot_index_entry_bytes())
     );
 
-    // THE PER-BLOCK CLASS DOES NOT KNOW WHICH RANGE IT IS ON. That is the statement that makes the
-    // whole difference between the two published columns attributable to ONE class rather than
-    // spread over the index -- and it is asserted rather than inferred from the two totals.
+    // THE PER-BLOCK CLASS DOES NOT KNOW WHICH RANGE IT IS ON. The owner-row ledger below
+    // separately accounts for the filed IDs and bounds that do know the range.
     //
     // THE EXACT CLAUSE AND THE TOLERANT ONE, AND THE EXACT ONE IS NOT DERIVED FROM IT. The two
     // columns write the same objects in the same order, and a per-block term depends only on the
@@ -2596,15 +2679,23 @@ fn what_the_slot_index_is_made_of_on_the_unbounded_routing_range() {
     let whole_difference = per_object(whole) - per_object(shipped.slot_index_entry_bytes());
     let bucket_difference = per_object(walked.tally.at_scale(Scale::PerBucket))
         - per_object(shipped_walk.tally.at_scale(Scale::PerBucket));
+    let filed_delta = owner_unbounded["owner/filed"] as i64 - owner_shipped["owner/filed"] as i64;
+    let bounds_delta = owner_unbounded["bounds/end"] as i64 - owner_shipped["bounds/end"] as i64;
+    let bucket_delta = walked.tally.at_scale(Scale::PerBucket) as i64
+        - shipped_walk.tally.at_scale(Scale::PerBucket) as i64;
+    assert_eq!(whole as i64 - shipped.slot_index_entry_bytes() as i64,
+        bucket_delta + filed_delta + bounds_delta,
+        "no unclassified range-sensitive byte outside buckets, filed owner IDs and bounds");
+    let owner_difference = (filed_delta + bounds_delta) as f64 / reading.objects as f64;
+    let bucket_residual = whole_difference - owner_difference;
     assert!(
-        (whole_difference - bucket_difference).abs() / whole_difference < 0.02,
-        "[CLAUSE the-difference-is-one-class] the whole differs by {whole_difference:.3} B/object \
-         between the two ranges and the per-bucket class by {bucket_difference:.3}, so the other \
-         two classes carry some of it and the attribution is wrong"
+        (bucket_residual - bucket_difference).abs() / bucket_residual < 0.02,
+        "after the exact owner/bounds ledger, the remaining range delta must be per-bucket"
     );
+    println!("  explicit owner filed delta {filed_delta} B; bounds delta {bounds_delta} B");
     println!(
         "  `slot_index` is {:.2} B/object here against {:.2} on the shipped range, and {:.3} of the \
-         {:.3} B/object difference is the per-bucket class alone: EVERY per-bucket term divides by \
+         {:.3} B/object difference is the per-bucket class (the owner/bounds delta is above): EVERY per-bucket term divides by \
          ONE object on this range. The per-block class does not move. Read the two columns together \
          or neither.",
         per_object(whole),
@@ -2613,4 +2704,93 @@ fn what_the_slot_index_is_made_of_on_the_unbounded_routing_range() {
         whole_difference
     );
     println!();
+}
+
+// A second-level ledger for the v33 String subtree. No engine hashing counters are touched:
+// each tuple key/filed ID/address is joined to the independently written block-map entry.
+fn owner_row_ledger(reading: &Reading, end: u32) -> BTreeMap<&'static str, usize> {
+    let core = &reading.value["slot_index"];
+    let objects = core["objects"].as_object().expect("model tables");
+    let owner = objects["string"].as_array().expect("v33 String tuple");
+    assert_eq!(owner.len(), 3, "no unclassified tuple field");
+    assert_eq!(owner[0], "string_owner_rows_v1");
+    assert_eq!(owner[1], serde_json::json!([0, end]));
+    let rows = owner[2].as_array().unwrap();
+    assert_eq!(rows.len(), reading.objects);
+    assert!(!rows.is_empty());
+    let mut expected = BTreeMap::new();
+    for (bucket, node) in core["bucket_map"].as_object().unwrap() {
+        let bucket: u32 = bucket.parse().unwrap();
+        for (key, block) in node["block_index"].as_object().unwrap() {
+            let parts = crate::index_log::block_ref_key_parts(key).expect("written block identity");
+            assert_eq!(parts.kind, "string");
+            assert!(expected.insert(parts.object_key.to_owned(), (bucket, block["address"].clone())).is_none());
+        }
+    }
+    assert_eq!(expected.len(), reading.objects);
+    let mut ledger = BTreeMap::new();
+    ledger.insert("objects/punctuation", 1 + objects.len()); // open brace, commas, close
+    ledger.insert("objects/names", objects.keys().map(|name| klen(name) + 1).sum());
+    let mut other = 0;
+    for (name, table) in objects {
+        assert!(crate::engine::storage_bucket_internals::StoredModelKind::from_stored_name(name).is_some(),
+            "unclassified model {name}");
+        if name != "string" {
+            assert!(table.as_object().unwrap().is_empty(), "String-only corpus");
+            other += jlen(table);
+        }
+    }
+    assert!(other > 0, "other model envelopes are explicitly charged");
+    ledger.insert("objects/other-models", other);
+    ledger.insert("owner/version", jlen(&owner[0]));
+    ledger.insert("owner/tuple-punctuation", 4); // open, two commas, close
+    ledger.insert("bounds/punctuation", 3); // open, comma, close
+    ledger.insert("bounds/start", 1);
+    ledger.insert("bounds/end", jlen(&serde_json::json!(end)));
+    ledger.insert("owner/row-list-open", 1);
+    for name in ["owner/filed", "owner/verified", "owner/key", "owner/slot", "owner/row-punctuation"] {
+        ledger.insert(name, 0);
+    }
+    for value in rows {
+        let row = value.as_array().unwrap();
+        assert_eq!(row.len(), 4, "no unclassified owner field");
+        let key = row[2].as_str().unwrap();
+        let (bucket, address) = expected.remove(key).expect("unique real written String key");
+        assert_eq!(row[0], serde_json::json!(bucket));
+        assert_eq!(row[1], true);
+        let slot: crate::engine::object_record::ObjectSlot = serde_json::from_value(row[3].clone()).unwrap();
+        assert_eq!(serde_json::to_value(slot.address()).unwrap(), address,
+            "owner and block address agree for {key}");
+        for (term, field) in ["owner/filed", "owner/verified", "owner/key", "owner/slot"].into_iter().zip(row) {
+            *ledger.get_mut(term).unwrap() += jlen(field);
+        }
+        // Row open + three commas + row close + outer comma (or last outer close).
+        *ledger.get_mut("owner/row-punctuation").unwrap() += 6;
+    }
+    assert!(expected.is_empty(), "every independently written key was represented");
+    assert!(ledger.values().all(|bytes| *bytes > 0));
+    assert_eq!(ledger.values().sum::<usize>(), jlen(&core["objects"]), "owner ledger part-sum-whole");
+    ledger
+}
+
+#[test]
+fn owner_row_ledger_refuses_unclassified_fields_keys_bounds_and_addresses() {
+    let mut reading = reading_on(2, PUBLISHED_WIDTH, KeyShape::Padded, SHIPPED_END_BUCKET);
+    let original = reading.value.clone();
+    owner_row_ledger(&reading, SHIPPED_END_BUCKET);
+    for control in 0..5 {
+        reading.value = original.clone();
+        let owner = &mut reading.value["slot_index"]["objects"]["string"];
+        match control {
+            0 => owner.as_array_mut().unwrap().push(serde_json::Value::Null),
+            1 => owner[2][0][2] = serde_json::json!("not-a-written-object"),
+            2 => owner[1][1] = serde_json::json!(SHIPPED_END_BUCKET - 1),
+            3 => owner[2][0][3] = owner[2][1][3].clone(),
+            4 => owner[0] = serde_json::json!("string_owner_rows_v99"),
+            _ => unreachable!(),
+        }
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            owner_row_ledger(&reading, SHIPPED_END_BUCKET)
+        })).is_err(), "negative control {control} must not fit the ledger");
+    }
 }

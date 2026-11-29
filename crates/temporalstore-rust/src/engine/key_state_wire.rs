@@ -397,6 +397,60 @@ pub(crate) fn encode_blob(blob: &Value) -> Result<Vec<u8>, String> {
     let object = blob
         .as_object()
         .ok_or_else(|| "a key-state blob is not an object".to_string())?;
+    encode_object(object, None)
+}
+
+/// What a record's `key_states` element is, as far as the codec is concerned: something that becomes
+/// one protobuf message and comes back from one. The record is generic over it because the writer
+/// holds a [`KeyState`] (a captured series written straight from its points) and the reader gets the
+/// `Value` the fold already reads.
+pub trait KeyStateBlob: Sized {
+    fn to_blob(&self) -> Result<Vec<u8>, String>;
+    fn from_blob(bytes: &[u8]) -> Result<Self, String>;
+}
+
+impl KeyStateBlob for Value {
+    fn to_blob(&self) -> Result<Vec<u8>, String> {
+        encode_blob(self)
+    }
+
+    fn from_blob(bytes: &[u8]) -> Result<Self, String> {
+        decode_blob_uncounted(bytes)
+    }
+}
+
+impl KeyStateBlob for crate::index_log::KeyState {
+    /// A captured series goes to the message from its points: no map, no node per point. The points
+    /// are put in instant order, which is the order the `Value` form's `BTreeMap` writes them in, so
+    /// the two forms of one blob are the same bytes.
+    fn to_blob(&self) -> Result<Vec<u8>, String> {
+        match self {
+            crate::index_log::KeyState::Json(value) => encode_blob(value),
+            crate::index_log::KeyState::Captured { rest, features } => {
+                let mut points: Vec<ProtoPoint> = features
+                    .iter()
+                    .map(|(at, entry)| ProtoPoint {
+                        at: *at,
+                        address: Some(address_to_proto(entry)),
+                    })
+                    .collect();
+                points.sort_by_key(|point| point.at);
+                encode_object(rest, Some(ProtoSeries { points }))
+            }
+        }
+    }
+
+    fn from_blob(bytes: &[u8]) -> Result<Self, String> {
+        decode_blob_uncounted(bytes).map(crate::index_log::KeyState::Json)
+    }
+}
+
+/// `features_override` is a series the caller already holds as a message; `object` then carries no
+/// `features` of its own.
+fn encode_object(
+    object: &Map<String, Value>,
+    features_override: Option<ProtoSeries>,
+) -> Result<Vec<u8>, String> {
     let key = object
         .get("key")
         .and_then(Value::as_str)
@@ -412,7 +466,10 @@ pub(crate) fn encode_blob(blob: &Value) -> Result<Vec<u8>, String> {
     let get = |name: &str| object.get(name).filter(|value| !value.is_null());
     let mut wire = ProtoKeyState {
         key: key.to_string(),
-        features: series_field("features", get("features"))?,
+        features: match features_override {
+            Some(series) => Some(series),
+            None => series_field("features", get("features"))?,
+        },
         context_events: series_field("context_events", get("context_events"))?,
         context_indexes: series_field("context_indexes", get("context_indexes"))?,
         context_audits: series_field("context_audits", get("context_audits"))?,
@@ -615,9 +672,12 @@ fn decode_blob_uncounted(bytes: &[u8]) -> Result<Value, String> {
 /// this change holds a MAP in each slot; the visitor below has no map arm, so such a record is
 /// refused with the type it found rather than being read.
 pub(crate) mod blobs {
+    use std::marker::PhantomData;
+
     use serde::de::{self, Deserializer, SeqAccess, Visitor};
     use serde::ser::{Error as _, SerializeSeq, Serializer};
-    use serde_json::Value;
+
+    use super::KeyStateBlob;
 
     struct Encoded<'a>(&'a [u8]);
 
@@ -627,72 +687,77 @@ pub(crate) mod blobs {
         }
     }
 
-    struct Blob(Value);
+    struct Blob<K>(K);
 
-    struct BlobVisitor;
+    struct BlobVisitor<K>(PhantomData<K>);
 
-    impl<'de> Visitor<'de> for BlobVisitor {
-        type Value = Blob;
+    impl<'de, K: KeyStateBlob> Visitor<'de> for BlobVisitor<K> {
+        type Value = Blob<K>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
             formatter.write_str("a protobuf key-state message in a binary field")
         }
 
-        fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Blob, E> {
-            super::decode_blob_uncounted(bytes).map(Blob).map_err(E::custom)
+        fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Blob<K>, E> {
+            K::from_blob(bytes).map(Blob).map_err(E::custom)
         }
 
-        fn visit_byte_buf<E: de::Error>(self, bytes: Vec<u8>) -> Result<Blob, E> {
+        fn visit_byte_buf<E: de::Error>(self, bytes: Vec<u8>) -> Result<Blob<K>, E> {
             self.visit_bytes(&bytes)
         }
 
         /// A format with no byte type (JSON) spells bytes as a list of numbers. That is still a
         /// message in a binary field, and it is the only sequence accepted: a MAP, which is what a
         /// record written before this change holds, has no arm here and is refused.
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Blob, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Blob<K>, A::Error> {
             let mut bytes = Vec::new();
             while let Some(byte) = seq.next_element::<u8>()? {
                 bytes.push(byte);
             }
-            super::decode_blob_uncounted(&bytes).map(Blob).map_err(de::Error::custom)
+            K::from_blob(&bytes).map(Blob).map_err(de::Error::custom)
         }
     }
 
-    impl<'de> serde::Deserialize<'de> for Blob {
+    impl<'de, K: KeyStateBlob> serde::Deserialize<'de> for Blob<K> {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            deserializer.deserialize_bytes(BlobVisitor)
+            deserializer.deserialize_bytes(BlobVisitor(PhantomData))
         }
     }
 
-    struct BlobsVisitor;
+    struct BlobsVisitor<K>(PhantomData<K>);
 
-    impl<'de> Visitor<'de> for BlobsVisitor {
-        type Value = Vec<Value>;
+    impl<'de, K: KeyStateBlob> Visitor<'de> for BlobsVisitor<K> {
+        type Value = Vec<K>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
             formatter.write_str("a list of protobuf key-state messages")
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Value>, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<K>, A::Error> {
             let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 16));
-            while let Some(Blob(value)) = seq.next_element::<Blob>()? {
+            while let Some(Blob(value)) = seq.next_element::<Blob<K>>()? {
                 out.push(value);
             }
             Ok(out)
         }
     }
 
-    pub fn serialize<S: Serializer>(blobs: &[Value], serializer: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<K: KeyStateBlob, S: Serializer>(
+        blobs: &[K],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(blobs.len()))?;
         for blob in blobs {
-            let bytes = super::encode_blob(blob).map_err(S::Error::custom)?;
+            let bytes = blob.to_blob().map_err(S::Error::custom)?;
             seq.serialize_element(&Encoded(&bytes))?;
         }
         seq.end()
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Value>, D::Error> {
-        let result = deserializer.deserialize_seq(BlobsVisitor);
+    pub fn deserialize<'de, K: KeyStateBlob, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<K>, D::Error> {
+        let result = deserializer.deserialize_seq(BlobsVisitor(PhantomData));
         if result.is_err() {
             // COUNTED ONCE PER REFUSED ROW, so a record refused for its blobs is told apart from one
             // that was torn or never written: the shape a record written before this change has (a

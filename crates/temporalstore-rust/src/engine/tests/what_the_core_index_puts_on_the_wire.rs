@@ -179,6 +179,8 @@ fn every_field_of_the_core_index_declares_whether_it_reaches_the_wire() {
         object_element_name_block_refs,
         // SKIPPED, `#[serde(skip)]`. Which buckets have had their resident blocks released.
         released_buckets,
+        // SKIPPED, not serialized. Derived from the objects' refs and rebuilt when a shard is installed.
+        bucket_owners: _,
     } = &index;
 
     // The populated-ness of all eleven is asserted, so a future edit that empties the fixture
@@ -769,7 +771,7 @@ fn the_identity_beside_a_deleted_block_is_its_tombstone_row_and_it_composes_the_
         "a deleted block must not reach the lookup, or the tombstone row is not the only source"
     );
     assert_eq!(
-        live_handle, refs[0].block_ref_key,
+        live_handle, refs.iter().next().unwrap().block_ref_key,
         "the one ref must be the LIVE block's"
     );
 
@@ -846,22 +848,16 @@ fn the_legacy_spelling_of_the_one_wire_field_still_loads_and_an_unknown_one_does
     let buckets = fields
         .remove("bucket_map")
         .expect("the renamed wire field is written under its current spelling");
-    // `objects` IS ON THE WIRE AND HAS NEVER HAD A SECOND SPELLING, so it is taken out of the set
-    // rather than re-spelled below. It arrived at `SHARD_INDEX_FORMAT_VERSION` 30, moving in from
-    // `ShardState`'s top level under the same name it had there -- and this arm is about the
-    // RENAME of `bucket_map`, which is the only field that has ever had a legacy key. Removing it
-    // here keeps the assertion below meaningful: a THIRD field arriving still fails.
-    fields
-        .remove("objects")
-        .expect("the second wire field is written under its only spelling");
-    assert!(
-        fields.is_empty(),
-        "nothing else is on the wire, so nothing else needs re-spelling here: {:?}",
-        fields.keys().collect::<Vec<_>>()
+    // Only bucket_map is renamed. Keep every other durable field in both inputs and pin
+    // their complete set so a newly added field still requires an explicit test decision.
+    let unchanged = ["hashes", "lists", "objects", "sets", "zsets"];
+    assert_eq!(
+        fields.keys().map(String::as_str).collect::<std::collections::BTreeSet<_>>(),
+        unchanged.into_iter().collect::<std::collections::BTreeSet<_>>()
     );
 
     // THE LEGACY SPELLING. An index written before the field was renamed is keyed `slots`.
-    let mut legacy = serde_json::Map::new();
+    let mut legacy = fields.clone();
     legacy.insert("slots".to_string(), buckets.clone());
     let from_legacy: CoreIndex = serde_json::from_value(serde_json::Value::Object(legacy))
         .expect("an index keyed with the legacy spelling must still decode");
@@ -873,13 +869,56 @@ fn the_legacy_spelling_of_the_one_wire_field_still_loads_and_an_unknown_one_does
 
     // THE CONTROL. A spelling the decoder knows nothing about must be IGNORED -- which is what
     // makes the assertion above a statement about the alias rather than about `default`.
-    let mut unknown = serde_json::Map::new();
+    let mut unknown = fields;
     unknown.insert("slotz".to_string(), buckets);
     let from_unknown: CoreIndex = serde_json::from_value(serde_json::Value::Object(unknown))
         .expect("an unrecognised key is ignored, which is what lets a newer index load into an older engine");
+    for restored in [&from_legacy, &from_unknown] {
+        let written = serde_json::to_value(restored).expect("the decoded core index serializes");
+        for field in ["hashes", "lists", "sets", "zsets"] {
+            assert_eq!(written.get(field), encoded.get(field), "durable field {field}");
+        }
+        // A legacy flat String map is intentionally upgraded to a v33 owner tuple. Compare
+        // every original typed key and complete slot, not two normalizations of the same input.
+        assert_eq!(restored.objects.len(), index.objects.len());
+        for (kind, original) in &index.objects {
+            let actual = restored.objects.get(kind).expect("all model tables survive");
+            assert_eq!(actual.len(), original.len());
+            for (key, slot) in original.iter() {
+                assert_eq!(serde_json::to_value(actual.get(key).unwrap()).unwrap(),
+                    serde_json::to_value(slot).unwrap(), "durable object {kind:?}/{key}");
+            }
+        }
+        let owner = written["objects"]["string"].as_array().unwrap();
+        assert_eq!(owner.len(), 3);
+        assert_eq!(owner[0], "string_owner_rows_v1");
+        assert_eq!(owner[1], serde_json::json!([0, u32::MAX]));
+        let rows = owner[2].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].as_array().unwrap().len(), 4);
+        assert_eq!(rows[0][1], false, "legacy rows without filing evidence stay unverified");
+        assert_eq!(rows[0][2], "an-object");
+    }
     assert!(
         from_unknown.bucket_map.is_empty(),
         "an unrecognised spelling must leave the map at its default; if this were populated the \
          test above would pass whatever the alias did"
     );
+}
+
+#[test]
+fn unknown_bucket_field_defaults_independently_and_unknown_string_version_is_refused() {
+    let index = an_index_with_every_field_populated();
+    let mut value = serde_json::to_value(&index).unwrap();
+    let fields = value.as_object_mut().unwrap();
+    let buckets = fields.remove("bucket_map").unwrap();
+    fields.insert("slotz".to_owned(), buckets);
+    let unknown: CoreIndex = serde_json::from_value(value).unwrap();
+    // This assertion is reached without any raw-map versus owner-tuple comparison first.
+    assert!(unknown.bucket_map.is_empty());
+    assert_eq!(unknown.objects.len(), index.objects.len());
+    let mut current = serde_json::to_value(&unknown).unwrap();
+    current["objects"]["string"][0] = serde_json::json!("string_owner_rows_v99");
+    assert!(serde_json::from_value::<CoreIndex>(current).is_err(),
+        "ignoring an unknown top-level slot name must not accept unknown String wire versions");
 }
