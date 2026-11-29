@@ -2904,34 +2904,59 @@ impl TemporalEngine {
                 return 0;
             }
         }
-        if max_blocks == 0 {
-            return self.materialize_oldest_resident_blocks(shard_id, 0);
-        }
-        // EVERY VALUE BELOW THE NEWEST DUMP LEAVES THE LOG, not only the oldest `max_blocks`.
-        //
-        // A count alone cannot keep up with the writes. A value written once and never again keeps
-        // its registration, and the lowest registration is the log's retention floor, so a pass that
-        // moves a fixed number per round falls behind any write rate above that number and the floor
-        // never leaves the first segment. Measured on a 100k-key run: 200 moved per dump, seven
-        // dumps, 1,400 moved against ~100k live values, and the oldest log segment from the run's
-        // first minute still on disk 75 minutes later, with 455 MB of log behind it.
-        //
-        // The newest dump already describes everything below its log position, so a value
-        // registered there is one the log holds only because nothing copied it out. Copying all of
-        // them lets the floor follow the dumps. The count is kept as a minimum, so a shard that has
-        // never dumped still makes the progress it made before.
-        let below = self.storage_dump_wal_sequence(shard_id).unwrap_or(0);
-        let ordered = super::block_in_wal::oldest_registered_objects(&self.block_store, shard_id);
-        let covered = ordered.partition_point(|(sequence, _)| *sequence < below);
-        let moving = covered.max(max_blocks.min(ordered.len()));
-        if moving == 0 {
+        let keep = if max_blocks == 0 { 0 } else { resident.saturating_sub(max_blocks) };
+        self.materialize_oldest_resident_blocks(shard_id, keep)
+    }
+
+    /// Moves every log-resident string value of the given routing buckets into a block, so that a
+    /// dump of exactly those buckets captures block addresses for them. Returns how many moved.
+    ///
+    /// THIS IS HOW A DUMPED VALUE LEAVES THE LOG. A value kept only in its log record holds a
+    /// registration, and the lowest registration is the log's retention floor. The periodic pass
+    /// moves a fixed count of the oldest, so a shard with more never-rewritten keys than that never
+    /// moved its floor off the first segment: measured on a 100k-key server, seven dumps moved
+    /// 1,400 values against ~100k live ones, and the run's first segment was still on disk 75
+    /// minutes later with 455 MB of log behind it.
+    ///
+    /// Called by the dump for the buckets it is about to capture, BEFORE the capture, and for no
+    /// other buckets. A moved value re-dirties its bucket, and a bucket re-dirtied by a move but
+    /// not dumped in the same round is the window a larger move outside the dump lost keys in on
+    /// reopen; moving only what this dump captures leaves no such bucket. The dump then syncs the
+    /// block store before it publishes, so the image names a durable block address.
+    pub(super) fn materialize_resident_blocks_in_buckets(
+        &self,
+        shard_id: ShardId,
+        buckets: &std::collections::BTreeSet<u32>,
+    ) -> usize {
+        if self.wal_resident_block_count(shard_id) == 0 {
             return 0;
         }
-        let retiring: std::collections::HashSet<u64> = ordered[..moving]
-            .iter()
-            .map(|(_, (object_id, _))| *object_id)
-            .collect();
-        self.materialize_resident_blocks_where(shard_id, |object_id| retiring.contains(&object_id))
+        let Some(handle) = self.shards.handle(shard_id) else {
+            return 0;
+        };
+        let wanted: std::collections::HashSet<u64> = handle
+            .with_read(|state| {
+                let shard = state?;
+                let (start, end) = shard.routing_range();
+                Some(
+                    shard
+                        .strings()
+                        .filter(|(_, slot)| {
+                            crate::wal_record::is_wal_resident(slot.address().block_slab_id())
+                        })
+                        .filter(|(key, _)| {
+                            buckets.is_empty()
+                                || buckets.contains(&super::hashing::block_routing_bucket(key, start, end))
+                        })
+                        .map(|(key, _)| super::stable_block_object_id(shard_id, "string", key))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        if wanted.is_empty() {
+            return 0;
+        }
+        self.materialize_resident_blocks_where(shard_id, |object_id| wanted.contains(&object_id))
     }
 
     pub fn materialize_synthetic_blocks(&self, shard_id: ShardId) -> usize {

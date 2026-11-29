@@ -5,20 +5,25 @@
 //!
 //! With the value kept only in its log record, a key written once and never again holds a
 //! registration in the oldest segment, and the lowest registration is the log's retention floor.
-//! The loop used to copy a fixed count of those values out per dumping round (the bucket cap,
+//! The loop copied only a fixed count of those values out per dumping round (the bucket cap,
 //! 200 by default), so a shard with more untouched keys than that never moved its floor off the
 //! first segment: measured on a 100k-key server, 455 MB of log behind a segment from the run's first
 //! minute, 75 minutes later.
 //!
-//! Here most keys are written once and a small set is rewritten every round, so the dumps advance
-//! while the untouched values sit in the first segment. After the rounds, that segment must be gone,
+//! A dump now moves the log-resident values of exactly the buckets it captures, before capturing
+//! them. Here most keys are written once and a small set is rewritten every round, so the dumps
+//! advance while the untouched values sit in the first segment. After the rounds, that segment must be gone,
 //! the retention floor must be past it, and every key must read back before and after a restart.
 #![allow(clippy::all)]
 use super::*;
 
 const KEYS: usize = 600;
-const CHURN: usize = 60;
-const ROUNDS: usize = 8;
+// A narrow routing range, so each bucket holds ~9 keys: a dump that moves its buckets' values moves
+// many more values per round than the periodic pass's fixed count, which is what this test separates.
+const LAST_BUCKET: u32 = 63;
+const CAP: usize = 8;
+const CHURN: usize = 3;
+const ROUNDS: usize = 20;
 // Small enough that the fill alone seals several segments.
 const SEGMENT_BYTES: u64 = 8 * 1024;
 
@@ -42,7 +47,7 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         table_name: "seg-once".to_string(),
         shard_uri: "local://seg-once/1".to_string(),
         start_routing_bucket: 0,
-        end_routing_bucket: 1023,
+        end_routing_bucket: LAST_BUCKET,
         readonly: false,
         load_version: 1,
         local_node_id: Some(1),
@@ -101,10 +106,11 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
             assert!(response.status.ok, "write {item}: {:?}", response.status);
         }
     };
-    // The shipped bucket cap scaled to the fixture: far fewer than the untouched keys.
+    // The bucket cap scaled to the fixture: the periodic pass moves this many values a round, the
+    // dump this many buckets.
     let options = StorageManagerOptions {
-        min_undumped_wal_bytes: 4_000,
-        max_dump_buckets_per_round: 20,
+        min_undumped_wal_bytes: 1,
+        max_dump_buckets_per_round: CAP,
         ..StorageManagerOptions::default()
     };
     write(0, KEYS, 0);
@@ -130,9 +136,9 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
             sealed_segments(dir.path()).len(),
         );
     }
-    // NON-VACUITY: the untouched keys are most of the shard, so a fixed per-round count cannot have
-    // moved them all.
-    assert!(KEYS - CHURN > ROUNDS * options.max_dump_buckets_per_round);
+    // NON-VACUITY: the untouched keys outnumber what the periodic pass's fixed count moves in these
+    // rounds, so only the dump moving its buckets' values can have cleared the first segment.
+    assert!(KEYS - CHURN > ROUNDS * CAP);
     let after = sealed_segments(dir.path());
     assert!(
         !after.contains(&oldest),
