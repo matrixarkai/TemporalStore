@@ -56,8 +56,8 @@ fn large_set_reference_tree_survives_index_flush_and_wal_restart() {
                     },
                 );
             }
-            let shards = engine.shards.read().unwrap();
-            let index = &shards[&1].bucket_index;
+            engine.shards.with_state(1, |state| {
+            let index = &state.expect("shard 1").bucket_index;
             assert!(matches!(
                 index.object_block_refs("set", "order"),
                 Some(BlockRefs::Large(_))
@@ -68,7 +68,7 @@ fn large_set_reference_tree_survives_index_flush_and_wal_restart() {
                 loaded.object_block_refs("set", "order"),
                 index.object_block_refs("set", "order")
             );
-            drop(shards);
+            });
             if flush {
                 engine.flush_shard_index(1);
             }
