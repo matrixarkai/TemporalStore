@@ -476,7 +476,11 @@ pub struct TemporalEngine {
     /// reached the local log and no other, so a successor replaying the shared log never saw
     /// them and the key came back -- the same failure the tombstone was introduced to fix, one
     /// level up from where it was fixed.
-    maintenance_mirror: Arc<RwLock<Option<Arc<dyn crate::data_node::SharedWalSink>>>>,
+    ///
+    /// Installed once, at startup, and read without a lock: the expiry sweep and the delete-drop
+    /// eviction read it from inside the shard-table WRITE guard, where a second lock is a second
+    /// thing to wait on while holding the one lock that excludes everyone.
+    maintenance_mirror: Arc<std::sync::OnceLock<Arc<dyn crate::data_node::SharedWalSink>>>,
 }
 
 
@@ -635,11 +639,14 @@ impl TemporalEngine {
     /// to the same place request-path writes go.
     ///
     /// Opt-in. With nothing attached the engine behaves exactly as it did.
+    ///
+    /// Installed ONCE. A second install panics rather than replacing a live mirror: a swap would
+    /// send part of the maintenance deletions to one place and the rest to another.
     pub fn set_maintenance_wal_mirror(&self, sink: Arc<dyn crate::data_node::SharedWalSink>) {
-        *self
-            .maintenance_mirror
-            .write()
-            .expect("maintenance mirror lock poisoned") = Some(sink);
+        assert!(
+            self.maintenance_mirror.set(sink).is_ok(),
+            "the maintenance WAL mirror is installed once; a second install is refused"
+        );
     }
 
     /// Hand a maintenance-generated command to the mirror, if one is attached.
@@ -654,23 +661,18 @@ impl TemporalEngine {
 
     /// Look the mirror sink up ONCE, for a caller that is about to mirror a run of commands.
     ///
-    /// The per-key form above takes the mirror lock and bumps an `Arc` refcount for every
+    /// The per-key form above looks the mirror up and bumps an `Arc` refcount for every
     /// command, and the two callers that mirror a run of them -- the expiry sweep and the
     /// delete-drop eviction -- do it from inside the shard-table WRITE guard, so a round
     /// removing N keys took N+1 locks while holding the one lock that excludes everyone.
     ///
-    /// Hoisting is not merely cheaper, it is more correct for a run: a sink swapped by
-    /// `set_maintenance_wal_mirror` halfway through a loop would send some of one round's
-    /// tombstones to the old sink and the rest to the new one, and neither would have the whole
-    /// deletion. One lookup gives the whole run one destination.
+    /// The mirror is installed once and never swapped, so one lookup gives the whole run one
+    /// destination.
     pub(crate) fn maintenance_mirror_sink(
         &self,
     ) -> Option<Arc<dyn crate::data_node::SharedWalSink>> {
         shard_write_guard::note_mirror_sink_lookup();
-        self.maintenance_mirror
-            .read()
-            .expect("maintenance mirror lock poisoned")
-            .clone()
+        self.maintenance_mirror.get().cloned()
     }
 
     /// Set a shard's read and write rate limits, on a running engine.
@@ -4735,7 +4737,7 @@ pub mod shard_write_guard {
         MIRROR_SINK_LOOKUPS.with(|count| count.set(count.get().saturating_add(1)));
     }
 
-    /// Maintenance-mirror lock acquisitions on this thread since the last reset.
+    /// Maintenance-mirror lookups on this thread since the last reset.
     pub fn maintenance_mirror_sink_lookups() -> u64 {
         MIRROR_SINK_LOOKUPS.with(|count| count.get())
     }
