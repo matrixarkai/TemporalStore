@@ -29,7 +29,11 @@ fn both_rebuilds_keep_a_known_clean_page_beside_a_dirty_page_of_the_same_owner()
         let state = state.unwrap();
         let (start, end) = state.routing_range();
         let route = block_routing_bucket("mixed", start, end);
-        let refs = state.bucket_index.block_refs_for("hash", "mixed", None).unwrap().to_vec();
+        let refs = state.bucket_index.block_refs_for("hash", "mixed", None)
+        .unwrap()
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
         assert_eq!(refs.len(), 2, "two actual current physical pages are required");
         // Mixed indexed page flags are the control input, not an invented
         // publication receipt or a synthetic log claim.

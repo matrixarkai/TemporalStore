@@ -5086,7 +5086,7 @@ fn prepare_delta_record(
     key_states: Vec<KeyState>,
     applied_wal_sequence: Option<u64>,
     meta: Option<MetaItem>,
-    upsert: bool,
+    upsert: IndexDeltaApplyMode,
 ) -> IndexDeltaRecord<KeyState> {
     // Do not write what the item already says. Each item carries `object_id` and
     // `routing_bucket`, and the address it points at repeats both -- 18 bytes of a 142-byte
@@ -5183,7 +5183,7 @@ struct QueuedDelta {
     key_states: Vec<KeyState>,
     applied_wal_sequence: Option<u64>,
     meta: Option<MetaItem>,
-    upsert: bool,
+    upsert: IndexDeltaApplyMode,
 }
 
 impl std::fmt::Debug for QueuedDelta {
@@ -5373,7 +5373,7 @@ impl LocalIndexLogStore {
         key_states: Vec<KeyState>,
         applied_wal_sequence: Option<u64>,
         meta: Option<MetaItem>,
-        upsert: bool,
+        upsert: IndexDeltaApplyMode,
         prepare_expiry: bool,
     ) -> Result<u64, IndexLogError> {
         if !inner.queued_pending.try_add() {

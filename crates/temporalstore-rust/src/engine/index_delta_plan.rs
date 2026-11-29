@@ -310,11 +310,11 @@ mod tests {
                     crate::index_log::probe::applied().contains(&(1, mixed_sequence)),
                     "the checked index load must actually apply the mixed delta"
                 );
-                let catalog = folded.hashes().get("catalog").unwrap();
+                let catalog = folded.bucket_index.hashes.get("catalog").unwrap();
                 assert_eq!(catalog.len(), existing + 1);
                 assert!(catalog.contains_key("new"));
                 assert!(catalog.contains_key("old-0"));
-                let members = folded.sets().get("order").unwrap();
+                let members = folded.bucket_index.sets.get("order").unwrap();
                 assert_eq!(members.len(), 2);
                 assert!(members.contains_key(b"keep".as_slice()));
                 assert!(members.contains_key(b"new".as_slice()));
@@ -565,7 +565,7 @@ mod tests {
             assert!(crate::index_log::probe::applied().contains(&(1, sequence)));
             assert!(!folded.expires_at_ms().contains_key("deadline"));
             assert!(folded.expires_at_ms().contains_key("armed"));
-            let armed = folded.hashes().get("armed").unwrap();
+            let armed = folded.bucket_index.hashes.get("armed").unwrap();
             assert!(armed.contains_key("old"));
             assert!(armed.contains_key("new"));
             assert!(folded

@@ -11952,20 +11952,20 @@ impl ShardState {
     /// than merging into it.
     pub(super) fn set_all_control_state_blocks(
         &mut self,
-        blocks: HashMap<ModelKey, super::object_record::ObjectSlot>,
+        blocks: ObjectTable,
     ) {
         // MERGED INTO THE TABLE, NOT ASSIGNED OVER IT: the row carries this key's block refs, and a
         // fresh table of address-only rows left every control-state block named by nothing after a
         // reload. The incoming map stays the authority on WHICH keys exist (an absent key is
         // dropped); for a key it carries, only the address is written onto the row already there.
-        let mut incoming = blocks;
+        let incoming = blocks;
         let table = self
             .bucket_index
             .objects
             .entry(super::storage_bucket_internals::StoredModelKind::ControlState)
             .or_default();
         table.retain(|key, _| incoming.contains_key(key));
-        for (key, fresh) in incoming.drain() {
+        for (key, fresh) in incoming {
             match table.get_mut(&key) {
                 Some(row) => row.set_address(&fresh.address()),
                 None => {
@@ -12144,14 +12144,14 @@ impl ShardState {
         let mut moved = false;
         // The event pair moves together or not at all: they are keyed by one handle by
         // construction, so moving one and not the other restores the second allocation.
-        moved |= adopt_key_in(self.context_events_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_events_mut(), object_key, &canonical);
         moved |= adopt_key_in(&mut self.context_event_timeline, object_key, &canonical);
-        moved |= adopt_key_in(self.context_indexes_mut(), object_key, &canonical);
-        moved |= adopt_key_in(self.context_audits_mut(), object_key, &canonical);
-        moved |= adopt_key_in(self.context_children_mut(), object_key, &canonical);
-        moved |= adopt_key_in(self.context_summaries_mut(), object_key, &canonical);
-        moved |= adopt_key_in(self.context_compressions_mut(), object_key, &canonical);
-        moved |= adopt_key_in(self.context_entities_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_indexes_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_audits_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_children_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_summaries_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_compressions_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_entities_mut(), object_key, &canonical);
         // `context_nodes` was ALREADY `ModelKey`-keyed before this change and was still
         // missing from this list, which is the failure the note above describes: a map that
         // CAN share and is not listed here keeps its own equal copy and nothing fails.
@@ -12194,7 +12194,7 @@ impl ShardState {
         // THREE allocations before these two joined -- each was holding its own copy.
         moved |= adopt_key_in(&mut self.seen, object_key, &canonical);
         moved |= adopt_key_in(&mut self.buckets, object_key, &canonical);
-        moved |= adopt_key_in(self.features_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.features_mut(), object_key, &canonical);
         moved |= adopt_key_in(&mut self.control_state_selection, object_key, &canonical);
         // `control_state_changes` TOO. Seven holders of one raw key text reported TWO
         // allocations before this line, at 8 of 8 keys, with this map owning the second --
