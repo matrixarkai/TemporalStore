@@ -84,6 +84,61 @@ fn catalog_publication_retires_only_durable_fallbacks() {
     check(&open(dir.path(), "restart-cache", false), false);
 }
 
+/// A DUMP RETIRES ITS FALLBACK REGISTRATIONS IN CAPPED WRITE HOLDS, AND STILL RETIRES ALL OF THEM.
+/// With the cap at 3, the 8 seeded fallbacks take three holds of at most 3 each, and afterwards
+/// none is left and every value still reads, before and after a restart. Planted fault: applying
+/// the whole list under one hold (the cap ignored) gives one hold of 8 and turns this red.
+#[test]
+fn a_dump_retires_its_fallbacks_in_capped_write_holds() {
+    let _placement = crate::engine::value_once_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), "cache", false);
+    seed(&engine);
+    let cap = crate::engine::bucket_dump_manifest_methods::retirements_per_hold_in_test(3, None);
+    engine.dump_and_reclaim_index_logs_with_min_reclaimable(1, 0).unwrap();
+    let tally = crate::engine::bucket_dump_manifest_methods::retirement_tally_in_test();
+    drop(cap);
+    assert_eq!((tally.holds, tally.offered, tally.largest, tally.left), (3, 8, 3, 0),
+        "(write holds, retirements, largest chunk, left behind)");
+    assert_eq!(engine.registration_count_for_test(1), 0);
+    assert!(engine.shards.with_state(1, |state| state.unwrap().wal_resident_blocks.is_empty()));
+    check(&engine, false);
+    drop(engine);
+    check(&open(dir.path(), "restart-cache", false), false);
+}
+
+/// A WRITE BETWEEN TWO RETIREMENT CHUNKS STOPS THE REST, AND THE NEXT DUMP FINISHES THEM. With one
+/// retirement per hold and a write landing after the third, exactly three fallbacks are retired,
+/// the other five stay registered (plus the new write's own), every value reads, and a second dump
+/// retires everything; values read after a restart. Planted fault: dropping the per-chunk re-check
+/// of the log anchor lets chunks after the write land, so `left` is 0 and this turns red.
+#[test]
+fn a_write_between_retirement_chunks_leaves_the_rest_for_the_next_dump() {
+    let _placement = crate::engine::value_once_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), "cache", false);
+    seed(&engine);
+    let writer = engine.clone();
+    let cap = crate::engine::bucket_dump_manifest_methods::retirements_per_hold_in_test(
+        1,
+        Some((3, Box::new(move || put(&writer, "late", "late-value")))),
+    );
+    engine.dump_and_reclaim_index_logs_with_min_reclaimable(1, 0).unwrap();
+    let tally = crate::engine::bucket_dump_manifest_methods::retirement_tally_in_test();
+    drop(cap);
+    assert_eq!((tally.holds, tally.offered, tally.left), (3, 3, 5),
+        "(write holds, retirements offered, left behind)");
+    assert_eq!(engine.registration_count_for_test(1), 6, "5 left behind + the late write");
+    check(&engine, false);
+    check_extra(&engine, "late", b"late-value");
+    engine.dump_and_reclaim_index_logs_with_min_reclaimable(1, 0).unwrap();
+    assert_eq!(engine.registration_count_for_test(1), 0);
+    drop(engine);
+    let reopened = open(dir.path(), "restart-cache", false);
+    check(&reopened, false);
+    check_extra(&reopened, "late", b"late-value");
+}
+
 #[test]
 fn failed_catalog_publication_keeps_fallback_registrations() {
     let _placement = crate::engine::value_once_in_test(false);
