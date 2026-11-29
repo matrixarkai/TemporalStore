@@ -190,3 +190,103 @@ fn a_maintenance_plan_reads_neither_log_tail_back() {
     assert_eq!(index_scans(), index_after + 1, "a direct index-log `stats` was not counted");
     assert_eq!(wal_scans(&engine), wal_after + 1, "a direct WAL `stats` was not counted");
 }
+
+/// THE PRESSURE REPORT DOES NOT WRITE THE INDEX LOG'S QUEUE. With batched index-log writes on, the
+/// writers' delta records are numbered and queued; the pressure report used to read the index log
+/// through its flushed accessors, which encode and write every queued record under the stream lock
+/// before answering, so a gauge read did the writers' batch I/O and held them out while it did.
+/// The report must leave the queue exactly as it found it and still name the last numbered
+/// sequence. The control: a flushed read (`log_len_bytes`) empties the queue, so the counter sees a
+/// flush when one happens. Planted fault: the report reading `log_len_bytes` again empties the
+/// queue and turns this red.
+#[test]
+fn the_pressure_report_does_not_write_the_index_logs_queue() {
+    let _batched = crate::index_log::group_write_in_test(true);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_on(dir.path());
+    for index in 0..40 {
+        set(&engine, &format!("q-{index:03}"), &[b'v'; 64]);
+    }
+    let queued = engine.index_log_store.queued_records_for_test(1);
+    assert!(queued > 0, "control: the fixture queued no index-log record, so nothing is tested");
+    let numbered = engine.index_log_store.last_sequence_unflushed(1);
+
+    let pressure = engine.storage_log_pressure_report(1);
+    assert_eq!(
+        engine.index_log_store.queued_records_for_test(1),
+        queued,
+        "the pressure report wrote the index log's queue"
+    );
+    assert_eq!(pressure.index_log_last_sequence, numbered, "the report must name the last numbered sequence");
+
+    // THE CONTROL: a flushed read writes the queue, so the count above can see a flush.
+    let _ = engine.index_log_store.log_len_bytes(1);
+    assert_eq!(engine.index_log_store.queued_records_for_test(1), 0, "a flushed read left the queue");
+}
+
+/// Writer latency while a thread reads the pressure report in a loop. Prints, asserts nothing.
+/// `TS_INDEX_LOG_GROUP_WRITE=1 ... -- --ignored --nocapture --test-threads=1`, release; set
+/// `PRESSURE_FLUSHED=1` to read the index log through the flushed accessors instead (the old
+/// report), for the before figure.
+#[test]
+#[ignore]
+fn writer_latency_while_the_pressure_report_runs() {
+    let writers = 4usize;
+    let per_writer = std::env::var("PRESSURE_SETS").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000usize);
+    let flushed = std::env::var("PRESSURE_FLUSHED").is_ok();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_on(dir.path());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reporter = {
+        let engine = Arc::clone(&engine);
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut calls = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let started = std::time::Instant::now();
+                if flushed {
+                    let _ = engine.wal_store.stats_without_rescan(1);
+                    let _ = engine.index_log_store.stats_without_rescan(1);
+                    let _ = engine.index_log_store.log_len_bytes(1);
+                } else {
+                    let _ = engine.storage_log_pressure_report(1);
+                }
+                calls.push(started.elapsed().as_micros() as u64);
+            }
+            calls
+        })
+    };
+    let handles: Vec<_> = (0..writers)
+        .map(|writer| {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let mut waits = Vec::with_capacity(per_writer);
+                for index in 0..per_writer {
+                    let started = std::time::Instant::now();
+                    set(&engine, &format!("w{writer}-{index:06}"), &[b'v'; 64]);
+                    waits.push(started.elapsed().as_micros() as u64);
+                }
+                waits
+            })
+        })
+        .collect();
+    let mut waits: Vec<u64> = handles.into_iter().flat_map(|handle| handle.join().unwrap()).collect();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut calls = reporter.join().unwrap();
+    let pct = |values: &mut Vec<u64>, p: usize| -> u64 {
+        values.sort_unstable();
+        values.get((values.len().saturating_sub(1)) * p / 100).copied().unwrap_or(0)
+    };
+    println!(
+        "PRESSURE_WAIT mode={} writers={writers} sets={} set_us p50={} p99={} max={} report_calls={} report_us p50={} p99={} max={}",
+        if flushed { "flushed" } else { "unflushed" },
+        waits.len(),
+        pct(&mut waits, 50),
+        pct(&mut waits, 99),
+        waits.last().copied().unwrap_or(0),
+        calls.len(),
+        pct(&mut calls, 50),
+        pct(&mut calls, 99),
+        calls.last().copied().unwrap_or(0),
+    );
+}
