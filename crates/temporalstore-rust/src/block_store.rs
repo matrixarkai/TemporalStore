@@ -2339,6 +2339,11 @@ impl BlockStore {
                 Ok((writers, highest)) => (writers, highest, None),
                 Err(error) => (BTreeMap::new(), 0, Some(error.to_string())),
             };
+        // Reads are fenced only when physical identity could not be recovered: without it a
+        // file under a slab's name cannot be trusted to be that slab. A writer cursor or restore
+        // watermark that fails recovery fences writes alone, and every readable byte stays
+        // readable.
+        let mut identity_error = recovery_error.clone();
         if recovery_error.is_some() { owned_recovery_error = recovery_error.take(); }
         let restore_watermark = match slab_restore_bindings::read_restore_watermark(&root) {
             Ok(highest) => highest,
@@ -2449,6 +2454,7 @@ impl BlockStore {
         let slab_operations = match slab_operations::Operations::recover(&root, &namespace) {
             Ok(operations) => operations,
             Err(error) => {
+                identity_error.get_or_insert_with(|| error.to_string());
                 owned_recovery_error.get_or_insert_with(|| error.to_string());
                 slab_operations::Operations::default()
             }
@@ -2461,7 +2467,7 @@ impl BlockStore {
         let identity = BlockStoreIdentity::new();
         let read_view = Arc::new(ReadView {
             root: root.clone(),
-            recovery_error: owned_recovery_error.clone(),
+            recovery_error: identity_error,
             sources: std::sync::RwLock::new(SharedSlabSources::default()),
             counters: slab_backend::ReadCounters::default(),
         });
