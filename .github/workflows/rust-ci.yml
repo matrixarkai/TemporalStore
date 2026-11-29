@@ -3443,6 +3443,40 @@ jobs:
       # service binary can sit on main unnoticed. Run the proxy bin's suite as a
       # hard gate. Deliberately NOT --bins: some bin test harnesses run servers
       # that never exit, which would hang the job.
+      - name: Blob inventory and staged replacement checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/blob-inventory-checks
+          passed_tests=0
+          for t in \
+            lmcache_blob_inventory::tests::lmcache_inventory_pages_sorted_ids_and_ignores_staging_files \
+            tests::blob_control_limits_reject_oversized_headers \
+            tests::shared_blob_buffer_does_not_publish_a_short_replacement \
+            tests::shared_blob_buffer_publishes_exact_nonempty_and_empty_values
+          do
+            log="/tmp/blob-inventory-checks/test-$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --bin server "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 4 ]
+
+      - name: Retain blob inventory execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blob-inventory-checks
+          path: /tmp/blob-inventory-checks/
+
       - name: cargo test (matrixark_rust_proxy bin, single-threaded, release)
         timeout-minutes: 20
         run: cargo test --release -p temporalstore-rust --bin matrixark_rust_proxy -- --test-threads=1
