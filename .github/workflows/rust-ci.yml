@@ -84,6 +84,69 @@ jobs:
       - name: cargo check (all targets)
         run: cargo check -p temporalstore-rust --all-targets
 
+      - name: Checkpoint growth and context recovery checks
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/checkpoint-growth-checks
+          passed_tests=0
+          for t in \
+            wal::dump_fence_tests::dump_fence_keeps_later_appends_and_other_shards_owed \
+            wal::dump_fence_tests::dump_fences_are_idempotent_out_of_order_and_across_successive_rounds \
+            wal::dump_fence_tests::dump_fence_refuses_a_stale_image_and_a_foreign_namespace \
+            wal::dump_fence_tests::dump_fence_does_not_scan_history_or_store_one_row_per_record \
+            wal::dump_fence_tests::a_seed_increase_invalidates_an_earlier_growth_fence \
+            wal::dump_fence_tests::delayed_growth_completion_keeps_byte_marks_sorted_at_the_captured_boundary \
+            wal::dump_fence_tests::an_unknown_tail_gets_no_fence_and_explicit_reset_keeps_old_fences_harmless \
+            engine::context_series_index::tests::context_series_index_keeps_packed_aliases_until_their_last_point_leaves \
+            engine::context_series_index::tests::conflicting_stale_and_missing_effects_use_exact_membership_reconciliation \
+            engine::dump_growth_tests::captured_dump_preserves_growth_after_its_image_and_recovers_every_tail_value \
+            engine::dump_growth_tests::an_aborted_dump_capture_retires_no_growth \
+            engine::dump_growth_tests::a_superseded_dump_cannot_clear_the_newer_generations_tail \
+            engine::view_rebuild_log_tests::view_rebuild_log_control_state_keeps_its_slot_owned_refs \
+            engine::view_rebuild_log_tests::view_rebuild_log_feature_delete_retires_blocks_before_dropping_the_owner \
+            engine::view_rebuild_log_tests::view_rebuild_log_locator_size_attribution \
+            engine::view_rebuild_log_tests::view_rebuild_log_feature_checkpoint_has_no_unreadable_frames \
+            engine::view_rebuild_log_tests::context_series_index_batches_checkpoint_every_frame_and_recover_cold_queries \
+            engine::view_rebuild_log_tests::context_series_index_append_publication_is_bounded_at_longer_histories \
+            engine::view_rebuild_log_tests::context_series_index_overwrite_and_delete_do_not_resurrect_old_events \
+            engine::view_rebuild_log_tests::context_series_index_explicit_install_preserves_loaded_and_unloaded_views \
+            engine::view_rebuild_log_tests::view_rebuild_log_empty_base_and_checked_loaders_return_no_state \
+            engine::view_rebuild_log_tests::view_rebuild_log_contexts_survive_base_and_manifest_recovery \
+            engine::bucket_dump_manifest_methods::prune_failure_tests::prune_stops_before_unlink_when_any_detach_write_fails \
+            engine::bucket_dump_manifest_methods::prune_failure_tests::prune_reports_a_detach_listing_failure_without_removing_files \
+            engine::bucket_dump_manifest_methods::prune_failure_tests::prune_reports_a_plan_listing_failure_without_claiming_success \
+            engine::bucket_dump_manifest_methods::prune_failure_tests::prune_failure_is_visible_in_the_storage_manager_round \
+            engine::bucket_dump_manifest_methods::prune_failure_tests::prune_reports_keep_the_success_wire_shape_and_read_older_reports \
+            engine::dump_growth_tests::a_frozen_bulk_image_does_not_retire_growth_it_never_captured
+          do
+            log="/tmp/checkpoint-growth-checks/test-$passed_tests.log"
+            if [ "$t" = engine::dump_growth_tests::a_frozen_bulk_image_does_not_retire_growth_it_never_captured ]; then
+              MATRIXARK_BULK_INGEST=1 cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+                -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            else
+              cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+                -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            fi
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 28 ]
+
+      - name: Retain checkpoint growth execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint-growth-checks
+          path: /tmp/checkpoint-growth-checks/
+
       - name: Sparse journal and serving buffer checks
         timeout-minutes: 60
         env:

@@ -186,33 +186,44 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
     ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication)> {
-        self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_checkpoint)
+        self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_checkpoint, false)
+            .map(|(snapshot, publication, _)| (snapshot, publication))
     }
 
     pub(super) fn capture_bucket_dump_checkpoint(
         &self,
         shard_id: ShardId,
     ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication)> {
-        self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_bucket_dump_checkpoint)
+        self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_bucket_dump_checkpoint, false)
+            .map(|(snapshot, publication, _)| (snapshot, publication))
+    }
+
+    pub(super) fn capture_bucket_dump_checkpoint_with_wal_growth(
+        &self,
+        shard_id: ShardId,
+    ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication, Option<crate::wal::WalDumpFence>)> {
+        self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_bucket_dump_checkpoint, true)
     }
 
     fn capture_shard_checkpoint_with(
         &self,
         shard_id: ShardId,
         copy: fn(&ShardState) -> state::checkpoint_capture::ShardCheckpointCapture,
-    ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication)> {
-        let (captured, anchor, publication) = self.shards.with_state(shard_id, |shard| {
+        capture_growth: bool,
+    ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication, Option<crate::wal::WalDumpFence>)> {
+        let (captured, anchor, publication, growth) = self.shards.with_state(shard_id, |shard| {
             let shard = shard?;
             let anchor = shard.checkpoint_wal_sequence()?;
             let publication = self.checkpoint_publications.capture(shard_id);
-            Some((copy(shard), anchor, publication))
+            let growth = capture_growth.then(|| self.wal_store.capture_dump_fence(shard_id, anchor)).flatten();
+            Some((copy(shard), anchor, publication, growth))
         })?;
         let mut snapshot = captured.finish();
         snapshot.applied_wal_sequence = Some(anchor);
         // Release markers are memory-only. Persist complete block indexes in the owned
         // image without undoing eviction in the live shard or holding its read guard.
         storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
-        Some((snapshot, publication))
+        Some((snapshot, publication, growth))
     }
 
     pub(super) fn index_path(&self, shard_id: ShardId) -> PathBuf {
