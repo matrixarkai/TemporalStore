@@ -392,6 +392,9 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
     // any GC work and regardless of whether GC then fails) dropped the re-dump scheduling
     // state, so schedule_dirty_shard_dumps would stop scheduling those still-undumped objects.
     let collected_objects = 0;
+    // What the cache held in memory before this round, so the round can note only the heap it
+    // actually freed for the background trimmer (see the end of this function).
+    let cache_memory_before = inner.engine.cache().stats().memory_bytes;
     let mut status = Status::ok();
     let mut cache_entries_removed = 0;
     let mut cache_disk_bytes_removed = 0;
@@ -719,10 +722,16 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
         || wal_records_removed > 0
         || index_log_records_removed > 0
     {
-        GC_HEAP_TRIMS.with(|trims| trims.set(trims.get() + 1));
-        let trim_started = std::time::Instant::now();
-        let _ = crate::memory_trim::release_free_heap_to_os();
-        record_gc_phase(inner, "heap_trim", trim_started);
+        // NOTED, NOT RUN HERE. The trim itself took 314 ms after one round at 300,000 keys, on this
+        // thread, and the loop's next stage waited for it; the trimmer thread runs it now, once
+        // enough freed heap has been noted. Only heap counts: the cache memory this round
+        // released. A round that only deleted slab files or log records freed no heap and notes 0.
+        let freed_heap = cache_memory_before
+            .saturating_sub(inner.engine.cache().stats().memory_bytes);
+        if freed_heap > 0 {
+            GC_HEAP_TRIMS.with(|trims| trims.set(trims.get() + 1));
+            crate::memory_trim::note_freed_heap_bytes(freed_heap);
+        }
     }
     GcResponse {
         status,

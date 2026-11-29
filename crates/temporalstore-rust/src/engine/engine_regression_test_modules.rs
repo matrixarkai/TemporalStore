@@ -116,6 +116,8 @@ mod model_slot_is_a_position;
 mod dump_scale;
 #[path = "tests/dump_release_scale.rs"]
 mod dump_release_scale;
+#[path = "tests/what_a_heap_trim_costs_a_writer.rs"]
+mod what_a_heap_trim_costs_a_writer;
 #[path = "tests/index_write_amplification.rs"]
 mod index_write_amplification;
 #[path = "tests/restore_scale.rs"]
