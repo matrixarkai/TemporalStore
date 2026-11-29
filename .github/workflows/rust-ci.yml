@@ -2108,6 +2108,9 @@ jobs:
               block_store::restore_only_tests::a_restore_only_round_cannot_age_into_deletion \
               block_store::restore_only_tests::a_restore_only_round_restores_live_slabs_and_keeps_unnamed_mature_slabs \
               block_store::restore_only_tests::restore_only_selection_does_not_change_other_quarantined_slabs \
+              block_store::an_empty_quarantine_waits_tests::an_empty_quarantine_waits_and_a_new_arrival_makes_it_look_again \
+              block_store::an_empty_quarantine_waits_tests::a_round_that_left_a_slab_behind_does_not_claim_the_quarantine_is_empty \
+              block_store::an_empty_quarantine_waits_tests::a_fresh_process_does_not_know_its_quarantine_is_empty \
               wal::point_reads::tests::leased_prepared_reads_survive_prefix_rewrite \
               wal_proto::indexed::tests::concurrent_directory_readers_share_one_bounded_entry \
               wal::read_retention_tests::acquiring_and_releasing_a_read_lease_does_not_wait_for_wal_io \
@@ -3648,6 +3651,8 @@ jobs:
             engine::tests::the_tally_names_the_walks_slabs_in_every_model::the_tally_names_the_slabs_the_walk_does_in_every_model \
             engine::tests::the_tally_names_the_walks_slabs_in_every_model::a_tally_that_forgot_a_live_slab_is_seen \
             engine::tests::the_tally_names_the_walks_slabs_in_every_model::a_tally_that_kept_a_dead_slab_is_seen \
+            data_node::tests::an_idle_collection_round_does_not_walk_the_shard::confirming_a_slab_walks_only_the_shard_that_owns_it \
+            data_node::tests::an_idle_collection_round_does_not_walk_the_shard::confirming_a_slab_of_the_second_shard_walks_only_the_second_shard \
             wal::tests::the_commit_window_is_honoured_by_an_uncovered_barrier \
             wal::group_write_tests::group_write_one_barrier_writes_every_buffered_record_in_one_call \
             wal::group_write_tests::group_write_a_record_that_was_never_acknowledged_is_not_on_disk \

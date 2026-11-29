@@ -38,9 +38,28 @@ mod eviction_completion_retry_tests {
             shard_id: 1,
             command: Command::ContextGetNode { tenant_hash: 1, node_hash: 7 },
         });
-        assert!(response.status.ok);
+        assert!(response.status.ok, "{:?}", response.status);
         assert!(matches!(response.response, CommandResponse::ContextNode { node: Some(node), .. }
             if node.canonical_name.as_bytes() == expected && node.l0.as_bytes() == expected));
+    }
+
+    fn release_diagnostic(engine: &TemporalEngine, report: &StorageEvictionReport) -> String {
+        let candidates = report.selected_victims.iter().map(|victim| victim.routing_bucket).collect::<Vec<_>>();
+        let mut snapshot = engine.shards.with_state(1, |state| state.unwrap().clone());
+        let (start, end) = snapshot.routing_range();
+        let generations = storage_reporting::dirty_generations_of(&snapshot, &candidates, start, end);
+        let nodes = candidates.iter().filter_map(|id| {
+            snapshot.bucket_index.bucket_map.get(id)
+                .map(|bucket| (*id, bucket.dirty(), bucket.dirty_generation, bucket.block_index.len()))
+        }).collect::<Vec<_>>();
+        let captured = engine.list_bucket_dump_manifests(1).into_iter().flat_map(|manifest| {
+            manifest.bucket_summaries.into_iter()
+                .map(|summary| (summary.routing_bucket, summary.dirty_generation))
+        }).filter(|(id, _)| candidates.contains(id)).collect::<Vec<_>>();
+        let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(candidates.len());
+        let probe = storage_bucket_internals::detach_bucket_blocks(&mut snapshot, &candidates, false, &mut retired);
+        let retries = EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.get());
+        format!("report={report:?}; retries={retries}; nodes={nodes:?}; current={generations:?}; captured={captured:?}; probe={probe:?}")
     }
 
     #[test]
@@ -65,7 +84,7 @@ mod eviction_completion_retry_tests {
         EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
         let report = engine.apply_storage_eviction(1, 0, 1, true, false);
         assert!(!report.dump_manifest_ids.is_empty());
-        assert!(report.bucket_index_buckets_released > 0, "{report:?}");
+        assert!(report.bucket_index_buckets_released > 0, "{}", release_diagnostic(&engine, &report));
         EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 1));
         check(&engine, b"initial value");
         drop(engine);
@@ -136,7 +155,7 @@ mod eviction_completion_retry_tests {
 
         let retry = engine.apply_storage_eviction(1, 0, 1, true, false);
         assert!(!retry.dump_manifest_ids.is_empty());
-        assert!(retry.bucket_index_buckets_released > 0, "{retry:?}");
+        assert!(retry.bucket_index_buckets_released > 0, "{}", release_diagnostic(&engine, &retry));
         EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 1));
         check(&engine, b"initial value");
         drop(engine);

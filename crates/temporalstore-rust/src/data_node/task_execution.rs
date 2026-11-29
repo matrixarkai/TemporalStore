@@ -137,6 +137,31 @@ thread_local! {
     /// live slab set. Per thread because the guard reads it around a call made on its own thread,
     /// and a process-wide count would also move for every other test running beside it.
     static GC_LIVE_SET_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many shards' indexes those walks visited. A walk confined to the owners of the
+    /// collectable slabs visits fewer shards than are loaded; a walk of every shard visits all.
+    static GC_SHARDS_WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the bucket-slice confirmation step aside, as it does for a tally that is not ready
+    /// or a shard with released buckets, so a guard can reach the walk behind it.
+    static SKIP_SLICED_CONFIRM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Shard indexes visited so far on this thread. For the guard.
+#[cfg(test)]
+pub(super) fn gc_shards_walked() -> u64 {
+    GC_SHARDS_WALKED.with(std::cell::Cell::get)
+}
+
+/// Runs `round` with the bucket-slice confirmation stepping aside. For the guard.
+#[cfg(test)]
+pub(super) fn with_sliced_confirm_skipped<T>(round: impl FnOnce() -> T) -> T {
+    SKIP_SLICED_CONFIRM.with(|skip| skip.set(true));
+    let result = round();
+    SKIP_SLICED_CONFIRM.with(|skip| skip.set(false));
+    result
 }
 
 /// Walks made so far on this thread. For the guard.
@@ -179,7 +204,11 @@ fn live_block_slab_ids_for_collection(
             }
             // Something is collectable on the tally's word: confirm just those slabs in bucket
             // slices instead of walking every map of every shard under one guard.
-            let confirmed = inner.engine.live_block_slab_ids_confirming_within(
+            #[cfg(test)]
+            let skip_sliced = SKIP_SLICED_CONFIRM.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let skip_sliced = false;
+            let confirmed = if skip_sliced { None } else { inner.engine.live_block_slab_ids_confirming_within(
                 crate::engine::ConfirmPurpose::Collect,
                 crate::engine::SLAB_CONFIRM_BUCKETS_PER_ROUND,
                 |tally| {
@@ -193,16 +222,87 @@ fn live_block_slab_ids_for_collection(
                             && !manifest_block_slab_ids.contains(block_slab_id)
                     })
                     .collect()
-            });
+            }) };
             // A pass still in flight keeps every candidate live: nothing is collected on a
             // confirmation that has not visited every bucket.
             if let Some(confirmed) = confirmed {
                 return confirmed.live;
             }
+            // The confirmation stepped aside. Before walking every shard, try walking only the
+            // shards that own the collectable slabs.
+            let candidates: std::collections::BTreeSet<u64> = on_disk
+                .iter()
+                .copied()
+                .filter(|block_slab_id| {
+                    *block_slab_id < retain_from_block_slab_id
+                        && !active.contains(block_slab_id)
+                        && !tally_live.contains(block_slab_id)
+                        && !manifest_block_slab_ids.contains(block_slab_id)
+                })
+                .collect();
+            if let Some(live) = live_block_slab_ids_from_owner_walks(inner, &candidates, tally_live) {
+                return live;
+            }
         }
     }
     GC_LIVE_SET_WALKS.with(|walks| walks.set(walks.get() + 1));
+    GC_SHARDS_WALKED.with(|walked| {
+        walked.set(walked.get() + inner.engine.loaded_shard_ids().len() as u64)
+    });
     inner.engine.live_block_slab_ids_all_shards()
+}
+
+/// The live set when every collectable slab has an owning shard: walk only those owners.
+///
+/// A shard appends only into slabs its own writer opened, and the owner is recorded in the slab
+/// itself and restored with it, so a block in a slab owned by shard X is referenced by shard X's
+/// index and by no other. Whether such a slab is live is therefore a question about X alone, and
+/// the authoritative walk can be confined to X instead of every loaded shard -- under X's lock
+/// only, so writers to the other shards are not stalled behind it.
+///
+/// Everything that is not a candidate is kept on the tally's word, the safe direction: an
+/// overstated tally delays a removal, it cannot cause one. A candidate is dead only if its
+/// owner's walk does not name it. Returns `None`, and the caller walks every shard as before,
+/// when any candidate has no owner (a slab from the shared legacy writer, which any shard may
+/// have written into) or its owner is not loaded here.
+fn live_block_slab_ids_from_owner_walks(
+    inner: &DataNodeRuntimeInner,
+    candidates: &std::collections::BTreeSet<u64>,
+    tally_live: std::collections::BTreeSet<u64>,
+) -> Option<Vec<u64>> {
+    let descriptors = inner.engine.block_store().checkpoint_slab_descriptors(candidates);
+    let loaded: std::collections::BTreeSet<u64> =
+        inner.engine.loaded_shard_ids().into_iter().collect();
+    let mut owners = std::collections::BTreeSet::new();
+    for block_slab_id in candidates {
+        let owner = descriptors.get(block_slab_id)?.owner_shard_id?;
+        if !loaded.contains(&owner) {
+            return None;
+        }
+        owners.insert(owner);
+    }
+    GC_LIVE_SET_WALKS.with(|walks| walks.set(walks.get() + 1));
+    GC_SHARDS_WALKED.with(|walked| walked.set(walked.get() + owners.len() as u64));
+    let mut live = tally_live;
+    for owner in &owners {
+        live.extend(inner.engine.live_block_slab_ids(*owner));
+    }
+    #[cfg(test)]
+    {
+        // The differential: on every owner-confined round under test, the walk of every shard must
+        // name no candidate the owners' walks did not. A miss here is a block in a slab owned by
+        // one shard referenced by another, which is exactly what would make confinement unsafe.
+        let everywhere: std::collections::BTreeSet<u64> =
+            inner.engine.live_block_slab_ids_all_shards().into_iter().collect();
+        for block_slab_id in candidates {
+            assert_eq!(
+                live.contains(block_slab_id),
+                everywhere.contains(block_slab_id),
+                "slab {block_slab_id}: the owners' walk and the walk of every shard disagree"
+            );
+        }
+    }
+    Some(live.into_iter().collect())
 }
 
 /// Charge `started.elapsed()` to a named sub-phase of block collection. The rows land in the same
@@ -675,6 +775,18 @@ mod reclaim_frontier_tests {
         assert_eq!(engine.materialize_synthetic_blocks(1), 16);
         engine.block_store().sync_durable().unwrap();
         assert_eq!(engine.synthetic_address_count_for_test(1), 0);
+        // Seed real Index stream records without publishing a base checkpoint.
+        // WAL-only foreground placement does not need an Index delta for each value.
+        for timestamp_ms in 1..=2 {
+            let sequence = engine.index_log_store().append_delta(
+                1, Vec::new(), Vec::new(), None,
+                Some(crate::index_log::MetaItem {
+                    timestamp_ms,
+                    ..crate::index_log::MetaItem::default()
+                }), false, true,
+            ).unwrap();
+            assert!(sequence > 0);
+        }
         let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
         assert!(!plan.safe_to_reclaim);
         assert!(plan.current_index_log_sequence > 1);
