@@ -334,6 +334,11 @@ where
 ///
 /// Older images remain only for bucket coverage, the recovery anchor, or follower/snapshot
 /// dependencies.
+///
+/// A DELTA is the exception to "self-contained": it carries only the buckets it dumped and installs
+/// only together with the manifests it builds on. This set does not close over that;
+/// `bucket_dump_manifest_prune_plan_at` does, after this set and the follower and snapshot anchors
+/// are chosen, and it is the only caller that removes anything.
 pub(super) fn retained_bucket_dump_manifest_ids<M>(manifests: &[M]) -> BTreeSet<String>
 where
     M: std::borrow::Borrow<BucketDumpManifest>,
@@ -742,7 +747,12 @@ fn adopt_published_capture(
     if facts.identity != identity || facts.checksum != manifest.checksum || manifest.checksum.is_empty() {
         return;
     }
-    manifest_digests_memoised(manifest.shard_id, manifest, || Some(facts.digests));
+    // A delta's coverage digests are assembled along its chain (the carried buckets come from the
+    // members that hold them), and the writer has only its own slice's. Seeding the memo with those
+    // would stand in for the assembled map, so a delta's are left to be computed from its slice.
+    if manifest.base_manifest_id.is_none() {
+        manifest_digests_memoised(manifest.shard_id, manifest, || Some(facts.digests));
+    }
     let _ = manifest_wal_floor_memoised(manifest, || Ok(facts.wal_floor));
 }
 

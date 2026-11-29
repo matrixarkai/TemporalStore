@@ -69,6 +69,28 @@ pub(crate) fn stop_bucket_dump_prune_after_first_phase_for_test(stop: bool) {
     STOP_PRUNE_AFTER_FIRST_PHASE.with(|cell| cell.set(stop));
 }
 
+/// Where a test stops a completing dump dead, as a crash there would.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DumpCrashPoint {
+    /// The manifest is persisted and published; the dumped buckets' dirty state is not cleared.
+    /// A restart must recover the shard from that manifest (and its chain) plus the log.
+    AfterManifestBeforeClear,
+}
+
+/// Thread-local like the prune seam above: a dump runs on its caller's thread. One-shot: the panic
+/// disarms it, so the next dump on the thread runs through.
+#[cfg(test)]
+thread_local! {
+    static DUMP_CRASH_POINT: std::cell::Cell<Option<DumpCrashPoint>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arm (`Some`) or disarm (`None`) a crash point for the next completing dump on this thread.
+#[cfg(test)]
+pub(crate) fn set_dump_crash_point_for_test(point: Option<DumpCrashPoint>) {
+    DUMP_CRASH_POINT.with(|cell| cell.set(point));
+}
+
 /// Most fallback retirements a dump applies under one write hold of the shard.
 pub(super) const RETIREMENTS_PER_HOLD: usize = 1024;
 
@@ -338,6 +360,153 @@ impl TemporalEngine {
         completion: Option<bool>,
     ) -> Result<BucketDumpManifest, Status> {
         let selected_buckets = selected_buckets.into_iter().collect::<BTreeSet<_>>();
+        self.write_bucket_dump(shard_id, selected_buckets, completion, true)
+    }
+
+    /// The manifest a capped dump of this shard may write a delta on, or `None` when it must write
+    /// a whole image.
+    ///
+    /// The parent is the newest manifest, and it must also be the one a load recovers from (the
+    /// highest WAL anchor): a delta on anything else would install a chain a load never picks, or
+    /// pick a chain that skips the manifest a load would have used. Its chain must resolve, and
+    /// `bucket_dump_chain::may_extend_chain` decides the rollover (chain length, delta bytes against
+    /// the base, no WAL-dependent member). Only a plain `slot_dump` is built on: a merged or
+    /// transferred manifest describes another shard's history, and the "clean bucket" reasoning in
+    /// `capture_bucket_dump_slice_with_wal_growth` is about this shard's own dumps.
+    fn delta_dump_parent(&self, shard_id: ShardId) -> Option<std::sync::Arc<BucketDumpManifest>> {
+        let manifests = bucket_dump_io::list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).ok()?;
+        let parent = manifests.last()?.clone();
+        if parent.manifest_kind != "slot_dump" || parent.load_version_handoff.is_some() {
+            return None;
+        }
+        let recovery = manifests.iter().max_by_key(|manifest| {
+            (manifest.wal_sequence, manifest.index_log_sequence, manifest.created_unix_ms)
+        })?;
+        if recovery.manifest_id != parent.manifest_id {
+            return None;
+        }
+        let links = manifests.iter().map(|manifest| ChainLink::of(manifest)).collect::<Vec<_>>();
+        let chain = resolve_chain(&links, &parent.manifest_id).ok()?;
+        let members = chain
+            .iter()
+            .map(|link| {
+                manifests
+                    .iter()
+                    .find(|manifest| manifest.manifest_id == link.manifest_id)
+                    .map(|manifest| manifest.as_ref())
+            })
+            .collect::<Option<Vec<&BucketDumpManifest>>>()?;
+        if members.iter().any(|member| member.manifest_kind != "slot_dump") {
+            return None;
+        }
+        bucket_dump_chain::may_extend_chain(&members).then_some(parent)
+    }
+
+    /// THE WHOLE-SHARD STATE A MANIFEST INSTALLS: its own image when it is whole, and its chain
+    /// folded in order when it is a delta.
+    ///
+    /// For the readers that need the shard, not the manifest: install, load and portable export.
+    /// The chain is resolved over this node's manifest directory with `manifest` itself standing as
+    /// the head, so a manifest that has not been persisted here yet (an install handed one) still
+    /// resolves against the bases that have. A chain that does not resolve is an error, never a
+    /// shorter chain.
+    pub(super) fn whole_image_state(&self, manifest: &BucketDumpManifest) -> Result<ShardState, Status> {
+        if let Ok(image) = installable_image(manifest) {
+            return crate::engine::decode_index_bytes(image)
+                .map_err(|err| Status::error("slot_dump_invalid_index", err));
+        }
+        let bytes = self.folded_delta_image(manifest)?;
+        crate::engine::decode_index_bytes(&bytes)
+            .map_err(|err| Status::error("slot_dump_invalid_index", err))
+    }
+
+    /// The image a delta's chain folds to, encoded.
+    fn folded_delta_image(&self, manifest: &BucketDumpManifest) -> Result<Vec<u8>, Status> {
+        let earlier = self.delta_chain_before(manifest)?;
+        let mut chain = earlier.iter().map(|member| member.as_ref()).collect::<Vec<_>>();
+        chain.push(manifest);
+        bucket_dump_chain::fold_chain(&chain, self.delta_fold_route(manifest.shard_id))
+            .map_err(|err| Status::error("slot_dump_delta_unreadable", err))
+    }
+
+    /// The routing a delta of this shard was cut with: the range the store records it was built
+    /// under (`routing_range_stamp`), else the range this engine serves the shard under.
+    ///
+    /// The stamp first because a load folds the chain BEFORE the shard's info row exists, so
+    /// `routing_bucket_resolver` would answer the whole keyspace there; and a load whose request
+    /// disagrees with the stamp is refused anyway, so the stamp is the range the writer cut with.
+    /// `fold_chain` checks every delta's keys against it and refuses a chain cut with another.
+    fn delta_fold_route(&self, shard_id: ShardId) -> impl Fn(&str) -> u32 {
+        let (start, end) = crate::engine::routing_range_stamp::read_routing_range_stamp(&self.index_dir, shard_id)
+            .map(|stamp| (stamp.start_routing_bucket, stamp.end_routing_bucket))
+            .unwrap_or_else(|| self.shard_routing_range(shard_id));
+        move |key: &str| crate::engine::block_routing_bucket(key, start, end)
+    }
+
+    /// A delta restated as the whole manifest its chain folds to: the folded image, no base, and
+    /// the slabs of the WHOLE folded image (the slabs `validate_bucket_dump_manifest` checks a whole
+    /// manifest against). Everything scoped to `bucket_ids` -- summaries, live refs, byte totals,
+    /// the object report -- describes the same buckets in the folded image as in the slice, so it
+    /// is kept. The id is suffixed: this is a different document from the delta on disk.
+    fn whole_manifest_of(&self, manifest: &BucketDumpManifest) -> Result<BucketDumpManifest, Status> {
+        let bytes = self.folded_delta_image(manifest)?;
+        let mut restored = crate::engine::decode_index_bytes(&bytes)
+            .map_err(|err| Status::error("slot_dump_invalid_index", err))?;
+        rebuild_unserialized_model_maps_from_bucket_index(&mut restored);
+        let block_slab_ids = collect_live_block_entries(&restored)
+            .iter()
+            .map(|entry| entry.address.block_slab_id())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut whole = manifest.clone();
+        whole.manifest_id.push_str("-whole");
+        whole.base_manifest_id = None;
+        whole.block_slab_ids = block_slab_ids;
+        bucket_dump_codec::replace_bucket_dump_index(&mut whole, bytes);
+        whole.dump_generation_id = bucket_dump_generation_id(&whole);
+        whole.checksum = bucket_dump_manifest_checksum_in_place(&mut whole)?;
+        Ok(whole)
+    }
+
+    /// The members of `head`'s chain before it, whole manifest first, read from this node's
+    /// manifest directory.
+    pub(super) fn delta_chain_before(
+        &self,
+        head: &BucketDumpManifest,
+    ) -> Result<Vec<std::sync::Arc<BucketDumpManifest>>, Status> {
+        let unreadable = |detail: String| Status::error("slot_dump_delta_unreadable", detail);
+        let manifests = bucket_dump_io::list_bucket_dump_manifests_shared_at(&self.index_dir, head.shard_id)
+            .map_err(|err| unreadable(err.to_string()))?;
+        let mut links = manifests
+            .iter()
+            .filter(|manifest| manifest.manifest_id != head.manifest_id)
+            .map(|manifest| ChainLink::of(manifest))
+            .collect::<Vec<_>>();
+        links.push(ChainLink::of(head));
+        let chain = resolve_chain(&links, &head.manifest_id)
+            .map_err(|err| unreadable(format!("manifest {} chain: {err:?}", head.manifest_id)))?;
+        chain[..chain.len().saturating_sub(1)]
+            .iter()
+            .map(|link| {
+                manifests
+                    .iter()
+                    .find(|manifest| manifest.manifest_id == link.manifest_id)
+                    .cloned()
+                    .ok_or_else(|| unreadable(format!("chain member {} is not listed", link.manifest_id)))
+            })
+            .collect()
+    }
+
+    /// One dump. `may_write_delta` is cleared when a delta was attempted and one of its conditions
+    /// turned out false after the capture; the dump then starts over and writes a whole image.
+    fn write_bucket_dump(
+        &self,
+        shard_id: ShardId,
+        selected_buckets: BTreeSet<u32>,
+        completion: Option<bool>,
+        may_write_delta: bool,
+    ) -> Result<BucketDumpManifest, Status> {
         let owner = self.shards.handle(shard_id)
             .ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))?;
         #[cfg(test)]
@@ -366,10 +535,36 @@ impl TemporalEngine {
                 })?;
             }
         }
+        // A DELTA WHEN IT CAN BE ONE. A completing dump of named buckets, outside bulk ingest, on a
+        // chain the rollover rule still allows, writes only the named buckets and names the newest
+        // manifest as its base. Everything else -- a full dump, a dump with no completion, bulk
+        // ingest, no usable parent -- writes a whole image exactly as before.
+        let delta_parent = if may_write_delta
+            && completion.is_some()
+            && !bulk_capture
+            && !selected_buckets.is_empty()
+        {
+            self.delta_dump_parent(shard_id)
+        } else {
+            None
+        };
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: capture checkpoint (clone under read guard)");
         let index_log_sequence = self.index_log_store.stats_without_rescan(shard_id).last_sequence;
-        let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if bulk_capture {
+        let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if delta_parent.is_some() {
+            match self.capture_bucket_dump_slice_with_wal_growth(shard_id, &selected_buckets) {
+                persistence::DumpSliceCapture::Captured(slice, publication, growth) => {
+                    (slice, None, publication, growth)
+                }
+                persistence::DumpSliceCapture::Unsliceable => {
+                    return self.write_bucket_dump(shard_id, selected_buckets, completion, false);
+                }
+                persistence::DumpSliceCapture::Unavailable => {
+                    return Err(Status::error("checkpoint_unavailable",
+                        "shard is unloaded or its WAL application is incomplete"));
+                }
+            }
+        } else if bulk_capture {
             let publication = self.shards.with_state(shard_id, |state| {
                 state.map(|_| self.checkpoint_publications.capture(shard_id))
             }).ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))?;
@@ -460,11 +655,35 @@ impl TemporalEngine {
             .collect::<Vec<_>>();
         empty_owners.append_empty_coverage(&mut bucket_summaries);
         bucket_summaries.sort_by_key(|summary| summary.routing_bucket);
+        // A DELTA'S POST-CAPTURE CONDITIONS. A reader folds a delta by replacing exactly the
+        // buckets it names in `bucket_ids`, so those must be every bucket the slice was cut for: a
+        // selected bucket with no summary (no node and no empty-owner coverage) would leave the
+        // base's copy of it in place. The slice must not depend on WAL frames, for the reason
+        // `may_extend_chain` gives. And its rows must route into the selection under the routing a
+        // reader will fold it with (`slice_routes_into`), which also refuses a slice with no row to
+        // check. Any one false: start over and write a whole image.
+        if delta_parent.is_some()
+            && (bucket_summaries.iter().map(|summary| summary.routing_bucket).ne(selected_buckets.iter().copied())
+                || block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident)
+                || bucket_dump_chain::slice_routes_into(
+                    &dump_index_state, &selected_buckets, &self.delta_fold_route(shard_id),
+                ) != Some(true))
+        {
+            return self.write_bucket_dump(shard_id, selected_buckets, completion, false);
+        }
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: WAL-resident retirements");
-        let retirements = self.prepare_checkpoint_wal_retirements(
-            shard_id, &mut dump_index_state, retained_objects, described_wal_blocks,
-        );
+        // NONE FOR A DELTA. Retirement proves a fallback placement unused by walking the captured
+        // image for every object that still names a log-resident block, and a slice names only the
+        // selected buckets' objects: every other object's placement would look unused and be
+        // dropped while its block still lives in the log. A whole dump retires them later.
+        let retirements = if delta_parent.is_some() {
+            Vec::new()
+        } else {
+            self.prepare_checkpoint_wal_retirements(
+                shard_id, &mut dump_index_state, retained_objects, described_wal_blocks,
+            )
+        };
         if !retirements.is_empty() {
             captured_bytes = None;
         }
@@ -503,6 +722,17 @@ impl TemporalEngine {
         // An unanchored frozen image claims no records, never the live tail after capture.
         let wal_sequence = image_wal_anchor.unwrap_or(0);
         let parent = latest_bucket_dump_manifest_at(&self.index_dir, shard_id);
+        // The base a delta names must still be the newest manifest. One published between choosing
+        // the base and the capture is visible here and sends this dump back for a whole image;
+        // one published after the capture makes the publication below refuse this one as
+        // superseded. Either way no delta skips a manifest that cleared some bucket's dirty state.
+        if let Some(delta_parent) = &delta_parent {
+            if parent.as_ref().map(|parent| parent.manifest_id.as_str())
+                != Some(delta_parent.manifest_id.as_str())
+            {
+                return self.write_bucket_dump(shard_id, selected_buckets, completion, false);
+            }
+        }
         // Distinct captures must not replace one another within the clock's resolution.
         let created_unix_ms = publication.allocate_dump_time_ms(
             now_ms(), parent.as_ref().map_or(0, |manifest| manifest.created_unix_ms),
@@ -553,6 +783,13 @@ impl TemporalEngine {
         // this against -- under bulk ingest the exported index and the volatile summaries are not
         // the same state. The index walk above is shared with the object-lifecycle report.
         // Retirement additionally checks the model maps when unused registrations need proof.
+        //
+        // A DELTA'S EMBEDDED INDEX IS ITS SLICE, so this is the slice's slabs and nothing else. The
+        // slabs behind the buckets it does not carry are named by the chain members that do, and
+        // every one of those is kept while this delta is: retention closes the kept set under
+        // `base_manifest_id` (`bucket_dump_manifest_prune_plan_at`), and the collector's live set is
+        // the union of `block_slab_ids` over every manifest on disk
+        // (`bucket_dump_manifest_block_slab_ids`). So the chain pins the slabs of the shard it folds to.
         if completed_released_rows {
             block_slab_ids.clear();
             visit_live_block_entries(&dump_index_state, |entry| {
@@ -613,7 +850,7 @@ impl TemporalEngine {
             source_manifest_ids: Vec::new(),
             source_manifest_coverage: Vec::new(),
             parent_manifest_id,
-            base_manifest_id: None,
+            base_manifest_id: delta_parent.as_ref().map(|parent| parent.manifest_id.clone()),
             load_version_handoff: None,
             created_unix_ms,
             bucket_ids: bucket_summaries
@@ -649,7 +886,10 @@ impl TemporalEngine {
         super::writer_stall_probe::set_phase("dump: persist manifest + mark_dumped");
         // A successful physical manifest can carry forward validated scan progress.
         // Its own periodic planner must still authorize a cut before adoption.
+        // Not for a delta: the catalog prefix is adopted against this manifest as a recovery image,
+        // and a delta is one only together with its chain.
         let can_cover_prefix = completion.is_some() && !bulk_capture && wal_single_barrier()
+            && delta_parent.is_none()
             && captured_wal_floor.is_none()
             && manifest.block_slab_ids.iter().all(|slab| !crate::wal_record::is_wal_resident(*slab));
         let published = self.checkpoint_publications.publish_with_catalog_prefix(&publication, || {
@@ -705,6 +945,14 @@ impl TemporalEngine {
         // anchor on reload, so fold(base + retained deltas) stays complete.
         #[cfg(test)]
         super::writer_stall_probe::set_phase("after the dump (rest of the round)");
+        #[cfg(test)]
+        if completion.is_some()
+            && DUMP_CRASH_POINT.with(|point| point.get())
+                == Some(DumpCrashPoint::AfterManifestBeforeClear)
+        {
+            DUMP_CRASH_POINT.with(|point| point.set(None));
+            panic!("injected dump crash: manifest {} is persisted, dirty state not cleared", manifest.manifest_id);
+        }
         if let Some(mark_items_dumped) = completion {
             #[cfg(test)]
             BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
@@ -759,6 +1007,12 @@ impl TemporalEngine {
             ));
         }
         self.validate_bucket_dump_manifest(&manifest)?;
+        // A transfer goes to a node that holds none of this one's manifests, so a delta leaves as
+        // the whole image its chain folds to.
+        if manifest.base_manifest_id.is_some() {
+            manifest = self.whole_manifest_of(&manifest)?;
+            self.validate_bucket_dump_manifest(&manifest)?;
+        }
         if manifest.wal_frames.is_empty() {
             return Ok(manifest);
         }
@@ -949,8 +1203,8 @@ impl TemporalEngine {
             let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData,
                 "cannot verify local WAL dependencies for stored manifest");
             self.validate_bucket_dump_manifest(manifest).map_err(|_| invalid())?;
-            let state = decode_index_bytes(installable_image(manifest).map_err(|_| invalid())?)
-                .map_err(|_| invalid())?;
+            // The commitments bind the image this manifest wrote, which for a delta is its slice.
+            let state = decode_index_bytes(own_image(manifest)).map_err(|_| invalid())?;
             let mut proof = self.verify_committed_dump_wal(
                 manifest, &state, &collect_live_block_entries(&state),
             ).map_err(|_| invalid())?.ok_or_else(invalid)?;
@@ -1303,7 +1557,24 @@ impl TemporalEngine {
         }
     }
 
+    /// A manifest, and for a delta every manifest of its chain, each checked against the image it
+    /// carries itself.
+    ///
+    /// Each member's own image is what its own fields (summaries, live refs, byte totals, slab ids,
+    /// WAL commitments) were computed from, so each is checked on its own, exactly as a whole
+    /// manifest always was. Together the members name every slab the folded shard reaches. A delta
+    /// whose chain does not resolve from this node's manifests is refused.
     pub fn validate_bucket_dump_manifest(&self, manifest: &BucketDumpManifest) -> Result<(), Status> {
+        self.validate_bucket_dump_manifest_own(manifest)?;
+        if manifest.base_manifest_id.is_some() {
+            for member in self.delta_chain_before(manifest)? {
+                self.validate_bucket_dump_manifest_own(&member)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_bucket_dump_manifest_own(&self, manifest: &BucketDumpManifest) -> Result<(), Status> {
         let expected = bucket_dump_manifest_checksum(manifest)
             .map_err(|_| Status::error("slot_dump_corrupt", "slot dump manifest is corrupt"))?;
         if manifest.checksum != expected {
@@ -1318,9 +1589,11 @@ impl TemporalEngine {
                 "slot dump manifest is missing dump generation id",
             ));
         }
-        let image = installable_image(manifest)
-            .map_err(|err| Status::error("slot_dump_delta_unreadable", err.to_string()))?;
+        let image = own_image(manifest);
         if image.is_empty() {
+            if let Err(err) = installable_image(manifest) {
+                return Err(Status::error("slot_dump_delta_unreadable", format!("{err}, and no slice either")));
+            }
             return Err(Status::error(
                 "slot_dump_partial_manifest",
                 "slot dump manifest is missing index bytes",
@@ -1612,14 +1885,31 @@ impl TemporalEngine {
     ) -> BucketDumpInstallPreflightReport {
         let wal_proof = if manifest.version >= 4 || !manifest.wal_frames.is_empty() {
             (|| {
-                let image = installable_image(manifest).ok()?;
-                let restored = crate::engine::decode_index_bytes(image).ok()?;
+                let restored = crate::engine::decode_index_bytes(own_image(manifest)).ok()?;
                 let entries = collect_live_block_entries(&restored);
                 self.verify_committed_dump_wal(manifest, &restored, &entries).ok().flatten()
             })()
         } else {
             None
         };
+        let mut blockers = Vec::new();
+        // A DELTA INSTALLS ITS WHOLE CHAIN, so the slabs checked here are every member's. The chain
+        // is resolved from the manifest listing only -- no image is decoded -- because this runs
+        // every maintenance round. A chain that does not resolve blocks the install.
+        let mut chain_block_slab_ids = manifest.block_slab_ids.iter().copied().collect::<BTreeSet<_>>();
+        if manifest.base_manifest_id.is_some() {
+            if own_image(manifest).is_empty() {
+                blockers.push("delta_manifest_unreadable:the delta carries no slice".to_string());
+            }
+            match self.delta_chain_before(manifest) {
+                Ok(members) => {
+                    for member in members {
+                        chain_block_slab_ids.extend(member.block_slab_ids.iter().copied());
+                    }
+                }
+                Err(status) => blockers.push(format!("delta_manifest_unreadable:{}", status.message)),
+            }
+        }
         let current_wal_sequence = self.wal_store.stats(manifest.shard_id).last_sequence;
         let current_index_log_sequence =
             self.index_log_store.stats(manifest.shard_id).last_sequence;
@@ -1629,8 +1919,7 @@ impl TemporalEngine {
             .unwrap_or_default()
             .into_iter()
             .collect::<BTreeSet<_>>();
-        let missing_block_slab_ids = manifest
-            .block_slab_ids
+        let missing_block_slab_ids = chain_block_slab_ids
             .iter()
             .copied()
             .filter(|id| !existing_slabs.contains(id) && !(wal_proof.is_some() && crate::wal_record::is_wal_resident(*id)))
@@ -1640,10 +1929,9 @@ impl TemporalEngine {
             .corrupt_slab_ids()
             .unwrap_or_default()
             .into_iter()
-            .filter(|id| manifest.block_slab_ids.contains(id))
+            .filter(|id| chain_block_slab_ids.contains(id))
             .collect::<Vec<_>>();
         let stale_manifest = current_index_log_sequence > manifest.index_log_sequence;
-        let mut blockers = Vec::new();
         if (manifest.version >= 4 || !manifest.wal_frames.is_empty()) && wal_proof.is_none() {
             blockers.push("invalid_wal_binding".to_string());
         }
@@ -1660,13 +1948,9 @@ impl TemporalEngine {
         let mut unreadable_block_ref_count = 0usize;
         let mut unreadable_block_bytes = 0u64;
         let mut restored_index = None;
-        let preflight_image: &[u8] = match installable_image(manifest) {
-            Ok(image) => image,
-            Err(err) => {
-                blockers.push(format!("delta_manifest_unreadable:{err}"));
-                &[]
-            }
-        };
+        // The readability probe and the stale-conflict report are scoped to `bucket_ids`, and a
+        // delta's own image holds exactly those buckets, so the own image serves both.
+        let preflight_image: &[u8] = own_image(manifest);
         if !preflight_image.is_empty() && missing_block_slab_ids.is_empty() {
             if let Ok(restored) = crate::engine::decode_index_bytes(preflight_image) {
                 let manifest_buckets = manifest.bucket_ids.iter().copied().collect::<BTreeSet<_>>();
@@ -2186,11 +2470,8 @@ impl TemporalEngine {
                 ),
             ));
         }
-        let mut restored = crate::engine::decode_index_bytes(
-            installable_image(manifest)
-                .map_err(|err| Status::error("slot_dump_delta_unreadable", err.to_string()))?,
-        )
-        .map_err(|err| Status::error("slot_dump_invalid_index", err.to_string()))?;
+        // The whole shard: a whole manifest's image, or a delta's chain folded.
+        let mut restored = self.whole_image_state(manifest)?;
         persistence::clear_durable_image_dirty_flags(&mut restored);
         // Rebuild the unserialized model maps from the durable bucket index BEFORE rebuilding
         // ownership. `rebuild_bucket_block_ownership` clears the bucket map and repopulates it
@@ -2219,8 +2500,8 @@ impl TemporalEngine {
         qualified_empty_owners::reconcile_covered_image(&mut restored);
         rebuild_bucket_block_ownership(manifest.shard_id, &mut restored, 0, u32::MAX);
         let mut wal_proof = if manifest.version == 4 {
-            let source = crate::engine::decode_index_bytes(installable_image(manifest)
-                .map_err(|_| Status::error("slot_dump_invalid_index", "cannot decode resident manifest"))?)
+            // The commitments bind the image this manifest wrote itself.
+            let source = crate::engine::decode_index_bytes(own_image(manifest))
                 .map_err(|_| Status::error("slot_dump_invalid_index", "cannot decode resident manifest"))?;
             self.verify_committed_dump_wal(manifest, &source, &collect_live_block_entries(&source))?
         } else { None };

@@ -1841,47 +1841,8 @@ impl TemporalEngine {
                     continue;
                 };
                 if manifest_fingerprints[manifest_index].is_none() {
-                    manifest_fingerprints[manifest_index] = Some(
-                        crate::engine::bucket_dump_io::manifest_digests_memoised(
-                            shard_id,
-                            manifest,
-                            || {
-                                installable_image(manifest)
-                                    .ok()
-                                    .and_then(|image| crate::engine::decode_index_bytes(image).ok())
-                                    // A MANIFEST WHOSE IMAGE NAMES ANOTHER STRUCT VERSION FINGERPRINTS
-                                    // NOTHING, exactly as an undecodable one -- the decode refuses it, so
-                                    // it is the same `None`. Not counted: this is a plan, and it installs
-                                    // nothing.
-                                    //
-                                    // THE SAFE DIRECTION IS "NO MATCH". A manifest that matches a bucket's
-                                    // current generation is a manifest the plan believes has that
-                                    // bucket's records durably dumped, and the log beneath them
-                                    // becomes reclaimable. Fingerprints derived from an image whose
-                                    // fields may mean something else could match a bucket no dump
-                                    // actually covers, and the reclaim that follows is not
-                                    // recoverable. Declining to match costs a dump that is kept
-                                    // longer than it had to be.
-                                    .map(|manifest_state| {
-                                        // The retention check consumes this same immutable image.
-                                        // Share its floor before dropping the validated decode.
-                                        let _ = bucket_dump_io::manifest_wal_floor_memoised(
-                                            manifest, || self.retained_dump_wal_floor(manifest, &manifest_state),
-                                        );
-                                        // The shard this plan is FOR. A decoded manifest state
-                                        // carries no stamp of its own -- only `install_shard_state`
-                                        // sets one -- so asking IT for a shard yields None and
-                                        // fingerprints nothing.
-                                        crate::engine::storage_reporting::bucket_generation_digests_for_coverage(
-                                            shard_id, &manifest_state, &manifest.bucket_ids.iter().copied()
-                                                .chain(manifest.carried_bucket_summaries.iter()
-                                                    .map(|summary| summary.routing_bucket))
-                                                .collect::<Vec<_>>(),
-                                        )
-                                    })
-                            },
-                        ),
-                    );
+                    manifest_fingerprints[manifest_index] =
+                        Some(self.manifest_coverage_digests(shard_id, &manifests, manifest));
                 }
                 // A manifest whose index will not decode matched nothing before and matches
                 // nothing now.
@@ -2007,8 +1968,10 @@ impl TemporalEngine {
                 (manifest.wal_sequence, manifest.index_log_sequence, manifest.created_unix_ms)
             }).filter(|manifest| {
                 bucket_dump_io::manifest_wal_floor_memoised(manifest, || {
-                    let image = decode_index_bytes(installable_image(manifest).map_err(|_| ())?)
-                        .map_err(|_| ())?;
+                    // Each manifest's floor is that of the image it wrote itself; for a delta,
+                    // its slice. The floor is the minimum over every manifest, so a chain is
+                    // covered member by member.
+                    let image = decode_index_bytes(own_image(manifest)).map_err(|_| ())?;
                     self.retained_dump_wal_floor(manifest, &image)
                 }).is_ok()
             });
@@ -2161,6 +2124,94 @@ impl TemporalEngine {
         )
     }
 
+    /// The digests of `buckets` as `manifest`'s OWN image holds them, or `None` when that image will
+    /// not decode.
+    ///
+    /// A MANIFEST WHOSE IMAGE NAMES ANOTHER STRUCT VERSION FINGERPRINTS NOTHING, exactly as an
+    /// undecodable one -- the decode refuses it, so it is the same `None`. Not counted: this is a
+    /// plan, and it installs nothing.
+    ///
+    /// THE SAFE DIRECTION IS "NO MATCH". A manifest that matches a bucket's current generation is a
+    /// manifest the plan believes has that bucket's records durably dumped, and the log beneath them
+    /// becomes reclaimable. Fingerprints derived from an image whose fields may mean something else
+    /// could match a bucket no dump actually covers, and the reclaim that follows is not
+    /// recoverable. Declining to match costs a dump that is kept longer than it had to be.
+    fn manifest_own_coverage_digests(
+        &self,
+        shard_id: ShardId,
+        manifest: &std::sync::Arc<BucketDumpManifest>,
+        buckets: &[u32],
+    ) -> Option<BTreeMap<u32, BucketFingerprintDigest>> {
+        let manifest_state = crate::engine::decode_index_bytes(own_image(manifest)).ok()?;
+        // The retention check consumes this same immutable image. Share its floor before dropping
+        // the validated decode.
+        let _ = bucket_dump_io::manifest_wal_floor_memoised(
+            manifest, || self.retained_dump_wal_floor(manifest, &manifest_state),
+        );
+        // The shard this plan is FOR. A decoded manifest state carries no stamp of its own -- only
+        // `install_shard_state` sets one -- so asking IT for a shard yields None and fingerprints
+        // nothing.
+        Some(crate::engine::storage_reporting::bucket_generation_digests_for_coverage(
+            shard_id, &manifest_state, buckets,
+        ))
+    }
+
+    /// THE DIGESTS A MANIFEST'S SUMMARIES ARE MATCHED AGAINST: one per bucket it names, fresh or
+    /// carried, each taken from the image that actually holds that bucket.
+    ///
+    /// A whole manifest's image holds every bucket, so its own image answers for all of them, as it
+    /// always did. A delta's image holds only the buckets it selected, while its carried summaries
+    /// name buckets it did not capture; asking its own image for one of those finds no entries, and
+    /// "no entries" would either refuse a bucket that is covered or -- for a bucket that is empty
+    /// now -- match empty to empty against an image that never looked at it. So a carried bucket's
+    /// digest comes from the chain member whose OWN image holds it: the newest member at or before
+    /// the delta whose `bucket_ids` name it, or else the base.
+    ///
+    /// Built along the chain, base first: each member's map is its own buckets from its own image
+    /// plus its carried buckets copied from the map of the member before it. Every step is
+    /// memoised under that member's `Arc`, so a member's map is the same whichever later delta asks
+    /// for it, and a new delta costs the decode of its own slice and nothing else. A chain that does
+    /// not resolve fingerprints nothing, which matches nothing.
+    fn manifest_coverage_digests(
+        &self,
+        shard_id: ShardId,
+        manifests: &[std::sync::Arc<BucketDumpManifest>],
+        manifest: &std::sync::Arc<BucketDumpManifest>,
+    ) -> Option<std::sync::Arc<BTreeMap<u32, BucketFingerprintDigest>>> {
+        let named = |member: &BucketDumpManifest| -> Vec<u32> {
+            member.bucket_ids.iter().copied()
+                .chain(member.carried_bucket_summaries.iter().map(|summary| summary.routing_bucket))
+                .collect()
+        };
+        if manifest.base_manifest_id.is_none() {
+            return bucket_dump_io::manifest_digests_memoised(shard_id, manifest, || {
+                self.manifest_own_coverage_digests(shard_id, manifest, &named(manifest))
+            });
+        }
+        let links = manifests.iter().map(|member| ChainLink::of(member)).collect::<Vec<_>>();
+        let chain = resolve_chain(&links, &manifest.manifest_id).ok()?;
+        let mut folded: Option<std::sync::Arc<BTreeMap<u32, BucketFingerprintDigest>>> = None;
+        for link in chain {
+            let member = manifests.iter().find(|member| member.manifest_id == link.manifest_id)?;
+            let before = folded.take();
+            folded = bucket_dump_io::manifest_digests_memoised(shard_id, member, || {
+                if member.base_manifest_id.is_none() {
+                    return self.manifest_own_coverage_digests(shard_id, member, &named(member));
+                }
+                let before = before?;
+                let mut digests =
+                    self.manifest_own_coverage_digests(shard_id, member, &member.bucket_ids)?;
+                for summary in &member.carried_bucket_summaries {
+                    if let Some(digest) = before.get(&summary.routing_bucket) {
+                        digests.entry(summary.routing_bucket).or_insert(*digest);
+                    }
+                }
+                Some(digests)
+            });
+        }
+        folded
+    }
+
     fn retained_dump_wal_floor(
         &self,
         manifest: &BucketDumpManifest,
@@ -2188,8 +2239,8 @@ impl TemporalEngine {
         let mut floor: Option<u64> = None;
         for manifest in &manifests {
             let image = bucket_dump_io::manifest_wal_floor_memoised(manifest, || {
-                let snapshot = decode_index_bytes(installable_image(manifest).map_err(|_| ())?)
-                    .map_err(|_| ())?;
+                // The image this manifest wrote itself (a delta's slice); see above.
+                let snapshot = decode_index_bytes(own_image(manifest)).map_err(|_| ())?;
                 self.retained_dump_wal_floor(manifest, &snapshot)
             })?;
             if let Some(sequence) = image {
@@ -2244,8 +2295,8 @@ impl TemporalEngine {
         let mut manifest_floor = None;
         for manifest in &manifests {
             let floor = bucket_dump_io::manifest_wal_floor_memoised(manifest, || {
-                let snapshot = decode_index_bytes(installable_image(manifest).map_err(|_| ())?)
-                    .map_err(|_| ())?;
+                // The image this manifest wrote itself (a delta's slice); see above.
+                let snapshot = decode_index_bytes(own_image(manifest)).map_err(|_| ())?;
                 self.retained_dump_wal_floor(manifest, &snapshot)
             });
             match floor {

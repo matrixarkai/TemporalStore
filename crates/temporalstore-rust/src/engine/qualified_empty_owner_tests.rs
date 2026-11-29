@@ -229,7 +229,7 @@ fn chosen_prefix_cleanup_does_not_clear_a_readded_wal_suffix_owner() {
         .expect("the actual published checkpoint must be readable from durable metadata");
     assert_eq!(persisted.checksum, published.checksum);
     assert_eq!(persisted.index_sha256, published.index_sha256);
-    assert_eq!(decode_index_bytes(installable_image(&persisted).unwrap()).unwrap().applied_wal_sequence, Some(tail));
+    assert_eq!(reopened.whole_image_state(&persisted).unwrap().applied_wal_sequence, Some(tail));
     let reclaimed = cycle.wal_reclaim_report.as_ref().expect("normal cycle must report reclaim");
     assert!(reclaimed.applied, "a refusal is not a passing reclaim control: {reclaimed:?}");
     assert!(reclaimed.wal_records_removed > 0 || reclaimed.wal_segments_dropped > 0,

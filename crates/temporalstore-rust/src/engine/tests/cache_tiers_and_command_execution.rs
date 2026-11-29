@@ -3234,13 +3234,15 @@ fn a_capped_dump_still_reclaims() {
             stored.manifest_id == manifest.manifest_id && stored.index_bytes == manifest.index_bytes
         }), "the reported image must actually be persisted");
 
-        // A partial selection still publishes the whole index and every root it can install.
-        let image = crate::engine::decode_index_bytes(&manifest.index_bytes).unwrap();
+        // A partial selection still publishes the whole index -- as one image, or as a delta whose
+        // chain folds to it -- and every root it can install is pinned by a manifest on disk.
+        let image = engine.whole_image_state(manifest).unwrap();
         assert_eq!(image.applied_wal_sequence, Some(manifest.wal_sequence));
         assert_eq!(image.strings().len(), KEYS);
+        let pinned = engine.bucket_dump_manifest_block_slab_ids(1);
         for (key, slot) in image.strings().iter() {
             assert!(key.starts_with("capped-"));
-            assert!(manifest.block_slab_ids.contains(&slot.address().block_slab_id()));
+            assert!(pinned.contains(&slot.address().block_slab_id()));
         }
         assert_eq!(engine.wal_resident_block_count(1), 0);
         assert_eq!(engine.persisted_images_wal_floor(1).unwrap(), None);

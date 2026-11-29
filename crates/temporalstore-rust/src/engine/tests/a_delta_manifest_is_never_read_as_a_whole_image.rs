@@ -10,7 +10,9 @@
 //!    `installable_image`, so a delta is refused in one place instead of being read as an empty or
 //!    short image. The source scan pins that no reader reaches around it; its CONTROL is a line that
 //!    does, shown to be seen.
-//! 2. The reader doors refuse a delta: validate, install preflight.
+//! 2. The reader doors refuse a delta that carries no slice of its own: validate, install
+//!    preflight. (A delta with a slice is folded onto its chain; `a_capped_dump_writes_a_delta`
+//!    covers that.)
 //! 3. Retention closes the manifests it keeps under `base_manifest_id`, because a delta is not
 //!    installable without its base. `parent_manifest_id` is lineage and gets detached; this is not.
 #![allow(clippy::all)]

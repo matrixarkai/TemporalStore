@@ -80,10 +80,10 @@ mod set_index_serde;
 mod zset_index_serde;
 mod seen_index_serde;
 mod bucket_dump_chain;
-// No production caller yet: the delta writer that uses it lands separately.
-#[cfg_attr(not(test), allow(dead_code))]
 mod bucket_dump_slice;
-use bucket_dump_chain::{chain_to_retain, installable_image, ChainLink};
+use bucket_dump_chain::{chain_to_retain, installable_image, own_image, resolve_chain, ChainLink};
+#[cfg(test)]
+pub(crate) use bucket_dump_manifest_methods::{set_dump_crash_point_for_test, DumpCrashPoint};
 mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
 #[path = "engine/wal_application.rs"]

@@ -19,7 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 ///
 /// Every reader that wants a manifest's index image asks [`installable_image`], so a manifest that
 /// only names what changed is refused in one place with one message, never read as an empty or short
-/// image. Resolving a delta onto its base is added with the writer that produces one.
+/// image. A reader that needs the whole shard behind a delta folds its chain with [`fold_chain`]; a
+/// reader that needs only what one manifest itself carries reads [`own_image`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DeltaImageUnreadable {
     pub(super) manifest_id: String,
@@ -65,9 +66,131 @@ impl ChainLink {
     }
 }
 
+/// The image a manifest ITSELF carries: the whole shard for a whole manifest, the selected buckets'
+/// slice for a delta.
+///
+/// For facts that belong to one manifest and are computed from what it wrote: its WAL floor, its own
+/// buckets' fingerprint digests, its own WAL commitments, the readability probe of its own buckets.
+/// Never for an install or a load: a delta's own image is not a shard, and those readers go through
+/// [`installable_image`] or [`fold_chain`].
+pub(super) fn own_image(manifest: &BucketDumpManifest) -> &[u8] {
+    &manifest.index_bytes
+}
+
 /// The most links followed before the chain is refused. A real chain is folded into a whole
 /// manifest long before this; the bound is what turns a corrupt, very long chain into an error.
 pub(super) const MAX_CHAIN_LEN: usize = 4096;
+
+/// The most deltas the writer stacks behind one whole manifest before it writes a whole one again.
+///
+/// This is the ROLLOVER POINT, a cost decision: every reader that needs the whole shard decodes the
+/// base and every delta after it, so a long chain makes a load or an install pay for every round
+/// since the base. It is not [`MAX_CHAIN_LEN`], which is where a reader refuses a chain as corrupt.
+pub(super) const DELTA_FOLD_WITHIN: usize = 64;
+
+/// Whether the writer may put one more delta on the chain `members` (whole manifest first, newest
+/// last), or must write a whole manifest instead.
+///
+/// A whole manifest is written when:
+///   * the chain already holds [`DELTA_FOLD_WITHIN`] deltas;
+///   * the deltas already written weigh as much as the base, so folding the chain costs more than
+///     reading one whole image would;
+///   * any member depends on WAL frames (version 4, WAL commitments, or a WAL-resident slab). The
+///     WAL dependency proof binds one image to one set of frame commitments, and a folded image
+///     would need the commitments of every member at once; a chain is only written where no member
+///     needs that proof.
+pub(super) fn may_extend_chain(members: &[&BucketDumpManifest]) -> bool {
+    let Some((base, deltas)) = members.split_first() else {
+        return false;
+    };
+    if base.base_manifest_id.is_some() || deltas.len() >= DELTA_FOLD_WITHIN {
+        return false;
+    }
+    let needs_wal = members.iter().any(|member| {
+        member.version >= 4
+            || !member.wal_frames.is_empty()
+            || member.block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident)
+    });
+    if needs_wal {
+        return false;
+    }
+    let delta_bytes: usize = deltas.iter().map(|delta| delta.index_bytes.len()).sum();
+    delta_bytes < base.index_bytes.len()
+}
+
+/// Whether every object row of `slice` routes into `buckets` under `route`: `Some(true)` when they
+/// all do, `Some(false)` when one does not, `None` when the slice holds no object row to ask.
+///
+/// THE CHECK THAT A FOLD USES THE ROUTING THE SLICE WAS CUT WITH. `slice_of` keeps exactly the
+/// objects whose key routes into the selection, so under the writer's routing every row passes; a
+/// fold under another range would drop and keep the wrong objects of the base, silently. The writer
+/// writes a delta only when this answers `Some(true)` (a slice with no row cannot be checked, so it
+/// is written whole), and [`fold_chain`] refuses any delta for which it does not.
+pub(super) fn slice_routes_into(
+    slice: &super::ShardState,
+    buckets: &BTreeSet<u32>,
+    route: &dyn Fn(&str) -> u32,
+) -> Option<bool> {
+    let mut asked = false;
+    for rows in slice.bucket_index.objects.values() {
+        for key in rows.keys() {
+            asked = true;
+            if !buckets.contains(&route(key)) {
+                return Some(false);
+            }
+        }
+    }
+    asked.then_some(true)
+}
+
+/// The whole-shard image a resolved chain makes: the base's image with every delta's slice folded
+/// onto it in order, encoded again.
+///
+/// `chain` is whole manifest first and newest last, as [`resolve_chain`] orders it. A delta replaces
+/// exactly the buckets it names in `bucket_ids` -- the writer writes a delta only when that list is
+/// the bucket set it sliced -- and `route` must be the routing the slices were cut with. Each
+/// member's image is checked against its own `index_sha256` before it is used, so a damaged member
+/// refuses the fold instead of installing a shard with that member's buckets wrong.
+///
+/// The result is ENCODED AND RETURNED AS BYTES so that every caller decodes it through the same door
+/// a whole manifest's image goes through, and gets a state of the same shape.
+pub(super) fn fold_chain(
+    chain: &[&BucketDumpManifest],
+    route: impl Fn(&str) -> u32,
+) -> Result<Vec<u8>, String> {
+    let (base, deltas) = chain.split_first().ok_or_else(|| "an empty chain".to_string())?;
+    if base.base_manifest_id.is_some() {
+        return Err(format!("chain starts at {}, which is not a whole manifest", base.manifest_id));
+    }
+    let checked = |member: &BucketDumpManifest| -> Result<super::ShardState, String> {
+        let image = own_image(member);
+        if image.is_empty() {
+            return Err(format!("manifest {} carries no image", member.manifest_id));
+        }
+        if super::sha256_hex_bytes(image) != member.index_sha256 {
+            return Err(format!("manifest {} image checksum mismatch", member.manifest_id));
+        }
+        super::decode_index_bytes(image)
+            .map_err(|err| format!("manifest {} image does not decode: {err}", member.manifest_id))
+    };
+    let mut state = checked(base)?;
+    for delta in deltas {
+        if delta.base_manifest_id.is_none() {
+            return Err(format!("manifest {} in the middle of a chain is whole", delta.manifest_id));
+        }
+        let slice = checked(delta)?;
+        let buckets: BTreeSet<u32> = delta.bucket_ids.iter().copied().collect();
+        if slice_routes_into(&slice, &buckets, &route) != Some(true) {
+            return Err(format!(
+                "manifest {} holds objects that do not route into the buckets it names under this \
+                 shard's routing range",
+                delta.manifest_id
+            ));
+        }
+        super::bucket_dump_slice::fold_slice(&mut state, slice, &buckets, &route);
+    }
+    Ok(super::encode_index_bytes(&state))
+}
 
 /// What the chain rules need to know about one manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]

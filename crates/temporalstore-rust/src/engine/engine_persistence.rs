@@ -159,6 +159,20 @@ pub(super) fn fail_closed_install_after_rename_for_test() {
     FAIL_CLOSED_INSTALL_AFTER_RENAME.with(|fail| fail.set(true));
 }
 
+/// What [`TemporalEngine::capture_bucket_dump_slice_with_wal_growth`] found.
+pub(super) enum DumpSliceCapture {
+    /// The selected buckets, with the publication and WAL growth fence taken under the same guard.
+    Captured(
+        ShardState,
+        checkpoint_publication::CheckpointPublication,
+        Option<crate::wal::WalDumpFence>,
+    ),
+    /// The selection alone is not the shard at the anchor; write a whole image.
+    Unsliceable,
+    /// The shard is unloaded or its WAL application is incomplete.
+    Unavailable,
+}
+
 impl TemporalEngine {
     /// Raft state images move materialized state into a fresh engine-WAL namespace.
     /// The source engine's sequence does not identify any record in that new log.
@@ -210,6 +224,83 @@ impl TemporalEngine {
         shard_id: ShardId,
     ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication, Option<crate::wal::WalDumpFence>)> {
         self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_bucket_dump_checkpoint, true)
+    }
+
+    /// THE SELECTED BUCKETS OF A SHARD, captured for a delta dump under the same guard and the same
+    /// two fences as [`Self::capture_bucket_dump_checkpoint_with_wal_growth`].
+    ///
+    /// The whole capture clones the shard under its read guard, and that guard keeps every writer
+    /// out for as long as the clone takes -- it grows with the shard, not with the dump. This one
+    /// copies only what belongs to `buckets` (`bucket_dump_slice::slice_of`), so the copy is bounded
+    /// by the selection. Two parts of `slice_of` still visit the whole shard under the guard: the
+    /// per-object maps with no bucket index beside them are filtered by routing every key, and the
+    /// global fields are copied whole. Neither clones a value of a bucket the dump does not name.
+    ///
+    /// The fences are taken exactly where the whole capture takes them, inside the guard and before
+    /// the copy: the checkpoint publication (so a manifest published by someone else after this
+    /// capture makes this one superseded) and the WAL growth fence (so the dumped-through mark
+    /// cannot run past what the image holds).
+    ///
+    /// A SLICE IS THE SHARD AT ITS ANCHOR ONLY IF NOTHING OUTSIDE IT MOVED. A reader rebuilds the
+    /// shard by folding this slice onto the chain before it and replaying the log from THIS anchor,
+    /// so a bucket outside the selection that holds an undumped write would come back as the chain
+    /// last recorded it, with the records that changed it skipped by the replay. Such a bucket is
+    /// dirty, and this is checked under the same guard as the copy: a dirty bucket or a dirty object
+    /// outside `buckets` answers [`DumpSliceCapture::Unsliceable`] and the caller writes a whole image.
+    /// It is the same "holds no undumped write" reading the reclaim plan already trusts with the log
+    /// itself (`dirty_bucket_claims`).
+    pub(super) fn capture_bucket_dump_slice_with_wal_growth(
+        &self,
+        shard_id: ShardId,
+        buckets: &BTreeSet<u32>,
+    ) -> DumpSliceCapture {
+        let captured = self.shards.with_state(shard_id, |shard| {
+            let Some(shard) = shard else { return DumpSliceCapture::Unavailable };
+            let Some(anchor) = shard.checkpoint_wal_sequence() else {
+                return DumpSliceCapture::Unavailable;
+            };
+            // The slice routes every key with the range the shard files under; an unstamped state
+            // has no such range to cut with.
+            if !shard.routing_range_known {
+                return DumpSliceCapture::Unsliceable;
+            }
+            let dirty_elsewhere = shard
+                .bucket_index
+                .bucket_map
+                .dirty_buckets()
+                .iter()
+                .any(|bucket| !buckets.contains(bucket))
+                || shard.dirty_objects.bucket_ids().any(|bucket| !buckets.contains(&bucket));
+            if dirty_elsewhere {
+                return DumpSliceCapture::Unsliceable;
+            }
+            let publication = self.checkpoint_publications.capture(shard_id);
+            let growth = self.wal_store.capture_dump_fence(shard_id, anchor);
+            let (start, end) = shard.routing_range();
+            let mut slice = super::bucket_dump_slice::slice_of(shard, buckets, |key| {
+                crate::engine::block_routing_bucket(key, start, end)
+            });
+            slice.applied_wal_sequence = Some(anchor);
+            // Process-local stamps the dump's later steps read (the empty-owner pass, the released
+            // bucket restore and the summaries all ask the image for its range). `slice_of` builds a
+            // serialized image and leaves them unset; the whole capture copies them.
+            slice.routing_range_start = start;
+            slice.routing_range_end = end;
+            slice.routing_range_known = true;
+            if let Some(id) = shard.shard_id() {
+                slice.set_shard_id(id);
+            }
+            DumpSliceCapture::Captured(slice, publication, growth)
+        });
+        match captured {
+            DumpSliceCapture::Captured(mut slice, publication, growth) => {
+                // As the whole capture: release markers are memory-only, so the owned image gets
+                // its selected buckets' block indexes back outside the guard.
+                storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut slice, shard_id);
+                DumpSliceCapture::Captured(slice, publication, growth)
+            }
+            other => other,
+        }
     }
 
     fn capture_shard_checkpoint_with(
@@ -590,9 +681,15 @@ impl TemporalEngine {
         if let Some(manifest) = durable_recovery_bucket_dump_manifest_shared_at(&self.index_dir, shard_id)
             .filter(|manifest| manifest.wal_sequence > watermark || (manifest.version == 4 && manifest.wal_sequence == watermark))
         {
-            match installable_image(&manifest).map_err(|error| error.to_string())
-                .and_then(crate::engine::decode_index_bytes_inner)
-            {
+            // A delta loads as its chain folded; the replay below starts from the delta's anchor,
+            // which the writer only lets it name when no bucket outside its slice moved.
+            let image = if manifest.base_manifest_id.is_some() {
+                self.whole_image_state(&manifest).map_err(|status| format!("{}: {}", status.code, status.message))
+            } else {
+                installable_image(&manifest).map_err(|error| error.to_string())
+                    .and_then(crate::engine::decode_index_bytes_inner)
+            };
+            match image {
                 Ok(state) => {
                     if manifest.version >= 4 || !manifest.wal_frames.is_empty() {
                         self.validate_bucket_dump_manifest(&manifest)?;
@@ -607,6 +704,11 @@ impl TemporalEngine {
                 }
                 Err(_) if manifest.version >= 4 => {
                     return Err(Status::error("slot_dump_invalid_index", "cannot load committed WAL manifest image"));
+                }
+                // NOT a fall back to the base file. The log below this delta's anchor may already be
+                // reclaimed against the chain, so a base-plus-replay load could miss records.
+                Err(error) if manifest.base_manifest_id.is_some() => {
+                    return Err(Status::error("slot_dump_delta_unreadable", error));
                 }
                 Err(_) => note_index_load(IndexLoadPath::Undecodable),
             }
