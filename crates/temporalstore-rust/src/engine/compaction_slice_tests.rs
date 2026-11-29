@@ -775,6 +775,143 @@ fn a_finish_carried_by_several_record_batches_writes_no_image_and_frees_the_old_
     assert_receipt_field(&receipt, "status", "ok");
 }
 
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// A CRASH IN THE MIDDLE OF A RECORD-ONLY FINISH. The files are copied as they stand at the crash
+/// point and reopened. Before the last records are appended, the old slabs must still be pinned: a
+/// reopen from that copy reads the last batch's keys from them. After the records are durable and
+/// before the pin is released, the reopen must fold every record: the copy's old slabs are zeroed,
+/// so a key it does not fold reads back wrong.
+fn finish_crash_case(before_pin_release: bool) {
+    use super::compaction_slices::{
+        FINISH_WITHOUT_IMAGE, NO_IMAGE_BEFORE_LAST_RECORD, NO_IMAGE_BEFORE_PIN_RELEASE, PASS_SUMMARY,
+    };
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+            NO_IMAGE_BEFORE_LAST_RECORD.with(|cell| cell.borrow_mut().take());
+            NO_IMAGE_BEFORE_PIN_RELEASE.with(|cell| cell.borrow_mut().take());
+        }
+    }
+    let _reset = Reset;
+
+    let dir = tempfile::tempdir().unwrap();
+    let crashed = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let keys = 1500;
+    let expected: BTreeMap<_, _> = (0..keys)
+        .map(|i| (format!("crash-{i}"), value_of(i, 0)))
+        .collect();
+    let commands = expected.iter()
+        .map(|(key, value)| Command::StringSet { key: key.clone(), value: value.clone() })
+        .collect();
+    assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    engine.flush_shard_index(1);
+    let drain: BTreeSet<u64> = engine.block_store.slab_ids().unwrap().into_iter().collect();
+    engine.block_store.roll_slab_for_shard(1).unwrap();
+
+    let unpinned_at_crash = Arc::new(Mutex::new(None::<BTreeSet<u64>>));
+    let hook = {
+        let source = dir.path().to_path_buf();
+        let target = crashed.path().to_path_buf();
+        let drain = drain.clone();
+        let unpinned_at_crash = Arc::clone(&unpinned_at_crash);
+        Box::new(move |engine: &TemporalEngine| {
+            let pinned = engine.unpublished_compaction_slabs.read().unwrap()
+                .get(&1).cloned().unwrap_or_default();
+            *unpinned_at_crash.lock().unwrap() = Some(drain.difference(&pinned).copied().collect());
+            copy_tree(&source, &target.join("copy"));
+        }) as Box<dyn FnOnce(&TemporalEngine)>
+    };
+    if before_pin_release {
+        NO_IMAGE_BEFORE_PIN_RELEASE.with(|cell| *cell.borrow_mut() = Some(hook));
+    } else {
+        NO_IMAGE_BEFORE_LAST_RECORD.with(|cell| *cell.borrow_mut() = Some(hook));
+    }
+    FINISH_WITHOUT_IMAGE.with(|on| on.set(true));
+    PASS_SUMMARY.with(|receipt| receipt.take());
+    engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).unwrap();
+    let receipt = PASS_SUMMARY.with(|receipt| receipt.take()).expect("terminal receipt");
+    assert_receipt_field(&receipt, "image_published", false);
+    let unpinned = unpinned_at_crash.lock().unwrap().take()
+        .expect("the finish never reached the crash point");
+    assert!(unpinned.is_empty(),
+        "the old slabs were released before the last relocation records were durable: {unpinned:?}");
+    drop(engine);
+
+    let copy = crashed.path().join("copy");
+    if before_pin_release {
+        assert_eq!(zero_slab_files(&copy.join("blocks"), &drain), drain.len(),
+            "every drained slab file was found in the crash copy and destroyed");
+    }
+    let reopened = open(&copy);
+    for (key, value) in &expected {
+        assert_eq!(read(&reopened, key).as_ref(), Some(value), "after the crash: {key}");
+    }
+    assert_index_agrees(&reopened, "after the crash");
+}
+
+#[test]
+fn a_crash_before_the_last_relocation_records_keeps_the_old_slabs_and_every_key() {
+    finish_crash_case(false);
+}
+
+#[test]
+fn a_crash_after_the_last_relocation_records_folds_them_and_reads_every_key() {
+    finish_crash_case(true);
+}
+
+/// WHAT A FINISH HOLDS, with the image and without it. Prints every step's wall time, the last step
+/// (the last slice and the finish) and the whole pass, at `SLICE_FIXTURE_KEYS` keys (default 20000).
+/// With `TS_COMPACTION_PHASE_TIMING=1` the finish phases print too: `finish_guarded` is the part of
+/// the finish that runs under the shard guard.
+#[test]
+#[ignore = "measurement"]
+fn what_the_finish_holds_with_and_without_the_image() {
+    use super::compaction_slices::{FINISH_WITHOUT_IMAGE, PASS_SUMMARY};
+    let keys: usize = std::env::var("SLICE_FIXTURE_KEYS").ok()
+        .and_then(|value| value.parse().ok()).unwrap_or(20_000);
+    for records_only in [false, true] {
+        FINISH_WITHOUT_IMAGE.with(|on| on.set(records_only));
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let (_expected, drain) = seed(&engine, keys);
+        engine.flush_shard_index(1);
+        PASS_SUMMARY.with(|receipt| receipt.take());
+        let mut steps = Vec::new();
+        let pass_started = std::time::Instant::now();
+        loop {
+            let started = std::time::Instant::now();
+            let progress = engine.compact_shard_blocks_slice(1, &drain, 32).unwrap();
+            steps.push(started.elapsed().as_micros());
+            if progress == super::SliceProgress::Done {
+                break;
+            }
+        }
+        let pass_us = pass_started.elapsed().as_micros();
+        let receipt = PASS_SUMMARY.with(|receipt| receipt.take()).unwrap_or_default();
+        let last = *steps.last().unwrap();
+        let other_max = steps[..steps.len() - 1].iter().copied().max().unwrap_or(0);
+        eprintln!(
+            "FINISH_COST mode={} keys={keys} steps={} last_step_us={last} max_other_step_us={other_max} pass_us={pass_us} | {receipt}",
+            if records_only { "records" } else { "image" },
+            steps.len(),
+        );
+    }
+    FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+}
+
 #[test]
 fn a_finish_missing_a_relocation_record_publishes_the_image_instead() {
     let receipt = finish_without_image_case(12, true);

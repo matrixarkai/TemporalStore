@@ -139,6 +139,22 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static OFF_GUARD_BEFORE_ANCHOR: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
         const { std::cell::RefCell::new(None) };
+    /// A record-only finish, after the barrier and before the last records are appended.
+    pub(super) static NO_IMAGE_BEFORE_LAST_RECORD: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
+        const { std::cell::RefCell::new(None) };
+    /// A record-only finish, after the last records are durable and before the pin is released.
+    pub(super) static NO_IMAGE_BEFORE_PIN_RELEASE: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn no_image_hook(
+    hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>>>,
+    engine: &TemporalEngine,
+) {
+    if let Some(hook) = hook.with(|cell| cell.borrow_mut().take()) {
+        hook(engine);
+    }
 }
 
 /// Keys a slice moves when the caller does not say.
@@ -389,6 +405,7 @@ impl TemporalEngine {
                 && self.finish_can_publish_off_guard(shard_id, &pass)
                 && self.bucket_index_is_confirmed_authoritative(shard)
             {
+                phase_timing("finish_guarded", shard_id, std::time::Instant::now());
                 return Ok(SliceStep::FinishWithoutImage(Box::new(pass)));
             }
             // THE IMAGE IS CUT OUTSIDE THE SHARD GUARD when nothing in the finish needs the guard past
@@ -469,12 +486,20 @@ impl TemporalEngine {
             )));
         }
         phase_timing("finish_barrier", shard_id, barrier_started);
+        #[cfg(test)]
+        no_image_hook(&NO_IMAGE_BEFORE_LAST_RECORD, self);
         // The barrier just synced every block, so the last records follow it with no second sync.
+        // The append is fsynced before it returns: THAT is the commit point of this finish, and
+        // the pin may only be released after it.
+        let records_started = std::time::Instant::now();
         self.flush_relocation_records(shard_id, &mut pass, false);
+        phase_timing("finish_records", shard_id, records_started);
         if pass.records_failed == 0
             && pass.pending_relocations.is_empty()
             && pass.records_written == pass.rewritten_block_refs
         {
+            #[cfg(test)]
+            no_image_hook(&NO_IMAGE_BEFORE_PIN_RELEASE, self);
             self.clear_unpublished_compaction(shard_id);
             self.compaction_rounds
                 .write()
