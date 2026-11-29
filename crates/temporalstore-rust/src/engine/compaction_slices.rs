@@ -299,6 +299,67 @@ fn visit_slice_elements(
         }
         Ok::<(), Status>(())
     });
+    visit_unkeyed_elements(shard, keys, &mut |model, key, element, address| visit(model, key, element, address));
+}
+
+/// The series, control-state and context blocks of `keys`, each handed to `visit` with the model and
+/// object key its moves are recorded under -- the same names the relocation of these arms has always
+/// used, so a record names the block exactly as before. A series block is shared by every point it
+/// holds, so `visit` sees its address once per point. An address is written back only when `visit`
+/// changed it.
+fn visit_unkeyed_elements(
+    shard: &mut ShardState,
+    keys: &HashSet<crate::engine::state::ModelKey>,
+    visit: &mut dyn FnMut(&'static str, &str, Option<String>, &mut crate::block_store::ElementEntry),
+) {
+    use crate::engine::timestamped_series::{TimestampedSeries, TimestampedSeriesWrite};
+    macro_rules! series_arm {
+        ($model:expr, $table:expr) => {
+            let _ = super::visit_compaction_objects($table, Some(keys), |key, series| {
+                for (_, address) in series.points_mut() {
+                    visit($model, key, None, address);
+                }
+                Ok(())
+            });
+        };
+    }
+    series_arm!("feature", shard.features_mut());
+    series_arm!("context_event", shard.context_events_mut());
+    series_arm!("context_index", shard.context_indexes_mut());
+    series_arm!("context_audit", shard.context_audits_mut());
+    series_arm!("context_child", shard.context_children_mut());
+    series_arm!("context_summary", shard.context_summaries_mut());
+    series_arm!("context_compression", shard.context_compressions_mut());
+    for key in keys {
+        shard.with_control_state_block_mut(key, |record| {
+            let mut address = record.address();
+            let before = address.clone();
+            visit("control_state", key, None, &mut address);
+            if address != before {
+                record.set_address(&address);
+            }
+        });
+    }
+    let _ = super::visit_compaction_addresses(shard.context_nodes_mut(), Some(keys), |key, address| {
+        visit("context_node", key, None, address);
+        Ok(())
+    });
+    // AN ENTITY IS NAMED BY ITS PER-ENTITY KEY, `<collection>:<entity>`, as the write path files it;
+    // the map is keyed by the collection. Only the canonical numeric spelling names an entity.
+    for key in keys {
+        let Some((collection, encoded_entity)) = key.rsplit_once(':') else { continue };
+        let Ok(entity) = encoded_entity.parse::<u64>() else { continue };
+        if entity.to_string() != encoded_entity {
+            continue;
+        }
+        let Some(series) = shard.context_entities_mut().get_mut(collection) else { continue };
+        let Some(mut address) = TimestampedSeries::get(series, entity).cloned() else { continue };
+        let before = address.clone();
+        visit("context_entity", key, None, &mut address);
+        if address != before {
+            TimestampedSeriesWrite::set(series, entity, address);
+        }
+    }
 }
 
 /// Install, under the shard guard, the moves a round copied without it: PER OBJECT, ALL OR NOTHING.
@@ -320,20 +381,27 @@ fn install_copied_moves(
 ) {
     let unreadable = std::mem::take(&mut stats.unreadable_addresses);
     let moved = std::mem::take(&mut stats.moved);
-    let index: HashMap<(&str, &str, Option<&str>), usize> = moved
-        .iter()
-        .enumerate()
-        .map(|(at, block)| {
-            ((block.model_id.as_str(), block.object_key.as_str(), block.element_name.as_deref()), at)
-        })
-        .collect();
+    // AN ELEMENT MAY HAVE SEVERAL MOVES: a series object's blocks all carry the element name `None`,
+    // and a series block is visited once for every point it holds. So the moves are listed per
+    // element, and a visited address picks the move that was copied from it.
+    let mut index: HashMap<(&str, &str, Option<&str>), Vec<usize>> = HashMap::new();
+    for (at, block) in moved.iter().enumerate() {
+        index
+            .entry((block.model_id.as_str(), block.object_key.as_str(), block.element_name.as_deref()))
+            .or_default()
+            .push(at);
+    }
     // CHECK: is each copied block still where it was copied from?
     let mut still_old = vec![false; moved.len()];
     let mut current: HashSet<crate::block_store::ElementEntry> = HashSet::new();
     visit_slice_elements(shard, keys, &mut |model, key, element, address| {
         current.insert(address.clone());
-        if let Some(&at) = index.get(&(model, key, element.as_deref())) {
-            still_old[at] = *address == moved[at].old;
+        if let Some(candidates) = index.get(&(model, key, element.as_deref())) {
+            for &at in candidates {
+                if *address == moved[at].old {
+                    still_old[at] = true;
+                }
+            }
         }
     });
     let mut intact: HashMap<(String, String), bool> = HashMap::new();
@@ -365,7 +433,17 @@ fn install_copied_moves(
     // INSTALL, in the same hold as the check, so nothing can change in between.
     let mut applied = vec![false; moved.len()];
     visit_slice_elements(shard, keys, &mut |model, key, element, address| {
-        if let Some(&at) = index.get(&(model, key, element.as_deref())) {
+        let Some(candidates) = index.get(&(model, key, element.as_deref())) else {
+            return;
+        };
+        // The move copied from this address. With the check off (a test control), an element with one
+        // move takes it whatever it holds now: that is the lost write the control must be able to see.
+        let found = candidates
+            .iter()
+            .copied()
+            .find(|&at| *address == moved[at].old)
+            .or_else(|| (!check && candidates.len() == 1).then(|| candidates[0]));
+        if let Some(at) = found {
             if install(at) {
                 *address = moved[at].new.clone();
                 applied[at] = true;
@@ -529,9 +607,9 @@ impl TemporalEngine {
         //    address that was copied. An element a writer replaced, deleted or that another stage
         //    moved meanwhile keeps what it has now, and its copy is left on the target slab
         //    pointed at by nothing -- the live tally counts only what the index names, so those bytes are
-        //    dead from the moment they are written. Then the unkeyed objects (series, control state,
-        //    context) are relocated under this hold as before, and the rest of the slice is
-        //    unchanged.
+        //    dead from the moment they are written. Series, control-state and context objects are
+        //    copied in step 2 and installed here like every other object; no block is read or
+        //    appended while this hold is taken.
         //
         // The source blocks stay readable through step 2 because the pass pinned every slab with
         // live refs when it began (`pin_unpublished_compaction`), and that pin is in the live set
@@ -542,7 +620,10 @@ impl TemporalEngine {
         let mut zsets = Vec::new();
         let mut lists = Vec::new();
         let mut sets = Vec::new();
+        let mut unkeyed: Vec<(&'static str, String, crate::block_store::ElementEntry)> = Vec::new();
         let chosen = self.shards.with_state_mut(shard_id, |shard| {
+            #[cfg(test)]
+            let _held = super::compaction::ShardGuardHeldForTest::enter();
             let Some(shard) = shard else {
                 *slot = None;
                 return Err(Status::error("shard_not_loaded", "shard is not loaded"));
@@ -589,12 +670,21 @@ impl TemporalEngine {
                     sets.push((key.to_string(), members.iter_mut().map(|(member, address)| (member.clone(), address.clone())).collect::<Vec<_>>()));
                     Ok::<(), Status>(())
                 });
+                // Each distinct series, control-state and context block once: a series block is
+                // held by every point it carries, and is copied once.
+                let mut seen = HashSet::new();
+                visit_unkeyed_elements(shard, keys, &mut |model, key, _element, address| {
+                    if seen.insert((model, key.to_string(), address.clone())) {
+                        unkeyed.push((model, key.to_string(), address.clone()));
+                    }
+                });
             }
             let elements = strings.len()
                 + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
                 + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
                 + lists.iter().map(|(_, items)| items.len()).sum::<usize>()
-                + sets.iter().map(|(_, members)| members.len()).sum::<usize>();
+                + sets.iter().map(|(_, members)| members.len()).sum::<usize>()
+                + unkeyed.len();
             phase_timing_elements("scan", shard_id, scan_started, elements);
             Ok(Some(keys))
         })?;
@@ -661,6 +751,16 @@ impl TemporalEngine {
                     &mut stats,
                 )?;
             }
+            for (model, key, address) in unkeyed.iter_mut() {
+                compact_block_addresses(
+                    &self.block_store,
+                    &self.cache,
+                    shard_id,
+                    model,
+                    std::iter::once((bucket_of(key), std::borrow::Cow::Borrowed(key.as_str()), address)),
+                    &mut stats,
+                )?;
+            }
             Ok(())
         })();
         phase_timing_elements(
@@ -671,10 +771,13 @@ impl TemporalEngine {
                 + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
                 + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
                 + lists.iter().map(|(_, items)| items.len()).sum::<usize>()
-                + sets.iter().map(|(_, members)| members.len()).sum::<usize>(),
+                + sets.iter().map(|(_, members)| members.len()).sum::<usize>()
+                + unkeyed.len(),
         );
 
         let step = self.shards.with_state_mut(shard_id, |shard| {
+            #[cfg(test)]
+            let _held = super::compaction::ShardGuardHeldForTest::enter();
             let Some(shard) = shard else {
                 *slot = None;
                 return Err(Status::error("shard_not_loaded", "shard is not loaded"));
@@ -686,11 +789,7 @@ impl TemporalEngine {
                 Ok(keys) if keys.is_empty() => Ok(()),
                 Ok(keys) => {
                     install_copied_moves(shard_id, shard, &keys, &mut stats);
-                    copied
-                        .and_then(|()| self.relocate_unkeyed_blocks(
-                            shard_id, shard, start_routing_bucket, end_routing_bucket, Some(&keys), &mut stats,
-                        ))
-                        .and_then(|()| Self::unreadable_blocks_failure(&stats))
+                    copied.and_then(|()| Self::unreadable_blocks_failure(&stats))
                 }
             };
             // The index is brought up to date for what the slice moved even when it failed part way:
@@ -1638,5 +1737,303 @@ mod relocation_barrier_tests {
             assert_eq!(pass.pre_round_slabs.len(), 1);
             if valid { assert_eq!(engine.block_store.read(&new).unwrap(), b"new"); }
         }
+    }
+}
+
+#[cfg(test)]
+mod unkeyed_install_tests {
+    use super::*;
+    use crate::block_store::ElementEntry;
+    use crate::engine::timestamped_series::{TimestampedSeries, TimestampedSeriesWrite};
+    use std::collections::BTreeMap;
+
+    fn block(engine: &TemporalEngine, model: &str, key: &str, bytes: &[u8]) -> ElementEntry {
+        append_value(
+            &engine.cache, &engine.block_store, 1, bytes,
+            Some(stable_block_object_id(1, model, key)), None,
+            Some(block_routing_bucket(key, 0, u32::MAX)), false,
+        )
+        .unwrap()
+    }
+
+    /// A feature "f" whose points 1 and 2 share block A and whose point 3 is on block B, and a
+    /// context node "n" on block C. The round snapshots and copies both objects with no guard; then
+    /// `rewrite_point_three` stands in for a writer that replaced point 3 before the install.
+    struct Round {
+        _dir: tempfile::TempDir,
+        engine: TemporalEngine,
+        shard: ShardState,
+        keys: HashSet<crate::engine::state::ModelKey>,
+        stats: CompactionRewriteStats,
+        a: ElementEntry,
+        b: ElementEntry,
+        c: ElementEntry,
+        target: u64,
+    }
+
+    fn copied_round() -> Round {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        let a = block(&engine, "feature", "f", b"points-one-and-two");
+        let b = block(&engine, "feature", "f", b"point-three");
+        let c = block(&engine, "context_node", "n", b"node");
+        let mut shard = ShardState::default();
+        shard.features_mut().insert(
+            "f".into(),
+            BTreeMap::from([(1u64, a.clone()), (2u64, a.clone()), (3u64, b.clone())]).into(),
+        );
+        shard.context_nodes_mut().insert("n".into(), c.clone());
+        let target = engine.block_store.roll_slab_for_shard(1).unwrap().new_block_slab_id;
+        let keys: HashSet<crate::engine::state::ModelKey> = HashSet::from([Arc::from("f"), Arc::from("n")]);
+        // STEP 1: the snapshot names each distinct block once per object.
+        let mut snapshot: Vec<(&'static str, String, ElementEntry)> = Vec::new();
+        let mut seen = HashSet::new();
+        visit_unkeyed_elements(&mut shard, &keys, &mut |model, key, _element, address| {
+            if seen.insert((model, key.to_string(), address.clone())) {
+                snapshot.push((model, key.to_string(), address.clone()));
+            }
+        });
+        snapshot.sort_by(|left, right| (left.1.as_str(), left.2.block_slab_id(), left.2.offset())
+            .cmp(&(right.1.as_str(), right.2.block_slab_id(), right.2.offset())));
+        assert_eq!(snapshot.len(), 3, "blocks A and B of the feature and C of the node, once each");
+        assert_eq!(snapshot.iter().filter(|(model, key, _)| *model == "feature" && key == "f").count(), 2);
+        assert_eq!(snapshot.iter().filter(|(model, key, _)| *model == "context_node" && key == "n").count(), 1);
+        // STEP 2: copy from the snapshot; the live maps are untouched.
+        let mut stats = CompactionRewriteStats::for_round(target, u64::MAX, usize::MAX);
+        for (model, key, address) in snapshot.iter_mut() {
+            let bucket = block_routing_bucket(key, 0, u32::MAX);
+            compact_block_addresses(
+                &engine.block_store, &engine.cache, 1, model,
+                std::iter::once((bucket, std::borrow::Cow::Borrowed(key.as_str()), address)),
+                &mut stats,
+            )
+            .unwrap();
+        }
+        assert_eq!(stats.moved.len(), 3);
+        let series = shard.features_mut().get("f").unwrap();
+        assert_eq!(TimestampedSeries::get(series, 3), Some(&b), "the copy must not touch the live series");
+        Round { _dir: dir, engine, shard, keys, stats, a, b, c, target }
+    }
+
+    fn rewrite_point_three(round: &mut Round) -> ElementEntry {
+        let fresh = block(&round.engine, "feature", "f", b"point-three-rewritten");
+        let series = round.shard.features_mut().get_mut("f").unwrap();
+        TimestampedSeriesWrite::set(series, 3, fresh.clone());
+        fresh
+    }
+
+    fn point(round: &mut Round, at: u64) -> ElementEntry {
+        let series = round.shard.features_mut().get("f").unwrap();
+        TimestampedSeries::get(series, at).unwrap().clone()
+    }
+
+    fn node(round: &mut Round) -> ElementEntry {
+        round.shard.context_nodes_mut().get("n").unwrap().clone()
+    }
+
+    #[test]
+    fn an_unkeyed_round_with_no_writer_installs_every_copied_block() {
+        let mut round = copied_round();
+        let rejected = REJECTED_MOVES.with(std::cell::Cell::get);
+        install_copied_moves(1, &mut round.shard, &round.keys, &mut round.stats);
+        assert_eq!(REJECTED_MOVES.with(std::cell::Cell::get), rejected);
+        assert_eq!(round.stats.moved.len(), 3);
+        let (one, two, three) = (point(&mut round, 1), point(&mut round, 2), point(&mut round, 3));
+        assert_eq!(one, two, "two points that shared a block share its copy");
+        for address in [one, three, node(&mut round)] {
+            assert_eq!(address.block_slab_id(), round.target);
+        }
+        assert_ne!(point(&mut round, 1).block_slab_id(), round.a.block_slab_id());
+        let _ = (&round.b, &round.c);
+    }
+
+    #[test]
+    fn an_unkeyed_object_a_writer_changed_between_copy_and_install_keeps_every_block() {
+        let mut round = copied_round();
+        let fresh = rewrite_point_three(&mut round);
+        let rejected = REJECTED_MOVES.with(std::cell::Cell::get);
+        install_copied_moves(1, &mut round.shard, &round.keys, &mut round.stats);
+        // The feature lost block B to the writer, so NONE of its moves is installed: points 1 and 2
+        // stay on A rather than the object being left half moved, and point 3 keeps the write.
+        assert_eq!(REJECTED_MOVES.with(std::cell::Cell::get) - rejected, 2);
+        assert_eq!(point(&mut round, 1), round.a);
+        assert_eq!(point(&mut round, 2), round.a);
+        assert_eq!(point(&mut round, 3), fresh);
+        // The untouched object in the same round is installed.
+        assert_eq!(node(&mut round).block_slab_id(), round.target);
+        assert_eq!(round.stats.moved.len(), 1);
+        assert_eq!(round.stats.moved[0].model_id, "context_node");
+    }
+
+    #[test]
+    fn without_the_per_object_rule_a_changed_unkeyed_object_is_left_half_moved() {
+        let mut round = copied_round();
+        let fresh = rewrite_point_three(&mut round);
+        INSTALL_PER_OBJECT.with(|rule| rule.set(false));
+        install_copied_moves(1, &mut round.shard, &round.keys, &mut round.stats);
+        INSTALL_PER_OBJECT.with(|rule| rule.set(true));
+        // What the rule prevents: A's copy is installed while B's move is dropped.
+        assert_eq!(point(&mut round, 1).block_slab_id(), round.target);
+        assert_eq!(point(&mut round, 3), fresh);
+    }
+
+    #[test]
+    fn a_failed_read_of_a_still_named_unkeyed_block_stays_unreadable() {
+        let mut round = copied_round();
+        let named = round.b.clone();
+        round.stats.unreadable_addresses.push(named.clone());
+        round.stats.skipped_unreadable += 1;
+        install_copied_moves(1, &mut round.shard, &round.keys, &mut round.stats);
+        assert_eq!(round.stats.unreadable_addresses, vec![named]);
+        assert_eq!(round.stats.skipped_unreadable, 1);
+    }
+}
+
+
+#[cfg(test)]
+mod unkeyed_delete_install_tests {
+    //! The install step for objects whose blocks carry no element name: a series names one block
+    //! from many points, so its moves are matched by address, per object, all or nothing.
+    use super::*;
+    use crate::block_store::ElementEntry;
+    use crate::engine::timestamped_series::{TimestampedSeries, TimestampedSeriesWrite};
+    use std::collections::BTreeMap;
+
+    fn block(engine: &TemporalEngine, model: &str, key: &str, bytes: &[u8]) -> ElementEntry {
+        append_value(
+            &engine.cache, &engine.block_store, 1, bytes,
+            Some(stable_block_object_id(1, model, key)), None,
+            Some(block_routing_bucket(key, 0, u32::MAX)), false,
+        )
+        .unwrap()
+    }
+
+    /// A feature "f" whose points 1 and 2 share block A and whose point 3 is on block B, and a
+    /// context node "n" on block C, snapshotted and copied the way a round does it (steps 1 and 2).
+    struct Round {
+        _dir: tempfile::TempDir,
+        engine: TemporalEngine,
+        shard: ShardState,
+        keys: HashSet<crate::engine::state::ModelKey>,
+        stats: CompactionRewriteStats,
+        a: ElementEntry,
+        b: ElementEntry,
+        target: u64,
+    }
+
+    fn copied_round() -> Round {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        let a = block(&engine, "feature", "f", b"points-one-and-two");
+        let b = block(&engine, "feature", "f", b"point-three");
+        let c = block(&engine, "context_node", "n", b"node");
+        let mut shard = ShardState::default();
+        shard.features_mut().insert(
+            "f".into(),
+            BTreeMap::from([(1u64, a.clone()), (2u64, a.clone()), (3u64, b.clone())]).into(),
+        );
+        shard.context_nodes_mut().insert("n".into(), c);
+        let target = engine.block_store.roll_slab_for_shard(1).unwrap().new_block_slab_id;
+        let keys: HashSet<crate::engine::state::ModelKey> = HashSet::from([Arc::from("f"), Arc::from("n")]);
+        // STEP 1, as the round does it: each distinct block once.
+        let mut seen = HashSet::new();
+        let mut unkeyed: Vec<(&'static str, String, ElementEntry)> = Vec::new();
+        visit_unkeyed_elements(&mut shard, &keys, &mut |model, key, _element, address| {
+            if seen.insert((model, key.to_string(), address.clone())) {
+                unkeyed.push((model, key.to_string(), address.clone()));
+            }
+        });
+        assert_eq!(unkeyed.len(), 3, "A is shared by two points and must be copied once");
+        // STEP 2: copy from the snapshot only.
+        let mut stats = CompactionRewriteStats::for_round(target, u64::MAX, usize::MAX);
+        for (model, key, address) in unkeyed.iter_mut() {
+            compact_block_addresses(
+                &engine.block_store, &engine.cache, 1, model,
+                std::iter::once((block_routing_bucket(key, 0, u32::MAX), std::borrow::Cow::Borrowed(key.as_str()), address)),
+                &mut stats,
+            )
+            .unwrap();
+        }
+        assert_eq!(stats.moved.len(), 3);
+        let series = shard.features_mut().get("f").unwrap();
+        assert_eq!(TimestampedSeries::get(series, 3), Some(&b), "the copy must not touch the live series");
+        Round { _dir: dir, engine, shard, keys, stats, a, b, target }
+    }
+
+    fn point(round: &mut Round, at: u64) -> Option<ElementEntry> {
+        let series = round.shard.features_mut().get("f").unwrap();
+        TimestampedSeries::get(series, at).cloned()
+    }
+
+    fn node_slab(round: &mut Round) -> u64 {
+        round.shard.context_nodes_mut().get("n").unwrap().block_slab_id()
+    }
+
+    fn rejected() -> usize {
+        REJECTED_MOVES.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_series_block_shared_by_several_points_is_installed_once_for_all_of_them() {
+        let mut round = copied_round();
+        let before = rejected();
+        install_copied_moves(1, &mut round.shard, &round.keys, &mut round.stats);
+        assert_eq!(rejected(), before);
+        assert_eq!(round.stats.moved.len(), 3);
+        let (one, two, three) = (point(&mut round, 1).unwrap(), point(&mut round, 2).unwrap(), point(&mut round, 3).unwrap());
+        assert_eq!(one, two, "two points that shared a block must share its one copy");
+        assert_ne!(one, round.a);
+        assert_eq!(one.block_slab_id(), round.target);
+        assert_eq!(three.block_slab_id(), round.target);
+        assert_eq!(node_slab(&mut round), round.target);
+    }
+
+    #[test]
+    fn a_series_point_deleted_between_copy_and_install_leaves_the_whole_series_unmoved() {
+        let mut round = copied_round();
+        // A writer drops point 3, the only point naming B.
+        TimestampedSeriesWrite::clear(round.shard.features_mut().get_mut("f").unwrap(), 3);
+        let before = rejected();
+        install_copied_moves(1, &mut round.shard, &round.keys, &mut round.stats);
+        // B is no longer named, so the series is not intact and NONE of its moves is installed:
+        // points 1 and 2 stay on A rather than the object being left half moved.
+        assert_eq!(rejected() - before, 2);
+        assert_eq!(point(&mut round, 1), Some(round.a.clone()));
+        assert_eq!(point(&mut round, 2), Some(round.a.clone()));
+        assert_eq!(point(&mut round, 3), None, "the delete must survive the install");
+        // The untouched object in the same round is installed.
+        assert_eq!(node_slab(&mut round), round.target);
+        assert_eq!(round.stats.moved.len(), 1);
+        assert_eq!(round.stats.moved[0].model_id, "context_node");
+    }
+
+    #[test]
+    fn without_the_per_object_rule_a_series_with_a_deleted_point_is_left_half_moved() {
+        let mut round = copied_round();
+        TimestampedSeriesWrite::clear(round.shard.features_mut().get_mut("f").unwrap(), 3);
+        INSTALL_PER_OBJECT.with(|rule| rule.set(false));
+        install_copied_moves(1, &mut round.shard, &round.keys, &mut round.stats);
+        INSTALL_PER_OBJECT.with(|rule| rule.set(true));
+        // CONTROL: what the rule prevents -- A's copy installed while B's move is dropped.
+        assert_eq!(point(&mut round, 1).unwrap().block_slab_id(), round.target);
+        assert_eq!(point(&mut round, 3), None);
+    }
+
+    #[test]
+    fn a_failed_read_of_a_still_named_series_block_stays_unreadable() {
+        let mut round = copied_round();
+        let named = round.b.clone();
+        round.stats.unreadable_addresses.push(named.clone());
+        round.stats.skipped_unreadable += 1;
+        install_copied_moves(1, &mut round.shard, &round.keys, &mut round.stats);
+        assert_eq!(round.stats.unreadable_addresses, vec![named]);
+        assert_eq!(round.stats.skipped_unreadable, 1, "a block a point still names must fail the pass");
+        let _ = &round.engine;
     }
 }

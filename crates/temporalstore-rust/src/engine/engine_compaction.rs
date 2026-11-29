@@ -333,6 +333,40 @@ pub(super) struct CompactionRewriteStats {
     pub(super) relocated_wal_blocks: Vec<RelocatedWalBlock>,
 }
 
+/// TEST ONLY: counts the blocks compaction copies on a thread that holds the shard guard. A sliced
+/// round marks the two holds it takes (`enter`), and every block copy calls `note_block_copy`, so a
+/// test can assert that a round reads and appends no block while it holds the guard.
+#[cfg(test)]
+pub(super) struct ShardGuardHeldForTest {
+    was: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SHARD_GUARD_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BLOCK_COPIES_UNDER_SHARD_GUARD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl ShardGuardHeldForTest {
+    pub(super) fn enter() -> Self {
+        Self { was: SHARD_GUARD_HELD.with(|held| held.replace(true)) }
+    }
+
+    pub(super) fn note_block_copy() {
+        if SHARD_GUARD_HELD.with(|held| held.get()) {
+            BLOCK_COPIES_UNDER_SHARD_GUARD.with(|count| count.set(count.get() + 1));
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ShardGuardHeldForTest {
+    fn drop(&mut self) {
+        SHARD_GUARD_HELD.with(|held| held.set(self.was));
+    }
+}
+
 /// One block a round relocated: the object it belongs to, the model that holds it, and where it
 /// was and now is. The index entry that named `old` is the one the round has to replace.
 #[derive(Debug, Clone)]
@@ -1352,7 +1386,11 @@ pub(super) fn compact_block_addresses<'a>(
             .append_block_of_object_for_shard(
                 shard_id,
                 &bytes,
-                Some(stable_block_object_id(shard_id, model_id, &object_key)),
+                Some({
+                    #[cfg(test)]
+                    ShardGuardHeldForTest::note_block_copy();
+                    stable_block_object_id(shard_id, model_id, &object_key)
+                }),
                 Some(routing_bucket),
                 address.block_id().unwrap_or_default() as u32,
             )
@@ -1419,7 +1457,11 @@ pub(super) fn compact_feature_block_addresses(
             .append_block_of_object_for_shard(
                 shard_id,
                 &bytes,
-                Some(stable_block_object_id(shard_id, model_id, object_key)),
+                Some({
+                    #[cfg(test)]
+                    ShardGuardHeldForTest::note_block_copy();
+                    stable_block_object_id(shard_id, model_id, object_key)
+                }),
                 Some(routing_bucket),
                 old_address.block_id().unwrap_or_default() as u32,
             )

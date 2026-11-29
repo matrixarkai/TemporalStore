@@ -1391,6 +1391,9 @@ impl Batch {
         let Binding::Root { token } = &plan.after else {
             return Err(invalid("candidate target is not a root"));
         };
+        // A store opened before its root existed has no anchor directory yet; the first
+        // incarnation it binds creates it, as an open of an empty root would have.
+        fs::create_dir_all(objects(root))?;
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
