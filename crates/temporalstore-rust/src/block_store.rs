@@ -3967,10 +3967,15 @@ fn roll_slab_inner(
     if inner.owned_highest_id == next {
         inner.owned_highest_id = previous_owned_highest;
     }
+    // The namespace commit inside `create_legacy_root` already sealed the previous slab and
+    // recorded the new one in the manifest it wrote. Rewriting either row here would leave the
+    // catalog ahead of disk: only rows the commit did not write are filled in.
     let transition_unix_ms = now_unix_ms();
     if let Some(mut previous) = inner.slabs.get_mut(&previous_block_slab_id) {
-        previous.state = BlockStoreSlabState::Sealed;
-        previous.updated_unix_ms = Some(transition_unix_ms);
+        if previous.state != BlockStoreSlabState::Sealed {
+            previous.state = BlockStoreSlabState::Sealed;
+            previous.updated_unix_ms = Some(transition_unix_ms);
+        }
     }
     let new_slab = BlockStoreSlabDescriptor {
         stored_slab_id: inner.block_slab_id,
@@ -3990,7 +3995,9 @@ fn roll_slab_inner(
         first_error: None,
     };
     let block_slab_id = inner.block_slab_id;
-    inner.slabs.insert(block_slab_id, new_slab, retired);
+    if inner.slabs.get(&block_slab_id).is_none() {
+        inner.slabs.insert(block_slab_id, new_slab, retired);
+    }
     Ok(BlockStoreRollReport {
         previous_block_slab_id,
         new_block_slab_id: inner.block_slab_id,

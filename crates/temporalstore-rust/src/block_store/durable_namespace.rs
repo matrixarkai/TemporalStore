@@ -564,6 +564,11 @@ fn remove_alias(root: &Path, id: u64, token: &str, path: &Path) -> Result<bool, 
     if !path.try_exists()? {
         return Ok(false);
     }
+    // An intent whose candidate was never written has no anchor, so nothing at this path can be
+    // its alias: a file there belongs to someone else and is left as it is.
+    if !object(root, id, token).try_exists()? {
+        return Ok(false);
+    }
     require_alias(root, id, token, path)?;
     fs::remove_file(path)?;
     Ok(true)
@@ -1102,6 +1107,7 @@ impl BlockStore {
             if let Some(mut row) = inner.slabs.get_mut(&previous) {
                 if row.owner_shard_id.is_none() && row.state == BlockStoreSlabState::Active {
                     row.state = BlockStoreSlabState::Sealed;
+                    row.updated_unix_ms = Some(now_unix_ms());
                 }
             }
         }
