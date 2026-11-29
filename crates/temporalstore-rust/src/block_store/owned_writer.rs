@@ -1584,7 +1584,14 @@ mod tests {
             let store_ref = &store;
             let worker = scope.spawn(move || tx.send(store_ref.append_block_of_object_for_shard(
                 7, b"retry after cursor directory sync", None, None, 1)).unwrap());
-            // The failed roll already retired the outgoing slab; the catalog shows it while held.
+            // Wait until the retry is queued on the catalog: everything it did before that ran
+            // without the catalog, including retiring the outgoing slab, which the held catalog shows.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while store.inner.lock_attempts.load(Ordering::Relaxed) == attempts
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
             let retired = !held.slabs.protected(first.block_slab_id());
             let state = held.slabs.get(&first.block_slab_id()).unwrap().state;
             // Before acknowledging the uncertain cursor, the retry reads the catalog once to check
