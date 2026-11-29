@@ -2998,6 +2998,23 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-wal-sink.log               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (maintenance mirror read without a lock, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The engine's maintenance mirror is installed once and read without a lock from inside the
+          # shard-table write guard; a second install is refused. Pinned by exact name.
+          for t in             engine::tests::the_maintenance_mirror_is_read_without_a_lock::the_maintenance_mirror_is_read_without_a_lock             engine::tests::the_maintenance_mirror_is_read_without_a_lock::a_second_install_of_the_maintenance_mirror_is_refused
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-mirror.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-mirror.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-mirror.log               || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (compaction hold and drain guards, hard gate)
         timeout-minutes: 20
         run: |

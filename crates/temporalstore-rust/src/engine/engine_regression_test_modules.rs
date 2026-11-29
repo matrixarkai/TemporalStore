@@ -688,3 +688,5 @@ mod a_feature_aggregate_takes_a_typed_reducer;
 mod the_distinct_bound_is_the_keys_not_one_buckets;
 #[path = "tests/the_object_table_is_an_ordered_tree.rs"]
 mod the_object_table_is_an_ordered_tree;
+#[path = "tests/the_maintenance_mirror_is_read_without_a_lock.rs"]
+mod the_maintenance_mirror_is_read_without_a_lock;
