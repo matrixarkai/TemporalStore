@@ -3956,6 +3956,8 @@ jobs:
             data_node::tests::an_idle_collection_round_does_not_walk_the_shard::an_idle_collection_round_does_not_walk_the_shard \
             data_node::tests::an_idle_collection_round_does_not_walk_the_shard::a_slab_that_lost_its_last_live_block_is_still_collected \
             data_node::tests::an_idle_collection_round_does_not_walk_the_shard::a_tally_that_forgot_a_live_slab_costs_a_walk_and_not_the_slab \
+            engine::tests::a_destroyed_slab_is_never_named_by_a_durable_image::a_slab_the_last_dump_still_names_survives_the_purge_and_a_crash \
+            engine::tests::a_destroyed_slab_is_never_named_by_a_durable_image::a_slab_no_durable_image_names_may_go_and_a_crash_after_loses_nothing \
             wal::tests::the_commit_window_is_honoured_by_an_uncovered_barrier \
             wal::group_write_tests::group_write_one_barrier_writes_every_buffered_record_in_one_call \
             wal::group_write_tests::group_write_a_record_that_was_never_acknowledged_is_not_on_disk \

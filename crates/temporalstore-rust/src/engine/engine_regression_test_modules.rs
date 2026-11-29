@@ -699,6 +699,8 @@ mod the_kept_slab_table_equals_the_walk;
 mod a_slab_is_destroyed_by_the_kept_live_count;
 #[path = "tests/a_confirmation_pass_resumes_across_rounds.rs"]
 mod a_confirmation_pass_resumes_across_rounds;
+#[path = "tests/a_destroyed_slab_is_never_named_by_a_durable_image.rs"]
+mod a_destroyed_slab_is_never_named_by_a_durable_image;
 #[path = "tests/every_maintenance_step_queues_behind_a_command.rs"]
 mod every_maintenance_step_queues_behind_a_command;
 #[path = "tests/a_scalar_reporter_visits_at_most_its_cap_at_every_scale.rs"]
