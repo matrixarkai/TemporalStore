@@ -513,6 +513,14 @@ thread_local! {
 /// Install (or clear) the callback run inside each slice between choosing its keys and copying
 /// their blocks.
 #[cfg(test)]
+#[cfg(test)]
+thread_local! {
+    /// Runs on the slicing thread right before a pass rolls its target slab outside the guard.
+    pub(crate) static BEFORE_PASS_ROLL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 pub(crate) fn set_slice_copy_for_test(hook: Option<Box<dyn FnMut(&TemporalEngine)>>) {
     SLICE_COPY.with(|cell| *cell.borrow_mut() = hook);
 }
@@ -620,6 +628,12 @@ impl TemporalEngine {
         let mut lists = Vec::new();
         let mut sets = Vec::new();
         let mut unkeyed: Vec<(&'static str, String, crate::block_store::ElementEntry)> = Vec::new();
+        // A pass that is about to begin rolls its target slab here, with no shard guard held.
+        let rolled_before_guard = if slot.is_none() {
+            self.roll_target_before_guard(shard_id, drain_block_slab_ids)?
+        } else {
+            None
+        };
         let chosen = self.shards.with_state_mut(shard_id, |shard| {
             #[cfg(test)]
             let _held = super::compaction::ShardGuardHeldForTest::enter();
@@ -635,6 +649,7 @@ impl TemporalEngine {
                     start_routing_bucket,
                     end_routing_bucket,
                     drain_block_slab_ids,
+                    rolled_before_guard,
                 )?;
                 phase_timing("setup", shard_id, started);
                 match begun {
@@ -1072,6 +1087,9 @@ impl TemporalEngine {
         start_routing_bucket: u32,
         end_routing_bucket: u32,
         drain_block_slab_ids: &BTreeSet<u64>,
+        // The target slab, rolled BEFORE the shard guard was taken (`roll_target_before_guard`).
+        // `None` when the round resumes, or when the tally could not say whether there is work.
+        rolled_before_guard: Option<(u64, u64)>,
     ) -> Result<Option<SlicedPass>, Status> {
         let bytes_written_before_relocation = self.block_store.stats().bytes_written;
         let by_bucket = shard.bucket_index.block_slab_live.is_ready()
@@ -1135,9 +1153,12 @@ impl TemporalEngine {
             .expect("compaction round lock poisoned")
             .get(&shard_id)
             .copied();
-        let (previous_block_slab_id, target_block_slab_id) = match resumed {
-            Some(round) => round,
-            None => {
+        let (previous_block_slab_id, target_block_slab_id) = match (resumed, rolled_before_guard) {
+            (Some(round), _) => round,
+            (None, Some(rolled)) => rolled,
+            // Only when the tally is not ready: the pre-check could not tell whether the pass has
+            // work, and rolling for nothing every round would churn slabs. The roll stays here.
+            (None, None) => {
                 let roll = self
                     .block_store
                     .roll_slab_for_shard(shard_id)
@@ -1177,6 +1198,52 @@ impl TemporalEngine {
             image_published: false,
             bytes_written_before_relocation,
         }))
+    }
+
+    /// Roll the pass's target slab BEFORE the shard guard is taken. A roll creates a slab file and
+    /// writes the slab manifest, and no file IO may run inside a shard write hold. Whether the pass
+    /// has work is asked first, under a READ of the shard, from the maintained tally (O(drain
+    /// slabs)): a round with nothing to move must not roll a slab. Returns `None` -- and leaves the
+    /// roll to `begin_pass` -- when a round is being resumed or the tally cannot answer.
+    fn roll_target_before_guard(
+        &self,
+        shard_id: ShardId,
+        drain_block_slab_ids: &BTreeSet<u64>,
+    ) -> Result<Option<(u64, u64)>, Status> {
+        let resumed = self
+            .compaction_rounds
+            .read()
+            .expect("compaction round lock poisoned")
+            .contains_key(&shard_id);
+        if resumed {
+            return Ok(None);
+        }
+        let has_work = self.shards.with_state(shard_id, |shard| {
+            let shard = shard?;
+            let tally = &shard.bucket_index.block_slab_live;
+            let by_bucket = tally.is_ready()
+                && shard.bucket_index.released_buckets.is_empty()
+                && !shard.bucket_index.bucket_map.is_empty();
+            by_bucket.then(|| {
+                drain_block_slab_ids
+                    .iter()
+                    .any(|slab| tally.tally(*slab).block_refs > 0)
+            })
+        });
+        if has_work != Some(true) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        BEFORE_PASS_ROLL.with(|cell| {
+            if let Some(hook) = cell.borrow_mut().take() {
+                hook();
+            }
+        });
+        let roll = self
+            .block_store
+            .roll_slab_for_shard(shard_id)
+            .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+        Ok(Some((roll.previous_block_slab_id, roll.new_block_slab_id)))
     }
 
     /// Move the selected owners across every model, without a whole-shard first slice.
