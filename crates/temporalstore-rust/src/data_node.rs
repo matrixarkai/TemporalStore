@@ -157,7 +157,7 @@ pub struct DataNodeTaskStatus {
     pub finished_at_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DataNodeRuntimeStats {
     pub worker_threads: usize,
     pub max_queue_depth: usize,
