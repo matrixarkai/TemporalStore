@@ -310,11 +310,11 @@ mod tests {
                     crate::index_log::probe::applied().contains(&(1, mixed_sequence)),
                     "the checked index load must actually apply the mixed delta"
                 );
-                let catalog = folded.bucket_index.hashes.get("catalog").unwrap();
+                let catalog = folded.hashes().get("catalog").unwrap();
                 assert_eq!(catalog.len(), existing + 1);
                 assert!(catalog.contains_key("new"));
                 assert!(catalog.contains_key("old-0"));
-                let members = folded.bucket_index.sets.get("order").unwrap();
+                let members = folded.sets().get("order").unwrap();
                 assert_eq!(members.len(), 2);
                 assert!(members.contains_key(b"keep".as_slice()));
                 assert!(members.contains_key(b"new".as_slice()));
@@ -507,9 +507,8 @@ mod tests {
         let records = engine.index_log_store.read_delta_records(1, 0).unwrap();
         let mixed = records.last().unwrap();
         let sequence = mixed.sequence;
-        {
-            let state = engine.shards.read().unwrap();
-            let shard = state.get(&1).unwrap();
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
             assert!(
                 !shard.expires_at_ms().contains_key("deadline"),
                 "the fixture must actually clear the deadline before testing recovery"
@@ -518,7 +517,7 @@ mod tests {
                 shard.expires_at_ms().contains_key("armed"),
                 "the later hash upsert must actually arm a deadline"
             );
-        }
+        });
         assert_eq!(
             mixed.upsert.replacement_keys().unwrap(),
             &[
@@ -566,7 +565,7 @@ mod tests {
             assert!(crate::index_log::probe::applied().contains(&(1, sequence)));
             assert!(!folded.expires_at_ms().contains_key("deadline"));
             assert!(folded.expires_at_ms().contains_key("armed"));
-            let armed = folded.bucket_index.hashes.get("armed").unwrap();
+            let armed = folded.hashes().get("armed").unwrap();
             assert!(armed.contains_key("old"));
             assert!(armed.contains_key("new"));
             assert!(folded
@@ -677,12 +676,10 @@ mod tests {
                 value: Some(vec![9])
             }
         );
-        let state = reopened.shards.read().unwrap();
-        assert!(state.get(&1).unwrap().expires_at_ms().contains_key("armed"));
-        assert!(!state
-            .get(&1)
-            .unwrap()
-            .expires_at_ms()
-            .contains_key("deadline"));
+        reopened.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
+            assert!(shard.expires_at_ms().contains_key("armed"));
+            assert!(!shard.expires_at_ms().contains_key("deadline"));
+        });
     }
 }

@@ -5,7 +5,7 @@ use super::*;
 use crate::engine::timestamped_series::{TimestampedSeries, TimestampedSeriesWrite};
 
 type Points = BTreeMap<u64, ElementEntry>;
-type Slots = HashMap<state::ModelKey, object_record::ObjectSlot>;
+type Slots = state::ObjectTable;
 
 fn address(offset: u64) -> ElementEntry {
     ElementEntry::from_parts(1, offset, 16, None, None)
