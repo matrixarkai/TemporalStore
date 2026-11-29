@@ -65,6 +65,10 @@ mod compaction_retention_tests;
 mod compaction_slice_tests;
 
 #[cfg(test)]
+#[path = "compaction_slice_copy_tests.rs"]
+mod compaction_slice_copy_tests;
+
+#[cfg(test)]
 #[path = "relocation_fold_tests.rs"]
 mod relocation_fold_tests;
 
