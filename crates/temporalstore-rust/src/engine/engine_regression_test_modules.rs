@@ -649,6 +649,8 @@ mod the_index_log_fold_keeps_earlier_feature_blocks;
 mod a_restating_write_names_one_bucket_not_the_shard;
 #[path = "tests/a_resident_map_read_takes_the_shared_lock.rs"]
 mod a_resident_map_read_takes_the_shared_lock;
+#[path = "tests/the_key_state_blob_is_protobuf.rs"]
+mod the_key_state_blob_is_protobuf;
 #[path = "tests/a_rewritten_context_node_replaces_its_block.rs"]
 mod a_rewritten_context_node_replaces_its_block;
 #[path = "tests/a_list_position_and_removal_answer_what_a_walk_answered.rs"]
