@@ -89,9 +89,6 @@ fn missing(engine: &TemporalEngine, latest: &[usize]) -> Vec<usize> {
 }
 
 #[test]
-#[ignore = "the values leave the log, but a dump retained as the only cover of write-once buckets still \
-            names their old records in its whole-shard image, so the floor stays put; the retention change \
-            that prunes it follows this change and turns this test on"]
 fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
     let _on = crate::engine::value_once_in_test(true);
     crate::wal::set_wal_segment_bytes_for_test(Some(SEGMENT_BYTES));
@@ -124,6 +121,7 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
     assert!(first.len() >= 2, "the fill sealed {} segments; the fixture needs several", first.len());
     let oldest = first[0].clone();
 
+    let mut first_dump: Option<String> = None;
     for round in 1..=ROUNDS {
         write(0, CHURN, round);
         for item in 0..CHURN {
@@ -131,6 +129,11 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
         }
         runtime.run_storage_manager_once(1, options.clone());
         runtime.inner.engine.flush_shard_index(1);
+        if first_dump.is_none() {
+            first_dump = runtime.inner.engine.list_bucket_dump_manifests(1).into_iter()
+                .min_by_key(|manifest| (manifest.index_log_sequence, manifest.created_unix_ms))
+                .map(|manifest| manifest.manifest_id);
+        }
         println!(
             "round {round}: resident {} floor {:?} dump {:?} segments {}",
             runtime.inner.engine.wal_resident_block_count(1),
@@ -154,10 +157,65 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
     );
     let gone = missing(&runtime.inner.engine, &latest);
     assert!(gone.is_empty(), "{} keys wrong or missing while running, first {:?}", gone.len(), &gone[..gone.len().min(5)]);
+
+    // THE FIRST DUMP IS PRUNED, and the newest names every bucket: the ones it selected and the ones
+    // it carried. Without the carried summaries the first dump stays retained as the only cover of
+    // buckets nobody rewrote, and its image holds the floor (the failure the assertion above names).
+    let manifests = runtime.inner.engine.list_bucket_dump_manifests(1);
+    let first_dump = first_dump.expect("the first round dumped nothing; the fixture did not run");
+    assert!(manifests.iter().all(|manifest| manifest.manifest_id != first_dump),
+        "the first dump {first_dump} is still retained among {} manifests", manifests.len());
+    let newest = manifests.iter()
+        .max_by_key(|manifest| (manifest.wal_sequence, manifest.index_log_sequence, manifest.created_unix_ms))
+        .expect("no manifest retained")
+        .clone();
+    let named = newest.bucket_ids.iter().copied()
+        .chain(newest.carried_bucket_summaries.iter().map(|summary| summary.routing_bucket))
+        .collect::<std::collections::BTreeSet<_>>();
+    // NON-VACUITY: the newest dump selected only a few buckets, so the rest are carried.
+    assert!(newest.bucket_ids.len() <= CAP && !newest.carried_bucket_summaries.is_empty(),
+        "the newest dump selected {} buckets and carried {}; the cap did not bind",
+        newest.bucket_ids.len(), newest.carried_bucket_summaries.len());
     drop(runtime);
     crate::wal::set_wal_segment_bytes_for_test(None);
 
     let reopened = open(dir.path());
     let gone = missing(&reopened, &latest);
     assert!(gone.is_empty(), "{} keys wrong or missing after the restart, first {:?}", gone.len(), &gone[..gone.len().min(5)]);
+    let occupied = (0..KEYS)
+        .map(|item| reopened.routing_bucket_for_key(1, &key_at(item)))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(occupied.is_subset(&named),
+        "the newest dump names {} buckets, but keys live in {}", named.len(), occupied.len());
+    drop(reopened);
+
+    // A FRESH STORE INSTALLS THE NEWEST RETAINED DUMP AND READS EVERY KEY: with the older dumps
+    // pruned, it alone has to hold the whole shard. Same blocks, no index, no log.
+    let fresh = tempfile::tempdir().unwrap();
+    copy_tree(&dir.path().join("blocks"), &fresh.path().join("blocks"));
+    let installer = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024,
+        fresh.path().join("cache"),
+        fresh.path().join("blocks"),
+        fresh.path().join("indexes"),
+    );
+    installer.install_bucket_dump_manifest(&newest).expect("install the newest retained dump on a fresh store");
+    drop(installer);
+    let installed = open(fresh.path());
+    let gone = missing(&installed, &latest);
+    assert!(gone.is_empty(), "{} keys wrong or missing after a fresh install of the newest dump, first {:?}",
+        gone.len(), &gone[..gone.len().min(5)]);
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
 }

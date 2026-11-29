@@ -2276,6 +2276,12 @@ message DurableBucketDumpManifest {
   // Highest tag, and EMPTY while the digest is computed.
   string checksum = 23;
   repeated DurableBucketDumpWalFrame wal_frames = 24;
+  // The state of every bucket this dump did NOT select, carried unchanged from the manifest before
+  // it. With `bucket_summaries` (the selected buckets) it names every bucket of the shard, so an
+  // older manifest is no longer the only record of a bucket nobody rewrote and can be pruned. Each
+  // entry is that bucket's state as of an earlier dump; it matches a live bucket only while the
+  // bucket is unchanged since then, and an unchanged bucket is held identically in this image.
+  repeated DurableBucketStorageSummary carried_bucket_summaries = 25;
 }
 
 message DurableBucketDumpWalFrame {
