@@ -2311,9 +2311,16 @@ impl BlockStore {
         // in a process that opens more than one store.
         let mut open_tally = BlockStoreReadTally::start();
         let mut stats = BlockStoreStats::default();
-        let (mut slabs, namespace, mut manifest_rebuilt, namespace_error) = match durable_namespace::open(&root, &mut open_tally, &mut stats) {
-            Ok((slabs, namespace, rebuilt)) => (slabs, namespace, rebuilt, None),
-            Err(error) => (BTreeMap::new(), durable_namespace::Catalog::default(), false, Some(error.to_string())),
+        // A root that could not be created yet holds nothing to recover. Open it as an empty store
+        // and let the first write create the directory, rather than keep the failed open as an
+        // error that refuses every later write after the path is fixed.
+        let root_is_dir = root.is_dir();
+        let (mut slabs, namespace, mut manifest_rebuilt, namespace_error) = match root_is_dir
+            .then(|| durable_namespace::open(&root, &mut open_tally, &mut stats))
+        {
+            None => (BTreeMap::new(), durable_namespace::Catalog::default(), false, None),
+            Some(Ok((slabs, namespace, rebuilt))) => (slabs, namespace, rebuilt, None),
+            Some(Err(error)) => (BTreeMap::new(), durable_namespace::Catalog::default(), false, Some(error.to_string())),
         };
         let mut slabs = slabs.into_iter().collect::<SlabCatalog>();
         let latest_slab_id = latest_slab_id_at(&root).unwrap_or_default();
@@ -2326,7 +2333,7 @@ impl BlockStore {
         // counter here used to mean reading every block header in every slab to work out one
         // integer -- on a live-store copy, the bulk of a steady-state open.
         let next_block_id = 0;
-        let reconciled = if namespace_error.is_none() {
+        let reconciled = if namespace_error.is_none() && root_is_dir {
             slab_manifest::reconcile_with_identity(&root, &mut slabs, &namespace)
         } else { Ok(Default::default()) };
         let (reconciled, mut recovery_error) = match reconciled {
