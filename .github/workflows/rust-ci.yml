@@ -189,6 +189,47 @@ jobs:
           path: /tmp/key-state-records/*.log
           if-no-files-found: error
 
+      - name: cargo test (detached maintenance captures, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/maintenance-captures
+          passed_tests=0
+          for t in \
+            engine::state::checkpoint_capture::tests::checkpoint_capture_rebuilds_exact_state_after_writer_progress \
+            engine::state::checkpoint_capture::tests::checkpoint_capture_preserves_empty_groups_and_dirty_key_shapes \
+            engine::state::checkpoint_capture::tests::checkpoint_capture_preserves_lineage_and_bucket_dump_expiry_projection \
+            engine::state::checkpoint_capture::tests::checkpoint_capture_restores_released_buckets_without_changing_live_eviction \
+            engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_matches_the_locked_result_in_both_modes \
+            engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_allows_writer_progress_before_digest_completion \
+            engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_preserves_manifest_annotations_without_pinning_the_image \
+            engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_does_not_cover_a_later_generation \
+            engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_metadata_scales_with_buckets_and_keeps_dirty_only_rows \
+            engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_defers_identity_resolution_and_preserves_entry_details
+          do
+            log="/tmp/maintenance-captures/${t//::/_}.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 10 ]
+
+      - name: Retain maintenance capture execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-capture-execution
+          path: /tmp/maintenance-captures/*.log
+          if-no-files-found: error
+
       - name: cargo test (slab lifecycle admission and recovery, hard gate)
         timeout-minutes: 30
         run: |

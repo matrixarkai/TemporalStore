@@ -444,6 +444,31 @@ pub(super) fn capture_live_listing(shard: &ShardState) -> LiveListing {
     }
 }
 
+/// Owned metadata reuses the existing selected-summary fold and its generation rules.
+pub(super) struct BucketSummaryMetadata {
+    facts: BucketNodeFacts,
+}
+
+impl BucketSummaryMetadata {
+    pub(super) fn capture(shard: &ShardState) -> Self {
+        Self { facts: bucket_node_facts(shard) }
+    }
+
+    pub(super) fn summaries_from_entries(
+        self,
+        start: u32,
+        end: u32,
+        entries: &[LiveBlockEntry],
+    ) -> Vec<BucketStorageSummary> {
+        summaries_from_listing(start, end, entries, &self.facts)
+    }
+
+    #[cfg(test)]
+    pub(super) fn recorded_bucket_counts(&self) -> (usize, usize) {
+        (self.facts.nodes.len(), self.facts.dirty_object_counts.len())
+    }
+}
+
 /// [`capture_live_listing`] for a SET of buckets: the live blocks filed under those buckets and
 /// those buckets' own records, and nothing of the rest of the shard. The copy under the caller's
 /// read of the shard is O(the named buckets), not O(the shard).
@@ -1282,17 +1307,34 @@ pub(super) fn bucket_object_block_ownership_report_from_entries(
     report
 }
 
-pub(super) fn merge_last_dump_sequence(
-    mut summaries: Vec<BucketStorageSummary>,
-    manifest: &BucketDumpManifest,
-) -> Vec<BucketStorageSummary> {
-    let dumped_buckets = manifest.bucket_ids.iter().copied().collect::<BTreeSet<_>>();
-    for summary in &mut summaries {
-        if dumped_buckets.contains(&summary.routing_bucket) {
-            summary.last_dump_sequence = manifest.index_log_sequence;
+pub(super) struct BucketDumpSequenceAnnotation {
+    dumped_buckets: BTreeSet<u32>,
+    sequence: u64,
+}
+
+impl BucketDumpSequenceAnnotation {
+    pub(super) fn capture(manifest: &BucketDumpManifest) -> Self {
+        Self {
+            dumped_buckets: manifest.bucket_ids.iter().copied().collect(),
+            sequence: manifest.index_log_sequence,
         }
     }
-    summaries
+
+    pub(super) fn apply(self, mut summaries: Vec<BucketStorageSummary>) -> Vec<BucketStorageSummary> {
+        for summary in &mut summaries {
+            if self.dumped_buckets.contains(&summary.routing_bucket) {
+                summary.last_dump_sequence = self.sequence;
+            }
+        }
+        summaries
+    }
+}
+
+pub(super) fn merge_last_dump_sequence(
+    summaries: Vec<BucketStorageSummary>,
+    manifest: &BucketDumpManifest,
+) -> Vec<BucketStorageSummary> {
+    BucketDumpSequenceAnnotation::capture(manifest).apply(summaries)
 }
 
 pub(super) fn bucket_dump_manifest_comparable_summaries(

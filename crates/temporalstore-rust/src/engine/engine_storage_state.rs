@@ -18,6 +18,9 @@ use super::object_rows::ObjectRows;
 /// Canonical non-String rows grow without rebuilding a hash table under the owner guard.
 pub(super) type ObjectTable = BTreeMap<ModelKey, super::object_record::ObjectSlot>;
 
+#[path = "checkpoint_capture.rs"]
+pub(in crate::engine) mod checkpoint_capture;
+
 /// WHICH FLAVOUR OF DIRTINESS A MARK IS, as a field rather than as a key prefix.
 ///
 /// One map holds both, and it used to tell them apart by testing whether the key began

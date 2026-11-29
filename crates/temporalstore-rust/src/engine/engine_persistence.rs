@@ -186,29 +186,29 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
     ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication)> {
-        self.capture_shard_checkpoint_with(shard_id, ShardState::clone)
+        self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_checkpoint)
     }
 
     pub(super) fn capture_bucket_dump_checkpoint(
         &self,
         shard_id: ShardId,
     ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication)> {
-        self.capture_shard_checkpoint_with(shard_id, ShardState::clone_for_bucket_dump)
+        self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_bucket_dump_checkpoint)
     }
 
     fn capture_shard_checkpoint_with(
         &self,
         shard_id: ShardId,
-        copy: fn(&ShardState) -> ShardState,
+        copy: fn(&ShardState) -> state::checkpoint_capture::ShardCheckpointCapture,
     ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication)> {
-        let (mut snapshot, publication) = self.shards.with_state(shard_id, |shard| {
+        let (captured, anchor, publication) = self.shards.with_state(shard_id, |shard| {
             let shard = shard?;
             let anchor = shard.checkpoint_wal_sequence()?;
             let publication = self.checkpoint_publications.capture(shard_id);
-            let mut snapshot = copy(shard);
-            snapshot.applied_wal_sequence = Some(anchor);
-            Some((snapshot, publication))
+            Some((copy(shard), anchor, publication))
         })?;
+        let mut snapshot = captured.finish();
+        snapshot.applied_wal_sequence = Some(anchor);
         // Release markers are memory-only. Persist complete block indexes in the owned
         // image without undoing eviction in the live shard or holding its read guard.
         storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
@@ -269,7 +269,7 @@ impl TemporalEngine {
             // needs reconstruction, which can run on an owned copy after unlocking.
             enum ServedIndex {
                 Bytes(Vec<u8>),
-                Released(ShardState),
+                Released(state::checkpoint_capture::ShardCheckpointCapture),
             }
             let served = self.shards.with_state(shard_id, |shard| {
                 let Some(shard) = shard else { return Ok(None); };
@@ -280,13 +280,14 @@ impl TemporalEngine {
                 let image = if shard.bucket_index.released_buckets.is_empty() {
                     ServedIndex::Bytes(serialize_index(shard))
                 } else {
-                    ServedIndex::Released(shard.clone())
+                    ServedIndex::Released(shard.capture_for_checkpoint())
                 };
                 Ok(Some(image))
             })?;
             match served {
                 Some(ServedIndex::Bytes(bytes)) => return Ok(bytes),
-                Some(ServedIndex::Released(mut snapshot)) => {
+                Some(ServedIndex::Released(captured)) => {
+                    let mut snapshot = captured.finish();
                     storage_bucket_internals::restore_released_buckets_in_checkpoint(
                         &mut snapshot, shard_id,
                     );
@@ -896,7 +897,7 @@ impl TemporalEngine {
         // these locks while acquiring the other.
         let (start_routing_bucket, end_routing_bucket) = self.shard_routing_range(shard_id);
         let Some(owner) = self.shards.handle(shard_id) else { return; };
-        let Some((mut snapshot, previous_anchor, anchor, publication)) =
+        let Some((captured, previous_anchor, anchor, publication)) =
             self.shards.with_handle_state_mut(&owner, |shard| {
             // Reconstruct everything the per-command bulk path deferred: promote
             // model-map blocks into bucket_index, rebuild the secondary views, refresh
@@ -944,11 +945,12 @@ impl TemporalEngine {
                         })
                         .unwrap_or(default_anchor);
                     let publication = self.checkpoint_publications.capture(shard_id);
-                    Some((shard.clone(), shard.applied_wal_sequence, anchor, publication))
+                    Some((shard.capture_for_checkpoint(), shard.applied_wal_sequence, anchor, publication))
                 }
                 None => None,
             }
         }) else { return; };
+        let mut snapshot = captured.finish();
         snapshot.applied_wal_sequence = Some(anchor);
         let index_bytes = serialize_index(&snapshot);
         drop(snapshot);

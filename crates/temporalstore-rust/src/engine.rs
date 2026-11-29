@@ -183,6 +183,7 @@ pub use compaction::{
     reset_container_batch_counts, CONTAINER_BATCH_ELEMENT_CAP,
 };
 mod storage_reporting;
+mod bucket_summary_snapshot;
 mod selected_owner_absence;
 mod qualified_empty_owners;
 #[path = "engine/engine_hashing.rs"]
@@ -3268,8 +3269,8 @@ impl TemporalEngine {
     }
 
     /// The summaries and, when `with_digests`, the live shard's per-bucket fingerprint digests,
-    /// both read off ONE listing of the shard's live blocks under one read of the shard. The two
-    /// used to be built by separate calls that each listed every live block.
+    /// both computed from one listing and its bucket metadata captured under one shard read.
+    /// Folding and hashing run after unlocking, with the same captured manifest annotations.
     pub(crate) fn bucket_storage_summaries_with_digests(
         &self,
         shard_id: ShardId,
@@ -3278,42 +3279,12 @@ impl TemporalEngine {
         Vec<BucketStorageSummary>,
         BTreeMap<u32, BucketFingerprintDigest>,
     ) {
-        let Some((listing, start, end)) = self.shards.with_state(shard_id, |shard| {
-            let shard = shard?;
-            let info = self
-                .infos
-                .read()
-                .expect("info lock poisoned")
-                .get(&shard_id)
-                .cloned();
-            let start = info
-                .as_ref()
-                .map(|info| info.start_routing_bucket)
-                .unwrap_or_default();
-            let end = info
-                .as_ref()
-                .map(|info| info.end_routing_bucket)
-                .unwrap_or(u32::MAX);
-            // ONLY THE COPY OUT OF THE SHARD RUNS UNDER ITS READ GUARD. Every writer takes the write
-            // guard for its whole command, so for as long as this guard is held no write is
-            // acknowledged. Building the summaries and the digests reads nothing of the shard, so it
-            // runs after the guard is released, and so does reading the latest manifest off disk.
-            let listing = capture_live_listing(shard);
-            Some((listing, start, end))
-        }) else {
+        let Some(snapshot) = self.capture_bucket_storage_summaries(shard_id, with_digests) else {
             return (Vec::new(), BTreeMap::new());
         };
         #[cfg(test)]
         storage_reporting::run_listing_released_hook();
-        let (summaries, digests) =
-            build_summaries_and_digests(shard_id, listing, start, end, with_digests);
-        let summaries =
-            if let Some(manifest) = latest_bucket_dump_manifest_shared_at(&self.index_dir, shard_id) {
-                merge_last_dump_sequence(summaries, &manifest)
-            } else {
-                summaries
-            };
-        (summaries, digests)
+        snapshot.finish()
     }
 
     /// What the reclaim plan asks of the shard, taken under ONE read of it: the dirty buckets and

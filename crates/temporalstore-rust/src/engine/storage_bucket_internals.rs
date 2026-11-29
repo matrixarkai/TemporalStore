@@ -1366,7 +1366,7 @@ pub(super) enum ModelWalkTally {
 /// `#[track_caller]` all the way down from the public walks, so a charge moved inward still
 /// attributes to the same source line it did when the wrapper counted.
 #[track_caller]
-fn note_live_block_scan(count: usize) {
+pub(super) fn note_live_block_scan(count: usize) {
     LIVE_BLOCK_SCAN_ENTRIES.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
     STAGE_LIVE_BLOCK_SCAN_ENTRIES.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
     let caller = std::panic::Location::caller();
@@ -5338,7 +5338,7 @@ pub(super) fn collect_model_live_block_entries_in_bucket(
     entries
 }
 
-fn restore_retained_inline_page_state(shard: &ShardState, entry: &mut LiveBlockEntry) {
+pub(super) fn restore_retained_inline_page_state(shard: &ShardState, entry: &mut LiveBlockEntry) {
     if entry.kind.as_str() != "string" { return; }
     let (start, end) = shard.routing_range();
     let bucket = entry.filed_bucket().unwrap_or_else(|| block_routing_bucket(&entry.object_key, start, end));
