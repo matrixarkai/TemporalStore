@@ -11,7 +11,7 @@ use temporalstore_rust::http::{json_response, parse_json};
 use temporalstore_rust::types::Status;
 use temporalstore_snapshot::object_store::FileObjectStore;
 
-const PAGE_SIZE: usize = 512;
+const INVENTORY_BATCH_LEN: usize = 512;
 pub(super) const MAX_REQUEST_BYTES: usize = 1024;
 
 #[derive(Deserialize)]
@@ -29,7 +29,7 @@ struct BlobEntry {
 }
 
 #[derive(Serialize)]
-struct Page {
+struct InventoryBatch {
     entries: Vec<BlobEntry>,
     next: Option<String>,
 }
@@ -63,8 +63,8 @@ fn partitions(path: &Path) -> io::Result<Vec<String>> {
     Ok(partitions)
 }
 
-fn inventory_page(path: &Path, partition: &str, after: &str) -> io::Result<Page> {
-    let mut names = BinaryHeap::with_capacity(PAGE_SIZE + 1);
+fn inventory_page(path: &Path, partition: &str, after: &str) -> io::Result<InventoryBatch> {
+    let mut names = BinaryHeap::with_capacity(INVENTORY_BATCH_LEN + 1);
     for file in children(path)?.into_iter().flatten() {
         let file = file?;
         let Ok(name) = file.file_name().into_string() else {
@@ -73,16 +73,16 @@ fn inventory_page(path: &Path, partition: &str, after: &str) -> io::Result<Page>
         if name.as_str() <= after || !hex_identifier(&name, 64) || !name.starts_with(partition) {
             continue;
         }
-        if names.len() < PAGE_SIZE + 1 || names.peek().is_some_and(|last| &name < last) {
+        if names.len() < INVENTORY_BATCH_LEN + 1 || names.peek().is_some_and(|last| &name < last) {
             names.push(name);
-            if names.len() > PAGE_SIZE + 1 {
+            if names.len() > INVENTORY_BATCH_LEN + 1 {
                 names.pop();
             }
         }
     }
 
     let mut names = names.into_sorted_vec();
-    let next = if names.len() > PAGE_SIZE {
+    let next = if names.len() > INVENTORY_BATCH_LEN {
         names.pop();
         names.last().cloned()
     } else {
@@ -109,7 +109,7 @@ fn inventory_page(path: &Path, partition: &str, after: &str) -> io::Result<Page>
             modified_ms,
         });
     }
-    Ok(Page { entries, next })
+    Ok(InventoryBatch { entries, next })
 }
 
 fn inventory_path(store: &FileObjectStore, request: &InventoryRequest) -> Option<PathBuf> {
@@ -181,16 +181,16 @@ mod tests {
         let partition = path.join("ab");
         fs::create_dir_all(&partition).unwrap();
         fs::write(partition.join(".blob-upload-incomplete"), b"incomplete").unwrap();
-        for n in (0..PAGE_SIZE + 2).rev() {
+        for n in (0..INVENTORY_BATCH_LEN + 2).rev() {
             fs::write(partition.join(format!("ab{n:062x}")), b"data").unwrap();
         }
         assert_eq!(partitions(&path).unwrap(), ["ab"]);
         let page = inventory_page(&partition, "ab", "").unwrap();
-        assert_eq!(page.entries.len(), PAGE_SIZE);
+        assert_eq!(page.entries.len(), INVENTORY_BATCH_LEN);
         assert_eq!(page.entries[0].id, format!("ab{:062x}", 0));
         assert_eq!(page.entries[0].size, 4);
         let last = page.next.unwrap();
-        assert_eq!(last, format!("ab{:062x}", PAGE_SIZE - 1));
+        assert_eq!(last, format!("ab{:062x}", INVENTORY_BATCH_LEN - 1));
         let tail = inventory_page(&partition, "ab", &last).unwrap();
         assert_eq!(tail.entries.len(), 2);
         assert!(tail.next.is_none());
