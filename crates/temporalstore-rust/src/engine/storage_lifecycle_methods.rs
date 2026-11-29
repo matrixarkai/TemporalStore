@@ -3162,9 +3162,37 @@ impl TemporalEngine {
         let retained_inline = release.released_buckets.iter().copied().collect::<BTreeSet<_>>();
         let mut dump_manifest_ids = Vec::new();
         if dump_before_evict {
+            // A VICTIM IS DUMPED WHEN ITS BUCKET IS DIRTY, NOT ONLY WHEN ONE OF ITS BLOCKS IS.
+            //
+            // The release refuses a dirty BUCKET (`BucketDirty`), and a bucket can be dirty while
+            // every block it holds is clean -- a durable write leaves its blocks clean and the
+            // bucket dirty until a dump captures it. Asking the blocks alone skipped exactly those
+            // victims: no dump ran, the bucket stayed dirty, and the release that follows refused
+            // it, so the round released nothing however many times it ran. The node's flag is the
+            // term the release reads, so it is the term that decides the dump.
+            let dirty_nodes = self.shards.with_state(shard_id, |shard| {
+                shard
+                    .map(|shard| {
+                        victims
+                            .iter()
+                            .filter(|victim| {
+                                shard
+                                    .bucket_index
+                                    .bucket_map
+                                    .get(&victim.routing_bucket)
+                                    .is_some_and(|node| node.dirty())
+                            })
+                            .map(|victim| victim.routing_bucket)
+                            .collect::<BTreeSet<_>>()
+                    })
+                    .unwrap_or_default()
+            });
             let dirty_buckets = victims
                 .iter()
-                .filter(|victim| victim.dirty_object_count > 0 && !retained_inline.contains(&victim.routing_bucket))
+                .filter(|victim| {
+                    (victim.dirty_object_count > 0 || dirty_nodes.contains(&victim.routing_bucket))
+                        && !retained_inline.contains(&victim.routing_bucket)
+                })
                 .map(|victim| victim.routing_bucket)
                 .collect::<Vec<_>>();
             if !dirty_buckets.is_empty() {
