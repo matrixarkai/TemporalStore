@@ -15,6 +15,9 @@ use super::hll::Hll;
 use super::hash_field_map::HashFieldMap;
 use super::object_rows::ObjectRows;
 
+/// Canonical non-String rows grow without rebuilding a hash table under the owner guard.
+pub(super) type ObjectTable = BTreeMap<ModelKey, super::object_record::ObjectSlot>;
+
 /// WHICH FLAVOUR OF DIRTINESS A MARK IS, as a field rather than as a key prefix.
 ///
 /// One map holds both, and it used to tell them apart by testing whether the key began
@@ -1974,7 +1977,7 @@ impl<'a> BlockKeysByPosition<'a> {
     pub(super) fn from_parts_for_keys_by_position<'k>(
         objects: &'a BTreeMap<
             super::storage_bucket_internals::StoredModelKind,
-            HashMap<ModelKey, super::object_record::ObjectSlot>,
+            ObjectRows,
         >,
         lookup: &'a ObjectBlockLookup,
         keys: impl IntoIterator<Item = &'k str>,
@@ -1987,7 +1990,7 @@ impl<'a> BlockKeysByPosition<'a> {
     fn from_parts_for_keys_impl<'k, const WITH_HANDLES: bool>(
         objects: &'a BTreeMap<
             super::storage_bucket_internals::StoredModelKind,
-            HashMap<ModelKey, super::object_record::ObjectSlot>,
+            ObjectRows,
         >,
         lookup: &'a ObjectBlockLookup,
         keys: impl IntoIterator<Item = &'k str>,
@@ -10766,6 +10769,10 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         _adopted_hashed +=
             adopt_canonical_key_allocations_in_object_rows(table, &bucket_index.object_block_lookup);
     }
+    // Pack existing flat tables without creating absent kinds or changing String filing.
+    for table in bucket_index.objects.values_mut().filter_map(ObjectRows::flat_mut) {
+        repack_btree_map(table);
+    }
     // THE CONTROL-STATE COUNTERS ARE IN `counter_series` NOW, so this pass reaches them
     // through the domain's table rather than through a field. Dropping the term would
     // have cost every control-state key its canonical handle with NOTHING failing: the
@@ -11385,7 +11392,7 @@ static NO_ROLLUPS_IN_THIS_DOMAIN: std::sync::OnceLock<
     HashMap<String, super::control_rollup::RollupEntry>,
 > = std::sync::OnceLock::new();
 
-static NO_OBJECTS_OF_THIS_KIND: std::sync::OnceLock<HashMap<ModelKey, super::object_record::ObjectSlot>> =
+static NO_OBJECTS_OF_THIS_KIND: std::sync::OnceLock<ObjectTable> =
     std::sync::OnceLock::new();
 
 impl ShardState {
@@ -11817,7 +11824,7 @@ impl ShardState {
     pub(super) fn objects_of_kind_mut(
         &mut self,
         kind: super::storage_bucket_internals::StoredModelKind,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &mut ObjectTable {
         assert_ne!(kind, super::storage_bucket_internals::StoredModelKind::String,
             "String mutation requires its owner-aware door");
         self.bucket_index.objects.entry(kind).or_default().flat_mut()
@@ -11827,14 +11834,14 @@ impl ShardState {
     pub(super) fn objects_of_kind(
         &self,
         kind: super::storage_bucket_internals::StoredModelKind,
-    ) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &ObjectTable {
         assert_ne!(kind, super::storage_bucket_internals::StoredModelKind::String,
             "String reads require its owner-aware door");
         self.bucket_index
             .objects
             .get(&kind)
             .and_then(ObjectRows::flat)
-            .unwrap_or_else(|| NO_OBJECTS_OF_THIS_KIND.get_or_init(HashMap::new))
+            .unwrap_or_else(|| NO_OBJECTS_OF_THIS_KIND.get_or_init(ObjectTable::new))
     }
 
     /// The context pack audits, read from the consolidated map.
@@ -11852,25 +11859,25 @@ impl ShardState {
     /// `repack_decoded_btrees`, which reaches this kind's table through `bucket_index.objects` --
     /// the map left `ShardState`'s destructure when it became a field of `CoreIndex`, so the pass
     /// no longer has a binding for it at all.
-    pub(super) fn features(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn features(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::Feature)
     }
 
     /// The feature series, for writing. Creates the kind's inner table on first use.
     pub(super) fn features_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &mut ObjectTable {
         self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::Feature)
     }
 
-    pub(super) fn context_audits(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_audits(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextAudit)
     }
 
     /// The context pack audits, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_audits_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &mut ObjectTable {
         self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextAudit)
     }
 
@@ -11883,14 +11890,14 @@ impl ShardState {
     /// The value is an `ObjectSlot` rather than an `OwnedTimestampedSeries`, and both implement
     /// `TimestampedSeries` -- so every site reaching this map through a helper generic over
     /// `S: TimestampedSeries` is untouched by the move.
-    pub(super) fn context_summaries(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_summaries(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextSummary)
     }
 
     /// The context summaries, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_summaries_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &mut ObjectTable {
         self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextSummary)
     }
 
@@ -11903,14 +11910,14 @@ impl ShardState {
     /// The value is an `ObjectSlot` rather than an `OwnedTimestampedSeries`, and both implement
     /// `TimestampedSeries` -- so every site reaching this map through a helper generic over
     /// `S: TimestampedSeries` is untouched by the move.
-    pub(super) fn context_compressions(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_compressions(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextCompression)
     }
 
     /// The context compression events, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_compressions_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &mut ObjectTable {
         self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextCompression)
     }
 
@@ -11931,14 +11938,14 @@ impl ShardState {
     /// had to move to the slot's.
     pub(super) fn context_children(
         &self,
-    ) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextChild)
     }
 
     /// The context child refs, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_children_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &mut ObjectTable {
         self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextChild)
     }
 
@@ -11955,7 +11962,7 @@ impl ShardState {
     /// kind once.
     pub(super) fn control_state_blocks(
         &self,
-    ) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ControlState)
     }
 
@@ -12182,14 +12189,14 @@ impl ShardState {
     /// write going through the read accessor in this very change. A name grep does not find a
     /// four-line delegating helper; the compiler does.
     /// The per-object index series.
-    pub(super) fn context_indexes(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_indexes(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextIndex)
     }
 
     /// The index series, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_indexes_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &mut ObjectTable {
         self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextIndex)
     }
 
@@ -12201,18 +12208,18 @@ impl ShardState {
     /// `(u64, ElementEntry)` is the same shape a slot already stores, so nothing about the
     /// representation strains; what differs is what the `u64` MEANS, and a reader who takes the
     /// `TimestampedSeries` vocabulary literally for this kind will read it wrong.
-    pub(super) fn context_entities(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_entities(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextEntity)
     }
 
     /// A node's entities, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_entities_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &mut ObjectTable {
         self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextEntity)
     }
 
-    pub(super) fn context_events(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_events(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextEvent)
     }
 
@@ -12226,7 +12233,7 @@ impl ShardState {
     /// helpers over `TimestampedSeriesWrite` can be handed this map directly.
     pub(super) fn context_events_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &mut ObjectTable {
         self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextEvent)
     }
 

@@ -499,7 +499,7 @@ impl Occupancy {
 // event series map is keyed by `ModelKey` and the rest by `String`. The body only walks
 // values, so the key needs no bound at all.
 fn series_occupancy<K, S: crate::engine::timestamped_series::TimestampedSeries>(
-    map: &std::collections::HashMap<K, S>,
+    map: &std::collections::BTreeMap<K, S>,
 ) -> Occupancy {
     let mut occ = Occupancy::default();
     for series in map.values() {
@@ -7173,7 +7173,7 @@ fn which_series_maps_the_grouped_shape_would_help() {
         // is simply measured against its new resident form.
         fn weigh<S>(
             label: &str,
-            map: &std::collections::HashMap<std::sync::Arc<str>, S>,
+            map: &std::collections::BTreeMap<std::sync::Arc<str>, S>,
         ) -> (Occupancy, u64, u64)
         where
             S: crate::engine::timestamped_series::TimestampedSeries + Clone,
@@ -7604,14 +7604,14 @@ fn what_the_four_converted_context_maps_cost() {
         // four separate calls.
         fn weigh<S>(
             label: &str,
-            map: &HashMap<std::sync::Arc<str>, S>,
+            map: &BTreeMap<std::sync::Arc<str>, S>,
         ) -> (Occupancy, u64, u64, usize)
         where
             S: crate::engine::timestamped_series::TimestampedSeries + Clone,
         {
             let mut occ = Occupancy::default();
-            let mut rebuilt: HashMap<std::sync::Arc<str>, BTreeMap<u64, crate::block_store::ElementEntry>> =
-                HashMap::with_capacity(map.len());
+            let mut rebuilt: BTreeMap<std::sync::Arc<str>, BTreeMap<u64, crate::block_store::ElementEntry>> =
+                BTreeMap::new();
             for (key, series) in map.iter() {
                 occ.observe(series.len());
                 // THROUGH THE TRAIT, not an inherent `to_btree`: a generic function cannot call one,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use std::collections::{btree_map, hash_map, BTreeSet, HashMap};
+use std::collections::{btree_map, BTreeSet};
 
 use serde::ser::{SerializeSeq, SerializeTuple};
 use serde::{Deserialize, Serialize};
@@ -9,14 +9,14 @@ use serde::{Deserialize, Serialize};
 use super::filed_string_rows::{FiledRowsIter, FiledRowsIterMut, FiledStringOwner, FiledStringRows};
 use super::hashing::block_routing_bucket;
 use super::object_record::ObjectSlot;
-use super::state::ModelKey;
+use super::state::{ModelKey, ObjectTable};
 
 type Bounds = (u32, u32);
 const OWNER_ROWS_VERSION: &str = "string_owner_rows_v1";
 
 #[derive(Clone, Debug)]
 pub(super) enum ObjectRows {
-    Flat(HashMap<ModelKey, ObjectSlot>),
+    Flat(ObjectTable),
     String {
         bounds: Bounds,
         rows: FiledStringRows,
@@ -25,7 +25,7 @@ pub(super) enum ObjectRows {
 }
 
 impl Default for ObjectRows {
-    fn default() -> Self { Self::Flat(HashMap::new()) }
+    fn default() -> Self { Self::Flat(ObjectTable::new()) }
 }
 
 impl<Q: AsRef<str> + ?Sized> std::ops::Index<&Q> for ObjectRows {
@@ -36,7 +36,7 @@ impl<Q: AsRef<str> + ?Sized> std::ops::Index<&Q> for ObjectRows {
 }
 
 pub(super) enum ObjectRowsIter<'a> {
-    Flat(hash_map::Iter<'a, ModelKey, ObjectSlot>),
+    Flat(btree_map::Iter<'a, ModelKey, ObjectSlot>),
     String(FiledRowsIter<'a>),
 }
 
@@ -51,7 +51,7 @@ impl<'a> Iterator for ObjectRowsIter<'a> {
 }
 
 pub(super) enum ObjectRowsIterMut<'a> {
-    Flat(hash_map::IterMut<'a, ModelKey, ObjectSlot>),
+    Flat(btree_map::IterMut<'a, ModelKey, ObjectSlot>),
     String(FiledRowsIterMut<'a>),
 }
 
@@ -90,7 +90,7 @@ impl Iterator for OwnerRowsIntoIter {
 }
 
 pub(super) enum ObjectRowsIntoIter {
-    Flat(hash_map::IntoIter<ModelKey, ObjectSlot>),
+    Flat(btree_map::IntoIter<ModelKey, ObjectSlot>),
     String {
         owners: btree_map::IntoIter<u32, FiledStringOwner>,
         current: Option<OwnerRowsIntoIter>,
@@ -143,7 +143,7 @@ impl IntoIterator for ObjectRows {
 
 impl FromIterator<(ModelKey, ObjectSlot)> for ObjectRows {
     fn from_iter<T: IntoIterator<Item = (ModelKey, ObjectSlot)>>(rows: T) -> Self {
-        Self::Flat(HashMap::from_iter(rows))
+        Self::Flat(ObjectTable::from_iter(rows))
     }
 }
 
@@ -163,11 +163,11 @@ impl ObjectRows {
         Self::String { bounds, rows: FiledStringRows::default(), unverified: BTreeSet::new() }
     }
 
-    pub(super) fn flat(&self) -> Option<&HashMap<ModelKey, ObjectSlot>> {
+    pub(super) fn flat(&self) -> Option<&ObjectTable> {
         match self { Self::Flat(rows) => Some(rows), Self::String { .. } => None }
     }
 
-    pub(super) fn flat_mut(&mut self) -> Option<&mut HashMap<ModelKey, ObjectSlot>> {
+    pub(super) fn flat_mut(&mut self) -> Option<&mut ObjectTable> {
         match self { Self::Flat(rows) => Some(rows), Self::String { .. } => None }
     }
 
@@ -346,7 +346,7 @@ impl ObjectRows {
 }
 
 pub(super) enum ObjectRowsEntry<'a> {
-    Flat(hash_map::Entry<'a, ModelKey, ObjectSlot>),
+    Flat(btree_map::Entry<'a, ModelKey, ObjectSlot>),
     String { rows: &'a mut ObjectRows, key: ModelKey },
 }
 
@@ -430,7 +430,7 @@ impl<'de> Deserialize<'de> for ObjectRows {
                 f.write_str("an object map or versioned String owner rows")
             }
             fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-                HashMap::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                ObjectTable::deserialize(serde::de::value::MapAccessDeserializer::new(map))
                     .map(ObjectRows::Flat)
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -454,6 +454,7 @@ impl<'de> Deserialize<'de> for ObjectRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     fn reset_adoption_key_work() {
@@ -560,7 +561,7 @@ mod tests {
     #[test]
     fn legacy_rows_move_once_and_require_filing_before_selected_capture() {
         let key: ModelKey = Arc::from("legacy-row");
-        let mut rows = ObjectRows::Flat(HashMap::from([(key.clone(), ObjectSlot::default())]));
+        let mut rows = ObjectRows::Flat(ObjectTable::from([(key.clone(), ObjectSlot::default())]));
         rows.enable_string_owners((0, u32::MAX));
         assert!(rows.flat().is_none());
         assert_eq!(rows.len(), 1);
