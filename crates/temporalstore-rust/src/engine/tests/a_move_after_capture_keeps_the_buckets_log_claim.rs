@@ -190,3 +190,59 @@ fn a_bucket_scoped_move_takes_exactly_the_selected_buckets_values() {
             "{key} reads wrong after the move");
     }
 }
+
+/// A ROW FILED UNDER ANOTHER BUCKET, OR NOT YET VERIFIED, IS STILL MOVED WITH THE BUCKET ITS KEY
+/// ROUTES TO.
+///
+/// The move reads the selected buckets' filed rows plus the misfiled exceptions and the unverified
+/// rows routed into them. A row it missed would stay in the log while the dump's image claimed its
+/// bucket, which is a lost value once the log is trimmed. Two keys of the busiest bucket are
+/// re-filed under another bucket, one of them also marked unverified. A move of that bucket must take
+/// every one of its keys, and nothing outside it.
+#[test]
+fn a_misfiled_or_unverified_row_moves_with_the_bucket_its_key_routes_to() {
+    const KEYS: usize = 200;
+    let _on = crate::engine::value_once_in_test(true);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let keys = (0..KEYS).map(|item| format!("misfiled-move-{item:05}")).collect::<Vec<_>>();
+    for key in &keys {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: key.clone(), value: format!("value-of-{key}").into_bytes() },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    assert_eq!(engine.wal_resident_block_count(1), KEYS);
+    let mut by_bucket = std::collections::BTreeMap::<u32, Vec<String>>::new();
+    for key in &keys {
+        by_bucket.entry(engine.routing_bucket_for_key(1, key)).or_default().push(key.clone());
+    }
+    let (&bucket, members) = by_bucket.iter().max_by_key(|(_, members)| members.len()).unwrap();
+    assert!(members.len() >= 2, "the fixture needs two keys in one bucket");
+    let elsewhere = (0..=1023u32).find(|id| *id != bucket).unwrap();
+    let (misfiled, unverified) = (members[0].clone(), members[1].clone());
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        let rows = shard.strings_mut();
+        let crate::engine::object_rows::ObjectRows::String { rows, unverified: marks, .. } = rows else {
+            panic!("strings are not filed by owner bucket");
+        };
+        for key in [&misfiled, &unverified] {
+            let slot = rows.remove(key, bucket).expect("the row exists under its own bucket");
+            rows.insert(std::sync::Arc::from(key.as_str()), bucket, elsewhere, slot);
+        }
+        marks.insert(std::sync::Arc::from(unverified.as_str()));
+    });
+    let selected = std::collections::BTreeSet::from([bucket]);
+    assert_eq!(engine.materialize_resident_blocks_in_buckets(1, &selected), members.len(),
+        "the move must take every key routed to the bucket, including the re-filed ones");
+    assert_eq!(engine.wal_resident_block_count(1), KEYS - members.len());
+    engine.cache().invalidate_shard(1).unwrap();
+    for key in &keys {
+        let response = engine.execute(ExecuteRequest { shard_id: 1, command: Command::StringGet { key: key.clone() } });
+        assert!(matches!(&response.response,
+            CommandResponse::Bytes { value: Some(bytes) } if *bytes == format!("value-of-{key}").into_bytes()),
+            "{key} reads wrong after the move");
+    }
+}
