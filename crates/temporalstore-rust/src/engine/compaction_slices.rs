@@ -97,6 +97,9 @@ thread_local! {
     pub(super) static FAIL_FINAL_RELOCATION_APPEND: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
+    pub(super) static FINISH_WITHOUT_IMAGE: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
 }
 
 /// What one guarded step of a pass hands back: its result, or a finished pass whose image is to be
@@ -104,6 +107,21 @@ thread_local! {
 enum SliceStep {
     Finished(Result<SliceProgress, Status>),
     PublishOffGuard(Box<OffGuardPublish>),
+    /// A finished pass whose moves are all to be named by durable relocation records: no image is
+    /// captured under the guard, and none is written unless a record could not be made durable.
+    FinishWithoutImage(Box<SlicedPass>),
+}
+
+/// Whether a finish whose every move is on a durable relocation record skips the whole-shard image.
+/// Tests opt in, so the tests of the image-writing finish keep exercising it.
+#[cfg(not(test))]
+fn finish_without_image_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+fn finish_without_image_enabled() -> bool {
+    FINISH_WITHOUT_IMAGE.with(std::cell::Cell::get)
 }
 
 /// A finished pass and the checkpoint captured for it under the guard: the image, the WAL anchor it
@@ -121,6 +139,22 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static OFF_GUARD_BEFORE_ANCHOR: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
         const { std::cell::RefCell::new(None) };
+    /// A record-only finish, after the barrier and before the last records are appended.
+    pub(super) static NO_IMAGE_BEFORE_LAST_RECORD: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
+        const { std::cell::RefCell::new(None) };
+    /// A record-only finish, after the last records are durable and before the pin is released.
+    pub(super) static NO_IMAGE_BEFORE_PIN_RELEASE: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn no_image_hook(
+    hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>>>,
+    engine: &TemporalEngine,
+) {
+    if let Some(hook) = hook.with(|cell| cell.borrow_mut().take()) {
+        hook(engine);
+    }
 }
 
 /// Keys a slice moves when the caller does not say.
@@ -358,6 +392,22 @@ impl TemporalEngine {
                 return Ok(SliceStep::Finished(Ok(SliceProgress::More)));
             }
             let mut pass = slot.take().expect("the pass is in flight");
+            // NO IMAGE AT ALL when the relocation records can carry the pass: every slice so far made
+            // its records durable, nothing log-resident is to be retired, and the bucket index is kept
+            // complete by the write path. The guard is released here with nothing captured; the last
+            // records are written after it (see `finish_without_image`).
+            // NOT IN BULK-INGEST MODE: its portable export reads the base image file as it is, without
+            // the index log, so the base must name where the blocks are.
+            if moved.is_ok()
+                && finish_without_image_enabled()
+                && !crate::engine::bulk_ingest_mode()
+                && pass.records_failed == 0
+                && self.finish_can_publish_off_guard(shard_id, &pass)
+                && self.bucket_index_is_confirmed_authoritative(shard)
+            {
+                phase_timing("finish_guarded", shard_id, std::time::Instant::now());
+                return Ok(SliceStep::FinishWithoutImage(Box::new(pass)));
+            }
             // THE IMAGE IS CUT OUTSIDE THE SHARD GUARD when nothing in the finish needs the guard past
             // the capture: no log-resident block to retire. Under the guard the finish only completes
             // the index, refreshes the flags and captures; the barrier, the serialize and the durable
@@ -401,6 +451,78 @@ impl TemporalEngine {
                 phase_timing("finish", shard_id, started);
                 pass_summary(shard_id, &pass, result.is_ok());
                 result.map(|()| SliceProgress::Done)
+            }
+            SliceStep::FinishWithoutImage(pass) => {
+                let started = std::time::Instant::now();
+                let (pass, result) = self.finish_without_image(
+                    shard_id, *pass, start_routing_bucket, end_routing_bucket,
+                );
+                phase_timing("finish", shard_id, started);
+                pass_summary(shard_id, &pass, result.is_ok());
+                result.map(|()| SliceProgress::Done)
+            }
+        }
+    }
+
+    /// Finish a pass on its relocation records alone. After the barrier the last records are made
+    /// durable; when every moved block is then named by a durable record, the pin is released and no
+    /// image is written. Every load folds those records onto the base it reads (they carry no WAL
+    /// anchor, so no base is taken to reflect them), and the index-log sweep keeps a record until a
+    /// published image has captured it, so the old slabs are no longer needed by any durable state.
+    /// When a record is missing, the finish falls back to capturing and publishing the image.
+    fn finish_without_image(
+        &self,
+        shard_id: ShardId,
+        mut pass: SlicedPass,
+        start_routing_bucket: u32,
+        end_routing_bucket: u32,
+    ) -> (SlicedPass, Result<(), Status>) {
+        let barrier_started = std::time::Instant::now();
+        if let Err(barrier) = self.compaction_barrier() {
+            self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+            return (pass, Err(Status::error(
+                "block_compaction_failed",
+                format!("durability barrier failed before the last relocation records: {barrier}"),
+            )));
+        }
+        phase_timing("finish_barrier", shard_id, barrier_started);
+        #[cfg(test)]
+        no_image_hook(&NO_IMAGE_BEFORE_LAST_RECORD, self);
+        // The barrier just synced every block, so the last records follow it with no second sync.
+        // The append is fsynced before it returns: THAT is the commit point of this finish, and
+        // the pin may only be released after it.
+        let records_started = std::time::Instant::now();
+        self.flush_relocation_records(shard_id, &mut pass, false);
+        phase_timing("finish_records", shard_id, records_started);
+        if pass.records_failed == 0
+            && pass.pending_relocations.is_empty()
+            && pass.records_written == pass.rewritten_block_refs
+        {
+            #[cfg(test)]
+            no_image_hook(&NO_IMAGE_BEFORE_PIN_RELEASE, self);
+            self.clear_unpublished_compaction(shard_id);
+            self.compaction_rounds
+                .write()
+                .expect("compaction round lock poisoned")
+                .remove(&shard_id);
+            if pass.rewritten_block_refs > 0 {
+                self.block_store
+                    .mark_write_window_at_compaction(pass.bytes_written_before_relocation);
+            }
+            return (pass, Ok(()));
+        }
+        // A record is missing: the old slabs stay pinned and the image is published instead.
+        let prepared = self.shards.with_state_mut(shard_id, |shard| match shard {
+            Some(shard) => self.prepare_off_guard_publish(
+                shard_id, shard, pass, start_routing_bucket, end_routing_bucket,
+            ),
+            None => Err((pass, Status::error("shard_not_loaded", "shard is not loaded"))),
+        });
+        match prepared {
+            Ok(publish) => self.publish_off_guard(shard_id, publish),
+            Err((pass, status)) => {
+                self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+                (pass, Err(status))
             }
         }
     }
