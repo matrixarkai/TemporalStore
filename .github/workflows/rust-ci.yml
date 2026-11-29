@@ -162,6 +162,39 @@ jobs:
           name: mem0-heuristic-launcher
           path: /tmp/mem0-heuristic-launcher.log
 
+      - name: Recorded container ordinal checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/recorded-ordinal-checks
+          passed_tests=0
+          for t in \
+            engine::recorded_map::recorded_ordinal_tests::cache_does_not_change_clone_equality_or_wire_bytes \
+            engine::recorded_map::recorded_ordinal_tests::replacing_the_highest_member_does_not_repeat_the_resident_scan \
+            engine::recorded_map::recorded_ordinal_tests::mutations_replay_and_compaction_cannot_keep_stale_maxima \
+            engine::recorded_map::recorded_ordinal_tests::durable_fold_and_reconcile_invalidate_prior_summaries
+          do
+            log="/tmp/recorded-ordinal-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 4 ]
+
+      - name: Retain recorded ordinal execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recorded-ordinal-checks
+          path: /tmp/recorded-ordinal-checks/
+
       - name: Sparse journal and serving buffer checks
         timeout-minutes: 60
         env:
@@ -1178,7 +1211,7 @@ jobs:
           set -o pipefail
           cargo test -p temporalstore-rust --lib --features alloc-probe affected_bucket_survivors \
             -- --test-threads=1 --nocapture 2>&1 | tee /tmp/affected-bucket-gate.log
-          grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/affected-bucket-gate.log
+          grep -q 'test result: ok\. 5 passed; 0 failed;' /tmp/affected-bucket-gate.log
 
       - name: Retention and block ownership checks
         timeout-minutes: 30
