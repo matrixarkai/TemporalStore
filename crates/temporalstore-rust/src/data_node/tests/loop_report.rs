@@ -2048,3 +2048,72 @@ fn a_quiet_round_by_stage_p50_and_p99() {
         );
     }
 }
+
+/// Measurement harness, not a gate: `--ignored --nocapture`, `LOOP_KEYS=<n>` (default 100000).
+/// Which call sites hold the shard table guard, and for how long, during tick-loop cycles of a
+/// shard taking writes. A cycle is the five heavy slots once each; the hold probe is on only while
+/// the cycle runs, so the seed writes and the test's own writes are not in the table.
+#[test]
+#[ignore]
+fn which_sites_hold_the_shard_guard_during_tick_cycles() {
+    use crate::data_node::round_budget::ShardRoundState;
+    use crate::engine::shard_guard;
+    let keys = std::env::var("LOOP_KEYS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(100_000usize);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), keys);
+    let options = StorageManagerOptions {
+        dirty_bucket_pressure: 1,
+        min_undumped_wal_bytes: 1,
+        ..StorageManagerOptions::default()
+    };
+    let period = std::time::Duration::from_secs(600);
+    let engine = runtime.engine();
+    for (cycle, overwrites) in [("seeded", 0usize), ("overwritten", keys.min(20_000)), ("quiet", 0)] {
+        for index in 0..overwrites {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("loop-{index:06}"),
+                    value: vec![b'o'; 96],
+                },
+            });
+            assert!(response.status.ok, "write {index}: {:?}", response.status);
+        }
+        shard_guard::reset_holds();
+        shard_guard::set_hold_probe(true);
+        let started = std::time::Instant::now();
+        let mut state = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
+        let mut ticks = 0;
+        while runtime.run_storage_manager_tick(1, &options, &mut state, period).is_some() {
+            ticks += 1;
+            if ticks > 40 {
+                break;
+            }
+        }
+        shard_guard::set_hold_probe(false);
+        let (holds, dropped) = shard_guard::hold_report();
+        let write_total: u64 = holds.iter().filter(|h| h.write).map(|h| h.total_ns).sum();
+        eprintln!(
+            "HOLDS keys={keys} cycle={cycle} ticks={ticks} cycle_ms={} write_hold_total_ms={:.1} sites={} dropped={dropped}",
+            started.elapsed().as_millis(),
+            write_total as f64 / 1e6,
+            holds.len()
+        );
+        for hold in holds.iter().take(15) {
+            eprintln!(
+                "HOLD   {}:{} {} count={} max_ms={:.2} p99_le_ms={:.2} total_ms={:.1} entries_max={}",
+                hold.file,
+                hold.line,
+                if hold.write { "WRITE" } else { "read " },
+                hold.count,
+                hold.max_ns as f64 / 1e6,
+                hold.p99_ns as f64 / 1e6,
+                hold.total_ns as f64 / 1e6,
+                hold.entries_max
+            );
+        }
+    }
+}
