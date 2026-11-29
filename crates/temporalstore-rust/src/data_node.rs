@@ -93,7 +93,7 @@ use lifecycle::{
     validate_foreground_write_allowed_inner, validate_lifecycle_token_inner,
 };
 #[cfg(test)]
-use lifecycle::lifecycle_state_blocks_writes;
+use lifecycle::{count_read_pause, lifecycle_state_blocks_writes};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DataNodeRuntimeOptions {

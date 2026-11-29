@@ -362,7 +362,16 @@ pub(super) fn validate_foreground_write_allowed_inner(
     // No shard on this node is loading, reloading or unloading: nothing can refuse the write, so
     // it does not take the node-wide lifecycle lock. This is the case for every write outside a
     // shard transition.
-    if inner.lifecycle_blocking_writes.load(AtomicOrdering::SeqCst) == 0 {
+    //
+    // Why a zero read is safe: a transition raises the count (SeqCst, inside the lifecycle lock)
+    // in `record_lifecycle_state_inner` BEFORE it hands the shard to the engine, and it does both
+    // while holding the shard's generation write lock. So a write that reads zero read it before
+    // the transition began. A checked write holds the generation read lock across this check and
+    // its execution, so the transition waits for it rather than overlapping it.
+    let blocking = inner.lifecycle_blocking_writes.load(AtomicOrdering::SeqCst);
+    #[cfg(test)]
+    count_read_pause::fire(inner as *const DataNodeRuntimeInner as usize);
+    if blocking == 0 {
         return Ok(());
     }
     let lifecycle = inner
@@ -382,6 +391,34 @@ pub(super) fn validate_foreground_write_allowed_inner(
         ));
     }
     Ok(())
+}
+
+/// Test seam: parks one write of one runtime right after it reads the blocking count, so a test can
+/// start a transition while the write sits between that read and its execution.
+#[cfg(test)]
+pub(crate) mod count_read_pause {
+    use std::sync::{Arc, Mutex};
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+    static HOOK: Mutex<Option<(usize, Hook)>> = Mutex::new(None);
+
+    /// Installs a one-shot hook for the runtime whose inner state lives at `owner`.
+    pub(crate) fn install(owner: usize, hook: Hook) {
+        *HOOK.lock().expect("pause hook lock poisoned") = Some((owner, hook));
+    }
+
+    pub(crate) fn fire(owner: usize) {
+        let hook = {
+            let mut slot = HOOK.lock().expect("pause hook lock poisoned");
+            match &*slot {
+                Some((installed, _)) if *installed == owner => slot.take().map(|(_, hook)| hook),
+                _ => None,
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 /// The lifecycle states in which a shard refuses foreground writes.
