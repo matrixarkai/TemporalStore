@@ -570,6 +570,15 @@ impl BlockStore {
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
             let Some(mut ticket) = self.try_slab_operation(block_slab_id) else {
+                // Another operation owns this slab right now (a roll creating it, a purge, an
+                // install). It is kept either way; report it as current when a writer holds it,
+                // so a provisional slab mid-create reads as what it is.
+                if block_slab_id < retain_from_block_slab_id
+                    && self.catalog().protects_writer_slab(block_slab_id)
+                {
+                    retained_current.push(block_slab_id);
+                    retained_current_physical_bytes += slab_physical_bytes;
+                }
                 retained.push(block_slab_id);
                 retained_physical_bytes += slab_physical_bytes;
                 continue;
