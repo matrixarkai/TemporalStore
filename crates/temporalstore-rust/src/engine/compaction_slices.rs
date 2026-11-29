@@ -702,7 +702,7 @@ impl TemporalEngine {
         } else {
             None
         };
-        let chosen = self.shards.with_state_mut(shard_id, |shard| {
+        let chosen = self.shards.with_state_mut_capped(shard_id, "compaction_scan", |shard, visited| {
             #[cfg(test)]
             let _held = super::compaction::ShardGuardHeldForTest::enter();
             let Some(shard) = shard else {
@@ -768,6 +768,7 @@ impl TemporalEngine {
                 + sets.iter().map(|(_, members)| members.len()).sum::<usize>()
                 + unkeyed.len();
             phase_timing_elements("scan", shard_id, scan_started, elements);
+            visited.add(elements as u64);
             Ok(Some(keys))
         })?;
         let Some(keys) = chosen else {
@@ -857,7 +858,14 @@ impl TemporalEngine {
                 + unkeyed.len(),
         );
 
-        let step = self.shards.with_state_mut(shard_id, |shard| {
+        let round_elements = (strings.len()
+            + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
+            + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
+            + lists.iter().map(|(_, items)| items.len()).sum::<usize>()
+            + sets.iter().map(|(_, members)| members.len()).sum::<usize>()
+            + unkeyed.len()) as u64;
+        let step = self.shards.with_state_mut_capped(shard_id, "compaction_install", |shard, visited| {
+            visited.add(round_elements);
             #[cfg(test)]
             let _held = super::compaction::ShardGuardHeldForTest::enter();
             let Some(shard) = shard else {

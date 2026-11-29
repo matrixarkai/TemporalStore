@@ -3167,6 +3167,20 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-roll.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (capped maintenance holds do not grow with the store, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # Each capped maintenance step's largest write hold, in entries visited, must be the same at
+          # two store sizes five times apart. Pinned by exact name.
+          t=engine::tests::a_capped_maintenance_hold_does_not_grow_with_the_store::every_capped_compaction_hold_is_the_same_size_at_two_store_sizes
+          cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-holdcount.log
+          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-holdcount.log | head -1)
+          if [ "$ran" != "1" ]; then
+            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+            exit 1
+          fi
+          grep -q 'test result: ok. 1 passed' /tmp/pin-holdcount.log || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (sliced compaction groups, hard gate)
         timeout-minutes: 40
         run: |
