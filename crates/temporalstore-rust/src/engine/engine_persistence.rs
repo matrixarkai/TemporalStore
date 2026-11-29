@@ -28,6 +28,13 @@ pub(super) fn clear_durable_image_dirty_flags(shard: &mut ShardState) {
 mod catalog_checkpoint_retirement_tests;
 
 #[cfg(test)]
+thread_local! {
+    static CATALOG_PREFIX_BUDGET_FOR_TEST: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
 #[path = "ordered_restore_tests.rs"]
 mod ordered_restore_tests;
 
@@ -1222,9 +1229,12 @@ impl TemporalEngine {
         shard_id: ShardId,
         pending: &checkpoint_publication::PublishedCatalogPrefix,
     ) -> Result<CatalogPrefixStep, crate::index_log::IndexLogError> {
+        let max_entries = super::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND;
+        #[cfg(test)]
+        let max_entries = CATALOG_PREFIX_BUDGET_FOR_TEST.with(|budget| budget.get()).unwrap_or(max_entries);
         self.run_index_prefix_step(
             shard_id, pending, pending.authority.cut(),
-            super::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
+            max_entries,
         )
     }
 
@@ -1293,6 +1303,7 @@ impl TemporalEngine {
                 let step = match other {
                     PreparedCatalogPrefix::Ineligible => CatalogPrefixStep::Ineligible,
                     PreparedCatalogPrefix::Pinned => CatalogPrefixStep::Pinned,
+                    PreparedCatalogPrefix::NeedsRelocationProof => CatalogPrefixStep::NeedsRelocationProof,
                     _ => CatalogPrefixStep::Blocked,
                 };
                 let keep = matches!(&step, CatalogPrefixStep::Pinned);
@@ -1364,11 +1375,16 @@ impl TemporalEngine {
                 None => Ok(CatalogPrefixStep::Stale),
             }
         });
-        let legacy_sweep = matches!(&bounded, None | Some(Ok(CatalogPrefixStep::Ineligible)));
+        // Only canonical relocations request the captured-piece sweep. A general
+        // refusal (including a zero budget or stale origin) must not escalate work.
+        let legacy_sweep = matches!(
+            &bounded,
+            None | Some(Ok(CatalogPrefixStep::Ineligible | CatalogPrefixStep::NeedsRelocationProof))
+        );
         let index_gc = match bounded {
             Some(Ok(CatalogPrefixStep::Removed(report))) => Some(report),
             Some(Ok(CatalogPrefixStep::Pending | CatalogPrefixStep::Stale
-                | CatalogPrefixStep::Blocked | CatalogPrefixStep::Pinned)) => {
+                | CatalogPrefixStep::Pinned | CatalogPrefixStep::Blocked)) => {
                 let bytes = self.index_log_store.log_len_bytes(shard_id);
                 Some(crate::index_log::IndexLogGcReport {
                     shard_id, bytes_before: bytes, bytes_after: bytes, rewrite_skipped: true,
@@ -1376,7 +1392,7 @@ impl TemporalEngine {
                 })
             }
             Some(Err(_)) => None,
-            None | Some(Ok(CatalogPrefixStep::Ineligible)) => {
+            None | Some(Ok(CatalogPrefixStep::Ineligible | CatalogPrefixStep::NeedsRelocationProof)) => {
                 // Keep the existing certificate for relocation and active-piece work.
                 self.index_log_store.gc_reflected_after_relocations(
                     shard_id, wal_anchor, meta_sequence, min_reclaimable_bytes, &relocations,
