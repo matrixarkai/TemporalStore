@@ -1770,7 +1770,9 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
 /// The reclaim_index stage counts each dump it writes under the reason that issued it. With the
 /// reclaim_wal stage capped at one bucket a round, the dirty buckets it leaves are dumped by the
 /// index stage under the WAL gate (its index log is far below the forced floor). The control
-/// lets the reclaim_wal stage dump everything, which leaves the index stage nothing to write.
+/// lets the reclaim_wal stage dump everything, which leaves the index stage nothing to write. Both
+/// runs open the WAL gate with a one-byte threshold: the shipped 128 MiB would keep every stage
+/// from dumping, and the control would pass with nothing tested.
 #[test]
 fn the_index_stage_counts_a_dump_under_the_reason_that_issued_it() {
     let run = |wal_stage_cap: usize| {
@@ -1787,6 +1789,7 @@ fn the_index_stage_counts_a_dump_under_the_reason_that_issued_it() {
         let report = runtime.run_storage_manager_once(1, StorageManagerOptions {
             max_dump_buckets_per_round: wal_stage_cap,
             min_undumped_wal_records: 1,
+            min_undumped_wal_bytes: 1,
             dirty_bucket_pressure: 1,
             ..StorageManagerOptions::default()
         });
