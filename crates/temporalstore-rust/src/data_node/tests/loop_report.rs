@@ -2002,6 +2002,55 @@ fn a_quiet_tick_cycle_walks_no_live_block_at_any_scale() {
     }
 }
 
+/// THE METRICS REAP RUNS ON EVERY TICK AND LAST, NOT ONCE A PERIOD INSIDE THE MEMORY SLOT. On a
+/// tick with no heavy slot due, the reap still reads its next slice: the per-bucket cursor moves on
+/// every such tick. On a tick where every slot is due, the reap runs ONCE, after all of them: its
+/// report rides on the last slot (compaction), no earlier slot carries one, and the memory slot no
+/// longer runs it as one of its own stages. Planted fault: reaping only when a slot ran leaves the
+/// cursor where it was on a tick with no slot due, which turns this red.
+#[test]
+fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
+    use crate::data_node::round_budget::{HeavySlot, ShardRoundState};
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 2_000);
+    let options = StorageManagerOptions {
+        reap_metrics_max_buckets_per_round: 50,
+        ..StorageManagerOptions::default()
+    };
+    let cursor = || {
+        runtime.inner.reap_cursors.lock().unwrap().get(&1).copied().flatten()
+    };
+    // A fresh state's first slot falls due a sixth of a period from now: nothing is due yet.
+    let mut idle = ShardRoundState::new(std::time::Instant::now(), period);
+    let before = cursor();
+    assert!(
+        runtime.run_storage_manager_tick(1, &options, &mut idle, period).is_empty(),
+        "control: a slot was due on the first tick"
+    );
+    let first = cursor();
+    assert_ne!(first, before, "a tick with no slot due did not reap");
+    assert!(runtime.run_storage_manager_tick(1, &options, &mut idle, period).is_empty());
+    assert_ne!(cursor(), first, "the next idle tick did not move the reap on");
+
+    let mut due = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
+    let ran = runtime.run_storage_manager_tick(1, &options, &mut due, period);
+    let slots: Vec<HeavySlot> = ran.iter().map(|(slot, _)| *slot).collect();
+    assert_eq!(slots, HeavySlot::ALL.to_vec(), "every overdue slot runs on the tick, in stage order");
+    let (last, earlier) = ran.split_last().unwrap();
+    assert!(last.1.metrics_reap.is_some(), "the reap did not ride on the last slot");
+    for (slot, report) in earlier {
+        assert!(report.metrics_reap.is_none(), "{slot:?} carried a reap: the reap runs once, last");
+    }
+    for (slot, report) in &ran {
+        assert!(
+            !report.executed_stages.iter().any(|stage| stage == "reap_metrics"),
+            "{slot:?} ran the reap as its own stage: {:?}",
+            report.executed_stages
+        );
+    }
+}
+
 /// Per-stage latency of the unattended loop's quiet round: `LOOP_KEYS=<n>`, `LOOP_ROUNDS=<n>`
 /// (default 200), `--ignored --nocapture --test-threads=1`, release. Counts are the claim; the
 /// microseconds are how long this box took.
