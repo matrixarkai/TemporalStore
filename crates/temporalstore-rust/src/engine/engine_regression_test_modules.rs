@@ -718,3 +718,5 @@ mod a_command_on_an_unlimited_engine_takes_no_quota_lock;
 mod a_command_reads_its_config_without_a_lock;
 #[path = "tests/a_value_moved_after_its_dump_survives_a_log_reclaim_and_a_crash.rs"]
 mod a_value_moved_after_its_dump_survives_a_log_reclaim_and_a_crash;
+#[path = "tests/a_capped_maintenance_hold_does_not_grow_with_the_store.rs"]
+mod a_capped_maintenance_hold_does_not_grow_with_the_store;
