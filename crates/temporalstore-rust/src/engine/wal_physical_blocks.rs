@@ -115,7 +115,7 @@ pub(super) fn bindings(
         .collect()
 }
 
-fn folded(key: PhysicalKey) -> u64 {
+pub(super) fn folded(key: PhysicalKey) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in b"physical-frame-v1"
         .iter()
@@ -334,6 +334,19 @@ fn retained_frame_folds(
         },
     );
     retained
+}
+
+/// Whether this shard has any physical registration. The same test `retirements` opens with: when
+/// this is false it returns nothing, so a caller may skip the walk it would otherwise run first.
+/// A poisoned lock reads as "yes", which keeps the walk.
+pub(super) fn has_entries(blocks: &crate::block_store::BlockStore, shard: ShardId) -> bool {
+    let Ok(table) = table().lock() else {
+        return true;
+    };
+    table
+        .get(&blocks.store_id())
+        .and_then(|shards| shards.get(&shard))
+        .is_some_and(|state| state.len != 0)
 }
 
 pub(super) fn retirements(
@@ -839,9 +852,9 @@ mod tests {
         )
         .is_empty());
         source.create_bucket_dump_manifest(1, []).unwrap();
-        assert!(source.shards.read().unwrap()[&1]
-            .wal_resident_blocks
-            .contains_key(&folded_key));
+        assert!(source.shards.with_state(1, |state| {
+            state.unwrap().wal_resident_blocks.contains_key(&folded_key)
+        }));
         source.flush_shard_index(1);
         source.wal_store.flush(1).unwrap();
         drop(source);

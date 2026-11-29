@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+use super::*;
+use std::ops::{Deref, DerefMut};
+use std::sync::MutexGuard;
+
+#[derive(Debug, Default)]
+pub(super) struct ManifestPublisher {
+    durable_generation: u64,
+}
+
+pub(super) struct CatalogGuard<'a> {
+    store: &'a BlockStore,
+    guard: Option<MutexGuard<'a, BlockStoreInner>>,
+}
+
+impl Deref for CatalogGuard<'_> {
+    type Target = BlockStoreInner;
+    fn deref(&self) -> &Self::Target { self.guard.as_deref().expect("catalog guard suspended") }
+}
+
+impl DerefMut for CatalogGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_deref_mut().expect("catalog guard suspended")
+    }
+}
+
+impl<'a> CatalogGuard<'a> {
+    fn resume(&mut self) {
+        self.guard = Some(self.store.inner.lock().expect("block store lock poisoned"));
+    }
+
+    pub(super) fn store(&self) -> &'a BlockStore { self.store }
+
+    pub(super) fn unlocked<R>(&mut self, action: impl FnOnce() -> Result<R, BlockStoreError>) -> Result<R, BlockStoreError> {
+        drop(self.guard.take());
+        let result = action();
+        self.resume();
+        result
+    }
+
+    pub(super) fn persist_slab_manifest_counted(&mut self) -> Result<(), BlockStoreError> {
+        let required = self.manifest_requested.checked_add(1).expect("slab publication generation exhausted");
+        self.manifest_requested = required;
+        drop(self.guard.take());
+        #[cfg(test)]
+        publication_hook("before_publisher");
+        let owner = self.store.manifest_publisher.clone();
+        let mut publisher = owner.lock().expect("slab manifest publisher poisoned");
+        self.resume();
+        if publisher.durable_generation >= required {
+            return Ok(());
+        }
+        // Capture only after acquiring the publisher. A delayed request cannot
+        // publish a snapshot prepared before a newer publisher completed.
+        let generation = self.manifest_requested;
+        let root = self.root.clone();
+        let snapshot = self.slabs.snapshot();
+        let namespace = self.namespace.clone();
+        drop(self.guard.take());
+        #[cfg(test)]
+        publication_hook("captured");
+        let mut stats = BlockStoreStats::default();
+        let result = slab_manifest::persist_slab_manifest_with_identity(&root, &snapshot, &namespace, &mut stats);
+        self.resume();
+        if result.is_ok() {
+            publisher.durable_generation = generation;
+            self.manifest_committed = self.manifest_committed.max(generation);
+            self.stats.slab_manifest_writes = self.stats.slab_manifest_writes
+                .saturating_add(stats.slab_manifest_writes);
+        }
+        result
+    }
+}
+
+impl BlockStore {
+    pub(super) fn catalog(&self) -> CatalogGuard<'_> {
+        CatalogGuard { store: self, guard: Some(self.inner.lock().expect("block store lock poisoned")) }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PUBLICATION_HOOK: std::cell::RefCell<Option<(&'static str, Box<dyn FnOnce()>)>> = const { std::cell::RefCell::new(None) };
+    pub(super) static PUBLICATION_ERROR: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn publication_hook(phase: &'static str) {
+    PUBLICATION_HOOK.with(|slot| {
+        let hook = {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(expected, _)| *expected == phase) {
+                slot.take().map(|(_, hook)| hook)
+            } else { None }
+        };
+        if let Some(hook) = hook { hook(); }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn publication_error(phase: &'static str) -> std::io::Result<()> {
+    PUBLICATION_ERROR.with(|slot| {
+        if slot.get() == Some(phase) {
+            Err(std::io::Error::other(format!("injected slab manifest {phase} failure")))
+        } else { Ok(()) }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn captured_manifest_does_not_block_unrelated_owned_append_and_selected_barrier() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        store.append_block_of_object_for_shard(42, b"seed", None, None, 0).unwrap();
+        let (paused, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let publishing = store.clone();
+        let publisher = std::thread::spawn(move || {
+            PUBLICATION_HOOK.with(|slot| *slot.borrow_mut() = Some(("captured", Box::new(move || {
+                paused.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(15)).unwrap();
+            }))));
+            publishing.catalog().persist_slab_manifest_counted().unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let peer = store.clone();
+        let (done, completed) = mpsc::channel();
+        let writing = std::thread::spawn(move || {
+            let address = peer.append_block_of_object_for_shard(42, b"peer", None, None, 1).unwrap();
+            peer.sync_relocation_destinations(42, [&address]).unwrap();
+            done.send(address).unwrap();
+        });
+        let observed = completed.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        publisher.join().unwrap();
+        writing.join().unwrap();
+        let address = observed.expect("publication I/O held the shared catalog");
+        assert_eq!(store.read(&address).unwrap(), b"peer");
+    }
+
+    #[test]
+    fn delayed_request_cannot_replace_a_newer_catalog_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let (paused, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let delayed = store.clone();
+        let older = std::thread::spawn(move || {
+            PUBLICATION_HOOK.with(|slot| *slot.borrow_mut() = Some(("before_publisher", Box::new(move || {
+                paused.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(15)).unwrap();
+            }))));
+            delayed.catalog().persist_slab_manifest_counted().unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let mut inner = store.catalog();
+            let id = inner.block_slab_id;
+            inner.slabs.get_mut(&id).unwrap().logical_bytes = 991;
+            inner.persist_slab_manifest_counted().unwrap();
+        }
+        release.send(()).unwrap();
+        older.join().unwrap();
+        let mut tally = BlockStoreReadTally::start();
+        let durable = load_slab_manifest_at(root.path(), &mut tally).unwrap();
+        assert_eq!(durable.get(&store.current_block_slab_id()).unwrap().logical_bytes, 991);
+        let inner = store.catalog();
+        assert_eq!(inner.manifest_committed, inner.manifest_requested);
+    }
+
+    #[test]
+    fn failed_manifest_sync_keeps_debt_and_full_barrier_retries_before_reopen() {
+        for phase in ["temp_sync", "directory_sync"] {
+            let root = tempfile::tempdir().unwrap();
+            let store = BlockStore::new(root.path());
+            let address = store.append_block_of_object_for_shard(42, b"durable payload", None, None, 0).unwrap();
+            PUBLICATION_ERROR.with(|slot| slot.set(Some(phase)));
+            let failed = store.catalog().persist_slab_manifest_counted();
+            PUBLICATION_ERROR.with(|slot| slot.set(None));
+            assert!(failed.is_err());
+            {
+                let inner = store.catalog();
+                assert!(inner.manifest_requested > inner.manifest_committed);
+            }
+            store.sync_durable().unwrap();
+            {
+                let inner = store.catalog();
+                assert_eq!(inner.manifest_committed, inner.manifest_requested);
+            }
+            drop(store);
+            let reopened = BlockStore::new(root.path());
+            assert_eq!(reopened.read(&address).unwrap(), b"durable payload");
+        }
+    }
+}

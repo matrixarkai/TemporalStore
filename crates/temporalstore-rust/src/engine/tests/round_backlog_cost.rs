@@ -260,23 +260,24 @@ fn round_request(min_undumped_wal_records: u64) -> StorageManagerCycleRequest {
 
 /// How many dirty objects the shard is holding, and in how many buckets.
 fn dirty_state(engine: &TemporalEngine) -> (usize, usize) {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard 1");
-    (
-        shard.dirty_objects.len(),
-        shard.dirty_objects.bucket_ids().count(),
-    )
+    engine.shards.with_state(1, |shard_state| {
+        let shard = shard_state.expect("shard 1");
+        (
+            shard.dirty_objects.len(),
+            shard.dirty_objects.bucket_ids().count(),
+        )
+    })
 }
 
 /// The buckets the engine says are dirty, read from the dirty index itself.
 fn dirty_bucket_set(engine: &TemporalEngine) -> BTreeSet<u32> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    shards
-        .get(&1)
-        .expect("shard 1")
-        .dirty_objects
-        .bucket_ids()
-        .collect()
+    engine.shards.with_state(1, |shard_state| {
+        shard_state
+            .expect("shard 1")
+            .dirty_objects
+            .bucket_ids()
+            .collect()
+    })
 }
 
 /// The shard's own routing range, which is what the witness below has to hash with.
@@ -452,8 +453,19 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
     std::thread::sleep(std::time::Duration::from_millis(30));
     let drained_before = drained_total();
     let mut last = None;
-    for _ in 0..3 {
-        let (report, _) = one_round(&engine, PUBLISHED_MIN_UNDUMPED_WAL_RECORDS);
+    for round_index in 0..3 {
+        let ((report, _), captures) =
+            crate::engine::storage_lifecycle_methods::with_dirty_plan_captures(|| {
+                one_round(&engine, PUBLISHED_MIN_UNDUMPED_WAL_RECORDS)
+            });
+        emit_dirty_plan_captures(&format!("published-round-{round_index}"), &captures, &report);
+        assert!(
+            report.completed && report.errors.is_empty(),
+            "round {round_index} did not complete: errors={:?}, stages={:?}, install_roll_forward={:?}",
+            report.errors,
+            report.stage_boundary_order,
+            report.lifecycle_report.as_ref().map(|report| &report.install_roll_forward_reports),
+        );
         assert!(
             report.plan.selected_dump_buckets.is_empty(),
             "the published settings selected {} buckets to dump. This whole test rests on the \
@@ -487,6 +499,28 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
         "every one of the {RECORDS} seeded records should still be dirty under the published \
          settings, and {published_objects} are"
     );
+    if published.pressure_signals.dirty_bucket_count != published_buckets {
+        let (node_count, flagged, cached) = engine.shards.with_state(1, |state| {
+            let nodes = &state.expect("fixture shard").bucket_index.bucket_map;
+            (
+                nodes.len(),
+                nodes.values().filter(|node| node.dirty()).count(),
+                nodes.dirty_buckets().len(),
+            )
+        });
+        let plan_summaries = published.plan.bucket_summaries.as_ref();
+        eprintln!(
+            "dirty report mismatch: plan_dirty={}, plan_summaries={:?}, plan_dirty_summaries={:?}, \
+             after_node_count={}, after_flagged={}, after_cached={}, install_roll_forward={:?}",
+            published.plan.dirty_buckets.len(),
+            plan_summaries.map(Vec::len),
+            plan_summaries.map(|summaries| summaries.iter().filter(|row| row.dirty_object_count > 0).count()),
+            node_count,
+            flagged,
+            cached,
+            published.lifecycle_report.as_ref().map(|report| &report.install_roll_forward_reports),
+        );
+    }
     assert_eq!(
         published.pressure_signals.dirty_bucket_count, published_buckets,
         "the round reported {} dirty buckets and the shard is holding {published_buckets}. The \
@@ -500,7 +534,16 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
     seed(&control, 0, RECORDS);
     std::thread::sleep(std::time::Duration::from_millis(30));
     let control_drained_before = drained_total();
-    let (control_report, _) = one_round(&control, DUMPING_MIN_UNDUMPED_WAL_RECORDS);
+    let ((control_report, _), captures) =
+        crate::engine::storage_lifecycle_methods::with_dirty_plan_captures(|| {
+            one_round(&control, DUMPING_MIN_UNDUMPED_WAL_RECORDS)
+        });
+    emit_dirty_plan_captures("dumping-control", &captures, &control_report);
+    assert!(
+        control_report.completed && control_report.errors.is_empty(),
+        "dump control round did not complete: {:?}",
+        control_report.errors,
+    );
     let control_drained = drained_total() - control_drained_before;
     let (control_objects, control_buckets) = dirty_state(&control);
     println!(
@@ -520,6 +563,73 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
         "the control arm left {control_objects} dirty objects behind. The point of the arm is \
          that the SAME store, with only the dump threshold moved, retires everything"
     );
+}
+
+// Full ID vectors are captured under one owner read; comparisons and bounded output happen here.
+// Every planner invocation in the scoped round is numbered, so a later lifecycle plan cannot be
+// mistaken for the initial plan whose pressure snapshot the cycle returns.
+fn emit_dirty_plan_captures(
+    label: &str,
+    captures: &[crate::engine::storage_lifecycle_methods::DirtyPlanCapture],
+    report: &StorageManagerCycleReport,
+) {
+    assert!(!captures.is_empty(), "the real round must reach the instrumented planner");
+    eprintln!(
+        "dirty-plan {label}: captures={}, report_dirty={}, plan_dirty={}, selected={}, summaries={:?}",
+        captures.len(), report.pressure_signals.dirty_bucket_count,
+        report.plan.dirty_buckets.len(), report.plan.selected_dump_buckets.len(),
+        report.plan.bucket_summaries.as_ref().map(Vec::len),
+    );
+    for (index, capture) in captures.iter().enumerate() {
+        assert_eq!(capture.shard_id, 1, "this fixture observes only its own shard");
+        eprintln!(
+            "dirty-plan {label}/{index}: nodes={}, logical_objects={}, C={}, F={}, K={}, D={}",
+            capture.node_count, capture.logical_object_count, capture.claim_ids.len(),
+            capture.flagged_ids.len(), capture.cached_ids.len(), capture.logical_ids.len(),
+        );
+        let mut sets = vec![
+            ("C", capture.claim_ids.iter().copied().collect::<BTreeSet<_>>()),
+            ("F", capture.flagged_ids.iter().copied().collect()),
+            ("K", capture.cached_ids.iter().copied().collect()),
+            ("D", capture.logical_ids.iter().copied().collect()),
+        ];
+        if let Some(ids) = &capture.summary_ids {
+            sets.push(("S", ids.iter().copied().collect()));
+            sets.push(("CxS", capture.claim_summary_intersection_ids.as_ref()
+                .expect("the measured summary candidates have a captured intersection")
+                .iter().copied().collect()));
+        } else {
+            eprintln!("dirty-plan {label}/{index}: S=unmeasured, CxS=unmeasured");
+        }
+        sets.push(("ranked", capture.ranked_ids.as_ref().expect("ranking completed")
+            .iter().copied().collect()));
+        eprintln!("dirty-plan {label}/{index}: ranking populations={:?}",
+            sets.iter().map(|(name, ids)| (*name, ids.len())).collect::<Vec<_>>());
+        for (left, right) in [(0, 1), (1, 2), (0, 2), (0, 3)] {
+            let only_left = sets[left].1.difference(&sets[right].1).copied().collect::<Vec<_>>();
+            let only_right = sets[right].1.difference(&sets[left].1).copied().collect::<Vec<_>>();
+            eprintln!(
+                "dirty-plan {label}/{index}: {}-{}={} sample={:?}; {}-{}={} sample={:?}",
+                sets[left].0, sets[right].0, only_left.len(),
+                only_left.iter().take(16).copied().collect::<Vec<_>>(),
+                sets[right].0, sets[left].0, only_right.len(),
+                only_right.iter().take(16).copied().collect::<Vec<_>>(),
+            );
+        }
+        if capture.summary_ids.is_some() {
+            for (left, right) in [(0, 4), (3, 4), (5, 6)] {
+                let only_left = sets[left].1.difference(&sets[right].1).copied().collect::<Vec<_>>();
+                let only_right = sets[right].1.difference(&sets[left].1).copied().collect::<Vec<_>>();
+                eprintln!(
+                    "dirty-plan {label}/{index}: {}-{}={} sample={:?}; {}-{}={} sample={:?}",
+                    sets[left].0, sets[right].0, only_left.len(),
+                    only_left.iter().take(16).copied().collect::<Vec<_>>(),
+                    sets[right].0, sets[left].0, only_right.len(),
+                    only_right.iter().take(16).copied().collect::<Vec<_>>(),
+                );
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1008,4 +1118,180 @@ fn the_residual_outside_the_round_stage_rows_recovers_a_planted_whole_store_walk
          {control_residual} to {planted_residual}. A residual that does not move by exactly what \
          is put in front of it is not measuring what is outside the stage rows"
     );
+}
+
+#[test]
+fn a_full_no_dump_cycle_names_the_first_owner_claim_transition() {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    #[derive(Debug)]
+    struct OwnerRow {
+        dirty: bool,
+        deleted: bool,
+        generation: u64,
+        wal: u64,
+        index: u64,
+        deleted_ids: BTreeSet<u64>,
+        blocks: usize,
+    }
+    struct Snapshot {
+        round: usize,
+        boundary: &'static str,
+        same_owner: bool,
+        applied_wal: Option<u64>,
+        checkpoint_wal: Option<u64>,
+        logical: BTreeSet<u32>,
+        claims: BTreeSet<u32>,
+        flags: BTreeSet<u32>,
+        cache: BTreeSet<u32>,
+        rows: BTreeMap<u32, OwnerRow>,
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = round_engine(dir.path());
+    seed(&engine, 0, SMALL);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let initial_owner = engine.shards.handle(1).expect("seeded owner");
+    let snapshots = Rc::new(RefCell::new(Vec::<Snapshot>::new()));
+    let round = Rc::new(Cell::new(0usize));
+    let recorded = Rc::clone(&snapshots);
+    let observed_round = Rc::clone(&round);
+    let drained_before = drained_total();
+    let reports = crate::engine::storage_manager_cycle::with_owner_stage_observer(
+        move |engine, shard_id, boundary| {
+            let current = engine.shards.handle(shard_id).expect("cycle owner disappeared");
+            let same_owner = initial_owner.same_incarnation(&current);
+            let snapshot = current.with_read(|state| {
+                let state = state.expect("cycle owner retired");
+                let (claims, _) = crate::engine::storage_reporting::dirty_bucket_claims_with_summary_state(state);
+                let nodes = &state.bucket_index.bucket_map;
+                Snapshot {
+                    round: observed_round.get(),
+                    boundary,
+                    same_owner,
+                    applied_wal: state.applied_wal_sequence,
+                    checkpoint_wal: state.checkpoint_wal_sequence(),
+                    logical: state.dirty_objects.bucket_ids().collect(),
+                    claims: claims.into_keys().collect(),
+                    flags: nodes.iter().filter_map(|(&id, node)| node.dirty().then_some(id)).collect(),
+                    cache: nodes.dirty_buckets().clone(),
+                    rows: nodes.iter().map(|(&id, node)| (id, OwnerRow {
+                        dirty: node.dirty(),
+                        deleted: node.deleted(),
+                        generation: node.dirty_generation,
+                        wal: node.first_dirty_wal_sequence,
+                        index: node.first_dirty_index_log_sequence,
+                        deleted_ids: node.deleted_object_index.iter().copied().collect(),
+                        blocks: node.block_index.len(),
+                    })).collect(),
+                }
+            });
+            recorded.borrow_mut().push(snapshot);
+        },
+        || {
+            (0..3).map(|index| {
+                round.set(index);
+                engine.run_storage_manager_cycle(round_request(PUBLISHED_MIN_UNDUMPED_WAL_RECORDS))
+            }).collect::<Vec<_>>()
+        },
+    );
+
+    let snapshots = snapshots.borrow();
+    let expected_boundaries = [
+        "before_initial_plan", "after_initial_plan", "after_prepare",
+        "after_materialize_before_lifecycle", "after_reclaim_wal", "after_expire",
+        "after_evict", "after_reclaim_page", "after_install_prune_before_catalog",
+        "after_catalog_before_index_gc_report", "after_index_gc", "after_merged_policy",
+        "after_compact", "after_reap_metrics", "before_return",
+    ];
+    assert_eq!(snapshots.len(), 3 * expected_boundaries.len(), "all real cycle hooks must run");
+    for index in 0..3 {
+        assert_eq!(
+            snapshots.iter().filter(|snapshot| snapshot.round == index)
+                .map(|snapshot| snapshot.boundary).collect::<Vec<_>>(),
+            expected_boundaries.to_vec(),
+            "round {index} did not traverse the exact actual-work boundaries",
+        );
+    }
+    let mut first_membership_loss = None;
+    let mut first_debt_loss = None;
+    for (position, snapshot) in snapshots.iter().enumerate() {
+        let missing: Vec<_> = snapshot.logical.difference(&snapshot.flags).copied().collect();
+        eprintln!(
+            "owner-boundary round={} boundary={} same_owner={} nodes={} logical={} C={} F={} K={} applied={:?} checkpoint={:?} missing={} sample={:?}",
+            snapshot.round, snapshot.boundary, snapshot.same_owner, snapshot.rows.len(),
+            snapshot.logical.len(), snapshot.claims.len(), snapshot.flags.len(), snapshot.cache.len(),
+            snapshot.applied_wal, snapshot.checkpoint_wal, missing.len(),
+            missing.iter().take(16).collect::<Vec<_>>(),
+        );
+        if !snapshot.same_owner || !missing.is_empty()
+            || snapshot.claims != snapshot.flags || snapshot.cache != snapshot.flags
+        {
+            first_membership_loss.get_or_insert((snapshot.round, snapshot.boundary));
+        }
+        let Some(previous) = position.checked_sub(1).map(|index| &snapshots[index]) else { continue; };
+        let mut lost_dirty = Vec::new();
+        let mut lost_wal = Vec::new();
+        let mut lost_index = Vec::new();
+        let mut lost_generation = Vec::new();
+        let mut lost_deleted_ids = Vec::new();
+        for (&id, old) in &previous.rows {
+            let next = snapshot.rows.get(&id);
+            if old.dirty && next.is_none_or(|node| !node.dirty) { lost_dirty.push(id); }
+            if snapshot.logical.contains(&id) {
+                if old.wal > 0 && next.is_none_or(|node| node.wal == 0 || node.wal > old.wal) { lost_wal.push(id); }
+                if old.index > 0 && next.is_none_or(|node| node.index == 0 || node.index > old.index) { lost_index.push(id); }
+                if next.is_none_or(|node| node.generation < old.generation) { lost_generation.push(id); }
+            }
+            for object in &old.deleted_ids {
+                if next.is_none_or(|node| !node.deleted_ids.contains(object)) {
+                    lost_deleted_ids.push((id, *object));
+                }
+            }
+        }
+        if !lost_wal.is_empty() || !lost_index.is_empty() || !lost_deleted_ids.is_empty() {
+            first_debt_loss.get_or_insert((snapshot.round, snapshot.boundary));
+        }
+        if !lost_dirty.is_empty() || !lost_wal.is_empty() || !lost_index.is_empty()
+            || !lost_generation.is_empty() || !lost_deleted_ids.is_empty()
+        {
+            eprintln!(
+                "owner-transition {}:{} -> {}:{} lost_dirty={} lost_wal={} lost_index={} regressed_generation={} lost_deleted_ids={} samples={:?}/{:?}/{:?}/{:?}/{:?}",
+                previous.round, previous.boundary, snapshot.round, snapshot.boundary,
+                lost_dirty.len(), lost_wal.len(), lost_index.len(), lost_generation.len(), lost_deleted_ids.len(),
+                lost_dirty.iter().take(16).collect::<Vec<_>>(), lost_wal.iter().take(16).collect::<Vec<_>>(),
+                lost_index.iter().take(16).collect::<Vec<_>>(), lost_generation.iter().take(16).collect::<Vec<_>>(),
+                lost_deleted_ids.iter().take(16).collect::<Vec<_>>(),
+            );
+            for id in lost_dirty.iter().chain(&lost_wal).chain(&lost_index).chain(&lost_generation)
+                .copied().collect::<BTreeSet<_>>().iter().take(16)
+            {
+                eprintln!("owner-row {id}: before={:?} after={:?}", previous.rows.get(id), snapshot.rows.get(id));
+            }
+        }
+        // Retain deletion classification separately from released live owners.
+        let deleted_empty = snapshot.rows.values().filter(|row| row.deleted && row.blocks == 0).count();
+        let live_empty_with_ids = snapshot.rows.values()
+            .filter(|row| !row.deleted && row.blocks == 0 && !row.deleted_ids.is_empty()).count();
+        eprintln!("owner-classes deleted_empty={deleted_empty} live_empty_with_deleted_ids={live_empty_with_ids}");
+    }
+    for (index, report) in reports.iter().enumerate() {
+        assert!(report.completed && report.errors.is_empty(), "round {index}: {:?}", report.errors);
+        assert!(report.plan.selected_dump_buckets.is_empty(), "diagnostic changed no-dump regime");
+        assert!(report.pressure_signals.undumped_wal_records < PUBLISHED_MIN_UNDUMPED_WAL_RECORDS);
+        for name in ["prepare", "reclaim_wal", "expire", "evict", "reclaim_page", "index_gc", "compact", "reap_metrics"] {
+            assert!(report.stages.iter().find(|stage| stage.stage == name)
+                .expect("every enabled real stage must be reported").enabled);
+        }
+        assert!(report.lifecycle_report.as_ref().is_some_and(|lifecycle| lifecycle.dump_manifest.is_none() && lifecycle.install_roll_forward_reports.is_empty()));
+        eprintln!("owner-cycle {index}: expire={:?} compaction={} dirty_report={} selected={}", report.expiry_report, report.compaction_report.is_some(), report.pressure_signals.dirty_bucket_count, report.plan.selected_dump_buckets.len());
+    }
+    assert_eq!(drained_total() - drained_before, 0, "no dirty drain is permitted in this arm");
+    assert_eq!(dirty_state(&engine).0, SMALL);
+    eprintln!("first owner membership loss={first_membership_loss:?}; first claim/deleted-ID loss={first_debt_loss:?}");
+    assert!(first_membership_loss.is_none(), "first owner membership disagreement: {first_membership_loss:?}");
+    assert!(first_debt_loss.is_none(), "no-dump arm lost accepted owner debt: {first_debt_loss:?}");
+    assert_eq!(reports.last().unwrap().pressure_signals.dirty_bucket_count, dirty_state(&engine).1);
 }

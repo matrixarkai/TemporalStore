@@ -48,6 +48,10 @@ use crate::wal::{decode_wal_line, LocalWriteAheadLogStore, StagedBlock};
 #[path = "wal_physical_blocks.rs"]
 mod physical;
 
+pub(super) fn wal_resident_address_key(object: u64, address: super::LiveBlockKey) -> u64 {
+    physical::folded((object, address))
+}
+
 #[path = "wal_read_snapshot.rs"]
 mod read_snapshot;
 pub(super) use read_snapshot::ReadSnapshotGuard;
@@ -56,6 +60,8 @@ pub(super) use read_snapshot::ReadSnapshotGuard;
 thread_local! {
     static OLDEST_REGISTERED_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static REGISTRATION_QUERY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most entries one registry-lock hold copied in a sliced walk, since the last reset.
+    static LARGEST_PART_COPY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -245,6 +251,36 @@ fn inspect_registration_outcomes(
     packed
 }
 
+/// Apply the same element naming rules as rehydration without making a registration.
+pub(super) fn block_has_exact_manifest_element(
+    record: &crate::wal::WriteAheadLogRecord,
+    block: &StagedBlock,
+    kind: &str,
+    expected: Option<&str>,
+) -> bool {
+    use super::container_blocks::{
+        decode_container_block, element_name_from_element_key, ContainerBlockDecode, ElementKeySpelling,
+    };
+    let packed = record.outcomes.iter()
+        .filter(|item| item.kind == "hash" && !item.deleted)
+        .map(|item| item.object_id)
+        .collect();
+    let names = registration_names(block, &packed, &mut std::collections::HashSet::new());
+    if names.iter().filter(|name| name.as_deref() == expected).count() != 1 {
+        return false;
+    }
+    if let Some(spelling) = ElementKeySpelling::for_kind(kind) {
+        let Some(expected) = expected else { return false; };
+        let ContainerBlockDecode::Framed { spelling: actual, items, .. } =
+            decode_container_block(&block.bytes)
+        else { return false; };
+        return spelling == actual && items.iter().filter(|item| {
+            !item.deleted && element_name_from_element_key(spelling, &item.key).as_deref() == Some(expected)
+        }).count() == 1;
+    }
+    true
+}
+
 fn registration_names(
     block: &StagedBlock,
     packed: &std::collections::HashSet<u64>,
@@ -406,28 +442,77 @@ pub(super) fn wal_resident_key(object_id: u64, element_name: Option<&str>) -> u6
 /// asked. It is not sufficient on its own -- the map resolves a record and the block is then chosen
 /// INSIDE that record -- which is why [`StagedBlock::element_name`] exists as well.
 // Hash randomization is process-local; persisted block identities keep their stable hash.
-#[derive(Default)]
+/// How many parts one shard's registrations are split into. A walk over the whole shard takes the
+/// registry lock once per part, so a registering writer waits for at most one part's worth of
+/// entries (a 64th of the shard) instead of for the whole walk.
+const REGISTRATION_PARTS: usize = 64;
+
+type RegistrationPart = HashMap<BlockKey, Registration, ahash::RandomState>;
+
 struct ShardRegistrations {
     owner: usize,
     shard: ShardId,
-    entries: HashMap<BlockKey, Registration, ahash::RandomState>,
+    parts: Vec<RegistrationPart>,
+    /// Picks a key's part. Fixed for the life of the shard so a key always lands in the same part.
+    split: ahash::RandomState,
+    len: usize,
     folded_counts: Option<HashMap<u64, usize, ahash::RandomState>>,
 }
 
-impl std::ops::Deref for ShardRegistrations {
-    type Target = HashMap<BlockKey, Registration, ahash::RandomState>;
-
-    fn deref(&self) -> &Self::Target { &self.entries }
+impl Default for ShardRegistrations {
+    fn default() -> Self { Self::new(0, 0) }
 }
 
 impl ShardRegistrations {
     fn new(owner: usize, shard: ShardId) -> Self {
-        Self { owner, shard, entries: HashMap::default(), folded_counts: None }
+        Self {
+            owner,
+            shard,
+            parts: (0..REGISTRATION_PARTS).map(|_| RegistrationPart::default()).collect(),
+            split: ahash::RandomState::new(),
+            len: 0,
+            folded_counts: None,
+        }
     }
+
+    fn part_of(&self, key: &BlockKey) -> usize {
+        use std::hash::BuildHasher;
+        (self.split.hash_one(key) >> 58) as usize % REGISTRATION_PARTS
+    }
+
+    fn len(&self) -> usize { self.len }
+
+    fn is_empty(&self) -> bool { self.len == 0 }
+
+    fn capacity(&self) -> usize { self.parts.iter().map(|part| part.capacity()).sum() }
+
+    fn get(&self, key: &BlockKey) -> Option<&Registration> {
+        self.parts[self.part_of(key)].get(key)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&BlockKey, &Registration)> {
+        self.parts.iter().flat_map(|part| part.iter())
+    }
+
+    /// One part's registrations, cloned, so the caller can drop the registry lock before doing
+    /// anything with them. The clone is one reference-count bump per entry.
+    fn part_snapshot(&self, part: usize) -> Vec<(BlockKey, Registration)> {
+        let part = &self.parts[part];
+        let mut out = Vec::with_capacity(part.len());
+        for (key, location) in part {
+            #[cfg(test)]
+            REGISTRATION_QUERY_VISITS.with(|count| count.set(count.get() + 1));
+            out.push((key.clone(), location.clone()));
+        }
+        #[cfg(test)]
+        LARGEST_PART_COPY.with(|largest| largest.set(largest.get().max(out.len())));
+        out
+    }
+
     fn enable_fold_tracking(&mut self) {
         if self.folded_counts.is_none() {
             let mut counts = HashMap::<_, _, ahash::RandomState>::default();
-            for key in self.entries.keys() {
+            for (key, _) in self.iter() {
                 *counts.entry(wal_resident_key(key.0, key.1.as_deref())).or_default() += 1;
             }
             self.folded_counts = Some(counts);
@@ -439,15 +524,16 @@ impl ShardRegistrations {
     }
 
     fn release_empty_capacity(&mut self) {
-        if self.entries.is_empty() {
-            self.entries.shrink_to_fit();
+        if self.is_empty() {
+            for part in &mut self.parts { part.shrink_to_fit(); }
             if let Some(counts) = self.folded_counts.as_mut() { counts.shrink_to_fit(); }
         }
     }
 
     fn insert(&mut self, key: BlockKey, location: Registration) -> Option<Registration> {
-        track_location(self.owner, self.shard, &location, self.entries.get(&key));
-        match self.entries.entry(key) {
+        let at = self.part_of(&key);
+        track_location(self.owner, self.shard, &location, self.parts[at].get(&key));
+        match self.parts[at].entry(key) {
             std::collections::hash_map::Entry::Occupied(mut entry) => Some(entry.insert(location)),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let key = entry.key();
@@ -455,14 +541,19 @@ impl ShardRegistrations {
                     *counts.entry(wal_resident_key(key.0, key.1.as_deref())).or_default() += 1;
                 }
                 entry.insert(location);
+                self.len += 1;
                 None
             }
         }
     }
 
     fn remove(&mut self, key: &BlockKey) -> Option<Registration> {
-        let removed = self.entries.remove(key);
-        if let Some(location) = &removed { untrack_location(self.owner, self.shard, location); }
+        let at = self.part_of(key);
+        let removed = self.parts[at].remove(key);
+        if let Some(location) = &removed {
+            untrack_location(self.owner, self.shard, location);
+            self.len -= 1;
+        }
         if let (Some(_), Some(counts)) = (&removed, self.folded_counts.as_mut()) {
             let folded = wal_resident_key(key.0, key.1.as_deref());
             let count = counts.get_mut(&folded).expect("registered fold exists");
@@ -475,7 +566,9 @@ impl ShardRegistrations {
 
 impl Drop for ShardRegistrations {
     fn drop(&mut self) {
-        for location in self.entries.values() { untrack_location(self.owner, self.shard, location); }
+        for part in &self.parts {
+            for location in part.values() { untrack_location(self.owner, self.shard, location); }
+        }
     }
 }
 
@@ -534,6 +627,14 @@ fn registry() -> &'static Mutex<RegistrationRegistry> {
 #[cfg(test)]
 #[path = "registration_scope_tests.rs"]
 mod registration_scope_tests;
+
+#[cfg(test)]
+#[path = "a_registry_walk_copies_one_part_at_a_time.rs"]
+mod a_registry_walk_copies_one_part_at_a_time;
+
+#[cfg(test)]
+#[path = "registry_walk_measure.rs"]
+mod registry_walk_measure;
 
 #[cfg(test)]
 #[path = "registration_hash_tests.rs"]
@@ -852,14 +953,10 @@ pub(super) fn oldest_registered_objects(
 ) -> Vec<(u64, BlockKey)> {
     #[cfg(test)]
     OLDEST_REGISTERED_SCANS.with(|scans| scans.set(scans.get() + 1));
-    let Ok(map) = registry().lock() else {
-        return Vec::new();
-    };
-    let owner = block_store.store_id();
-    let mut entries: Vec<(u64, BlockKey)> = map
-        .entries(owner, shard_id)
-        .map(|(block, location)| (location.2, block.clone()))
-        .collect();
+    let mut entries: Vec<(u64, BlockKey)> = Vec::new();
+    for_each_registration_sliced(block_store.store_id(), shard_id, |block, location| {
+        entries.push((location.2, block));
+    });
     entries.sort_unstable();
     entries
 }
@@ -888,6 +985,20 @@ enum RetirementKey {
     Physical(physical::PhysicalKey),
 }
 
+/// Whether this shard holds any block-in-WAL registration, logical or physical. Deciding which
+/// registrations to retire starts with a walk of every live block; with none registered there is
+/// nothing to retire and the walk can be skipped. An unreadable registry reads as "yes".
+pub(super) fn has_registrations(
+    block_store: &crate::block_store::BlockStore,
+    shard_id: ShardId,
+) -> bool {
+    let logical = registry()
+        .lock()
+        .map(|map| map.entries(block_store.store_id(), shard_id).next().is_some())
+        .unwrap_or(true);
+    logical || physical::has_entries(block_store, shard_id)
+}
+
 pub(super) fn unreferenced_physical_registrations(
     block_store: &crate::block_store::BlockStore,
     shard_id: ShardId,
@@ -898,6 +1009,28 @@ pub(super) fn unreferenced_physical_registrations(
     physical::retirements(block_store, shard_id, store, shard, retain_live_real_frames)
 }
 
+/// Visit every registration of a shard one part at a time, taking the registry lock for ONE part's
+/// copy and releasing it before `visit` sees any entry. A registering writer therefore waits for a
+/// 64th of the shard, not for the whole walk. Entries written or removed between parts may be seen
+/// or missed; every caller either re-checks identity before acting (`Arc::ptr_eq`) or acts under
+/// a guard that already refuses a shard that changed.
+fn for_each_registration_sliced(
+    owner: usize,
+    shard_id: ShardId,
+    mut visit: impl FnMut(BlockKey, Registration),
+) {
+    for part in 0..REGISTRATION_PARTS {
+        let slice = {
+            let Ok(map) = registry().lock() else { return };
+            let Some(entries) = map.shard(owner, shard_id) else { return };
+            entries.part_snapshot(part)
+        };
+        for (key, location) in slice { visit(key, location); }
+        // Let a waiting writer take the lock before the next part's copy.
+        std::thread::yield_now();
+    }
+}
+
 /// Propose removals; the caller must publish an image that no longer needs them first.
 pub(super) fn unreferenced_registrations(
     block_store: &crate::block_store::BlockStore,
@@ -905,27 +1038,22 @@ pub(super) fn unreferenced_registrations(
     store: &LocalWriteAheadLogStore,
     retained_objects: &std::collections::HashSet<u64>,
 ) -> Vec<RegistrationRetirement> {
-    let Ok(map) = registry().lock() else { return Vec::new(); };
     let owner = block_store.store_id();
-    let mut candidates: Vec<_> = map.entries(owner, shard_id)
-        .filter_map(|(block, location)| {
-            let folded_key = wal_resident_key(block.0, block.1.as_deref());
-            if retained_objects.contains(&block.0) || !location.0.same_log(store)
-            {
-                return None;
-            }
-            Some(RegistrationRetirement {
+    let mut candidates = Vec::new();
+    // Folded placement keys are hashes. Preserve a collision with any retained object.
+    let mut protected = std::collections::HashSet::<u64>::new();
+    for_each_registration_sliced(owner, shard_id, |block, location| {
+        let folded_key = wal_resident_key(block.0, block.1.as_deref());
+        if retained_objects.contains(&block.0) {
+            protected.insert(folded_key);
+        } else if location.0.same_log(store) {
+            candidates.push(RegistrationRetirement {
                 folded_key, log_id: location.1, sequence: location.2,
-                block: RetirementKey::Logical(block.clone()), location: location.clone(),
-            })
-        })
-        .collect();
+                block: RetirementKey::Logical(block), location,
+            });
+        }
+    });
     if !candidates.is_empty() {
-        // Folded placement keys are hashes. Preserve a collision with any retained object.
-        let mut protected: std::collections::HashSet<_> = map.entries(owner, shard_id)
-            .filter(|((object_id, _), _)| retained_objects.contains(object_id))
-            .map(|((object_id, name), _)| wal_resident_key(*object_id, name.as_deref()))
-            .collect();
         protected.extend(physical::folded_keys(block_store, shard_id));
         candidates.retain(|candidate| !protected.contains(&candidate.folded_key));
     }
@@ -1068,28 +1196,29 @@ mod shared_registration_tests {
         let owner = engine.block_store.store_id();
         assert_eq!(registry().lock().unwrap().entries(owner, 1).count(), 0);
         assert_eq!(physical::count(&engine.block_store, 1), 8);
-        let shards = engine.shards.read().unwrap();
-        let shard = shards.get(&1).unwrap();
-        assert_eq!(shard.wal_resident_blocks.len(), 8);
-        let mut allocations = HashSet::new();
-        for row in 0..8u8 {
-            let key = format!("row-{row}");
-            let object = crate::engine::stable_block_object_id(1, "hash", &key);
-            let fields = shard.bucket_index.hashes.get(&key).unwrap();
-            for name in fields.keys() { allocations.insert(Arc::as_ptr(name) as *const () as usize); }
-            for field in 0..3u8 {
-                let name = format!("field-{field}");
-                let address = fields.get(&name).unwrap();
-                let location = physical::lookup(&engine.block_store, 1, object,
-                    crate::engine::live_block_key(address)).unwrap().unwrap();
-                assert_eq!(location.4, Some(row as usize));
-                let frame = read_block_at(&engine.block_store, 1, object, Some(&name), address).unwrap();
-                let ContainerElementRead::Found(value) = select_container_element(&frame, &name)
-                    else { panic!("registered field must select a value") };
-                assert_eq!(value, vec![row * 3 + field; 48]);
+        engine.shards.with_state(1, |state| {
+            let shard = state.unwrap();
+            assert_eq!(shard.wal_resident_blocks.len(), 8);
+            let mut allocations = HashSet::new();
+            for row in 0..8u8 {
+                let key = format!("row-{row}");
+                let object = crate::engine::stable_block_object_id(1, "hash", &key);
+                let fields = shard.bucket_index.hashes.get(&key).unwrap();
+                for name in fields.keys() { allocations.insert(Arc::as_ptr(name) as *const () as usize); }
+                for field in 0..3u8 {
+                    let name = format!("field-{field}");
+                    let address = fields.get(&name).unwrap();
+                    let location = physical::lookup(&engine.block_store, 1, object,
+                        crate::engine::live_block_key(address)).unwrap().unwrap();
+                    assert_eq!(location.4, Some(row as usize));
+                    let frame = read_block_at(&engine.block_store, 1, object, Some(&name), address).unwrap();
+                    let ContainerElementRead::Found(value) = select_container_element(&frame, &name)
+                        else { panic!("registered field must select a value") };
+                    assert_eq!(value, vec![row * 3 + field; 48]);
+                }
             }
-        }
-        assert_eq!(allocations.len(), 3, "one field-name allocation per column, not per row");
+            assert_eq!(allocations.len(), 3, "one field-name allocation per column, not per row");
+        });
     }
 
     #[test]
