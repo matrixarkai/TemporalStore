@@ -265,3 +265,87 @@ fn the_lifecycle_plan_is_built_once_when_the_request_asks_for_it() {
     assert_eq!(round.plans, 1);
     assert!(round.response.lifecycle_plan.is_some());
 }
+
+/// WHEN THE BUCKET-SLICE CONFIRMATION STEPS ASIDE, A SLAB'S LIVENESS IS ASKED OF ITS OWNER, NOT OF
+/// EVERY SHARD.
+///
+/// Two shards are loaded. Shard 1 empties one of its slabs; shard 2 holds many keys in slabs of
+/// its own. The round must remove the empty slab, walk exactly one shard's index to confirm it
+/// (shard 1's, the owner), and keep every slab of shard 2. The control arm runs the same round
+/// with shard 2's slab the empty one, so "one shard walked" cannot mean "always shard 1".
+fn two_shard_round(empty_shard: u64) {
+    const OTHER: u64 = 2;
+    let (runtime, first_slab_of_one, _) = runtime_with_slabs(3, 40);
+    let engine = runtime.engine();
+    engine.load_shard(OTHER);
+    let mut other_sealed = Vec::new();
+    for slab in 0..3 {
+        for key in 0..40 {
+            assert!(engine.execute(ExecuteRequest {
+                shard_id: OTHER,
+                command: Command::StringSet {
+                    key: format!("other{slab}-key{key:04}"),
+                    value: vec![b'o'; 96],
+                },
+            }).status.ok);
+        }
+        other_sealed.push(engine.block_store().roll_slab_for_shard(OTHER).unwrap().previous_block_slab_id);
+    }
+    let retain_from = engine.block_store().slab_ids().unwrap().into_iter().max().unwrap() + 1;
+    for shard in [SHARD, OTHER] {
+        assert!(engine.block_slab_live_tallies(shard).is_some(), "shard {shard}: tally not derived");
+    }
+    let (emptied, prefix, fill) = if empty_shard == SHARD {
+        (first_slab_of_one, "slab0", b'w')
+    } else {
+        (other_sealed[0], "other0", b'p')
+    };
+    let descriptors = engine
+        .block_store()
+        .checkpoint_slab_descriptors(&std::iter::once(emptied).collect());
+    assert_eq!(
+        descriptors.get(&emptied).and_then(|slab| slab.owner_shard_id),
+        Some(empty_shard),
+        "the emptied slab has no recorded owner, so this arm would take the every-shard walk"
+    );
+    for key in 0..40 {
+        assert!(engine.execute(ExecuteRequest {
+            shard_id: empty_shard,
+            command: Command::StringSet { key: format!("{prefix}-key{key:04}"), value: vec![fill; 96] },
+        }).status.ok);
+    }
+    let walks = crate::data_node::task_execution::gc_live_set_walks();
+    let shards_walked = crate::data_node::task_execution::gc_shards_walked();
+    // The bucket-slice confirmation answers this round on its own when it can; this guard is for
+    // the walk behind it, which runs when the confirmation steps aside.
+    let round = crate::data_node::task_execution::with_sliced_confirm_skipped(|| collect(&runtime, retain_from));
+    assert_eq!(crate::data_node::task_execution::gc_live_set_walks() - walks, 1);
+    assert_eq!(
+        crate::data_node::task_execution::gc_shards_walked() - shards_walked,
+        1,
+        "confirming a slab owned by shard {empty_shard} walked more than its owner's index"
+    );
+    assert!(round.response.block_slabs_removed >= 1, "control: the emptied slab was not collected");
+    let on_disk = engine.block_store().slab_ids().unwrap();
+    assert!(!on_disk.contains(&emptied));
+    for (shard, key, fill) in [(SHARD, "slab1-key0000", b'v'), (OTHER, "other1-key0000", b'o')] {
+        assert_eq!(
+            engine.execute(ExecuteRequest {
+                shard_id: shard,
+                command: Command::StringGet { key: key.to_string() },
+            }).response,
+            CommandResponse::Bytes { value: Some(vec![fill; 96]) },
+            "shard {shard} lost a live value"
+        );
+    }
+}
+
+#[test]
+fn confirming_a_slab_walks_only_the_shard_that_owns_it() {
+    two_shard_round(SHARD);
+}
+
+#[test]
+fn confirming_a_slab_of_the_second_shard_walks_only_the_second_shard() {
+    two_shard_round(2);
+}
