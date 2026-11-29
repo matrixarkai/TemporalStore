@@ -1261,6 +1261,27 @@ pub struct LocalWriteAheadLogStore {
     flusher_started: Arc<AtomicBool>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct DumpGrowthPosition {
+    bytes: u128,
+    objects: u128,
+}
+
+/// Process-local growth at a captured image, qualified by the actual shard writer.
+#[derive(Debug, Clone)]
+pub(crate) struct WalDumpFence {
+    writer: std::sync::Weak<ShardWriter>,
+    shard_id: ShardId,
+    position: DumpGrowthPosition,
+    sequence: u64,
+    appended_bytes: u64,
+    seed_revision: u64,
+}
+
+#[cfg(test)]
+#[path = "wal_dump_fence_tests.rs"]
+mod dump_fence_tests;
+
 /// Identifies one log owner without extending its files' lifetime through a derived cache.
 #[derive(Debug, Clone)]
 pub(crate) struct WriteAheadLogIdentity {
@@ -1490,6 +1511,8 @@ impl ShardWriter {
                 appended_bytes_by_shard: HashMap::new(),
                 byte_marks_by_shard: HashMap::new(),
                 undumped_objects_by_shard: HashMap::new(),
+                dumped_growth: DumpGrowthPosition::default(),
+                growth_seed_revision: 0,
                 durable_active_bytes_by_shard: HashMap::new(),
                 block_last_record_by_shard: HashMap::new(),
                 block_mode_by_shard: HashMap::new(),
@@ -1607,6 +1630,8 @@ struct WriteAheadLogInner {
     /// what delaying a dump actually costs, and it is the same number whichever way the writer
     /// grouped the writes.
     undumped_objects_by_shard: HashMap<ShardId, u64>,
+    dumped_growth: DumpGrowthPosition,
+    growth_seed_revision: u64,
     /// Per shard: how far the ACTIVE segment has actually been made durable, and the highest
     /// sequence covered by that barrier.
     ///
@@ -4466,31 +4491,87 @@ impl LocalWriteAheadLogStore {
             return;
         };
         let counter = inner.undumped_bytes_by_shard.entry(shard_id).or_default();
-        *counter = (*counter).max(bytes);
+        if bytes > *counter {
+            *counter = bytes;
+            inner.growth_seed_revision = inner.growth_seed_revision.saturating_add(1);
+        }
     }
 
-    /// Record that a dump captured this shard's log, resetting its undumped growth to 0.
-    ///
-    /// Called only once the dump manifest is durably written, so the counter never clears past
-    /// state a crash could lose -- a restart mid-dump re-dumps rather than skipping.
+    /// Capture only known growth represented by this image. Unknown or newer tails stay owed.
+    pub(crate) fn capture_dump_fence(&self, shard_id: ShardId, through: u64) -> Option<WalDumpFence> {
+        let writer = self.existing_shard_writer(shard_id)?;
+        let inner = writer.lock_inner_raw();
+        let sequence = *inner.last_sequence_by_shard.get(&shard_id)?;
+        if sequence > through || inner.growth_seed_revision == u64::MAX {
+            return None;
+        }
+        Some(WalDumpFence {
+            writer: Arc::downgrade(&writer),
+            shard_id,
+            position: DumpGrowthPosition {
+                bytes: inner.dumped_growth.bytes.checked_add(u128::from(
+                    inner.undumped_bytes_by_shard.get(&shard_id).copied().unwrap_or(0)))?,
+                objects: inner.dumped_growth.objects.checked_add(u128::from(
+                    inner.undumped_objects_by_shard.get(&shard_id).copied().unwrap_or(0)))?,
+            },
+            sequence,
+            appended_bytes: inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0),
+            seed_revision: inner.growth_seed_revision,
+        })
+    }
+
+    /// Credit only the captured growth after its durable publication; retries are idempotent.
+    pub(crate) fn mark_dumped_through(&self, fence: &WalDumpFence) -> bool {
+        let Some(writer) = self.existing_shard_writer(fence.shard_id) else { return false; };
+        if !std::sync::Weak::ptr_eq(&fence.writer, &Arc::downgrade(&writer)) {
+            return false;
+        }
+        let shard_id = fence.shard_id;
+        let mut inner = writer.lock_inner_raw();
+        if inner.growth_seed_revision != fence.seed_revision {
+            return false;
+        }
+        let bytes = inner.undumped_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
+        let objects = inner.undumped_objects_by_shard.get(&shard_id).copied().unwrap_or(0);
+        let covered_bytes = fence.position.bytes.saturating_sub(inner.dumped_growth.bytes)
+            .min(u128::from(bytes)) as u64;
+        let covered_objects = fence.position.objects.saturating_sub(inner.dumped_growth.objects)
+            .min(u128::from(objects)) as u64;
+        inner.undumped_bytes_by_shard.insert(shard_id, bytes - covered_bytes);
+        inner.undumped_objects_by_shard.insert(shard_id, objects - covered_objects);
+        inner.dumped_growth.bytes += u128::from(covered_bytes);
+        inner.dumped_growth.objects += u128::from(covered_objects);
+        Self::record_dump_byte_mark(&mut inner, shard_id, fence.sequence, fence.appended_bytes);
+        true
+    }
+
+    fn record_dump_byte_mark(inner: &mut WriteAheadLogInner, shard_id: ShardId, sequence: u64, bytes: u64) {
+        // A delayed completion must not stamp the later live sequence or disturb stride ordering.
+        let marks = inner.byte_marks_by_shard.entry(shard_id).or_default();
+        let at = marks.partition_point(|(held, _)| *held < sequence);
+        if marks.get(at).is_none_or(|(held, _)| *held != sequence) {
+            if marks.len() >= BYTE_MARK_CAP {
+                *marks = marks.iter().copied().step_by(2).collect();
+            }
+            let at = marks.partition_point(|(held, _)| *held < sequence);
+            marks.insert(at, (sequence, bytes));
+        }
+    }
+
+    /// Retire growth observed at this call. Image publishers use their captured fence instead.
     pub fn mark_dumped(&self, shard_id: ShardId) {
         let writer = self.shard_writer(shard_id);
         let mut inner = writer.lock_inner_raw();
-        inner.undumped_bytes_by_shard.insert(shard_id, 0);
-        inner.undumped_objects_by_shard.insert(shard_id, 0);
-        // A mark at EXACTLY the dump boundary, so a write made after the dump is measured from the
-        // dump and not from the last stride mark, which can sit up to a whole stride before it.
-        let total = inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
+        let bytes = inner.undumped_bytes_by_shard.insert(shard_id, 0).unwrap_or(0);
+        let objects = inner.undumped_objects_by_shard.insert(shard_id, 0).unwrap_or(0);
+        match (inner.dumped_growth.bytes.checked_add(u128::from(bytes)),
+               inner.dumped_growth.objects.checked_add(u128::from(objects))) {
+            (Some(bytes), Some(objects)) => inner.dumped_growth = DumpGrowthPosition { bytes, objects },
+            _ => inner.growth_seed_revision = u64::MAX,
+        }
         if let Some(sequence) = inner.last_sequence_by_shard.get(&shard_id).copied() {
-            let marks = inner.byte_marks_by_shard.entry(shard_id).or_default();
-            if marks.back().map_or(true, |(last, _)| *last < sequence) {
-                if marks.len() >= BYTE_MARK_CAP {
-                    let kept: std::collections::VecDeque<(u64, u64)> =
-                        marks.iter().copied().step_by(2).collect();
-                    *marks = kept;
-                }
-                marks.push_back((sequence, total));
-            }
+            let total = inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
+            Self::record_dump_byte_mark(&mut inner, shard_id, sequence, total);
         }
     }
 

@@ -197,6 +197,19 @@ pub(super) fn take_outcomes() -> Vec<crate::wal::WalOutcomeItem> {
     OUTCOMES.with(|outcomes| std::mem::take(&mut *outcomes.borrow_mut()))
 }
 
+pub(super) fn visit_outcomes_for_key_since(
+    start: usize,
+    key: &str,
+    mut visit: impl FnMut(&crate::wal::WalOutcomeItem),
+) {
+    OUTCOMES.with(|outcomes| {
+        let outcomes = outcomes.borrow();
+        for item in outcomes.get(start..).unwrap_or(&[]).iter().filter(|item| item.object_key == key) {
+            visit(item);
+        }
+    });
+}
+
 /// Take what this write staged, leaving nothing behind.
 pub(super) fn take_staged() -> Vec<StagedBlock> {
     STAGED.with(|staged| std::mem::take(&mut *staged.borrow_mut()))
