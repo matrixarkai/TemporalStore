@@ -2904,8 +2904,34 @@ impl TemporalEngine {
                 return 0;
             }
         }
-        let keep = if max_blocks == 0 { 0 } else { resident.saturating_sub(max_blocks) };
-        self.materialize_oldest_resident_blocks(shard_id, keep)
+        if max_blocks == 0 {
+            return self.materialize_oldest_resident_blocks(shard_id, 0);
+        }
+        // EVERY VALUE BELOW THE NEWEST DUMP LEAVES THE LOG, not only the oldest `max_blocks`.
+        //
+        // A count alone cannot keep up with the writes. A value written once and never again keeps
+        // its registration, and the lowest registration is the log's retention floor, so a pass that
+        // moves a fixed number per round falls behind any write rate above that number and the floor
+        // never leaves the first segment. Measured on a 100k-key run: 200 moved per dump, seven
+        // dumps, 1,400 moved against ~100k live values, and the oldest log segment from the run's
+        // first minute still on disk 75 minutes later, with 455 MB of log behind it.
+        //
+        // The newest dump already describes everything below its log position, so a value
+        // registered there is one the log holds only because nothing copied it out. Copying all of
+        // them lets the floor follow the dumps. The count is kept as a minimum, so a shard that has
+        // never dumped still makes the progress it made before.
+        let below = self.storage_dump_wal_sequence(shard_id).unwrap_or(0);
+        let ordered = super::block_in_wal::oldest_registered_objects(&self.block_store, shard_id);
+        let covered = ordered.partition_point(|(sequence, _)| *sequence < below);
+        let moving = covered.max(max_blocks.min(ordered.len()));
+        if moving == 0 {
+            return 0;
+        }
+        let retiring: std::collections::HashSet<u64> = ordered[..moving]
+            .iter()
+            .map(|(_, (object_id, _))| *object_id)
+            .collect();
+        self.materialize_resident_blocks_where(shard_id, |object_id| retiring.contains(&object_id))
     }
 
     pub fn materialize_synthetic_blocks(&self, shard_id: ShardId) -> usize {
