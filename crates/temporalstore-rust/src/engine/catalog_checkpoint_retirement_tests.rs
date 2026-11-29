@@ -198,6 +198,55 @@ fn a_relocation_record_is_unlinked_by_the_next_dump_and_does_not_stop_reclaim() 
     check(&open(dir.path(), "restart-cache", false), false);
 }
 
+/// THE INDEX LOG STAYS BOUNDED WHILE COMPACTION KEEPS WRITING RELOCATION RECORDS. Each round appends
+/// a relocation record and an ordinary write, every append seals its piece, and a dump follows. If a
+/// relocation record stopped the reclaim (the Blocked-means-skip defect) the sealed pieces would pile
+/// up one round at a time; with the reclaim running, the count after the last round is no larger
+/// than after the first.
+#[test]
+fn the_index_log_stays_bounded_while_relocation_records_keep_arriving() {
+    struct SegmentOverride;
+    impl Drop for SegmentOverride {
+        fn drop(&mut self) {
+            crate::index_log::set_index_log_segment_bytes_for_test(None);
+        }
+    }
+    let _override = SegmentOverride;
+    let _placement = crate::engine::value_once_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), "cache", false);
+    seed(&engine);
+    crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
+    let mut pieces_after_round = Vec::new();
+    for round in 0..6 {
+        let item = {
+            let shards = engine.shards_write_marked();
+            let shard = shards.get(&1).unwrap();
+            let mut items = crate::engine::collect_upsert_index_items(
+                shard, 1, &[("string", "key-0".to_string(), None)], 0, u32::MAX,
+            );
+            items.remove(0)
+        };
+        engine
+            .index_log_store
+            .append_relocation(1, vec![item.clone()], vec![item], vec![String::new()])
+            .unwrap();
+        put(&engine, &format!("round-{round}"), "value");
+        let report = engine.dump_and_reclaim_catalog_inner(1, 0, true).expect("the dump ran");
+        assert!(!report.index_log_sweep_failed, "round {round}: the sweep failed");
+        pieces_after_round.push(engine.index_log_store.piece_count(1));
+    }
+    let first = pieces_after_round[0];
+    let last = *pieces_after_round.last().unwrap();
+    assert!(
+        last <= first,
+        "sealed index-log pieces grew with the rounds: {pieces_after_round:?}"
+    );
+    check(&engine, false);
+    drop(engine);
+    check(&open(dir.path(), "restart-cache", false), false);
+}
+
 #[cfg(unix)]
 #[test]
 fn catalog_timer_resumes_a_productive_sealed_cut_without_republishing_the_base() {
