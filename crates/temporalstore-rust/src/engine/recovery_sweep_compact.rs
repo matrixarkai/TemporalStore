@@ -48,7 +48,7 @@ fn visit_compaction_addresses(
 mod compaction_slices;
 pub(crate) use compaction_slices::PassSlot;
 #[allow(unused_imports)]
-pub(crate) use compaction_slices::{SliceProgress, COMPACTION_SLICE_KEYS};
+pub(crate) use compaction_slices::{SliceProgress, COMPACTION_ROUND_BUCKETS};
 #[cfg(test)]
 pub(crate) use compaction_slices::set_slice_boundary_for_test;
 
@@ -63,6 +63,10 @@ mod compaction_retention_tests;
 #[cfg(test)]
 #[path = "compaction_slice_tests.rs"]
 mod compaction_slice_tests;
+
+#[cfg(test)]
+#[path = "compaction_slice_copy_tests.rs"]
+mod compaction_slice_copy_tests;
 
 #[cfg(test)]
 #[path = "relocation_fold_tests.rs"]

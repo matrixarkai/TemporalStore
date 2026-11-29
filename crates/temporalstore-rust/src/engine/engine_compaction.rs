@@ -316,6 +316,11 @@ pub(super) struct CompactionRewriteStats {
     pub(super) skipped_off_drain_set: usize,
     /// Blocks whose bytes could not be read, left where they are while the round carries on.
     pub(super) skipped_unreadable: usize,
+    /// The addresses behind `skipped_unreadable`, in the order they failed. A sliced pass copies its
+    /// keyed blocks outside the shard guard, so a read can fail because a writer replaced the block
+    /// meanwhile; the install step looks these up again to tell that case from a block that is
+    /// really unreadable.
+    pub(super) unreadable_addresses: Vec<ElementEntry>,
     /// Blocks `should_relocate` was asked about. A drain round is bounded by what its drain set
     /// names, and this is what shows it: keys with no block on a drain slab are never asked.
     pub(super) decisions: usize,
@@ -460,6 +465,36 @@ impl CompactionRewriteStats {
         self.budget_block_refs = self.budget_block_refs.saturating_add(1);
         self.relocated_bytes = self.relocated_bytes.saturating_sub(address.length());
         self.skipped_unreadable = self.skipped_unreadable.saturating_add(1);
+        self.unreadable_addresses.push(address.clone());
+    }
+
+    /// A move that was copied but not installed, because its element changed while the copy ran
+    /// outside the shard guard. Its counts are given back so the pass reports, and the finish
+    /// compares records against, only the moves the index took.
+    ///
+    /// The cold-read counters are left as they are: they count reads the copy did make.
+    pub(super) fn reject_move(&mut self, shard_id: ShardId, moved: &MovedBlock) {
+        self.rewritten_block_refs = self.rewritten_block_refs.saturating_sub(1);
+        if let Some(model) = self.by_model.get_mut(&moved.model_id) {
+            model.rewritten_block_refs = model.rewritten_block_refs.saturating_sub(1);
+        }
+        self.relocated_bytes = self.relocated_bytes.saturating_sub(moved.old.length());
+        if let Some(element_name) = &moved.element_name {
+            let object_id = stable_block_object_id(shard_id, &moved.model_id, &moved.object_key);
+            if let Some(at) = self
+                .retired_container_wal_blocks
+                .iter()
+                .position(|(id, name)| *id == object_id && name == element_name)
+            {
+                self.retired_container_wal_blocks.remove(at);
+            }
+        }
+    }
+
+    /// Reads that failed for blocks a writer has since replaced: dropped moves, not unreadable
+    /// blocks, so they must not fail the pass.
+    pub(super) fn forgive_unreadable(&mut self, count: usize) {
+        self.skipped_unreadable = self.skipped_unreadable.saturating_sub(count);
     }
 
     /// Whether the round stopped early, so the engine keeps it open for the next one.
@@ -898,6 +933,23 @@ impl<'a> ContainerElementRef<'a> {
 
     pub(super) fn prefixed(prefix: [u8; 8], key: &'a [u8], address: &'a mut ElementEntry) -> Self {
         Self { key: DeferredContainerKey::Prefixed(prefix, key), address }
+    }
+
+    /// The element name a relocation of this element records in its `MovedBlock`, rendered the same
+    /// way `flush_container_batch` renders it.
+    pub(super) fn element_name(&self, model_id: &str) -> Option<String> {
+        let spelling = super::container_blocks::ElementKeySpelling::for_kind(model_id)?;
+        let key = match &self.key {
+            DeferredContainerKey::Bytes(bytes) => bytes.to_vec(),
+            DeferredContainerKey::Inline(bytes) => bytes.to_vec(),
+            DeferredContainerKey::Prefixed(prefix, bytes) => {
+                let mut key = Vec::with_capacity(prefix.len() + bytes.len());
+                key.extend_from_slice(prefix);
+                key.extend_from_slice(bytes);
+                key
+            }
+        };
+        super::container_blocks::element_name_from_element_key(spelling, &key)
     }
 }
 

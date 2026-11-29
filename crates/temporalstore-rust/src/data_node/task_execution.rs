@@ -106,7 +106,7 @@ pub(super) fn run_compaction_background_draining(
     let result = inner.engine.compact_shard_blocks_draining_sliced(
         shard_id,
         drain_block_slab_ids,
-        crate::engine::COMPACTION_SLICE_KEYS,
+        crate::engine::COMPACTION_ROUND_BUCKETS,
     );
     inner.stats.lock().expect("runtime stats lock poisoned").compaction_runs += 1;
     match result {

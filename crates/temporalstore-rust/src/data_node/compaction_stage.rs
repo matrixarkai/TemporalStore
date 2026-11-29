@@ -46,14 +46,14 @@ pub(super) fn stale_block_pressure(
 pub(crate) struct CompactionStage<'a> {
     pub(crate) runtime: &'a DataNodeRuntime,
     /// Keys a slice moves. The budget is spent in these.
-    pub(crate) keys_per_slice: usize,
+    pub(crate) round_size: usize,
 }
 
 impl<'a> CompactionStage<'a> {
     pub(crate) fn new(runtime: &'a DataNodeRuntime) -> Self {
         Self {
             runtime,
-            keys_per_slice: crate::engine::COMPACTION_SLICE_KEYS,
+            round_size: crate::engine::COMPACTION_ROUND_BUCKETS,
         }
     }
 
@@ -121,7 +121,7 @@ impl BoundedStage for CompactionStage<'_> {
                 .runtime
                 .inner
                 .engine
-                .compact_shard_blocks_slice(shard, &drain, self.keys_per_slice)
+                .compact_shard_blocks_slice(shard, &drain, self.round_size)
             {
                 Ok(crate::engine::SliceProgress::Done) => {
                     *cursor = CompactionCursor::default();
@@ -132,8 +132,8 @@ impl BoundedStage for CompactionStage<'_> {
                     };
                 }
                 Ok(crate::engine::SliceProgress::More) => {
-                    work_done += self.keys_per_slice as u64;
-                    budget.spend(self.keys_per_slice as u64);
+                    work_done += self.round_size as u64;
+                    budget.spend(self.round_size as u64);
                     if budget.exhausted() {
                         return StageStep {
                             progress: StageProgress::More,
