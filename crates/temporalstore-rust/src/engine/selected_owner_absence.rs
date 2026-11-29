@@ -34,6 +34,13 @@ impl Walk {
         note_visit();
         // The canonical emitter spells "{collection}:{entity_hash}". Hash the same fields
         // without formatting or allocating a key, including decimal (not binary) entity IDs.
+        //
+        // A key that could be a control-state family key routes on its base key, which a stream of
+        // the full spelling cannot express, so that rare shape takes the one routing function.
+        if collection.starts_with("control_state:") {
+            self.key(&format!("{collection}:{entity_hash}"));
+            return;
+        }
         let mut hash = super::hashing::stable_object_hash_begin();
         super::hashing::stable_object_hash_update(&mut hash, collection.as_bytes());
         super::hashing::stable_object_hash_update(&mut hash, b":");
@@ -51,17 +58,19 @@ impl Walk {
         note_visit();
         // Both original key and UUID can contain the separator. Every possible boundary
         // includes the actual producer boundary; never choose just the first or last one.
+        //
+        // Each candidate key is routed through `block_routing_bucket`, not hashed here
+        // incrementally, so a candidate that is a control-state family key routes with its base key
+        // exactly as everywhere else (`hashing::routing_key`). The separators are few, so routing
+        // each prefix whole costs little.
         let bytes = composite.as_bytes();
-        let mut hash = super::hashing::stable_object_hash_begin();
-        let mut start = 0;
         let mut found = false;
         for (offset, byte) in bytes.iter().enumerate() {
             if *byte == 1 {
-                super::hashing::stable_object_hash_update(&mut hash, &bytes[start..offset]);
-                self.reject_hash(hash);
+                // Split at a separator byte, which is ASCII, so the prefix is valid UTF-8.
+                let candidate = std::str::from_utf8(&bytes[..offset]).unwrap_or_default();
+                self.eligible.remove(&super::hashing::block_routing_bucket(candidate, self.start, self.end));
                 if self.eligible.is_empty() { return; }
-                // The previous separator belongs to every longer possible key.
-                start = offset;
                 found = true;
             }
         }
