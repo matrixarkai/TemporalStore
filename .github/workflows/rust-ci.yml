@@ -401,59 +401,6 @@ jobs:
           name: relocation-reclaim-checks
           path: /tmp/relocation-reclaim-checks/
 
-      - name: Node-local WAL cursor controls
-        timeout-minutes: 30
-        env:
-          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
-        run: |
-          set -euo pipefail
-          export CARGO_TERM_COLOR=never
-          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
-          mkdir -p /tmp/wal-node-cursor-controls
-          passed_tests=0
-          for t in \
-            raft::local_wal::node_cursor_tests::a_parked_node_append_does_not_hold_the_cursor_registry_or_peer_node \
-            raft::local_wal::node_cursor_tests::a_completion_from_before_recovery_cannot_prune_the_replacement_cursor \
-            raft::local_wal::node_cursor_tests::recovery_keeps_the_same_node_owner_while_waiters_are_live \
-            raft::local_wal::node_cursor_tests::a_staged_append_requires_its_original_registry_but_accepts_a_clone \
-            raft::local_wal::node_cursor_tests::empty_recovery_does_not_allocate_or_skip_a_reserved_owner \
-            raft::local_wal::node_cursor_tests::rotated_segments_and_unsynced_appends_do_not_share_a_file_barrier \
-            raft::local_wal::node_cursor_tests::an_older_file_completion_cannot_prune_a_newer_unfinished_segment \
-            raft::local_wal::node_cursor_tests::an_unsynced_completion_retains_predecessors_until_a_real_file_barrier \
-            raft::local_wal::node_cursor_tests::partial_unlink_failure_keeps_failed_and_unattempted_segments_tracked \
-            raft::local_wal::node_cursor_tests::an_empty_log_probe_propagates_metadata_errors_without_allocating_an_owner \
-            raft::local_wal::node_cursor_tests::a_failed_barrier_keeps_sources_and_allows_queued_writes_to_retry \
-            raft::local_wal::segment_runtime_state_tests::a_state_in_the_file_reads_back_as_written \
-            raft::local_wal::segment_runtime_state_tests::the_retired_json_shape_reads_as_the_default \
-            raft::local_wal::segment_runtime_state_tests::the_container_byte_is_not_json_and_a_damaged_body_is_refused \
-            raft::local_wal::segment_runtime_state_tests::an_absent_file_reads_as_the_default \
-            raft::tests::part5::incremental_wal_records_recover_the_whole_log \
-            raft::tests::part5::delayed_entry_before_the_wal_cursor_survives_segment_recovery \
-            raft::tests::part5::wal_rebases_when_the_log_suffix_is_overwritten \
-            raft::tests::part5::a_torn_binary_record_is_truncated_and_the_records_before_it_survive \
-            raft::tests::part5::concurrent_appends_to_one_node_log_share_barriers \
-            raft::tests::part5::every_concurrent_propose_that_returned_ok_survives_a_restore
-          do
-            log="/tmp/wal-node-cursor-controls/$passed_tests.log"
-            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
-              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
-            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
-            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
-            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
-            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
-            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
-            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
-            passed_tests=$((passed_tests + 1))
-          done
-          [ "$passed_tests" = 21 ]
-
-      - name: Retain node-local wal cursor controls evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: wal-node-cursor-controls
-          path: /tmp/wal-node-cursor-controls/
-
       - name: Sparse journal and serving buffer checks
         timeout-minutes: 60
         env:
@@ -607,6 +554,59 @@ jobs:
         # check above leaves off; a compile break in one hid behind a green check and turned every
         # later test step red.
         run: cargo check -p temporalstore-rust --all-targets --features alloc-probe
+
+      - name: Node-local WAL cursor controls
+        timeout-minutes: 30
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/wal-node-cursor-controls
+          passed_tests=0
+          for t in \
+            raft::local_wal::node_cursor_tests::a_parked_node_append_does_not_hold_the_cursor_registry_or_peer_node \
+            raft::local_wal::node_cursor_tests::a_completion_from_before_recovery_cannot_prune_the_replacement_cursor \
+            raft::local_wal::node_cursor_tests::recovery_keeps_the_same_node_owner_while_waiters_are_live \
+            raft::local_wal::node_cursor_tests::a_staged_append_requires_its_original_registry_but_accepts_a_clone \
+            raft::local_wal::node_cursor_tests::empty_recovery_does_not_allocate_or_skip_a_reserved_owner \
+            raft::local_wal::node_cursor_tests::rotated_segments_and_unsynced_appends_do_not_share_a_file_barrier \
+            raft::local_wal::node_cursor_tests::an_older_file_completion_cannot_prune_a_newer_unfinished_segment \
+            raft::local_wal::node_cursor_tests::an_unsynced_completion_retains_predecessors_until_a_real_file_barrier \
+            raft::local_wal::node_cursor_tests::partial_unlink_failure_keeps_failed_and_unattempted_segments_tracked \
+            raft::local_wal::node_cursor_tests::an_empty_log_probe_propagates_metadata_errors_without_allocating_an_owner \
+            raft::local_wal::node_cursor_tests::a_failed_barrier_keeps_sources_and_allows_queued_writes_to_retry \
+            raft::local_wal::segment_runtime_state_tests::a_state_in_the_file_reads_back_as_written \
+            raft::local_wal::segment_runtime_state_tests::the_retired_json_shape_reads_as_the_default \
+            raft::local_wal::segment_runtime_state_tests::the_container_byte_is_not_json_and_a_damaged_body_is_refused \
+            raft::local_wal::segment_runtime_state_tests::an_absent_file_reads_as_the_default \
+            raft::tests::part5::incremental_wal_records_recover_the_whole_log \
+            raft::tests::part5::delayed_entry_before_the_wal_cursor_survives_segment_recovery \
+            raft::tests::part5::wal_rebases_when_the_log_suffix_is_overwritten \
+            raft::tests::part5::a_torn_binary_record_is_truncated_and_the_records_before_it_survive \
+            raft::tests::part5::concurrent_appends_to_one_node_log_share_barriers \
+            raft::tests::part5::every_concurrent_propose_that_returned_ok_survives_a_restore
+          do
+            log="/tmp/wal-node-cursor-controls/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 21 ]
+
+      - name: Retain node-local wal cursor controls evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wal-node-cursor-controls
+          path: /tmp/wal-node-cursor-controls/
 
       - name: Atomic WAL batch cache checks
         timeout-minutes: 30
