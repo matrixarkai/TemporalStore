@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2026 MatrixArkAI -->
+
 # Streamed Bucket Summaries
 
 The summary-only storage path folds live entries as they are visited, instead
@@ -23,7 +26,10 @@ Released-bucket and model-map-only paths retain their existing model-map
 materialization. Model-map-only collecting callers return that original list
 directly instead of copying it into another vector. The scan remains proportional
 to shard size and still runs
-under the existing read guard. This is not a bounded lock-hold guarantee or a
+under the existing owner read guard for direct shard helpers. The detached engine-summary
+path retains its existing capture, then streams the resolved rows into the same fold after
+unlocking. It no longer builds an additional resolved-entry vector when digests are disabled.
+Captured raw rows and identity inputs still scale with the corpus. This is not a bounded lock-hold guarantee or a
 claim that all large-corpus mutation stalls have been resolved.
 
 No scheduling interval, dump threshold, WAL format, snapshot fence, retention

@@ -257,6 +257,10 @@ fn rust_client_executes_temporalstore_corpus() {
 // shared-corpus: storage_wal_index_gc_generation_retention storage_gc_dependency_retention_matrix
 #[test]
 fn rust_executes_storage_raft_gc_cases() {
+    // Asserts an artefact of the two-copy placement (a block segment on disk, a per-write index-log
+    // delta, an advancing index-log sequence). The single-copy placement has none of them by design,
+    // and has its own crash tests in `engine/tests/sync_value_once.rs`.
+    std::env::set_var("TS_SYNC_VALUE_ONCE", "0");
     verify_storage_wal_index_gc_generation_retention(92);
     verify_storage_gc_dependency_retention_matrix(92);
 }
@@ -394,7 +398,10 @@ fn response_kind(response: &CommandResponse) -> &'static str {
         CommandResponse::FeaturePointGroups { .. } => "feature_point_groups",
         CommandResponse::Aggregate { .. } => "aggregate",
         CommandResponse::CellMergeReceipt { .. } => "cell_merge_receipt",
-        CommandResponse::CellRanking { .. } => "cell_ranking",
+        CommandResponse::WindowReduceRanking { .. } => "window_reduce_ranking",
+        CommandResponse::WindowReduceRollupReceipt { .. } => "window_reduce_rollup_receipt",
+        CommandResponse::WindowReduceRemoveReceipt { .. } => "window_reduce_remove_receipt",
+        CommandResponse::WindowReduceRankings { .. } => "window_reduce_rankings",
         CommandResponse::SequenceRows { .. } => "sequence_rows",
         CommandResponse::SequenceRowGroups { .. } => "sequence_row_groups",
         CommandResponse::ContextNode { .. } => "context_node",
@@ -1899,6 +1906,7 @@ fn verify_proxy_route_quarantine_recovery() {
     let meta = SingleNodeMeta::default();
     let bad_server = "127.0.0.1:1".to_string();
     meta.register_server(RegisterServerRequest {
+        grpc_addr: None,
         registered_at_ms: 0,
         numa_nodes: Vec::new(),
         server_addr: bad_server.clone(),
@@ -1940,6 +1948,7 @@ fn verify_proxy_route_quarantine_recovery() {
     std::thread::sleep(Duration::from_millis(10));
 
     meta.register_server(RegisterServerRequest {
+        grpc_addr: None,
         registered_at_ms: 0,
         numa_nodes: Vec::new(),
         server_addr: server_addr.clone(),
@@ -2063,6 +2072,7 @@ fn verify_proxy_topology_churn_convergence() {
 
     let meta = SingleNodeMeta::default();
     meta.register_server(RegisterServerRequest {
+        grpc_addr: None,
         registered_at_ms: 0,
         numa_nodes: Vec::new(),
         server_addr: server_a.clone(),
@@ -2117,6 +2127,7 @@ fn verify_proxy_topology_churn_convergence() {
     }
 
     meta.register_server(RegisterServerRequest {
+        grpc_addr: None,
         registered_at_ms: 0,
         numa_nodes: Vec::new(),
         server_addr: server_b.clone(),
@@ -2238,6 +2249,7 @@ fn verify_client_partition_set_route_cache() {
                         }),
                         shards: vec![
                             TableShard {
+                                raft_route: None,
                                 load_version: 0,
                                 shard_id: PartitionId::new(42, 0, 0, 17).unwrap().id(),
                                 start_bucket: 0,
@@ -2245,15 +2257,18 @@ fn verify_client_partition_set_route_cache() {
                                 primary: Some(primary_for_meta.clone()),
                                 replicas: vec![primary_for_meta.clone(), replica_for_meta.clone()],
                                 primary_endpoint: Some(ServerEndpoint {
+                                    grpc_addr: None,
                                     server_addr: primary_for_meta.clone(),
                                     location: "zone-a".to_string(),
                                 }),
                                 replica_endpoints: vec![ServerEndpoint {
+                                    grpc_addr: None,
                                     server_addr: replica_for_meta.clone(),
                                     location: "zone-b".to_string(),
                                 }],
                             },
                             TableShard {
+                                raft_route: None,
                                 load_version: 0,
                                 shard_id: PartitionId::new(42, 1, 0, 17).unwrap().id(),
                                 start_bucket: 536_870_912,
@@ -2261,6 +2276,7 @@ fn verify_client_partition_set_route_cache() {
                                 primary: Some(replica_for_meta.clone()),
                                 replicas: vec![replica_for_meta.clone()],
                                 primary_endpoint: Some(ServerEndpoint {
+                                    grpc_addr: None,
                                     server_addr: replica_for_meta.clone(),
                                     location: "zone-b".to_string(),
                                 }),
@@ -2500,6 +2516,7 @@ fn verify_client_metasync_outage_churn() {
                                 serving_options: Default::default(),
                             }),
                             shards: vec![TableShard {
+                                raft_route: None,
                                 load_version: 0,
                                 shard_id: 40,
                                 start_bucket: 0,
@@ -2725,10 +2742,11 @@ fn verify_client_deployment_placement_routing() {
                                 continuous_failed_time_ms: 100,
                                 io_timeout_ms: 1_000,
                                 connect_timeout_ms: 1_000,
-                                set_fields: Default::default(),
+                                ..Default::default()
                             },
                         }),
                         shards: vec![TableShard {
+                            raft_route: None,
                             load_version: 0,
                             shard_id: 81,
                             start_bucket: 0,
@@ -2736,15 +2754,18 @@ fn verify_client_deployment_placement_routing() {
                             primary: Some(primary_for_meta.clone()),
                             replicas: vec![primary_for_meta.clone(), replica_for_meta.clone()],
                             primary_endpoint: Some(ServerEndpoint {
+                                grpc_addr: None,
                                 server_addr: primary_for_meta.clone(),
                                 location: "zone-primary".to_string(),
                             }),
                             replica_endpoints: vec![
                                 ServerEndpoint {
+                                    grpc_addr: None,
                                     server_addr: primary_for_meta.clone(),
                                     location: "zone-primary".to_string(),
                                 },
                                 ServerEndpoint {
+                                    grpc_addr: None,
                                     server_addr: replica_for_meta.clone(),
                                     location: "zone-local".to_string(),
                                 },
@@ -2802,6 +2823,7 @@ fn verify_metaserver_scheduler_control_plane() {
         (3, "127.0.0.1:27113", "zone-c"),
     ] {
         meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
             registered_at_ms: 0,
             numa_nodes: Vec::new(),
             server_addr: addr.to_string(),

@@ -89,44 +89,45 @@ fn streamed_bucket_summaries_preserve_updated_and_deleted_rows() {
         });
         assert!(response.status.ok, "{:?}", response.status);
     }
-    let shards = engine.shards.read().unwrap();
-    assert_same(shards.get(&1).unwrap(), u32::MAX);
+    engine.shards.with_state(1, |state| assert_same(state.unwrap(), u32::MAX));
+    let expected = engine.shards.with_state(1, |state| {
+        bucket_summaries_and_digests(1, state.unwrap(), 0, u32::MAX, false).0
+    });
+    assert_eq!(engine.bucket_storage_summaries(1), expected,
+        "the detached summary-only engine path must use the same complete fold");
 }
 
 #[test]
 fn streamed_bucket_summaries_preserve_released_buckets_and_narrow_routing() {
     let dir = tempfile::tempdir().unwrap();
     let engine = seeded(dir.path(), 256, 127);
-    let buckets = {
-        let shards = engine.shards.read().unwrap();
-        shards
-            .get(&1)
-            .unwrap()
+    let buckets = engine.shards.with_state(1, |state| {
+        state.unwrap()
             .bucket_index
             .bucket_map
             .keys()
             .copied()
             .take(8)
             .collect::<Vec<_>>()
-    };
+    });
     let manifest = engine
         .create_bucket_dump_manifest(1, buckets.clone())
         .unwrap();
     engine.clear_dumped_bucket_dirty_state(1, &manifest);
     let released = engine.release_bucket_index_blocks(1, buckets);
     assert!(released.0 > 0 && released.1 > 0, "{released:?}");
-    let shards = engine.shards.read().unwrap();
-    let shard = shards.get(&1).unwrap();
+    engine.shards.with_state(1, |state| {
+    let shard = state.unwrap();
     assert!(!shard.bucket_index.released_buckets.is_empty());
     assert_same(shard, 127);
+    });
 }
 
 #[test]
 fn streamed_bucket_summaries_preserve_the_model_map_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let engine = seeded(dir.path(), 128, 63);
-    let shards = engine.shards.read().unwrap();
-    let mut shard = shards.get(&1).unwrap().clone();
+    let mut shard = engine.shards.with_state(1, |state| state.unwrap().clone());
     shard.bucket_index.bucket_map.clear();
     assert!(!collect_live_block_entries(&shard).is_empty());
     assert_same(&shard, 63);
@@ -137,8 +138,8 @@ fn streamed_bucket_summaries_preserve_the_model_map_fallback() {
 fn streamed_bucket_summaries_avoid_the_resident_entry_vector_allocation() {
     let dir = tempfile::tempdir().unwrap();
     let engine = seeded(dir.path(), 4096, 255);
-    let shards = engine.shards.read().unwrap();
-    let shard = shards.get(&1).unwrap();
+    engine.shards.with_state(1, |state| {
+    let shard = state.unwrap();
     assert!(shard.bucket_index.released_buckets.is_empty());
     let retained_work = || {
         let entries = collect_live_block_entries(shard);
@@ -184,4 +185,5 @@ fn streamed_bucket_summaries_avoid_the_resident_entry_vector_allocation() {
         collecting.alloc_bytes <= direct.alloc_bytes + 4096,
         "direct={direct:?} collecting={collecting:?}"
     );
+    });
 }
