@@ -359,18 +359,15 @@ where
     let mut retained = BTreeSet::new();
     let mut covered = BTreeSet::<u32>::new();
     for manifest in ordered {
-        // A bucket a manifest CARRIES (unchanged from the dump before it) is covered by it as well:
-        // the reclaim plan matches carried summaries against live buckets the same way, and the
-        // image holds an unchanged bucket as it was. So a dump that names every bucket makes every
-        // older one redundant, and a bucket nobody rewrites no longer keeps its first dump alive.
-        let names = || manifest.bucket_ids.iter().copied()
-            .chain(manifest.carried_bucket_summaries.iter().map(|summary| summary.routing_bucket));
-        let adds_coverage = names().any(|bucket| !covered.contains(&bucket));
+        let adds_coverage = manifest
+            .bucket_ids
+            .iter()
+            .any(|bucket| !covered.contains(bucket));
         // `retained.is_empty()` keeps the newest even when it covers nothing new, so the previous
         // guarantee -- there is always a most recent dump to anchor on -- is unchanged.
         if retained.is_empty() || adds_coverage {
             retained.insert(manifest.manifest_id.clone());
-            covered.extend(names());
+            covered.extend(manifest.bucket_ids.iter().copied());
         }
     }
     // Recovery chooses the highest WAL anchor, which need not be the newest index-log item.

@@ -433,10 +433,8 @@ impl TemporalEngine {
                 } else {
                     lifecycle.observe(shard_id, entry);
                 }
+                coverage_digests.observe(shard_id, entry);
             }
-            // Every bucket of the image, not only the selected ones: a bucket this dump carries a
-            // summary for is matched against the live bucket by this image's digest too.
-            coverage_digests.observe(shard_id, entry);
         };
         let (start, end) = self
             .infos
@@ -508,27 +506,6 @@ impl TemporalEngine {
             now_ms(), parent.as_ref().map_or(0, |manifest| manifest.created_unix_ms),
         ).map_err(|error| Status::error("slot_dump_failed", error.to_string()))?;
         let manifest_id = format!("{shard_id}-{index_log_sequence}-{created_unix_ms}");
-        // EVERY BUCKET THIS DUMP DID NOT SELECT KEEPS THE STATE THE MANIFEST BEFORE IT RECORDED.
-        // Without it a bucket nobody rewrites is named only by the dump that last selected it, so
-        // retention must keep that dump for good -- and its whole-shard image names every value that
-        // was still in the log when it was captured, which held the log's retention floor at the run's
-        // first records. Copied, not recomputed: O(buckets), no block walk. A full dump carries
-        // nothing, because it selected every bucket.
-        let carried_bucket_summaries = if selected_buckets.is_empty() {
-            Vec::new()
-        } else {
-            let fresh = bucket_summaries.iter().map(|summary| summary.routing_bucket)
-                .collect::<BTreeSet<_>>();
-            let mut carried = parent.as_ref().map(|parent| {
-                parent.bucket_summaries.iter().chain(&parent.carried_bucket_summaries)
-                    .filter(|summary| !fresh.contains(&summary.routing_bucket))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            }).unwrap_or_default();
-            carried.sort_by_key(|summary| summary.routing_bucket);
-            carried.dedup_by_key(|summary| summary.routing_bucket);
-            carried
-        };
         let parent_manifest_id = parent.map(|manifest| manifest.manifest_id);
         // EVERY SLAB THE EMBEDDED INDEX WILL INSTALL, not only the dumped buckets'.
         //
@@ -636,7 +613,6 @@ impl TemporalEngine {
                 .map(|summary| summary.physical_bytes)
                 .sum(),
             bucket_summaries,
-            carried_bucket_summaries,
             object_lifecycle,
             index_bytes,
             index_sha256,

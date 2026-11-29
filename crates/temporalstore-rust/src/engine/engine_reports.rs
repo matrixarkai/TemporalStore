@@ -875,11 +875,6 @@ pub struct BucketDumpManifest {
     pub logical_bytes: u64,
     pub physical_bytes: u64,
     pub bucket_summaries: Vec<BucketStorageSummary>,
-    /// Every bucket this dump did not select, as the manifest before it recorded it. Never compared
-    /// against this manifest's image (an entry may predate a change this image captured); read only
-    /// where a summary is matched against a LIVE bucket, and by retention.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub carried_bucket_summaries: Vec<BucketStorageSummary>,
     #[serde(
         default,
         skip_serializing_if = "StorageObjectLifecycleReport::is_empty"
