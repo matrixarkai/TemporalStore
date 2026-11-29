@@ -201,6 +201,35 @@ pub(super) type ShardHandle = ShardStateHandle<ShardState>;
 
 pub(super) struct ShardsLock {
     owners: ShardStateRegistry<ShardState>,
+    gauges: std::sync::RwLock<BTreeMap<ShardId, std::sync::Arc<ShardGauges>>>,
+}
+
+/// WHAT A SHARD'S MAINTENANCE READS, PUBLISHED AS ATOMICS SO IT IS READ WITHOUT THE SHARD GUARD.
+///
+/// Each figure is one the shard already keeps up to date on write -- the dirty set's size, the
+/// resident-bytes total, the front of the dirty order -- so publishing is a copy, not a walk. Every
+/// write path stores them just before its guard is released, so a reader that loads them never
+/// takes the guard and never waits for a writer.
+#[derive(Debug, Default)]
+pub(crate) struct ShardGauges {
+    /// Dirty bucket nodes.
+    pub(crate) dirty_buckets: std::sync::atomic::AtomicU64,
+    /// Resident bytes of the bucket index: nodes plus their block lists.
+    pub(crate) bucket_index_resident_bytes: std::sync::atomic::AtomicU64,
+    /// The oldest claim (first dirty WAL sequence) of any dirty bucket; 0 when none is dirty.
+    pub(crate) oldest_dirty_claim: std::sync::atomic::AtomicU64,
+}
+
+impl ShardGauges {
+    fn publish(&self, state: &ShardState) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let buckets = &state.bucket_index.bucket_map;
+        self.dirty_buckets.store(buckets.dirty_buckets().len() as u64, Relaxed);
+        self.bucket_index_resident_bytes
+            .store(super::storage_bucket_internals::bucket_index_resident_bytes(state), Relaxed);
+        self.oldest_dirty_claim
+            .store(buckets.oldest_dirty_claim().map_or(0, |(claim, _bucket)| claim), Relaxed);
+    }
 }
 
 struct OwnerObservation {
@@ -267,11 +296,26 @@ impl Drop for OwnerObservation {
 
 impl ShardsLock {
     pub(crate) fn new(map: HashMap<ShardId, ShardState>) -> Self {
-        let owners = ShardStateRegistry::default();
+        let lock = Self { owners: ShardStateRegistry::default(), gauges: Default::default() };
         for (id, state) in map {
-            owners.replace(id, state);
+            lock.publish(id, &state);
+            lock.owners.replace(id, state);
         }
-        Self { owners }
+        lock
+    }
+
+    /// The shard's gauges, created on first use. Kept across a reload of the shard: the next
+    /// write publishes the new state's figures.
+    pub(crate) fn gauges(&self, shard_id: ShardId) -> std::sync::Arc<ShardGauges> {
+        if let Some(gauges) = self.gauges.read().expect("gauges lock poisoned").get(&shard_id) {
+            return std::sync::Arc::clone(gauges);
+        }
+        let mut all = self.gauges.write().expect("gauges lock poisoned");
+        std::sync::Arc::clone(all.entry(shard_id).or_default())
+    }
+
+    fn publish(&self, shard_id: ShardId, state: &ShardState) {
+        self.gauges(shard_id).publish(state);
     }
 
     pub(crate) fn handle(&self, shard_id: ShardId) -> Option<ShardHandle> {
@@ -283,6 +327,7 @@ impl ShardsLock {
     }
 
     pub(crate) fn install(&self, shard_id: ShardId, state: ShardState) -> Option<ShardState> {
+        self.publish(shard_id, &state);
         self.owners.replace(shard_id, state)
     }
 
@@ -310,9 +355,13 @@ impl ShardsLock {
         write: impl FnOnce(Option<&mut ShardState>) -> R,
     ) -> R {
         let observation = OwnerObservation::new(Location::caller(), true);
-        handle.with_write(|state| {
+        handle.with_write(|mut state| {
             let _held = state.is_some().then(|| observation.enter());
-            write(state)
+            let result = write(state.as_deref_mut());
+            if let Some(state) = state {
+                self.publish(handle.shard_id(), state);
+            }
+            result
         })
     }
 
@@ -336,9 +385,13 @@ impl ShardsLock {
         write: impl FnOnce(Option<&mut ShardState>) -> R,
     ) -> R {
         let observation = OwnerObservation::new(Location::caller(), true);
-        self.owners.with_shard_mut(shard_id, |state| {
+        self.owners.with_shard_mut(shard_id, |mut state| {
             let _held = state.is_some().then(|| observation.enter());
-            write(state)
+            let result = write(state.as_deref_mut());
+            if let Some(state) = state {
+                self.publish(shard_id, state);
+            }
+            result
         })
     }
 
@@ -362,7 +415,11 @@ impl ShardsLock {
         let observation = OwnerObservation::new(Location::caller(), true);
         self.owners.with_all_shards_mut(|states| {
             let _held = observation.enter();
-            write(states)
+            let result = write(&mut *states);
+            for (shard_id, state) in states.iter() {
+                self.publish(*shard_id, state);
+            }
+            result
         })
     }
 
