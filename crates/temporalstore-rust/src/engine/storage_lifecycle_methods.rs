@@ -1811,7 +1811,11 @@ impl TemporalEngine {
             .map(|manifest| {
                 let mut by_bucket =
                     std::collections::HashMap::<u32, Vec<&BucketStorageSummary>>::new();
-                for manifest_summary in &manifest.bucket_summaries {
+                // Carried summaries too: a bucket a dump did not select is still named by it, as of
+                // the dump before, and matches only while the live bucket is unchanged since then.
+                for manifest_summary in
+                    manifest.bucket_summaries.iter().chain(&manifest.carried_bucket_summaries)
+                {
                     by_bucket
                         .entry(manifest_summary.routing_bucket)
                         .or_default()
@@ -1869,7 +1873,10 @@ impl TemporalEngine {
                                         // sets one -- so asking IT for a shard yields None and
                                         // fingerprints nothing.
                                         crate::engine::storage_reporting::bucket_generation_digests_for_coverage(
-                                            shard_id, &manifest_state, &manifest.bucket_ids,
+                                            shard_id, &manifest_state, &manifest.bucket_ids.iter().copied()
+                                                .chain(manifest.carried_bucket_summaries.iter()
+                                                    .map(|summary| summary.routing_bucket))
+                                                .collect::<Vec<_>>(),
                                         )
                                     })
                             },

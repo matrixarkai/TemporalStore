@@ -89,6 +89,17 @@ fn a_manifest_with_every_field_set() -> BucketDumpManifest {
                 ..BucketStorageSummary::default()
             },
         ],
+        // A bucket this dump did not select, carried from the dump before it; written after the
+        // image and the checksum, so the streamed digest must include it.
+        carried_bucket_summaries: vec![BucketStorageSummary {
+            routing_bucket: 6,
+            object_count: 13,
+            block_ref_count: 14,
+            dirty_generation: 15,
+            block_slab_ids: vec![16],
+            last_compacted_slab: Some(17),
+            ..BucketStorageSummary::default()
+        }],
         object_lifecycle: StorageObjectLifecycleReport {
             live_object_ids: 21,
             live_block_refs: 22,
