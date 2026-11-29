@@ -633,12 +633,13 @@ impl TemporalEngine {
             && item_amplification_ppm >= request.item_amplification_full_dump_ppm;
         // THE SELECTION NEEDS THE DIRTY BUCKETS' CLAIMS, NOT A LISTING OF THE SHARD.
         //
-        // The whole-shard summaries never decided which buckets a dump selects: the ranking keeps
-        // only buckets that hold a dirty claim (`rank_dirty_buckets` looks each candidate up in
-        // `dirty_claims`), and orders them by the oldest undumped write, then by whether the newest
-        // dump covers them. `oldest_dirty_bucket_claims` asks exactly that of the claims and the
-        // newest manifest's bucket list, so a plan ranks from what the one read above already
-        // holds. The listing is a read of every ref holder in the shard under one hold: 82 ms at
+        // The ranking keeps only buckets that hold a dirty claim and orders them by the oldest
+        // undumped write, then by whether the newest dump covers them. `oldest_dirty_bucket_claims`
+        // asks exactly that of the claims and the newest manifest's bucket list, so a plan ranks from
+        // what the one read above already holds. The listing could only NARROW the candidates: a
+        // claimed bucket with no summary row (unmarked, holding no live block) was left out when the
+        // summaries were the candidates. From the claims it is kept, with claim 0, so it sorts last:
+        // at worst a bucket is dumped for nothing, never a dirty one left undumped. The listing is a read of every ref holder in the shard under one hold: 82 ms at
         // 100k keys and 184 ms at 300k in a quiet round.
         //
         // So the shard is listed only for a detailed plan that asks for its summaries, because
