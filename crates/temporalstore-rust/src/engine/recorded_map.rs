@@ -76,6 +76,9 @@ use super::{ElementMap, LiveBlockKey};
 #[path = "container_ordinal_cache.rs"]
 mod ordinals;
 use ordinals::{OrdinalCache, OrdinalSummary};
+#[path = "container_block_owners.rs"]
+mod owners;
+use owners::{BlockOwners, OwnershipCache};
 
 /// What distinguishes one model kind from another, and nothing else.
 pub(super) trait RecordedKind: Sized + 'static {
@@ -96,6 +99,11 @@ pub(super) trait RecordedKind: Sized + 'static {
     /// The model kind as the bucket index spells it. Spelled ONCE per kind here, so no arm can
     /// misspell it and no two arms can disagree.
     const KIND: &'static str;
+
+    /// Whether a write of this kind appends one block for one element, so that two elements share a
+    /// block only after a compaction fold or a load of one. True for set, sorted set and list; a hash
+    /// packs several fields into one block.
+    const ONE_ELEMENT_PER_BLOCK: bool = false;
 
     /// How this kind's map is encoded, and there is deliberately NO DEFAULT.
     ///
@@ -173,6 +181,7 @@ pub(super) struct RecordedMap<K: RecordedKind> {
     /// that true for so long: the key could not be converted from outside this module, so the
     /// adoption had to arrive as a declared operation here. See `adopt_key` below.
     entries: HashMap<ModelKey, RecordedRow<K>>,
+    live_rows: usize,
     ordinals: OrdinalCache,
     timestamp_hints: HashMap<ModelKey, TimestampHint>,
 }
@@ -227,6 +236,8 @@ impl<K: RecordedKind> RecordedRow<K> {
     /// row is not dropped while it holds any -- and is not an object either, which is what every
     /// existence reader of the map asks this for.
     fn is_vacant(&self) -> bool {
+        #[cfg(test)]
+        ROW_LIVENESS_VISITS.with(|visits| visits.set(visits.get() + 1));
         self.elements.is_empty_map()
     }
 
@@ -330,7 +341,7 @@ impl TimestampHintValue {
 impl<K: RecordedKind> Clone for RecordedMap<K> where K::Elements: Clone {
     fn clone(&self) -> Self {
         // THE CACHES ARE NOT CARRIED: they are derived, and a clone rebuilds them on demand.
-        Self { entries: self.entries.clone(), ordinals: OrdinalCache::default(), timestamp_hints: HashMap::new() }
+        Self { entries: self.entries.clone(), live_rows: self.live_rows, ordinals: OrdinalCache::default(), timestamp_hints: HashMap::new() }
     }
 }
 
@@ -344,6 +355,7 @@ impl<K: RecordedKind> Default for RecordedMap<K> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            live_rows: 0,
             ordinals: OrdinalCache::default(),
             timestamp_hints: HashMap::new(),
         }
@@ -487,21 +499,26 @@ pub(super) fn prune_row_refs_to_the_blocks_the_index_holds(shard: &mut ShardStat
     // AND THE PREDICATE IS A FREE FUNCTION FOR THAT REASON: `CoreIndex::holds_block_ref` is
     // unavailable here precisely because the struct it is a method on has just been destructured,
     // so both callers share `bucket_map_holds_block_ref` rather than the two lines being copied.
-    let crate::engine::state::CoreIndex {
-        bucket_map,
-        hashes,
-        sets,
-        zsets,
-        lists,
-        ..
-    } = &mut shard.bucket_index;
-    let holds = |block_ref: &crate::engine::state::BlockLookupRef| -> bool {
-        crate::engine::state::CoreIndex::bucket_map_holds_block_ref(bucket_map, block_ref)
+    let pruned = {
+        let crate::engine::state::CoreIndex {
+            bucket_map, hashes, sets, zsets, lists, ..
+        } = &mut shard.bucket_index;
+        let holds = |block_ref: &crate::engine::state::BlockLookupRef| -> bool {
+            crate::engine::state::CoreIndex::bucket_map_holds_block_ref(bucket_map, block_ref)
+        };
+        hashes.retain_refs(&holds)
+            + sets.retain_refs(&holds)
+            + zsets.retain_refs(&holds)
+            + lists.retain_refs(&holds)
     };
-    hashes.retain_refs(&holds)
-        + sets.retain_refs(&holds)
-        + zsets.retain_refs(&holds)
-        + lists.retain_refs(&holds)
+    // A full reconstruction can carry refs not counted by its rebuilt inventory.
+    // Reconcile the aggregate only after adoption and pruning have settled all homes.
+    let refs = shard.bucket_index.every_object_with_refs().map(|(_, _, refs)| refs.len()).sum();
+    shard.bucket_index.object_element_name_block_refs = Some(refs);
+    if pruned != 0 {
+        shard.bucket_index.bucket_owners = super::bucket_owners::OwnersCell::default();
+    }
+    pruned
 }
 
 /// MOVE THIS OBJECT'S REFS OUT OF THE LOOKUP AND ONTO ITS ROW.
@@ -681,6 +698,9 @@ fn install_element_at_bucket_with_policy<const APPENDED: bool, K: RecordedKind>(
         element,
         value,
     });
+    if !APPENDED {
+        K::resident(shard).ordinals.forget_unshared(object_key);
+    }
     // AND THEN THE ADOPTION, because the row exists only now.
     //
     // The filer above ran BEFORE this install, so at filing time this object had no row and its
@@ -794,7 +814,8 @@ pub(super) fn install_packed_hash_block_at_bucket<'a>(
             shard, routing_bucket, object_key, |field| written.contains(field),
         );
     }
-    install_packed_hash_fields(shard, object_key, fields, address, filed, complete);
+    install_packed_hash_fields(shard, object_key, fields, address, filed, complete, shared);
+    adopt_refs_into_row::<HashKind>(shard, object_key);
 }
 
 fn install_packed_hash_fields<'a>(
@@ -804,6 +825,7 @@ fn install_packed_hash_fields<'a>(
     address: ElementEntry,
     _filed: BlockFiled,
     complete: bool,
+    shared: Option<&super::container_blocks::SharedHashFields>,
 ) {
     // Exact names were checked under this exclusive shard borrow before the block was filed.
     if complete {
@@ -813,6 +835,13 @@ fn install_packed_hash_fields<'a>(
             }
             return;
         }
+    }
+    if let Some(shared) = shared.filter(|_| !shard.bucket_index.hashes.contains_key(object_key)) {
+        let fields = super::hash_field_map::HashFieldMap::from_shared_fields(
+            shared, &mut shard.bucket_index.kind_pool, &address,
+        );
+        HashKind::resident(shard).replace_elements(object_key, fields);
+        return;
     }
     for field in fields {
         let handle = super::state::intern_shared(&mut shard.bucket_index.kind_pool, field);
@@ -845,7 +874,7 @@ pub(super) fn install_element_staged_only<K: RecordedKind>(
     address: ElementEntry,
 ) {
     let staged = super::block_in_wal::stage_outcome_attested(crate::wal::WalOutcomeItem {
-        kind: staged_kind.to_string(),
+        kind: staged_kind.into(),
         object_key: object_key.to_string(),
         element_name: Some(element_name.to_string()),
         object_id: super::stable_block_object_id(shard_id, staged_kind, object_key),
@@ -1080,11 +1109,11 @@ impl<K: RecordedKind> RecordedMap<K> {
     }
 
     pub(super) fn len(&self) -> usize {
-        self.entries.values().filter(|row| !row.is_vacant()).count()
+        self.live_rows
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.values().all(RecordedRow::is_vacant)
+        self.live_rows == 0
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = &ModelKey> {
@@ -1364,15 +1393,49 @@ impl<K: RecordedKind> RecordedMap<K> {
     where
         K::Elements: AddressedElementMap,
     {
-        let elements = &self.entries.get(object_key)?.elements;
+        let (key, row) = self.entries.get_key_value(object_key)?;
+        let elements = &row.elements;
         let previous = elements.element_address(element)?;
         if super::live_block_key(previous) == super::live_block_key(landing) {
             return None;
         }
-        if elements.any_element_other_than_at(element, previous) {
+        if self.another_element_shares(key, elements, element, previous) {
             return None;
         }
         Some(previous.clone())
+    }
+
+    /// WHETHER ANOTHER ELEMENT OF THE OBJECT IS STILL ON THE BLOCK `previous` NAMES.
+    ///
+    /// Asked by every rewrite and every removal, and answered by a pass over every element of the
+    /// object, which made each of them cost the members the object held. For a kind that writes one
+    /// block per element the answer is "no" until a compaction fold or a load puts two on one, so
+    /// the object is checked ONCE (one pass, a set of the block keys) and remembered
+    /// (`OrdinalCache::is_unshared`); an append of a block of its own keeps it, and every event that
+    /// can change which block an element is on forgets it. An object that is shared, or a kind that
+    /// packs several elements into a block, is asked the old way.
+    fn another_element_shares(
+        &self,
+        object_key: &ModelKey,
+        elements: &K::Elements,
+        element: &<K::Elements as ElementMap>::Element,
+        previous: &ElementEntry,
+    ) -> bool
+    where
+        K::Elements: AddressedElementMap,
+    {
+        if K::ONE_ELEMENT_PER_BLOCK {
+            if self.ordinals.is_unshared(object_key) {
+                return false;
+            }
+            #[cfg(test)]
+            ELEMENT_SCANS.with(|scans| scans.set(scans.get() + 1));
+            if elements.no_two_elements_share_a_block() {
+                self.ordinals.mark_unshared(object_key);
+                return false;
+            }
+        }
+        self.has_other_block_owner(object_key, elements, element, previous)
     }
 
     fn block_an_element_removal_vacates(
@@ -1383,9 +1446,30 @@ impl<K: RecordedKind> RecordedMap<K> {
     where
         K::Elements: AddressedElementMap,
     {
-        let elements = &self.entries.get(object_key)?.elements;
+        let (key, row) = self.entries.get_key_value(object_key)?;
+        let elements = &row.elements;
         let previous = elements.element_address(element)?;
-        (!elements.any_element_other_than_at(element, previous)).then(|| previous.clone())
+        (!self.another_element_shares(key, elements, element, previous)).then(|| previous.clone())
+    }
+
+    fn has_other_block_owner(
+        &self,
+        key: &ModelKey,
+        elements: &K::Elements,
+        element: &<K::Elements as ElementMap>::Element,
+        previous: &ElementEntry,
+    ) -> bool
+    where
+        K::Elements: AddressedElementMap,
+    {
+        if K::ONE_ELEMENT_PER_BLOCK && self.ordinals.is_unshared(key) {
+            return false;
+        }
+        self.ordinals.shared(key, previous, || {
+            let mut owners = BlockOwners::default();
+            elements.visit_addresses(|address| owners.observe(super::live_block_key(address)));
+            owners
+        }).unwrap_or_else(|| elements.any_element_other_than_at(element, previous))
     }
 }
 
@@ -1431,6 +1515,28 @@ impl<'a, K: RecordedKind> IntoIterator for &'a RecordedMap<K> {
 // ---------------------------------------------------------------------------------------------
 
 impl<K: RecordedKind> RecordedMap<K> {
+    fn update_live_rows(count: &mut usize, was_live: bool, is_live: bool) {
+        match (was_live, is_live) {
+            (false, true) => *count += 1,
+            (true, false) => *count = count.checked_sub(1).expect("live row count underflow"),
+            _ => {}
+        }
+    }
+
+    fn replace_elements(&mut self, object_key: &str, elements: K::Elements) {
+        self.ordinals.invalidate(object_key);
+        self.timestamp_hints.remove(object_key);
+        let is_live = !elements.is_empty_map();
+        if let Some(row) = self.entries.get_mut(object_key) {
+            let was_live = !row.is_vacant();
+            row.elements = elements;
+            Self::update_live_rows(&mut self.live_rows, was_live, is_live);
+        } else {
+            self.entries.insert(std::sync::Arc::from(object_key), RecordedRow { elements, refs: None });
+            Self::update_live_rows(&mut self.live_rows, false, is_live);
+        }
+    }
+
     /// Install an element, reaching an already-live object through a BORROW.
     ///
     /// `Arc::from(&str)` always mallocs and copies, and `entry()` takes its key BY VALUE -- so
@@ -1453,19 +1559,20 @@ impl<K: RecordedKind> RecordedMap<K> {
     ) {
         if self.ordinals.contains(object_key) {
             let previous = self.entries.get(object_key)
-                .and_then(|row| row.elements.element_address(&element))
-                .and_then(ElementEntry::block_id);
-            self.ordinals.replace(object_key, previous, super::CarriedValue::carried_address(&value).block_id());
+                .and_then(|row| row.elements.element_address(&element));
+            self.ordinals.replace(object_key, previous, Some(super::CarriedValue::carried_address(&value)));
         }
         if let Some(row) = self.entries.get_mut(object_key) {
+            let was_live = !row.is_vacant();
             row.elements.insert_element(element, value);
+            Self::update_live_rows(&mut self.live_rows, was_live, !row.is_vacant());
             return;
         }
-        self.entries
+        let row = self.entries
             .entry(std::sync::Arc::from(object_key))
-            .or_default()
-            .elements
-            .insert_element(element, value);
+            .or_default();
+        row.elements.insert_element(element, value);
+        Self::update_live_rows(&mut self.live_rows, false, !row.is_vacant());
     }
 
     fn install(&mut self, recorded: RecordedElement<K>) {
@@ -1499,11 +1606,13 @@ impl<K: RecordedKind> RecordedMap<K> {
         let Some(row) = self.entries.get_mut(&object_key[..]) else {
             return false;
         };
+        let was_live = !row.is_vacant();
         let previous = self.ordinals.contains(&object_key)
-            .then(|| row.elements.element_address(&element).and_then(ElementEntry::block_id))
+            .then(|| row.elements.element_address(&element).cloned())
             .flatten();
         let removed = row.elements.remove_element(&element);
-        if removed { self.ordinals.replace(&object_key, previous, None); }
+        Self::update_live_rows(&mut self.live_rows, was_live, !row.is_vacant());
+        if removed { self.ordinals.replace(&object_key, previous.as_ref(), None); }
         // AN OBJECT WITH NO ELEMENTS HAS NOTHING FOR THE CACHES TO DESCRIBE, whether or not its row
         // is kept for the refs it still holds.
         if row.is_vacant() {
@@ -1541,6 +1650,7 @@ impl<K: RecordedKind> RecordedMap<K> {
         };
         let was_live = !row.is_vacant();
         row.elements = K::Elements::default();
+        Self::update_live_rows(&mut self.live_rows, was_live, false);
         if row.is_spent() {
             self.entries.remove(key);
         }
@@ -1565,11 +1675,13 @@ impl<K: RecordedKind> RecordedMap<K> {
     /// are not in the stored bytes, and the load path re-files every block it reads. Same bargain
     /// `ObjectSlot::refs` makes on the kinds that already have a row.
     pub(super) fn from_decoded(entries: HashMap<ModelKey, K::Elements>) -> Self {
+        let live_rows = entries.values().filter(|elements| !elements.is_empty_map()).count();
         Self {
             entries: entries
                 .into_iter()
                 .map(|(key, elements)| (key, RecordedRow { elements, refs: None }))
                 .collect(),
+            live_rows,
             ordinals: OrdinalCache::default(),
             timestamp_hints: HashMap::new(),
         }
@@ -1646,6 +1758,7 @@ impl<K: RecordedKind> RecordedMap<K> {
                 },
             );
         }
+        self.live_rows = self.entries.values().filter(|row| !row.is_vacant()).count();
     }
 
     /// SHARED EXCEPTION 3 -- THE DELTA FOLD, where the carried blob IS the record.
@@ -1675,12 +1788,14 @@ impl<K: RecordedKind> RecordedMap<K> {
         let mut held_refs = None;
         let mut held_key = None;
         if let Some((key, row)) = self.entries.remove_entry(object_key) {
+            Self::update_live_rows(&mut self.live_rows, !row.is_vacant(), false);
             held_refs = row.refs;
             held_key = Some(std::sync::Arc::clone(&key));
             lent.insert(key, row.elements);
         }
         super::merge_container_elements(&mut lent, object_key, carried, live, skipped);
         for (key, elements) in lent {
+            Self::update_live_rows(&mut self.live_rows, false, !elements.is_empty_map());
             self.entries.insert(
                 key,
                 RecordedRow {
@@ -1716,10 +1831,11 @@ impl<K: RecordedKind> RecordedMap<K> {
         K::Elements: RemovableElementMap,
     {
         self.ordinals.invalidate(object_key);
-        self.entries
-            .get_mut(object_key)
-            .map(|row| row.elements.remove_element(element))
-            .unwrap_or(false)
+        let Some(row) = self.entries.get_mut(object_key) else { return false };
+        let was_live = !row.is_vacant();
+        let removed = row.elements.remove_element(element);
+        Self::update_live_rows(&mut self.live_rows, was_live, !row.is_vacant());
+        removed
     }
 
     /// SHARED EXCEPTION 5 -- COMPACTION REWRITES WHERE A BLOCK LIVES, NEVER WHICH BLOCKS LIVE.
@@ -1743,6 +1859,28 @@ impl<K: RecordedKind> RecordedMap<K> {
                 },
             )
         })
+    }
+
+    /// Visit address values without lending membership mutation. A selected visit uses direct
+    /// object lookups and invalidates only those objects' cached ordinals.
+    pub(super) fn try_visit_element_values_mut<E>(
+        &mut self,
+        selected: Option<&HashSet<ModelKey>>,
+        mut visit: impl FnMut(&str, ElementValuesMut<'_, K>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(keys) = selected {
+            for key in keys {
+                self.ordinals.invalidate(key);
+                if let Some(row) = self.entries.get_mut(&**key) {
+                    visit(key, ElementValuesMut { elements: &mut row.elements })?;
+                }
+            }
+        } else {
+            for (key, elements) in self.element_values_mut() {
+                visit(key, elements)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1860,11 +1998,23 @@ pub(super) trait AddressedElementMap: ElementMap {
     /// The address this map currently holds for `element`, if it holds the element at all.
     fn element_address(&self, element: &Self::Element) -> Option<&ElementEntry>;
 
-    /// Whether any element OTHER THAN `skip` currently sits on the page `page` names.
+    /// Whether any element OTHER THAN `skip` currently sits on the block `page` names.
     ///
     /// Compared by BLOCK KEY -- slab, offset and length -- and not by the whole address, because
     /// that triple is what an index entry's identity is under the gate.
     fn any_element_other_than_at(&self, skip: &Self::Element, block: &ElementEntry) -> bool;
+
+    /// Whether every element sits on a block of its own: one pass, and a set of the block keys seen.
+    fn no_two_elements_share_a_block(&self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut distinct = true;
+        self.visit_addresses(|address| {
+            if !seen.insert(super::live_block_key(address)) {
+                distinct = false;
+            }
+        });
+        distinct
+    }
 }
 
 // =============================================================================================
@@ -1961,6 +2111,7 @@ pub(super) struct SetKind;
 impl RecordedKind for SetKind {
     type Elements = std::collections::BTreeMap<Vec<u8>, ElementEntry>;
     const KIND: &'static str = "set";
+    const ONE_ELEMENT_PER_BLOCK: bool = true;
 
     /// `set_index_serde`, WHICH IS THE CODEC THIS FIELD HAS ALWAYS USED, and the one the first
     /// version of the generic type silently dropped.
@@ -2019,6 +2170,7 @@ pub(super) struct ZSetKind;
 impl RecordedKind for ZSetKind {
     type Elements = std::collections::BTreeMap<Vec<u8>, (u64, ElementEntry)>;
     const KIND: &'static str = "zset";
+    const ONE_ELEMENT_PER_BLOCK: bool = true;
 
     /// `zset_index_serde`, for the same reason `sets` needs its own: a member is `Vec<u8>` and a
     /// JSON object key is a string. STATED rather than inherited -- the codec is a required
@@ -2076,6 +2228,7 @@ pub(super) struct ListKind;
 impl RecordedKind for ListKind {
     type Elements = std::collections::BTreeMap<i64, ElementEntry>;
     const KIND: &'static str = "list";
+    const ONE_ELEMENT_PER_BLOCK: bool = true;
 
     /// THE PLAIN MAP, which is what this field always was -- a `#[serde(default)]` map with no
     /// `with =`. An `i64` key has a string form a JSON object can carry, which is exactly why this
@@ -2233,6 +2386,24 @@ where
 }
 
 #[cfg(test)]
+thread_local! {
+    static ELEMENT_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a rewrite or a removal had to look at the whole object to answer whether another
+/// element shares its block, on this thread since the last reset.
+#[cfg(test)]
+pub(in crate::engine) fn element_scans_for_test(reset: bool) -> u64 {
+    ELEMENT_SCANS.with(|scans| {
+        let now = scans.get();
+        if reset {
+            scans.set(0);
+        }
+        now
+    })
+}
+
+#[cfg(test)]
 #[path = "block_owner_query_tests.rs"]
 mod block_owner_query_tests;
 
@@ -2307,8 +2478,16 @@ impl<'de, K: RecordedKind> serde::Deserialize<'de> for RecordedMap<K> {
 mod shared_hash_fields_tests;
 
 #[cfg(test)]
+#[path = "recorded_selected_compaction_tests.rs"]
+mod selected_compaction_visits;
+
+#[cfg(test)]
 #[path = "recorded_ordinal_tests.rs"]
 mod recorded_ordinal_tests;
+
+#[cfg(test)]
+#[path = "container_owner_cache_tests.rs"]
+mod container_owner_cache_tests;
 
 #[cfg(test)]
 #[path = "resident_timestamp_hint_tests.rs"]
@@ -2324,6 +2503,143 @@ impl RecordedMap<HashKind> {
 // TEST FIXTURES. `#[cfg(test)]`, so none of this exists in a shipped binary, and each is named
 // `_for_test` so a production use cannot be mistaken for an ordinary write.
 // ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+thread_local! {
+    static ROW_LIVENESS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) struct ElementsMutForTest<'a, K: RecordedKind> {
+    row: &'a mut RecordedRow<K>,
+    live_rows: &'a mut usize,
+    was_live: bool,
+}
+
+#[cfg(test)]
+impl<K: RecordedKind> std::ops::Deref for ElementsMutForTest<'_, K> {
+    type Target = K::Elements;
+    fn deref(&self) -> &Self::Target { &self.row.elements }
+}
+
+#[cfg(test)]
+impl<K: RecordedKind> std::ops::DerefMut for ElementsMutForTest<'_, K> {
+    fn deref_mut(&mut self) -> &mut K::Elements { &mut self.row.elements }
+}
+
+#[cfg(test)]
+impl<K: RecordedKind> Drop for ElementsMutForTest<'_, K> {
+    fn drop(&mut self) {
+        RecordedMap::<K>::update_live_rows(self.live_rows, self.was_live, !self.row.is_vacant());
+    }
+}
+
+#[cfg(test)]
+mod live_row_count_tests {
+    use super::*;
+
+    fn address() -> ElementEntry {
+        ElementEntry::from_parts(7, 0, 64, Some(0), Some(1))
+    }
+
+    fn keep_ref(map: &mut RecordedMap<HashKind>, key: &str, handle: u64) {
+        map.ensure_row(key);
+        assert!(map.set_refs(key, crate::engine::state::BlockRefs::One(
+            crate::engine::state::BlockLookupRef { routing_bucket: 3, block_ref_key: handle },
+        )));
+    }
+
+    #[test]
+    fn live_count_tracks_ref_only_insert_remove_clone_and_reconstruction() {
+        let mut map = RecordedMap::<HashKind>::default();
+        keep_ref(&mut map, "owned", 1);
+        assert_eq!(map.len(), 0);
+        assert!(map.is_empty());
+        assert_eq!(map.entries.len(), 1);
+        map.insert_element_for_test("owned", "field".into(), address());
+        assert_eq!(map.len(), 1);
+        assert!(!map.is_empty());
+        let durable = map.iter().map(|(key, elements)| (key.clone(), elements.clone())).collect();
+        let mut decoded = RecordedMap::<HashKind>::from_decoded(durable);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded.clone().len(), 1);
+        assert!(map.replay_remove_element("owned", &"field".into()));
+        assert_eq!(map.len(), 0);
+        assert!(map.refs("owned").is_some());
+        map.reconcile_from_durable(HashMap::new(), &HashSet::new(), &mut 0);
+        assert!(map.is_empty());
+        assert!(map.refs("owned").is_some());
+        {
+            let mut elements = decoded.elements_mut_for_test("owned").unwrap();
+            assert!(elements.remove_element(&"field".into()));
+        }
+        assert_eq!(decoded.len(), 0);
+        assert!(decoded.is_empty());
+        decoded.replay_install_element("owned", "field".into(), address());
+        assert_eq!(decoded.len(), 1);
+        assert!(decoded.remove_for_test("owned").is_some());
+        assert_eq!(decoded.len(), 0);
+    }
+
+    #[test]
+    fn live_count_queries_do_not_visit_ref_only_rows() {
+        let mut map = RecordedMap::<HashKind>::default();
+        for i in 0..256 {
+            keep_ref(&mut map, &format!("retired-{i}"), i + 1);
+        }
+        ROW_LIVENESS_VISITS.with(|visits| visits.set(0));
+        for _ in 0..1024 {
+            assert!(map.is_empty());
+            assert_eq!(map.len(), 0);
+        }
+        assert_eq!(ROW_LIVENESS_VISITS.with(std::cell::Cell::get), 0);
+        assert_eq!(map.iter().count(), 0);
+        assert_eq!(ROW_LIVENESS_VISITS.with(std::cell::Cell::get), 256);
+    }
+
+    #[test]
+    fn packed_hash_first_install_adopts_refs_and_counts_one_live_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = super::super::TemporalEngine::with_local_dirs(
+            4 * 1024 * 1024, dir.path().join("cache"),
+            dir.path().join("blocks"), dir.path().join("index"),
+        );
+        let mut shard = ShardState::default();
+        shard.set_shard_id(13);
+        shard.set_routing_range(0, 0);
+        let names = ["a", "b"];
+        let shared = super::super::container_blocks::SharedHashFields::new(names.iter().copied()).unwrap();
+        install_packed_hash_block_at_bucket(
+            &engine.cache, &mut shard, 13, 0,
+            super::super::stable_block_object_id(13, HashKind::KIND, "packed"),
+            "packed", names.iter().copied(), address(), Some(&shared),
+        );
+        assert_eq!(shard.bucket_index.hashes.len(), 1);
+        assert_eq!(shard.bucket_index.hashes.get("packed").unwrap().len(), 2);
+        assert!(shard.bucket_index.hashes.refs("packed").is_some());
+        assert!(shard.bucket_index.object_block_lookup.get("hash", "packed").is_none());
+        assert_eq!(shard.bucket_index.object_element_name_block_refs, Some(1));
+        let _ = super::super::block_in_wal::take_outcomes();
+        let _ = super::super::block_in_wal::take_staged();
+    }
+
+    #[test]
+    fn replacing_packed_elements_preserves_ref_only_row_and_shared_key() {
+        let mut map = RecordedMap::<HashKind>::default();
+        keep_ref(&mut map, "retained", 19);
+        let key = map.shared_key("retained").unwrap();
+        let refs = map.refs("retained").unwrap().clone();
+        let mut elements = super::super::hash_field_map::HashFieldMap::default();
+        elements.insert("field".into(), address());
+        map.replace_elements("retained", elements);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.refs("retained"), Some(&refs));
+        assert!(std::sync::Arc::ptr_eq(&key, &map.shared_key("retained").unwrap()));
+        map.replace_elements("retained", Default::default());
+        assert!(map.is_empty());
+        assert_eq!(map.refs("retained"), Some(&refs));
+    }
+}
 
 #[cfg(test)]
 impl<K: RecordedKind> RecordedMap<K> {
@@ -2345,31 +2661,29 @@ impl<K: RecordedKind> RecordedMap<K> {
     /// merged back over it brings elements back without changing which blocks exist. A key with no
     /// row gets `None` refs, which is the state a decode produces too.
     pub(super) fn insert_elements_for_test(&mut self, object_key: &str, elements: K::Elements) {
-        self.ordinals.invalidate(object_key);
-        let refs = self.entries.get(object_key).and_then(|row| row.refs.clone());
-        self.entries.insert(
-            std::sync::Arc::from(object_key),
-            RecordedRow { elements, refs },
-        );
+        self.replace_elements(object_key, elements);
     }
 
     pub(super) fn remove_for_test(&mut self, object_key: &str) -> Option<K::Elements> {
         self.ordinals.invalidate(object_key);
         self.timestamp_hints.remove(object_key);
-        self.entries.remove(object_key).map(|row| row.elements)
+        let row = self.entries.remove(object_key)?;
+        Self::update_live_rows(&mut self.live_rows, !row.is_vacant(), false);
+        Some(row.elements)
     }
 
     pub(super) fn clear_for_test(&mut self) {
         self.ordinals.clear();
         self.timestamp_hints = HashMap::new();
         self.entries.clear();
+        self.live_rows = 0;
     }
 
-    pub(super) fn elements_mut_for_test(&mut self, object_key: &str) -> Option<&mut K::Elements> {
+    pub(super) fn elements_mut_for_test(&mut self, object_key: &str) -> Option<ElementsMutForTest<'_, K>> {
         self.ordinals.invalidate(object_key);
-        self.entries
-            .get_mut(object_key)
-            .map(|row| &mut row.elements)
+        let row = self.entries.get_mut(object_key)?;
+        let was_live = !row.is_vacant();
+        Some(ElementsMutForTest { row, live_rows: &mut self.live_rows, was_live })
     }
 
     /// TAKES THE ELEMENTS AND DROPS THE REFS, which is safe only because its partner below puts
@@ -2378,6 +2692,7 @@ impl<K: RecordedKind> RecordedMap<K> {
     pub(super) fn take_for_test(&mut self) -> HashMap<ModelKey, K::Elements> {
         self.ordinals.clear();
         self.timestamp_hints = HashMap::new();
+        self.live_rows = 0;
         std::mem::take(&mut self.entries)
             .into_iter()
             .map(|(key, row)| (key, row.elements))
@@ -2387,6 +2702,7 @@ impl<K: RecordedKind> RecordedMap<K> {
     pub(super) fn restore_for_test(&mut self, entries: HashMap<ModelKey, K::Elements>) {
         self.ordinals.clear();
         self.timestamp_hints = HashMap::new();
+        self.live_rows = entries.values().filter(|elements| !elements.is_empty_map()).count();
         self.entries = entries
             .into_iter()
             .map(|(key, elements)| {

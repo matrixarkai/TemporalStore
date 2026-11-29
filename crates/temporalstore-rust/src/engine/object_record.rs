@@ -301,12 +301,23 @@ impl Default for ObjectRecord {
 }
 
 impl ObjectRecord {
+    /// Exact single-page flags while the owning bucket is released; hot blocks own these flags
+    /// otherwise, and refresh this copy on the next release.
+    pub(super) fn retained_page_state(&self) -> (bool, bool) {
+        (self.flags.get(RecordFlags::BLOCK_DIRTY), self.flags.get(RecordFlags::BLOCK_DELETED))
+    }
+
+    pub(super) fn retain_page_state(&mut self, dirty: bool, deleted: bool) {
+        self.flags.set(RecordFlags::BLOCK_DIRTY, dirty);
+        self.flags.set(RecordFlags::BLOCK_DELETED, deleted);
+    }
+
     // --- The tagged words, as arms. ---
 
 
 
     /// The address, decided by its tag bit and not by its value.
-    pub(super) fn page_address(&self) -> BlockAddress {
+    pub(super) fn block_address(&self) -> BlockAddress {
         if self.flags.get(RecordFlags::ADDRESS_IS_POINTER) {
             BlockAddress::Many(BlockLayoutHandle::from_stored(self.address))
         } else {
@@ -416,7 +427,7 @@ impl ObjectRecord {
 
     /// The same, as a `Result`, for a caller that cannot assume the inline arm.
     pub(super) fn try_address(&self) -> Result<ElementEntry, ObjectRecordRefusal> {
-        let word = match self.page_address() {
+        let word = match self.block_address() {
             BlockAddress::One(word) => word,
             BlockAddress::Many(handle) => {
                 return Err(ObjectRecordRefusal::LayoutHandleWithNoLayout { handle })
@@ -466,7 +477,7 @@ impl ObjectRecord {
         // saturated length reads as broken; a truncated one reads as a valid shorter block.
         self.block_size = u32::try_from(address.length()).unwrap_or_else(|_| {
             panic!(
-                "an address length of {} does not fit the record's page size, which cannot happen \
+                "an address length of {} does not fit the record's block size, which cannot happen \
                  while `ElementEntry` holds its length in a u32",
                 address.length()
             )
@@ -615,7 +626,7 @@ impl ObjectRecord {
         &self,
         layout: Option<&BlockLayout>,
     ) -> Result<(ElementEntry, u8), ObjectRecordRefusal> {
-        let (word, length, block_id, has_generation) = match self.page_address() {
+        let (word, length, block_id, has_generation) = match self.block_address() {
             // THE INLINE ARM'S ORDINAL IS ZERO WHEN IT IS PRESENT AT ALL, and `BLOCK_IN_LOG`
             // carries that presence: set means no ordinal, clear means ordinal zero. See
             // `from_object_rows` for the measurement that settled this.
@@ -722,6 +733,32 @@ struct LayoutSlot {
 }
 
 impl BlockLayoutStore {
+    pub(super) fn visit_stored_block_locations(&self, mut visit: impl FnMut(u64, u64, u64)) {
+        for layout in self.slots.iter().filter_map(|slot| slot.layout.as_ref()) {
+            for block in &layout.blocks {
+                visit(
+                    u64::from(extract_block_slab_id(block.address)),
+                    u64::from(extract_block_offset(block.address)),
+                    u64::from(block.length),
+                );
+            }
+        }
+    }
+
+    pub(super) fn translate_stored_block_slabs(
+        &mut self,
+        mut translate: impl FnMut(u64) -> std::io::Result<u32>,
+    ) -> std::io::Result<()> {
+        for layout in self.slots.iter_mut().filter_map(|slot| slot.layout.as_mut()) {
+            for block in &mut layout.blocks {
+                let offset = extract_block_offset(block.address);
+                let slab = translate(u64::from(extract_block_slab_id(block.address)))?;
+                block.address = address_word_from_parts(slab, offset);
+            }
+        }
+        Ok(())
+    }
+
     /// Split a handle into the slot it names and the generation it was issued at.
     ///
     /// `None` for handle zero, which names no slot -- see the type's doc.
@@ -817,13 +854,58 @@ impl BlockLayoutStore {
 /// other's shape into something plausible.
 ///
 /// `e` is skipped when empty, so the only cost for an element-free slot is the `r` wrapper.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(super) struct ObjectSlotWire {
     /// The fixed-width record. REQUIRED, which is what refuses an image of the older shape.
     r: ObjectRecord,
     /// The owned element array, absent when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     e: Vec<(u64, ElementEntry)>,
+}
+
+/// A slot is written `[record]` or `[record, elements]`: a position and not a name for each, and the
+/// elements only when there are some.
+impl serde::Serialize for ObjectSlotWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let length = if self.e.is_empty() { 1 } else { 2 };
+        let mut slot = serializer.serialize_seq(Some(length))?;
+        slot.serialize_element(&self.r)?;
+        if length == 2 {
+            slot.serialize_element(&self.e)?;
+        }
+        slot.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ObjectSlotWire {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Slot;
+        impl<'de> serde::de::Visitor<'de> for Slot {
+            type Value = ObjectSlotWire;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object slot row of one or two elements")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut slot: A) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let r = slot.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                // No elements is the one-element row; a present empty array is not canonical.
+                let e: Vec<(u64, ElementEntry)> = match slot.next_element::<Vec<(u64, ElementEntry)>>()? {
+                    Some(v) if v.is_empty() => {
+                        return Err(A::Error::custom("object slot row spells no elements as an empty array"))
+                    }
+                    Some(v) => v,
+                    None => Vec::new(),
+                };
+                if slot.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::invalid_length(3, &self));
+                }
+                Ok(ObjectSlotWire { r, e })
+            }
+        }
+        deserializer.deserialize_seq(Slot)
+    }
 }
 
 impl From<ObjectSlot> for ObjectSlotWire {
@@ -869,7 +951,7 @@ impl From<ObjectSlotWire> for ObjectSlot {
 /// THE ONE-BYTE SIZE CLASS: a four-bit exponent and a four-bit mantissa, rounded to nearest.
 ///
 /// Code 0 means "no class recorded". Otherwise the value is `(16 + m) << e` for `e` in 0..16 and
-/// `m` in 0..16, which spans 16 B to 1,015,808 B in steps of one sixteenth -- a worst-case 3.1%
+/// `m` in 0..16, which spans 16 B to 983,040 B in steps of one sixteenth -- a worst-case 3.1%
 /// per object, and less in a sum because the roundings go both ways. Measured at 1.5% on a corpus
 /// of lengths chosen to fall between classes.
 ///
@@ -881,22 +963,18 @@ impl From<ObjectSlotWire> for ObjectSlot {
 /// Lengths above the top class SATURATE there. Stated rather than hidden: the exponent would widen
 /// if the corpus needed it, and `logical_size_saturates_at_the_top_class` holds the boundary.
 fn classify_logical_size(len: u64) -> u8 {
+    const MAX_SIZE: u64 = 30 << 15;
     if len == 0 {
         return 0;
     }
-    let mut best_code: u8 = 1;
-    let mut best_error = u64::MAX;
-    for code in 1u16..=255 {
-        let exponent = (code - 1) >> 4;
-        let mantissa = (code - 1) & 15;
-        let value = (16u64 + mantissa as u64) << exponent;
-        let error = value.abs_diff(len);
-        if error < best_error {
-            best_error = error;
-            best_code = code as u8;
-        }
-    }
-    best_code
+    let clamped = len.clamp(16, MAX_SIZE);
+    let exponent = clamped.ilog2() - 4;
+    let step = 1_u64 << exponent;
+    let lower = clamped >> exponent;
+    // The lower code wins an exact tie. Rounding 31 up advances to the
+    // first code of the next exponent.
+    let rounded = lower + u64::from((clamped % step) > step / 2);
+    (1 + 16 * u64::from(exponent) + rounded - 16) as u8
 }
 
 /// The inverse of [`classify_logical_size`]. `None` for code 0, which means "no class recorded".
@@ -915,25 +993,73 @@ fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// THE STORED RECORD, WRITTEN BY POSITION: `[address, block_size, flags, model_id]`, with a fifth
+/// element -- the uncompressed size class -- only when it is known.
+///
+/// A named row spent a key on every field of every object: four one-letter names are eight bytes of
+/// a record whose values are a handful, and the node this layout follows is a packed record with no
+/// names at all. A reader refuses a row LONGER than this by length rather than reinterpreting it, the
+/// same rule the positional index rows already hold, so a field added later cannot be read as nothing.
+#[derive(Debug, Clone)]
 pub(super) struct ObjectRecordWire {
-    #[serde(rename = "a")]
     address: u64,
-    #[serde(rename = "n", default)]
     block_size: u32,
-    #[serde(rename = "f", default)]
     flags: u16,
-    #[serde(rename = "m", default)]
     model_id: u8,
-    /// The uncompressed size class. `default`, and SKIPPED WHEN UNKNOWN, so an image whose records
-    /// have no class is byte-identical to one written before the field existed.
-    #[serde(rename = "u", default, skip_serializing_if = "is_zero_u8")]
+    /// The uncompressed size class; the fifth element, written only when known.
     logical_size_class: u8,
-    // THE `t` KEY IS GONE WITH THE DEADLINE WORD, AND NO STORED BYTES MOVE WITH IT. It was
-    // `skip_serializing_if = "Option::is_none"` and nothing ever set a deadline, so no image this
-    // binary or any before it wrote carries a `t` at all -- there is nothing for a reader to drop,
-    // which is why this costs no format stamp. A record that did carry one is refused rather than
-    // misread, because bits 1, 2 and 10 retired into `RESERVED`.
+    // THE `t` KEY IS GONE WITH THE DEADLINE WORD, AND NO STORED BYTES MOVE WITH IT. Nothing ever set a
+    // deadline, so no image carries one; a record that did is refused, because bits 1, 2 and 10
+    // retired into `RESERVED`.
+}
+
+impl serde::Serialize for ObjectRecordWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let length = if self.logical_size_class == 0 { 4 } else { 5 };
+        let mut row = serializer.serialize_seq(Some(length))?;
+        row.serialize_element(&self.address)?;
+        row.serialize_element(&self.block_size)?;
+        row.serialize_element(&self.flags)?;
+        row.serialize_element(&self.model_id)?;
+        if length == 5 {
+            row.serialize_element(&self.logical_size_class)?;
+        }
+        row.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ObjectRecordWire {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Row;
+        impl<'de> serde::de::Visitor<'de> for Row {
+            type Value = ObjectRecordWire;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object record row of four or five elements")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut row: A) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let address = row.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let block_size = row.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let flags = row.next_element()?.ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                let model_id = row.next_element()?.ok_or_else(|| A::Error::invalid_length(3, &self))?;
+                // An unknown size class is an ABSENT fifth element; a present 0 is not canonical.
+                let logical_size_class = match row.next_element()? {
+                    Some(0) => return Err(A::Error::custom("object record row spells an unknown size class as 0")),
+                    Some(v) => v,
+                    None => 0,
+                };
+                // LONGER THAN THIS STRUCT IS REFUSED BY LENGTH, never read with the extra dropped.
+                if row.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::invalid_length(6, &self));
+                }
+                Ok(ObjectRecordWire { address, block_size, flags, model_id, logical_size_class })
+            }
+        }
+        deserializer.deserialize_seq(Row)
+    }
 }
 
 impl From<ObjectRecord> for ObjectRecordWire {
@@ -1745,7 +1871,7 @@ mod the_handle_arm_now_has_something_to_point_into {
             ObjectRecord::from_object_rows_with_layout(&address, 9, Some(1_700), true, reserved)
                 .expect("the layout arm refused an entry it is documented to hold");
         assert!(
-            matches!(record.page_address(), BlockAddress::Many(_)),
+            matches!(record.block_address(), BlockAddress::Many(_)),
             "the record should carry a handle, not an inline address"
         );
 
@@ -1884,5 +2010,98 @@ mod what_moving_one_kinds_refs_onto_its_record_would_cost {
         // so the number is recorded and a later shape change has to re-run it rather than inherit
         // a claim.
         assert!(pair > 0 && layout_inline > 0, "the shapes have a size");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn logical_size_classes_keep_midpoints_and_saturation() {
+    assert_eq!(classify_logical_size(0), 0);
+    assert_eq!(classify_logical_size(1), 1);
+    assert_eq!(classify_logical_size(u64::MAX), 255);
+    for code in 1..255_u8 {
+        let lower = declass_logical_size(code).unwrap();
+        let upper = declass_logical_size(code + 1).unwrap();
+        let midpoint = lower + (upper - lower) / 2;
+        assert_eq!(classify_logical_size(midpoint), code);
+        assert_eq!(classify_logical_size(midpoint + 1), code + 1);
+    }
+}
+
+#[cfg(test)]
+mod a_positional_row_is_refused_unless_it_is_canonical {
+    use super::{ObjectRecord, ObjectSlotWire};
+
+    fn record(wire: &str) -> Result<ObjectRecord, serde_json::Error> {
+        serde_json::from_str(wire)
+    }
+
+    fn slot(wire: &str) -> Result<ObjectSlotWire, serde_json::Error> {
+        serde_json::from_str(wire)
+    }
+
+    #[test]
+    fn a_record_row_longer_than_five_is_refused_by_length() {
+        assert!(record("[64,8,8,7]").is_ok(), "control: the four-element row must read");
+        assert!(record("[64,8,8,7,3]").is_ok(), "control: the five-element row must read");
+        let error = record("[64,8,8,7,3,9]").expect_err("a six-element row was read with its tail dropped");
+        assert!(error.to_string().contains("invalid length 6"), "unnamed refusal: {error}");
+    }
+
+    /// The row used to be written by name. There is no reader for that shape, so an image that
+    /// still spells it is refused (and the format stamp refuses it before this is reached).
+    #[test]
+    fn an_old_named_row_is_refused() {
+        assert!(
+            slot(r#"{"r":{"a":64,"n":8,"f":8,"m":7}}"#).is_err(),
+            "a named slot row was read as something"
+        );
+        assert!(
+            record(r#"{"a":64,"n":8,"f":8,"m":7}"#).is_err(),
+            "a named record row was read as something"
+        );
+        assert!(slot("[[64,8,8,7]]").is_ok(), "control: the positional slot row must read");
+    }
+
+    #[test]
+    fn a_record_row_spelling_an_unknown_class_as_zero_is_refused() {
+        let error = record("[64,8,8,7,0]").expect_err("a present zero size class was read");
+        assert!(error.to_string().contains("unknown size class"), "unnamed refusal: {error}");
+    }
+
+    #[test]
+    fn a_slot_row_longer_than_two_is_refused_and_an_empty_elements_array_is_not_canonical() {
+        let r = "[64,8,8,7]";
+        assert!(slot(&format!("[{r}]")).is_ok(), "control: the one-element slot must read");
+        // The elements array here is empty too, so either refusal may fire first; the point is
+        // that a third element is never read as nothing.
+        assert!(slot(&format!("[{r},[],0]")).is_err(), "a three-element slot row was read");
+        let error = slot(&format!("[{r},[]]")).expect_err("an empty elements array was read");
+        assert!(error.to_string().contains("as an empty array"), "unnamed refusal: {error}");
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_layout_slab_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_layout_inventory_and_rebase_keep_every_offset() {
+        let make_block = |slab, offset, length| StoredBlock {
+            address: address_word_from_parts(slab, offset),
+            length, block_id: 0, has_block_id: true, has_generation: true,
+        };
+        let mut layouts = BlockLayoutStore::default();
+        let handle = layouts.insert(BlockLayout {
+            blocks: vec![make_block(2, 37, 5), make_block(7, 61, 8)],
+        });
+        let mut source = Vec::new();
+        layouts.visit_stored_block_locations(|slab, offset, length| source.push((slab, offset, length)));
+        assert_eq!(source, [(2, 37, 5), (7, 61, 8)]);
+        layouts.translate_stored_block_slabs(|id| Ok(u32::try_from(id + 100).unwrap())).unwrap();
+        let mut destination = Vec::new();
+        layouts.visit_stored_block_locations(|slab, offset, length| destination.push((slab, offset, length)));
+        assert_eq!(destination, [(102, 37, 5), (107, 61, 8)]);
+        assert_eq!(layouts.get(handle).unwrap().len(), 2);
     }
 }

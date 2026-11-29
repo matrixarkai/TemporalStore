@@ -94,159 +94,167 @@ fn where_each_kinds_refs_end_up() {
         }
     }
 
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let shard = shards.get(&1).expect("shard is loaded");
+    engine.shards.with_state(1, |state| {
+        let shard = state.expect("shard is loaded");
 
-    let mut in_slot: std::collections::BTreeMap<&'static str, usize> =
-        std::collections::BTreeMap::new();
-    for (kind, table) in &shard.bucket_index.objects {
-        for slot in table.values() {
-            if let Some(refs) = slot.refs() {
-                *in_slot.entry(kind.as_str()).or_insert(0) += refs.len();
+        let mut in_slot: std::collections::BTreeMap<&'static str, usize> =
+            std::collections::BTreeMap::new();
+        for (kind, table) in &shard.bucket_index.objects {
+            for slot in table.values() {
+                if let Some(refs) = slot.refs() {
+                    *in_slot.entry(kind.as_str()).or_insert(0) += refs.len();
+                }
             }
         }
-    }
-    // THE THIRD HOME. A container kind's refs live on its own per-object row since
-    // `SHARD_INDEX_FORMAT_VERSION` 31 put the four maps inside `CoreIndex`. Counted from each
-    // map's own `rows_holding_refs`, so every home is asked in its own terms and none is derived
-    // from another -- a census where one column is computed from another cannot show them
-    // disagreeing.
-    let mut in_row: std::collections::BTreeMap<&'static str, usize> =
-        std::collections::BTreeMap::new();
-    for (_object_key, refs) in shard.bucket_index.hashes.rows_holding_refs() {
-        *in_row
-            .entry("hash")
-            .or_insert(0) += refs.len();
-    }
-    for (_object_key, refs) in shard.bucket_index.sets.rows_holding_refs() {
-        *in_row
-            .entry("set")
-            .or_insert(0) += refs.len();
-    }
-    for (_object_key, refs) in shard.bucket_index.zsets.rows_holding_refs() {
-        *in_row
-            .entry("zset")
-            .or_insert(0) += refs.len();
-    }
-    for (_object_key, refs) in shard.bucket_index.lists.rows_holding_refs() {
-        *in_row
-            .entry("list")
-            .or_insert(0) += refs.len();
-    }
-    let mut in_lookup: std::collections::BTreeMap<&'static str, usize> =
-        std::collections::BTreeMap::new();
-    for (model_id, _object_key, refs) in shard.bucket_index.object_block_lookup.iter() {
-        let kind = StoredModelKind::from_stored_name(model_id)
-            .unwrap_or_else(|| panic!("the lookup holds an undeclared spelling: {model_id:?}"));
-        *in_lookup.entry(kind.as_str()).or_insert(0) += refs.len();
-    }
+        // THE THIRD HOME. A container kind's refs live on its own per-object row since
+        // `SHARD_INDEX_FORMAT_VERSION` 31 put the four maps inside `CoreIndex`. Counted from each
+        // map's own `rows_holding_refs`, so every home is asked in its own terms and none is derived
+        // from another -- a census where one column is computed from another cannot show them
+        // disagreeing.
+        let mut in_row: std::collections::BTreeMap<&'static str, usize> =
+            std::collections::BTreeMap::new();
+        for (_object_key, refs) in shard.bucket_index.hashes.rows_holding_refs() {
+            *in_row
+                .entry("hash")
+                .or_insert(0) += refs.len();
+        }
+        for (_object_key, refs) in shard.bucket_index.sets.rows_holding_refs() {
+            *in_row
+                .entry("set")
+                .or_insert(0) += refs.len();
+        }
+        for (_object_key, refs) in shard.bucket_index.zsets.rows_holding_refs() {
+            *in_row
+                .entry("zset")
+                .or_insert(0) += refs.len();
+        }
+        for (_object_key, refs) in shard.bucket_index.lists.rows_holding_refs() {
+            *in_row
+                .entry("list")
+                .or_insert(0) += refs.len();
+        }
+        let mut in_lookup: std::collections::BTreeMap<&'static str, usize> =
+            std::collections::BTreeMap::new();
+        for (model_id, _object_key, refs) in shard.bucket_index.object_block_lookup.iter() {
+            let kind = StoredModelKind::from_stored_name(model_id)
+                .unwrap_or_else(|| panic!("the lookup holds an undeclared spelling: {model_id:?}"));
+            *in_lookup.entry(kind.as_str()).or_insert(0) += refs.len();
+        }
 
-    let mut kinds: Vec<&'static str> = in_slot
-        .keys()
-        .chain(in_row.keys())
-        .chain(in_lookup.keys())
-        .copied()
-        .collect();
-    kinds.sort_unstable();
-    kinds.dedup();
-    println!();
-    println!(
-        "  {:<22} {:>12} {:>12} {:>12}",
-        "KIND", "in the slot", "in the row", "in the lookup"
-    );
-    for kind in &kinds {
+        let mut kinds: Vec<&'static str> = in_slot
+            .keys()
+            .chain(in_row.keys())
+            .chain(in_lookup.keys())
+            .copied()
+            .collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        println!();
         println!(
-            "  {kind:<22} {:>12} {:>12} {:>12}",
-            in_slot.get(kind).copied().unwrap_or(0),
-            in_row.get(kind).copied().unwrap_or(0),
-            in_lookup.get(kind).copied().unwrap_or(0)
+            "  {:<22} {:>12} {:>12} {:>12}",
+            "KIND", "in the slot", "in the row", "in the lookup"
         );
-    }
-    println!();
-    println!("  refs served from a slot:   {:?}", in_slot.keys().collect::<Vec<_>>());
-    println!("  refs served from the lookup: {:?}", in_lookup.keys().collect::<Vec<_>>());
-    println!();
+        for kind in &kinds {
+            println!(
+                "  {kind:<22} {:>12} {:>12} {:>12}",
+                in_slot.get(kind).copied().unwrap_or(0),
+                in_row.get(kind).copied().unwrap_or(0),
+                in_lookup.get(kind).copied().unwrap_or(0)
+            );
+        }
+        println!();
+        println!("  refs served from a slot:   {:?}", in_slot.keys().collect::<Vec<_>>());
+        println!("  refs served from the lookup: {:?}", in_lookup.keys().collect::<Vec<_>>());
+        println!();
 
-    assert!(
-        !in_slot.is_empty(),
-        "NOT ONE ref reached a slot, so the fold saved nothing on this corpus. Both homes read \
-         correctly, so nothing else in the suite would notice -- check that \
-         `CoreIndex::adopt_refs_into_slot` is still called by the door that installs a row."
-    );
-    // RESTATED DELIBERATELY. THE INVARIANT, NOT THE SYMPTOM IT WAS READ OFF.
-    //
-    // This asserted `!in_lookup.is_empty()`, and its own message said what it was for: "An empty
-    // lookup here means those kinds were not exercised." That is a DENOMINATOR guard -- it stops
-    // the slot column looking better than it is because the container kinds never ran -- and it
-    // used "something is in the lookup" as the EVIDENCE for "the container kinds ran".
-    //
-    // TWO REASONS THAT PROXY HAD TO GO, and neither is that it was failing.
-    //
-    //   1. IT IS WEAKER THAN WHAT IT CLAIMS. A lookup holding only `hash` refs satisfies it, so a
-    //      corpus exercising one container kind and not the other three passes while the message
-    //      asserts all four were exercised. It is an ANY-KIND check over a FOUR-KIND population:
-    //      four fifths of a regression walks past it. Naming the four is strictly stronger, and is
-    //      true today with the lookup still in place.
-    //
-    //   2. THE SYMPTOM IS ABOUT TO STOP EXISTING. A container kind's refs move onto its own row --
-    //      every per-key fact belongs on the key's own row -- which makes `in_lookup` empty BY
-    //      DESIGN rather than by an unexercised corpus. The old assertion would then fail for the
-    //      one reason it was never meant to catch, leaving whoever hit it to decide under pressure
-    //      whether to delete a guard they did not write.
-    //
-    // THE POPULATION IS NOT SHRUNK TO MAKE IT PASS: every kind is still counted, from every home,
-    // and each of the four must still show at least one ref SOMEWHERE. What changes is that the
-    // guard no longer cares WHICH home answers.
-    //
-    // The manifest-digest question this shape turns on is answered at `ObjectBlockLookup`'s own
-    // doc: the key set is unmoved because a row's lifetime is its elements' lifetime, and the
-    // values are unmoved because `refs` is never serialized -- the four golden strings in
-    // `recorded_map_invariant::the_four_kind_encodings_are_byte_for_byte_what_they_were` are
-    // byte-identical across the move, and that pin is in the CI hard gate.
-    for kind in ["hash", "set", "zset", "list"] {
-        let anywhere = in_slot.get(kind).copied().unwrap_or(0)
-            + in_row.get(kind).copied().unwrap_or(0)
-            + in_lookup.get(kind).copied().unwrap_or(0);
         assert!(
-            anywhere > 0,
-            "not one {kind} ref is in ANY home -- slot, row or lookup -- so this corpus did not \
-             exercise {kind} and the slot column above is measured on a denominator that excludes \
-             it. This is what the old any-kind lookup assertion stood for, named per kind \
-             so that exercising one container kind cannot satisfy it for the other three."
+            !in_slot.is_empty(),
+            "NOT ONE ref reached a slot, so the fold saved nothing on this corpus. Both homes read \
+             correctly, so nothing else in the suite would notice -- check that \
+             `CoreIndex::adopt_refs_into_slot` is still called by the door that installs a row."
         );
-    }
+        // RESTATED DELIBERATELY. THE INVARIANT, NOT THE SYMPTOM IT WAS READ OFF.
+        //
+        // This asserted `!in_lookup.is_empty()`, and its own message said what it was for: "An empty
+        // lookup here means those kinds were not exercised." That is a DENOMINATOR guard -- it stops
+        // the slot column looking better than it is because the container kinds never ran -- and it
+        // used "something is in the lookup" as the EVIDENCE for "the container kinds ran".
+        //
+        // TWO REASONS THAT PROXY HAD TO GO, and neither is that it was failing.
+        //
+        //   1. IT IS WEAKER THAN WHAT IT CLAIMS. A lookup holding only `hash` refs satisfies it, so a
+        //      corpus exercising one container kind and not the other three passes while the message
+        //      asserts all four were exercised. It is an ANY-KIND check over a FOUR-KIND population:
+        //      four fifths of a regression walks past it. Naming the four is strictly stronger, and is
+        //      true today with the lookup still in place.
+        //
+        //   2. THE SYMPTOM IS ABOUT TO STOP EXISTING. A container kind's refs move onto its own row --
+        //      every per-key fact belongs on the key's own row -- which makes `in_lookup` empty BY
+        //      DESIGN rather than by an unexercised corpus. The old assertion would then fail for the
+        //      one reason it was never meant to catch, leaving whoever hit it to decide under pressure
+        //      whether to delete a guard they did not write.
+        //
+        // THE POPULATION IS NOT SHRUNK TO MAKE IT PASS: every kind is still counted, from every home,
+        // and each of the four must still show at least one ref SOMEWHERE. What changes is that the
+        // guard no longer cares WHICH home answers.
+        //
+        // The manifest-digest question this shape turns on is answered at `ObjectBlockLookup`'s own
+        // doc: the key set is unmoved because a row's lifetime is its elements' lifetime, and the
+        // values are unmoved because `refs` is never serialized -- the four golden strings in
+        // `recorded_map_invariant::the_four_kind_encodings_are_byte_for_byte_what_they_were` are
+        // byte-identical across the move, and that pin is in the CI hard gate.
+        for kind in ["hash", "set", "zset", "list"] {
+            let anywhere = in_slot.get(kind).copied().unwrap_or(0)
+                + in_row.get(kind).copied().unwrap_or(0)
+                + in_lookup.get(kind).copied().unwrap_or(0);
+            assert!(
+                anywhere > 0,
+                "not one {kind} ref is in ANY home -- slot, row or lookup -- so this corpus did not \
+                 exercise {kind} and the slot column above is measured on a denominator that excludes \
+                 it. This is what the old any-kind lookup assertion stood for, named per kind \
+                 so that exercising one container kind cannot satisfy it for the other three."
+            );
+        }
 
-    // AND A NAMED-ELEMENT REF REACHES NO HOME, WHICH IS WHY THE COUNTS ABOVE ARE COMPLETE.
-    //
-    // `names_the_only_slot(element_name)` is `element_name.is_none()`, and a named element is refused
-    // by design on both the read and the removal doors. So a `Some` element name contributes to no
-    // home at all, and the per-kind totals are not quietly excluding a population they should
-    // count. Asserted rather than assumed, because if that refusal ever softened the census would
-    // start missing refs without any column going to zero.
-    for kind in ["hash", "set", "zset", "list"] {
-        assert!(
-            shard
-                .bucket_index
-                .block_refs_for(kind, "a-key-that-need-not-exist", Some("a-named-element"))
-                .is_none(),
-            "a named-element read resolved for {kind}; the per-kind totals above assume a named \
-             element reaches NO home, so this census would be missing refs"
+        for kind in ["hash", "set", "zset", "list"] {
+            assert!(in_row.get(kind).copied().unwrap_or(0) >= 4,
+                "each of the four objects must hold a ref on its own row");
+            assert_eq!(in_lookup.get(kind).copied().unwrap_or(0), 0,
+                "container refs were not adopted out of the fallback lookup");
+        }
+
+        // AND A NAMED-ELEMENT REF REACHES NO HOME, WHICH IS WHY THE COUNTS ABOVE ARE COMPLETE.
+        //
+        // `names_the_only_slot(element_name)` is `element_name.is_none()`, and a named element is refused
+        // by design on both the read and the removal doors. So a `Some` element name contributes to no
+        // home at all, and the per-kind totals are not quietly excluding a population they should
+        // count. Asserted rather than assumed, because if that refusal ever softened the census would
+        // start missing refs without any column going to zero.
+        for kind in ["hash", "set", "zset", "list"] {
+            assert!(
+                shard
+                    .bucket_index
+                    .block_refs_for(kind, "a-key-that-need-not-exist", Some("a-named-element"))
+                    .is_none(),
+                "a named-element read resolved for {kind}; the per-kind totals above assume a named \
+                 element reaches NO home, so this census would be missing refs"
+            );
+        }
+        // AND THE SINGLE-BLOCK STRING CASE SPECIFICALLY, because it is the one the published figure is
+        // measured on and the one the adoption exists for. Each `s{i}` above is written ONCE.
+        assert_eq!(
+            0,
+            in_lookup.get("string").copied().unwrap_or(0),
+            "a string's refs are still in the lookup after a single write. That is exactly the case \
+             `adopt_refs_into_slot` exists for -- the block is filed before the row is installed -- so \
+             the fold would measure no saving on the corpus the published asymptote uses"
         );
-    }
-    // AND THE SINGLE-BLOCK STRING CASE SPECIFICALLY, because it is the one the published figure is
-    // measured on and the one the adoption exists for. Each `s{i}` above is written ONCE.
-    assert_eq!(
-        0,
-        in_lookup.get("string").copied().unwrap_or(0),
-        "a string's refs are still in the lookup after a single write. That is exactly the case \
-         `adopt_refs_into_slot` exists for -- the block is filed before the row is installed -- so \
-         the fold would measure no saving on the corpus the published asymptote uses"
-    );
-    assert!(
-        in_slot.get("string").copied().unwrap_or(0) >= 4,
-        "each of the four string keys should name at least one block from its slot, got {:?}",
-        in_slot.get("string")
-    );
+        assert!(
+            in_slot.get("string").copied().unwrap_or(0) >= 4,
+            "each of the four string keys should name at least one block from its slot, got {:?}",
+            in_slot.get("string")
+        );
+    });
 }
 
 /// THE ENCODER'S IDENTITY SOURCE IS A FIELD OF `CoreIndex`, AND IT REFUSES WITHOUT ONE.
@@ -272,7 +280,7 @@ fn where_each_kinds_refs_end_up() {
 ///
 /// rust-internal: measures this crate's own encoder, no product behaviour
 #[test]
-fn the_index_encoder_refuses_a_page_whose_refs_are_not_in_its_own_field() {
+fn the_index_encoder_refuses_a_block_whose_refs_are_not_in_its_own_field() {
     use crate::engine::state::{
         block_index_handle, BlockIndex, BlockSlabLiveIndex, BucketNode, CoreIndex,
     };
@@ -344,7 +352,7 @@ fn the_index_encoder_refuses_a_page_whose_refs_are_not_in_its_own_field() {
 /// someone reorders the write path such that the row comes first -- at which point the adoption
 /// becomes dead code and should be removed deliberately rather than left to rot.
 #[test]
-fn whether_a_slot_row_exists_when_its_page_is_filed() {
+fn whether_a_slot_row_exists_when_its_block_is_filed() {
     use crate::engine::state::FILING_ROW_CENSUS;
     use crate::types::{Command, ExecuteRequest};
 

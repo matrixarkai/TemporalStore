@@ -43,7 +43,7 @@ fn shipped(source: &str) -> &str {
 }
 
 const PLANTED_HATCH: &str = "\
-pub(super) fn entries_mut(&mut self) -> &mut HashMap<String, K::Elements> {
+pub(super) fn entries_mut(&mut self) -> &mut HashMap<ModelKey, RecordedRow<K>> {
     &mut self.entries
 }
 ";
@@ -51,14 +51,14 @@ pub(super) fn entries_mut(&mut self) -> &mut HashMap<String, K::Elements> {
 const PLANTED_HATCH_WRAPPED: &str = "\
 pub(super) fn entries_mut(
     &mut self,
-) -> &mut HashMap<String, K::Elements> {
+) -> &mut HashMap<ModelKey, RecordedRow<K>> {
     &mut self.entries
 }
 ";
 
 const PLANTED_PUBLIC_FIELD: &str = "\
 pub(super) struct RecordedMap<K: RecordedKind> {
-    pub(super) entries: HashMap<String, K::Elements>,
+    pub(super) entries: HashMap<ModelKey, RecordedRow<K>>,
 }
 ";
 
@@ -87,7 +87,7 @@ fn visible_declarations_of_the_field(source: &str) -> Vec<String> {
         .filter(|line| {
             line.starts_with("pub")
                 && !line.contains("fn ")
-                && line.contains("entries: HashMap<String, K::Elements>")
+                && line.contains("entries: HashMap<ModelKey, RecordedRow<K>>")
                 && line.ends_with(",")
         })
         .map(str::to_string)
@@ -375,6 +375,8 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "fold_carried_elements",
         "replay_remove_element",
         "element_values_mut",
+        // Selected compaction has the same value-only lend and cannot change membership.
+        "try_visit_element_values_mut",
         // The two PER-KIND exceptions, each gated by its marker trait.
         "replay_install_element",
         "repack_decoded",
@@ -673,7 +675,7 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
         .map(|b| b.deleted_object_index.object_count())
         .sum();
     let staged_before = staged();
-    let (marked, deletion) = mark_bucket_index_object_deleted_filed(&mut shard, "rec-hash");
+    let (marked, deletion) = mark_bucket_index_object_deleted_filed(&mut shard, "rec-hash", None);
     let deleted_after: usize = shard
         .bucket_index
         .bucket_map
@@ -775,7 +777,7 @@ fn reading_any_kind_hands_back_borrows_and_not_copies() {
 /// Those three caught it, and they are the right kind of guard to have -- but they caught it
 /// DOWNSTREAM, as a reload that lost data, and the message named neither the codec nor the kind.
 /// This asserts the mechanism directly, per kind, so the next person sees "the set codec does not
-/// round-trip" rather than "a framed page did not read back".
+/// round-trip" rather than "a framed block did not read back".
 #[test]
 fn every_kind_round_trip_uses_the_codec_its_field_always_used() {
     // HASH: a plain map, which is what the field always was.
@@ -953,7 +955,7 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
     );
     // CONTROL: the slice really is that arm.
     assert!(
-        arm.contains("install_element::<super::recorded_map::ListKind>("),
+        arm.contains("install_appended_element::<super::recorded_map::ListKind>("),
         "the slice taken is not the ListPush arm -- it does not install a list element"
     );
     // COMMENT LINES COME OUT FIRST, because the note explaining the fix QUOTES the shape it
@@ -974,7 +976,7 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
     let planted = "let list = shard.bucket_index.lists.entry(key.clone()).or_default();";
     assert!(
         planted.contains(".lists.entry(") && planted.contains("or_default()"),
-        "the needles this test asserts the ABSENCE of do not match the shape they were written          for, so their absence from the arm proves nothing"
+        "the needles this test asserts the ABSENCE of do not match the shape they were written for, so their absence from the arm proves nothing"
     );
 
     // CONTROL on the strip: the comment WAS there, so the filter is doing work rather than
