@@ -557,8 +557,42 @@ fn setter_call_count(source: &str) -> usize {
     let code: String = source.lines().flat_map(|line| {
         line.split("//").next().unwrap_or_default().chars().filter(|c| !c.is_whitespace())
     }).collect();
+    let code = without_inline_test_modules(&code);
     code.matches("set_shard_id(").count()
         .saturating_sub(code.matches("fnset_shard_id(").count())
+}
+
+/// Drops every `#[cfg(test)] mod name { ... }` block from whitespace-free source, matching braces,
+/// so a fixture that stamps a test shard inside a production file's inline test module is not read
+/// as a production stamp site. A gated item that is not a module is kept.
+fn without_inline_test_modules(code: &str) -> String {
+    const GATE: &str = "#[cfg(test)]mod";
+    let mut kept = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(start) = rest.find(GATE) {
+        kept.push_str(&rest[..start]);
+        let after = &rest[start + GATE.len()..];
+        let Some(open) = after.find(['{', ';']) else { return kept + after; };
+        if after.as_bytes()[open] == b';' {
+            rest = &after[open + 1..];
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = after.len();
+        for (index, ch) in after[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 { end = open + index + 1; break; }
+                }
+                _ => {}
+            }
+        }
+        rest = &after[end..];
+    }
+    kept.push_str(rest);
+    kept
 }
 
 /// `install_shard_state` STAMPS THE ID, AND NO OTHER PRODUCTION SITE STAMPS ONE.
@@ -684,6 +718,23 @@ fn the_only_production_site_that_installs_a_shard_stamps_the_id_it_inserts_under
     assert_eq!(setter_call_count("state . set_shard_id\n (1);"), 1);
     assert_eq!(setter_call_count("fn set_shard_id(&mut self) { self.set_shard_id(1); }"), 1);
     assert_eq!(setter_call_count("// state.set_shard_id(1);"), 0);
+    assert_eq!(
+        setter_call_count("#[cfg(test)]\nmod tests {\n    fn t() { shard.set_shard_id(1); }\n}\n"),
+        0,
+        "a fixture inside a production file's inline test module is not a stamp site"
+    );
+    assert_eq!(
+        setter_call_count("#[cfg(test)]\nmod tests { fn t() { if x { } } }\nfn prod() { s.set_shard_id(1); }"),
+        1,
+        "code after an inline test module is still production"
+    );
+    assert_eq!(
+        setter_call_count("#[cfg(test)]\nfn helper() { s.set_shard_id(1); }"),
+        1,
+        "only a gated module is dropped, not any gated item"
+    );
+    assert_eq!(setter_call_count("#[cfg(test)]\nmod tests;\nfn prod() { s.set_shard_id(1); }"), 1);
+
 
     // No other production site stamps an id. A second setter call site could stamp a shard with
     // something other than the key it is served under, which is the one failure this field must
