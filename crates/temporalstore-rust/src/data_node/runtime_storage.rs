@@ -2277,57 +2277,9 @@ fn record_pressure_phases(
         // them would pull the floor out from under anyone diffing two points in time.
         // The per-bucket gauges are a BOUNDED, resumable slice: the cursor says where the last round
         // stopped, so the cost of a round is the buckets it reads and not the size of the shard.
-        let bucket_sweep = (options.enable_metrics_reap
-            && options.reap_metrics_max_buckets_per_round > 0)
-            .then(|| {
-                let after = self
-                    .inner
-                    .reap_cursors
-                    .lock()
-                    .expect("reap cursor lock poisoned")
-                    .get(&shard_id)
-                    .copied()
-                    .flatten();
-                let sweep = self.inner.engine.bucket_gauge_sweep(
-                    shard_id,
-                    after,
-                    options.reap_metrics_max_buckets_per_round,
-                );
-                self.inner
-                    .reap_cursors
-                    .lock()
-                    .expect("reap cursor lock poisoned")
-                    .insert(shard_id, sweep.next_after);
-                sweep
-            })
-            .unwrap_or_default();
-        let metrics_reap = options.enable_metrics_reap.then(|| {
-            let durability_barriers: std::collections::BTreeMap<String, u64> =
-                crate::durability_metrics::snapshot()
-                    .into_iter()
-                    .map(|(site, count)| (site.to_string(), count))
-                    .collect();
-            StorageMetricsReapReport {
-                durability_barriers_total: durability_barriers.values().copied().sum(),
-                durability_barriers,
-                // From the cache the append path keeps. `stats` answers the last sequence by
-                // scanning the active piece, and the loop reaps every round.
-                wal: self
-                    .inner
-                    .engine
-                    .write_ahead_log_store()
-                    .stats_without_rescan(shard_id),
-                undumped_wal_records: pressure.undumped_wal_records,
-                wal_bytes: pressure.wal_bytes,
-                index_log_bytes: pressure.index_log_bytes,
-                cache_memory_bytes: pressure.cache_memory_bytes,
-                bucket_index_resident_bytes: pressure.bucket_index_resident_bytes,
-                cache_memory_pressure_threshold_bytes: options.cache_memory_bytes_pressure,
-                bucket_gauges: bucket_sweep.gauges,
-                bucket_sweep_next_after: bucket_sweep.next_after,
-                buckets_total: bucket_sweep.buckets_total,
-            }
-        });
+        let metrics_reap = options
+            .enable_metrics_reap
+            .then(|| self.metrics_reap_step(shard_id, &options));
         if metrics_reap.is_some() {
             executed_stages.push("reap_metrics".to_string());
         } else {
@@ -2594,6 +2546,15 @@ fn record_pressure_phases(
             }
             ran.push((slot, self.run_storage_manager_slot_step(shard_id, options, state, period, slot)));
         }
+        // THE METRICS REAP RUNS ON EVERY TICK AND LAST, after every heavy slot: it reads only
+        // counters and one bounded slice of buckets, so it needs no slot of its own. Its report
+        // rides on the last slot that ran; on a tick where none ran it still advances its cursor.
+        if options.enable_metrics_reap {
+            let reap = self.metrics_reap_step(shard_id, options);
+            if let Some((_, report)) = ran.last_mut() {
+                report.metrics_reap = Some(reap);
+            }
+        }
         ran
     }
 
@@ -2654,6 +2615,70 @@ fn record_pressure_phases(
             state.finished(slot, std::time::Instant::now(), period);
         }
         report
+    }
+
+    /// One metrics reap: the shard's gauges and one bounded, resumable slice of per-bucket gauges.
+    ///
+    /// Every figure is read from a counter the write path keeps: no lifecycle plan, no pressure
+    /// snapshot, no walk of the shard. That is what lets the tick loop run it on every tick, after
+    /// the heavy slot, instead of once per period inside the memory slot. The per-bucket slice is
+    /// at most `reap_metrics_max_buckets_per_round` buckets from the cursor where the last reap
+    /// stopped.
+    ///
+    /// The durability counters are a snapshot, not a reset: `durability_metrics` documents them as
+    /// process-wide and monotonic, and tests reset them to isolate a window, so a background reap
+    /// clearing them would pull the floor out from under anyone diffing two points in time.
+    pub(crate) fn metrics_reap_step(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+    ) -> StorageMetricsReapReport {
+        let engine = &self.inner.engine;
+        let bucket_sweep = if options.reap_metrics_max_buckets_per_round > 0 {
+            let after = self
+                .inner
+                .reap_cursors
+                .lock()
+                .expect("reap cursor lock poisoned")
+                .get(&shard_id)
+                .copied()
+                .flatten();
+            let sweep = engine.bucket_gauge_sweep(
+                shard_id,
+                after,
+                options.reap_metrics_max_buckets_per_round,
+            );
+            self.inner
+                .reap_cursors
+                .lock()
+                .expect("reap cursor lock poisoned")
+                .insert(shard_id, sweep.next_after);
+            sweep
+        } else {
+            Default::default()
+        };
+        let durability_barriers: std::collections::BTreeMap<String, u64> =
+            crate::durability_metrics::snapshot()
+                .into_iter()
+                .map(|(site, count)| (site.to_string(), count))
+                .collect();
+        let wal_store = engine.write_ahead_log_store();
+        StorageMetricsReapReport {
+            durability_barriers_total: durability_barriers.values().copied().sum(),
+            durability_barriers,
+            // From the cache the append path keeps. `stats` answers the last sequence by
+            // scanning the active piece.
+            wal: wal_store.stats_without_rescan(shard_id),
+            undumped_wal_records: wal_store.undumped_wal_records(shard_id),
+            wal_bytes: wal_store.undumped_wal_bytes(shard_id),
+            index_log_bytes: engine.index_log_store().log_len_bytes_unflushed(shard_id),
+            cache_memory_bytes: engine.cache().pressure_snapshot().memory_bytes,
+            bucket_index_resident_bytes: engine.bucket_index_resident_bytes_gauge(shard_id),
+            cache_memory_pressure_threshold_bytes: options.cache_memory_bytes_pressure,
+            bucket_gauges: bucket_sweep.gauges,
+            bucket_sweep_next_after: bucket_sweep.next_after,
+            buckets_total: bucket_sweep.buckets_total,
+        }
     }
 
     /// A round that outlasts the interval means the loop never idles: the next round starts the

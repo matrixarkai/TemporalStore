@@ -202,7 +202,8 @@ pub(crate) fn options_for_slot(
             options.enable_memory_reclaim = base.enable_memory_reclaim;
             options.enable_evict = base.enable_evict;
             options.index_resident_limit_bytes = base.index_resident_limit_bytes;
-            options.enable_metrics_reap = base.enable_metrics_reap;
+            // The metrics reap is not a slot's stage: the tick runs it on every tick, after the
+            // heavy slot (`run_storage_manager_tick`).
         }
         HeavySlot::PageGc => options.enable_block_gc = base.enable_block_gc,
         HeavySlot::IndexGc => options.enable_index_gc = base.enable_index_gc,
