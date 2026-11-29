@@ -348,9 +348,27 @@ impl TemporalEngine {
         // Summaries and physical coverage must describe the same captured image, including
         // when bulk export reads an older base instead of the live owner.
         let bulk_capture = bulk_ingest_mode();
+        // THE DUMPED BUCKETS' LOG-RESIDENT VALUES MOVE INTO BLOCKS FIRST, so the image captured below
+        // names a block address for each of them, and the log record stops being their only copy
+        // once this manifest is published. Without it a value written once stays in the log for
+        // good and holds the log's retention floor at its record. Only a completing dump moves, and
+        // only for the buckets it captures. See `materialize_resident_blocks_in_buckets`.
+        if completion.is_some() && !bulk_capture {
+            #[cfg(test)]
+            super::writer_stall_probe::set_phase("dump: move the dumped buckets' log-resident values");
+            let moved = self.materialize_resident_blocks_in_buckets(shard_id, &selected_buckets);
+            // The block copies are durable before anything else runs on the dropped registrations.
+            // The publication barrier below would also cover them, but the order it relies on --
+            // no log reclaim between the move and the publish -- is not this function's to promise.
+            if moved > 0 {
+                self.block_store.sync_durable().map_err(|err| {
+                    Status::error("slot_dump_failed", format!("block durability barrier failed after moving log-resident values: {err}"))
+                })?;
+            }
+        }
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: capture checkpoint (clone under read guard)");
-        let index_log_sequence = self.index_log_store.stats(shard_id).last_sequence;
+        let index_log_sequence = self.index_log_store.stats_without_rescan(shard_id).last_sequence;
         let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if bulk_capture {
             let publication = self.shards.with_state(shard_id, |state| {
                 state.map(|_| self.checkpoint_publications.capture(shard_id))

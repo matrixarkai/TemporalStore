@@ -571,6 +571,8 @@ mod a_whole_container_read_shares_its_work;
 mod a_worked_example_of_window_reduce;
 #[path = "tests/a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key.rs"]
 mod a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key;
+#[path = "tests/a_move_after_capture_keeps_the_buckets_log_claim.rs"]
+mod a_move_after_capture_keeps_the_buckets_log_claim;
 
 #[path = "tests/a_container_point_read_searches_without_building_its_key.rs"]
 mod a_container_point_read_searches_without_building_its_key;
