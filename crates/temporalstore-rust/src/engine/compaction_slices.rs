@@ -428,15 +428,9 @@ impl TemporalEngine {
                 "cannot publish compacted state with an unapplied WAL prefix",
             )));
         };
-        // ONLY THE BUCKETS SOMETHING CHANGED, and no TTL recompute. The slices file every bucket they
-        // touch as pending, and writes file theirs; the pending refresh covers exactly those (or
-        // sweeps when they are half the shard). The whole-shard refresh this replaces also rebuilt the
-        // TTL rollup of every bucket, which needs an inversion of the shard's object tables -- the
-        // term that grew with the shard, not with the pass. Compaction moves blocks without changing
-        // any expiry, and the regular dump publishes the same rollup this image now carries.
-        let flags_started = std::time::Instant::now();
-        storage_bucket_internals::refresh_pending_bucket_runtime_flags(shard);
-        phase_timing("finish_flags", shard_id, flags_started);
+        // NO FLAG REFRESH UNDER THE GUARD: the image's flags are refreshed on the captured copy, after
+        // the guard is released (see `publish_off_guard`). The live shard keeps its pending set, and
+        // the next pending refresh on the write path covers the buckets the slices touched.
         let publication = self.checkpoint_publications.capture(shard_id);
         let capture = shard.capture_for_checkpoint();
         Ok(OffGuardPublish { pass, capture, anchor, publication })
@@ -462,6 +456,15 @@ impl TemporalEngine {
         let publish_started = std::time::Instant::now();
         let mut snapshot = capture.finish();
         snapshot.applied_wal_sequence = Some(anchor);
+        // ONLY THE BUCKETS SOMETHING CHANGED, and no TTL recompute, on the captured copy. The slices
+        // file every bucket they touch as pending, and writes file theirs; the pending refresh covers
+        // exactly those (or sweeps when they are half the shard). The whole-shard refresh this
+        // replaces also rebuilt the TTL rollup of every bucket, which needs an inversion of the
+        // shard's object tables -- the term that grew with the shard, not with the pass. Compaction
+        // changes no expiry, and the regular dump publishes the same rollup this image now carries.
+        let flags_started = std::time::Instant::now();
+        storage_bucket_internals::refresh_pending_bucket_runtime_flags(&mut snapshot);
+        phase_timing("finish_flags", shard_id, flags_started);
         storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
         let index_bytes = serialize_index_stamped(&mut snapshot);
         drop(snapshot);
