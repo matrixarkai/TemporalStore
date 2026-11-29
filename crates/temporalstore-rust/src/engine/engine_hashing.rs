@@ -18,7 +18,32 @@ pub(super) fn bucket_for_object(key: &str, start_routing_bucket: u32, routing_bu
     if routing_bucket_count == 0 {
         return start_routing_bucket;
     }
-    start_routing_bucket + (stable_object_hash(key) % routing_bucket_count as u64) as u32
+    start_routing_bucket + (stable_object_hash(routing_key(key)) % routing_bucket_count as u64) as u32
+}
+
+/// THE STRING A KEY'S BUCKET IS DERIVED FROM: the key itself, except for a control-state family key.
+///
+/// A key's control-state families (`control_state:<family>:<key>`, see
+/// `product_model::control_state_family_key`) are written, expired and deleted together with the
+/// key: `associated_record_keys` expands a delete, a persist and a deadline to all four. Hashed on
+/// their full spelling they landed in up to four buckets, so one log record changed several
+/// buckets. A bucket's dump state then could not decide on its own whether a record was already in
+/// its image. Routed on the base key, a key and its families share one bucket, and every record
+/// touches exactly one.
+///
+/// Only the three family names the engine writes are recognised, so an ordinary key that happens to
+/// start with the same prefix keeps its own route. This is the ONE place that rule lives: every
+/// bucket derivation goes through `bucket_for_object`, and
+/// `every_bucket_derivation_goes_through_the_one_routing_function` fails on a new site that hashes a
+/// key into a bucket some other way.
+pub(super) fn routing_key(key: &str) -> &str {
+    let Some(rest) = key.strip_prefix("control_state:") else {
+        return key;
+    };
+    match rest.split_once(':') {
+        Some(("h" | "cpc" | "fol", base)) if !base.is_empty() => base,
+        _ => key,
+    }
 }
 
 /// WHAT DERIVING A BLOCK'S BUCKET COSTS, COUNTED, AND ONLY UNDER TEST.
@@ -323,5 +348,103 @@ mod derived_bucket_range {
             "only {outside} of 2,000 whole-keyspace buckets landed above 1023, so the check above \
              is not discriminating between ranges"
         );
+    }
+}
+
+#[cfg(test)]
+mod family_key_routing {
+    use super::{block_routing_bucket, routing_key};
+
+    /// EVERY KEY ONE RECORD CAN TOUCH LANDS IN ONE BUCKET.
+    ///
+    /// A delete, a persist and a deadline act on `associated_record_keys(key)`: the key and its
+    /// three control-state families. Over many keys and several routing ranges, all four must route
+    /// to the key's own bucket, so a record never changes two buckets. Hashing any family on its
+    /// full spelling fails this at once: four independent buckets out of hundreds almost never agree.
+    #[test]
+    fn a_key_and_its_control_state_families_route_to_one_bucket() {
+        for (start, end) in [(0u32, 1023u32), (0, 63), (512, 767), (7, 7)] {
+            for item in 0..2_000 {
+                let key = format!("family-route-{item:05}");
+                let keys = crate::engine::associated_record_keys(&key);
+                // NON-VACUITY: the expansion really carries the three families.
+                assert_eq!(keys.len(), 4, "{key}: {keys:?}");
+                let own = block_routing_bucket(&key, start, end);
+                for touched in &keys {
+                    assert_eq!(block_routing_bucket(touched, start, end), own,
+                        "{touched} routes apart from {key} on {start}..={end}");
+                }
+            }
+        }
+        // And for each family the engine writes, by its own spelling.
+        for family in [
+            crate::engine::ControlStateFamily::Counter,
+            crate::engine::ControlStateFamily::Distinct,
+            crate::engine::ControlStateFamily::Selection,
+        ] {
+            let spelled = crate::engine::product_model::control_state_family_key(family, "base");
+            assert_eq!(routing_key(&spelled), "base", "{spelled}");
+        }
+    }
+
+    /// Only the three family spellings are rerouted; every other key keeps its own route.
+    #[test]
+    fn only_the_family_spellings_route_on_their_base_key() {
+        for (key, routed) in [
+            ("plain", "plain"),
+            ("control_state:h:k", "k"),
+            ("control_state:cpc:a:b", "a:b"),
+            ("control_state:fol:k", "k"),
+            ("control_state:other:k", "control_state:other:k"),
+            ("control_state:h:", "control_state:h:"),
+            ("control_state:h", "control_state:h"),
+            ("xcontrol_state:h:k", "xcontrol_state:h:k"),
+        ] {
+            assert_eq!(routing_key(key), routed, "{key}");
+        }
+    }
+
+    /// EVERY BUCKET DERIVATION GOES THROUGH THE ONE ROUTING FUNCTION.
+    ///
+    /// A source scan, comments excluded: a non-comment line that reduces a hash modulo a bucket
+    /// count is a bucket derivation, and it may live only in this file (`bucket_for_object`) or in
+    /// `selected_owner_absence.rs`. That file streams the hash of keys no family key can take (see its
+    /// `entity` and `dirty` arms) and routes every other key through `block_routing_bucket`. A new site
+    /// elsewhere would route family keys apart from their base key, which is what this exists to stop.
+    #[test]
+    fn every_bucket_derivation_goes_through_the_one_routing_function() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let allowed = ["engine/engine_hashing.rs", "engine/selected_owner_absence.rs"];
+        let mut offenders = Vec::new();
+        let mut allowed_hits = 0usize;
+        let mut scanned = 0usize;
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { stack.push(path); continue; }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs") { continue; }
+                let relative = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                if relative.contains("/tests/") || relative.ends_with("_tests.rs") { continue; }
+                scanned += 1;
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (number, line) in text.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    let hashes = code.contains("stable_object_hash") || code.contains("hash %");
+                    let reduces = code.contains('%') && (code.contains("bucket_count") || code.contains("u64::from(count)"));
+                    if hashes && reduces {
+                        if allowed.contains(&relative.as_str()) {
+                            allowed_hits += 1;
+                        } else {
+                            offenders.push(format!("{relative}:{}: {}", number + 1, line.trim()));
+                        }
+                    }
+                }
+            }
+        }
+        // NON-VACUITY: the scan read the tree, and it does see the allowed site.
+        assert!(scanned > 100, "scanned only {scanned} files");
+        assert!(allowed_hits >= 2, "the scan matched {allowed_hits} known derivations; it cannot see one");
+        assert!(offenders.is_empty(), "bucket derivations outside the routing function:\n{}", offenders.join("\n"));
     }
 }
