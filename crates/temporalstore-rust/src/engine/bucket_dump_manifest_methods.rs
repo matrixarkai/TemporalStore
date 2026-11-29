@@ -23,6 +23,10 @@ mod capture_tests;
 mod prune_failure_tests;
 
 #[cfg(test)]
+#[path = "manifest_slab_ids_copy_no_manifest_tests.rs"]
+mod manifest_slab_ids_copy_no_manifest_tests;
+
+#[cfg(test)]
 #[path = "dump_completion_identity_tests.rs"]
 mod completion_identity_tests;
 
@@ -734,6 +738,34 @@ impl TemporalEngine {
     #[track_caller]
     pub fn list_bucket_dump_manifests(&self, shard_id: ShardId) -> Vec<BucketDumpManifest> {
         list_bucket_dump_manifests_at(&self.index_dir, shard_id).unwrap_or_default()
+    }
+
+    /// Every block slab a retained dump manifest of this shard names.
+    ///
+    /// READ OFF THE SHARED LISTING, NOT AN OWNED ONE. A manifest carries its whole index image, so
+    /// `list_bucket_dump_manifests` hands back a full copy of every retained manifest -- image
+    /// included -- whenever the parse memo is holding it, which is every time after the first. The
+    /// collection paths want one small field out of each, so they read it through the shared
+    /// handles and copy nothing. Same listing, same failure reading (an unreadable directory names
+    /// no slab), same set.
+    #[track_caller]
+    pub(crate) fn bucket_dump_manifest_block_slab_ids(
+        &self,
+        shard_id: ShardId,
+    ) -> std::collections::BTreeSet<u64> {
+        bucket_dump_io::list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|manifest| manifest.block_slab_ids.iter().copied())
+            .collect()
+    }
+
+    /// How many dump manifests this shard retains, without copying any of them.
+    #[track_caller]
+    pub(crate) fn bucket_dump_manifest_count(&self, shard_id: ShardId) -> usize {
+        bucket_dump_io::list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id)
+            .map(|manifests| manifests.len())
+            .unwrap_or_default()
     }
 
     /// Land a manifest in this node's index dir durably, without installing it.

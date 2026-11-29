@@ -401,10 +401,7 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
             let phase_started = std::time::Instant::now();
             let manifest_block_slab_ids: std::collections::BTreeSet<u64> = inner
                 .engine
-                .list_bucket_dump_manifests(request.shard_id)
-                .iter()
-                .flat_map(|manifest| manifest.block_slab_ids.iter().copied())
-                .collect();
+                .bucket_dump_manifest_block_slab_ids(request.shard_id);
             record_gc_phase(inner, "manifests", phase_started);
             let phase_started = std::time::Instant::now();
             let mut live_block_slab_ids = live_block_slab_ids_for_collection(
