@@ -143,12 +143,13 @@ fn without_a_move_the_clear_does_zero_the_claim() {
     assert!(!dirty && claim == 0, "a bucket unchanged since the capture kept dirty {dirty}, claim {claim}");
 }
 
-/// THE MOVE FOR A DUMP'S BUCKETS TAKES EXACTLY THOSE BUCKETS' VALUES, IN ONE WALK.
+/// THE MOVE FOR A DUMP'S BUCKETS TAKES EXACTLY THOSE BUCKETS' VALUES.
 ///
-/// The bucket test rides on the capture's walk of the strings instead of a walk of its own. What
-/// must not change is the set moved: every log-resident value routed to a selected bucket, and no
-/// other. The two selected buckets are the ones holding the most keys, so a selection that took too
-/// few or too many would show in the counts on both sides.
+/// The move reads the selected buckets' own string rows (each row is filed under the bucket its key
+/// routes to) instead of walking every string in the shard. What must not change is the set moved:
+/// every log-resident value routed to a selected bucket, and no other. The two selected buckets are
+/// the ones holding the most keys, so a selection that took too few or too many would show in the
+/// counts on both sides.
 #[test]
 fn a_bucket_scoped_move_takes_exactly_the_selected_buckets_values() {
     const KEYS: usize = 300;

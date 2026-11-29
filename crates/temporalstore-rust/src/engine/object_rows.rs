@@ -319,6 +319,41 @@ impl ObjectRows {
         }
     }
 
+    /// The rows whose keys route into `buckets` under the routing range `range`.
+    ///
+    /// String rows filed under that same range are reached through the selected owners and the
+    /// misfiled exceptions, so the cost is those buckets' rows and not the table. A row whose filing
+    /// is not yet verified is checked by its route on its own. A flat table, or String rows filed
+    /// under other bounds, can only be filtered, which costs the table.
+    pub(super) fn rows_routed_into(
+        &self,
+        buckets: &BTreeSet<u32>,
+        range: Bounds,
+    ) -> Vec<(&ModelKey, &ObjectSlot)> {
+        let route = |key: &str| block_routing_bucket(key, range.0, range.1);
+        match self {
+            Self::String { bounds, rows, unverified } if *bounds == range => {
+                let mut found = rows
+                    .routed_into(buckets, &route)
+                    .into_iter()
+                    .map(|(_, key, slot)| (key, slot))
+                    .collect::<Vec<_>>();
+                if !unverified.is_empty() {
+                    let seen: BTreeSet<&str> = found.iter().map(|&(key, _)| &**key).collect();
+                    let extra = unverified
+                        .iter()
+                        .map(|key: &ModelKey| &**key)
+                        .filter(|key: &&str| !seen.contains(*key) && buckets.contains(&route(*key)))
+                        .filter_map(|key: &str| self.get_key_value(key))
+                        .collect::<Vec<_>>();
+                    found.extend(extra);
+                }
+                found
+            }
+            _ => self.iter().filter(|(key, _)| buckets.contains(&route(key))).collect(),
+        }
+    }
+
     pub(super) fn iter(&self) -> ObjectRowsIter<'_> {
         match self {
             Self::Flat(rows) => ObjectRowsIter::Flat(rows.iter()),
