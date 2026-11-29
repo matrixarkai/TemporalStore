@@ -706,3 +706,5 @@ mod the_object_table_is_an_ordered_tree;
 mod the_maintenance_mirror_is_read_without_a_lock;
 #[path = "tests/a_dump_chain_resolves_exactly_its_links.rs"]
 mod a_dump_chain_resolves_exactly_its_links;
+#[path = "tests/a_bucket_replays_only_what_its_dump_missed.rs"]
+mod a_bucket_replays_only_what_its_dump_missed;

@@ -238,6 +238,14 @@ fn untrack_location(owner: usize, shard: ShardId, location: &Registration) {
     location.0.remove_block_location(owner, shard, location.2, location.3);
 }
 
+/// Advance the synthetic block offset past every log-resident address `outcomes` name, and do
+/// nothing else. Replay calls this for items it skips because their image already holds them:
+/// registering them is wrong, but a later write must still never be handed an offset one of them
+/// already uses.
+pub(super) fn advance_synthetic_offsets(outcomes: &[crate::wal::WalOutcomeItem]) {
+    let _ = inspect_registration_outcomes(outcomes, false);
+}
+
 fn packed_objects(outcomes: &[crate::wal::WalOutcomeItem]) -> std::collections::HashSet<u64> {
     inspect_registration_outcomes(outcomes, true)
 }
@@ -678,7 +686,29 @@ pub(super) fn register_record_with_outcomes(
     sequence: u64,
     store: &LocalWriteAheadLogStore,
 ) -> Vec<u64> {
-    register_record_locations(block_store, shard_id, staged_blocks, outcomes, log_id, sequence, store, None, false, None, None)
+    register_record_locations(block_store, shard_id, staged_blocks, outcomes, log_id, sequence, store, None, false, None, None, None)
+}
+
+/// The same registration for a record replay applies only in part: a block whose object
+/// `keep` refuses is not registered at all.
+///
+/// Replay skips the items of a record whose bucket's image already holds them, and the image
+/// carries its own placement for those blocks. Registering them again would point the object's
+/// entry back at THIS record -- and if a later covered record superseded the block, that later
+/// record is skipped too, so nothing would ever point the entry forward again. The blocks are
+/// filtered in place rather than removed from the slice because a registration names a block by
+/// its POSITION in the record, and the positions must stay the record's own.
+pub(super) fn register_record_with_outcomes_keeping(
+    block_store: &crate::block_store::BlockStore,
+    shard_id: ShardId,
+    staged_blocks: &[StagedBlock],
+    outcomes: &[crate::wal::WalOutcomeItem],
+    log_id: u64,
+    sequence: u64,
+    store: &LocalWriteAheadLogStore,
+    keep: &dyn Fn(u64) -> bool,
+) -> Vec<u64> {
+    register_record_locations(block_store, shard_id, staged_blocks, outcomes, log_id, sequence, store, None, false, None, None, Some(keep))
 }
 
 pub(super) fn register_shared_hash_record(
@@ -697,7 +727,7 @@ pub(super) fn register_shared_hash_record(
         && bindings.len() == staged_blocks.len();
     if eligible { physical::enable_fold_tracking(block_store, shard_id); }
     let mut retired_logical = Vec::new();
-    let mut folded = register_record_locations(block_store, shard_id, staged_blocks, outcomes, log_id, sequence, store, Some(projection), eligible, Some(&mut retired_logical), eligible.then_some(bindings));
+    let mut folded = register_record_locations(block_store, shard_id, staged_blocks, outcomes, log_id, sequence, store, Some(projection), eligible, Some(&mut retired_logical), eligible.then_some(bindings), None);
     if eligible {
         physical::retire_logical_hints(block_store, shard_id, shard, &retired_logical);
         let retired = physical::prune_hash_frames(block_store, shard_id, store, shard, outcomes);
@@ -750,11 +780,18 @@ fn register_record_locations(
     shared_hash_frames: bool,
     mut retired_logical: Option<&mut Vec<(u64, Registration)>>,
     prepared_bindings: Option<Vec<(physical::PhysicalKey, usize)>>,
+    keep: Option<&dyn Fn(u64) -> bool>,
 ) -> Vec<u64> {
     if staged_blocks.is_empty() {
         return Vec::new();
     }
-    let physical_blocks = prepared_bindings.unwrap_or_else(|| physical::bindings(outcomes, staged_blocks, shared_hash_frames));
+    let kept = |index: usize| keep.is_none_or(|keep| keep(staged_blocks[index].object_id));
+    let mut physical_blocks = prepared_bindings.unwrap_or_else(|| physical::bindings(outcomes, staged_blocks, shared_hash_frames));
+    // A refused block is neither installed physically nor named below, so it counts toward
+    // `expected` nowhere and the record's registrations agree with what was installed.
+    if keep.is_some() {
+        physical_blocks.retain(|(_, index)| kept(*index));
+    }
     let physical_indices = PhysicalIndexCoverage::new(&physical_blocks, staged_blocks.len());
     let all_physical = physical_indices.covers_all(staged_blocks.len());
     // Recovery must advance synthetic offsets even when no logical name plan is needed.
@@ -767,7 +804,9 @@ fn register_record_locations(
         } else { &packed };
         let mut pool = std::collections::HashSet::new();
         staged_blocks.iter().enumerate().map(|(index, block)| {
-            if physical_indices.contains(index) && !shared_hash_frames {
+            if !kept(index) {
+                RegistrationNames::Owned(Vec::new())
+            } else if physical_indices.contains(index) && !shared_hash_frames {
                 RegistrationNames::Owned(Vec::new())
             } else { select_registration_names(block, packed, projection, &mut pool) }
         }).collect::<Vec<_>>()

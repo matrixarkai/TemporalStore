@@ -213,6 +213,9 @@ mod hll;
 pub(crate) mod key_state_wire;
 mod block_in_wal;
 pub(crate) use block_in_wal::clear_store_registrations;
+// What each routing bucket's restored image is current to, handed from the load to the replay.
+pub(crate) mod bucket_dumped_sequences;
+pub(crate) use bucket_dumped_sequences::BucketDumpedSequences;
 mod checkpoint_publication;
 mod retention_registry;
 pub use retention_registry::ReplayReaderLease;

@@ -1214,8 +1214,22 @@ impl TemporalEngine {
         // say which watermark it was rather than leaving it to be guessed at.
         #[cfg(test)]
         restore_phase_probe::mark("manifest_and_base_index");
+        // WHAT EACH BUCKET OF THE CHOSEN IMAGE IS CURRENT TO. Every image this load can choose is
+        // whole -- the served index, or a recovery manifest, which `installable_image` refuses to read
+        // when it is a delta -- so every bucket shares its anchor and the replay below
+        // is the one that always ran. A delta chain folded at load supplies per-bucket values here.
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut dumped = super::BucketDumpedSequences::whole(replay_watermark);
         #[cfg(test)]
-        LAST_REPLAY_WATERMARK.store(replay_watermark, std::sync::atomic::Ordering::SeqCst);
+        if let Some(planted) = super::bucket_dumped_sequences::planted::take_on_next_load() {
+            dumped = planted;
+        }
+        #[cfg(test)]
+        super::bucket_dumped_sequences::planted::note_loaded(&dumped);
+        // Where replay starts reading: the anchor for a whole image.
+        let replay_start = dumped.replay_start();
+        #[cfg(test)]
+        LAST_REPLAY_WATERMARK.store(replay_start, std::sync::atomic::Ordering::SeqCst);
         // MANIFEST-CONFORMANCE FOLD recovery (gate on only): seed the slab catalog from the folded
         // slab-catalog anchor recovered from the index-log. This is applied AFTER the block
         // store already reconciled its catalog from the durable blocks on open, so it only
@@ -1311,11 +1325,12 @@ impl TemporalEngine {
         #[cfg(test)]
         restore_phase_probe::mark("publish_and_seed");
         let restore_result = rehydrated
-            .and_then(|_| self.replay_wal_into_shard(request.shard_id, replay_watermark));
+            .and_then(|_| self.replay_wal_into_shard_from(request.shard_id, &dumped));
         if restore_result.is_ok() {
-            // The log above the replay point is undumped, whatever process wrote it.
+            // The log above the replay point is undumped, whatever process wrote it. The point is
+            // the lowest bucket's, so a bucket dumped earlier than the anchor keeps its records.
             self.wal_store
-                .seed_undumped_from_sequence(request.shard_id, replay_watermark);
+                .seed_undumped_from_sequence(request.shard_id, replay_start);
         }
         let restore_result = restore_result.and_then(|_| replay_tail());
         if let Err(status) = restore_result {
@@ -3230,6 +3245,15 @@ impl TemporalEngine {
         self.replay_wal_into_shard_windowed(shard_id, watermark, WAL_REPLAY_WINDOW_BYTES)
     }
 
+    /// Replay over an image whose buckets may be current to different log points.
+    pub(super) fn replay_wal_into_shard_from(
+        &self,
+        shard_id: ShardId,
+        dumped: &super::BucketDumpedSequences,
+    ) -> Result<(), Status> {
+        self.replay_wal_into_shard_windowed_from(shard_id, dumped, WAL_REPLAY_WINDOW_BYTES)
+    }
+
     /// Replay, reading the log in windows of `window_bytes`.
     ///
     /// The size is a parameter rather than only a constant so a test can force MANY windows over
@@ -3243,6 +3267,29 @@ impl TemporalEngine {
         watermark: u64,
         window_bytes: u64,
     ) -> Result<(), Status> {
+        // A caller naming one watermark restored a whole image: every bucket is current to it.
+        self.replay_wal_into_shard_windowed_from(
+            shard_id,
+            &super::BucketDumpedSequences::whole(watermark),
+            window_bytes,
+        )
+    }
+
+    /// Replay over `dumped`: read from the lowest dumped sequence, and apply a record to a bucket
+    /// only when the record is newer than that bucket's own dumped sequence.
+    ///
+    /// For a whole image every bucket shares the anchor, so the start is the anchor and no record
+    /// read is ever covered -- the replay is exactly the one that ran before buckets could differ.
+    pub(crate) fn replay_wal_into_shard_windowed_from(
+        &self,
+        shard_id: ShardId,
+        dumped: &super::BucketDumpedSequences,
+        window_bytes: u64,
+    ) -> Result<(), Status> {
+        // Everything after this is read. Named `watermark` because below it plays exactly the
+        // part the single anchor used to: where the hole check starts, what the persisted anchor
+        // must pass, and which records the walk keeps.
+        let watermark = dumped.replay_start();
         // See `REPLAY_ENTERED_WITH_SERVING_GATE_SHUT`. Read before any record is applied, so it
         // reports the gate the CALLER left, not one this function could set for itself.
         #[cfg(test)]
@@ -3433,6 +3480,66 @@ impl TemporalEngine {
                         .insert(shard_id, config_log[config_cursor].config.clone());
                     config_cursor += 1;
                 }
+                // WHICH OF THIS RECORD'S EFFECTS THE IMAGE DOES NOT ALREADY HOLD.
+                //
+                // An item whose bucket's image is current to this record or past it is already in
+                // that image. Installing it again puts an older outcome over a newer one -- and if
+                // the newer one came from a record that is skipped as covered too, nothing puts the
+                // value forward again. The test is per item, by the bucket of the key the item
+                // names. A record's keys share one bucket since the routing change, so its items
+                // agree and the record is kept or skipped whole; the per-item filter is what keeps a
+                // record whose keys do span buckets correct.
+                //
+                // Config entries above were applied regardless, by sequence: the config is not
+                // bucket state, and each entry restates the whole config in force from its point.
+                //
+                // A whole image covers nothing this loop reads -- `may_cover` is false for every
+                // record past its anchor -- so for it `outcomes` is the record's own, unfiltered.
+                let mut skipped_items = 0usize;
+                let kept_outcomes: Option<Vec<crate::wal::WalOutcomeItem>> =
+                    if !record.outcomes.is_empty() && dumped.may_cover(record.sequence) {
+                        let kept: Vec<crate::wal::WalOutcomeItem> = record.outcomes.iter()
+                            .filter(|item| !dumped.covers(
+                                block_routing_bucket(&item.object_key, replay_range.0, replay_range.1),
+                                record.sequence,
+                            ))
+                            .cloned()
+                            .collect();
+                        skipped_items = record.outcomes.len() - kept.len();
+                        (skipped_items > 0).then_some(kept)
+                    } else {
+                        None
+                    };
+                let outcomes: &[crate::wal::WalOutcomeItem] =
+                    kept_outcomes.as_deref().unwrap_or(&record.outcomes);
+                if skipped_items > 0 {
+                    // Registration is what advanced the synthetic offset past a record's addresses,
+                    // and the skipped items are not registered -- so advance it for them here.
+                    super::block_in_wal::advance_synthetic_offsets(&record.outcomes);
+                }
+                if !record.outcomes.is_empty() && outcomes.is_empty() {
+                    // Every item is already in the image: nothing to register, install or claim.
+                    // The record still counts as read, so the hole check and the frontier move on.
+                    #[cfg(test)]
+                    super::bucket_dumped_sequences::planted::note_skipped_record();
+                    replayed_through = record.sequence;
+                    expected = expected.saturating_add(1);
+                    continue;
+                }
+                // Items left out of a record that is otherwise applied.
+                #[cfg(test)]
+                super::bucket_dumped_sequences::planted::note_skipped_items(skipped_items);
+                // The objects whose items were skipped, when some were. Their blocks are left
+                // unregistered below: the image carries its own placement for them.
+                let skipped_objects: Option<std::collections::HashSet<u64>> =
+                    kept_outcomes.as_ref().map(|kept| {
+                        let kept_ids: std::collections::HashSet<u64> =
+                            kept.iter().map(|item| item.object_id).collect();
+                        record.outcomes.iter()
+                            .map(|item| item.object_id)
+                            .filter(|id| !kept_ids.contains(id))
+                            .collect()
+                    });
                 // A block whose only durable copy is INSIDE this record is addressable only if
                 // something says where it lives. The write path registered exactly that when it
                 // appended; replay registered nothing, so recovery installed outcomes naming blocks
@@ -3440,20 +3547,44 @@ impl TemporalEngine {
                 // an error, not an empty shard: a durably acknowledged write reported as absent,
                 // which is the quietest way a store can lose data. Registering here, where the log
                 // id is still in hand, makes a replayed record as addressable as a written one.
-                let deferred_hash_log = (!record.staged_blocks.is_empty() && !record.outcomes.is_empty()
-                    && record.outcomes.iter().all(|item| item.kind == "hash" || item.resolved_address().is_none()))
+                let deferred_hash_log = (!record.staged_blocks.is_empty() && !outcomes.is_empty()
+                    && outcomes.iter().all(|item| item.kind == "hash" || item.resolved_address().is_none()))
                     .then(|| log_id_by_sequence.get(&record.sequence).copied()).flatten();
+                if deferred_hash_log.is_some() && skipped_objects.is_some() {
+                    // The shared hash registration has no way to leave some of a record's blocks
+                    // out. A hash record is one command on one key, so it never spans buckets and
+                    // this cannot be reached; if it ever is, refusing is the safe answer.
+                    return Err(Status::error(
+                        "wal_replay_partial_hash_record",
+                        format!(
+                            "WAL replay would apply only part of the hash record at sequence {}; refusing load rather than registering blocks its image already holds",
+                            record.sequence
+                        ),
+                    ));
+                }
                 if !record.staged_blocks.is_empty() && deferred_hash_log.is_none() {
                     if let Some(&log_id) = log_id_by_sequence.get(&record.sequence) {
-                        let locations = super::block_in_wal::register_record_with_outcomes(
-                            &self.block_store,
-                            shard_id,
-                            &record.staged_blocks,
-                            &record.outcomes,
-                            log_id,
-                            record.sequence,
-                            &self.wal_store,
-                        );
+                        let locations = match &skipped_objects {
+                            None => super::block_in_wal::register_record_with_outcomes(
+                                &self.block_store,
+                                shard_id,
+                                &record.staged_blocks,
+                                &record.outcomes,
+                                log_id,
+                                record.sequence,
+                                &self.wal_store,
+                            ),
+                            Some(skipped) => super::block_in_wal::register_record_with_outcomes_keeping(
+                                &self.block_store,
+                                shard_id,
+                                &record.staged_blocks,
+                                outcomes,
+                                log_id,
+                                record.sequence,
+                                &self.wal_store,
+                                &|object_id: u64| !skipped.contains(&object_id),
+                            ),
+                        };
                         // The same fact written where it survives this process, so a later reload
                         // rehydrates it instead of rediscovering that it cannot.
                         wal_resident_updates.extend(locations.into_iter().map(|folded| {
@@ -3488,7 +3619,9 @@ impl TemporalEngine {
                         let shard = state.ok_or_else(|| Status::error(
                             "shard_not_loaded", "replaying shard disappeared"))?;
                         let mut keys = std::collections::BTreeSet::new();
-                        for item in &record.outcomes {
+                        // Only the items being installed claim their buckets: a skipped item's
+                        // bucket is already dumped past it and owes the log nothing for it.
+                        for item in outcomes {
                             keys.insert(item.object_key.clone());
                             if item.kind == "object" {
                                 // Capture actual families before a whole-object removal erases them.
@@ -3505,8 +3638,10 @@ impl TemporalEngine {
                         let unknown = replay_unknown_owner_claims(shard, keys.iter().map(String::as_str), replay_range);
                         Ok::<_, Status>((keys, unknown))
                     })?;
+                    // Bound over the WHOLE record: a binding pairs an item with its block by the
+                    // record's own order, which a filtered list would no longer match.
                     let bindings = super::block_in_wal::outcome_block_bindings(&record.outcomes, &record.staged_blocks);
-                    for item in &record.outcomes {
+                    for item in outcomes {
                         let selected = item.resolved_address()
                             .and_then(|address| bindings.get(&(item.object_id, super::live_block_key(&address))))
                             .map(|index| std::slice::from_ref(&record.staged_blocks[*index]))
@@ -3561,7 +3696,7 @@ impl TemporalEngine {
                                 shard.wal_resident_blocks.insert(folded, placement);
                             }
                             let locations = super::block_in_wal::register_shared_hash_record(
-                                &self.block_store, shard_id, &record.staged_blocks, &record.outcomes,
+                                &self.block_store, shard_id, &record.staged_blocks, outcomes,
                                 log_id, record.sequence, &self.wal_store, &[], shard,
                             );
                             #[cfg(test)]
@@ -3581,7 +3716,7 @@ impl TemporalEngine {
                         Ok::<(), Status>(())
                     })?;
                     self.replay_installs.fetch_add(
-                        record.outcomes.len() as u64,
+                        outcomes.len() as u64,
                         std::sync::atomic::Ordering::Relaxed,
                     );
                     replayed_through = record.sequence;
@@ -3625,6 +3760,50 @@ impl TemporalEngine {
                     // A legacy read can have been logged for lazy expiry of its exact key.
                     if let Some(key) = super::command_validation::command_read_key(&command) {
                         keys = super::command_validation::CommandObjectKeys::One(key.to_owned());
+                    }
+                }
+                // A COMMAND IS RE-EXECUTED WHOLE, so it is kept or skipped whole. Its keys share one
+                // bucket since the routing change (a delete or persist expands to the key and its
+                // control-state families, which route with it), so one bucket's dumped sequence
+                // decides. A record naming no key at all touches only shard-wide state, which every
+                // image captures whole, so the newest dumped sequence decides for it.
+                //
+                // A command whose keys land in buckets that DISAGREE cannot be replayed correctly:
+                // running it would repeat its effect on the buckets already past it, and skipping
+                // it would lose its effect on the others. Refused, never guessed. Only buckets that
+                // disagree are refused -- keys in several buckets that all need the record (every
+                // record of a whole image) replay exactly as they always did.
+                if dumped.may_cover(record.sequence) {
+                    let mut buckets = keys.iter()
+                        .map(|key| block_routing_bucket(key, replay_range.0, replay_range.1));
+                    let covered = match buckets.next() {
+                        None => dumped.covers_shard_wide(record.sequence),
+                        Some(first) => {
+                            let covered = dumped.covers(first, record.sequence);
+                            let split = buckets.any(|bucket| dumped.covers(bucket, record.sequence) != covered);
+                            debug_assert!(
+                                !split,
+                                "WAL record at sequence {} names keys in buckets dumped on both sides of it",
+                                record.sequence
+                            );
+                            if split {
+                                return Err(Status::error(
+                                    "wal_replay_record_spans_dumped_buckets",
+                                    format!(
+                                        "WAL record at sequence {} is a command whose keys lie in buckets dumped on both sides of it; refusing load rather than applying it twice to some or never to others",
+                                        record.sequence
+                                    ),
+                                ));
+                            }
+                            covered
+                        }
+                    };
+                    if covered {
+                        #[cfg(test)]
+                        super::bucket_dumped_sequences::planted::note_skipped_record();
+                        replayed_through = record.sequence;
+                        expected = expected.saturating_add(1);
+                        continue;
                     }
                 }
                 let unknown = self.shards.with_state(shard_id, |state| {
@@ -3760,7 +3939,14 @@ impl TemporalEngine {
                             end_routing_bucket,
                         ).map_err(|error| error.into_status())?;
                         refresh_bucket_runtime_flags(shard);
-                        shard.applied_wal_sequence = Some(replayed_through);
+                        // Every bucket is now current to `replayed_through`: the records past its
+                        // own dumped sequence were applied and the rest were already in it. Never
+                        // BELOW what the image already claimed, though -- replay can start under the
+                        // image's anchor when its buckets differ, and the frontier must not rewind.
+                        // For a whole image the claim is the anchor, which replay only passes.
+                        shard.applied_wal_sequence = Some(
+                            shard.applied_wal_sequence.map_or(replayed_through, |claimed| claimed.max(replayed_through)),
+                        );
                         Ok(Some(serialize_index(shard)))
                     }
                     None => Ok(None),
