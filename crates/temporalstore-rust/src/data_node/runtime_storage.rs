@@ -127,6 +127,31 @@ mod purge_report_tests {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PRESSURE_CAPTURE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(super) fn with_pressure_capture_hook_for_test<R>(
+    hook: impl FnOnce() + 'static, action: impl FnOnce() -> R,
+) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let pending = PRESSURE_CAPTURE_HOOK.with(|slot| slot.borrow_mut().take());
+            drop(pending);
+        }
+    }
+    PRESSURE_CAPTURE_HOOK.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _reset = Reset;
+    action()
+}
+
 impl DataNodeRuntime {
     fn quiet_wal_reclaim_key(
         &self,
@@ -548,8 +573,8 @@ impl LoopSpans {
         let start_offset_us = std::mem::replace(&mut self.next_start_us, end_offset_us);
         // Charge this stage what the allocator counted since the previous boundary. The
         // counters are process-global, so a stage running while another thread allocates is
-        // charged that thread's work too; maintenance runs one thread per shard, which is what
-        // makes the attribution meaningful here.
+        // charged that thread's work too. Attribution requires an isolated process, not merely
+        // a single maintenance thread for this shard.
         let alloc_now = crate::alloc_probe::counted_now().unwrap_or((0, 0));
         let previous_alloc = std::mem::replace(&mut self.previous_alloc, alloc_now);
         self.rows.push(StorageManagerLoopStageSpan {
@@ -609,25 +634,28 @@ impl DataNodeRuntime {
 /// Charge a named sub-phase of the pressure snapshot, as `pressure_snapshot.<phase>`.
 ///
 /// The rows land in the same per-stage timing table the loop's own stages use, so the stage
-/// report, the metrics endpoint and the probe's per-round percentiles all pick them up with no
-/// further change -- the probe iterates whatever keys the table holds.
+/// report, the metrics endpoint and the probe's per-round percentiles can use the completed
+/// counts without observing a partial round.
 ///
-/// ONE lock acquisition for the whole set, unlike `record_gc_phase` which takes it per phase.
-/// This stage is the one under suspicion, so an instrument that added five acquisitions to the
-/// round would be measuring partly itself.
+/// Called only inside the existing completed-round stats transaction. Warm entries do not
+/// allocate, and a reader cannot observe these phases ahead of the round counter.
 fn record_pressure_phases(
-    inner: &super::DataNodeRuntimeInner,
+    stats: &mut super::MutableRuntimeStats,
     phases: &[(&str, u64)],
 ) {
-    let mut stats = inner.stats.lock().expect("runtime stats lock poisoned");
     for (phase, us) in phases {
-        let timing = stats
-            .storage_manager_stage_timing
-            .entry(format!("pressure_snapshot.{phase}"))
-            .or_default();
-        timing.rounds_executed += 1;
-        timing.total_us = timing.total_us.saturating_add(*us);
-        timing.max_us = timing.max_us.max(*us);
+        if let Some(timing) = stats.storage_manager_stage_timing.get_mut(*phase) {
+            timing.rounds_executed += 1;
+            timing.total_us = timing.total_us.saturating_add(*us);
+            timing.max_us = timing.max_us.max(*us);
+        } else {
+            stats.storage_manager_stage_timing.insert((*phase).to_owned(), super::StorageManagerStageTiming {
+                rounds_executed: 1,
+                total_us: *us,
+                max_us: *us,
+                ..Default::default()
+            });
+        }
     }
 }
 
@@ -637,6 +665,18 @@ fn record_pressure_phases(
         options: &StorageManagerOptions,
         detailed_report: bool,
     ) -> (StorageManagerPressureSnapshot, StorageLifecyclePlan) {
+        let (snapshot, plan, _) = self.storage_manager_pressure_snapshot_with_phase_details(
+            shard_id, options, detailed_report,
+        );
+        (snapshot, plan)
+    }
+
+    fn storage_manager_pressure_snapshot_with_phase_details(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        detailed_report: bool,
+    ) -> (StorageManagerPressureSnapshot, StorageLifecyclePlan, [(&'static str, u64); 5]) {
         let phase_started = std::time::Instant::now();
         let (plan, undumped_wal_bytes) = self
             .inner
@@ -711,13 +751,14 @@ fn record_pressure_phases(
             .lock()
             .expect("runtime queue lock poisoned");
         let queue_lock_us = phase_started.elapsed().as_micros() as u64;
-        Self::record_pressure_phases(&self.inner, &[
-            ("plan", plan_us),
-            ("cache", cache_us),
-            ("resident_bytes", resident_bytes_us),
-            ("log_pressure", log_pressure_us),
-            ("queue_lock", queue_lock_us),
-        ]);
+        let background_queue_depth = queue.background_queued_total;
+        let foreground_queue_depth = queue.queued_total.saturating_sub(queue.background_queued_total);
+        drop(queue);
+        #[cfg(test)]
+        {
+            let hook = PRESSURE_CAPTURE_HOOK.with(|slot| slot.borrow_mut().take());
+            if let Some(hook) = hook { hook(); }
+        }
         (
             StorageManagerPressureSnapshot {
                 shard_id,
@@ -761,12 +802,17 @@ fn record_pressure_phases(
                     + cache.memory_bytes
                     + cache.disk_bytes
                     + bucket_index_resident_bytes,
-                background_queue_depth: queue.background_queued_total,
-                foreground_queue_depth: queue
-                    .queued_total
-                    .saturating_sub(queue.background_queued_total),
+                background_queue_depth,
+                foreground_queue_depth,
             },
             plan,
+            [
+                ("pressure_snapshot.plan", plan_us),
+                ("pressure_snapshot.cache", cache_us),
+                ("pressure_snapshot.resident_bytes", resident_bytes_us),
+                ("pressure_snapshot.log_pressure", log_pressure_us),
+                ("pressure_snapshot.queue_lock", queue_lock_us),
+            ],
         )
     }
 
@@ -840,7 +886,7 @@ fn record_pressure_phases(
         // The stage walk counters are read-and-cleared at each stage boundary, so the first span
         // must not inherit whatever ran before this round.
         let mut spans = LoopSpans::start();
-        let (pressure, lifecycle_plan) = self.storage_manager_pressure_snapshot_with_report_details(
+        let (pressure, lifecycle_plan, pressure_phases) = self.storage_manager_pressure_snapshot_with_phase_details(
             shard_id, &options, detailed_report,
         );
         {
@@ -2198,6 +2244,7 @@ fn record_pressure_phases(
             stats.storage_manager_round_us_total =
                 stats.storage_manager_round_us_total.saturating_add(round_us);
             stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(round_us);
+            Self::record_pressure_phases(&mut stats, &pressure_phases);
             for row in spans.rows.iter().filter(|row| row.executed) {
                 let timing = stats
                     .storage_manager_stage_timing

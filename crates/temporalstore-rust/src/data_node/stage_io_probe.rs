@@ -120,12 +120,14 @@ mod tests {
         assert_eq!(row.cancelled_write_bytes, 16384);
         assert_eq!(row.logical_read_bytes, 101);
         assert_eq!(row.logical_write_bytes, 202);
+        assert_eq!(row.read_syscalls, 3);
+        assert_eq!(row.write_syscalls, 4);
         assert_eq!(row.delta(row).unwrap().write_bytes, 0);
     }
 
     #[test]
     fn incomplete_duplicate_or_invalid_counters_are_unmeasured() {
-        for field in ["rchar", "wchar", "read_bytes", "write_bytes", "cancelled_write_bytes"] {
+        for field in ["rchar", "wchar", "syscr", "syscw", "read_bytes", "write_bytes", "cancelled_write_bytes"] {
             let missing = SAMPLE.lines().filter(|line| !line.starts_with(&format!("{field}:")))
                 .collect::<Vec<_>>().join("\n");
             assert_eq!(Counters::parse(&missing), None, "{field}");

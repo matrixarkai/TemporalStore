@@ -53,9 +53,9 @@ fn arguments(args: &[String]) -> Args {
 /// The runtime folds each round's stage spans into cumulative `total_us`/`max_us` and drops the
 /// rows, so the final snapshot can report a mean and a worst case but not a median -- and the
 /// figure this probe exists to be compared against is a median. The cumulative counters are
-/// exact, though, and the scheduler interval here (250 ms) is two orders of magnitude wider than
-/// this observer's 1 ms poll, so differencing consecutive rounds recovers each round's spend
-/// exactly. That keeps the per-round LATENCY detail entirely in the measuring process: no
+/// published with the completed-round count for top-level stages and pressure sub-phases.
+/// Differencing a single observed completion recovers those samples; polling frequency alone
+/// cannot establish attribution. That keeps the per-round LATENCY detail in the observer: no
 /// field, no allocation and no extra clock read on the maintenance loop. Per-stage
 /// ALLOCATION cannot be had this way, because nothing accumulates it, so that one is
 /// sampled at the stage boundary inside the loop -- where `counted_now` compiles to a
@@ -73,6 +73,15 @@ struct RoundSamples {
     prev_loops: u64,
     rounds_sampled: u64,
     rounds_coalesced: u64,
+    cumulative_only_subphases: std::collections::BTreeSet<String>,
+    unattributed_stage_executions: std::collections::BTreeMap<String, u64>,
+}
+
+fn completed_with_round(stage: &str) -> bool {
+    !stage.contains('.') || matches!(stage,
+        "pressure_snapshot.plan" | "pressure_snapshot.cache" |
+        "pressure_snapshot.resident_bytes" | "pressure_snapshot.log_pressure" |
+        "pressure_snapshot.queue_lock")
 }
 
 impl RoundSamples {
@@ -98,6 +107,10 @@ impl RoundSamples {
             self.rounds_coalesced += advanced;
         }
         for (stage, timing) in &stats.storage_manager_stage_timing {
+            if !completed_with_round(stage) {
+                self.cumulative_only_subphases.insert(stage.clone());
+                continue;
+            }
             let (prev_executed, prev_total) = self
                 .prev_stage
                 .get(stage)
@@ -105,8 +118,10 @@ impl RoundSamples {
                 .unwrap_or((0, 0));
             let executed_delta = timing.rounds_executed.saturating_sub(prev_executed);
             let us_delta = timing.total_us.saturating_sub(prev_total);
-            if advanced == 1 && executed_delta > 0 {
+            if advanced == 1 && executed_delta == 1 {
                 self.stage_us.entry(stage.clone()).or_default().push(us_delta);
+            } else if executed_delta > 0 {
+                *self.unattributed_stage_executions.entry(stage.clone()).or_default() += executed_delta;
             }
             self.prev_stage
                 .insert(stage.clone(), (timing.rounds_executed, timing.total_us));
@@ -126,6 +141,9 @@ impl RoundSamples {
             "rounds_coalesced": self.rounds_coalesced,
             "round": distribution(&self.round_us),
             "stage": stages,
+            "cumulative_only_subphases": self.cumulative_only_subphases,
+            "unattributed_stage_executions": self.unattributed_stage_executions,
+            "scope": "one whole-round scheduler without concurrent tick or explicit-cycle producers",
         })
     }
 }
@@ -445,6 +463,89 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn timing(count: u64, total: u64) -> temporalstore_rust::data_node::StorageManagerStageTiming {
+        temporalstore_rust::data_node::StorageManagerStageTiming {
+            rounds_executed: count, total_us: total, ..Default::default()
+        }
+    }
+
+    #[test]
+    fn round_samples_exclude_early_cumulative_subphases() {
+        let mut samples = RoundSamples::default();
+        let mut stats = temporalstore_rust::data_node::DataNodeRuntimeStats::default();
+        stats.storage_manager_stage_timing.insert("reclaim_page.store_gc".into(), timing(1, 500));
+        samples.observe(&stats);
+        stats.storage_manager_loops = 1;
+        stats.storage_manager_round_us_total = 800;
+        stats.storage_manager_stage_timing.insert("prepare".into(), timing(1, 10));
+        stats.storage_manager_stage_timing.insert("pressure_snapshot.plan".into(), timing(1, 20));
+        samples.observe(&stats);
+        assert_eq!(samples.stage_us["prepare"], [10]);
+        assert_eq!(samples.stage_us["pressure_snapshot.plan"], [20]);
+        assert!(!samples.stage_us.contains_key("reclaim_page.store_gc"));
+        assert!(samples.cumulative_only_subphases.contains("reclaim_page.store_gc"));
+        assert_eq!(samples.round_us, [800]);
+    }
+
+    #[test]
+    fn coalesced_rounds_are_not_invented_as_single_samples() {
+        let mut samples = RoundSamples::default();
+        let mut stats = temporalstore_rust::data_node::DataNodeRuntimeStats::default();
+        stats.storage_manager_loops = 2;
+        stats.storage_manager_round_us_total = 900;
+        stats.storage_manager_stage_timing.insert("prepare".into(), timing(2, 60));
+        samples.observe(&stats);
+        assert!(samples.round_us.is_empty() && samples.stage_us.is_empty());
+        assert_eq!(samples.rounds_coalesced, 2);
+        assert_eq!(samples.unattributed_stage_executions["prepare"], 2);
+        stats.storage_manager_loops = 3;
+        stats.storage_manager_round_us_total = 1300;
+        stats.storage_manager_stage_timing.insert("prepare".into(), timing(3, 100));
+        samples.observe(&stats);
+        assert_eq!(samples.stage_us["prepare"], [40]);
+        assert_eq!(samples.round_us, [400]);
+    }
+
+    #[test]
+    fn skipped_stages_do_not_supply_zero_latency_samples() {
+        let mut samples = RoundSamples::default();
+        let mut stats = temporalstore_rust::data_node::DataNodeRuntimeStats::default();
+        stats.storage_manager_loops = 1;
+        stats.storage_manager_stage_timing.insert("prepare".into(), timing(1, 30));
+        samples.observe(&stats);
+        stats.storage_manager_loops = 2;
+        samples.observe(&stats);
+        assert_eq!(samples.stage_us["prepare"], [30]);
+        assert_eq!(samples.rounds_sampled, 2);
+    }
+
+    #[test]
+    fn multiple_stage_executions_cannot_be_one_round_sample() {
+        let mut samples = RoundSamples::default();
+        let mut stats = temporalstore_rust::data_node::DataNodeRuntimeStats::default();
+        stats.storage_manager_loops = 1;
+        stats.storage_manager_stage_timing.insert("prepare".into(), timing(2, 30));
+        samples.observe(&stats);
+        assert!(!samples.stage_us.contains_key("prepare"));
+        assert_eq!(samples.unattributed_stage_executions["prepare"], 2);
+    }
+
+    #[test]
+    fn distributions_publish_sample_count_and_nearest_rank() {
+        assert_eq!(distribution(&[]), serde_json::json!({"n":0}));
+        let report = distribution(&[40, 10, 30, 20]);
+        assert_eq!(report["n"], 4);
+        assert_eq!(report["p50_us"], 20);
+        assert_eq!(report["p90_us"], 40);
+        assert_eq!(report["mean_us"], 25);
+        assert_eq!(report["total_us"], 100);
+    }
+
+    #[test]
+    fn a_probe_binary_does_not_report_an_uninstalled_library_allocator() {
+        assert_eq!(temporalstore_rust::alloc_probe::counted_now(), None);
+    }
 
     fn args() -> Vec<String> {
         ["probe", "seed-run", "unused", "string", "128", "2", "3", "1023", "1048576"]

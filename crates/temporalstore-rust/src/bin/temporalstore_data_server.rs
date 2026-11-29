@@ -106,6 +106,8 @@ struct BlobReceipt {
 
 #[path = "temporalstore_data_server/blob_staging.rs"]
 mod blob_staging;
+#[path = "temporalstore_data_server/lmcache_blob_inventory.rs"]
+mod lmcache_blob_inventory;
 
 fn main() {
     // Before telemetry and before any thread that allocates: the cap only governs arenas created
@@ -789,6 +791,12 @@ fn main() {
         }
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/health") => json_response(200, &Status::ok()),
+            ("POST", "/lmcache_blob_inventory") => {
+                lmcache_blob_inventory::handle(&request.body, &blob_store)
+            }
+            ("POST", "/batch_probe_blobs") => {
+                handle_blob_batch_probe(&request.body, &blob_store)
+            }
             ("POST", "/batch_delete_blobs") => {
                 handle_blob_batch_delete(&request.body, &blob_store, &handler_block_runtime)
             }
@@ -1446,6 +1454,138 @@ struct BlobBatchReadItem {
     length: usize,
 }
 
+const MAX_BLOB_BATCH_KEYS: usize = MAX_BLOB_READ_BATCH_KEYS;
+const MAX_BLOB_BATCH_BODY: usize = MAX_BLOB_READ_BATCH_BODY;
+const MAX_BLOB_BATCH_PAYLOAD: usize = MAX_BLOB_READ_BATCH_PAYLOAD;
+type BlobBatchItem = BlobBatchReadItem;
+
+fn handle_blob_batch_probe(body: &[u8], store: &FileObjectStore) -> (u16, Vec<u8>) {
+    if body.len() > MAX_BLOB_BATCH_BODY {
+        return json_response(
+            413,
+            &Status::error("batch_too_large", "blob probe body exceeds 64 KiB"),
+        );
+    }
+    let items: Vec<BlobBatchItem> = match serde_json::from_slice::<Vec<BlobBatchItem>>(body) {
+        Ok(items) if items.len() <= MAX_BLOB_DELETE_BATCH_KEYS => items,
+        _ => {
+            return json_response(
+                400,
+                &Status::error("bad_request", "invalid blob probe batch"),
+            )
+        }
+    };
+    let mut found = Vec::with_capacity(items.len());
+    for item in items {
+        let path = match store.object_path(&item.key) {
+            Ok(path) if !item.key.is_empty() => path,
+            _ => {
+                return json_response(400, &Status::error("bad_request", "invalid blob probe key"))
+            }
+        };
+        match fs::symlink_metadata(path) {
+            Ok(meta) => found.push(meta.is_file() && meta.len() == item.length as u64),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => found.push(false),
+            Err(_) => {
+                return json_response(
+                    500,
+                    &Status::error("blob_probe_failed", "unable to inspect blob"),
+                )
+            }
+        }
+    }
+    json_response(200, &found)
+}
+
+fn read_blob_body_exact(
+    transfer: &mut StreamTransfer,
+    mut buffer: &mut [u8],
+) -> std::io::Result<()> {
+    while !buffer.is_empty() {
+        let count = transfer.read_body(buffer)?;
+        if count == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buffer = &mut buffer[count..];
+    }
+    Ok(())
+}
+
+fn stream_blob_batch_write(
+    transfer: &mut StreamTransfer,
+    store: &FileObjectStore,
+    chunk_bytes: usize,
+) -> std::io::Result<()> {
+    let mut encoded_length = [0u8; 4];
+    read_blob_body_exact(transfer, &mut encoded_length)?;
+    let control_len = u32::from_be_bytes(encoded_length) as usize;
+    let items = if control_len <= MAX_BLOB_BATCH_BODY
+        && control_len <= transfer.body_len().saturating_sub(encoded_length.len())
+    {
+        let mut control = vec![0; control_len];
+        read_blob_body_exact(transfer, &mut control)?;
+        serde_json::from_slice::<Vec<BlobBatchItem>>(&control).ok()
+    } else {
+        None
+    };
+    let paths = items.and_then(|items| {
+        if items.is_empty() || items.len() > MAX_BLOB_BATCH_KEYS {
+            return None;
+        }
+        let payload_len = items
+            .iter()
+            .try_fold(0usize, |sum, item| sum.checked_add(item.length))?;
+        if payload_len > MAX_BLOB_BATCH_PAYLOAD
+            || transfer.body_len() != encoded_length.len() + control_len + payload_len
+        {
+            return None;
+        }
+        let mut names = BTreeSet::new();
+        items
+            .iter()
+            .map(|item| {
+                if item.key.is_empty() || !names.insert(item.key.as_str()) {
+                    return None;
+                }
+                Some((store.object_path(&item.key).ok()?, item.length))
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let Some(paths) = paths else {
+        write_stream_json(
+            transfer,
+            400,
+            &Status::error("bad_request", "invalid blob write batch"),
+        );
+        transfer.abort_response();
+        return Ok(());
+    };
+
+    let largest = paths.iter().map(|(_, length)| *length).max().unwrap_or(0);
+    let mut buffer = vec![0; largest.min(chunk_bytes.max(1))];
+    let mut statuses = Vec::with_capacity(paths.len());
+    for (path, length) in paths {
+        let mut remaining = length;
+        let result = replace_blob_with_buffer(&path, length, &mut buffer, |out| {
+            let count = transfer.read_body(out)?;
+            remaining -= count;
+            Ok(count)
+        });
+        // A filesystem error can occur before all bytes for this entry arrive.
+        // Consume the rest of that entry before beginning the next file.
+        while remaining > 0 {
+            let count = remaining.min(buffer.len());
+            read_blob_body_exact(transfer, &mut buffer[..count])?;
+            remaining -= count;
+        }
+        statuses.push(u8::from(result.is_ok()));
+    }
+
+    transfer.send_head(200, "application/octet-stream", statuses.len())?;
+    transfer.write_chunk(&statuses)?;
+    transfer.flush()
+}
+
 fn stream_blob_batch_read(
     transfer: &mut StreamTransfer,
     store: &FileObjectStore,
@@ -1555,6 +1695,16 @@ fn open_blob_for_batch(
     }
 }
 
+fn blob_control_body_limit(method: &str, path: &str) -> Option<usize> {
+    match (method, path) {
+        ("POST", "/lmcache_blob_inventory") => Some(lmcache_blob_inventory::MAX_REQUEST_BYTES),
+        ("POST", "/batch_probe_blobs") => Some(MAX_BLOB_BATCH_BODY),
+        ("GET", "/batch_write_blobs") => Some(0),
+        ("POST", "/batch_write_blobs") => Some(4 + MAX_BLOB_BATCH_BODY + MAX_BLOB_BATCH_PAYLOAD),
+        _ => None,
+    }
+}
+
 /// Streamed attachment endpoint (zero-copy / no full-body buffering).
 ///
 /// `POST|PUT /blob/<key>` copies the request body into a staging file in
@@ -1583,6 +1733,32 @@ fn handle_blob_stream(
     peer_addrs: Option<&[String]>,
     peer_timeout_ms: u64,
 ) -> StreamAction {
+    if blob_control_body_limit(&head.method, &head.path)
+        .is_some_and(|limit| head.content_length > limit)
+    {
+        write_stream_json(
+            transfer,
+            413,
+            &Status::error("body_too_large", "blob control body exceeds its request limit"),
+        );
+        transfer.abort_response();
+        return StreamAction::Handled;
+    }
+    if head.path == "/batch_write_blobs" {
+        let result = match head.method.as_str() {
+            "GET" => transfer.drain_body().and_then(|_| {
+                transfer.send_head(200, "application/octet-stream", 0)?;
+                transfer.flush()
+            }),
+            "POST" => stream_blob_batch_write(transfer, blob_store, chunk_bytes),
+            _ => return StreamAction::Declined,
+        };
+        if let Err(error) = result {
+            debug!(%error, "blob batch write ended early");
+            transfer.abort_response();
+        }
+        return StreamAction::Handled;
+    }
     if head.method == "POST" && head.path == "/batch_read_blobs" {
         if let Err(error) = stream_blob_batch_read(transfer, blob_store, chunk_bytes) {
             debug!(%error, "blob batch read ended early");
@@ -2028,8 +2204,21 @@ fn replace_blob_from_body(
     path: &std::path::Path,
     length: usize,
     chunk_bytes: usize,
+    read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+) -> std::io::Result<(u64, u64, u64)> {
+    let mut buffer = vec![0u8; chunk_bytes.max(1).min(length)];
+    replace_blob_with_buffer(path, length, &mut buffer, read)
+}
+
+fn replace_blob_with_buffer(
+    path: &std::path::Path,
+    length: usize,
+    buffer: &mut [u8],
     mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
 ) -> std::io::Result<(u64, u64, u64)> {
+    if length > 0 && buffer.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty blob transfer buffer"));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("blob path has no parent"))?;
@@ -2037,7 +2226,6 @@ fn replace_blob_from_body(
     // Keep the previous blob readable until its replacement has arrived in full.
     let mut staging = blob_staging::StagedBlob::new(parent)?;
     let file = staging.file_mut();
-    let mut buffer = vec![0u8; chunk_bytes.max(1).min(length)];
     let mut remaining = length;
     let mut chunks = 0u64;
     while remaining > 0 {
@@ -2070,28 +2258,21 @@ fn replace_blob_from_body(
 fn stream_blob_download(
     transfer: &mut StreamTransfer,
     blob_store: &Arc<FileObjectStore>,
-    chunk_bytes: usize,
+    _chunk_bytes: usize,
     key: &str,
 ) -> std::io::Result<bool> {
     let path = match blob_store.object_path(key) {
         Ok(path) => path,
         Err(_) => return Ok(false),
     };
-    let mut file = match std::fs::File::open(&path) {
+    let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err),
     };
     let length = file.metadata()?.len() as usize;
     transfer.send_head(200, "application/octet-stream", length)?;
-    let mut buf = vec![0u8; chunk_bytes.min(length)];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        transfer.write_chunk(&buf[..n])?;
-    }
+    transfer.write_file(file, length as u64)?;
     transfer.flush()?;
     Ok(true)
 }
@@ -3336,6 +3517,50 @@ mod tests {
     use super::*;
 
     const TEST_CACHE_BYTES: usize = 1024;
+
+    #[test]
+    fn blob_control_limits_reject_oversized_headers() {
+        for (method, path, expected) in [
+            ("POST", "/lmcache_blob_inventory", 1024),
+            ("POST", "/batch_probe_blobs", 64 * 1024),
+            ("GET", "/batch_write_blobs", 0),
+            ("POST", "/batch_write_blobs", 4 + 64 * 1024 + 512 * 1024 * 1024),
+        ] {
+            let limit = blob_control_body_limit(method, path).unwrap();
+            assert_eq!(limit, expected);
+            assert!(blob_control_body_limit(method, path).is_some_and(|limit| expected + 1 > limit));
+            assert!(!blob_control_body_limit(method, path).is_some_and(|limit| expected > limit));
+        }
+        assert_eq!(blob_control_body_limit("PUT", "/blob/large"), None);
+        assert_eq!(blob_control_body_limit("POST", "/execute"), None);
+    }
+
+    #[test]
+    fn shared_blob_buffer_does_not_publish_a_short_replacement() {
+        let work = tempdir().unwrap();
+        let path = work.path().join("payload");
+        std::fs::write(&path, b"old-value").unwrap();
+        let mut input = std::io::Cursor::new(b"short");
+        let mut buffer = [0; 2];
+        let error = replace_blob_with_buffer(&path, 8, &mut buffer, |out| input.read(out)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old-value");
+    }
+
+    #[test]
+    fn shared_blob_buffer_publishes_exact_nonempty_and_empty_values() {
+        let work = tempdir().unwrap();
+        let mut buffer = [0; 2];
+        for (name, bytes) in [("first", b"first-value".as_slice()), ("empty", b"".as_slice())] {
+            let path = work.path().join(name);
+            let mut input = std::io::Cursor::new(bytes);
+            let report = replace_blob_with_buffer(&path, bytes.len(), &mut buffer, |out| input.read(out)).unwrap();
+            assert_eq!(report.0, bytes.len() as u64);
+            assert_eq!(report.1, bytes.len() as u64);
+            assert!(report.2 >= 1);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn blob_batch_read_distinguishes_local_hits_misses_and_invalid_lengths() {

@@ -13136,6 +13136,68 @@ fn a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round
     );
 }
 
+#[test]
+fn pressure_phase_counts_are_published_only_with_completed_rounds() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
+        },
+    );
+    let options = StorageManagerOptions::default();
+    let phases = ["plan", "cache", "resident_bytes", "log_pressure", "queue_lock"];
+    runtime.storage_manager_pressure_snapshot(1, &options);
+    let before = runtime.stats();
+    assert_eq!(before.storage_manager_loops, 0);
+    assert!(!before.storage_manager_stage_timing.keys().any(|key| key.starts_with("pressure_snapshot.")));
+    for expected in 1..=2 {
+        runtime.run_storage_manager_once(1, options.clone());
+        let completed = runtime.stats();
+        assert_eq!(completed.storage_manager_loops, expected);
+        for phase in phases {
+            assert_eq!(completed.storage_manager_stage_timing[&format!("pressure_snapshot.{phase}")].rounds_executed, expected);
+        }
+        runtime.storage_manager_pressure_snapshot(1, &options);
+        let after_snapshot = runtime.stats();
+        assert_eq!(after_snapshot.storage_manager_loops, expected);
+        for phase in phases {
+            let name = format!("pressure_snapshot.{phase}");
+            assert_eq!(after_snapshot.storage_manager_stage_timing[&name], completed.storage_manager_stage_timing[&name]);
+        }
+    }
+}
+
+#[test]
+fn pressure_capture_releases_queue_before_completed_phase_accounting() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
+        },
+    );
+    let captured = runtime.clone();
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mark = entered.clone();
+    crate::data_node::runtime_storage::with_pressure_capture_hook_for_test(
+        move || {
+            assert!(captured.inner.queue.try_lock().is_ok(), "pressure capture retained the queue");
+            let stats = captured.inner.stats.try_lock().expect("pressure capture retained stats");
+            assert_eq!(stats.storage_manager_loops, 0);
+            assert!(!stats.storage_manager_stage_timing.keys().any(|key| key.starts_with("pressure_snapshot.")));
+            mark.store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+        || { runtime.run_storage_manager_once(1, StorageManagerOptions::default()); },
+    );
+    assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+    let stats = runtime.stats();
+    assert_eq!(stats.storage_manager_loops, 1);
+    assert_eq!(stats.storage_manager_stage_timing["pressure_snapshot.plan"].rounds_executed, 1);
+}
+
 /// What each maintenance stage ALLOCATES, per round, at three shard sizes.
 ///
 /// Why this is a test and not a bin: the counting allocator is installed under
@@ -13164,13 +13226,14 @@ fn what_each_maintenance_stage_allocates() {
     for keys in [100usize, 1_000, 4_000] {
         let engine = TemporalEngine::default();
         for index in 0..keys {
-            engine.execute(ExecuteRequest {
+            let accepted = engine.execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::StringSet {
                     key: format!("alloc-{index:06}"),
                     value: vec![b'v'; 64],
                 },
             });
+            assert!(accepted.status.ok, "seed write {index}: {:?}", accepted.status);
         }
         let runtime = DataNodeRuntime::new_without_workers_with_options(
             engine,
@@ -13183,10 +13246,12 @@ fn what_each_maintenance_stage_allocates() {
 
         // Discard the cold round, then measure from a snapshot so the figures are the steady
         // state and not the warm-up.
-        runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        let cold = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        assert!(cold.status.ok, "cold round: {:?}", cold.status);
         let before = runtime.stats().storage_manager_stage_timing;
         for _ in 0..ROUNDS {
-            runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            let round = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            assert!(round.status.ok, "measurement round: {:?}", round.status);
         }
         let after = runtime.stats().storage_manager_stage_timing;
 

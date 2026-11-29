@@ -977,7 +977,11 @@ fn the_block_index_of_a_real_store_costs_less_as_a_list_than_as_a_tree() {
         // measurements are over the identical values they were before.
         let by_bucket: Vec<Vec<(std::sync::Arc<str>, BlockIndex)>> = engine.shards.with_state(1, |shard| {
             let shard = shard.expect("shard is loaded");
-            let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+            let keys = crate::engine::state::BlockKeysByPosition::from_homes(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup,
+            &shard.bucket_index.hashes,
+            &shard.bucket_index.sets,
+            &shard.bucket_index.zsets,
+            &shard.bucket_index.lists,);
             shard
                 .bucket_index
                 .bucket_map
@@ -1933,7 +1937,7 @@ fn every_written_block_sits_in_exactly_one_list_and_a_planted_loss_shows_up() {
         // STRONGER claim than the field read was, and deliberately: a block the lookup does not
         // name would have been counted under its own copy of the key before, and is refused
         // here -- which is the state `insert_object_block_lookup` exists to rule out.
-        let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+        let keys = crate::engine::state::BlockKeysByPosition::from_homes(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup, &shard.bucket_index.hashes, &shard.bucket_index.sets, &shard.bucket_index.zsets, &shard.bucket_index.lists);
         let mut handles = std::collections::BTreeSet::new();
         let mut total = 0usize;
         let mut object_keys = std::collections::BTreeSet::new();
@@ -1979,7 +1983,11 @@ fn every_written_block_sits_in_exactly_one_list_and_a_planted_loss_shows_up() {
     let planted = {
         let (routing_bucket, handle, key) = engine.shards.with_state(1, |shard| {
             let shard = shard.expect("shard is loaded");
-            let keys = crate::engine::state::BlockKeysByPosition::from_parts(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup);
+            let keys = crate::engine::state::BlockKeysByPosition::from_homes(&shard.bucket_index.objects, &shard.bucket_index.object_block_lookup,
+            &shard.bucket_index.hashes,
+            &shard.bucket_index.sets,
+            &shard.bucket_index.zsets,
+            &shard.bucket_index.lists,);
             let mut found = None;
             for bucket in shard.bucket_index.bucket_map.values() {
                 if let Some((handle, block)) = bucket.block_index.iter().next() {

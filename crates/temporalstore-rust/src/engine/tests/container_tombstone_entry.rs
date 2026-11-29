@@ -201,6 +201,60 @@ fn read(engine: &TemporalEngine, command: Command) -> crate::types::CommandRespo
     response.response
 }
 
+#[test]
+fn row_owned_container_refs_survive_checkpoint_and_cold_reopen() {
+    use crate::types::CommandResponse;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_on(dir.path());
+    load_on(&engine, "row-owned-reopen");
+    for command in [
+        Command::HashSet { key: "h".into(), field: "field".into(), value: b"value".to_vec() },
+        Command::SetAdd { key: "s".into(), member: b"set-member".to_vec() },
+        Command::ZSetAdd { key: "z".into(), member: b"scored-member".to_vec(), score: 2.5 },
+        Command::ListPush { key: "l".into(), member: b"list-member".to_vec(), left: false },
+    ] {
+        write(&engine, command);
+    }
+    let queries = [
+        (Command::HashGet { key: "h".into(), field: "field".into() },
+            CommandResponse::Bytes { value: Some(b"value".to_vec()) }),
+        (Command::SetMembers { key: "s".into() },
+            CommandResponse::Members { members: vec![b"set-member".to_vec()] }),
+        (Command::ZSetScore { key: "z".into(), member: b"scored-member".to_vec() },
+            CommandResponse::Bytes { value: Some(b"2.5".to_vec()) }),
+        (Command::ListRange { key: "l".into(), start: 0, stop: -1 },
+            CommandResponse::Members { members: vec![b"list-member".to_vec()] }),
+    ];
+    for (query, expected) in &queries {
+        assert_eq!(&read(&engine, query.clone()), expected);
+    }
+    let check_refs = |shard: &ShardState| {
+        for (kind, key) in [("hash", "h"), ("set", "s"), ("zset", "z"), ("list", "l")] {
+            assert!(shard.bucket_index.row_refs(kind, key).is_some_and(|refs| !refs.is_empty()));
+            assert!(shard.bucket_index.object_block_lookup.get(kind, key).is_none());
+        }
+        assert_eq!(shard.bucket_index.hashes.len(), 1);
+        assert_eq!(shard.bucket_index.sets.len(), 1);
+        assert_eq!(shard.bucket_index.zsets.len(), 1);
+        assert_eq!(shard.bucket_index.lists.len(), 1);
+    };
+    engine.shards.with_state(1, |owner| check_refs(owner.unwrap()));
+    engine.flush_shard_index(1);
+    let base = engine.load_index_base_only(1, false).expect("served checkpoint must exist");
+    check_refs(&base);
+    drop(base);
+    drop(engine);
+    let reopened = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join("cold-cache"),
+        dir.path().join("blocks"), dir.path().join("indexes"),
+    );
+    load_on(&reopened, "row-owned-reopen");
+    reopened.shards.with_state(1, |owner| check_refs(owner.unwrap()));
+    for (query, expected) in &queries {
+        assert_eq!(&read(&reopened, query.clone()), expected);
+    }
+}
+
 /// (live entries, tombstone entries) for one object, counted off the block index itself.
 fn entry_counts(engine: &TemporalEngine, kind: &str, key: &str) -> (usize, usize) {
     engine.shards.with_state(1, |shard| {
