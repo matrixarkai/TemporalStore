@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use super::ModelKey;
+use super::{BlockOwners, ElementEntry, ModelKey, OwnershipCache};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -88,6 +88,7 @@ impl OrdinalSummary {
 pub(super) struct OrdinalCache(
     Mutex<HashMap<ModelKey, OrdinalSummary>>,
     Mutex<HashSet<ModelKey>>,
+    OwnershipCache,
 );
 
 /// How many objects may be named at once. An object that is evicted is asked again and re-learned.
@@ -119,13 +120,37 @@ impl OrdinalCache {
     }
 
     pub(super) fn contains(&mut self, key: &str) -> bool {
-        self.0
-            .get_mut()
-            .expect("ordinal cache poisoned")
-            .contains_key(key)
+        self.2.contains(key)
+            || self
+                .0
+                .get_mut()
+                .expect("ordinal cache poisoned")
+                .contains_key(key)
     }
 
-    pub(super) fn replace(&mut self, key: &str, previous: Option<u64>, next: Option<u64>) {
+    pub(super) fn shared(
+        &self,
+        key: &ModelKey,
+        address: &ElementEntry,
+        scan: impl FnOnce() -> BlockOwners,
+    ) -> Option<bool> {
+        self.2
+            .shared(key, super::super::live_block_key(address), scan)
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        key: &str,
+        previous: Option<&ElementEntry>,
+        next: Option<&ElementEntry>,
+    ) {
+        self.2.replace(
+            key,
+            previous.map(super::super::live_block_key),
+            next.map(super::super::live_block_key),
+        );
+        let previous = previous.and_then(ElementEntry::block_id);
+        let next = next.and_then(ElementEntry::block_id);
         if previous == next {
             return;
         }
@@ -142,6 +167,7 @@ impl OrdinalCache {
     }
 
     pub(super) fn invalidate(&mut self, key: &str) {
+        self.2.invalidate(key);
         self.0
             .get_mut()
             .expect("ordinal cache poisoned")
@@ -150,11 +176,13 @@ impl OrdinalCache {
     }
 
     pub(super) fn clear(&mut self) {
+        self.2.clear();
         self.0.get_mut().expect("ordinal cache poisoned").clear();
         self.1.get_mut().expect("ordinal cache poisoned").clear();
     }
 
     pub(super) fn adopt_key(&mut self, key: &ModelKey) {
+        self.2.adopt_key(key);
         let entries = self.0.get_mut().expect("ordinal cache poisoned");
         if let Some(summary) = entries.remove(key.as_ref()) {
             entries.insert(key.clone(), summary);

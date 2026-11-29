@@ -5947,7 +5947,7 @@ pub(super) fn drop_vacated_live_block(
         && shard
             .bucket_index
             .object_block_refs(kind, object_key)
-            .is_some_and(|refs| refs.as_slice().binary_search(&direct).is_ok());
+            .is_some_and(|refs| refs.contains(&direct));
     let targets: Vec<_> = if direct_is_filed {
         vec![direct]
     } else {
@@ -6584,7 +6584,7 @@ fn upsert_bucket_index_block_inner(
             shard
                 .bucket_index
                 .block_refs_for(entry.kind.as_str(), &entry.object_key, None)
-                .map(<[crate::engine::state::BlockLookupRef]>::to_vec)
+                .map(|refs| refs.iter().cloned().collect::<Vec<_>>())
         } else {
             None
         };
@@ -6621,7 +6621,11 @@ fn upsert_bucket_index_block_inner(
                 .bucket_index
                 .block_refs_for(entry.kind.as_str(), &entry.object_key, None)
                 .map(|refs| {
-                    affected_bucket_survivors::find(&block_refs, refs, |at| at.routing_bucket)
+                    affected_bucket_survivors::find_by(
+                        &block_refs,
+                        |at| at.routing_bucket,
+                        |bucket| refs.has_routing_bucket(bucket),
+                    )
                 })
                 .unwrap_or_default()
         } else {
@@ -9590,18 +9594,34 @@ fn read_block_for_view_rebuild(block_store: &BlockStore, address: &ElementEntry)
     }
 }
 
+pub(super) trait TimestampedSeriesTarget<K, S> {
+    fn series_for_key(&mut self, key: K) -> &mut S;
+}
+
+impl<K: std::hash::Hash + Eq, S: Default> TimestampedSeriesTarget<K, S> for HashMap<K, S> {
+    fn series_for_key(&mut self, key: K) -> &mut S {
+        self.entry(key).or_default()
+    }
+}
+
+impl<K: Ord, S: Default> TimestampedSeriesTarget<K, S> for BTreeMap<K, S> {
+    fn series_for_key(&mut self, key: K) -> &mut S {
+        self.entry(key).or_default()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn insert_timestamped_secondary_view<K, S>(
     block_store: &BlockStore,
     warm_shard: Option<ShardId>,
     warm_batch: &mut Vec<(CacheKey, Vec<u8>)>,
-    target: &mut HashMap<K, S>,
+    target: &mut impl TimestampedSeriesTarget<K, S>,
     object_key: String,
     address: ElementEntry,
     routing_bucket: Option<u32>,
 )
 where
-    K: std::hash::Hash + Eq + std::borrow::Borrow<str> + for<'a> From<&'a str>,
+    K: std::borrow::Borrow<str> + for<'a> From<&'a str>,
     S: super::timestamped_series::TimestampedSeriesWrite,
 {
     // THROUGH THE SEAM, AND A FAILURE IS COUNTED RATHER THAN DEFAULTED TO AN EMPTY SERIES.
@@ -9662,7 +9682,7 @@ where
         // a live key.
         return;
     }
-    let series = target.entry(K::from(object_key.as_str())).or_default();
+    let series = target.series_for_key(K::from(object_key.as_str()));
     for timestamp_ms in timestamps {
         // A timestamp can physically live in MORE THAN ONE block: overwriting a timestamped point
         // with a new value writes a NEW block (higher, monotonic page_id/generation) while the OLD

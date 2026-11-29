@@ -84,6 +84,75 @@ jobs:
       - name: cargo check (all targets)
         run: cargo check -p temporalstore-rust --all-targets
 
+      - name: Sparse journal and serving buffer checks
+        timeout-minutes: 60
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/serving-buffer-checks
+          passed_tests=0
+          group=0
+          for spec in \
+            lib:engine::state::block_refs::tests:::7 \
+            lib:engine::state::large_block_refs_tests:::2 \
+            lib:engine::storage_bucket_internals::rebuilt_ref_filing_tests:::3 \
+            lib:engine::feature_wal_pin_tests:::3 \
+            lib:engine::recorded_map::owners::tests:::9 \
+            lib:engine::recorded_map::container_owner_cache_tests:::7 \
+            lib:engine::recorded_map::ordinals::tests:::3 \
+            lib:engine::series_state_identity_tests:::3 \
+            lib:engine::index_delta_plan::tests:::3 \
+            lib:index_log::apply_mode::tests:::3 \
+            lib:engine::storage_bucket_internals::set_batch_work_tests:::11 \
+            lib:llm_context::embedding_index::retained_capacity_tests:::4 \
+            lib:llm_context::embedding_index::row_pages::tests:::3 \
+            lib:index_log::tests::malformed_keyed_mode_in_complete_frame_is_not_skipped_or_truncated:1 \
+            lib:index_log::tests::keyed_snapshot_with_no_items_survives_log_reopen:1 \
+            lib:index_log_wire::tests::legacy_protobuf_encoder_rejects_keyed_snapshots:1 \
+            bin:read_receipts::tests:::4 \
+            bin:growth::tests:::5 \
+            bin:memory_add_tests:::2 \
+            bin:crud::tests:::6
+          do
+            kind=${spec%%:*}
+            tail=${spec#*:}
+            expected=${tail##*:}
+            filter=${tail%:*}
+            target=(--lib)
+            if [ "$kind" = bin ]; then target=(--bin mem0_scale_harness); fi
+            group=$((group + 1))
+            listing="/tmp/serving-buffer-checks/list-$group.log"
+            cargo test --locked --release -p temporalstore-rust --features alloc-probe "${target[@]}" "$filter" \
+              -- --list --format terse 2>&1 | tee "$listing"
+            sed -n 's/: test$//p' "$listing" > "/tmp/serving-buffer-checks/names-$group"
+            [ "$(wc -l < "/tmp/serving-buffer-checks/names-$group")" = "$expected" ]
+            [ "$(sort -u "/tmp/serving-buffer-checks/names-$group" | wc -l)" = "$expected" ]
+            while IFS= read -r t; do
+              case "$t" in "$filter"*) ;; *) exit 1 ;; esac
+              log="/tmp/serving-buffer-checks/test-$passed_tests.log"
+              cargo test --locked --release -p temporalstore-rust --features alloc-probe "${target[@]}" "$t" \
+                -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+              [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+              [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+              [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+              [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+              [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+              [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+              passed_tests=$((passed_tests + 1))
+            done < "/tmp/serving-buffer-checks/names-$group"
+          done
+          [ "$passed_tests" = 81 ]
+
+      - name: Retain serving buffer execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: serving-buffer-checks
+          path: /tmp/serving-buffer-checks/
+
       - name: WAL tail sequence checks
         timeout-minutes: 30
         run: |

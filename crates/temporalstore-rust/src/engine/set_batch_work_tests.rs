@@ -138,6 +138,78 @@ fn deferred_dirty_propagation_marks_previously_clean_blocks_and_recovers() {
 }
 
 #[test]
+fn single_cold_append_marks_once_then_preserves_new_append_marks() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    write(&engine, append(0, 128));
+    engine.unload_shard(1);
+    engine.load_shard(1);
+    reset();
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: append(128, 1).pop().unwrap(),
+    });
+    assert!(response.status.ok);
+    assert_eq!(counts(), (0, 129));
+    assert_dirty(&engine, "order");
+    reset();
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: append(129, 1).pop().unwrap(),
+    });
+    assert!(response.status.ok);
+    assert_eq!(counts(), (0, 0));
+    assert_dirty(&engine, "order");
+}
+
+#[test]
+fn mixed_cold_and_hot_sets_keep_the_cold_walk_across_rejected_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    write(&engine, append(0, 16));
+    write(
+        &engine,
+        (0u64..16)
+            .map(|index| Command::SetAdd {
+                key: "cold".into(),
+                member: index.to_be_bytes().to_vec(),
+            })
+            .collect(),
+    );
+    engine.unload_shard(1);
+    engine.load_shard(1);
+    write(&engine, append(16, 1));
+    reset();
+    let response = engine.batch_execute(BatchExecuteRequest {
+        shard_id: 1,
+        commands: vec![
+            append(17, 1).pop().unwrap(),
+            Command::SetAdd {
+                key: "cold".into(),
+                member: 16u64.to_be_bytes().to_vec(),
+            },
+            Command::SetScan {
+                key: "cold".into(),
+                after: Vec::new(),
+                limit: 0,
+            },
+            Command::SetAdd {
+                key: "cold".into(),
+                member: 17u64.to_be_bytes().to_vec(),
+            },
+            append(18, 1).pop().unwrap(),
+        ],
+    });
+    assert_eq!(response.responses.len(), 5);
+    for (index, answer) in response.responses.iter().enumerate() {
+        assert_eq!(answer.status.ok, index != 2);
+    }
+    assert_eq!(counts(), (0, 18));
+    assert_dirty(&engine, "order");
+    assert_dirty(&engine, "cold");
+}
+
+#[test]
 fn set_rewrites_and_readds_keep_one_live_copy_after_recovery() {
     let dir = tempfile::tempdir().unwrap();
     {

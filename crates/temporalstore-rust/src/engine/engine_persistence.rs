@@ -783,15 +783,15 @@ impl TemporalEngine {
                     return;
                 }
                 let covered = delta_record_covered_keys(&record);
-                fold_delta_block_items(
+                fold_planned_index_delta(
                     &mut shard.bucket_index,
                     &covered,
                     &record.items,
-                    record.upsert,
+                    &record.upsert,
                 );
                 // An upsert can append feature points without a full key-state snapshot.
                 // Recover those points before applying this record's explicit drops and edits.
-                if record.upsert {
+                if record.upsert.legacy_upsert() != Some(false) {
                     for item in &record.items {
                         if item.kind != crate::index_log::IndexItemKind::Block
                             || item.deleted

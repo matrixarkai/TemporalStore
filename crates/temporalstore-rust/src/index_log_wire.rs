@@ -410,6 +410,8 @@ impl ProtoMetaItem {
 
 impl ProtoIndexLog {
     pub fn from_record<K: crate::engine::key_state_wire::KeyStateBlob>(record: &IndexDeltaRecord<K>) -> Result<Self, String> {
+        let upsert = record.upsert.legacy_upsert()
+            .ok_or("legacy protobuf index codec cannot encode keyed snapshots")?;
         let mut key_states = Vec::with_capacity(record.key_states.len());
         for state in &record.key_states {
             key_states.push(state.to_blob()?);
@@ -421,7 +423,7 @@ impl ProtoIndexLog {
             sequence: record.sequence,
             wal_sequence: record.applied_wal_sequence,
             shard_id: record.shard_id,
-            upsert: record.upsert,
+            upsert,
             shared_object_key: record.shared_object_key.clone(),
             key_states,
             relocated_from: record.relocated_from.iter().map(ProtoIndexItem::from_item).collect(),
@@ -450,7 +452,7 @@ impl ProtoIndexLog {
             meta: self.meta_item.map(ProtoMetaItem::into_meta).transpose()?,
             applied_wal_sequence: self.wal_sequence,
             key_states,
-            upsert: self.upsert,
+            upsert: self.upsert.into(),
             shared_object_key: self.shared_object_key,
             relocated_from,
             relocated_elements: self.relocated_elements,

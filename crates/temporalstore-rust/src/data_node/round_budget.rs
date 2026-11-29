@@ -186,6 +186,7 @@ pub(crate) fn options_for_slot(
     options.enable_wal_reclaim = false;
     options.enable_memory_reclaim = false;
     options.enable_evict = false;
+    options.index_resident_limit_bytes = 0;
     options.enable_block_gc = false;
     options.enable_index_gc = false;
     options.enable_block_compaction = false;
@@ -200,6 +201,7 @@ pub(crate) fn options_for_slot(
         HeavySlot::Memory => {
             options.enable_memory_reclaim = base.enable_memory_reclaim;
             options.enable_evict = base.enable_evict;
+            options.index_resident_limit_bytes = base.index_resident_limit_bytes;
             options.enable_metrics_reap = base.enable_metrics_reap;
         }
         HeavySlot::PageGc => options.enable_block_gc = base.enable_block_gc,

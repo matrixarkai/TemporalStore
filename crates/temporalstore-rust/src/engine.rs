@@ -26,6 +26,10 @@ mod execute_on_shard;
 #[path = "engine/engine_context.rs"]
 mod context;
 mod context_embedding_index;
+mod index_delta_plan;
+use index_delta_plan::{BatchIndexDeltaPlan, fold_planned_index_delta};
+#[cfg(test)]
+mod series_state_identity_tests;
 #[path = "engine/engine_lifecycle.rs"]
 mod lifecycle;
 mod object_manager;
@@ -1346,8 +1350,10 @@ impl TemporalEngine {
             (command, None)
         };
 
-        let hash_was_dirty = match &execution_command {
-            Command::HashMultiSet { key, .. } => shard.dirty_objects.contains(key),
+        let writer_was_dirty = match &execution_command {
+            Command::HashMultiSet { key, .. } | Command::SetAdd { key, .. } => {
+                shard.dirty_objects.contains(key)
+            }
             _ => false,
         };
         // Preserve the writer's proof so maintenance does not file its fields twice.
@@ -1461,7 +1467,9 @@ impl TemporalEngine {
                     // did, which is why a synchronous write leaves as much pending as an async one
                     // (measured: 64 of 64 either way). Writing through is still to be built; this
                     // removes the branch that suggested it already had been.
-                    if hash_index_filed.is_some() && hash_was_dirty {
+                    if (hash_index_filed.is_some() || matches!(&command, Command::SetAdd { .. }))
+                        && writer_was_dirty
+                    {
                         // Older blocks already carry the mark; the writer dirtied its
                         // new/replaced blocks. Keep the bucket generation without a walk.
                         let routing_bucket = block_routing_bucket(
@@ -4526,6 +4534,10 @@ impl FastPathRead<'_> {
 }
 
 #[cfg(test)]
+#[path = "engine/feature_wal_pin_tests.rs"]
+mod feature_wal_pin_tests;
+
+#[cfg(test)]
 thread_local! {
     static AFTER_FAST_READ_PLAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -6718,8 +6730,8 @@ impl KeyedState<std::collections::BTreeMap<u64, ElementEntry>>
 /// parameter, same `Self`, so a call site names which one it means -- and the migrated maps' folds
 /// do, with a turbofish.
 ///
-/// BUILT THROUGH THE WRITE TRAIT RATHER THAN A `From`, so the slot's array keeps the invariant its
-/// own door keeps: sorted by instant, because every reader binary-searches it.
+/// The stored B-tree converts to a sorted array, preserving the record and block identities
+/// already filed by the block fold. Series membership does not own that structural state.
 impl KeyedState<std::collections::BTreeMap<u64, ElementEntry>>
     for std::collections::BTreeMap<state::ModelKey, object_record::ObjectSlot>
 {
@@ -6728,17 +6740,25 @@ impl KeyedState<std::collections::BTreeMap<u64, ElementEntry>>
         // POINTS. Building a new slot and inserting it dropped the refs of every block the fold had
         // already filed under this key, leaving those blocks in the index with no identity beside
         // them; a captured series replaces the series and nothing else.
-        let kept_refs = self.get_mut(key).and_then(|old| old.take_refs());
         let mut slot = object_record::ObjectSlot::default();
         for (at, address) in value {
             timestamped_series::TimestampedSeriesWrite::set(&mut slot, at, address);
         }
-        slot.replace_refs(kept_refs);
+        if let Some(existing) = self.get_mut(key) {
+            *slot.record_mut() = existing.record();
+            slot.replace_refs(existing.take_refs());
+        }
         self.insert(key.into(), slot);
     }
 
     fn remove_entry(&mut self, key: &str) {
-        self.remove(key);
+        if self.get(key).is_some_and(|slot| slot.refs().is_some()) {
+            <Self as KeyedState<std::collections::BTreeMap<u64, ElementEntry>>>::insert_entry(
+                self, key, std::collections::BTreeMap::new(),
+            );
+        } else {
+            self.remove(key);
+        }
     }
 }
 
@@ -7266,6 +7286,9 @@ fn delta_record_covered_keys(record: &crate::index_log::IndexDeltaRecord) -> BTr
         .filter_map(|blob| blob.get("key").and_then(|value| value.as_str()))
         .map(str::to_string)
         .collect();
+    if let Some(replacements) = record.upsert.replacement_keys() {
+        keys.extend(replacements.iter().cloned());
+    }
     // Fall back to the items' own object keys if a record carried block items but no blobs.
     for item in &record.items {
         keys.insert(item.object_key.to_string());
