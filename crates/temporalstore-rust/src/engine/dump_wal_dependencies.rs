@@ -97,11 +97,11 @@ impl<'a> OutcomesByAddress<'a> {
     }
 
     /// Every List outcome naming `name` of `key`, with the address it resolves to.
-    fn list_named(
-        &self,
-        key: &str,
-        name: Option<&str>,
-    ) -> impl Iterator<Item = (&'a crate::wal::WalOutcomeItem, Option<LiveBlockKey>)> + '_ {
+    fn list_named<'lookup>(
+        &'lookup self,
+        key: &'lookup str,
+        name: Option<&'lookup str>,
+    ) -> impl Iterator<Item = (&'a crate::wal::WalOutcomeItem, Option<LiveBlockKey>)> + 'lookup {
         let items = self.items;
         self.list_by_name.get(&(key, name)).into_iter().flatten().map(move |index| {
             examined();
@@ -1173,14 +1173,14 @@ mod tests {
         // Two outcomes at the one address: ambiguous, refused.
         let mut doubled = old.outcomes.clone();
         doubled.push(event.clone());
-        let refused = rebind(doubled).unwrap_err();
+        let refused = rebind(doubled).err().expect("invalid WAL outcome must be refused");
         assert_eq!(refused.code, "slot_dump_invalid_wal_binding");
         // A second outcome at the address under ANOTHER name is just as ambiguous.
         let mut renamed = event.clone();
         renamed.element_name = Some(format!("{:032x}", 2));
         let mut doubled = old.outcomes.clone();
         doubled.push(renamed);
-        assert_eq!(rebind(doubled).unwrap_err().code, "slot_dump_invalid_wal_binding");
+        assert_eq!(rebind(doubled).err().expect("invalid WAL outcome must be refused").code, "slot_dump_invalid_wal_binding");
         // No outcome at the address: refused.
         let moved: Vec<_> = old.outcomes.iter().cloned().map(|mut item| {
             if item.kind == "context_event" {
@@ -1191,7 +1191,7 @@ mod tests {
             }
             item
         }).collect();
-        assert_eq!(rebind(moved).unwrap_err().code, "slot_dump_invalid_wal_binding");
+        assert_eq!(rebind(moved).err().expect("invalid WAL outcome must be refused").code, "slot_dump_invalid_wal_binding");
     }
 
     #[test]
