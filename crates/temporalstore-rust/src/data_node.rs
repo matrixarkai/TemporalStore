@@ -1283,9 +1283,25 @@ pub struct StorageManagerOptions {
     /// generation and the whole-dirty-set dump is what produced one.
     ///
     /// #1516 has since fixed the frozen reclaim frontier, which is the mechanism that made a
-    /// bounded dump fail to advance the floor. Whether the cap works now is a question for
-    /// measurement, not for the old comment, so this makes it reachable and defaults to today's
-    /// behaviour.
+    /// bounded dump fail to advance the floor, and a capped dump does now reclaim:
+    /// `a_capped_index_dump_still_reclaims` retains 2,854 of 32,000 records against 0 for the
+    /// unbounded arm, both far under the 16,000 that would mean reclaim had stopped.
+    ///
+    /// SO THE #1500 CONSTRAINT NO LONGER HOLDS, AND THE CAP IS STILL OFF, for a different
+    /// reason that was measured rather than assumed. Arming it at 200 and A/B-ing one binary
+    /// over two runs an arm, at 100,000 keys with every stage gate open:
+    ///
+    ///   cap=0    reclaim_page DID NOT RUN      whole round  8.6 s / 17.4 s
+    ///   cap=200  reclaim_page 45.6 s / 44.4 s  whole round 45.8 s / 44.6 s
+    ///
+    /// The cap's effect on the stages it bounds is inside the noise -- `reclaim_index` -9%
+    /// against a 27% spread between repeats of the same arm, `reclaim_wal` -35% against a 65%
+    /// spread. What it does reproducibly is make `reclaim_page` ELIGIBLE, and that stage costs
+    /// 45 seconds, so the round gets three to five times worse. Bounding this dump leaves state
+    /// behind that brings a far more expensive stage due: the work moves, it does not shrink.
+    ///
+    /// Do not arm this without first making `reclaim_page` cheap. It builds a SECOND whole
+    /// lifecycle plan for the round, with every budget at zero, which is where its time goes.
     #[serde(default)]
     pub index_gc_max_dump_buckets_per_round: usize,
     /// What a reader elsewhere has still to consume from this shard's two logs.
