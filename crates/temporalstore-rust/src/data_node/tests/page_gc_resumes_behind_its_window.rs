@@ -79,18 +79,19 @@ fn drive(options: &StorageManagerOptions) -> (Vec<Step>, BlockGcCursor) {
     let mut state = ShardRoundState::new(Instant::now() - Duration::from_secs(60), period);
     let mut steps = Vec::new();
     for _ in 0..500 {
-        let Some((slot, report)) =
-            runtime.run_storage_manager_tick(SHARD, options, &mut state, period)
-        else {
+        let ran = runtime.run_storage_manager_tick(SHARD, options, &mut state, period);
+        if ran.is_empty() {
             break;
-        };
-        if slot == HeavySlot::PageGc {
-            if let Some(gc) = report.gc_report.as_ref() {
-                steps.push(Step {
-                    examined: gc.block_gc_scan_examined_slabs,
-                    removed: gc.block_slabs_removed,
-                    complete: gc.block_gc_scan_complete,
-                });
+        }
+        for (slot, report) in ran {
+            if slot == HeavySlot::PageGc {
+                if let Some(gc) = report.gc_report.as_ref() {
+                    steps.push(Step {
+                        examined: gc.block_gc_scan_examined_slabs,
+                        removed: gc.block_slabs_removed,
+                        complete: gc.block_gc_scan_complete,
+                    });
+                }
             }
         }
     }
@@ -178,23 +179,26 @@ fn a_mostly_live_store_with_a_stale_slab_closes_the_gate_and_the_stage_skips_col
     let period = Duration::from_secs(1);
     let mut state = ShardRoundState::new(Instant::now() - Duration::from_secs(60), period);
     let mut ran = false;
-    for _ in 0..20 {
-        let Some((slot, report)) = runtime.run_storage_manager_tick(
+    'ticks: for _ in 0..20 {
+        let ticked = runtime.run_storage_manager_tick(
             SHARD,
             &StorageManagerOptions::default(),
             &mut state,
             period,
-        ) else {
+        );
+        if ticked.is_empty() {
             break;
-        };
-        if slot == HeavySlot::PageGc {
-            assert!(
-                report.gc_report.is_none(),
-                "a closed gate must skip block collection: {:?}",
-                report.gc_report
-            );
-            ran = true;
-            break;
+        }
+        for (slot, report) in ticked {
+            if slot == HeavySlot::PageGc {
+                assert!(
+                    report.gc_report.is_none(),
+                    "a closed gate must skip block collection: {:?}",
+                    report.gc_report
+                );
+                ran = true;
+                break 'ticks;
+            }
         }
     }
     assert!(ran, "the page-collection slot never ran");
