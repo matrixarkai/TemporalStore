@@ -42,6 +42,8 @@ mod qualified_reload_source_tests;
 thread_local! {
     pub(super) static BEFORE_DUMP_DIRTY_COMPLETION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    pub(super) static FAIL_DUMP_AFTER_METADATA_FOR_RETRY_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     static BEFORE_DUMP_CHECKPOINT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static FAIL_EMPTY_OWNER_AFTER_METADATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -317,7 +319,8 @@ impl TemporalEngine {
         shard_id: ShardId,
         selected_buckets: impl IntoIterator<Item = u32>,
     ) -> Result<BucketDumpManifest, Status> {
-        self.create_bucket_dump_manifest_with_completion(shard_id, selected_buckets, None)
+        let mut cleared = 0;
+        self.create_bucket_dump_manifest_with_completion(shard_id, selected_buckets, None, &mut cleared)
     }
 
     pub(super) fn create_bucket_dump_manifest_and_clear(
@@ -326,9 +329,21 @@ impl TemporalEngine {
         selected_buckets: impl IntoIterator<Item = u32>,
         mark_items_dumped: bool,
     ) -> Result<BucketDumpManifest, Status> {
-        self.create_bucket_dump_manifest_with_completion(
-            shard_id, selected_buckets, Some(mark_items_dumped),
-        )
+        self.create_bucket_dump_manifest_and_clear_progress(shard_id, selected_buckets, mark_items_dumped)
+            .map(|(manifest, _)| manifest)
+    }
+
+    pub(super) fn create_bucket_dump_manifest_and_clear_progress(
+        &self,
+        shard_id: ShardId,
+        selected_buckets: impl IntoIterator<Item = u32>,
+        mark_items_dumped: bool,
+    ) -> Result<(BucketDumpManifest, usize), Status> {
+        let mut cleared = 0;
+        let manifest = self.create_bucket_dump_manifest_with_completion(
+            shard_id, selected_buckets, Some(mark_items_dumped), &mut cleared,
+        )?;
+        Ok((manifest, cleared))
     }
 
     fn create_bucket_dump_manifest_with_completion(
@@ -336,6 +351,7 @@ impl TemporalEngine {
         shard_id: ShardId,
         selected_buckets: impl IntoIterator<Item = u32>,
         completion: Option<bool>,
+        cleared_bucket_count: &mut usize,
     ) -> Result<BucketDumpManifest, Status> {
         let selected_buckets = selected_buckets.into_iter().collect::<BTreeSet<_>>();
         let owner = self.shards.handle(shard_id)
@@ -658,6 +674,10 @@ impl TemporalEngine {
             }
             let metadata = self.persist_bucket_dump_manifest_metadata(&manifest, true)?;
             #[cfg(test)]
+            if FAIL_DUMP_AFTER_METADATA_FOR_RETRY_TEST.with(|fail| fail.replace(false)) {
+                return Err(std::io::Error::other("injected Dump completion failure after metadata"));
+            }
+            #[cfg(test)]
             if !empty_owners.ids.is_empty()
                 && FAIL_EMPTY_OWNER_AFTER_METADATA.with(|fail| fail.replace(false))
             {
@@ -729,7 +749,9 @@ impl TemporalEngine {
                 } else { None };
                 let retired = empty_owners.retire_matching(shard);
                 // A refused empty-owner proposal retains all its claims and deletion IDs.
-                self.clear_dumped_bucket_dirty_state_for_owner_except(shard, &manifest, &empty_owners.ids);
+                *cleared_bucket_count = self.clear_dumped_bucket_dirty_state_for_owner_progress(
+                    shard, &manifest, &empty_owners.ids,
+                );
                 if mark_items_dumped
                     && bulk_tail.unwrap_or_else(|| {
                         self.wal_store.stats_without_rescan(shard_id).last_sequence

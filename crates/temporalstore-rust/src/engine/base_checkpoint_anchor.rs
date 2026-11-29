@@ -17,9 +17,13 @@ thread_local! {
     static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn facts(path: &Path) -> Facts {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Facts::default();
+fn checked_facts(path: &Path) -> Result<Facts, ()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Facts::default());
+        }
+        Err(_) => return Err(()),
     };
     // Same-size writes can share every stat timestamp. Validate the actual bytes on each
     // lookup, and retain only scalar facts rather than a shard-sized decoded image.
@@ -33,13 +37,11 @@ fn facts(path: &Path) -> Facts {
         .find(|(p, hash, _)| p == path && *hash == digest)
         .map(|(_, _, facts)| *facts);
     if let Some(facts) = cached {
-        return facts;
+        return Ok(facts);
     }
     #[cfg(test)]
     DECODES.with(|count| count.set(count.get() + 1));
-    let Ok(image) = super::decode_index_bytes(&bytes) else {
-        return Facts::default();
-    };
+    let image = super::decode_index_bytes(&bytes).map_err(|_| ())?;
     let facts = Facts {
         anchor: image.applied_wal_sequence.unwrap_or(0),
         wal_floor: super::storage_lifecycle_methods::wal_floor_of_index_image(&image),
@@ -50,7 +52,17 @@ fn facts(path: &Path) -> Facts {
         entries.remove(0);
     }
     entries.push((path.to_path_buf(), digest, facts));
-    facts
+    Ok(facts)
+}
+
+fn facts(path: &Path) -> Facts {
+    checked_facts(path).unwrap_or_default()
+}
+
+/// Reclaim must distinguish an absent base from a base it cannot validate.
+pub(super) fn checked_recovery_bounds(path: &Path) -> Result<(u64, Option<u64>), ()> {
+    let facts = checked_facts(path)?;
+    Ok((facts.anchor, facts.wal_floor))
 }
 
 /// Replay anchor and resident-block floor observed from the same image bytes.
@@ -105,6 +117,46 @@ mod tests {
         assert_eq!(read(&path), 0);
         std::fs::write(&path, image(21)).unwrap();
         assert_eq!(read(&path), 21);
+    }
+
+    #[test]
+    fn checked_recovery_refuses_corrupt_and_unreadable_bases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base");
+        assert_eq!(checked_recovery_bounds(&path), Ok((0, None)));
+        std::fs::write(&path, image(73)).unwrap();
+        assert_eq!(checked_recovery_bounds(&path), Ok((73, None)));
+        std::fs::write(&path, b"not an index").unwrap();
+        assert_eq!(checked_recovery_bounds(&path), Err(()));
+        assert_eq!(read(&path), 0);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(checked_recovery_bounds(&path), Err(()));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, image(21)).unwrap();
+        assert_eq!(checked_recovery_bounds(&path), Ok((21, None)));
+    }
+
+    #[test]
+    fn unreadable_base_refuses_retention_refresh_without_clearing_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = super::super::TemporalEngine::with_local_dirs(
+            1 << 20,
+            dir.path().join("cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        let path = engine.index_path(1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        engine.write_ahead_log_store().set_block_retention_floor(1, 7);
+        std::fs::write(&path, b"not an index").unwrap();
+        assert_eq!(engine.refresh_wal_retention_floor(1), Err(()));
+        assert_eq!(engine.write_ahead_log_store().block_retention_floor(1), Some(7));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(engine.refresh_wal_retention_floor(1), Err(()));
+        assert_eq!(engine.write_ahead_log_store().block_retention_floor(1), Some(7));
     }
 
     #[test]

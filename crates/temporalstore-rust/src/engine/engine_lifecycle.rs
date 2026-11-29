@@ -15,6 +15,16 @@ pub(super) struct ResidentStringCapture {
     pub(super) end: u32,
 }
 
+#[cfg(test)]
+thread_local! {
+    static RESIDENT_CAPTURE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_resident_capture_rows() -> usize {
+    RESIDENT_CAPTURE_ROWS.with(|rows| rows.replace(0))
+}
+
 // A pre-existing unknown debt cannot be narrowed to the record being replayed.
 fn replay_unknown_owner_claims<'a>(
     shard: &ShardState,
@@ -2932,33 +2942,55 @@ impl TemporalEngine {
         if self.wal_resident_block_count(shard_id) == 0 {
             return 0;
         }
-        let Some(handle) = self.shards.handle(shard_id) else {
+        let Some(capture) = self.capture_resident_string_blocks_in_buckets(shard_id, buckets) else {
             return 0;
         };
-        let wanted: std::collections::HashSet<u64> = handle
-            .with_read(|state| {
-                let shard = state?;
-                let (start, end) = shard.routing_range();
-                Some(
-                    shard
-                        .strings()
-                        .iter()
-                        .filter(|(_, slot)| {
-                            crate::wal_record::is_wal_resident(slot.address().block_slab_id())
-                        })
-                        .filter(|(key, _)| {
-                            buckets.is_empty()
-                                || buckets.contains(&super::hashing::block_routing_bucket(key, start, end))
-                        })
-                        .map(|(key, _)| super::stable_block_object_id(shard_id, "string", key))
-                        .collect(),
-                )
-            })
-            .unwrap_or_default();
-        if wanted.is_empty() {
-            return 0;
-        }
-        self.materialize_resident_blocks_where(shard_id, |object_id| wanted.contains(&object_id))
+        self.materialize_captured_resident_strings(shard_id, capture, |_| {})
+    }
+
+    pub(super) fn capture_resident_string_blocks_in_buckets(
+        &self,
+        shard_id: ShardId,
+        buckets: &std::collections::BTreeSet<u32>,
+    ) -> Option<ResidentStringCapture> {
+        let handle = self.shards.handle(shard_id)?;
+        let (resident, start, end) = handle.with_read(|state| {
+            let shard = state?;
+            let (start, end) = shard.routing_range();
+            let strings = shard.strings();
+            let capture = |(key, slot): (&crate::engine::state::ModelKey,
+                                         &crate::engine::object_record::ObjectSlot)| {
+                let address = slot.address();
+                crate::wal_record::is_wal_resident(address.block_slab_id())
+                    .then(|| (std::sync::Arc::clone(key), address))
+            };
+            let selected = if buckets.is_empty() {
+                None
+            } else {
+                strings.verified_routed_strings((start, end), buckets)
+            };
+            let resident: Vec<_> = match selected {
+                Some(rows) => rows.inspect(|_| {
+                    #[cfg(test)]
+                    RESIDENT_CAPTURE_ROWS.with(|rows| rows.set(rows.get() + 1));
+                }).filter_map(capture).collect(),
+                None => strings.iter()
+                    .inspect(|_| {
+                        #[cfg(test)]
+                        RESIDENT_CAPTURE_ROWS.with(|rows| rows.set(rows.get() + 1));
+                    })
+                    .filter(|(key, _)| buckets.is_empty()
+                        || buckets.contains(&super::hashing::block_routing_bucket(key, start, end)))
+                    .filter_map(capture).collect(),
+            };
+            Some((resident, start, end))
+        })?;
+        // Keep stable-ID hashing and block I/O out of the owner read hold.
+        let addresses = resident.into_iter().map(|(key, address)| {
+            let object_id = super::stable_block_object_id(shard_id, "string", &key);
+            (key, address, object_id)
+        }).collect();
+        Some(ResidentStringCapture { handle, addresses, start, end })
     }
 
     pub fn materialize_synthetic_blocks(&self, shard_id: ShardId) -> usize {
@@ -2985,6 +3017,8 @@ impl TemporalEngine {
             let (start, end) = shard.routing_range();
             let mut resident = Vec::new();
             for (key, slot) in shard.strings() {
+                #[cfg(test)]
+                RESIDENT_CAPTURE_ROWS.with(|rows| rows.set(rows.get() + 1));
                 let address = slot.address();
                 if crate::wal_record::is_wal_resident(address.block_slab_id()) {
                     resident.push((std::sync::Arc::clone(key), address));
@@ -3007,16 +3041,25 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         wanted: impl Fn(u64) -> bool,
-        mut before_publish: impl FnMut(&str),
+        before_publish: impl FnMut(&str),
     ) -> usize {
         // The range is read under the same guard as the addresses, so a block is read and
         // rewritten under the bucket the shard is actually loaded on.
-        let Some(ResidentStringCapture {
-            handle, addresses, start: start_routing_bucket, end: end_routing_bucket,
-        }) = self.capture_resident_string_blocks(shard_id, wanted)
-        else {
+        let Some(capture) = self.capture_resident_string_blocks(shard_id, wanted) else {
             return 0;
         };
+        self.materialize_captured_resident_strings(shard_id, capture, before_publish)
+    }
+
+    fn materialize_captured_resident_strings(
+        &self,
+        shard_id: ShardId,
+        capture: ResidentStringCapture,
+        mut before_publish: impl FnMut(&str),
+    ) -> usize {
+        let ResidentStringCapture {
+            handle, addresses, start: start_routing_bucket, end: end_routing_bucket,
+        } = capture;
         let mut moved = 0usize;
         for (key, address, object_id) in addresses {
             let routing_bucket = super::hashing::block_routing_bucket(

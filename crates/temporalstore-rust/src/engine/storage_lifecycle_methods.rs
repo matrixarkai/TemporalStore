@@ -5,6 +5,262 @@
 use super::*;
 
 #[cfg(test)]
+mod eviction_completion_retry_tests {
+    use super::*;
+    use crate::types::{Command, CommandResponse, ExecuteRequest};
+    use std::sync::Arc;
+
+    fn seed(path: &std::path::Path) -> Arc<TemporalEngine> {
+        let engine = Arc::new(TemporalEngine::with_local_dirs(
+            1 << 20, path.join("cache"), path.join("blocks"), path.join("indexes"),
+        ));
+        engine.load_shard(1);
+        put(&engine, b"initial value");
+        engine
+    }
+
+    fn put(engine: &TemporalEngine, value: &[u8]) {
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashSet { key: "victim".into(), field: "field".into(), value: value.to_vec() },
+        }).status.ok);
+    }
+
+    fn check(engine: &TemporalEngine, expected: &[u8]) {
+        engine.cache().invalidate_shard(1).unwrap();
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashGet { key: "victim".into(), field: "field".into() },
+        });
+        assert!(response.status.ok);
+        assert!(matches!(response.response, CommandResponse::Bytes { value: Some(bytes) } if bytes == expected));
+    }
+
+    #[test]
+    fn no_dump_preserves_first_refusal_without_a_retry_lock() {
+        let _physical = crate::engine::value_once_in_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = seed(dir.path());
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
+        let report = engine.apply_storage_eviction(1, 0, 1, false, false);
+        assert!(!report.selected_victims.is_empty());
+        assert_eq!(report.bucket_index_buckets_released, 0);
+        assert!(report.bucket_index_release_refused > 0);
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 0));
+        check(&engine, b"initial value");
+    }
+
+    #[test]
+    fn actual_dump_clear_retries_and_reopens_exact_values() {
+        let _physical = crate::engine::value_once_in_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = seed(dir.path());
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
+        let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+        assert!(!report.dump_manifest_ids.is_empty());
+        assert!(report.bucket_index_buckets_released > 0);
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 1));
+        check(&engine, b"initial value");
+        drop(engine);
+        let reopened = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        check(&reopened, b"initial value");
+    }
+
+    #[test]
+    fn redirty_before_completion_keeps_the_refusal_without_retry() {
+        let _physical = crate::engine::value_once_in_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = seed(dir.path());
+        let source = Arc::clone(&engine);
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&entered);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::engine::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION
+                    .with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        crate::engine::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                put(&source, b"newer value");
+                observed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }));
+        });
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
+        let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+        assert!(entered.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!report.dump_manifest_ids.is_empty());
+        assert_eq!(report.bucket_index_buckets_released, 0);
+        assert!(report.bucket_index_release_refused > 0);
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 0));
+        check(&engine, b"newer value");
+    }
+
+    #[test]
+    fn failed_publication_preserves_refusal_until_a_successful_retry() {
+        let _physical = crate::engine::value_once_in_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = seed(dir.path());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::engine::bucket_dump_manifest_methods::FAIL_DUMP_AFTER_METADATA_FOR_RETRY_TEST
+                    .with(|fail| fail.set(false));
+            }
+        }
+        let _reset = Reset;
+        crate::engine::bucket_dump_manifest_methods::FAIL_DUMP_AFTER_METADATA_FOR_RETRY_TEST
+            .with(|fail| fail.set(true));
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
+        let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+        crate::engine::bucket_dump_manifest_methods::FAIL_DUMP_AFTER_METADATA_FOR_RETRY_TEST
+            .with(|fail| assert!(!fail.get(), "actual post-metadata boundary must be reached"));
+        assert!(!list_bucket_dump_manifests_shared_at(&engine.index_dir, 1).unwrap().is_empty());
+        assert!(report.dump_manifest_ids.is_empty());
+        assert_eq!(report.bucket_index_buckets_released, 0);
+        assert!(report.bucket_index_release_refused > 0);
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 0));
+        check(&engine, b"initial value");
+
+        let retry = engine.apply_storage_eviction(1, 0, 1, true, false);
+        assert!(!retry.dump_manifest_ids.is_empty());
+        assert!(retry.bucket_index_buckets_released > 0);
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 1));
+        check(&engine, b"initial value");
+        drop(engine);
+        let reopened = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        check(&reopened, b"initial value");
+    }
+
+    #[test]
+    fn inline_identity_refusal_still_runs_the_productive_noninline_fallback() {
+        let _physical = crate::engine::value_once_in_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: "inline-victim".into(), value: b"actual String bytes".to_vec() },
+        }).status.ok);
+        engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), false).unwrap();
+        let bucket_id = engine.routing_bucket_for_key(1, "inline-victim");
+        // Duplicate live metadata for one real physical address. No fabricated
+        // payload or durable checkpoint is used to produce the inline refusal.
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            let mut bucket = shard.bucket_index.bucket_map.get_mut(&bucket_id).unwrap();
+            assert!(!bucket.dirty());
+            let (existing, block) = bucket.block_index.iter().next()
+                .map(|(handle, block)| (*handle, block.clone())).unwrap();
+            let extra = existing.wrapping_add(1);
+            assert!(bucket.block_index.get(&extra).is_none());
+            bucket.block_index.insert_released_with_handle(extra, block);
+            assert_eq!(bucket.block_index.len(), 2);
+            drop(bucket);
+            shard.bucket_index.object_block_lookup.file(
+                &Arc::from("string"), &Arc::from("inline-victim"),
+                crate::engine::state::BlockLookupRef { routing_bucket: bucket_id, block_ref_key: extra },
+            );
+        });
+        let mut probe = engine.shards.with_state(1, |state| state.unwrap().clone());
+        let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(1);
+        let first = storage_bucket_internals::detach_bucket_blocks(
+            &mut probe, &[bucket_id], true, &mut retired,
+        );
+        assert_eq!(first.refusals.model_map_disagreement, 1, "{first:?}");
+        assert!(first.released_buckets.is_empty());
+        drop(retired);
+        drop(probe);
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
+        let report = engine.apply_storage_eviction(1, 0, 1, false, false);
+        assert!(report.dump_manifest_ids.is_empty());
+        assert_eq!(report.bucket_index_buckets_released, 1);
+        assert_eq!(report.bucket_index_blocks_released, 2);
+        assert_eq!(report.bucket_index_release_refused, 0);
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 1));
+        let read = |source: &TemporalEngine| {
+            source.cache().invalidate_shard(1).unwrap();
+            let response = source.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: "inline-victim".into() },
+            });
+            assert!(response.status.ok);
+            assert!(matches!(response.response, CommandResponse::Bytes { value: Some(bytes) }
+                if bytes == b"actual String bytes"));
+        };
+        read(&engine);
+        drop(engine);
+        let reopened = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        read(&reopened);
+    }
+
+    #[test]
+    fn replaced_owner_does_not_receive_the_captured_completion_credit() {
+        let _physical = crate::engine::value_once_in_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = seed(dir.path());
+        let previous = engine.shards.handle(1).unwrap();
+        let source = Arc::clone(&engine);
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&entered);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::engine::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION
+                    .with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        crate::engine::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                assert!(source.unload_shard_with(crate::control::UnloadShardRequest { shard_id: 1 }).status.ok);
+                assert!(source.load_shard_with(crate::control::LoadShardRequest {
+                    shard_id: 1, table_name: String::new(), shard_uri: String::new(),
+                    start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+                    readonly: false, load_version: 2, local_node_id: None,
+                }).status.ok);
+                put(&source, b"replacement owner value");
+                observed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }));
+        });
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
+        let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+        assert!(entered.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(previous.with_read(|state| state.is_none()));
+        assert!(!report.dump_manifest_ids.is_empty());
+        assert_eq!(report.bucket_index_buckets_released, 0);
+        assert!(report.bucket_index_release_refused > 0);
+        EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 0));
+        let bucket_id = engine.routing_bucket_for_key(1, "victim");
+        engine.shards.with_state(1, |state| {
+            let bucket = state.unwrap().bucket_index.bucket_map.get(&bucket_id).unwrap();
+            assert!(bucket.dirty());
+            assert!(bucket.in_memory());
+        });
+        check(&engine, b"replacement owner value");
+        drop(previous);
+        drop(engine);
+        let reopened = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        check(&reopened, b"replacement owner value");
+    }
+}
+
+#[cfg(test)]
 thread_local! {
     pub(super) static EVICTION_RELEASE_RETRY_LOCKS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
@@ -1145,6 +1401,17 @@ impl TemporalEngine {
         manifest: &BucketDumpManifest,
         preserved_empty_owners: &BTreeSet<u32>,
     ) {
+        let _ = self.clear_dumped_bucket_dirty_state_for_owner_progress(
+            shard, manifest, preserved_empty_owners,
+        );
+    }
+
+    pub(super) fn clear_dumped_bucket_dirty_state_for_owner_progress(
+        &self,
+        shard: &mut ShardState,
+        manifest: &BucketDumpManifest,
+        preserved_empty_owners: &BTreeSet<u32>,
+    ) -> usize {
             let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
             // Per-bucket derived generation the manifest captured (base + dirty count) --
             // exactly what the reclaim fingerprint compares.
@@ -1246,6 +1513,7 @@ impl TemporalEngine {
                 let dropped = shard.dirty_objects.drain_buckets(&cleared_buckets);
                 DIRTY_DRAIN_VISITS.fetch_add(dropped as u64, std::sync::atomic::Ordering::Relaxed);
             }
+            cleared_buckets.len()
     }
 
     pub fn apply_storage_lifecycle(
@@ -2196,7 +2464,8 @@ impl TemporalEngine {
                 floor = Some(floor.map_or(sequence, |old: u64| old.min(sequence)));
             }
         }
-        let base = base_checkpoint_anchor::wal_floor(&self.index_path(shard_id));
+        let (_, base) =
+            base_checkpoint_anchor::checked_recovery_bounds(&self.index_path(shard_id))?;
         if let Some(sequence) = base {
             floor = Some(floor.map_or(sequence, |old: u64| old.min(sequence)));
         }
@@ -2266,11 +2535,20 @@ impl TemporalEngine {
         // only: a placement superseded after the image was written was held by neither, the record
         // was freed, and the next load refused with `wal_resident_block_missing`.
         //
-        // The same reading a load makes -- the file as it is, no delta folded -- and the same answer
-        // a manifest gives. An image that is absent names nothing; one that will not decode is not
-        // what a load would use either (it falls back to the log), so neither narrows the floor.
-        let (base_anchor, base_floor) =
-            base_checkpoint_anchor::recovery_bounds(&self.index_path(plan.shard_id));
+        // An absent image names nothing. An unreadable image cannot authorize
+        // deleting the log that recovery may need instead.
+        let (base_anchor, base_floor) = match
+            base_checkpoint_anchor::checked_recovery_bounds(&self.index_path(plan.shard_id))
+        {
+            Ok(bounds) => bounds,
+            Err(()) => {
+                plan.safe_to_reclaim = false;
+                plan.blocker_reasons.push("served_index_unreadable".into());
+                return StorageWalReclaimReport {
+                    plan, applied: false, ..StorageWalReclaimReport::default()
+                };
+            }
+        };
         // The listing above has validated every installable image. Use the same
         // highest WAL sequence as recovery, even when the base was replaced
         // after the plan was captured.
@@ -3153,13 +3431,14 @@ impl TemporalEngine {
                     let retained = storage_bucket_internals::detach_bucket_blocks(
                         shard, &candidates, true, &mut retired,
                     );
-                    release.released_buckets = retained.released_buckets;
-                    release.released_blocks = retained.released_blocks;
+                    release = retained;
                 }
             });
             drop(retired);
         }
         let retained_inline = release.released_buckets.iter().copied().collect::<BTreeSet<_>>();
+        let requires_inline_fallback = release.refusals.model_map_disagreement > 0;
+        let mut cleared_bucket_count = 0;
         let mut dump_manifest_ids = Vec::new();
         if dump_before_evict {
             let dirty_buckets = victims
@@ -3168,7 +3447,8 @@ impl TemporalEngine {
                 .map(|victim| victim.routing_bucket)
                 .collect::<Vec<_>>();
             if !dirty_buckets.is_empty() {
-                if let Ok(manifest) = self.create_bucket_dump_manifest_and_clear(shard_id, dirty_buckets, false) {
+                if let Ok((manifest, cleared)) = self.create_bucket_dump_manifest_and_clear_progress(shard_id, dirty_buckets, false) {
+                    cleared_bucket_count = cleared;
                     dump_manifest_ids.push(manifest.manifest_id.clone());
                 }
             }
@@ -3185,7 +3465,11 @@ impl TemporalEngine {
         // Release derived index state, not cached page values. The cache owns its own capacity
         // policy; retaining a page does not prevent the bucket from becoming cold. Destructive
         // deletion instead invalidates cached pages above and removes the records below.
-        if !delete_drop && retained_inline.len() < victims.len() {
+        // Other concurrent progress can be observed next round. Only retry this
+        // round after our completion or for the non-inline model-map fallback.
+        if !delete_drop && retained_inline.len() < victims.len()
+            && (cleared_bucket_count > 0 || requires_inline_fallback)
+        {
             let candidates = victims
                 .iter()
                 .map(|victim| victim.routing_bucket)

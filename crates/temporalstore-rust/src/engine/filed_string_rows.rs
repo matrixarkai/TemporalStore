@@ -144,6 +144,8 @@ impl FiledStringRows {
 
     pub(super) fn is_empty(&self) -> bool { self.len == 0 }
 
+    pub(super) fn has_filing_exceptions(&self) -> bool { !self.exceptions.is_empty() }
+
     pub(super) fn reroute_all(&mut self, mut route: impl FnMut(&str) -> u32) {
         let Self { owners, exceptions, .. } = self;
         for (&filed, owner) in owners.iter() {

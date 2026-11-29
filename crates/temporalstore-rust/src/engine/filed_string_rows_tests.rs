@@ -5,6 +5,111 @@ use super::*;
 use std::sync::Arc;
 use crate::engine::state::BlockLookupRef;
 
+#[test]
+fn routing_selection_requires_verified_rows_bounds_and_no_filing_exception() {
+    use crate::engine::object_rows::ObjectRows;
+    let bounds = (0, u32::MAX);
+    let name = key("routing-proof");
+    let routed = crate::engine::hashing::block_routing_bucket(&name, bounds.0, bounds.1);
+    let buckets = std::collections::BTreeSet::from([routed]);
+    let mut rows = ObjectRows::string(bounds);
+    rows.insert(name.clone(), slot());
+    assert!(rows.verified_routed_strings(bounds, &buckets).is_none());
+    assert!(rows.file_string(&name, routed));
+    assert_eq!(rows.verified_routed_strings(bounds, &buckets).unwrap().count(), 1);
+    assert!(rows.verified_routed_strings((1, u32::MAX), &buckets).is_none());
+    let other_owner = routed.wrapping_add(1);
+    assert!(rows.file_string(&name, other_owner));
+    assert!(rows.get(&name).is_some(), "a filing exception is still a live row");
+    assert!(rows.verified_routed_strings(bounds, &buckets).is_none());
+    assert_eq!(rows.selected_strings(other_owner).unwrap().count(), 1);
+    assert!(rows.file_string(&name, routed));
+    assert_eq!(rows.verified_routed_strings(bounds, &buckets).unwrap().count(), 1);
+    rows.unverify_string(&name);
+    assert!(rows.verified_routed_strings(bounds, &buckets).is_none());
+    assert!(ObjectRows::default().verified_routed_strings(bounds, &buckets).is_none());
+}
+
+#[test]
+fn verified_routing_selection_matches_full_filter_and_keeps_other_owners() {
+    use crate::engine::object_rows::ObjectRows;
+    let bounds = (0, u32::MAX);
+    let mut rows = ObjectRows::string(bounds);
+    let mut buckets = std::collections::BTreeSet::new();
+    for n in 0..400 {
+        let name = key(&format!("routed-{n:04}"));
+        let routed = crate::engine::hashing::block_routing_bucket(&name, bounds.0, bounds.1);
+        rows.insert(name.clone(), slot());
+        assert!(rows.file_string(&name, routed));
+        if n < 4 { buckets.insert(routed); }
+    }
+    let before = rows.len();
+    let expected: std::collections::BTreeSet<_> = rows.iter()
+        .filter(|(name, _)| buckets.contains(&crate::engine::hashing::block_routing_bucket(
+            name, bounds.0, bounds.1)))
+        .map(|(name, _)| name.clone()).collect();
+    let selected: std::collections::BTreeSet<_> = rows
+        .verified_routed_strings(bounds, &buckets).unwrap()
+        .map(|(name, _)| name.clone()).collect();
+    assert!(!expected.is_empty() && expected.len() < before);
+    assert_eq!(selected, expected);
+    assert_eq!(rows.len(), before);
+    assert!(rows.iter().all(|(name, _)| rows.get(name).is_some()));
+}
+
+#[test]
+fn selected_string_materialization_does_not_recapture_the_whole_shard() {
+    use crate::control::{Config, SetConfigRequest};
+    use crate::engine::TemporalEngine;
+    use crate::types::{Command, CommandResponse, ExecuteRequest};
+    let root = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(16 << 20,
+        root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"));
+    engine.load_shard(1);
+    assert!(engine.set_config(SetConfigRequest {
+        shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+    }).ok);
+    let mut buckets = std::collections::BTreeSet::new();
+    for n in 0..400 {
+        let name = format!("capture-{n:04}");
+        if n < 4 {
+            buckets.insert(crate::engine::hashing::block_routing_bucket(&name, 0, u32::MAX));
+        }
+        assert!(engine.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringSet { key: name, value: vec![7; 64] },
+        }).status.ok);
+    }
+    let all = engine.capture_resident_string_blocks(1, |_| true).unwrap();
+    assert_eq!(all.addresses.len(), 400, "the cohort must actually be log-resident");
+    let expected: std::collections::BTreeSet<_> = all.addresses.iter()
+        .filter(|(name, _, _)| buckets.contains(&crate::engine::hashing::block_routing_bucket(
+            name, all.start, all.end)))
+        .map(|(name, _, _)| name.clone()).collect();
+    assert!(!expected.is_empty() && expected.len() < all.addresses.len());
+    assert!(engine.shards.with_state(1, |state| {
+        state.unwrap().strings().verified_routed_strings((all.start, all.end), &buckets).is_some()
+    }), "the real caller must qualify for the selected-owner path");
+    crate::engine::lifecycle::take_resident_capture_rows();
+    let moved = engine.materialize_resident_blocks_in_buckets(1, &buckets);
+    let visited = crate::engine::lifecycle::take_resident_capture_rows();
+    assert_eq!(moved, expected.len(), "the selected capture must do productive block moves");
+    assert_eq!(visited, expected.len(), "a second full String capture must not run");
+    let remaining = engine.capture_resident_string_blocks(1, |_| true).unwrap();
+    let expected_remaining: std::collections::BTreeSet<_> = all.addresses.iter()
+        .filter(|(name, _, _)| !expected.contains(name))
+        .map(|(name, _, _)| name.clone()).collect();
+    let actual_remaining: std::collections::BTreeSet<_> = remaining.addresses.iter()
+        .map(|(name, _, _)| name.clone()).collect();
+    assert_eq!(actual_remaining, expected_remaining);
+    for n in 0..400 {
+        let read = engine.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: format!("capture-{n:04}") },
+        });
+        assert!(read.status.ok);
+        assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
+    }
+}
+
 fn key(value: &str) -> ModelKey { Arc::from(value) }
 
 fn slot() -> ObjectSlot { ObjectSlot::default() }

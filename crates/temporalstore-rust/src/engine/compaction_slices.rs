@@ -320,11 +320,11 @@ fn install_copied_moves(
 ) {
     let unreadable = std::mem::take(&mut stats.unreadable_addresses);
     let moved = std::mem::take(&mut stats.moved);
-    let index: HashMap<(String, String, Option<String>), usize> = moved
+    let index: HashMap<(&str, &str, Option<&str>), usize> = moved
         .iter()
         .enumerate()
         .map(|(at, block)| {
-            ((block.model_id.clone(), block.object_key.clone(), block.element_name.clone()), at)
+            ((block.model_id.as_str(), block.object_key.as_str(), block.element_name.as_deref()), at)
         })
         .collect();
     // CHECK: is each copied block still where it was copied from?
@@ -332,7 +332,7 @@ fn install_copied_moves(
     let mut current: HashSet<crate::block_store::ElementEntry> = HashSet::new();
     visit_slice_elements(shard, keys, &mut |model, key, element, address| {
         current.insert(address.clone());
-        if let Some(&at) = index.get(&(model.to_string(), key.to_string(), element)) {
+        if let Some(&at) = index.get(&(model, key, element.as_deref())) {
             still_old[at] = *address == moved[at].old;
         }
     });
@@ -365,13 +365,14 @@ fn install_copied_moves(
     // INSTALL, in the same hold as the check, so nothing can change in between.
     let mut applied = vec![false; moved.len()];
     visit_slice_elements(shard, keys, &mut |model, key, element, address| {
-        if let Some(&at) = index.get(&(model.to_string(), key.to_string(), element)) {
+        if let Some(&at) = index.get(&(model, key, element.as_deref())) {
             if install(at) {
                 *address = moved[at].new.clone();
                 applied[at] = true;
             }
         }
     });
+    drop(index);
     let object_was_intact = |block: &super::compaction::MovedBlock| {
         intact
             .get(&(block.model_id.clone(), block.object_key.clone()))
@@ -974,7 +975,7 @@ impl TemporalEngine {
         end_routing_bucket: u32,
         drain_block_slab_ids: &BTreeSet<u64>,
     ) -> Result<Option<SlicedPass>, Status> {
-        let bytes_written_before_relocation = self.block_store.stats().bytes_written;
+        let bytes_written_before_relocation = self.block_store.compaction_write_baseline();
         let by_bucket = shard.bucket_index.block_slab_live.is_ready()
             && shard.bucket_index.released_buckets.is_empty()
             && !shard.bucket_index.bucket_map.is_empty();

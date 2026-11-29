@@ -566,6 +566,64 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/storage-tick-isolation.log
           grep -q 'test result: ok\. 6 passed; 0 failed;' /tmp/storage-tick-isolation.log
 
+      - name: Owner-scoped maintenance controls
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p "$RUNNER_TEMP/maintenance-owner-controls"
+          tests=(
+            "engine::filed_string_rows::tests::routing_selection_requires_verified_rows_bounds_and_no_filing_exception"
+            "engine::filed_string_rows::tests::verified_routing_selection_matches_full_filter_and_keeps_other_owners"
+            "engine::filed_string_rows::tests::selected_string_materialization_does_not_recapture_the_whole_shard"
+            "engine::tests::a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key::a_reopen_finds_every_key_written_through_the_single_command_async_path"
+            "engine::tests::a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key::a_reopen_finds_every_key_written_through_the_batch_path"
+            "engine::tests::a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key::a_reopen_finds_every_live_key_after_async_deadline_keys_expire_between_cycles"
+            "engine::tests::a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key::a_reopen_finds_every_live_key_after_async_expire_commands_on_clean_keys"
+            "engine::tests::a_move_after_capture_keeps_the_buckets_log_claim::a_move_after_the_capture_leaves_the_claim_in_place"
+            "engine::tests::a_move_after_capture_keeps_the_buckets_log_claim::without_a_move_the_clear_does_zero_the_claim"
+            "data_node::tests::a_sync_value_once_survives_the_loop::a_single_copy_sync_write_stays_readable_across_loop_rounds_and_a_restart"
+            "data_node::tests::the_oldest_log_segment_goes_once_a_dump_covers_it::a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it"
+            "index_log::stream_registry_tests::cold_stream_construction_allows_warm_and_cold_peer_appends"
+            "index_log::stream_registry_tests::a_losing_candidate_drops_off_registry_and_keeps_the_published_writer"
+            "index_log::stream_registry_tests::a_panicking_constructor_does_not_poison_the_registry"
+            "index_log::stream_registry_tests::a_warm_stream_lookup_does_not_construct_a_candidate"
+            "engine::base_checkpoint_anchor::tests::checked_recovery_refuses_corrupt_and_unreadable_bases"
+            "engine::base_checkpoint_anchor::tests::unreadable_base_refuses_retention_refresh_without_clearing_floor"
+            "data_node::task_execution::reclaim_frontier_tests::operator_reclaim_without_a_durable_frontier_keeps_both_logs"
+            "block_store::compaction_baseline_tests::compaction_baseline_matches_write_accounting_without_the_catalog"
+            "engine::storage_lifecycle_methods::eviction_completion_retry_tests::no_dump_preserves_first_refusal_without_a_retry_lock"
+            "engine::storage_lifecycle_methods::eviction_completion_retry_tests::actual_dump_clear_retries_and_reopens_exact_values"
+            "engine::storage_lifecycle_methods::eviction_completion_retry_tests::redirty_before_completion_keeps_the_refusal_without_retry"
+            "engine::storage_lifecycle_methods::eviction_completion_retry_tests::failed_publication_preserves_refusal_until_a_successful_retry"
+            "engine::storage_lifecycle_methods::eviction_completion_retry_tests::inline_identity_refusal_still_runs_the_productive_noninline_fallback"
+            "engine::storage_lifecycle_methods::eviction_completion_retry_tests::replaced_owner_does_not_receive_the_captured_completion_credit"
+            "engine::compaction_slice_copy_tests::a_write_to_another_key_completes_while_a_slice_copies_its_blocks"
+            "engine::compaction_slice_copy_tests::a_key_overwritten_while_its_slice_copies_keeps_the_new_value"
+            "engine::compaction_slice_copy_tests::without_the_install_check_a_write_made_during_the_copy_is_lost"
+            "engine::compaction_slice_copy_tests::a_container_with_one_element_rewritten_during_the_copy_is_not_half_moved"
+            "engine::compaction_slice_copy_tests::without_the_per_object_rule_a_container_is_left_half_moved"
+          )
+          test "${#tests[@]}" = 30
+          index=0
+          for selector in "${tests[@]}"; do
+            index=$((index + 1))
+            log="$RUNNER_TEMP/maintenance-owner-controls/$index.log"
+            cargo test --locked -p temporalstore-rust --lib --features alloc-probe "$selector" \
+              -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -c '^test .* \.\.\. ok$' "$log")" = 1
+            test "$(grep -Fxc "test $selector ... ok" "$log")" = 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "$log")" = 1
+          done
+
+      - name: Retain owner-scoped maintenance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-owner-controls
+          path: ${{ runner.temp }}/maintenance-owner-controls/
+          if-no-files-found: warn
+
       - name: cargo test (typed key-state records, hard gate)
         timeout-minutes: 30
         run: |

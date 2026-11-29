@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod background_flush;
+#[cfg(test)]
+mod stream_registry_tests;
 mod catalog_prefix_gc;
 pub(crate) use catalog_prefix_gc::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
 #[cfg(test)]
@@ -3331,36 +3333,48 @@ impl LocalIndexLogStore {
         {
             return writer;
         }
-        let mut handles = self.streams.handles.write().expect("index stream registry poisoned");
-        let handle = handles.entry(shard_id).or_insert_with(|| {
-            let counters = Arc::new(IndexStreamCounters::default());
-            let flush = Arc::new(std::sync::OnceLock::new());
-            let writer = Arc::new(Mutex::new(IndexLogInner {
-                shard_id,
-                root: self.root.path.clone(),
-                shared_root: Arc::clone(&self.root),
-                counters: Arc::clone(&counters),
-                flush: Arc::clone(&flush),
-                file_durability: None,
-                failed_append: None,
-                last_sequence_by_shard: HashMap::new(),
-                active_span_by_shard: HashMap::new(),
-                active_gate_records_by_shard: HashMap::new(),
-                sealed_ledger_by_shard: HashMap::new(),
-                catalog_prefix_cursor: None,
-                sealed_catalog_inventory_verified: false,
-                verified_sealed_bytes: 0,
-                last_dumped_len_by_shard: HashMap::new(),
-                last_dumped_at_by_shard: HashMap::new(),
-                encode_scratch: Vec::new(),
-                frame_scratch: Vec::new(),
-                queued: Vec::new(),
-                queued_pending: PendingIndexRecords { root: Arc::clone(&self.root), count: 0 },
-                stuck: Vec::new(),
-            }));
-            IndexStreamHandle { writer, counters, flush }
-        });
-        Arc::clone(&handle.writer)
+        let mut candidate = Some(self.make_stream_handle(shard_id));
+        let writer = {
+            let mut handles = self.streams.handles.write().expect("index stream registry poisoned");
+            let handle = handles.entry(shard_id).or_insert_with(|| {
+                candidate.take().expect("one candidate for stream publication")
+            });
+            Arc::clone(&handle.writer)
+        };
+        // A racing caller may have installed the writer. Its unused candidate drops off-registry.
+        drop(candidate);
+        writer
+    }
+
+    fn make_stream_handle(&self, shard_id: ShardId) -> IndexStreamHandle {
+        #[cfg(test)]
+        stream_registry_tests::before_candidate(self, shard_id);
+        let counters = Arc::new(IndexStreamCounters::default());
+        let flush = Arc::new(std::sync::OnceLock::new());
+        let writer = Arc::new(Mutex::new(IndexLogInner {
+            shard_id,
+            root: self.root.path.clone(),
+            shared_root: Arc::clone(&self.root),
+            counters: Arc::clone(&counters),
+            flush: Arc::clone(&flush),
+            file_durability: None,
+            failed_append: None,
+            last_sequence_by_shard: HashMap::new(),
+            active_span_by_shard: HashMap::new(),
+            active_gate_records_by_shard: HashMap::new(),
+            sealed_ledger_by_shard: HashMap::new(),
+            catalog_prefix_cursor: None,
+            sealed_catalog_inventory_verified: false,
+            verified_sealed_bytes: 0,
+            last_dumped_len_by_shard: HashMap::new(),
+            last_dumped_at_by_shard: HashMap::new(),
+            encode_scratch: Vec::new(),
+            frame_scratch: Vec::new(),
+            queued: Vec::new(),
+            queued_pending: PendingIndexRecords { root: Arc::clone(&self.root), count: 0 },
+            stuck: Vec::new(),
+        }));
+        IndexStreamHandle { writer, counters, flush }
     }
 
     fn aggregate_stats(&self) -> IndexLogStats {
@@ -5429,6 +5443,8 @@ impl Drop for IndexLogInner {
     /// The last handle going away writes the tail. A crash loses it and replay rebuilds it; an
     /// orderly stop has no reason to.
     fn drop(&mut self) {
+        #[cfg(test)]
+        stream_registry_tests::dropping_stream(self);
         if self.failed_append.is_some() || !self.queued.is_empty() || !self.stuck.is_empty() {
             let _ = flush_queued_locked(self);
         }

@@ -1731,7 +1731,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let mut skipped_records = 0usize;
             // Both paths delete from retained metadata; neither reloads payloads or bucket indexes.
             let loaded_for_expire = 0usize;
-            let mut expired_keys: Vec<String> = Vec::new();
+            let mut expired_keys: Vec<&str> = Vec::new();
             let mut deletions = Vec::new();
             let mut pending_index_flush: Option<ExpiryIndexCheckpoint> = None;
             for (key, expires_at) in hot_selected.iter() {
@@ -1742,7 +1742,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     if let Some(deletion) = removed {
                         deletions.push(deletion);
                         expired_records_removed += 1;
-                        expired_keys.push(key.clone());
+                        expired_keys.push(key.as_str());
                     }
                 } else {
                     skipped_records = skipped_records.saturating_add(1);
@@ -1757,7 +1757,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                         if let Some(deletion) = removed {
                             deletions.push(deletion);
                             expired_records_removed += 1;
-                            expired_keys.push(key.clone());
+                            expired_keys.push(key.as_str());
                         } else {
                             crate::engine::clear_expiry(shard, key);
                         }
@@ -2652,7 +2652,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "a sliced compaction pass owns this shard; a whole round would roll a second slab",
             ));
         }
-        let bytes_written_before_relocation = self.block_store.stats().bytes_written;
+        let bytes_written_before_relocation = self.block_store.compaction_write_baseline();
         let (start_routing_bucket, end_routing_bucket) = self
             .infos
             .read()

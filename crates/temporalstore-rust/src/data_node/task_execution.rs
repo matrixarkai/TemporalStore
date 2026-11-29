@@ -343,10 +343,8 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
     }
     if let Some(retain_from_sequence) = request.retain_wal_from_sequence {
         if status.ok {
-            // Anchor the ask to what the bucket-dump manifests actually prove. A shard that has
-            // never dumped proves nothing, and narrowing to a frontier of zero would quietly
-            // turn this endpoint into a no-op -- so that case reclaims as it always has, and
-            // the response says the reclaim was trusted rather than proven.
+            // Without a validated replay frontier, keep all positive WAL
+            // sequences. The GC report exposes the clamp to the caller.
             let durable_index = match reclaim_plan.as_ref() {
                 Some(plan) if plan.safe_to_reclaim => {
                     crate::wal::DurableIndexAnchor::proven_durable_through(
@@ -354,7 +352,7 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
                         plan.durable_bucket_generation_frontier_wal_sequence,
                     )
                 }
-                _ => crate::wal::DurableIndexAnchor::unproven(request.shard_id),
+                _ => crate::wal::DurableIndexAnchor::proven_durable_through(request.shard_id, 0),
             };
             // The retention floor is refreshed HERE, where the truncation happens. It is an entry
             // the log store reads, and nothing else guarantees it is current on this path: left as
@@ -397,7 +395,7 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
             // index-log frontier where the plan proves one, on the same terms as above.
             let ceiling = match reclaim_plan.as_ref() {
                 Some(plan) if plan.safe_to_reclaim => plan.retain_from_index_log_sequence,
-                _ => u64::MAX,
+                _ => 0,
             };
             index_log_gc_clamped_by_durable_index = retain_from_sequence > ceiling;
             let index_log_gc_started = std::time::Instant::now();
@@ -644,5 +642,114 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
         block_gc_scan_last_block_slab_id,
         block_gc_scan_complete,
         lifecycle_plan,
+    }
+}
+
+#[cfg(test)]
+mod reclaim_frontier_tests {
+    use super::*;
+
+    #[test]
+    fn operator_reclaim_without_a_durable_frontier_keeps_both_logs() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::engine::TemporalEngine::with_local_dirs(
+            1 << 20,
+            dir.path().join("cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        for number in 0..16 {
+            let response = engine.execute_durable(crate::types::ExecuteRequest {
+                shard_id: 1,
+                command: crate::types::Command::StringSet {
+                    key: format!("uncheckpointed-{number}"),
+                    value: vec![number as u8; 96],
+                },
+            });
+            assert!(response.status.ok);
+        }
+        let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
+        assert!(!plan.safe_to_reclaim);
+        assert!(plan.current_index_log_sequence > 1);
+        assert_eq!(engine.registration_count_for_test(1), 0);
+        let before = engine.write_ahead_log_store().scan(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(before.len() > 1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions {
+                worker_threads: 0,
+                max_queue_depth: 4,
+                max_background_queue_depth: 2,
+            },
+        );
+        let request = GcRequest {
+            shard_id: 1,
+            retain_wal_from_sequence: Some(u64::MAX),
+            retain_index_log_from_sequence: Some(u64::MAX),
+            retain_block_slabs_from_id: None,
+            block_gc_delayed_destroy: false,
+            block_gc_invalidate_removed_slabs_only: true,
+            block_gc_max_destroy_slabs_per_round: 0,
+            block_gc_max_destroy_physical_bytes_per_round: 0,
+            block_gc_min_slab_garbage_basis_points: 0,
+            block_gc_shared_store_cursors: Vec::new(),
+            block_gc_raft_snapshot_refs: Vec::new(),
+            block_gc_checkpoint_floor_slab_id: None,
+            block_gc_raft_install_floor_slab_id: None,
+            block_gc_max_scan_slabs_per_round: 0,
+            block_gc_scan_after_slab_id: None,
+            include_lifecycle_plan: false,
+        };
+        let response = run_gc_inner(&runtime.inner, request.clone());
+        assert!(response.status.ok);
+        assert!(!response.gc_durable_index_backed);
+        assert!(response.wal_gc_clamped_by_durable_index);
+        assert!(response.index_log_gc_clamped_by_durable_index);
+        assert_eq!(response.wal_records_removed, 0);
+        assert_eq!(response.index_log_records_removed, 0);
+        assert_eq!(runtime.inner.engine.write_ahead_log_store()
+            .scan(1, 0, u64::MAX, u64::MAX).unwrap(), before);
+
+        let manifest = runtime.inner.engine.create_bucket_dump_manifest(1, Vec::new())
+            .expect("a real durable Dump must authorize productive reclaim");
+        assert!(manifest.wal_sequence > 0);
+        let plan = runtime.inner.engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
+        assert!(plan.safe_to_reclaim, "{plan:?}");
+        let response = run_gc_inner(&runtime.inner, request);
+        assert!(response.status.ok, "{:?}", response.status);
+        assert!(response.gc_durable_index_backed);
+        assert!(response.wal_records_removed > 0);
+        let after = runtime.inner.engine.write_ahead_log_store()
+            .scan(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(after.len() < before.len());
+        assert_eq!(before.len() - after.len(), response.wal_records_removed);
+
+        let check_values = |engine: &crate::engine::TemporalEngine| {
+            engine.cache().invalidate_shard(1).unwrap();
+            for number in 0..16 {
+                let response = engine.execute(crate::types::ExecuteRequest {
+                    shard_id: 1,
+                    command: crate::types::Command::StringGet {
+                        key: format!("uncheckpointed-{number}"),
+                    },
+                });
+                assert!(response.status.ok);
+                assert!(matches!(response.response,
+                    crate::types::CommandResponse::Bytes { value: Some(bytes) }
+                        if bytes == vec![number as u8; 96]));
+            }
+        };
+        check_values(&runtime.inner.engine);
+        drop(runtime);
+        let reopened = crate::engine::TemporalEngine::with_local_dirs(
+            1 << 20,
+            dir.path().join("cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        check_values(&reopened);
     }
 }

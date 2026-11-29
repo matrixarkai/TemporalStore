@@ -250,6 +250,19 @@ impl ObjectRows {
         Some(rows.capture(filed))
     }
 
+    /// Use filed owners for routing selection only when both describe the same rows.
+    pub(super) fn verified_routed_strings<'a>(
+        &'a self,
+        expected_bounds: Bounds,
+        buckets: &'a BTreeSet<u32>,
+    ) -> Option<impl Iterator<Item = (&'a ModelKey, &'a ObjectSlot)> + 'a> {
+        let Self::String { bounds, rows, unverified } = self else { return None; };
+        if *bounds != expected_bounds || !unverified.is_empty() || rows.has_filing_exceptions() {
+            return None;
+        }
+        Some(buckets.iter().flat_map(move |bucket| rows.capture(*bucket)))
+    }
+
     pub(super) fn get_key_value(&self, key: &str) -> Option<(&ModelKey, &ObjectSlot)> {
         match self {
             Self::Flat(rows) => rows.get_key_value(key),
