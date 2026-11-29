@@ -233,7 +233,15 @@ impl TemporalEngine {
         if completion.is_some() && !bulk_capture {
             #[cfg(test)]
             super::writer_stall_probe::set_phase("dump: move the dumped buckets' log-resident values");
-            self.materialize_resident_blocks_in_buckets(shard_id, &selected_buckets);
+            let moved = self.materialize_resident_blocks_in_buckets(shard_id, &selected_buckets);
+            // The block copies are durable before anything else runs on the dropped registrations.
+            // The publication barrier below would also cover them, but the order it relies on --
+            // no log reclaim between the move and the publish -- is not this function's to promise.
+            if moved > 0 {
+                self.block_store.sync_durable().map_err(|err| {
+                    Status::error("slot_dump_failed", format!("block durability barrier failed after moving log-resident values: {err}"))
+                })?;
+            }
         }
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: capture checkpoint (clone under read guard)");
