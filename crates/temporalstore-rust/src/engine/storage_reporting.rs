@@ -438,6 +438,46 @@ pub(super) struct LiveListing {
     facts: BucketNodeFacts,
 }
 
+impl LiveListing {
+    pub(super) fn empty() -> Self {
+        LiveListing {
+            entries: Vec::new(),
+            facts: BucketNodeFacts { nodes: Vec::new(), dirty_object_counts: Vec::new() },
+        }
+    }
+
+    /// Append a listing of OTHER buckets, so pieces taken in separate reads add up to the listing
+    /// one read would have taken. The summaries are built per routing bucket.
+    pub(super) fn extend(&mut self, other: LiveListing) {
+        self.entries.extend(other.entries);
+        self.facts.nodes.extend(other.facts.nodes);
+        self.facts.dirty_object_counts.extend(other.facts.dirty_object_counts);
+    }
+
+    /// Forget everything listed for `buckets`.
+    pub(super) fn drop_buckets(&mut self, buckets: &[u32]) {
+        if buckets.is_empty() {
+            return;
+        }
+        let dropped: BTreeSet<u32> = buckets.iter().copied().collect();
+        self.entries.retain(|entry| entry.filed_bucket().map_or(true, |bucket| !dropped.contains(&bucket)));
+        self.facts.nodes.retain(|(routing_bucket, ..)| !dropped.contains(routing_bucket));
+        self.facts.dirty_object_counts.retain(|(routing_bucket, _)| !dropped.contains(routing_bucket));
+    }
+}
+
+/// Each named node's dirty generation, read off the node.
+pub(super) fn dirty_generations_of_nodes(
+    shard: &ShardState,
+    buckets: impl Iterator<Item = u32>,
+) -> BTreeMap<u32, u64> {
+    buckets
+        .filter_map(|routing_bucket| {
+            shard.bucket_index.bucket_map.get(&routing_bucket).map(|node| (routing_bucket, node.dirty_generation))
+        })
+        .collect()
+}
+
 /// Copy out of `shard` everything the summaries and digests need. This is the only part of a
 /// listing that has to run under the caller's read of the shard.
 pub(super) fn capture_live_listing(shard: &ShardState) -> LiveListing {

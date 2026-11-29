@@ -1704,9 +1704,12 @@ impl TemporalEngine {
         // What a bucket claims over the two logs when no manifest covers it: a dirty bucket with
         // no durable dump manifest is captured nowhere, so the claims say where its oldest undumped
         // write sits and it holds the logs from there instead of from the beginning.
+        // Dirty buckets the bounded listing could not pin down; see `dirty_bucket_plan_inputs`.
+        let mut moved_while_listed = Vec::new();
         let (bucket_summaries, current_bucket_fingerprints, dirty_claims, bucket_node_count) = match scope {
             ReclaimPlanScope::DirtyBuckets => {
                 let inputs = self.dirty_bucket_plan_inputs(shard_id);
+                moved_while_listed = inputs.moved;
                 (inputs.summaries, inputs.digests, inputs.claims, inputs.bucket_node_count)
             }
             ReclaimPlanScope::EveryBucket => {
@@ -1724,7 +1727,9 @@ impl TemporalEngine {
         let clean_bucket_count = bucket_node_count.saturating_sub(bucket_summaries.len());
         let manifests =
             list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).unwrap_or_default();
-        let mut missing_bucket_generations = Vec::new();
+        // A bucket that moved while it was listed has no listing to match a manifest with, so it
+        // is counted as having no durable dump: that refuses the round rather than guessing.
+        let mut missing_bucket_generations = moved_while_listed;
         let mut retained_manifest_ids = BTreeSet::<String>::new();
         let mut durable_wal_frontier = u64::MAX;
         let mut durable_index_log_frontier = u64::MAX;
