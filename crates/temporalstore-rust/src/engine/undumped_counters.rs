@@ -57,6 +57,8 @@ impl OldestDirtyClaims {
     }
 }
 
+// Read by the maintenance loop and fed by the ordered dirty set, both landing separately.
+#[cfg_attr(not(test), allow(dead_code))]
 impl TemporalEngine {
     /// Record the shard's oldest dirty claim: the lowest `first_dirty_wal_sequence` of any dirty
     /// bucket, or `None` when no bucket is dirty. Call after the shard guard is released; a claim
