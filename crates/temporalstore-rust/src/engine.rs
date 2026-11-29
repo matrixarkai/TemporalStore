@@ -155,6 +155,9 @@ pub(crate) use command_validation::{command_object_keys, is_write_command};
 pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_SLICE_KEYS};
 #[cfg(test)]
 pub(crate) use recovery_sweep_compact::set_slice_boundary_for_test;
+pub use recovery_sweep_compact::{
+    slab_confirm_disagreements, slab_confirm_passes, whole_live_slab_walks, SlabDeathConfirmation,
+};
 #[cfg(test)]
 pub(crate) use storage_bucket_internals::uncovered_maintenance;
 mod storage_bucket_internals;

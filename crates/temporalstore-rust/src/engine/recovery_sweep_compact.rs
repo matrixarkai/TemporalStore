@@ -292,6 +292,45 @@ thread_local! {
     static RECLAIM_REPORT_LIVE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Buckets one shard-guard hold of the dead-slab confirmation visits.
+pub(crate) const SLAB_CONFIRM_BUCKETS_PER_SLICE: usize = 200;
+
+static SLAB_CONFIRM_DISAGREEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SLAB_CONFIRM_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Per thread, so a guard is not disturbed by tests running beside it.
+    static WHOLE_LIVE_SLAB_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Candidate slabs the tally called dead that a bucket still referenced, since process start.
+/// Each one made its round keep every candidate.
+pub fn slab_confirm_disagreements() -> u64 {
+    SLAB_CONFIRM_DISAGREEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sliced confirmation passes completed, since process start.
+pub fn slab_confirm_passes() -> u64 {
+    SLAB_CONFIRM_PASSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whole-shard live-slab walks made on THIS thread. For the guard that the purge and collection
+/// paths no longer take one when the tally can be confirmed.
+pub fn whole_live_slab_walks() -> u64 {
+    WHOLE_LIVE_SLAB_WALKS.with(std::cell::Cell::get)
+}
+
+/// What a sliced confirmation found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SlabDeathConfirmation {
+    /// Candidates no bucket referenced and the tally still called dead after the last slice.
+    pub dead: std::collections::BTreeSet<u64>,
+    /// Candidates a bucket still referenced: the tally had drifted.
+    pub referenced: std::collections::BTreeSet<u64>,
+    pub buckets_visited: u64,
+    pub slices: u64,
+    pub max_slice_buckets: u64,
+}
+
 impl TemporalEngine {
     /// Install a shard index received from elsewhere -- a snapshot, a checkpoint, a restore.
     ///
@@ -1232,6 +1271,7 @@ impl TemporalEngine {
     /// For a single loaded shard this equals `live_block_slab_ids(that_shard)`, so single-shard
     /// callers are unaffected.
     pub fn live_block_slab_ids_all_shards(&self) -> Vec<u64> {
+        WHOLE_LIVE_SLAB_WALKS.with(|walks| walks.set(walks.get() + 1));
         self.shards.with_all_states(|shards| {
             let mut ids = shards
                 .values()
@@ -1244,6 +1284,140 @@ impl TemporalEngine {
             }
             ids.into_iter().collect()
         })
+    }
+
+    /// The slabs holding a live block, with the whole-shard walk replaced by a check of only the
+    /// slabs the tally calls dead.
+    ///
+    /// `candidates_of` receives the tally's live set and names the slabs the caller would act on
+    /// if they were dead (collect, or purge from quarantine). Each candidate is then looked for in
+    /// every bucket of every loaded shard, a slice of [`SLAB_CONFIRM_BUCKETS_PER_SLICE`] buckets
+    /// per shard-guard hold, so no hold is longer than one slice whatever the size of the store.
+    ///
+    /// THE TALLY SELECTS, THE BUCKET INDEX CONFIRMS, AND NOTHING IS NAMED DEAD ON THE TALLY ALONE.
+    /// A candidate any bucket still references is a tally that drifted: the round then names NO
+    /// candidate dead (every one stays live, so a quarantined one is restored rather than
+    /// destroyed) and the disagreement is counted in [`slab_confirm_disagreements`].
+    ///
+    /// `None` means "use the whole walk": a tally not yet derived, a shard whose bucket index is
+    /// empty or has released buckets (their blocks are only in the model maps), or a shard that
+    /// was loaded or unloaded while the slices ran.
+    pub(crate) fn live_block_slab_ids_confirming_candidates(
+        &self,
+        candidates_of: impl FnOnce(&std::collections::BTreeSet<u64>) -> std::collections::BTreeSet<u64>,
+    ) -> Option<Vec<u64>> {
+        let tally: std::collections::BTreeSet<u64> =
+            self.live_block_slab_ids_from_tally()?.into_iter().collect();
+        let candidates = candidates_of(&tally);
+        let mut live = tally;
+        if candidates.is_empty() {
+            return Some(live.into_iter().collect());
+        }
+        let confirmation =
+            self.confirm_dead_slabs_in_bucket_slices(&candidates, SLAB_CONFIRM_BUCKETS_PER_SLICE)?;
+        if confirmation.referenced.is_empty() {
+            live.extend(candidates.difference(&confirmation.dead).copied());
+        } else {
+            SLAB_CONFIRM_DISAGREEMENTS.fetch_add(
+                confirmation.referenced.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            live.extend(candidates.iter().copied());
+        }
+        Some(live.into_iter().collect())
+    }
+
+    /// Which of `candidates` no bucket of any loaded shard references, looked for in slices of
+    /// `buckets_per_slice` buckets, one shard-guard hold per slice. See
+    /// [`Self::live_block_slab_ids_confirming_candidates`] for when it answers `None`.
+    ///
+    /// A REFERENCE ADDED WHILE THE SLICES RUN CANNOT BE MISSED. New writes and compaction land in
+    /// slabs that are active or unpublished, which are never candidates. A load seeds the shard's
+    /// tally from its index, and the tally is read again after the last slice: a candidate it then
+    /// names live is not dead. A shard loaded or unloaded during the pass voids the pass.
+    pub(crate) fn confirm_dead_slabs_in_bucket_slices(
+        &self,
+        candidates: &std::collections::BTreeSet<u64>,
+        buckets_per_slice: usize,
+    ) -> Option<SlabDeathConfirmation> {
+        let buckets_per_slice = buckets_per_slice.max(1);
+        let shard_ids: Vec<ShardId> =
+            self.shards.with_all_states(|shards| shards.keys().copied().collect());
+        let mut confirmation = SlabDeathConfirmation::default();
+        for shard_id in &shard_ids {
+            let mut cursor: Option<u32> = None;
+            loop {
+                let slice = self.shards.with_state(*shard_id, |shard| {
+                    let shard = shard?;
+                    let index = &shard.bucket_index;
+                    if !index.block_slab_live.is_ready()
+                        || index.bucket_map.is_empty()
+                        || !index.released_buckets.is_empty()
+                    {
+                        return None;
+                    }
+                    let mut last = None;
+                    let mut buckets = 0u64;
+                    let mut referenced = Vec::new();
+                    for (routing_bucket, bucket) in
+                        index.bucket_map.range_after(cursor).take(buckets_per_slice)
+                    {
+                        buckets += 1;
+                        last = Some(*routing_bucket);
+                        for (_, block) in bucket.block_index.iter() {
+                            let block_slab_id = block.address.block_slab_id();
+                            if candidates.contains(&block_slab_id) {
+                                referenced.push(block_slab_id);
+                            }
+                        }
+                        for row in bucket.tombstone_elements.iter() {
+                            if candidates.contains(&row.block.0) {
+                                referenced.push(row.block.0);
+                            }
+                        }
+                    }
+                    Some((last, buckets, referenced))
+                })?;
+                let (last, buckets, referenced) = slice;
+                confirmation.slices += 1;
+                confirmation.buckets_visited += buckets;
+                confirmation.max_slice_buckets = confirmation.max_slice_buckets.max(buckets);
+                confirmation.referenced.extend(referenced);
+                if (buckets as usize) < buckets_per_slice {
+                    break;
+                }
+                cursor = last;
+            }
+        }
+        // The re-read. A shard set that moved voids the pass; a candidate the tally now names live,
+        // or that a compaction has since pinned, is not dead.
+        let (same_shards, live_now) = self.shards.with_all_states(|shards| {
+            let same = shards.keys().copied().eq(shard_ids.iter().copied());
+            let mut live = std::collections::BTreeSet::new();
+            for shard in shards.values() {
+                live.extend(shard.bucket_index.block_slab_live.live_slab_ids());
+            }
+            (same, live)
+        });
+        if !same_shards {
+            return None;
+        }
+        let pinned: std::collections::BTreeSet<u64> = self
+            .unpublished_compaction_slabs
+            .read()
+            .expect("unpublished compaction lock poisoned")
+            .values()
+            .flat_map(|slabs| slabs.iter().copied())
+            .collect();
+        confirmation.dead = candidates
+            .iter()
+            .copied()
+            .filter(|id| {
+                !confirmation.referenced.contains(id) && !live_now.contains(id) && !pinned.contains(id)
+            })
+            .collect();
+        SLAB_CONFIRM_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(confirmation)
     }
 
     /// [`Self::live_block_slab_ids_all_shards`] read off the maintained per-slab tally instead of
