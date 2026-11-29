@@ -2839,8 +2839,8 @@ impl TemporalEngine {
     }
 
     /// The address the index holds for a string key, so a test can compare it against what a
-    /// record claims the write did.
-    pub(super) fn string_block_address(
+    /// record claims the write did, or a compaction test can see which keys a slice moved.
+    pub(crate) fn string_block_address(
         &self,
         shard_id: ShardId,
         key: &str,

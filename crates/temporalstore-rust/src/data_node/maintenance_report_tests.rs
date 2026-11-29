@@ -203,6 +203,62 @@ fn the_draining_stage_always_runs_the_sliced_pass() {
     assert_eq!(boundaries.get(), 0, "the whole-round control fired the boundary callback");
 }
 
+/// ONE SLICE, ONE SHORT HOLD: the default slice moves at most `COMPACTION_SLICE_KEYS` (32) keys under
+/// one shard write guard, however many keys the drain slabs hold. A writer waits behind at most one
+/// slice, so this count is the bound on a writer's wait. Setting the slice back to 128 keys moves all
+/// 100 keys of this fixture in one hold and turns this red.
+#[test]
+fn a_default_compaction_slice_moves_at_most_thirty_two_keys_under_one_hold() {
+    use super::compaction_stage::{CompactionCursor, CompactionStage};
+    use super::round_budget::{BoundedStage, StageBudget, StageContext, StageProgress};
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded(dir.path());
+    runtime.engine().block_store().roll_slab().unwrap();
+    let keys: Vec<String> = (0..100).map(|i| format!("held-{i}")).collect();
+    for key in &keys {
+        assert!(
+            runtime
+                .engine()
+                .execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: key.clone(), value: vec![7; 96] },
+                })
+                .status
+                .ok
+        );
+    }
+    let before: Vec<_> = keys
+        .iter()
+        .map(|key| runtime.engine().string_block_address(1, key).unwrap())
+        .collect();
+    let options = StorageManagerOptions {
+        enable_block_compaction: true,
+        stale_block_slab_pressure: 1,
+        reclaimable_physical_bytes_pressure: 1,
+        ..options()
+    };
+    let context = StageContext { options: &options, plan: None };
+    let stage = CompactionStage::new(&runtime);
+    assert_eq!(stage.keys_per_slice, crate::engine::COMPACTION_SLICE_KEYS);
+    let mut cursor = CompactionCursor::default();
+    // Room for exactly one slice.
+    let mut budget = StageBudget::new(std::time::Duration::from_secs(60), 1);
+    let step = stage.step(1, &mut cursor, &mut budget, &context);
+    assert!(step.status.ok, "{:?}", step.status);
+    assert_eq!(step.progress, StageProgress::More, "one slice finished the whole pass");
+    let moved = keys
+        .iter()
+        .zip(&before)
+        .filter(|(key, old)| runtime.engine().string_block_address(1, key).unwrap() != **old)
+        .count();
+    assert!(moved > 0, "the slice moved nothing, so the bound says nothing");
+    assert!(
+        moved <= 32,
+        "one slice moved {moved} keys under one hold of the shard write guard; the bound is 32"
+    );
+}
+
 /// A compaction step returns when its budget is spent, not when the pass is over: with room for one
 /// slice it moves one slice and reports `More`, the pass stays in flight, and stepping on finishes
 /// it with every key still readable. A step that ignored its budget would finish the pass in one

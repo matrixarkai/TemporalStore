@@ -123,8 +123,11 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Keys a slice moves when the caller does not say.
-pub(crate) const COMPACTION_SLICE_KEYS: usize = 128;
+/// Keys a slice moves when the caller does not say. Each slice is one hold of the shard write guard,
+/// so this is the bound on what a writer can wait behind: at 128 keys a slice held the guard for
+/// 68-83 ms under load at 100k keys. 32 keeps a hold to a quarter of that and makes four times as many
+/// short holds, which is the trade a bounded-step compactor makes.
+pub(crate) const COMPACTION_SLICE_KEYS: usize = 32;
 
 /// Moved blocks a pass lets pile up before it makes their records durable: one block fsync and one
 /// fsynced index-log record per this many blocks instead of per slice. A crash in between loses only
