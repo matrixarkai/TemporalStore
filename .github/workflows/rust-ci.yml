@@ -899,7 +899,7 @@ jobs:
             block_store::quarantine_scan_tests::paused_quarantine_enumeration_allows_independent_append_and_sync \
             block_store::quarantine_scan_tests::a_stale_discovery_does_not_destroy_an_entry_twice \
             block_store::quarantine_scan_tests::a_concurrent_arrival_invalidates_scan_and_empty_memo \
-            block_store::quarantine_scan_tests::a_pin_admitted_after_discovery_restores_before_destroying \
+            block_store::quarantine_scan_tests::an_unqualified_late_pin_is_refused_and_authorized_live_restore_still_works \
             block_store::quarantine_scan_tests::a_same_id_install_invalidates_discovery_without_overwriting_bytes \
             block_store::quarantine_scan_tests::scan_keeps_selected_successful_work_cap_and_live_restore_priority \
             block_store::quarantine_scan_tests::a_failed_directory_sync_does_not_publish_manifest_before_reopen \
