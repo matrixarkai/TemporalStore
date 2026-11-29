@@ -105,6 +105,24 @@ fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
             timing.max_us as f64 / 1e6
         ));
     }
+    out.push_str("# HELP temporalstore_block_gc_slab_confirm_passes_total Sliced confirmations of the slabs the live tally calls dead.
+");
+    out.push_str("# TYPE temporalstore_block_gc_slab_confirm_passes_total counter
+");
+    out.push_str(&format!(
+        "temporalstore_block_gc_slab_confirm_passes_total {}
+",
+        temporalstore_rust::engine::slab_confirm_passes()
+    ));
+    out.push_str("# HELP temporalstore_block_gc_slab_confirm_disagreements_total Slabs the live tally called dead that a bucket still referenced; each kept its round from naming any slab dead.
+");
+    out.push_str("# TYPE temporalstore_block_gc_slab_confirm_disagreements_total counter
+");
+    out.push_str(&format!(
+        "temporalstore_block_gc_slab_confirm_disagreements_total {}
+",
+        temporalstore_rust::engine::slab_confirm_disagreements()
+    ));
     // Cumulative counts a loop-only server never had: the stage timers above say how long expire
     // and evict ran, not how much they did. Rate of the first against the rate of writes that
     // carry a deadline says whether expiry keeps up.

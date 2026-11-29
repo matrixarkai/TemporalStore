@@ -1467,8 +1467,23 @@ impl TemporalEngine {
             None
         };
         let restore_only = approximate_live_set.is_some();
-        let mut live_block_slab_ids = approximate_live_set
-            .unwrap_or_else(|| self.live_block_slab_ids_all_shards());
+        // A quarantine that can age out is checked by slab: the tally names which quarantined slabs
+        // it calls dead, and only those are looked for in bucket slices. A referenced one stays
+        // live, so the store-level check restores it instead of destroying it.
+        let mut live_block_slab_ids = approximate_live_set.unwrap_or_else(|| {
+            let quarantined = self.block_store.delayed_destroy_slab_ids().ok();
+            quarantined
+                .and_then(|quarantined| {
+                    self.live_block_slab_ids_confirming_candidates(|tally| {
+                        quarantined
+                            .iter()
+                            .copied()
+                            .filter(|block_slab_id| !tally.contains(block_slab_id))
+                            .collect()
+                    })
+                })
+                .unwrap_or_else(|| self.live_block_slab_ids_all_shards())
+        });
         let manifests = match list_reclaim_manifests_at(&self.index_dir) {
             Ok(manifests) => manifests,
             // Recovery can skip damaged dumps; physical deletion cannot assume they own nothing.

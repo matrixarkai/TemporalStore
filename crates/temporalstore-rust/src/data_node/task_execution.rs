@@ -177,6 +177,23 @@ fn live_block_slab_ids_for_collection(
             if !anything_collectable {
                 return tally_live.into_iter().collect();
             }
+            // Something is collectable on the tally's word: confirm just those slabs in bucket
+            // slices instead of walking every map of every shard under one guard.
+            let confirmed = inner.engine.live_block_slab_ids_confirming_candidates(|tally| {
+                on_disk
+                    .iter()
+                    .copied()
+                    .filter(|block_slab_id| {
+                        *block_slab_id < retain_from_block_slab_id
+                            && !active.contains(block_slab_id)
+                            && !tally.contains(block_slab_id)
+                            && !manifest_block_slab_ids.contains(block_slab_id)
+                    })
+                    .collect()
+            });
+            if let Some(live) = confirmed {
+                return live;
+            }
         }
     }
     GC_LIVE_SET_WALKS.with(|walks| walks.set(walks.get() + 1));

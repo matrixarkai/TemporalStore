@@ -703,7 +703,19 @@ impl TemporalEngine {
             // Retain slabs live in ANY shard sharing this engine's page_store, not just the
             // shard being cycled (see the module header): otherwise a slab whose blocks belong to
             // another shard is absent from this shard's live set and gets deleted.
-            let reclaim_live_refs = self.live_block_slab_ids_all_shards();
+            // The tally names the slabs below the floor it calls dead; only those are looked for,
+            // in bucket slices. The whole walk is the fallback when the tally cannot be confirmed.
+            let reclaim_live_refs = self
+                .live_block_slab_ids_confirming_candidates(|tally| {
+                    reclaimable_block_slab_ids
+                        .iter()
+                        .copied()
+                        .filter(|block_slab_id| {
+                            *block_slab_id < retain_from_block_slab_id && !tally.contains(block_slab_id)
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| self.live_block_slab_ids_all_shards());
             match self.block_store.gc_slabs_before_with_live_refs_policy_limited(
                 retain_from_block_slab_id,
                 reclaim_live_refs,
