@@ -1342,11 +1342,21 @@ impl TemporalEngine {
                 None => Ok(CatalogPrefixStep::Stale),
             }
         });
-        let legacy_sweep = matches!(&bounded, None | Some(Ok(CatalogPrefixStep::Ineligible)));
+        // A BLOCKED PREFIX FALLS BACK TO THE SWEEP THAT KNOWS RELOCATIONS. The bounded prefix step
+        // refuses a prefix that holds a durable relocation record ("a relocation needs its separate
+        // exact captured-piece proof", catalog_prefix_gc.rs), and compaction now writes such records
+        // on every pass. Treating that refusal as "skip this round" meant no sweep ran at all: the
+        // relocation records were never unlinked and the whole index log stopped being reclaimed.
+        // The relocation-aware sweep below is the one that carries that proof, and it only unlinks
+        // pieces the dumped base reflects or the relocation capture covers.
+        let legacy_sweep = matches!(
+            &bounded,
+            None | Some(Ok(CatalogPrefixStep::Ineligible | CatalogPrefixStep::Blocked))
+        );
         let index_gc = match bounded {
             Some(Ok(CatalogPrefixStep::Removed(report))) => Some(report),
             Some(Ok(CatalogPrefixStep::Pending | CatalogPrefixStep::Stale
-                | CatalogPrefixStep::Blocked | CatalogPrefixStep::Pinned)) => {
+                | CatalogPrefixStep::Pinned)) => {
                 let bytes = self.index_log_store.log_len_bytes(shard_id);
                 Some(crate::index_log::IndexLogGcReport {
                     shard_id, bytes_before: bytes, bytes_after: bytes, rewrite_skipped: true,
@@ -1354,7 +1364,7 @@ impl TemporalEngine {
                 })
             }
             Some(Err(_)) => None,
-            None | Some(Ok(CatalogPrefixStep::Ineligible)) => {
+            None | Some(Ok(CatalogPrefixStep::Ineligible | CatalogPrefixStep::Blocked)) => {
                 // Keep the existing certificate for relocation and active-piece work.
                 self.index_log_store.gc_reflected_after_relocations(
                     shard_id, wal_anchor, meta_sequence, min_reclaimable_bytes, &relocations,
