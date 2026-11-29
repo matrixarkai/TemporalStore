@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+use super::*;
+
+fn collected(store: &BlockStore) {
+    store.install_slab(0, b"first incarnation").unwrap();
+    store.install_slab(1, b"live current").unwrap();
+    assert_eq!(
+        store
+            .gc_slabs_before_with_live_refs_delayed_destroy(1, [1])
+            .unwrap()
+            .delayed_destroy_block_slab_ids,
+        vec![0]
+    );
+}
+
+#[test]
+fn restart_restores_exact_current_among_same_id_histories() {
+    let root = tempfile::tempdir().unwrap();
+    {
+        let store = BlockStore::new(root.path());
+        collected(&store);
+        store.install_slab(0, b"second incarnation").unwrap();
+        store
+            .gc_slabs_before_with_live_refs_delayed_destroy(1, [1])
+            .unwrap();
+        assert_eq!(store.delayed_destroy_slab_ids().unwrap(), vec![0, 0]);
+    }
+    let reopened = BlockStore::new(root.path());
+    let report = reopened
+        .purge_delayed_destroy_slabs_checked(0, [0])
+        .unwrap();
+    assert_eq!(report.restored_block_slab_ids, vec![0]);
+    assert_eq!(reopened.read_slab(0).unwrap(), b"second incarnation");
+    reopened.purge_delayed_destroy_slabs_older_than(0).unwrap();
+    assert_eq!(reopened.read_slab(0).unwrap(), b"second incarnation");
+    drop(reopened);
+    assert_eq!(
+        BlockStore::new(root.path()).read_slab(0).unwrap(),
+        b"second incarnation"
+    );
+}
+
+#[test]
+fn productive_batches_have_constant_publications_and_syncs_and_idle_has_zero() {
+    for count in [1, 17] {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        for id in 0..=count {
+            store.install_slab(id, b"exact").unwrap();
+        }
+        counts();
+        let gc = store
+            .gc_slabs_before_with_live_refs_delayed_destroy(count, [count])
+            .unwrap();
+        assert_eq!(gc.delayed_destroy_block_slab_ids.len(), count as usize);
+        let gc_io = counts();
+        assert_eq!(gc_io.publications, 2);
+        assert_eq!(gc_io.metadata_syncs, 2);
+        assert_eq!(gc_io.directory_syncs, 4); // intent, root+trash, completion
+        assert_eq!((gc_io.links, gc_io.data_syncs), (0, 0));
+        let idle = store
+            .gc_slabs_before_with_live_refs_delayed_destroy(count, [count])
+            .unwrap();
+        assert!(idle.removed_block_slab_ids.is_empty());
+        assert_eq!(counts(), IoCounts::default());
+        let young = store
+            .purge_delayed_destroy_slabs_older_than(u64::MAX)
+            .unwrap();
+        assert!(young.purged_block_slab_ids.is_empty());
+        assert_eq!(counts(), IoCounts::default());
+        let purge = store.purge_delayed_destroy_slabs_older_than(0).unwrap();
+        assert_eq!(purge.purged_block_slab_ids.len(), count as usize);
+        let purge_io = counts();
+        assert_eq!(purge_io.publications, 2);
+        assert_eq!(purge_io.metadata_syncs, 2);
+        assert_eq!(purge_io.directory_syncs, 4); // intent, trash, completion, anchors
+        assert_eq!((purge_io.links, purge_io.data_syncs), (0, 0));
+        assert!(store.catalog().namespace.pending.is_empty());
+        assert!(store.catalog().namespace.history.is_empty());
+        assert_eq!(store.catalog().namespace.current.len(), 1);
+    }
+}
+
+#[test]
+fn owned_reservation_cleanup_adds_only_a_fixed_number_of_batch_barriers() {
+    let mut observed = Vec::new();
+    for count in [1, 13] {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let mut retired = Vec::new();
+        for _ in 0..count {
+            retired.push(
+                store
+                    .append_block_of_object_for_shard(42, b"payload", None, None, 0)
+                    .unwrap()
+                    .block_slab_id(),
+            );
+            store.roll_slab_for_shard(42).unwrap();
+        }
+        store.sync_durable().unwrap();
+        let active = store.active_block_slab_ids();
+        counts();
+        let collected = store
+            .gc_slabs_before_with_live_refs_delayed_destroy(u64::MAX, active)
+            .unwrap();
+        assert_eq!(collected.delayed_destroy_block_slab_ids, retired);
+        assert_eq!(counts().publications, 2);
+        let purged = store.purge_delayed_destroy_slabs_older_than(0).unwrap();
+        assert_eq!(purged.purged_block_slab_ids, retired);
+        let io = counts();
+        assert_eq!(
+            (io.publications, io.metadata_syncs, io.links, io.data_syncs),
+            (2, 2, 0, 0)
+        );
+        observed.push(io.directory_syncs);
+    }
+    assert_eq!(observed, vec![7, 7]);
+}
+
+#[test]
+fn failed_transition_and_namespace_sync_recover_before_retry_or_reopen() {
+    for phase in [
+        "identity_before_rename",
+        "identity_after_rename",
+        "namespace_sync",
+    ] {
+        for retry_in_process in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let store = BlockStore::new(root.path());
+            store.install_slab(0, b"exact predecessor").unwrap();
+            store.install_slab(1, b"current").unwrap();
+            slab_operations::ERROR.with(|slot| slot.set(Some(phase)));
+            let failed = store.gc_slabs_before_with_live_refs_delayed_destroy(1, [1]);
+            slab_operations::ERROR.with(|slot| slot.set(None));
+            assert!(failed.is_err(), "{phase}");
+            assert!(store.capture_slab_read(0).is_err());
+            assert!(store.read_slab(0).is_err());
+            assert!(store.catalog().namespace.pending.contains_key(&0));
+            if retry_in_process {
+                store.retry_namespace_debt().unwrap();
+            }
+            drop(store);
+            let reopened = BlockStore::new(root.path());
+            assert_eq!(reopened.read_slab(0).unwrap(), b"exact predecessor");
+            assert!(reopened.catalog().namespace.pending.is_empty());
+            reopened
+                .gc_slabs_before_with_live_refs_delayed_destroy(1, [1])
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .purge_delayed_destroy_slabs_checked(0, [0])
+                    .unwrap()
+                    .restored_block_slab_ids,
+                vec![0]
+            );
+            assert_eq!(reopened.read_slab(0).unwrap(), b"exact predecessor");
+        }
+    }
+}
+
+#[test]
+fn failed_replacement_never_serves_candidate_and_recovery_restores_predecessor() {
+    for phase in [
+        "identity_data_sync",
+        "identity_before_rename",
+        "identity_after_rename",
+        "install_directory_sync",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        store.install_slab(0, b"predecessor").unwrap();
+        slab_operations::ERROR.with(|slot| slot.set(Some(phase)));
+        let failed = store.install_slab(0, b"candidate bytes");
+        slab_operations::ERROR.with(|slot| slot.set(None));
+        assert!(failed.is_err(), "{phase}");
+        assert!(store.capture_slab_read(0).is_err());
+        assert!(store.read_slab(0).is_err());
+        drop(store);
+        let reopened = BlockStore::new(root.path());
+        assert_eq!(reopened.read_slab(0).unwrap(), b"predecessor");
+        reopened.install_slab(0, b"candidate bytes").unwrap();
+        assert_eq!(reopened.read_slab(0).unwrap(), b"candidate bytes");
+    }
+}
+
+#[test]
+fn post_namespace_manifest_failures_reopen_to_a_valid_committed_binding() {
+    for phase in ["temp_sync", "directory_sync"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        store.install_slab(0, b"predecessor").unwrap();
+        let mut ticket = store.slab_operation(0).unwrap();
+        let plan = store.namespace_plan(0, Action::Install).unwrap();
+        let batch = store
+            .prepare_namespace(vec![plan], std::slice::from_mut(&mut ticket))
+            .unwrap();
+        drop(
+            batch
+                .write_candidate(&store, &ticket, b"candidate")
+                .unwrap(),
+        );
+        batch.execute(&store, &ticket).unwrap();
+        sync_names(root.path(), true, false).unwrap();
+        catalog_publication::PUBLICATION_ERROR.with(|slot| slot.set(Some(phase)));
+        let failed = batch.commit(&mut store.catalog(), std::slice::from_ref(&ticket));
+        catalog_publication::PUBLICATION_ERROR.with(|slot| slot.set(None));
+        assert!(failed.is_err());
+        drop(ticket);
+        assert!(store.capture_slab_read(0).is_err());
+        drop(store);
+        let reopened = BlockStore::new(root.path());
+        let expected: &[u8] = if phase == "temp_sync" {
+            b"predecessor"
+        } else {
+            b"candidate"
+        };
+        assert_eq!(reopened.read_slab(0).unwrap(), expected);
+        assert!(reopened.catalog().namespace.pending.is_empty());
+    }
+}
+
+#[test]
+fn failed_unlink_and_sync_do_not_lose_recovery_authority() {
+    for phase in ["unlink", "namespace_sync"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        collected(&store);
+        slab_operations::ERROR.with(|slot| slot.set(Some(phase)));
+        let failed = store.purge_delayed_destroy_slabs_older_than(0);
+        slab_operations::ERROR.with(|slot| slot.set(None));
+        assert!(failed.is_err());
+        drop(store);
+        let reopened = BlockStore::new(root.path());
+        assert_eq!(
+            reopened
+                .purge_delayed_destroy_slabs_checked(0, [0])
+                .unwrap()
+                .restored_block_slab_ids,
+            vec![0]
+        );
+        assert_eq!(reopened.read_slab(0).unwrap(), b"first incarnation");
+    }
+}
+
+#[test]
+fn legacy_unique_migrates_and_legacy_ambiguous_never_guesses() {
+    for count in [1, 2] {
+        let root = tempfile::tempdir().unwrap();
+        let trash = delayed_destroy_dir(root.path());
+        fs::create_dir_all(&trash).unwrap();
+        for suffix in 0..count {
+            fs::write(
+                trash.join(format!(
+                    "block_segment_00000000000000000000.seg.deleted.{suffix}"
+                )),
+                format!("legacy {suffix}"),
+            )
+            .unwrap();
+        }
+        fs::write(slab_path(root.path(), 1), b"live").unwrap();
+        let store = BlockStore::new(root.path());
+        assert!(marker(root.path()).exists());
+        let report = store.purge_delayed_destroy_slabs_checked(0, [0]).unwrap();
+        if count == 1 {
+            assert_eq!(report.restored_block_slab_ids, vec![0]);
+            assert_eq!(store.read_slab(0).unwrap(), b"legacy 0");
+        } else {
+            assert!(report.restored_block_slab_ids.is_empty());
+            assert_eq!(report.restore_blocked_block_slab_ids, vec![0, 0]);
+            assert!(!slab_path(root.path(), 0).exists());
+        }
+    }
+}
+
+#[test]
+fn corrupt_missing_or_downgraded_identity_manifest_fails_closed() {
+    for corruption in [0, 1, 2] {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        store.install_slab(0, b"exact").unwrap();
+        let descriptors = store.slab_descriptors();
+        drop(store);
+        match corruption {
+            0 => fs::remove_file(slab_manifest_path(root.path())).unwrap(),
+            1 => fs::write(slab_manifest_path(root.path()), b"broken frame").unwrap(),
+            _ => fs::write(
+                slab_manifest_path(root.path()),
+                slab_manifest_wire::encode_slab_manifest(1, &descriptors),
+            )
+            .unwrap(),
+        }
+        let reopened = BlockStore::new(root.path());
+        assert!(reopened.read_slab(0).is_err());
+        assert!(reopened.install_slab(0, b"different").is_err());
+        assert_eq!(fs::read(slab_path(root.path(), 0)).unwrap(), b"exact");
+    }
+}
+
+#[test]
+fn wrong_anchor_inode_is_not_authority_even_with_same_length_and_payload() {
+    let root = tempfile::tempdir().unwrap();
+    let store = BlockStore::new(root.path());
+    store.install_slab(0, b"same bytes").unwrap();
+    drop(store);
+    fs::remove_file(slab_path(root.path(), 0)).unwrap();
+    fs::write(slab_path(root.path(), 0), b"same bytes").unwrap();
+    let reopened = BlockStore::new(root.path());
+    assert!(reopened.read_slab(0).is_err());
+    assert!(reopened.capture_slab_read(0).is_err());
+}
+
+#[test]
+fn lazy_binding_survives_restart_and_materialization_keeps_its_token() {
+    let root = tempfile::tempdir().unwrap();
+    let store = BlockStore::new(root.path());
+    collected(&store);
+    store
+        .install_lazy_checkpoint_slabs(&[LazyCheckpointSlab {
+            block_slab_id: 0,
+            physical_bytes: 5,
+            logical_bytes: 5,
+            ..Default::default()
+        }])
+        .unwrap();
+    let before = store.catalog().namespace.current[&0].clone();
+    let Binding::Lazy { token } = before else {
+        panic!("lazy binding missing");
+    };
+    drop(store);
+    let reopened = BlockStore::new(root.path());
+    let blocked = reopened
+        .purge_delayed_destroy_slabs_checked(0, [0])
+        .unwrap();
+    assert!(blocked.restored_block_slab_ids.is_empty());
+    assert!(!slab_path(root.path(), 0).exists());
+    reopened.install_slab(0, b"fresh").unwrap();
+    assert_eq!(
+        reopened.catalog().namespace.current[&0],
+        Binding::Root { token }
+    );
+    assert_eq!(reopened.read_slab(0).unwrap(), b"fresh");
+}
+
+#[test]
+fn shared_read_fence_refuses_mutation_until_exact_reader_finishes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = BlockStore::new(root.path());
+    store.install_slab(0, b"protected").unwrap();
+    let read = store.slab_read_guard(0).unwrap();
+    assert!(store.try_slab_operation(0).is_none());
+    assert_eq!(fs::read(slab_path(root.path(), 0)).unwrap(), b"protected");
+    drop(read);
+    assert!(store.try_slab_operation(0).is_some());
+}
+
+#[test]
+fn failed_owned_materialization_rolls_back_its_reservation_with_the_lazy_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let store = BlockStore::new(root.path());
+    store.install_slab(1, b"current").unwrap();
+    let header = super::super::record::encode_slab_owner(0, 42);
+    store
+        .install_lazy_checkpoint_slabs(&[LazyCheckpointSlab {
+            block_slab_id: 0,
+            physical_bytes: header.len() as u64,
+            ..Default::default()
+        }])
+        .unwrap();
+    let original = store.catalog().namespace.current[&0].clone();
+    let mut retained = BlockStoreReadSnapshot::new(&store);
+    slab_operations::ERROR.with(|slot| slot.set(Some("identity_after_rename")));
+    let failed = store.stage_transferred_slab(0, &header, Some(42), &mut retained, false);
+    slab_operations::ERROR.with(|slot| slot.set(None));
+    assert!(failed.is_err());
+    assert!(!retained.covers(0));
+    drop(retained);
+    drop(store);
+    let reopened = BlockStore::new(root.path());
+    assert_eq!(reopened.catalog().namespace.current[&0], original);
+    assert!(!owned_writer::reservation_path(root.path(), 0).exists());
+    assert_eq!(reopened.read_slab(1).unwrap(), b"current");
+    let mut retained = BlockStoreReadSnapshot::new(&reopened);
+    reopened
+        .stage_transferred_slab(0, &header, Some(42), &mut retained, false)
+        .unwrap();
+    assert!(retained.covers(0));
+    assert_eq!(
+        reopened
+            .read_slab_for_transfer_retained(&retained, 0)
+            .unwrap()
+            .0,
+        header
+    );
+}
+
+#[test]
+fn completion_invalidates_an_empty_scan_started_after_admission() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let store = BlockStore::new(root.path());
+    store.install_slab(0, b"retiring").unwrap();
+    store.install_slab(1, b"current").unwrap();
+    store
+        .append_block_of_object_for_shard(42, b"peer seed", None, None, 0)
+        .unwrap();
+    let (entered, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let collecting = store.clone();
+    let gc = std::thread::spawn(move || {
+        slab_operations::HOOK.with(|slot| {
+            *slot.borrow_mut() = Some((
+                "identity_before_transition",
+                Box::new(move |id| {
+                    assert_eq!(id, 0);
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(15)).unwrap();
+                }),
+            ))
+        });
+        collecting
+            .gc_slabs_before_with_live_refs_delayed_destroy(1, [1])
+            .unwrap()
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(store
+        .purge_delayed_destroy_slabs_older_than(0)
+        .unwrap()
+        .purged_block_slab_ids
+        .is_empty());
+    assert!(store.catalog().quarantine_known_empty);
+    let peer = store.clone();
+    let (done, completed) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let address = peer
+            .append_block_of_object_for_shard(42, b"peer progress", None, None, 1)
+            .unwrap();
+        peer.sync_relocation_destinations(42, [&address]).unwrap();
+        done.send(address).unwrap();
+    });
+    let observed = completed.recv_timeout(Duration::from_secs(5));
+    release.send(()).unwrap();
+    assert_eq!(gc.join().unwrap().delayed_destroy_block_slab_ids, vec![0]);
+    writer.join().unwrap();
+    assert!(!store.catalog().quarantine_known_empty);
+    assert_eq!(
+        store
+            .read(&observed.expect("GC held the shared catalog during namespace I/O"))
+            .unwrap(),
+        b"peer progress"
+    );
+    assert_eq!(
+        store
+            .purge_delayed_destroy_slabs_older_than(0)
+            .unwrap()
+            .purged_block_slab_ids,
+        vec![0]
+    );
+}
+
+#[test]
+fn legacy_root_plus_same_id_trash_is_not_a_proven_current_incarnation() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(delayed_destroy_dir(root.path())).unwrap();
+    fs::write(slab_path(root.path(), 0), b"unresolved root").unwrap();
+    fs::write(
+        delayed_destroy_dir(root.path()).join("block_segment_00000000000000000000.seg.deleted.1"),
+        b"unresolved history",
+    )
+    .unwrap();
+    let store = BlockStore::new(root.path());
+    assert!(store.read_slab(0).is_err());
+    assert!(store.capture_slab_read(0).is_err());
+    assert!(!marker(root.path()).exists());
+    assert_eq!(
+        fs::read(slab_path(root.path(), 0)).unwrap(),
+        b"unresolved root"
+    );
+}
+
+#[test]
+fn legacy_unknown_arrival_gets_a_full_window_not_an_old_payload_mtime() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(delayed_destroy_dir(root.path())).unwrap();
+    let path =
+        delayed_destroy_dir(root.path()).join("block_segment_00000000000000000000.seg.deleted.1");
+    fs::write(&path, b"legacy").unwrap();
+    File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        .unwrap();
+    let before = now_unix_ms();
+    let store = BlockStore::new(root.path());
+    let Binding::Quarantine { arrived_ms, .. } = store.catalog().namespace.current[&0].clone()
+    else {
+        panic!("unique legacy path lost its binding");
+    };
+    assert!(arrived_ms >= before);
+    let report = store
+        .purge_delayed_destroy_slabs_older_than(DELAYED_DESTROY_MIN_AGE_MS)
+        .unwrap();
+    assert_eq!(report.retained_too_young_block_slab_ids, vec![0]);
+    assert!(report.purged_block_slab_ids.is_empty());
+}
+
+#[test]
+fn stale_batch_cannot_act_through_a_new_ticket_for_the_same_id() {
+    for action in [Action::Install, Action::Quarantine] {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        store.install_slab(0, b"exact surviving bytes").unwrap();
+        fs::create_dir_all(delayed_destroy_dir(root.path())).unwrap();
+        let mut original = store.slab_operation(0).unwrap();
+        let plan = store.namespace_plan(0, action).unwrap();
+        let batch = store
+            .prepare_namespace(vec![plan], std::slice::from_mut(&mut original))
+            .unwrap();
+        drop(original);
+        let replacement = store.slab_operation(0).unwrap();
+        counts();
+        assert!(batch
+            .write_candidate(&store, &replacement, b"forbidden candidate")
+            .is_err());
+        assert!(batch.execute(&store, &replacement).is_err());
+        assert!(batch
+            .commit(&mut store.catalog(), std::slice::from_ref(&replacement))
+            .is_err());
+        assert!(batch
+            .cleanup(&store, std::slice::from_ref(&replacement))
+            .is_err());
+        assert_eq!(counts(), IoCounts::default());
+        assert_eq!(
+            fs::read(slab_path(root.path(), 0)).unwrap(),
+            b"exact surviving bytes"
+        );
+        store
+            .recover_namespace(std::slice::from_ref(&replacement))
+            .unwrap();
+        drop(replacement);
+        assert_eq!(store.read_slab(0).unwrap(), b"exact surviving bytes");
+    }
+}
+
+#[test]
+fn reports_and_scans_refuse_busy_or_failed_identity_authority() {
+    let root = tempfile::tempdir().unwrap();
+    let store = BlockStore::new(root.path());
+    store.install_slab(0, b"bytes").unwrap();
+    let ticket = store.slab_operation(0).unwrap();
+    assert!(store.slab_block_counts().is_err());
+    assert!(store.slab_reports().is_err());
+    assert!(store.corrupt_slab_ids().is_err());
+    assert!(store.stream_backed_slab_runtime_report().is_err());
+    drop(ticket);
+    assert!(store.slab_block_counts().is_ok());
+    drop(store);
+    fs::remove_file(slab_manifest_path(root.path())).unwrap();
+    let failed = BlockStore::new(root.path());
+    assert!(failed.slab_block_counts().is_err());
+    assert!(failed.slab_reports().is_err());
+    assert!(failed.corrupt_slab_ids().is_err());
+    assert!(failed.stream_backed_slab_runtime_report().is_err());
+}
+
+#[test]
+fn count_memo_cannot_reuse_a_same_length_same_mtime_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let options = BlockStoreOptions {
+        compression_enabled: false,
+        ..Default::default()
+    };
+    let store = BlockStore::with_options(root.path(), options);
+    let mut pair = encode_block_record(b"a", 0, None, None, options)
+        .unwrap()
+        .bytes;
+    pair.extend(
+        encode_block_record(b"b", 1, None, None, options)
+            .unwrap()
+            .bytes,
+    );
+    let payload = vec![b'x'; pair.len() - BLOCK_RECORD_HEADER_LEN];
+    let single = encode_block_record(&payload, 0, None, None, options)
+        .unwrap()
+        .bytes;
+    assert_eq!(pair.len(), single.len());
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1234);
+    store.install_slab(0, &pair).unwrap();
+    File::open(slab_path(root.path(), 0))
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    assert_eq!(store.slab_block_counts().unwrap()[0].2, 2);
+    store.install_slab(0, &single).unwrap();
+    File::open(slab_path(root.path(), 0))
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    super::super::SLAB_COUNT_FULL_READS.with(|cell| cell.set(0));
+    assert_eq!(store.slab_block_counts().unwrap()[0].2, 1);
+    assert_eq!(
+        super::super::SLAB_COUNT_FULL_READS.with(|cell| cell.get()),
+        1
+    );
+    assert_eq!(store.slab_block_counts().unwrap()[0].2, 1);
+    assert_eq!(
+        super::super::SLAB_COUNT_FULL_READS.with(|cell| cell.get()),
+        1
+    );
+}

@@ -271,7 +271,9 @@ pub(super) fn remove_obsolete_bucket_dump_install_markers(
     Ok(removed)
 }
 
-pub(super) fn bucket_dump_install_phase_counts(markers: &[BucketDumpInstallMarker]) -> (usize, usize, usize) {
+pub(super) fn bucket_dump_install_phase_counts(
+    markers: &[BucketDumpInstallMarker],
+) -> (usize, usize, usize) {
     let mut prepared = 0usize;
     let mut installed = 0usize;
     let mut unknown = 0usize;
@@ -330,8 +332,8 @@ where
 /// guards were inert -- they can only hold back a manifest that would otherwise be pruned, so
 /// their block counters were structurally stuck at zero.
 ///
-/// Anything older is now prunable unless a follower cursor or raft snapshot ref pins it, which
-/// is exactly what those cursors are for.
+/// Older images remain only for bucket coverage, the recovery anchor, or follower/snapshot
+/// dependencies.
 pub(super) fn retained_bucket_dump_manifest_ids<M>(manifests: &[M]) -> BTreeSet<String>
 where
     M: std::borrow::Borrow<BucketDumpManifest>,
@@ -368,7 +370,35 @@ where
             covered.extend(manifest.bucket_ids.iter().copied());
         }
     }
+    // Recovery chooses the highest WAL anchor, which need not be the newest index-log item.
+    if let Some(manifest) = manifests.iter().map(std::borrow::Borrow::borrow).max_by_key(|m| {
+        (m.wal_sequence, m.index_log_sequence, m.created_unix_ms)
+    }) {
+        retained.insert(manifest.manifest_id.clone());
+    }
     retained
+}
+
+#[cfg(test)]
+mod recovery_anchor_retention_tests {
+    use super::*;
+
+    #[test]
+    fn pruning_preserves_the_highest_wal_anchor_without_retaining_obsolete_images() {
+        let image = |id: &str, wal_sequence, index_log_sequence| BucketDumpManifest {
+            manifest_id: id.into(), wal_sequence, index_log_sequence,
+            bucket_ids: vec![1], ..Default::default()
+        };
+        let mut images = vec![image("obsolete", 2, 1), image("recovery", 10, 2), image("newest", 3, 3)];
+        assert_eq!(retained_bucket_dump_manifest_ids(&images),
+            BTreeSet::from(["newest".into(), "recovery".into()]));
+        images.push(image("advanced", 11, 4));
+        assert_eq!(retained_bucket_dump_manifest_ids(&images), BTreeSet::from(["advanced".into()]));
+        images.push(BucketDumpManifest { manifest_id: "empty".into(),
+            index_log_sequence: 5, ..Default::default() });
+        assert_eq!(retained_bucket_dump_manifest_ids(&images),
+            BTreeSet::from(["advanced".into(), "empty".into()]));
+    }
 }
 
 /// A cursor older than every manifest we kept: nothing retained can serve it. Named because the
@@ -376,7 +406,8 @@ where
 /// "safe" rather than as a mistake.
 pub(super) const FOLLOWER_PRECEDES_EVERY_MANIFEST: &str = "follower_cursor_precedes_every_manifest";
 /// The same for a raft snapshot reference.
-pub(super) const RAFT_SNAPSHOT_PRECEDES_EVERY_MANIFEST: &str = "raft_snapshot_precedes_every_manifest";
+pub(super) const RAFT_SNAPSHOT_PRECEDES_EVERY_MANIFEST: &str =
+    "raft_snapshot_precedes_every_manifest";
 
 #[track_caller]
 pub(super) fn bucket_dump_manifest_prune_plan_at(
@@ -386,7 +417,7 @@ pub(super) fn bucket_dump_manifest_prune_plan_at(
     raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
 ) -> Result<BucketDumpManifestPrunePlan, std::io::Error> {
     let manifests = list_bucket_dump_manifests_shared_at(index_dir, shard_id)?;
-    let mut retained = retained_bucket_dump_manifest_ids(&manifests);
+    let mut retained = retained_bucket_dump_manifest_ids_memoised(&manifests);
     let mut follower_blocks = Vec::new();
     let mut raft_snapshot_blocks = Vec::new();
     for cursor in follower_cursors
@@ -483,6 +514,20 @@ pub(super) fn bucket_dump_manifest_prune_plan_at(
             last_included_term: snapshot.last_included_term,
             reason: "raft_snapshot_anchor".to_string(),
         });
+    }
+    // EVERY RETAINED MANIFEST KEEPS THE MANIFESTS IT BUILDS ON. A delta is not installable without
+    // its base, so the anchors chosen above are closed under `base_manifest_id`. A chain that cannot
+    // be resolved keeps EVERY manifest: a smaller set is exactly the bug this closes.
+    let links = manifests.iter().map(|manifest| ChainLink::of(manifest)).collect::<Vec<_>>();
+    let anchors = retained.iter().cloned().collect::<Vec<_>>();
+    for anchor in anchors {
+        match chain_to_retain(&links, &anchor) {
+            Ok(chain) => retained.extend(chain),
+            Err(_) => {
+                retained.extend(manifests.iter().map(|manifest| manifest.manifest_id.clone()));
+                break;
+            }
+        }
     }
     let interrupted = interrupted_bucket_dump_installs_at(index_dir, shard_id)?
         .into_iter()
@@ -639,6 +684,65 @@ fn remember_manifest(
     });
 }
 
+struct PublishedCaptureFacts {
+    identity: ManifestFileIdentity,
+    checksum: String,
+    digests: BTreeMap<u32, super::storage_reporting::BucketFingerprintDigest>,
+    wal_floor: Option<u64>,
+}
+
+thread_local! {
+    static PUBLISHED_CAPTURE_FACTS: std::cell::RefCell<
+        BTreeMap<PathBuf, BTreeMap<PathBuf, PublishedCaptureFacts>>,
+    > = std::cell::RefCell::new(BTreeMap::new());
+}
+
+/// Retain small owner facts, not another copy of the manifest's whole-shard image.
+/// The listing must still read and checksum-verify the exact published document.
+pub(super) fn remember_published_capture(
+    index_dir: &Path,
+    manifest: &BucketDumpManifest,
+    metadata: Option<&std::fs::Metadata>,
+    mut digests: BTreeMap<u32, super::storage_reporting::BucketFingerprintDigest>,
+    wal_floor: Option<u64>,
+) {
+    if !manifest_parse_memo_enabled() {
+        return;
+    }
+    let Some(identity) = metadata.and_then(manifest_file_identity) else { return; };
+    let path = bucket_dump_manifest_path(index_dir, manifest.shard_id, &manifest.manifest_id);
+    let Some(dir) = path.parent().map(Path::to_path_buf) else { return; };
+    let coverage = manifest.bucket_ids.iter().copied().collect::<BTreeSet<_>>();
+    digests.retain(|bucket, _| coverage.contains(bucket));
+    PUBLISHED_CAPTURE_FACTS.with(|memo| {
+        memo.borrow_mut().entry(dir).or_default().insert(path,
+            PublishedCaptureFacts { identity, checksum: manifest.checksum.clone(), digests, wal_floor });
+    });
+}
+
+fn adopt_published_capture(
+    dir: &Path,
+    path: &Path,
+    identity: ManifestFileIdentity,
+    manifest: &std::sync::Arc<BucketDumpManifest>,
+) {
+    let facts = PUBLISHED_CAPTURE_FACTS.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let entries = memo.get_mut(dir)?;
+        let facts = entries.remove(path);
+        if entries.is_empty() { memo.remove(dir); }
+        facts
+    });
+    let Some(facts) = facts else { return; };
+    // A stat-before-read can observe an old inode before reading its replacement.
+    // Bind the facts to the verified document too, not just to the stat result.
+    if facts.identity != identity || facts.checksum != manifest.checksum || manifest.checksum.is_empty() {
+        return;
+    }
+    manifest_digests_memoised(manifest.shard_id, manifest, || Some(facts.digests));
+    let _ = manifest_wal_floor_memoised(manifest, || Ok(facts.wal_floor));
+}
+
 /// Bound the memo by the directory it describes, so a pruned manifest cannot be remembered for
 /// ever: a listing that saw the whole directory drops everything the directory no longer holds.
 fn retain_memoised_manifests(dir: &std::path::Path, present: &std::collections::BTreeSet<PathBuf>) {
@@ -649,6 +753,13 @@ fn retain_memoised_manifests(dir: &std::path::Path, present: &std::collections::
             if entries.is_empty() {
                 memo.remove(dir);
             }
+        }
+    });
+    PUBLISHED_CAPTURE_FACTS.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if let Some(entries) = memo.get_mut(dir) {
+            entries.retain(|path, _| present.contains(path));
+            if entries.is_empty() { memo.remove(dir); }
         }
     });
 }
@@ -666,6 +777,8 @@ pub(super) fn clear_bucket_dump_manifest_parse_memo() {
     MANIFEST_PARSE_MEMO.with(|memo| memo.borrow_mut().clear());
     MANIFEST_DIGEST_MEMO.with(|memo| memo.borrow_mut().clear());
     MANIFEST_WAL_FLOOR_MEMO.with(|memo| memo.borrow_mut().clear());
+    PUBLISHED_CAPTURE_FACTS.with(|memo| memo.borrow_mut().clear());
+    RETAINED_IDS_MEMO.with(|memo| memo.borrow_mut().clear());
 }
 
 type ManifestWalFloor = Result<Option<u64>, ()>;
@@ -686,10 +799,13 @@ pub(super) fn manifest_wal_floor_memoised(
         let cached = MANIFEST_WAL_FLOOR_MEMO.with(|memo| {
             let mut memo = memo.borrow_mut();
             memo.retain(|(manifest, _)| manifest.strong_count() > 0);
-            memo.iter().find(|(held, _)| std::sync::Weak::ptr_eq(held, &allocation))
+            memo.iter()
+                .find(|(held, _)| std::sync::Weak::ptr_eq(held, &allocation))
                 .map(|(_, floor)| *floor)
         });
-        if let Some(floor) = cached { return floor; }
+        if let Some(floor) = cached {
+            return floor;
+        }
     }
     let floor = compute();
     if enabled {
@@ -703,7 +819,8 @@ struct ManifestDigestEntry {
     /// Held, not just compared: the address is the key, and an address can only be reused once its
     /// allocation is freed, which this reference prevents for as long as the entry exists.
     manifest: std::sync::Arc<BucketDumpManifest>,
-    digests: Option<std::sync::Arc<BTreeMap<u32, super::storage_reporting::BucketFingerprintDigest>>>,
+    digests:
+        Option<std::sync::Arc<BTreeMap<u32, super::storage_reporting::BucketFingerprintDigest>>>,
 }
 
 /// THE FINGERPRINT DIGESTS OF MANIFESTS THIS THREAD HAS ALREADY DECODED.
@@ -728,6 +845,7 @@ thread_local! {
     static MANIFEST_DIGEST_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Digests describe only the owners in `bucket_ids`, not every owner in the embedded shard image.
 /// `compute` runs only for a manifest this thread has not computed for, and its answer -- including
 /// "this manifest cannot be fingerprinted" -- is kept with the manifest.
 pub(super) fn manifest_digests_memoised(
@@ -780,6 +898,87 @@ pub fn reset_manifest_digest_memo_counts() {
     MANIFEST_DIGEST_MISSES.with(|cell| cell.set(0));
 }
 
+struct RetainedIdsEntry {
+    /// Held, not just compared, so the addresses stay this list's identity for as long as the entry
+    /// exists (the digest memo above argues the same).
+    manifests: Vec<std::sync::Arc<BucketDumpManifest>>,
+    retained: BTreeSet<String>,
+}
+
+/// WHICH MANIFESTS THE SHARD KEEPS, FOR A LIST OF MANIFESTS THIS THREAD HAS ALREADY SEEN.
+///
+/// `retained_bucket_dump_manifest_ids` walks the manifests newest first and builds the set of every
+/// bucket they cover, so one call costs a set insert per bucket per retained manifest. It is a pure
+/// function of the manifests' content, a manifest is never rewritten, and the listing hands out the
+/// same `Arc` for as long as the file is unchanged -- so the same list of allocations is the same
+/// answer. The plan asked it on every round of a drained shard, where nothing moves: about half of
+/// one quiet round's instructions at a thousand keys.
+///
+/// A NEW MANIFEST, A PRUNED ONE, OR A REWRITTEN FILE IS A DIFFERENT LIST and misses. An entry lives
+/// only while something other than this memo holds every one of its manifests, the same bound the
+/// digest memo has.
+thread_local! {
+    static RETAINED_IDS_MEMO: std::cell::RefCell<Vec<RetainedIdsEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static RETAINED_IDS_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RETAINED_IDS_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn retained_bucket_dump_manifest_ids_memoised(
+    manifests: &[std::sync::Arc<BucketDumpManifest>],
+) -> BTreeSet<String> {
+    let enabled = manifest_parse_memo_enabled();
+    if enabled {
+        let hit = RETAINED_IDS_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            memo.retain(|entry| {
+                entry
+                    .manifests
+                    .iter()
+                    .all(|manifest| std::sync::Arc::strong_count(manifest) > 1)
+            });
+            memo.iter()
+                .find(|entry| {
+                    entry.manifests.len() == manifests.len()
+                        && entry
+                            .manifests
+                            .iter()
+                            .zip(manifests)
+                            .all(|(held, asked)| std::sync::Arc::ptr_eq(held, asked))
+                })
+                .map(|entry| entry.retained.clone())
+        });
+        if let Some(retained) = hit {
+            RETAINED_IDS_HITS.with(|cell| cell.set(cell.get().saturating_add(1)));
+            return retained;
+        }
+    }
+    RETAINED_IDS_MISSES.with(|cell| cell.set(cell.get().saturating_add(1)));
+    let retained = retained_bucket_dump_manifest_ids(manifests);
+    if enabled {
+        RETAINED_IDS_MEMO.with(|memo| {
+            memo.borrow_mut().push(RetainedIdsEntry {
+                manifests: manifests.to_vec(),
+                retained: retained.clone(),
+            });
+        });
+    }
+    retained
+}
+
+/// How many retained-set lookups this thread served from memory, and how many computed.
+pub fn retained_ids_memo_counts() -> (u64, u64) {
+    (
+        RETAINED_IDS_HITS.with(std::cell::Cell::get),
+        RETAINED_IDS_MISSES.with(std::cell::Cell::get),
+    )
+}
+
+/// Zero the two counts, so a probe measures a round rather than a thread's history.
+pub fn reset_retained_ids_memo_counts() {
+    RETAINED_IDS_HITS.with(|cell| cell.set(0));
+    RETAINED_IDS_MISSES.with(|cell| cell.set(0));
+}
 #[cfg(test)]
 thread_local! {
     static MANIFEST_PARSE_MEMO_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -844,6 +1043,41 @@ pub(super) fn list_bucket_dump_manifests_shared_at(
     index_dir: &std::path::Path,
     shard_id: ShardId,
 ) -> Result<Vec<std::sync::Arc<BucketDumpManifest>>, std::io::Error> {
+    list_bucket_dump_manifests_with_policy_at(index_dir, shard_id, false)
+}
+
+// Slabs belong to the store, including dumps for shards that are not loaded.
+pub(super) fn list_reclaim_manifests_at(
+    index_dir: &std::path::Path,
+) -> Result<Vec<std::sync::Arc<BucketDumpManifest>>, std::io::Error> {
+    let entries = match fs::read_dir(index_dir.join("slot-dumps")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut manifests = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|name| name.strip_prefix("shard-")) else {
+            continue;
+        };
+        let shard_id = name
+            .parse::<ShardId>()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        manifests.extend(list_bucket_dump_manifests_with_policy_at(
+            index_dir, shard_id, true,
+        )?);
+    }
+    Ok(manifests)
+}
+
+#[track_caller]
+fn list_bucket_dump_manifests_with_policy_at(
+    index_dir: &std::path::Path,
+    shard_id: ShardId,
+    strict: bool,
+) -> Result<Vec<std::sync::Arc<BucketDumpManifest>>, std::io::Error> {
     MANIFEST_DIR_LISTINGS.with(|cell| cell.set(cell.get().saturating_add(1)));
     {
         let caller = std::panic::Location::caller();
@@ -854,11 +1088,15 @@ pub(super) fn list_bucket_dump_manifests_shared_at(
     }
     let dir = bucket_dump_manifest_dir(index_dir, shard_id);
     let mut manifests = Vec::new();
-    if !dir.exists() {
-        return Ok(manifests);
-    }
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if !strict && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(manifests)
+        }
+        Err(error) => return Err(error),
+    };
     let mut present = std::collections::BTreeSet::new();
-    for entry in fs::read_dir(&dir)? {
+    for entry in entries {
         let entry = entry?;
         let path = entry.path();
         if !path
@@ -881,6 +1119,7 @@ pub(super) fn list_bucket_dump_manifests_shared_at(
             .and_then(manifest_file_identity);
         if let Some(identity) = identity {
             if let Some(manifest) = memoised_manifest(&dir, &path, identity) {
+                adopt_published_capture(&dir, &path, identity, &manifest);
                 MANIFEST_PARSE_HITS.with(|cell| cell.set(cell.get().saturating_add(1)));
                 manifests.push(manifest);
                 continue;
@@ -895,16 +1134,20 @@ pub(super) fn list_bucket_dump_manifests_shared_at(
         // files and reject checksum mismatches, keeping every valid manifest.
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
+            Err(error) if strict => return Err(error),
             Err(_) => continue,
         };
         MANIFEST_FILE_READS.with(|cell| cell.set(cell.get().saturating_add(1)));
-        MANIFEST_BYTES_READ
-            .with(|cell| cell.set(cell.get().saturating_add(bytes.len() as u64)));
+        MANIFEST_BYTES_READ.with(|cell| cell.set(cell.get().saturating_add(bytes.len() as u64)));
         if crate::engine::shard_write_guard::any_shard_guard_held() {
             MANIFEST_READS_UNDER_GUARD.with(|cell| cell.set(cell.get().saturating_add(1)));
         }
-        let Ok(mut manifest) = decode_bucket_dump_manifest(&bytes) else {
-            continue;
+        let mut manifest = match decode_bucket_dump_manifest(&bytes) {
+            Ok(manifest) => manifest,
+            Err(error) if strict => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+            }
+            Err(_) => continue,
         };
         if !manifest.checksum.is_empty() {
             // IN PLACE. The value is owned here, so the checksum payload can be produced by
@@ -913,12 +1156,19 @@ pub(super) fn list_bucket_dump_manifests_shared_at(
             // bucket summary once per manifest per listing.
             match bucket_dump_manifest_checksum_in_place(&mut manifest) {
                 Ok(expected) if expected == manifest.checksum => {}
+                _ if strict => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "dump manifest checksum mismatch",
+                    ))
+                }
                 _ => continue,
             }
         }
         let manifest = std::sync::Arc::new(manifest);
         if let Some(identity) = identity {
             remember_manifest(&dir, &path, identity, &manifest);
+            adopt_published_capture(&dir, &path, identity, &manifest);
         }
         manifests.push(manifest);
     }
@@ -976,6 +1226,12 @@ pub(super) fn latest_bucket_dump_manifest_at(
 /// image and all, which is the one cost the memo adds. Measured over one round at 20,000 records,
 /// the owned form cost 19 copies carrying 25,064,325 B; every site that moves to this one
 /// removes its share of that.
+///
+/// "Latest" is the last entry of the listing, which is ordered by index-log sequence. That is the
+/// newest manifest to be written, not the one with the highest WAL anchor (see
+/// `durable_recovery_bucket_dump_manifest_at`), so a caller that needs the manifest to recover from must not use
+/// this; one that needs only the size of the newest image, as the index stage's dump floor does,
+/// can.
 #[track_caller]
 pub(super) fn latest_bucket_dump_manifest_shared_at(
     index_dir: &std::path::Path,
@@ -1025,12 +1281,22 @@ pub(super) fn latest_bucket_dump_manifest_shared_at(
 ///
 /// `wal_reclaim_never_frees_what_the_default_load_path_replays` (engine/tests/expiry_scale.rs)
 /// drives the divergent state above and fails if this goes back to reading the index-log order.
+#[cfg(test)]
 #[track_caller]
 pub(super) fn durable_recovery_bucket_dump_manifest_at(
     index_dir: &std::path::Path,
     shard_id: ShardId,
 ) -> Option<BucketDumpManifest> {
-    list_bucket_dump_manifests_at(index_dir, shard_id)
+    durable_recovery_bucket_dump_manifest_shared_at(index_dir, shard_id)
+        .map(own_memoised_manifest)
+}
+
+#[track_caller]
+pub(super) fn durable_recovery_bucket_dump_manifest_shared_at(
+    index_dir: &std::path::Path,
+    shard_id: ShardId,
+) -> Option<std::sync::Arc<BucketDumpManifest>> {
+    list_bucket_dump_manifests_shared_at(index_dir, shard_id)
         .ok()?
         .into_iter()
         // Tie-broken by the index-log order this used to sort by, so a shard whose two orderings
@@ -1053,7 +1319,9 @@ pub(super) fn durable_recovery_bucket_dump_manifest_at(
 /// listing, of which one maintenance round takes many. Callers holding an owned manifest should
 /// use `bucket_dump_manifest_checksum_in_place`; this borrow-only entry point keeps the copy
 /// because there is nothing else it can do with a shared reference.
-pub(super) fn bucket_dump_manifest_checksum(manifest: &BucketDumpManifest) -> Result<String, Status> {
+pub(super) fn bucket_dump_manifest_checksum(
+    manifest: &BucketDumpManifest,
+) -> Result<String, Status> {
     let mut payload = manifest.clone();
     MANIFEST_CHECKSUM_CLONES.with(|cell| cell.set(cell.get().saturating_add(1)));
     bucket_dump_manifest_checksum_in_place(&mut payload)
@@ -1081,9 +1349,7 @@ pub(super) fn bucket_dump_manifest_checksum_in_place(
     result
 }
 
-fn finish_bucket_dump_manifest_checksum(
-    payload: &BucketDumpManifest,
-) -> Result<String, Status> {
+fn finish_bucket_dump_manifest_checksum(payload: &BucketDumpManifest) -> Result<String, Status> {
     MANIFEST_CHECKSUM_SERIALIZES.with(|cell| cell.set(cell.get().saturating_add(1)));
     let (digest, hashed) = bucket_dump_protobuf_digest(payload);
     MANIFEST_CHECKSUM_BYTES.with(|cell| cell.set(cell.get().saturating_add(hashed)));
@@ -1120,7 +1386,16 @@ pub(super) fn bucket_dump_generation_id(manifest: &BucketDumpManifest) -> String
     for block_slab_id in &manifest.block_slab_ids {
         digest.update(block_slab_id.to_le_bytes());
     }
+
     digest.update(manifest.index_sha256.as_bytes());
+    if manifest.version >= 4 {
+        digest.update(b"dump-wal-frames-v1");
+        for commitment in &manifest.wal_frames {
+            digest.update(commitment.log_id.to_le_bytes());
+            digest.update((commitment.sha256.len() as u64).to_le_bytes());
+            digest.update(commitment.sha256.as_bytes());
+        }
+    }
     if manifest.version >= 3 {
         digest.update(manifest.object_lifecycle.live_object_ids.to_le_bytes());
         digest.update(manifest.object_lifecycle.live_block_refs.to_le_bytes());
