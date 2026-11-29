@@ -2636,7 +2636,16 @@ mod tests {
         let retry = reopened.roll_slab_for_shard(0).unwrap();
         assert_eq!(retry.previous_block_slab_id, outgoing.block_slab_id());
         assert!(retry.new_block_slab_id > blocked_id);
-        assert_eq!(stored_slab_owner(root, blocked_id).unwrap(), Some(0));
+        // Recovery rolls the failed install intent back, reservation included; the id stays
+        // fenced by the durable high-water mark the intent was admitted under.
+        assert_eq!(stored_slab_owner(root, blocked_id).unwrap(), None);
+        assert!(reopened
+            .inner
+            .lock()
+            .unwrap()
+            .namespace
+            .highwater
+            .is_some_and(|high| high >= blocked_id));
         assert_eq!(fs::read(cursor_path(root, 42)).unwrap(), peer_cursor);
         let current = reopened
             .append_block_of_object_for_shard(0, b"current", None, None, 0)

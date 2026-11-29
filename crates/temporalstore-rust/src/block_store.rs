@@ -9716,7 +9716,10 @@ const RETIRED_NAMES: &[&str] = &[
         // DENOMINATORS, before the roll: the store's own id is BELOW the stranded one, so the
         // disk half of the derivation is the half that has to win here. Without this the test
         // would pass on a store that never needed the disk scan at all.
-        let active_before = store.slab_ids().unwrap();
+        // Read the directory itself: an unbound file at a slab name is never listed as a slab
+        // of this store, but it still holds its id.
+        let active_before = crate::block_store::slab_ids::slab_ids_at(dir.path()).unwrap();
+        assert!(!store.slab_ids().unwrap().contains(&stranded));
         assert!(
             active_before.contains(&stranded),
             "the stranded slab really is on disk: {active_before:?}"
