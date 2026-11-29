@@ -397,3 +397,40 @@ fn a_key_deleted_before_its_buckets_dump_and_re_created_after_it_is_kept() {
     assert_eq!(points(&restored, &key), vec![(2_000, 7)], "the re-created counter was lost or the old one came back");
     assert_eq!(number(&restored, &other), 4, "the other bucket's records after its dump were not applied once");
 }
+
+// ---------------------------------------------------------------------------------------------
+// (e) The boundary: one bucket dumped at S, with records at S - 1, S and S + 1.
+// ---------------------------------------------------------------------------------------------
+
+/// A BUCKET DUMPED AT S HOLDS ITS RECORD AT S, SO REPLAY SKIPS S - 1 AND S AND APPLIES S + 1.
+///
+/// The three records are re-executed increments of one key, so each applied record is visible as
+/// one unit. Replay starts below them (the rest of the shard is at the image's anchor), and the
+/// key's bucket is declared dumped at the middle record's sequence. Exactly one increment may land:
+/// a comparison that let the record AT S through would read 2, and no skip at all would read 3.
+#[test]
+fn a_bucket_dumped_at_s_skips_its_records_through_s_and_applies_the_one_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = fresh_store(dir.path());
+    let anchor = applied(&source).expect("the fresh store publishes an anchor");
+    let key = "boundary-counter".to_string();
+    let bucket = source.routing_bucket_for_key(SHARD, &key);
+    let before = append(&source, incr(&key));
+    let at = append(&source, incr(&key));
+    let after = append(&source, incr(&key));
+    // NON-VACUITY: three consecutive records, all past the image's anchor.
+    assert_eq!((at, after), (before + 1, before + 2));
+    assert!(before > anchor, "the records are not past the image's anchor");
+    drop(source);
+
+    planted::reset_skipped();
+    let restored = open_with(dir.path(), BucketDumpedSequences::whole(anchor).with_bucket(bucket, at));
+    assert_eq!(
+        number(&restored, &key),
+        1,
+        "records at {before} and {at} are held by a bucket dumped at {at} and must be skipped; the \
+         record at {after} must be applied"
+    );
+    assert_eq!(planted::skipped().0, 2, "exactly the records at S - 1 and S are skipped");
+    assert_eq!(applied(&restored), Some(after), "the applied sequence is the last record replayed");
+}
