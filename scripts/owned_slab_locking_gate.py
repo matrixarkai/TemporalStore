@@ -79,7 +79,7 @@ def main():
     rows = controls_from(json.loads((here / 'owned_slab_locking_controls.json').read_text()))
     folder = Path(os.environ.get('RUNNER_TEMP', tempfile.gettempdir())) / 'owned-slab-locking'
     folder.mkdir(parents=True, exist_ok=True)
-    receipt = dict(status='running', complete=False, expected=len(rows), results=[], started_at=time.time(),
+    receipt = dict(status='running', complete=False, expected=len(rows), results=[], failures=[], started_at=time.time(),
                    controls_sha256=ROWS_SHA256, replacement_mapping=REPLACEMENT)
     path = folder / 'receipt.json'
     write_receipt(path, receipt)
@@ -102,9 +102,20 @@ def main():
                     process.wait()
                     raise
             if log.stat().st_size > 8 * 1024 * 1024: raise ValueError('control log exceeded bounded size')
-            summary = require_one_pass(row['selector'], log.read_text(encoding='utf-8', errors='replace'), code)
+            # A failed control is recorded and the run goes on, so one run names every red
+            # control. The gate still passes only when every control passes.
+            try:
+                summary = require_one_pass(row['selector'], log.read_text(encoding='utf-8', errors='replace'), code)
+            except ValueError as failure:
+                print(f'FAILED {failure} (log {log.name})', flush=True)
+                receipt['failures'].append(dict(selector=row['selector'], log=log.name, exit_code=code, error=str(failure)))
+                write_receipt(path, receipt)
+                continue
             receipt['results'].append(dict(selector=row['selector'], command=argv, exit_code=code, summary=summary))
             write_receipt(path, receipt)
+        if receipt['failures']:
+            raise ValueError(f"{len(receipt['failures'])} of {receipt['expected']} controls failed: "
+                             + ', '.join(failure['selector'] for failure in receipt['failures']))
         if len(receipt['results']) != receipt['expected']: raise ValueError('control list did not finish')
         receipt.update(status='passed', complete=True)
     except BaseException as error:
