@@ -10,11 +10,17 @@ struct Counters {
     cancelled_write_bytes: u64,
     logical_read_bytes: u64,
     logical_write_bytes: u64,
+    /// COUNTS, not bytes. A round that moves almost no bytes can still be bound by how many
+    /// times it entered the kernel -- a directory listing is the case in point -- so a byte
+    /// column alone cannot explain where a stage's wall time goes. These come out of the same
+    /// `/proc/self/io` read as the byte columns, so naming them costs no additional syscall.
+    read_syscalls: u64,
+    write_syscalls: u64,
 }
 
 impl Counters {
     fn parse(source: &str) -> Option<Self> {
-        let mut values = [None; 5];
+        let mut values = [None; 7];
         for line in source.lines() {
             let (key, value) = line.split_once(':')?;
             let index = match key {
@@ -23,6 +29,8 @@ impl Counters {
                 "cancelled_write_bytes" => 2,
                 "rchar" => 3,
                 "wchar" => 4,
+                "syscr" => 5,
+                "syscw" => 6,
                 _ => continue,
             };
             if values[index].replace(value.trim().parse::<u64>().ok()?).is_some() {
@@ -33,6 +41,7 @@ impl Counters {
             read_bytes: values[0]?, write_bytes: values[1]?,
             cancelled_write_bytes: values[2]?, logical_read_bytes: values[3]?,
             logical_write_bytes: values[4]?,
+            read_syscalls: values[5]?, write_syscalls: values[6]?,
         })
     }
 
@@ -43,6 +52,8 @@ impl Counters {
             cancelled_write_bytes: self.cancelled_write_bytes.checked_sub(before.cancelled_write_bytes)?,
             logical_read_bytes: self.logical_read_bytes.checked_sub(before.logical_read_bytes)?,
             logical_write_bytes: self.logical_write_bytes.checked_sub(before.logical_write_bytes)?,
+            read_syscalls: self.read_syscalls.checked_sub(before.read_syscalls)?,
+            write_syscalls: self.write_syscalls.checked_sub(before.write_syscalls)?,
         })
     }
 }

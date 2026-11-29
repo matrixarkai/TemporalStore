@@ -48,6 +48,116 @@ fn arguments(args: &[String]) -> Args {
     result
 }
 
+/// One round's spend per stage, recovered without touching the hot path.
+///
+/// The runtime folds each round's stage spans into cumulative `total_us`/`max_us` and drops the
+/// rows, so the final snapshot can report a mean and a worst case but not a median -- and the
+/// figure this probe exists to be compared against is a median. The cumulative counters are
+/// exact, though, and the scheduler interval here (250 ms) is two orders of magnitude wider than
+/// this observer's 1 ms poll, so differencing consecutive rounds recovers each round's spend
+/// exactly. That keeps the per-round LATENCY detail entirely in the measuring process: no
+/// field, no allocation and no extra clock read on the maintenance loop. Per-stage
+/// ALLOCATION cannot be had this way, because nothing accumulates it, so that one is
+/// sampled at the stage boundary inside the loop -- where `counted_now` compiles to a
+/// literal `None` in any build without the `alloc-probe` feature.
+///
+/// A stage contributes a sample only in the rounds where it actually ran: `rounds_executed` is
+/// the gate. Recording a zero for a skipped stage would pull its median to zero and read as a
+/// stage that costs nothing, which is the opposite of what a skipped stage means.
+#[derive(Default)]
+struct RoundSamples {
+    stage_us: std::collections::BTreeMap<String, Vec<u64>>,
+    round_us: Vec<u64>,
+    prev_stage: std::collections::BTreeMap<String, (u64, u64)>,
+    prev_round_us_total: u64,
+    prev_loops: u64,
+    rounds_sampled: u64,
+    rounds_coalesced: u64,
+}
+
+impl RoundSamples {
+    /// Fold whatever has completed since the last call. Returns the round count observed.
+    ///
+    /// When more than one round lands between two polls the deltas cover both and cannot be
+    /// split, so they are counted as coalesced and dropped rather than attributed to one round.
+    /// At a 250 ms interval against a 1 ms poll this should stay zero; it is reported so a reader
+    /// can see that it did, instead of trusting that it did.
+    fn observe(&mut self, stats: &temporalstore_rust::data_node::DataNodeRuntimeStats) -> u64 {
+        let loops = stats.storage_manager_loops;
+        let advanced = loops.saturating_sub(self.prev_loops);
+        if advanced == 0 {
+            return loops;
+        }
+        let round_delta = stats
+            .storage_manager_round_us_total
+            .saturating_sub(self.prev_round_us_total);
+        if advanced == 1 {
+            self.round_us.push(round_delta);
+            self.rounds_sampled += 1;
+        } else {
+            self.rounds_coalesced += advanced;
+        }
+        for (stage, timing) in &stats.storage_manager_stage_timing {
+            let (prev_executed, prev_total) = self
+                .prev_stage
+                .get(stage)
+                .copied()
+                .unwrap_or((0, 0));
+            let executed_delta = timing.rounds_executed.saturating_sub(prev_executed);
+            let us_delta = timing.total_us.saturating_sub(prev_total);
+            if advanced == 1 && executed_delta > 0 {
+                self.stage_us.entry(stage.clone()).or_default().push(us_delta);
+            }
+            self.prev_stage
+                .insert(stage.clone(), (timing.rounds_executed, timing.total_us));
+        }
+        self.prev_round_us_total = stats.storage_manager_round_us_total;
+        self.prev_loops = loops;
+        loops
+    }
+
+    fn report(&self) -> serde_json::Value {
+        let mut stages = serde_json::Map::new();
+        for (stage, samples) in &self.stage_us {
+            stages.insert(stage.clone(), distribution(samples));
+        }
+        serde_json::json!({
+            "rounds_sampled": self.rounds_sampled,
+            "rounds_coalesced": self.rounds_coalesced,
+            "round": distribution(&self.round_us),
+            "stage": stages,
+        })
+    }
+}
+
+/// Nearest-rank percentiles over the samples actually collected.
+///
+/// `n` is published beside every figure on purpose. This probe runs at most 64 rounds, so a p99
+/// over its samples is the maximum wearing a percentile's name; p50 and p90 are the only order
+/// statistics a run this short supports, and quoting a third would invite a comparison the sample
+/// count cannot carry.
+fn distribution(samples: &[u64]) -> serde_json::Value {
+    if samples.is_empty() {
+        return serde_json::json!({"n": 0});
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let rank = |pct: f64| -> u64 {
+        let position = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
+        sorted[position.saturating_sub(1).min(sorted.len() - 1)]
+    };
+    let total: u64 = sorted.iter().sum();
+    serde_json::json!({
+        "n": sorted.len(),
+        "p50_us": rank(50.0),
+        "p90_us": rank(90.0),
+        "min_us": sorted[0],
+        "max_us": sorted[sorted.len() - 1],
+        "mean_us": total / sorted.len() as u64,
+        "total_us": total,
+    })
+}
+
 fn key(index: usize) -> String {
     let mut key = format!("k{index}");
     let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
@@ -265,8 +375,9 @@ fn main() {
         Duration::from_millis(250), options,
     );
     let scheduled_started = Instant::now();
+    let mut samples = RoundSamples::default();
     loop {
-        let completed = runtime.stats().storage_manager_loops;
+        let completed = samples.observe(&runtime.stats());
         assert!(completed <= args.rounds, "observer missed the requested round count");
         if completed == args.rounds { break; }
         assert!(scheduled_started.elapsed() < Duration::from_secs(600), "scheduler did not finish");
@@ -287,8 +398,9 @@ fn main() {
         "seed_us": seed_us, "scheduler_wall_us_including_intervals": scheduled_started.elapsed().as_micros(),
         "before": before, "after": after,
         "stage_timing": stats.storage_manager_stage_timing,
+        "per_round": samples.report(),
         "failed_rounds": stats.storage_manager_failed_rounds,
-        "timing_scope": "aggregate execution total/max; no per-round percentile or per-stage work attribution",
+        "timing_scope": "aggregate execution total/max, plus per-round p50/p90/min/max/mean per stage under per_round; no per-stage work attribution",
         "active_workload": "append and optional overwrite; no TTL workload",
         "path": "all-shards scheduler, compact execution reports",
     }));

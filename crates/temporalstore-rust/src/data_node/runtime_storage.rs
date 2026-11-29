@@ -502,6 +502,15 @@ struct LoopSpans {
     next_start_us: u64,
     rows: Vec<StorageManagerLoopStageSpan>,
     io: super::stage_io_probe::StageIoProbe,
+    /// The allocation counters as of the previous stage boundary, so each row is charged a
+    /// delta and not a running total.
+    ///
+    /// Folded to `(0, 0)` when nothing is counting, exactly as `restore_phase_probe` does, so
+    /// the arithmetic here stays one shape; whether anything counted is carried on the row
+    /// instead. Without the `alloc-probe` feature `counted_now` IS the literal `None`, so a
+    /// shipped build pays no atomic, no procfs read and no branch at a stage boundary.
+    previous_alloc: (u64, u64),
+    allocations_were_counted: bool,
 }
 
 impl LoopSpans {
@@ -509,11 +518,14 @@ impl LoopSpans {
         crate::engine::reset_stage_walk_charges();
         let io = super::stage_io_probe::StageIoProbe::from_environment();
         let now = std::time::Instant::now();
+        let counted = crate::alloc_probe::counted_now();
         Self {
             started: now,
             next_start_us: 0,
             rows: Vec::new(),
             io,
+            previous_alloc: counted.unwrap_or((0, 0)),
+            allocations_were_counted: counted.is_some(),
         }
     }
 
@@ -534,12 +546,21 @@ impl LoopSpans {
         // offsets before subtracting so rounding cannot leave a gap.
         let end_offset_us = now().duration_since(self.started).as_micros() as u64;
         let start_offset_us = std::mem::replace(&mut self.next_start_us, end_offset_us);
+        // Charge this stage what the allocator counted since the previous boundary. The
+        // counters are process-global, so a stage running while another thread allocates is
+        // charged that thread's work too; maintenance runs one thread per shard, which is what
+        // makes the attribution meaningful here.
+        let alloc_now = crate::alloc_probe::counted_now().unwrap_or((0, 0));
+        let previous_alloc = std::mem::replace(&mut self.previous_alloc, alloc_now);
         self.rows.push(StorageManagerLoopStageSpan {
             stage: stage.to_string(),
             executed: executed.last().map(String::as_str) == Some(stage),
             start_offset_us,
             duration_us: end_offset_us - start_offset_us,
             walk: crate::engine::take_stage_walk_charges(),
+            alloc_calls: alloc_now.0.saturating_sub(previous_alloc.0),
+            alloc_bytes: alloc_now.1.saturating_sub(previous_alloc.1),
+            allocations_were_counted: self.allocations_were_counted,
         });
     }
 }
@@ -585,12 +606,38 @@ impl DataNodeRuntime {
         self.storage_manager_pressure_snapshot_with_report_details(shard_id, options, true)
     }
 
+/// Charge a named sub-phase of the pressure snapshot, as `pressure_snapshot.<phase>`.
+///
+/// The rows land in the same per-stage timing table the loop's own stages use, so the stage
+/// report, the metrics endpoint and the probe's per-round percentiles all pick them up with no
+/// further change -- the probe iterates whatever keys the table holds.
+///
+/// ONE lock acquisition for the whole set, unlike `record_gc_phase` which takes it per phase.
+/// This stage is the one under suspicion, so an instrument that added five acquisitions to the
+/// round would be measuring partly itself.
+fn record_pressure_phases(
+    inner: &super::DataNodeRuntimeInner,
+    phases: &[(&str, u64)],
+) {
+    let mut stats = inner.stats.lock().expect("runtime stats lock poisoned");
+    for (phase, us) in phases {
+        let timing = stats
+            .storage_manager_stage_timing
+            .entry(format!("pressure_snapshot.{phase}"))
+            .or_default();
+        timing.rounds_executed += 1;
+        timing.total_us = timing.total_us.saturating_add(*us);
+        timing.max_us = timing.max_us.max(*us);
+    }
+}
+
     pub(super) fn storage_manager_pressure_snapshot_with_report_details(
         &self,
         shard_id: ShardId,
         options: &StorageManagerOptions,
         detailed_report: bool,
     ) -> (StorageManagerPressureSnapshot, StorageLifecyclePlan) {
+        let phase_started = std::time::Instant::now();
         let (plan, undumped_wal_bytes) = self
             .inner
             .engine
@@ -617,7 +664,11 @@ impl DataNodeRuntime {
                 invalidate_cache: false,
                 warm_cache: false,
             }, detailed_report);
+        let plan_us = phase_started.elapsed().as_micros() as u64;
+        let phase_started = std::time::Instant::now();
         let cache = self.inner.engine.cache().pressure_snapshot();
+        let cache_us = phase_started.elapsed().as_micros() as u64;
+        let phase_started = std::time::Instant::now();
         // THE NUMBER THAT WAS MISSING. Every memory term below was a cache term, so a shard whose
         // bucket index is large and whose cache is small -- the exact shape eviction exists for --
         // read as carrying no memory and was never asked to give any back.
@@ -626,6 +677,7 @@ impl DataNodeRuntime {
         // per-block entries are what a release frees: the pressure this reports falls when the
         // evict stage acts on it, which is what makes it a gate and not a klaxon.
         let bucket_index_resident_bytes = self.inner.engine.bucket_index_resident_bytes(shard_id);
+        let resident_bytes_us = phase_started.elapsed().as_micros() as u64;
         // Mirrors `apply_storage_eviction`'s own gate term for term, so the reported signal and
         // the real decision cannot drift apart. ONE TERM, because that gate now reads one term:
         // this shard's resident index. The four cache terms it used to carry came from
@@ -645,12 +697,27 @@ impl DataNodeRuntime {
             .saturating_add(cache.async_writeback_queue_bytes)
             .saturating_add(cache.async_writeback_queue_depth)
             .saturating_add(bucket_index_resident_bytes);
+        let phase_started = std::time::Instant::now();
         let log_pressure = self.inner.engine.storage_log_pressure_report(shard_id);
+        let log_pressure_us = phase_started.elapsed().as_micros() as u64;
+        // TIMED SEPARATELY BECAUSE IT IS AN ACQUISITION, not work. A stage that is slow
+        // because it waited for a lock and one that is slow because it computed something
+        // are different defects with different fixes, and a single stage total cannot tell
+        // them apart.
+        let phase_started = std::time::Instant::now();
         let queue = self
             .inner
             .queue
             .lock()
             .expect("runtime queue lock poisoned");
+        let queue_lock_us = phase_started.elapsed().as_micros() as u64;
+        Self::record_pressure_phases(&self.inner, &[
+            ("plan", plan_us),
+            ("cache", cache_us),
+            ("resident_bytes", resident_bytes_us),
+            ("log_pressure", log_pressure_us),
+            ("queue_lock", queue_lock_us),
+        ]);
         (
             StorageManagerPressureSnapshot {
                 shard_id,
@@ -2139,6 +2206,9 @@ impl DataNodeRuntime {
                 timing.rounds_executed += 1;
                 timing.total_us = timing.total_us.saturating_add(row.duration_us);
                 timing.max_us = timing.max_us.max(row.duration_us);
+                timing.alloc_calls = timing.alloc_calls.saturating_add(row.alloc_calls);
+                timing.alloc_bytes = timing.alloc_bytes.saturating_add(row.alloc_bytes);
+                timing.allocations_were_counted = row.allocations_were_counted;
             }
             stats.storage_manager_loops.saturating_sub(1)
         };
