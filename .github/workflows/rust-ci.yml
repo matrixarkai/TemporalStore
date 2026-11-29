@@ -817,6 +817,7 @@ jobs:
             block_store::durable_namespace::tests::lazy_binding_survives_restart_and_materialization_keeps_its_token \
             block_store::durable_namespace::tests::shared_read_fence_refuses_mutation_until_exact_reader_finishes \
             block_store::durable_namespace::tests::failed_owned_materialization_rolls_back_its_reservation_with_the_lazy_binding \
+            block_store::owned_writer::tests::failed_slab_publication_preserves_reservation_and_writer_cursors \
             block_store::durable_namespace::tests::completion_invalidates_an_empty_scan_started_after_admission \
             block_store::durable_namespace::tests::legacy_root_plus_same_id_trash_is_not_a_proven_current_incarnation \
             block_store::durable_namespace::tests::legacy_unknown_arrival_gets_a_full_window_not_an_old_payload_mtime \
@@ -840,7 +841,7 @@ jobs:
             fi
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" -eq 32 ] || { echo '::error::expected all 32 slab lifecycle tests to execute and pass'; exit 1; }
+          [ "$passed_tests" -eq 33 ] || { echo '::error::expected all 33 slab lifecycle tests to execute and pass'; exit 1; }
 
       - name: Retain slab lifecycle execution evidence
         if: always()
