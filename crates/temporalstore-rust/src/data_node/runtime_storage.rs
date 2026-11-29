@@ -1424,7 +1424,15 @@ fn record_pressure_phases(
                 .remove(&shard_id);
         }
         let page_log_reclaim = if options.enable_block_gc {
-            self.reclaim_page_log(shard_id, &options, &pressure)
+            // TIMED AS ITS OWN ROW. A round that only reclaims the log runs no collection and
+            // writes no other `reclaim_page.<phase>` row, so its whole duration used to appear as
+            // `reclaim_page` with nothing beneath it, read as page work it never was.
+            let log_started = std::time::Instant::now();
+            let reclaimed = self.reclaim_page_log(shard_id, &options, &pressure);
+            if reclaimed.is_some() {
+                super::task_execution::record_gc_phase(&self.inner, "wal_reclaim", log_started);
+            }
+            reclaimed
         } else {
             None
         };
