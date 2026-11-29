@@ -150,6 +150,9 @@ fn range_reload_while_publication_is_parked_keeps_the_prepared_empty_owner_pendi
         shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
     }).ok);
     run(&engine, Command::StringSet { key: "reload-predecessor".into(), value: b"anchor".to_vec() });
+    // The manifest validates portable slab dependencies. Move this real WAL-backed
+    // value to a physical slab while preserving the async write and IndexLog cut.
+    assert_eq!(engine.materialize_synthetic_blocks(1), 1);
     let prime = engine.create_bucket_dump_manifest_and_clear(
         1, vec![engine.routing_bucket_for_key(1, "reload-predecessor")], true,
     ).unwrap();

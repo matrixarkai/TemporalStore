@@ -3390,7 +3390,7 @@ pub(crate) fn execute_on_shard(
             ) {
                 // THE INSTALL BELOW FILES THIS BLOCK, and records its outcome once. Filing it here as
                 // well wrote the same outcome into the log record twice.
-                super::recorded_map::install_element::<super::recorded_map::ListKind>(
+                super::recorded_map::install_appended_element::<super::recorded_map::ListKind>(
                     shard,
                     shard_id,
                     &key,
@@ -4615,6 +4615,61 @@ pub(crate) fn execute_on_shard(
                 CommandResponse::Aggregate { value }
             }
         }
+        Command::FeatureReduceQuery {
+            key,
+            start_ms,
+            end_ms,
+            reducer,
+            rounding,
+            scale,
+            count,
+        } => {
+            if drop_if_expired(cache, shard_id, shard, &key) {
+                mutated = true;
+                return ExecuteOutcome {
+                    response: CommandResponse::Aggregate { value: 0 },
+                    mutated,
+                };
+            }
+            // The same points the name-based aggregate reads, in the same order, each parsed in
+            // place and dropped when it is not a number.
+            let mut block_keys = crate::engine::BlockKeys::new();
+            let value = shard
+                .features()
+                .get(&key[..])
+                .map(|series| {
+                    let points = series
+                        .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
+                        .take(count.unwrap_or(feature_max_size))
+                        .filter_map(|(timestamp_ms, address)| {
+                            read_feature_value_with(
+                                cache,
+                                block_store,
+                                shard_id,
+                                timestamp_ms,
+                                address,
+                                BlockIdentity::of(shard_id, "feature", &key, None),
+                                Some(block_routing_bucket(
+                                    &key,
+                                    start_routing_bucket,
+                                    end_routing_bucket,
+                                )),
+                                &mut block_keys,
+                                parse_i64_slice,
+                            )
+                            .flatten()
+                            .map(|number| (timestamp_ms, number))
+                        });
+                    super::window_aggregate::reduce_typed(
+                        &reducer, rounding, scale, start_ms, end_ms, points,
+                    )
+                })
+                .unwrap_or(Ok(0));
+            match value {
+                Ok(value) => CommandResponse::Aggregate { value },
+                Err(_) => CommandResponse::Empty,
+            }
+        }
         Command::SequenceAdd { key, rows } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
             let routing_bucket =
@@ -4630,7 +4685,7 @@ pub(crate) fn execute_on_shard(
                 "feature",
                 &key,
             );
-            let series = slot_for_write(shard.features_mut(), &key);
+            let series = object_slot_for_write(shard.features_mut(), &key);
             // PROTOBUF ONLY: the same wire form `FeatureAppend` rows hold, so both read paths decode
             // it. There is no JSON encode path here; see `sequence_row_value`.
             let points = rows

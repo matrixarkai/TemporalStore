@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod background_flush;
+mod catalog_prefix_gc;
+pub(crate) use catalog_prefix_gc::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
+#[cfg(test)]
+pub(crate) use catalog_prefix_gc::{take_prefix_work_for_test, BEFORE_PREFIX_SCAN};
 
 use crate::block_store::ElementEntry;
 use crate::types::ShardId;
@@ -325,8 +329,6 @@ pub(crate) mod probe {
 pub enum IndexLogError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
     /// A committed, newline-terminated served-index-log record failed its per-record
     /// integrity envelope (framing length / SHA-256 digest) or violated delta
     /// sequence-continuity. Surfaced as data loss so the load aborts instead of silently
@@ -487,7 +489,7 @@ thread_local! {
 }
 
 /// One delta record as protobuf payload bytes: the container byte for codec 3, then the message.
-fn encode_delta_protobuf_into<K: serde::Serialize>(
+fn encode_delta_protobuf_into<K: crate::engine::key_state_wire::KeyStateBlob>(
     record: &IndexDeltaRecord<K>,
     out: &mut Vec<u8>,
 ) -> Result<(), IndexLogError> {
@@ -2076,6 +2078,10 @@ impl serde::Serialize for KeyState {
 /// log file as `IndexLogRecord`; the two are distinguished on read by the presence of the
 /// `items`/`meta` fields, so legacy whole-index records replay untouched.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "K: crate::engine::key_state_wire::KeyStateBlob",
+    deserialize = "K: crate::engine::key_state_wire::KeyStateBlob"
+))]
 pub struct IndexDeltaRecord<K = serde_json::Value> {
     #[serde(rename = "s")]
     pub shard_id: ShardId,
@@ -2101,14 +2107,15 @@ pub struct IndexDeltaRecord<K = serde_json::Value> {
     /// every block of each of them, every time.
     #[serde(rename = "u", default)]
     pub upsert: bool,
-    /// Opaque per-touched-key state blobs (one JSON object per key) carrying the
+    /// Opaque per-touched-key state blobs (one protobuf message per key, see
+    /// `engine::key_state_wire`) carrying the
     /// authoritative post-write value of the maps that are NOT reconstructable from a
     /// single block-index entry -- packed timestamped series (feature membership survives
     /// eviction) and the non-block maps (TTL, control-state change/selection, context
     /// nodes). Opaque here so the index-log layer stays decoupled from `ShardState`; the
     /// engine builds and applies them. Replaying these on load pins the exact membership a
     /// write produced, so reconstruction from physical blocks cannot resurrect evicted data.
-    #[serde(rename = "ks", default)]
+    #[serde(rename = "ks", default, with = "crate::engine::key_state_wire::blobs")]
     pub key_states: Vec<K>,
     /// The one object key every item carries, when at least two items carry the same one.
     ///
@@ -2696,8 +2703,9 @@ struct IndexStreamCounters {
 /// One sealed piece as the gate's ledger remembers it: what the piece's NAME says it holds and what
 /// its file measured when it was sealed. `span` is `None` for a file under a sealed name that does
 /// not parse, which the gate counts by size and never by records, exactly as a directory walk does.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SealedPieceFact {
+    path: PathBuf,
     span: Option<IndexSegmentSpan>,
     bytes: u64,
 }
@@ -2718,10 +2726,13 @@ struct IndexLogInner {
     active_gate_records_by_shard: HashMap<ShardId, ActiveIndexGateRecords>,
     /// Every SEALED piece of each shard, in log order, so the index-GC gate is arithmetic over
     /// memory instead of a directory listing and a `stat` per piece. Built by one listing the first
-    /// time a shard's gate is asked and kept in step at the only three places the sealed set
-    /// changes: the seal in `append_*`, and the two unlinkers, which drop it. Absent means "not
-    /// known", never "empty". One store instance per log directory is what makes this sound.
-    sealed_ledger_by_shard: HashMap<ShardId, Vec<SealedPieceFact>>,
+    /// time a shard's gate is asked and updated at the seal and unlink boundaries. A successful
+    /// sweep retains the remaining facts after verifying the inventory and syncing the directory.
+    /// Absent means unknown. One writer store per log directory makes the facts reusable.
+    sealed_ledger_by_shard: HashMap<ShardId, VecDeque<SealedPieceFact>>,
+    catalog_prefix_cursor: Option<catalog_prefix_gc::PrefixCursor>,
+    sealed_catalog_inventory_verified: bool,
+    verified_sealed_bytes: u64,
     /// MANIFEST-CONFORMANCE FOLD: the index-log byte length recorded at the last catalog dump, per
     /// shard. `undumped_len_since_dump` subtracts this from the current on-disk length to get the
     /// undumped gap that drives the threshold-dump cadence. Reset to 0
@@ -2775,10 +2786,14 @@ impl IndexLogInner {
     /// A new piece always has the highest sequence, so appending keeps the ledger in log order.
     fn note_sealed_piece(&mut self, shard_id: ShardId, span: IndexSegmentSpan, bytes: u64) {
         if let Some(ledger) = self.sealed_ledger_by_shard.get_mut(&shard_id) {
-            ledger.push(SealedPieceFact {
+            ledger.push_back(SealedPieceFact {
+                path: sealed_index_log_path(&self.root, shard_id, span),
                 span: Some(span),
                 bytes,
             });
+            if self.sealed_catalog_inventory_verified {
+                self.verified_sealed_bytes = self.verified_sealed_bytes.saturating_add(bytes);
+            }
         }
     }
 
@@ -2787,8 +2802,9 @@ impl IndexLogInner {
         if self.sealed_ledger_by_shard.contains_key(&shard_id) {
             return;
         }
+        self.sealed_catalog_inventory_verified = false;
         let active = index_log_path(&self.root, shard_id);
-        let mut facts = Vec::new();
+        let mut facts = VecDeque::new();
         for path in index_log_segment_paths(&self.root, shard_id) {
             if path == active {
                 continue;
@@ -2797,12 +2813,43 @@ impl IndexLogInner {
             let Ok(metadata) = path.metadata() else {
                 continue;
             };
-            facts.push(SealedPieceFact {
+            facts.push_back(SealedPieceFact {
                 span: sealed_index_log_span(&path, shard_id),
+                path,
                 bytes: metadata.len(),
             });
         }
         self.sealed_ledger_by_shard.insert(shard_id, facts);
+    }
+
+    fn reclaim_sealed_prefix(
+        &mut self,
+        inventory: &IndexGcInventory,
+        covered: impl FnMut(&Path, IndexSegmentSpan) -> bool,
+    ) -> Result<IndexGcRemovedPrefix, IndexLogError> {
+        let shard_id = self.shard_id;
+        let result = inventory.unlink_prefix(covered, |path| fs::remove_file(path), sync_index_gc_parent);
+        if let Some(ledger) = self.sealed_ledger_by_shard.get_mut(&shard_id) {
+            match &result {
+                Ok(removed) if removed.directory_synced
+                    && ledger.len() == inventory.sealed.len()
+                    && ledger.iter().zip(&inventory.sealed).all(|(fact, piece)| {
+                        piece.regular && piece.bytes.is_some_and(|bytes| {
+                            fact.path == piece.path && fact.span == Some(piece.span) && fact.bytes == bytes
+                        })
+                    }) =>
+                {
+                    drop(ledger.drain(..removed.segments));
+                    if self.sealed_catalog_inventory_verified {
+                        self.verified_sealed_bytes = self.verified_sealed_bytes.saturating_sub(removed.bytes);
+                    }
+                }
+                _ => {
+                    self.sealed_ledger_by_shard.remove(&shard_id);
+                }
+            }
+        }
+        result
     }
 
     /// Make the log directory if `new` could not, and then never ask again.
@@ -3296,6 +3343,9 @@ impl LocalIndexLogStore {
                 active_span_by_shard: HashMap::new(),
                 active_gate_records_by_shard: HashMap::new(),
                 sealed_ledger_by_shard: HashMap::new(),
+                catalog_prefix_cursor: None,
+                sealed_catalog_inventory_verified: false,
+                verified_sealed_bytes: 0,
                 last_dumped_len_by_shard: HashMap::new(),
                 last_dumped_at_by_shard: HashMap::new(),
                 encode_scratch: Vec::new(),
@@ -3508,8 +3558,27 @@ impl LocalIndexLogStore {
                 durable,
                 Relocation::default(),
                 None,
+                None,
             )
         })
+    }
+
+    /// The catalog is the recovery metadata restatement for a published checkpoint.
+    /// Return a reclaim capability only after this exact append's file barrier.
+    pub(crate) fn append_catalog_for_gc(
+        &self,
+        shard_id: ShardId,
+        meta: MetaItem,
+        captured_through: u64,
+    ) -> Result<(u64, Option<CatalogIndexGc>), IndexLogError> {
+        let anchor = meta.start_wal_sequence;
+        let mut authority = None;
+        let capture = (anchor > 0 && !meta.slabs.is_empty()).then_some((captured_through, &mut authority));
+        let sequence = self.append_delta_inner(
+            shard_id, Vec::new(), Vec::new(), Some(anchor), Some(meta), false, true,
+            Relocation::default(), None, capture,
+        )?;
+        Ok((sequence, authority))
     }
 
     /// A detached expiry delta is valid only at its current accepted WAL cut.
@@ -3528,6 +3597,7 @@ impl LocalIndexLogStore {
                 durable,
                 Relocation::default(),
                 wal,
+                None,
             )
         })
     }
@@ -3572,6 +3642,7 @@ impl LocalIndexLogStore {
                 true,
                 Relocation { from, elements },
                 None,
+                None,
             )
         })
     }
@@ -3588,6 +3659,7 @@ impl LocalIndexLogStore {
         durable: bool,
         relocation: Relocation,
         expiry_wal: Option<&crate::wal::LocalWriteAheadLogStore>,
+        catalog_gc: Option<(u64, &mut Option<CatalogIndexGc>)>,
     ) -> Result<u64, IndexLogError> {
         if bulk_ingest_mode() || !indexlog_enabled() {
             return Ok(0);
@@ -3732,6 +3804,12 @@ impl LocalIndexLogStore {
             let ticket = active.gate.register_write();
             (active, ticket)
         });
+        let catalog_origin = catalog_gc.as_ref().and_then(|(captured_through, _)| {
+            CatalogIndexGc::capture(
+                &self.streams, shard_id, &file, record.applied_wal_sequence?,
+                next_sequence, *captured_through,
+            )
+        });
         drop(inner);
         if let Some((active, ticket)) = barrier {
             #[cfg(test)]
@@ -3748,6 +3826,9 @@ impl LocalIndexLogStore {
                 file.sync_data()?;
                 active.sync_directory()
             })?;
+            if let Some((_, output)) = catalog_gc {
+                *output = catalog_origin;
+            }
         }
         Ok(next_sequence)
     }
@@ -3848,7 +3929,7 @@ impl LocalIndexLogStore {
     /// not read. The watermark is still carried across it from its name, so a hole ON a piece
     /// boundary is still refused; a hole INSIDE a declined piece is not. That is a strictly
     /// smaller concession than the one this project has already made: the post-dump sweep
-    /// UNLINKS a piece on the same predicate ([`drop_reflected_index_segments`]), so a piece
+    /// UNLINKS a piece on the same predicate (the reflected sweep), so a piece
     /// this fold declines to read is a piece reclaim would delete unread.
     pub fn for_each_delta_record_above_anchor(
         &self,
@@ -4277,7 +4358,7 @@ impl LocalIndexLogStore {
     ///
     /// The gate wants three numbers -- the log's size, how many records it holds, and how many of
     /// them sit below a retain floor -- and used to get the last two by scanning the whole log and
-    /// decoding every record. That is the cost `drop_covered_index_segments` stopped paying: a
+    /// decoding every record. That is the cost sealed prefix reclaim stopped paying: a
     /// sealed piece's name already carries `start`, `end` and its highest WAL anchor, so
     ///
     /// - the piece holds `end - start` records, because sequences are assigned `last + 1` with no
@@ -4598,32 +4679,24 @@ impl LocalIndexLogStore {
         let _lock_span = probe::SweepLockSpan::new();
         fs::create_dir_all(&inner.root)?;
         let root = inner.root.clone();
-        let path = index_log_path(&root, shard_id);
-        if !index_log_segment_paths(&root, shard_id)
-            .iter()
-            .any(|piece| piece.exists())
-        {
+        // Capture sealed names and sizes once under the stream writer. Use the same
+        // inventory for unlink and reporting. Only the active file can change below.
+        let inventory = IndexGcInventory::capture(&root, shard_id);
+        let Some(bytes_before) = inventory.bytes_before() else {
+            inner.sealed_ledger_by_shard.remove(&shard_id);
             return Ok(IndexLogGcReport {
                 shard_id,
                 retain_from_sequence,
                 max_entries_per_round,
                 ..IndexLogGcReport::default()
             });
-        }
+        };
+        let path = &inventory.active;
+        let IndexGcRemovedPrefix {
+            segments: dropped_segments, bytes: dropped_segment_bytes, records: dropped_records, ..
+        } = inner.reclaim_sealed_prefix(&inventory, |_, span| span.end <= retain_from_sequence)?;
 
-        let bytes_before = index_log_total_bytes(&root, shard_id);
-        // Whole earlier pieces first. A piece whose sequences all sit below the floor is unlinked
-        // without being opened, so what it HELD costs nothing -- which is the point: this round
-        // used to pay for every record it kept.
-        let dropped = drop_covered_index_segments(&root, shard_id, retain_from_sequence);
-        // Forgotten when any piece went, and when the unlinks failed part-way: a partial failure
-        // leaves the set changed. The ledger is rebuilt by one listing the next time the gate asks.
-        if dropped.as_ref().map_or(true, |(pieces, _, _)| *pieces > 0) {
-            inner.sealed_ledger_by_shard.remove(&shard_id);
-        }
-        let (dropped_segments, dropped_segment_bytes, dropped_records) = dropped?;
-
-        repair_index_gc_active_tail(&inner, shard_id, &path)?;
+        repair_index_gc_active_tail(&inner, shard_id, path)?;
         let mut records_before = 0usize;
         let mut removed_this_round = 0usize;
         let mut removable_records_before_budget = 0usize;
@@ -4632,7 +4705,7 @@ impl LocalIndexLogStore {
         if path.exists() {
             let mut tally = IndexLogReadTally::start();
             // By frame, not by line: see the fold path above.
-            let mut reader = BufReader::new(open_index_log_read(&path, &mut tally)?);
+            let mut reader = BufReader::new(open_index_log_read(path, &mut tally)?);
             while let Some((frame_bytes, payload)) = crate::log_framing::read_frame(&mut reader)? {
                 if payload.iter().all(|byte| byte.is_ascii_whitespace()) {
                     continue;
@@ -4684,11 +4757,11 @@ impl LocalIndexLogStore {
                 crate::durability_metrics::record_barrier("engine_index_log_gc");
                 temp.sync_all()?;
             }
-            fs::rename(&temp_path, &path)?;
+            fs::rename(&temp_path, path)?;
             inner.invalidate_active_piece();
-            sync_parent_dir(&path)?;
+            sync_parent_dir(path)?;
         }
-        let bytes_after = index_log_total_bytes(&root, shard_id);
+        let bytes_after = inventory.bytes_after(dropped_segment_bytes);
         let removed_from_active = records_before.saturating_sub(retained.len());
         Ok(IndexLogGcReport {
             shard_id,
@@ -4794,33 +4867,30 @@ impl LocalIndexLogStore {
         let _lock_span = probe::SweepLockSpan::new();
         fs::create_dir_all(&inner.root)?;
         let root = inner.root.clone();
-        let path = index_log_path(&root, shard_id);
-        if !index_log_segment_paths(&root, shard_id)
-            .iter()
-            .any(|piece| piece.exists())
-        {
+        // Capture sealed names and sizes once under the stream writer. Use the same
+        // inventory for unlink and reporting. Only the active file can change below.
+        let inventory = IndexGcInventory::capture(&root, shard_id);
+        let Some(bytes_before) = inventory.bytes_before() else {
+            inner.sealed_ledger_by_shard.remove(&shard_id);
             return Ok(IndexLogGcReport {
                 shard_id,
                 retain_from_sequence: meta_sequence,
                 ..IndexLogGcReport::default()
             });
-        }
+        };
+        let path = &inventory.active;
+        // A sealed piece can go below the position bound only if the checkpoint or
+        // its captured relocations also cover the records it holds.
+        let IndexGcRemovedPrefix {
+            segments: dropped_segments, bytes: dropped_segment_bytes, records: dropped_records, ..
+        } = inner.reclaim_sealed_prefix(&inventory, |piece, span| {
+            span.end <= reclaim_before && (
+                (span.max_applied_wal != INDEX_SEGMENT_UNREFLECTED && span.max_applied_wal <= wal_anchor)
+                    || relocations.is_some_and(|capture| capture.reflects_piece(piece, span, wal_anchor))
+            )
+        })?;
 
-        let bytes_before = index_log_total_bytes(&root, shard_id);
-        // Whole earlier pieces first, and unconditionally: the threshold below exists to decline
-        // a REWRITE that copies almost everything to reclaim almost nothing, and an unlink copies
-        // nothing at all. A piece only goes when its name says every record in it is both below
-        // the position bound and reflected by the base the dump wrote.
-        let dropped = drop_reflected_index_segments(
-            &root, shard_id, wal_anchor, reclaim_before, relocations,
-        );
-        // Forgotten when any piece went or the unlinks failed; see the budgeted sweep.
-        if dropped.as_ref().map_or(true, |(pieces, _, _)| *pieces > 0) {
-            inner.sealed_ledger_by_shard.remove(&shard_id);
-        }
-        let (dropped_segments, dropped_segment_bytes, dropped_records) = dropped?;
-
-        repair_index_gc_active_tail(&inner, shard_id, &path)?;
+        repair_index_gc_active_tail(&inner, shard_id, path)?;
         let mut records_before = 0usize;
         let mut retained = Vec::new();
         // `read_frame` hands back how many bytes the record OCCUPIED, which this loop used to
@@ -4830,7 +4900,7 @@ impl LocalIndexLogStore {
         if path.exists() {
             let mut tally = IndexLogReadTally::start();
             // By frame, not by line: see the fold path above.
-            let mut reader = BufReader::new(open_index_log_read(&path, &mut tally)?);
+            let mut reader = BufReader::new(open_index_log_read(path, &mut tally)?);
             while let Some((frame_bytes, payload)) = crate::log_framing::read_frame(&mut reader)? {
                 if payload.iter().all(|byte| byte.is_ascii_whitespace()) {
                     continue;
@@ -4883,7 +4953,7 @@ impl LocalIndexLogStore {
         // read, a full write and an fsync, and the post-dump sweep runs on every dump.
         let removable = records_before.saturating_sub(retained.len());
         if removable == 0 || reclaimable_bytes < min_reclaimable_bytes {
-            let bytes_after = index_log_total_bytes(&root, shard_id);
+            let bytes_after = inventory.bytes_after(dropped_segment_bytes);
             return Ok(IndexLogGcReport {
                 shard_id,
                 retain_from_sequence: meta_sequence,
@@ -4919,10 +4989,10 @@ impl LocalIndexLogStore {
             crate::durability_metrics::record_barrier("engine_index_log_gc");
             temp.sync_all()?;
         }
-        fs::rename(&temp_path, &path)?;
+        fs::rename(&temp_path, path)?;
         inner.invalidate_active_piece();
-        sync_parent_dir(&path)?;
-        let bytes_after = index_log_total_bytes(&root, shard_id);
+        sync_parent_dir(path)?;
+        let bytes_after = inventory.bytes_after(dropped_segment_bytes);
         Ok(IndexLogGcReport {
             shard_id,
             retain_from_sequence: meta_sequence,
@@ -5832,7 +5902,7 @@ struct CapturedRelocationPiece {
     reflection: PieceReflection,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CapturedPieceIdentity {
     len: u64,
     modified: std::time::SystemTime,
@@ -6019,7 +6089,7 @@ fn note_active_append(
 ///
 /// A SATURATED anchor rather than a fourth field in the name, and the difference is a
 /// compatibility window. `max_applied_wal` has exactly one consumer -- the `>` in
-/// [`drop_reflected_index_segments`] -- and `u64::MAX` is 20 digits, which is what `{:020}`
+/// the reflected sweep -- and `u64::MAX` is 20 digits, which is what `{:020}`
 /// already writes, so the name keeps its shape, its length and its three-field parse. A binary
 /// that predates this reads the name, finds the piece, folds it, and asks the SAME comparison,
 /// so it declines to unlink it too. A fourth field would instead make the piece fail
@@ -6090,7 +6160,7 @@ fn sealed_index_log_span(path: &Path, shard_id: ShardId) -> Option<IndexSegmentS
 /// of the code has always used, which is what makes a store written before pieces still load.
 /// Whether a base at `base_anchor` already reflects every record in this sealed piece.
 ///
-/// The same comparison [`drop_reflected_index_segments`] makes before it UNLINKS a piece, minus
+/// The same comparison the reflected sweep makes before it UNLINKS a piece, minus
 /// that sweep's position bound, which is about where reclaim may cut the log rather than about
 /// what a base holds. A base at anchor 0 is no base at all -- an absent or empty dump -- and
 /// reflects nothing, which is why the whole predicate is off there rather than comparing
@@ -6281,133 +6351,105 @@ fn roll_index_log_segment_at(
     Ok(Some(span))
 }
 
-/// Drop whole pieces that hold nothing at or above the retain floor.
-///
-/// A piece's name says the sequence one past its last record, so a piece is below the floor when
-/// that number is at or below it -- decided without opening the file. Stops at the first piece
-/// that still holds something: the pieces are in order, so everything after it does too.
-///
-/// Returns how many pieces went, what they held on disk, and an UPPER BOUND on how many records
-/// they held. The bound, not the count: see the note on the `records` line below.
-fn drop_covered_index_segments(
-    root: &Path,
-    shard_id: ShardId,
-    retain_from_sequence: u64,
-) -> Result<(usize, u64, usize), IndexLogError> {
-    let active = index_log_path(root, shard_id);
-    let mut dropped = 0usize;
-    let mut freed = 0u64;
-    let mut records = 0usize;
-    for path in index_log_segment_paths(root, shard_id) {
-        if path == active {
-            continue;
-        }
-        let Some(span) = sealed_index_log_span(&path, shard_id) else {
-            continue;
-        };
-        if span.end > retain_from_sequence {
-            break;
-        }
-        freed = freed.saturating_add(path.metadata().map(|meta| meta.len()).unwrap_or(0));
-        // AN UPPER BOUND, NOT THE COUNT, and the difference reaches Prometheus.
-        //
-        // Sequences are assigned with no holes, so the span WAS the record count. #1832 put holes
-        // in: the post-dump sweep rewrites the piece being written and keeps an interior subset
-        // of it, by design, so a piece sealed after such a rewrite spans more sequences than it
-        // holds records. This number therefore never understates what went and can overstate it,
-        // and it surfaces as the `index_log_records_removed` reclaim metric -- which is told the
-        // same thing at its own call site rather than being left to imply exactness.
-        //
-        // Counting exactly means opening every piece being unlinked. Measured over 14 pieces
-        // holding 917,718 bytes -- 64 KiB each, the rolling default -- a framing walk that counts
-        // records without parsing any of them took 17.033 ms against 0.014 ms for the names: a
-        // reclaim round would pay roughly a thousand times its present cost to make a reported
-        // number exact, on the path whose whole point is that a piece goes by `stat` and
-        // `unlink`. So the number stays a bound and says so.
-        records = records.saturating_add(span.end.saturating_sub(span.start) as usize);
-        fs::remove_file(&path)?;
-        dropped += 1;
-    }
-    // Once after the loop, not once per file. The write-ahead log's reclaim does the same.
-    if dropped > 0 {
-        sync_parent_dir(&active)?;
-    }
-    Ok((dropped, freed, records))
+struct IndexGcSealedPiece {
+    path: PathBuf,
+    span: IndexSegmentSpan,
+    bytes: Option<u64>,
+    regular: bool,
 }
 
-/// Drop whole pieces a completed catalog dump has made redundant.
-///
-/// Two conditions, and a piece's name carries both: every sequence in it is below the sweep's
-/// position bound, and the anchor it names is one the dumped base already reflects.
-/// Anything unclear leaves the piece alone -- unlinking a piece that still holds the only record
-/// of an eviction cannot be undone.
-///
-/// The named anchor is [`INDEX_SEGMENT_UNREFLECTED`] when the piece holds a record no dump can
-/// reflect, which no `wal_anchor` is above, so such a piece is never unlinked here. That is the
-/// whole of this function's part in it: the name is made to carry the answer at SEAL time, where
-/// the piece is being read anyway, rather than read again here per round.
-///
-/// The record count returned is the same UPPER BOUND `drop_covered_index_segments` returns, for
-/// the same reason and at the same measured cost -- the note there is the long form.
-fn drop_reflected_index_segments(
-    root: &Path,
-    shard_id: ShardId,
-    wal_anchor: u64,
-    meta_sequence: u64,
-    relocations: Option<&CapturedRelocations>,
-) -> Result<(usize, u64, usize), IndexLogError> {
-    drop_reflected_index_segments_with(
-        root, shard_id, wal_anchor, meta_sequence, relocations,
-        |path| fs::remove_file(path), sync_parent_dir,
-    )
+struct IndexGcInventory {
+    active: PathBuf,
+    active_bytes: Option<u64>,
+    sealed: Vec<IndexGcSealedPiece>,
+    sealed_bytes: u64,
 }
 
-fn drop_reflected_index_segments_with(
-    root: &Path,
-    shard_id: ShardId,
-    wal_anchor: u64,
-    meta_sequence: u64,
-    relocations: Option<&CapturedRelocations>,
-    mut unlink: impl FnMut(&Path) -> std::io::Result<()>,
-    sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<(usize, u64, usize), IndexLogError> {
-    let active = index_log_path(root, shard_id);
-    let mut dropped = 0usize;
-    let mut freed = 0u64;
-    let mut records = 0usize;
-    for path in index_log_segment_paths(root, shard_id) {
-        if path == active {
-            continue;
+#[derive(Debug, Default)]
+struct IndexGcRemovedPrefix {
+    segments: usize,
+    bytes: u64,
+    /// A sequence-span upper bound. Interior holes can survive an earlier rewrite.
+    records: usize,
+    directory_synced: bool,
+}
+
+impl IndexGcInventory {
+    fn capture(root: &Path, shard_id: ShardId) -> Self {
+        let mut paths = index_log_segment_paths(root, shard_id);
+        let active = paths.pop().expect("the inventory always includes the active path");
+        let active_bytes = active.metadata().ok().map(|metadata| metadata.len());
+        let mut sealed_bytes = 0u64;
+        let sealed = paths.into_iter().filter_map(|path| {
+            let span = sealed_index_log_span(&path, shard_id)?;
+            let metadata = path.metadata().ok();
+            let bytes = metadata.as_ref().map(|metadata| metadata.len());
+            let regular = metadata.is_some_and(|metadata| metadata.is_file());
+            sealed_bytes = sealed_bytes.saturating_add(bytes.unwrap_or(0));
+            Some(IndexGcSealedPiece { path, span, bytes, regular })
+        }).collect();
+        Self { active, active_bytes, sealed, sealed_bytes }
+    }
+
+    fn bytes_before(&self) -> Option<u64> {
+        if self.active_bytes.is_none() && !self.sealed.iter().any(|piece| piece.bytes.is_some()) {
+            return None;
         }
-        let Some(span) = sealed_index_log_span(&path, shard_id) else {
-            continue;
-        };
-        let reflected = (span.max_applied_wal != INDEX_SEGMENT_UNREFLECTED
-            && span.max_applied_wal <= wal_anchor)
-            || relocations.is_some_and(|capture| capture.reflects_piece(&path, span, wal_anchor));
-        if span.end > meta_sequence || !reflected {
-            break;
-        }
-        let bytes = path.metadata().map(|meta| meta.len()).unwrap_or(0);
-        if let Err(error) = unlink(&path) {
-            // Complete the directory barrier for earlier unlinks before returning.
-            // Preserve the first unlink error if the barrier also fails.
-            if dropped > 0 {
-                if let Err(sync_error) = sync_parent(&active) {
-                    tracing::warn!(shard_id, %sync_error, "index prefix sync after unlink failure");
-                }
+        Some(self.sealed_bytes.saturating_add(self.active_bytes.unwrap_or(0)))
+    }
+
+    fn bytes_after(&self, dropped_bytes: u64) -> u64 {
+        let active = self.active.metadata().ok().map_or(0, |metadata| metadata.len());
+        self.sealed_bytes.saturating_sub(dropped_bytes).saturating_add(active)
+    }
+
+    fn unlink_prefix(
+        &self,
+        mut covered: impl FnMut(&Path, IndexSegmentSpan) -> bool,
+        mut unlink: impl FnMut(&Path) -> std::io::Result<()>,
+        sync_parent: impl FnOnce(&Path) -> std::io::Result<bool>,
+    ) -> Result<IndexGcRemovedPrefix, IndexLogError> {
+        let mut removed = IndexGcRemovedPrefix { directory_synced: true, ..Default::default() };
+        for piece in &self.sealed {
+            if !covered(&piece.path, piece.span) {
+                break;
             }
-            return Err(error.into());
+            if let Err(error) = unlink(&piece.path) {
+                // Preserve the first unlink error, and complete the earlier changes.
+                if removed.segments > 0 {
+                    if let Err(sync_error) = sync_parent(&self.active) {
+                        tracing::warn!(%sync_error, "index prefix sync after unlink failure");
+                    }
+                }
+                return Err(error.into());
+            }
+            removed.bytes = removed.bytes.saturating_add(piece.bytes.unwrap_or(0));
+            removed.records = removed.records
+                .saturating_add(piece.span.end.saturating_sub(piece.span.start) as usize);
+            removed.segments += 1;
         }
-        freed = freed.saturating_add(bytes);
-        // The upper bound, not the count. See `drop_covered_index_segments`.
-        records = records.saturating_add(span.end.saturating_sub(span.start) as usize);
-        dropped += 1;
+        if removed.segments > 0 {
+            removed.directory_synced = sync_parent(&self.active)?;
+        }
+        Ok(removed)
     }
-    if dropped > 0 {
-        sync_parent(&active)?;
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_INDEX_GC_PREFIX_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn sync_index_gc_parent(path: &Path) -> std::io::Result<bool> {
+    #[cfg(test)]
+    {
+        let hook = BEFORE_INDEX_GC_PREFIX_SYNC.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
-    Ok((dropped, freed, records))
+    sync_parent_dir_observed(path)
 }
 
 /// Whether this payload holds anything [`LocalIndexLogStore::for_each_delta_record`] would fold.
@@ -6439,15 +6481,20 @@ pub(crate) fn delta_record_carries_content_of<K>(record: &IndexDeltaRecord<K>) -
 }
 
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    sync_parent_dir_observed(path).map(|_| ())
+}
+
+fn sync_parent_dir_observed(path: &Path) -> std::io::Result<bool> {
     if let Some(parent) = path.parent() {
         // A DIRECTORY handle, opened only to `fsync` it: no byte is ever read through it, so
         // it takes no tally. Spelled in full for the same reason the two creates above are.
         if let Ok(dir) = std::fs::File::open(parent) {
             crate::durability_metrics::record_barrier("engine_index_log_dir");
             dir.sync_all()?;
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -7059,7 +7106,9 @@ mod tests {
     /// back is caught and not only all of them.
     #[test]
     fn a_delta_record_with_a_long_field_name_is_not_read_as_the_same_record() {
-        let current = r#"{"s":7,"q":3,"items":[],"aw":11,"u":true,"ks":[{"key":"m:0"}]}"#;
+        // A blob is a protobuf message, which JSON spells as a list of numbers: `[10, 3, 109, 58, 48]`
+        // is the message naming the key `m:0`.
+        let current = r#"{"s":7,"q":3,"items":[],"aw":11,"u":true,"ks":[[10,3,109,58,48]]}"#;
         let original: IndexDeltaRecord =
             serde_json::from_str(current).expect("the control, in the written names, must load");
         assert_eq!(original.shard_id, 7);
@@ -7505,6 +7554,308 @@ mod tests {
         assert_eq!(next, meta_sequence + 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn catalog_prefix_gc_scans_two_hundred_physical_frames_and_resumes_after_roll() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let log = LocalIndexLogStore::new(dir.path());
+        for value in 1..=205u64 {
+            let sequence = log.append_delta(
+                7, vec![], vec![], Some(value), Some(restore_catalog(value)), false, true,
+            ).unwrap();
+            assert_eq!(sequence, value);
+        }
+        set_index_log_segment_bytes_for_test(Some(1));
+        let (catalog_sequence, proof) = log.append_catalog_for_gc(7, restore_catalog(205), 205).unwrap();
+        let proof = proof.expect("committed catalog");
+        assert_eq!(catalog_sequence, 206);
+        let PreparedCatalogPrefix::Scan(first) = log.prepare_catalog_prefix_gc(&proof, 200).unwrap()
+        else { panic!("sealed prefix was not offered") };
+        assert_eq!(first.frames_read, 200);
+        assert!(matches!(log.adopt_catalog_prefix_gc(&proof, first).unwrap(), CatalogPrefixStep::Pending));
+        assert_eq!(log.record_count(7).unwrap(), 206);
+
+        let later = log.append_delta(
+            7, vec![block_item(1, "late", false)], vec![], Some(206), None, false, true,
+        ).unwrap();
+        let PreparedCatalogPrefix::Scan(last) = log.prepare_catalog_prefix_gc(&proof, 200).unwrap()
+        else { panic!("rolled catalog lost its retained identity") };
+        assert_eq!(last.frames_read, 5);
+        let CatalogPrefixStep::Removed(report) = log.adopt_catalog_prefix_gc(&proof, last).unwrap()
+        else { panic!("verified piece was not retired") };
+        assert_eq!(report.records_removed, 205);
+        assert_eq!(report.dropped_segments, 1);
+        assert_eq!(report.bytes_copied, 0);
+        assert!(report.bytes_after < report.bytes_before);
+        drop(proof);
+        drop(log);
+
+        let reopened = LocalIndexLogStore::new(dir.path());
+        let records = reopened.read_delta_records(7, 0).unwrap();
+        assert_eq!(records.iter().map(|record| record.sequence).collect::<Vec<_>>(), vec![206, later]);
+        assert_eq!(reopened.latest_slab_catalog(7).unwrap(), Some(restore_catalog(205)));
+        assert_eq!(records[1].items[0].block_ref_key, "late");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_prefix_gc_requires_successful_catalog_barrier_and_keeps_anchorless_updates() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let log = LocalIndexLogStore::new(dir.path());
+        let original = log.append_delta(
+            7, vec![block_item(1, "anchorless", true)], vec![], None, None, false, true,
+        ).unwrap();
+        set_index_log_segment_bytes_for_test(Some(1));
+        FAIL_INDEX_APPEND_BARRIER.with(|fault| fault.set(true));
+        assert!(log.append_catalog_for_gc(7, restore_catalog(10), original).is_err());
+        let original_file = index_log_segment_paths(dir.path(), 7)[0].clone();
+        let before = fs::read(&original_file).unwrap();
+        let (_, proof) = log.append_catalog_for_gc(7, restore_catalog(10), original).unwrap();
+        assert!(matches!(
+            log.prepare_catalog_prefix_gc(&proof.unwrap(), 200).unwrap(),
+            PreparedCatalogPrefix::Blocked
+        ));
+        assert_eq!(fs::read(&original_file).unwrap(), before);
+        drop(log);
+
+        let reopened = LocalIndexLogStore::new(dir.path());
+        let records = reopened.read_delta_records(7, 0).unwrap();
+        assert_eq!(records[0].sequence, original);
+        assert!(records[0].items[0].deleted);
+        assert_eq!(records[0].items[0].block_ref_key, "anchorless");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_prefix_gc_releases_writer_during_decode_and_keeps_late_records() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _rolling = roll_at(1);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        let prior = store.append_delta(
+            7, vec![block_item(1, "old", false)], vec![], Some(1), None, false, true,
+        ).unwrap();
+        let (catalog, authority) = store.append_catalog_for_gc(7, restore_catalog(1), prior).unwrap();
+        let authority = Arc::new(authority.unwrap());
+
+        let (parked_tx, parked_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let collector_store = store.clone();
+        let scan_authority = Arc::clone(&authority);
+        let scanner = std::thread::spawn(move || {
+            catalog_prefix_gc::BEFORE_PREFIX_SCAN.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    parked_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                })));
+            });
+            collector_store.prepare_catalog_prefix_gc(&scan_authority, 200).unwrap()
+        });
+        parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            let _rolling = roll_at(1);
+            let late = writer_store.append_delta(
+                7, vec![block_item(1, "late-after-cut", false)], vec![], Some(2), None, false, true,
+            ).unwrap();
+            let peer = writer_store.append_delta(
+                8, vec![block_item(1, "peer", false)], vec![], Some(1), None, false, true,
+            ).unwrap();
+            done_tx.send((late, peer)).unwrap();
+        });
+        let completed = done_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        let PreparedCatalogPrefix::Scan(round) = scanner.join().unwrap()
+        else { panic!("GC did not scan the pinned prefix") };
+        writer.join().unwrap();
+        let (late, peer) = completed.expect("accepted write did not finish while GC was parked");
+        let CatalogPrefixStep::Removed(report) = store.adopt_catalog_prefix_gc(&authority, round).unwrap()
+        else { panic!("rolled, still-retained catalog should authorize the original cut") };
+        assert_eq!(report.records_removed, 1);
+        assert_eq!(report.bytes_copied, 0);
+        drop(store);
+
+        let reopened = LocalIndexLogStore::new(dir.path());
+        let kept = reopened.read_delta_records(7, 0).unwrap();
+        assert_eq!(kept.iter().map(|record| record.sequence).collect::<Vec<_>>(), vec![catalog, late]);
+        assert_eq!(kept[1].items[0].block_ref_key, "late-after-cut");
+        let peers = reopened.read_delta_records(8, 0).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].sequence, peer);
+        assert_eq!(peers[0].items[0].block_ref_key, "peer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_prefix_gc_refuses_prepared_round_after_catalog_file_replacement() {
+        let _rolling = roll_at(1);
+        let dir = tempfile::tempdir().unwrap();
+        let log = LocalIndexLogStore::new(dir.path());
+        let prior = log.append_delta(
+            7, vec![block_item(1, "keep-until-adopt", false)], vec![], Some(1), None, false, true,
+        ).unwrap();
+        let (_, authority) = log.append_catalog_for_gc(7, restore_catalog(1), prior).unwrap();
+        let authority = authority.unwrap();
+        let PreparedCatalogPrefix::Scan(round) = log.prepare_catalog_prefix_gc(&authority, 200).unwrap()
+        else { panic!("sealed prefix was not offered") };
+        let path = index_log_path(dir.path(), 7);
+        let replacement = path.with_extension("fixture-replacement");
+        fs::copy(&path, &replacement).unwrap();
+        fs::rename(&replacement, path).unwrap();
+        assert!(matches!(log.adopt_catalog_prefix_gc(&authority, round).unwrap(), CatalogPrefixStep::Stale));
+        assert_eq!(log.read_delta_records(7, 0).unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reclaim_reuses_the_verified_sealed_inventory_after_roll_and_reopens() {
+        let _rolling = roll_at(1);
+        for reflect in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LocalIndexLogStore::new(dir.path());
+            let append = |key, anchor| {
+                store.append_delta(
+                    7, vec![block_item(1, key, false)], Vec::new(), Some(anchor), None, false, true,
+                ).unwrap()
+            };
+            let first = append("covered", 2);
+            // Capture the cutoff before a newer WAL generation lands in a later piece.
+            let cutoff = append("retained-before-roll", 5);
+            let newer = append("newer-generation", 9);
+            let active = index_log_path(dir.path(), 7);
+            let active_before = fs::read(&active).unwrap();
+            let first_gate = store.gate_summary(7, cutoff);
+            assert_eq!(first_gate.removable_records, 1);
+            let listings = probe::dir_listings();
+
+            let report = if reflect {
+                store.gc_reflected_before_anchor(7, 2, cutoff, 0)
+            } else {
+                store.gc_before_sequence_limited(7, cutoff, 1)
+            }.unwrap();
+
+            assert_eq!(report.dropped_segments, 1);
+            assert_eq!(report.records_removed, 1);
+            assert!(report.bytes_before > report.bytes_after);
+            assert_eq!(report.bytes_after, report.bytes_before - report.dropped_segment_bytes);
+            assert_eq!(report.bytes_copied, 0);
+            assert_eq!(probe::dir_listings(), listings + 1);
+            assert_eq!(fs::read(&active).unwrap(), active_before);
+            for _ in 0..2 {
+                let gate = store.gate_summary(7, cutoff);
+                assert_eq!(gate.removable_records, 0);
+                assert_eq!(gate.bytes, report.bytes_after);
+            }
+            assert_eq!(probe::dir_listings(), listings + 1);
+
+            let last = append("after-reclaim-roll", 10);
+            assert!(first < cutoff && newer + 1 == last);
+            let before_gate = probe::dir_listings();
+            assert_eq!(store.gate_summary(7, cutoff).records, 3);
+            assert_eq!(probe::dir_listings(), before_gate);
+
+            drop(store);
+            let reopened = LocalIndexLogStore::new(dir.path());
+            let rows = reopened.read_delta_records(7, 0).unwrap().into_iter()
+                .map(|record| (record.sequence, record.items[0].block_ref_key.clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(rows, vec![
+                (cutoff, "retained-before-roll".into()),
+                (newer, "newer-generation".into()),
+                (last, "after-reclaim-roll".into()),
+            ]);
+        }
+    }
+
+    #[test]
+    fn reclaim_durable_sealed_prefix_on_one_stream_allows_peer_progress() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let _rolling = roll_at(1);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        let first = store.append_delta(
+            7, vec![block_item(1, "covered", false)], Vec::new(), Some(2), None, false, true,
+        ).unwrap();
+        let cutoff = store.append_delta(
+            7, vec![block_item(1, "retained", false)], Vec::new(), Some(3), None, false, true,
+        ).unwrap();
+        let (parked_tx, parked_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let collector_store = store.clone();
+        let gc = std::thread::spawn(move || {
+            BEFORE_INDEX_GC_PREFIX_SYNC.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    parked_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                })));
+            });
+            collector_store.gc_before_sequence_limited(7, cutoff, 1).unwrap()
+        });
+        parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let peer_store = store.clone();
+        let peer = std::thread::spawn(move || {
+            let sequence = peer_store.append_delta(
+                8, vec![block_item(1, "peer", false)], Vec::new(), Some(1), None, false, true,
+            ).unwrap();
+            done_tx.send(sequence).unwrap();
+        });
+        let peer_sequence = done_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        let report = gc.join().unwrap();
+        peer.join().unwrap();
+        assert_eq!(peer_sequence.unwrap(), 1, "peer did not finish while reclaim was parked");
+        assert_eq!(report.dropped_segments, 1);
+        assert_eq!(report.records_removed, 1);
+        assert_eq!(cutoff, first + 1);
+        drop(store);
+
+        let reopened = LocalIndexLogStore::new(dir.path());
+        for (shard, expected_sequence, key) in [(7, cutoff, "retained"), (8, 1, "peer")] {
+            let records = reopened.read_delta_records(shard, 0).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].sequence, expected_sequence);
+            assert_eq!(records[0].items[0].block_ref_key, key);
+        }
+    }
+
+    #[test]
+    fn reclaim_repeats_the_active_removal_cap_to_exact_retained_suffix() {
+        let _rolling = roll_at(0);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        for row in 1..=13 {
+            let sequence = store.append_delta(
+                7, vec![block_item(1, &format!("key-{row}"), false)], Vec::new(),
+                Some(row), None, false, true,
+            ).unwrap();
+            assert_eq!(sequence, row);
+        }
+        let expected_suffix = store.read_delta_records(7, 0).unwrap().split_off(10);
+
+        for (removed, exhausted) in [(4, true), (4, true), (2, false)] {
+            let report = store.gc_before_sequence_limited(7, 11, 4).unwrap();
+            assert_eq!(report.records_removed, removed);
+            assert_eq!(report.budget_exhausted, exhausted);
+            assert_eq!(report.dropped_segments, 0);
+            assert!(report.bytes_before > report.bytes_after);
+        }
+        let idle = store.gc_before_sequence_limited(7, 11, 4).unwrap();
+        assert_eq!((idle.records_removed, idle.bytes_copied), (0, 0));
+        assert!(idle.rewrite_skipped);
+        drop(store);
+
+        let reopened = LocalIndexLogStore::new(dir.path());
+        assert_eq!(reopened.read_delta_records(7, 0).unwrap(), expected_suffix);
+    }
+
     #[test]
     fn reflected_sealed_prefix_syncs_completed_unlinks_and_retries_only_the_suffix() {
         let _rolling = roll_at(1);
@@ -7524,8 +7875,9 @@ mod tests {
         let active_before = fs::read(&active_path).unwrap();
         let mut attempts = 0;
         let mut synced = false;
-        let result = drop_reflected_index_segments_with(
-            dir.path(), 7, 2, pinned, None,
+        let inventory = IndexGcInventory::capture(dir.path(), 7);
+        let result = inventory.unlink_prefix(
+            |_, span| span.end <= pinned && span.max_applied_wal <= 2,
             |path| {
                 attempts += 1;
                 if attempts == 2 {
@@ -7535,7 +7887,7 @@ mod tests {
             },
             |path| {
                 synced = true;
-                sync_parent_dir(path)
+                sync_parent_dir_observed(path)
             },
         );
         assert!(result.unwrap_err().to_string().contains("injected second unlink failure"));
@@ -7548,7 +7900,7 @@ mod tests {
             .into_iter().map(|record| record.sequence).collect::<Vec<_>>();
         assert_eq!(sequences(), vec![second, pinned, active]);
         assert!(first < second);
-        assert_eq!(drop_reflected_index_segments(dir.path(), 7, 2, pinned, None).unwrap().0, 1);
+        assert_eq!(reopened.gc_reflected_before_anchor(7, 2, pinned, 0).unwrap().dropped_segments, 1);
         assert_eq!(sequences(), vec![pinned, active]);
         assert_eq!(fs::read(&active_path).unwrap(), active_before);
     }
@@ -9274,7 +9626,7 @@ mod tests {
         let peer = LocalIndexLogStore::new(dir.path());
         compare(&peer, "a second store over the same directory", &mut compared);
 
-        // The collector that unlinks covered pieces forgets the ledger; the next gate rebuilds it.
+        // The collector updates the ledger after confirmed unlinks; the walked gate must agree.
         let last = last_sequence_at(dir.path(), 7).unwrap();
         let report = store.gc_before_sequence_limited(7, last / 2, 0).unwrap();
         assert!(report.dropped_segments > 0, "fixture: pieces must go: {report:?}");
@@ -9586,7 +9938,7 @@ mod tests {
             let tolerance = piece + scanned_removable_bytes / 20;
             assert!(
                 gate.removable_bytes.abs_diff(scanned_removable_bytes) <= tolerance,
-                "removable bytes from the names ({}) must agree with the records read one by one                  ({scanned_removable_bytes}) to within {tolerance} B",
+                "removable bytes from the names ({}) must agree with the records read one by one ({scanned_removable_bytes}) to within {tolerance} B",
                 gate.removable_bytes
             );
 
@@ -9931,7 +10283,7 @@ mod tests {
                  "rs":545210715,"g":0,"b":0},
             "sz":126,"il":false,"d":false}],
             "aw":1,"u":true,
-            "ks":[{"key":"string:m:0","kind":"string","pages":[0],"version":1}]}"#;
+            "ks":[[10,10,115,116,114,105,110,103,58,109,58,48]]}"#;
         let record: IndexDeltaRecord =
             serde_json::from_str(line).expect("the record the log writes must still load");
 
@@ -12165,7 +12517,7 @@ flag exists to say",
             meta: None,
             applied_wal_sequence: Some(2),
             upsert: true,
-            key_states: vec![serde_json::json!({"k": 1})],
+            key_states: vec![serde_json::json!({"key": "k", "expires_at_ms": 1u64})],
             shared_object_key: None,
             relocated_from: Vec::new(),
             relocated_elements: Vec::new(),
@@ -12196,6 +12548,64 @@ flag exists to say",
         assert_eq!(next, 3);
     }
 
+    /// A KEY-STATE BLOB THAT IS A JSON DOCUMENT IS REFUSED, NOT READ AND NOT DROPPED.
+    ///
+    /// The record is a protobuf record whose one blob is the document form a record used to carry. The
+    /// reader must not return it as a record with that blob in it (that would be reading a document as
+    /// a message), and it must say it refused: either the read errors, or the record is not among
+    /// those returned, and the refusal is counted. The record before it is the control: it is read.
+    #[test]
+    fn a_json_key_state_blob_in_a_protobuf_record_is_refused_and_counted() {
+        use prost::Message as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store
+            .append_delta(3, vec![block_item(1, "first", false)], Vec::new(), Some(1), None, true, true)
+            .unwrap();
+        drop(store);
+
+        let record = IndexDeltaRecord::<serde_json::Value> {
+            shard_id: 3,
+            sequence: 2,
+            items: vec![block_item(2, "second", false)],
+            meta: None,
+            applied_wal_sequence: Some(2),
+            upsert: true,
+            key_states: Vec::new(),
+            shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
+        };
+        let mut wire = crate::index_log_wire::ProtoIndexLog::from_record(&record).unwrap();
+        wire.key_states =
+            vec![serde_json::to_vec(&serde_json::json!({"key": "k", "expires_at_ms": 1u64})).unwrap()];
+        let mut payload =
+            vec![index_container_byte(INDEX_LOG_CODEC_PROTOBUF, INDEX_LOG_SHAPE_DELTA)];
+        payload.extend_from_slice(&wire.encode_to_vec());
+        let path = index_log_path(dir.path(), 3);
+        let mut file = OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        file.write_all(&crate::log_framing::encode_frame(&payload)).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        crate::engine::reset_key_state_blobs_refused();
+        let reopened = LocalIndexLogStore::new(dir.path());
+        match reopened.read_delta_records(3, 0) {
+            Err(_) => {}
+            Ok(records) => {
+                assert!(
+                    records.iter().all(|read| read.sequence != 2),
+                    "the record holding a JSON blob was read: {records:?}"
+                );
+                assert_eq!(records.len(), 1, "the control record was not read: {records:?}");
+            }
+        }
+        assert!(
+            crate::engine::key_state_blobs_refused() >= 1,
+            "the refusal of a JSON blob was not counted"
+        );
+    }
+
     /// THE WRITER, WHEN ASKED: the same appends in the two codecs read back as the same records.
     ///
     /// Two stores get identical `append_delta` calls, one with the protobuf writer on for this
@@ -12210,7 +12620,7 @@ flag exists to say",
                     .append_delta(
                         9,
                         vec![block_item(position as u32 + 1, key, position % 2 == 1)],
-                        vec![serde_json::json!({"n": position}).into()],
+                        vec![serde_json::json!({"key": key, "expires_at_ms": position as u64}).into()],
                         Some(position as u64 + 10),
                         None,
                         position % 2 == 0,

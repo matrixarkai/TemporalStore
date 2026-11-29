@@ -92,87 +92,6 @@ pub(super) fn storage_object_lifecycle_report_for_buckets_from_model_maps(
     )
 }
 
-pub(super) struct QualifiedTombstoneEntries {
-    entries: Vec<LiveBlockEntry>,
-    filed: HashMap<Arc<str>, u32>,
-}
-
-/// Validate the row identity while the decoded image still holds both sides.
-/// Reuse the model report's filing pass; clone only actual deletion carriers.
-pub(super) fn qualify_image_tombstones(shard: &ShardState) -> Result<QualifiedTombstoneEntries, Status> {
-    let identities = shard.bucket_index.block_identities();
-    let mut qualified = QualifiedTombstoneEntries { entries: Vec::new(), filed: HashMap::new() };
-    for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
-        let bad = |reason: &str| Status::error(
-            "slot_dump_tombstone_identity_mismatch",
-            format!("bucket {routing_bucket}: {reason}"),
-        );
-        let mut rows = BTreeMap::new();
-        let mut names = BTreeSet::<(&str, &str, &str)>::new();
-        for row in bucket.tombstone_elements.iter() {
-            if !names.insert((row.model_id.as_str(), row.object_key.as_ref(), row.element_name.as_ref()))
-                || rows.insert(row.block, row).is_some()
-            {
-                return Err(bad("ambiguous named deletion carrier"));
-            }
-        }
-        for (handle, block) in bucket.block_index.iter() {
-            if !block.deleted() {
-                if let Some(named) = identities.identity_of(bucket, *handle, block) {
-                    qualified.filed.insert(Arc::clone(named.object_key), *routing_bucket);
-                }
-                continue;
-            }
-            let key = super::state::tombstone_block_key(&block.address);
-            let row = rows.remove(&key).ok_or_else(|| bad("deleted block has no unique named row"))?;
-            if bucket.routing_bucket != *routing_bucket || row.model_id != block.model_id() {
-                return Err(bad("named row does not match deleted block model or filing"));
-            }
-            qualified.filed.insert(Arc::clone(&row.object_key), *routing_bucket);
-            qualified.entries.push(LiveBlockEntry {
-                object_key: Arc::clone(&row.object_key),
-                kind: block.model_id(),
-                element_name: Some(Arc::clone(&row.element_name)),
-                address: block.address.clone(),
-                dirty: block.dirty(),
-                deleted: true,
-                log_backed: block.log_backed(),
-                filed_routing_bucket: *routing_bucket,
-                filing_is_known: true,
-            });
-        }
-        if !rows.is_empty() {
-            return Err(bad("named row has no deleted block in its filed bucket"));
-        }
-    }
-    Ok(qualified)
-}
-
-/// Model maps describe live members; the image also retains named deletion carriers.
-/// Keep those exact indexed rows without substituting indexed live rows for the model check.
-pub(super) fn storage_object_lifecycle_report_for_buckets_from_model_maps_and_tombstones(
-    shard_id: ShardId,
-    shard: &ShardState,
-    selected_buckets: &BTreeSet<u32>,
-    routing_bucket_for_key: impl Fn(&str) -> u32,
-    tombstones: &QualifiedTombstoneEntries,
-) -> StorageObjectLifecycleReport {
-    let mut entries = collect_model_live_block_entries(shard);
-    entries.extend(tombstones.entries.iter().cloned());
-    object_lifecycle_report_from_entries(
-        shard_id,
-        shard,
-        entries,
-        selected_buckets,
-        |key| {
-            tombstones.filed
-                .get(key)
-                .copied()
-                .unwrap_or_else(|| routing_bucket_for_key(key))
-        },
-    )
-}
-
 #[derive(Default)]
 pub(super) struct ObjectLifecycleAccumulator {
     owners: BTreeMap<u64, u64>,
@@ -185,6 +104,20 @@ impl ObjectLifecycleAccumulator {
         let object_id = expected_live_block_object_id(shard_id, entry);
         let term = stable_object_hash(&format!("{}:{}", entry.kind.as_str(), entry.object_key));
         self.observe_identity(object_id, term);
+    }
+
+    pub(super) fn observe_including_tombstones(&mut self, shard_id: ShardId, entry: &LiveBlockEntry) {
+        self.observe(shard_id, entry);
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.live_block_refs += other.live_block_refs;
+        self.reused.extend(other.reused);
+        for (object_id, term) in other.owners {
+            if self.owners.insert(object_id, term).is_some_and(|prior| prior != term) {
+                self.reused.insert(object_id);
+            }
+        }
     }
 
     fn observe_identity(&mut self, object_id: u64, term: u64) {
@@ -247,145 +180,6 @@ mod lifecycle_accumulator_tests {
         assert_eq!(report.live_block_refs, terms.len() as u64);
         assert_eq!(report.reused_object_ids, conflicts);
         assert_eq!(report.reused_object_id_conflicts, 2);
-    }
-
-    #[test]
-    fn model_lifecycle_includes_deleted_carriers_without_hiding_missing_live_models() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = TemporalEngine::with_local_dirs(
-            1 << 20, dir.path().join("cache"), dir.path().join("blocks"),
-            dir.path().join("indexes"),
-        );
-        engine.load_shard(1);
-        assert!(engine.set_config(SetConfigRequest {
-            shard_id: 1,
-            config: Config { version: 2, async_storage: false, ..Config::default() },
-        }).ok);
-        for command in [
-            Command::SetAdd { key: "install-prefix".into(), member: b"kept".to_vec() },
-            Command::SetAdd { key: "install-removed".into(), member: b"gone".to_vec() },
-            Command::SetRemove { key: "install-removed".into(), member: b"gone".to_vec() },
-            Command::StringSet { key: "install-inline".into(), value: b"kept-inline".to_vec() },
-        ] {
-            assert!(engine.execute(ExecuteRequest { shard_id: 1, command }).status.ok);
-        }
-        let inline_bucket = engine.routing_bucket_for_key(1, "install-inline");
-        engine.shards.with_state_mut(1, |state| {
-            let shard = state.unwrap();
-            let release = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(
-                shard, &[inline_bucket],
-            );
-            assert_eq!(release.released_buckets, vec![inline_bucket]);
-        });
-        let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
-        assert_eq!(manifest.object_lifecycle.live_object_ids, 3);
-        assert_eq!(manifest.object_lifecycle.live_block_refs, 3);
-        engine.validate_bucket_dump_manifest(&manifest).unwrap();
-        let mut image = decode_index_bytes(
-            installable_image(&manifest).unwrap(),
-        ).unwrap();
-        rebuild_unserialized_model_maps_from_bucket_index(&mut image);
-        let indexed = collect_live_block_entries(&image);
-        assert_eq!(indexed.iter().filter(|entry| entry.deleted).count(), 1);
-        assert!(indexed.iter().any(|entry| entry.deleted && entry.object_key.as_ref() == "install-removed"));
-        let model = collect_model_live_block_entries(&image);
-        assert_eq!(model.len(), 2);
-        assert!(model.iter().any(|entry| entry.object_key.as_ref() == "install-inline"));
-        assert!(!model.iter().any(|entry| entry.object_key.as_ref() == "install-removed"));
-        let selected = BTreeSet::new();
-        let route = |key: &str| engine.routing_bucket_for_key(1, key);
-        let expected = storage_object_lifecycle_report_for_buckets(1, &image, &selected, route);
-        assert_eq!(expected, manifest.object_lifecycle);
-        let tombstones = qualify_image_tombstones(&image).unwrap();
-        let complete = storage_object_lifecycle_report_for_buckets_from_model_maps_and_tombstones(
-            1, &image, &selected, route, &tombstones,
-        );
-        assert_eq!(complete, expected);
-        let carrier = indexed.iter().find(|entry| entry.deleted).unwrap();
-        let carrier_bucket = carrier.filed_bucket().unwrap();
-        let original_rows = image.bucket_index.bucket_map.get(&carrier_bucket).unwrap()
-            .tombstone_elements.iter().cloned().collect::<Vec<_>>();
-        assert_eq!(original_rows.len(), 1);
-        assert_eq!(original_rows[0].model_id, storage_bucket_internals::stored_model_kind("set"));
-
-        // Change only the already encoded row field, not the block keys the shard encoder derives.
-        // This also permits a missing-row image which the normal writer correctly refuses to emit.
-        fn reseal_rows(
-            manifest: &BucketDumpManifest,
-            original: &[TombstoneElement],
-            replacement: &[TombstoneElement],
-        ) -> BucketDumpManifest {
-            let header = INDEX_CONTAINER_MAGIC.len() + 1 + INDEX_BINARY_VERSION_BYTES;
-            assert_eq!(manifest.index_bytes[INDEX_CONTAINER_MAGIC.len()], INDEX_CODEC_ZSTD_MSGPACK);
-            let payload = zstd::stream::decode_all(&manifest.index_bytes[header..]).unwrap();
-            let field = rmp_serde::to_vec_named(&"tombstone_elements").unwrap();
-            let mut needle = field.clone();
-            needle.extend(rmp_serde::to_vec_named(&original).unwrap());
-            let positions = payload.windows(needle.len()).enumerate()
-                .filter_map(|(index, bytes)| (bytes == needle.as_slice()).then_some(index))
-                .collect::<Vec<_>>();
-            assert_eq!(positions.len(), 1, "the actual image must contain exactly this row field");
-            let at = positions[0];
-            let mut changed = payload[..at].to_vec();
-            changed.extend(field);
-            changed.extend(rmp_serde::to_vec_named(&replacement).unwrap());
-            changed.extend_from_slice(&payload[at + needle.len()..]);
-            let mut bad = manifest.clone();
-            bad.index_bytes = manifest.index_bytes[..header].to_vec();
-            bad.index_bytes.extend(zstd::stream::encode_all(changed.as_slice(), INDEX_ZSTD_LEVEL).unwrap());
-            bad.index_sha256 = sha256_hex_bytes(&bad.index_bytes);
-            bad.dump_generation_id = bucket_dump_generation_id(&bad);
-            bad.checksum = bucket_dump_manifest_checksum(&bad).unwrap();
-            bad
-        }
-
-        let mut wrong_model = original_rows.clone();
-        wrong_model[0].model_id = storage_bucket_internals::stored_model_kind("hash");
-        let bad_model = reseal_rows(&manifest, &original_rows, &wrong_model);
-        let decoded_bad = decode_index_bytes(&bad_model.index_bytes).unwrap();
-        let bad_bucket = decoded_bad.bucket_index.bucket_map.get(&carrier_bucket).unwrap();
-        assert_eq!(bad_bucket.tombstone_elements.iter().next().unwrap().model_id,
-            storage_bucket_internals::stored_model_kind("hash"));
-        assert_eq!(bad_bucket.block_index.values().find(|block| block.deleted()).unwrap().model_id(),
-            storage_bucket_internals::stored_model_kind("set"), "the actual block must not follow the altered row");
-        let mut unqualified = collect_model_live_block_entries(&decoded_bad);
-        unqualified.extend(collect_live_block_entries(&decoded_bad).into_iter().filter(|entry| entry.deleted));
-        assert_eq!(object_lifecycle_report_from_entries(1, &decoded_bad, unqualified, &selected, route),
-            expected, "the old counts-only exception must actually collide for this negative control");
-        assert_eq!(engine.validate_bucket_dump_manifest(&bad_model).unwrap_err().code,
-            "slot_dump_tombstone_identity_mismatch");
-
-        let missing = reseal_rows(&manifest, &original_rows, &[]);
-        let decoded_missing = decode_index_bytes(&missing.index_bytes).unwrap();
-        assert!(decoded_missing.bucket_index.bucket_map.get(&carrier_bucket).unwrap().tombstone_elements.is_empty());
-        assert_eq!(engine.validate_bucket_dump_manifest(&missing).unwrap_err().code,
-            "slot_dump_tombstone_identity_mismatch", "a missing row must be refused before a walk can omit its block");
-        let mut ambiguous = original_rows.clone();
-        let mut competing = original_rows[0].clone();
-        competing.element_name = Arc::from("another-element");
-        ambiguous.push(competing);
-        let bad_ambiguity = reseal_rows(&manifest, &original_rows, &ambiguous);
-        assert_eq!(decode_index_bytes(&bad_ambiguity.index_bytes).unwrap().bucket_index.bucket_map
-            .get(&carrier_bucket).unwrap().tombstone_elements.len(), 2);
-        assert_eq!(engine.validate_bucket_dump_manifest(&bad_ambiguity).unwrap_err().code,
-            "slot_dump_tombstone_identity_mismatch");
-
-        let mut clean = image.clone();
-        let mut bucket = clean.bucket_index.bucket_map.get_mut(&carrier_bucket).unwrap();
-        let handle = *bucket.block_index.iter().find(|(_, block)| block.deleted()).unwrap().0;
-        bucket.block_index.get_mut(&handle).unwrap().set_dirty(false);
-        drop(bucket);
-        let clean_tombstones = qualify_image_tombstones(&clean).unwrap();
-        assert!(clean_tombstones.entries.iter().all(|entry| !entry.dirty));
-        assert_eq!(storage_object_lifecycle_report_for_buckets_from_model_maps_and_tombstones(
-            1, &clean, &selected, route, &clean_tombstones,
-        ), expected, "a clean persisted deletion carrier has the same identity");
-        image.bucket_index.sets = Default::default();
-        let still_qualified = qualify_image_tombstones(&image).unwrap();
-        let missing_live = storage_object_lifecycle_report_for_buckets_from_model_maps_and_tombstones(
-            1, &image, &selected, route, &still_qualified,
-        );
-        assert_ne!(missing_live, expected, "indexed live blocks must not repair a missing model row");
     }
 }
 
@@ -615,6 +409,9 @@ pub(super) fn bucket_summaries_and_digests(
     Vec<BucketStorageSummary>,
     BTreeMap<u32, BucketFingerprintDigest>,
 ) {
+    if !with_digests {
+        return (bucket_storage_summaries(shard, start_routing_bucket, end_routing_bucket), BTreeMap::new());
+    }
     build_summaries_and_digests(
         shard_id,
         capture_live_listing(shard),
@@ -647,6 +444,40 @@ pub(super) fn capture_live_listing(shard: &ShardState) -> LiveListing {
     LiveListing {
         entries: collect_live_block_entries(shard),
         facts: bucket_node_facts(shard),
+    }
+}
+
+/// Owned metadata reuses the existing selected-summary fold and its generation rules.
+pub(super) struct BucketSummaryMetadata {
+    facts: BucketNodeFacts,
+}
+
+impl BucketSummaryMetadata {
+    pub(super) fn capture(shard: &ShardState) -> Self {
+        Self { facts: bucket_node_facts(shard) }
+    }
+
+    pub(super) fn summaries_from_entries(
+        self,
+        start: u32,
+        end: u32,
+        entries: &[LiveBlockEntry],
+    ) -> Vec<BucketStorageSummary> {
+        summaries_from_listing(start, end, entries, &self.facts)
+    }
+
+    pub(super) fn summaries_from_visit(
+        self,
+        start: u32,
+        end: u32,
+        visit: impl FnOnce(&mut dyn FnMut(&LiveBlockEntry)),
+    ) -> Vec<BucketStorageSummary> {
+        summaries_from_visit_and_facts(start, end, visit, &self.facts, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn recorded_bucket_counts(&self) -> (usize, usize) {
+        (self.facts.nodes.len(), self.facts.dirty_object_counts.len())
     }
 }
 
@@ -786,6 +617,7 @@ pub(super) fn bucket_storage_summaries_from_visit(
         end_routing_bucket,
         visit,
         &bucket_node_facts(shard),
+        None,
     )
 }
 
@@ -802,7 +634,62 @@ fn summaries_from_listing(
         end_routing_bucket,
         |consume| entries.iter().for_each(consume),
         facts,
+        None,
     )
+}
+
+/// Summarize selected owners from the caller's full-image traversal.
+pub(super) fn selected_bucket_storage_summaries_from_visit(
+    shard: &ShardState,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    selected: &BTreeSet<u32>,
+    visit: impl FnOnce(&mut dyn FnMut(&LiveBlockEntry)),
+) -> Vec<BucketStorageSummary> {
+    if selected.is_empty() {
+        return bucket_storage_summaries_from_visit(
+            shard, start_routing_bucket, end_routing_bucket, visit,
+        );
+    }
+
+    let mut facts = BucketNodeFacts {
+        nodes: Vec::with_capacity(selected.len()),
+        dirty_object_counts: Vec::new(),
+    };
+    for &routing_bucket in selected {
+        #[cfg(test)]
+        SELECTED_SUMMARY_WORK.with(|work| {
+            let (entries, nodes, dirty) = work.get();
+            work.set((entries, nodes + 1, dirty + 1));
+        });
+        if let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) {
+            facts.nodes.push((
+                routing_bucket,
+                bucket.dirty(),
+                bucket.object_index.object_count() as u64,
+                bucket.dirty_generation,
+            ));
+        }
+        let count = shard.dirty_objects.bucket_count(routing_bucket);
+        if count != 0 {
+            facts.dirty_object_counts.push((routing_bucket, count));
+        }
+    }
+    summaries_from_visit_and_facts(
+        start_routing_bucket, end_routing_bucket, visit, &facts, Some(selected),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    // Accumulated entries, node lookups, and dirty-count lookups on the selected path.
+    static SELECTED_SUMMARY_WORK: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+pub(super) fn take_selected_summary_work() -> (usize, usize, usize) {
+    SELECTED_SUMMARY_WORK.with(|work| work.replace((0, 0, 0)))
 }
 
 fn summaries_from_visit_and_facts(
@@ -810,6 +697,7 @@ fn summaries_from_visit_and_facts(
     end_routing_bucket: u32,
     visit: impl FnOnce(&mut dyn FnMut(&LiveBlockEntry)),
     facts: &BucketNodeFacts,
+    selected: Option<&BTreeSet<u32>>,
 ) -> Vec<BucketStorageSummary> {
     let mut buckets = BTreeMap::<u32, BucketStorageSummary>::new();
     let mut block_slabs_by_bucket = BTreeMap::<u32, BTreeSet<u64>>::new();
@@ -845,6 +733,16 @@ fn summaries_from_visit_and_facts(
         let routing_bucket = entry.filed_bucket().unwrap_or_else(|| {
             block_routing_bucket(&entry.object_key, start_routing_bucket, end_routing_bucket)
         });
+        if let Some(selected) = selected {
+            if !selected.contains(&routing_bucket) {
+                return;
+            }
+            #[cfg(test)]
+            SELECTED_SUMMARY_WORK.with(|work| {
+                let (entries, nodes, dirty) = work.get();
+                work.set((entries + 1, nodes, dirty));
+            });
+        }
         let summary = buckets.entry(routing_bucket).or_insert(BucketStorageSummary {
             routing_bucket,
             ..BucketStorageSummary::default()
@@ -1421,17 +1319,34 @@ pub(super) fn bucket_object_block_ownership_report_from_entries(
     report
 }
 
-pub(super) fn merge_last_dump_sequence(
-    mut summaries: Vec<BucketStorageSummary>,
-    manifest: &BucketDumpManifest,
-) -> Vec<BucketStorageSummary> {
-    let dumped_buckets = manifest.bucket_ids.iter().copied().collect::<BTreeSet<_>>();
-    for summary in &mut summaries {
-        if dumped_buckets.contains(&summary.routing_bucket) {
-            summary.last_dump_sequence = manifest.index_log_sequence;
+pub(super) struct BucketDumpSequenceAnnotation {
+    dumped_buckets: BTreeSet<u32>,
+    sequence: u64,
+}
+
+impl BucketDumpSequenceAnnotation {
+    pub(super) fn capture(manifest: &BucketDumpManifest) -> Self {
+        Self {
+            dumped_buckets: manifest.bucket_ids.iter().copied().collect(),
+            sequence: manifest.index_log_sequence,
         }
     }
-    summaries
+
+    pub(super) fn apply(self, mut summaries: Vec<BucketStorageSummary>) -> Vec<BucketStorageSummary> {
+        for summary in &mut summaries {
+            if self.dumped_buckets.contains(&summary.routing_bucket) {
+                summary.last_dump_sequence = self.sequence;
+            }
+        }
+        summaries
+    }
+}
+
+pub(super) fn merge_last_dump_sequence(
+    summaries: Vec<BucketStorageSummary>,
+    manifest: &BucketDumpManifest,
+) -> Vec<BucketStorageSummary> {
+    BucketDumpSequenceAnnotation::capture(manifest).apply(summaries)
 }
 
 pub(super) fn bucket_dump_manifest_comparable_summaries(
@@ -1447,6 +1362,10 @@ pub(super) fn bucket_dump_manifest_comparable_summaries(
             .collect(),
     )
 }
+
+#[cfg(test)]
+#[path = "streamed_bucket_summary_tests.rs"]
+mod streamed_bucket_summary_tests;
 
 pub(super) fn comparable_bucket_dump_summaries(
     mut summaries: Vec<BucketStorageSummary>,

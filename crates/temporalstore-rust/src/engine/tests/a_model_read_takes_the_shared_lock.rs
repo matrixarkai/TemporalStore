@@ -247,8 +247,8 @@ fn a_read_that_fetches_no_blocks_pins_nothing() {
     // log nor a slab hold, because nothing is read after the guard drops.
     let answer = FastPathRead::Answer { value: 3, routing_bucket: 0 };
     assert!(answer.pin_log_locations(&engine.block_store, 1).is_none());
-    assert!(answer.pin_feature_slabs(&engine.block_store).is_none());
+    assert!(answer.pin_feature_slabs(&engine.block_store).unwrap().is_none());
     let value = FastPathRead::Value { value: Some(b"x".to_vec()), routing_bucket: 0 };
     assert!(value.pin_log_locations(&engine.block_store, 1).is_none());
-    assert!(value.pin_feature_slabs(&engine.block_store).is_none());
+    assert!(value.pin_feature_slabs(&engine.block_store).unwrap().is_none());
 }

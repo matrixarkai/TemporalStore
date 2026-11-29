@@ -3785,6 +3785,8 @@ pub enum RaftError {
     },
     #[error("snapshot serialization failed: {0}")]
     SnapshotEncoding(String),
+    #[error("snapshot read unavailable for shard {shard_id}, slab {block_slab_id:?}: {reason}")]
+    SnapshotReadUnavailable { shard_id: ShardId, block_slab_id: Option<u64>, reason: String },
     #[error("snapshot store error: {0}")]
     SnapshotStore(String),
     #[error("invalid data raft log: {0}")]

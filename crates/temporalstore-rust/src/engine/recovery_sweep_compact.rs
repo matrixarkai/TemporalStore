@@ -5,10 +5,30 @@
 use crate::engine::timestamped_series::TimestampedSeries as _;
 use super::*;
 
-fn visit_compaction_objects<V, H: std::hash::BuildHasher>(
-    objects: &mut std::collections::HashMap<crate::engine::state::ModelKey, V, H>,
+fn visit_compaction_objects<V>(
+    objects: &mut std::collections::BTreeMap<crate::engine::state::ModelKey, V>,
     selected: Option<&std::collections::HashSet<crate::engine::state::ModelKey>>,
     mut visit: impl FnMut(&str, &mut V) -> Result<(), Status>,
+) -> Result<(), Status> {
+    if let Some(keys) = selected {
+        for key in keys {
+            if let Some(value) = objects.get_mut(&**key) {
+                visit(key, value)?;
+            }
+        }
+    } else {
+        for (key, value) in objects {
+            visit(key, value)?;
+        }
+    }
+    Ok(())
+}
+
+// Context-node addresses occupy a side table, not the consolidated object tables.
+fn visit_compaction_addresses(
+    objects: &mut std::collections::HashMap<crate::engine::state::ModelKey, ElementEntry>,
+    selected: Option<&std::collections::HashSet<crate::engine::state::ModelKey>>,
+    mut visit: impl FnMut(&str, &mut ElementEntry) -> Result<(), Status>,
 ) -> Result<(), Status> {
     if let Some(keys) = selected {
         for key in keys {
@@ -1349,7 +1369,8 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     return (Vec::new(), None);
                 }
                 crate::engine::due_window_after(
-                    shard, now, limit, scan_budget, shard.expiry_scan_positions[class].as_ref(), keep,
+                    shard, now, limit, Self::expiry_scan_budget(limit),
+                    shard.expiry_scan_positions[class].as_ref(), keep,
                 )
             };
             let (hot_selected, next_hot) = select(0, hot_limit, true);
@@ -1917,8 +1938,8 @@ fn expiry_scan_budget(limit: usize) -> usize {
             match selected_keys {
                 Some(keys) => keys
                     .iter()
-                    .filter_map(|key| shard.strings().get(&**key)
-                        .map(|slot| (std::sync::Arc::clone(key), slot.address())))
+                    .filter_map(|key| shard.string_address(key)
+                        .map(|address| (std::sync::Arc::clone(key), address)))
                     .collect(),
                 None => shard
                 .strings()
@@ -1937,7 +1958,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             rewrite_stats,
         )?;
         for (key, address) in &staged {
-            if let Some(slot) = shard.strings_mut().get_mut(&**key) {
+            if let Some(slot) = shard.string_row_mut(&**key) {
                 slot.set_address(address);
             }
         }
@@ -2093,7 +2114,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 record.set_address(address);
             });
         }
-        visit_compaction_objects(shard.context_nodes_mut(), selected_keys, |key, address| {
+        visit_compaction_addresses(shard.context_nodes_mut(), selected_keys, |key, address| {
             compact_block_addresses(
                 &self.block_store,
                 &self.cache,
@@ -2708,17 +2729,14 @@ fn retained_objects_outside_slab(
     shard_id: ShardId,
     target_block_slab_id: u64,
 ) -> std::collections::HashSet<u64> {
-    use storage_bucket_internals::{visit_model_live_blocks, ModelWalkTally};
+    use storage_bucket_internals::visit_model_retention_blocks;
 
     let mut retained = std::collections::HashSet::new();
-    visit_model_live_blocks(
+    visit_model_retention_blocks(
         shard,
-        ModelWalkTally::WholeShardEntries,
-        |_, _| true,
-        |kind, key, _, address| {
-            if address.block_slab_id() != target_block_slab_id {
-                retained.insert(stable_block_object_id(shard_id, kind.as_str(), key.as_str()));
-            }
+        target_block_slab_id,
+        |kind, key, _| {
+            retained.insert(stable_block_object_id(shard_id, kind.as_str(), key.as_str()));
         },
     );
     retained

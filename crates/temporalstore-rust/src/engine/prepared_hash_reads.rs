@@ -189,8 +189,8 @@ impl PreparedHashRead {
         key: &str,
         fields: &[String],
         rows: usize,
-    ) {
-        let mut pin = |index: usize, address: &ElementEntry| {
+    ) -> Result<(), BlockStoreError> {
+        let mut pin = |index: usize, address: &ElementEntry| -> Result<(), BlockStoreError> {
             if crate::wal_record::is_wal_resident(address.block_slab_id()) {
                 snapshot
                     .get_or_insert_with(|| {
@@ -203,26 +203,29 @@ impl PreparedHashRead {
                         address,
                     );
             } else {
-                slabs
-                    .get_or_insert_with(|| crate::block_store::BlockStoreReadSnapshot::new(blocks))
-                    .pin(address.block_slab_id());
+                let retained = slabs.get_or_insert_with(|| crate::block_store::BlockStoreReadSnapshot::new(blocks));
+                if !retained.covers(address.block_slab_id()) {
+                    retained.pin(blocks.capture_slab_read(address.block_slab_id())?)?;
+                }
             }
+            Ok(())
         };
         match &self.0 {
             ReadSource::Packed {
                 address,
                 first_field,
                 ..
-            } => pin(*first_field, address),
+            } => pin(*first_field, address)?,
             ReadSource::Separate(addresses) => {
                 for (index, address) in addresses.iter().enumerate() {
                     if let Some(address) = address {
-                        pin(index, address);
+                        pin(index, address)?;
                     }
                 }
             }
             ReadSource::Ready(_) => (),
         }
+        Ok(())
     }
 
     pub(in crate::engine) fn load(

@@ -74,7 +74,7 @@ impl BlockObjects {
     pub(super) fn at(&self, routing_bucket: u32, handle: u64) -> &std::sync::Arc<str> {
         self.by_position.get(&(routing_bucket, handle)).unwrap_or_else(|| {
             panic!(
-                "no block is filed at bucket {routing_bucket} handle {handle} in the index this                  was taken from"
+                "no block is filed at bucket {routing_bucket} handle {handle} in the index this was taken from"
             )
         })
     }
@@ -274,6 +274,9 @@ mod a_row_append_publishes_only_what_it_added;
 mod the_holders_of_a_key_allocation;
 #[path = "tests/what_a_high_cardinality_distinct_holds.rs"]
 mod what_a_high_cardinality_distinct_holds;
+#[path = "tests/a_bounded_distinct_and_a_bounded_sequence_add.rs"]
+mod a_bounded_distinct_and_a_bounded_sequence_add;
+
 #[path = "tests/an_ordered_zset_read_pays_for_its_answer.rs"]
 mod an_ordered_zset_read_pays_for_its_answer;
 

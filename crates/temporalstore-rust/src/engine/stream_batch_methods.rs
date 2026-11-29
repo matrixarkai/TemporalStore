@@ -1020,7 +1020,8 @@ impl TemporalEngine {
                     true,
                     snapshot.cache_budget(),
                 );
-                plan.pin_records(&mut wal_snapshot, &mut slab_snapshot, &self.block_store, shard_id, key, &fields, keys.len());
+                plan.pin_records(&mut wal_snapshot, &mut slab_snapshot, &self.block_store, shard_id, key, &fields, keys.len())
+                    .map_err(|error| Status::error("slab_read_unavailable", error.to_string()))?;
                 crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::RecencyStamp, || {
                     shard.bucket_recency.insert(routing_bucket, recency_now);
                 });
@@ -1831,7 +1832,9 @@ impl TemporalEngine {
                             shard,
                         ));
                     }
-                    if object_keys.is_empty() {
+                    let expiry_maintained_index =
+                        matches!(command_for_post_write_ref, Command::CommonTtl { .. });
+                    if object_keys.is_empty() && !expiry_maintained_index {
                         rebuild_bucket_block_ownership(
                             shard_id,
                             shard,
@@ -1957,7 +1960,7 @@ impl TemporalEngine {
                                 .expect("persisted index delta owns command keys"),
                         );
                     }
-                    if !maintained_bucket_index
+                    if !expiry_maintained_index && !maintained_bucket_index
                         && !defer_bucket_index_reconstruct()
                         // A command that writes no block cannot have changed the block index, so a
                         // rebuild after one recomputes what it already held. The single-command path

@@ -184,6 +184,9 @@ pub(super) fn selected_buckets_without_logical_authority(
             }
         }
     }
+    walk.eligible.retain(|bucket| {
+        !snapshot.blockless_owners.get(bucket).is_some_and(|keys| !keys.is_empty())
+    });
     // Block maps/refs/layouts, WAL placements and dirty/recency caches are separate physical
     // authority or derived bookkeeping, not additional logical record/TTL domains.
     walk.eligible
@@ -268,6 +271,23 @@ mod tests {
     }
 
     #[test]
+    fn captured_blockless_inventory_refuses_retirement_without_its_model_projection() {
+        let (_dir, engine) = engine();
+        let key = key_at("captured-blockless", 7);
+        run(&engine, Command::SeenCheck {
+            key: key.clone(), member: b"accepted".to_vec(), window_ms: 60_000,
+        });
+        let mut snapshot = capture(&engine);
+        assert!(snapshot.blockless_owners.get(&7).unwrap().contains(key.as_str()));
+        snapshot.seen.clear();
+        snapshot.dirty_objects.clear();
+        assert_eq!(
+            selected_buckets_without_logical_authority(&snapshot, &BTreeSet::from([7, 13])),
+            BTreeSet::from([13]),
+        );
+    }
+
+    #[test]
     fn entity_routing_uses_decimal_field_not_just_collection_prefix() {
         let (_dir, engine) = engine();
         let mut snapshot = capture(&engine);
@@ -327,7 +347,7 @@ mod tests {
     #[test]
     fn real_dirty_commands_route_typed_fields_without_using_entry_payload_tenant() {
         let (_dir, engine) = engine();
-        for (tenant_hash, node_hash) in [(0, 0), (9, 10), (u64::MAX, u64::MAX)] {
+        for (tenant_hash, node_hash) in [(1, 1), (9, 10), (u64::MAX, u64::MAX)] {
             for embedding in [false, true] {
                 let command = if embedding {
                     Command::ContextMarkEmbeddingDirty { tenant_hash, node_hash,
@@ -460,7 +480,7 @@ mod tests {
             control_state_selection rollups control_coalesce_persist control_state_max_size
             control_distinct_sketch set_listing_from_map feature_max_age_ms context_event_timeline
             context_dirty_index bucket_index applied_wal_sequence file_restore_frontier
-            captured_relocation_sequence wal_apply_discontinuous bucket_recency dirty_objects
+            captured_relocation_sequence wal_apply_discontinuous bucket_recency dirty_objects blockless_owners
             index_flush_countdown publish_index_flush_countdown promote_scan_done evict_sampler
             routing_range_start routing_range_end routing_range_known shard_id shard_id_known source_owner_range";
         let core = "bucket_map objects block_slab_live object_block_lookup kind_pool

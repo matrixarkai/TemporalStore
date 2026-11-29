@@ -288,6 +288,8 @@ mod two_level_resident_shape;
 mod adopting_the_ported_index_log_record;
 #[path = "tests/reconcile_allocation.rs"]
 mod reconcile_allocation;
+#[path = "tests/an_encode_allocates_once.rs"]
+mod an_encode_allocates_once;
 #[path = "tests/hash_read_union_divergence.rs"]
 mod hash_read_union_divergence;
 // `packed_element_scan_cost` WAS DECLARED HERE AND THE FILE IS DELETED.
@@ -629,6 +631,8 @@ mod an_outcome_kind_holds_a_known_kind_without_allocating;
 mod a_delta_manifest_is_never_read_as_a_whole_image;
 #[path = "tests/a_feature_series_at_its_cap_files_only_what_changed.rs"]
 mod a_feature_series_at_its_cap_files_only_what_changed;
+#[path = "tests/the_index_log_fold_matches_the_engine_after_every_write.rs"]
+mod the_index_log_fold_matches_the_engine_after_every_write;
 #[path = "tests/a_dump_manifest_lists_the_shard_once.rs"]
 mod a_dump_manifest_lists_the_shard_once;
 #[path = "tests/a_string_length_and_range_do_not_copy_the_value.rs"]
@@ -645,6 +649,8 @@ mod the_index_log_fold_keeps_earlier_feature_blocks;
 mod a_restating_write_names_one_bucket_not_the_shard;
 #[path = "tests/a_resident_map_read_takes_the_shared_lock.rs"]
 mod a_resident_map_read_takes_the_shared_lock;
+#[path = "tests/the_key_state_blob_is_protobuf.rs"]
+mod the_key_state_blob_is_protobuf;
 #[path = "tests/a_rewritten_context_node_replaces_its_block.rs"]
 mod a_rewritten_context_node_replaces_its_block;
 #[path = "tests/a_list_position_and_removal_answer_what_a_walk_answered.rs"]
@@ -676,3 +682,9 @@ mod a_removal_retires_its_vacated_block_by_naming_it;
 mod a_block_key_spells_its_numbers_without_the_formatter;
 #[path = "tests/a_list_write_records_its_block_once.rs"]
 mod a_list_write_records_its_block_once;
+#[path = "tests/a_feature_aggregate_takes_a_typed_reducer.rs"]
+mod a_feature_aggregate_takes_a_typed_reducer;
+#[path = "tests/the_distinct_bound_is_the_keys_not_one_buckets.rs"]
+mod the_distinct_bound_is_the_keys_not_one_buckets;
+#[path = "tests/the_object_table_is_an_ordered_tree.rs"]
+mod the_object_table_is_an_ordered_tree;

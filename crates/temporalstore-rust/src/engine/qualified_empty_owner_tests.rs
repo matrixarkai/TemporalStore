@@ -66,6 +66,9 @@ fn seed(root: &Path) -> (TemporalEngine, u32, String) {
         shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
     }).ok);
     run(&engine, Command::StringSet { key: "qualified-predecessor".into(), value: b"anchor".to_vec() });
+    // The manifest validates portable slab dependencies. Move this real WAL-backed
+    // value to a physical slab while preserving the async write and IndexLog cut.
+    assert_eq!(engine.materialize_synthetic_blocks(1), 1);
     let prime = engine.create_bucket_dump_manifest_and_clear(
         1, vec![engine.routing_bucket_for_key(1, "qualified-predecessor")], true,
     ).unwrap();
@@ -94,6 +97,8 @@ fn seed(root: &Path) -> (TemporalEngine, u32, String) {
         assert_eq!(run(&engine, Command::CommonTtl { key: DEAD.into() }),
             CommandResponse::Integer { value: -2 });
     }
+    assert_eq!(engine.materialize_synthetic_blocks(1), 1);
+    assert_eq!(engine.synthetic_address_count_for_test(1), 0);
     let state = engine.capture_shard_checkpoint(1).unwrap().0;
     assert!(!state.strings().contains_key(DEAD));
     assert!(!state.expires_at_ms().contains_key(DEAD));
@@ -319,16 +324,16 @@ fn readd_with_real_ttl_after_capture_keeps_new_claims_and_owner() {
 }
 
 #[test]
-fn version34_roundtrips_source_authority_and_does_not_alias_string_version33() {
+fn current_format_roundtrips_source_authority_and_refuses_unsupported_version31() {
     let root = tempfile::tempdir().unwrap();
     let (engine, _, _) = seed(root.path());
     let image = engine.capture_shard_checkpoint(1).unwrap().0;
     let mut bytes = serialize_index(&image);
     let offset = INDEX_CONTAINER_MAGIC.len() + 1;
-    assert_eq!(&bytes[offset..offset + 4], &34_u32.to_be_bytes());
+    assert_eq!(&bytes[offset..offset + 4], &SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
     assert_eq!(decode_index_bytes(&bytes).unwrap().source_owner_range, Some((0, u32::MAX)));
-    bytes[offset..offset + 4].copy_from_slice(&33_u32.to_be_bytes());
-    assert!(decode_index_bytes(&bytes).is_err(), "String33 is not this payload schema");
+    bytes[offset..offset + 4].copy_from_slice(&31_u32.to_be_bytes());
+    assert!(decode_index_bytes(&bytes).is_err(), "unsupported version31 must be refused");
 }
 
 #[test]
@@ -342,5 +347,5 @@ fn legacy32_header_cannot_mint_authority_from_an_added_payload_field() {
     bytes[offset..offset + 4].copy_from_slice(&32_u32.to_be_bytes());
     let decoded = decode_index_bytes(&bytes).unwrap();
     assert_eq!(decoded.source_owner_range, None);
-    assert_eq!(decoded.index_format_version, 32);
+    assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
 }

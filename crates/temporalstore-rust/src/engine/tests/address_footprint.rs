@@ -787,7 +787,7 @@ fn only_one_of_the_two_address_cross_checks_on_a_read_can_fire() {
     assert_eq!(
         Some(3),
         good.block_id(),
-        "denominator: the block under test must not be block zero, or the presence half below          cannot tell a skipped check from one that defaults the absent field to zero"
+        "denominator: the block under test must not be block zero, or the presence half below cannot tell a skipped check from one that defaults the absent field to zero"
     );
 
     // DENOMINATOR: the honest address reads back, and really carries all three fields under test.
@@ -1815,7 +1815,7 @@ fn the_bucket_index_holds_one_block_out_of_line_and_the_series_maps_hold_none() 
     // well. The count below is still the denominator.
     // Generic over the VALUE as well, because `features` holds the owned array now while the
     // context kinds still hold B-trees, and this assertion is about the map not the series.
-    fn one_container<K, V>(_: &std::collections::HashMap<K, V>) {}
+    fn one_container<K, V>(_: &std::collections::BTreeMap<K, V>) {}
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = new_engine(dir.path());
     engine.shards.with_state(1, |state| {
@@ -2056,7 +2056,7 @@ fn the_capacity_ceilings_each_narrowing_would_impose() {
                     .map(|beside| std::sync::Arc::clone(beside.object_key))
                     .unwrap_or_else(|| {
                         panic!(
-                            "the block at handle {handle} is named by nothing beside it, so this                          footprint report has no object to attribute it to"
+                            "the block at handle {handle} is named by nothing beside it, so this footprint report has no object to attribute it to"
                         )
                     });
                 *blocks_per_object.entry(block.object_id(1, &named_key)).or_default() += 1;

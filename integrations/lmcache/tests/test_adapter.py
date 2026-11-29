@@ -212,6 +212,45 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(batch.call_count, 4)
             self.assertEqual(adapter._locked, {})
 
+    def test_close_finishes_queued_lookups_without_new_network_calls(self):
+        adapter = self.adapter
+        entered = threading.Event()
+        release = threading.Event()
+        probes = []
+
+        def probe(commands):
+            probes.append(commands)
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return [{"kind": "integer", "value": 0} for _ in commands]
+
+        adapter._lookup_data.batch_execute = probe
+        key = Key("unavailable")
+        tasks = [adapter.submit_lookup_and_lock_task([key], {})]
+        self.assertTrue(entered.wait(2))
+        tasks.extend(adapter.submit_lookup_and_lock_task([key], {}) for _ in range(8))
+        draining = threading.Event()
+        shutdown = adapter._lookup_pool.shutdown
+
+        def mark_draining(*args, **kwargs):
+            draining.set()
+            return shutdown(*args, **kwargs)
+
+        with patch.object(adapter._lookup_pool, "shutdown", side_effect=mark_draining):
+            closer = threading.Thread(target=adapter.close)
+            closer.start()
+            try:
+                self.assertTrue(draining.wait(2))
+            finally:
+                release.set()
+                closer.join(3)
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(len(probes), 1)
+        self.assertFalse(adapter._locked)
+        for task_id in tasks:
+            self.assertFalse(adapter.query_lookup_and_lock_result(task_id).test(0))
+            self.assertIsNone(adapter.query_lookup_and_lock_result(task_id))
+
     def test_submissions_after_close_complete_as_cache_misses(self):
         adapter = self.adapter
         key = Key("closed")
@@ -318,6 +357,173 @@ class AdapterTest(unittest.TestCase):
                 self.assertTrue(0 < limits[2] < limits[1] < limits[0] == 1)
                 self.assertEqual(backoff.call_count, 1)
 
+    def test_direct_lookup_refreshes_the_stale_shard_without_repeating_the_healthy_read(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import ExitStack
+
+        import grpc
+        from temporalstore.v1.temporalstore_pb2_grpc import (
+            MetadataServiceServicer, TemporalStoreServiceServicer,
+            add_MetadataServiceServicer_to_server, add_TemporalStoreServiceServicer_to_server,
+        )
+        from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
+
+        elected = threading.Event()
+        calls = {"old": [], "replacement": [], "healthy": []}
+        discoveries = []
+
+        class ShardServer(TemporalStoreServiceServicer):
+            def __init__(self, name, result):
+                self.name, self.result = name, result
+
+            def BatchExecuteChecked(self, request, context):
+                calls[self.name].append((
+                    request.shard_id, request.load_version,
+                    [c.string_len.key for c in request.commands],
+                ))
+                if self.name == "old":
+                    elected.set()
+                    return pb.BatchExecuteResponse(status=pb.Status(code="load_version_mismatch"))
+                return pb.BatchExecuteResponse(status=pb.Status(ok=True), responses=[
+                    pb.CommandResponse(status=pb.Status(ok=True), count=self.result),
+                ])
+
+        class MetadataServer(MetadataServiceServicer):
+            def GetTableTopology(self, request, context):
+                moved = elected.is_set()
+                discoveries.append((request.namespace_name, moved))
+                result = pb.MetadataTableTopologyResponse(
+                    status=pb.Status(ok=True), first_shard_id=73, shard_count=2,
+                    table_id=1, topology_version=2 if moved else 1,
+                )
+                result.shards.add(shard_id=73, uses_raft_route=True,
+                                  primary_grpc=replacement if moved else old,
+                                  load_version=8 if moved else 7)
+                result.shards.add(shard_id=74, uses_raft_route=True,
+                                  primary_grpc=healthy, load_version=11)
+                return result
+
+        with ExitStack() as stack:
+            def start(servicer, register):
+                worker = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                server = grpc.server(worker)
+                register(servicer, server)
+                port = server.add_insecure_port("127.0.0.1:0")
+                server.start()
+                stack.callback(lambda: server.stop(0).wait(timeout=3))
+                return f"127.0.0.1:{port}"
+
+            old = start(ShardServer("old", 0), add_TemporalStoreServiceServicer_to_server)
+            replacement = start(ShardServer("replacement", 4),
+                                add_TemporalStoreServiceServicer_to_server)
+            healthy = start(ShardServer("healthy", 7), add_TemporalStoreServiceServicer_to_server)
+            meta = start(MetadataServer(), add_MetadataServiceServicer_to_server)
+            backend = TableValueBackend(f"grpc://{meta}", "kvcache", 5, 2, 0)
+            stack.callback(backend.close)
+            keys = [Key("alpha"), Key("123456789")]
+            for key in keys:
+                key.model_name, key.kv_rank = "fixture/model", 0
+            self.assertEqual(backend.lengths(keys), [4, 7])
+
+        self.assertEqual(discoveries, [("kvcache", False), ("kvcache", True)])
+        self.assertEqual(calls, {
+            "old": [(73, 7, ["alpha"])],
+            "replacement": [(73, 8, ["alpha"])],
+            "healthy": [(74, 11, ["123456789"])],
+        })
+
+    def test_direct_lookup_cools_only_the_failed_route_and_resumes_after_failover(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import ExitStack
+
+        import grpc
+        from temporalstore.v1.temporalstore_pb2_grpc import (
+            MetadataServiceServicer, TemporalStoreServiceServicer,
+            add_MetadataServiceServicer_to_server, add_TemporalStoreServiceServicer_to_server,
+        )
+        from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
+
+        elected = threading.Event()
+        calls = {"old": [], "replacement": [], "healthy": []}
+        discoveries = []
+
+        class ShardServer(TemporalStoreServiceServicer):
+            def __init__(self, name, result):
+                self.name, self.result = name, result
+
+            def BatchExecuteChecked(self, request, context):
+                if request.commands[0].HasField("string_set_conditional"):
+                    return pb.BatchExecuteResponse(status=pb.Status(ok=True), responses=[
+                        pb.CommandResponse(status=pb.Status(ok=True), count=1),
+                    ])
+                calls[self.name].append((
+                    request.shard_id, request.load_version,
+                    [c.string_len.key for c in request.commands],
+                ))
+                if self.name == "old":
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "replica paused")
+                return pb.BatchExecuteResponse(status=pb.Status(ok=True), responses=[
+                    pb.CommandResponse(status=pb.Status(ok=True), count=self.result),
+                ])
+
+        class MetadataServer(MetadataServiceServicer):
+            def GetTableTopology(self, request, context):
+                moved = elected.is_set()
+                discoveries.append((request.namespace_name, moved))
+                result = pb.MetadataTableTopologyResponse(
+                    status=pb.Status(ok=True), first_shard_id=73, shard_count=2,
+                    table_id=1, topology_version=2 if moved else 1,
+                )
+                result.shards.add(shard_id=73, uses_raft_route=True,
+                                  primary_grpc=replacement if moved else old,
+                                  load_version=8 if moved else 7)
+                result.shards.add(shard_id=74, uses_raft_route=True,
+                                  primary_grpc=healthy, load_version=11)
+                return result
+
+        with ExitStack() as stack:
+            def start(servicer, register):
+                worker = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                server = grpc.server(worker)
+                register(servicer, server)
+                port = server.add_insecure_port("127.0.0.1:0")
+                server.start()
+                stack.callback(lambda: server.stop(0).wait(timeout=3))
+                return f"127.0.0.1:{port}"
+
+            old = start(ShardServer("old", 0), add_TemporalStoreServiceServicer_to_server)
+            replacement = start(ShardServer("replacement", 4),
+                                add_TemporalStoreServiceServicer_to_server)
+            healthy = start(ShardServer("healthy", 7), add_TemporalStoreServiceServicer_to_server)
+            meta = start(MetadataServer(), add_MetadataServiceServicer_to_server)
+            backend = TableValueBackend(f"grpc://{meta}", "kvcache", 5, 1, 0)
+            stack.callback(backend.close)
+            keys = [Key("alpha"), Key("123456789")]
+            for key in keys:
+                key.model_name, key.kv_rank = "fixture/model", 0
+            self.assertEqual(backend.lengths(keys), [0, 7])
+            self.assertEqual(backend.lengths(keys), [0, 7])
+            self.assertEqual(calls["old"], [(73, 7, ["alpha"])])
+
+            # An operation outside the lookup path can cache the old route.
+            # The next lookup must still notice that metadata moved the shard.
+            from lmcache_temporalstore.grpc_kv import _table_for_key
+
+            client = backend._table(_table_for_key(keys[0]))
+            put = pb.Command(string_set_conditional=pb.StringSetConditional(
+                key="alpha", value=b"value", condition=pb.STRING_SET_CONDITION_IF_NOT_EXISTS,
+            ))
+            self.assertEqual(client.batch_execute([put], timeout_seconds=1)[0].count, 1)
+            elected.set()
+            self.assertEqual(backend.lengths(keys), [4, 7])
+
+        self.assertEqual(calls, {
+            "old": [(73, 7, ["alpha"])],
+            "replacement": [(73, 8, ["alpha"])],
+            "healthy": [(74, 11, ["123456789"])] * 3,
+        })
+
+
     def test_lookup_stops_retrying_when_the_deadline_expires(self):
         from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
 
@@ -360,12 +566,16 @@ class AdapterTest(unittest.TestCase):
         )
         self.addCleanup(backend.close)
         client = Mock()
-        client.batch_execute.side_effect = [
-            [
+
+        def partial_results():
+            return [
                 pb.CommandResponse(status=pb.Status(code="no_grpc_primary")),
                 pb.CommandResponse(status=pb.Status(ok=True), count=7),
                 pb.CommandResponse(status=pb.Status(code="raft_not_leader")),
-            ],
+            ]
+
+        client.batch_execute.side_effect = [
+            partial_results(),
             [pb.CommandResponse(status=pb.Status(ok=True), count=4)],
             [pb.CommandResponse(status=pb.Status(code="permission_denied"))],
         ]
@@ -383,6 +593,20 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(second.kwargs, {"timeout_seconds": 0.75})
         self.assertEqual(second.args[0], first.args[0][2:])
 
+        client.reset_mock()
+        client.batch_execute.side_effect = [
+            partial_results(),
+            MetadataError("deadline_exceeded", "stale shard did not reply"),
+        ]
+        with patch.object(backend, "_table", return_value=client), patch(
+            "lmcache_temporalstore.grpc_kv.monotonic", side_effect=[20.0, 20.25],
+        ):
+            self.assertEqual(backend.lengths(keys), [0, 7, 0])
+        first, second = client.batch_execute.call_args_list
+        self.assertEqual(first.kwargs, {"timeout_seconds": 1})
+        self.assertEqual(second.kwargs, {"timeout_seconds": 0.75})
+        self.assertEqual(second.args[0], first.args[0][2:])
+
     def test_table_store_accounts_for_confirmed_chunks_when_a_shard_fails(self):
         from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
         from temporalstore_sdk import MetadataError
@@ -396,7 +620,10 @@ class AdapterTest(unittest.TestCase):
         for key in keys:
             key.model_name, key.kv_rank = "fixture/model", 0
 
+        pending = []
+
         def replies(_):
+            pending.append(adapter.report_status())
             yield 0, pb.CommandResponse(status=pb.Status(ok=True), count=1)
             raise MetadataError("raft_error", "leader changed during the batch")
 
@@ -408,6 +635,12 @@ class AdapterTest(unittest.TestCase):
             result = adapter.pop_completed_store_tasks()[task]
 
         self.assertFalse(result.success)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["store_tasks_submitted"], 1)
+        self.assertEqual(pending[0]["store_keys_submitted"], 2)
+        self.assertEqual(pending[0]["store_tasks_pending"], 1)
+        self.assertEqual(pending[0]["stores"], 0)
+        self.assertEqual(pending[0]["store_tasks_failed"], 0)
         status = adapter.report_status()
         self.assertEqual(status["stores"], 1)
         self.assertEqual(status["store_tasks_submitted"], 1)
@@ -570,15 +803,16 @@ class AdapterTest(unittest.TestCase):
         from lmcache.v1.distributed.key_codec import encode_storage_key
         from temporalstore_sdk import MetadataError, RaftPrimaryUnavailable
 
-        backend = TableValueBackend("grpc://example.test", "kvcache", 5, 2, 0)
+        backend = TableValueBackend("grpc://example.test", "kvcache", 5, 3, 0)
         self.addCleanup(backend.close)
-        keys = [Key("unavailable-shard"), Key("available-shard")]
+        keys = [Key("unavailable-shard"), Key("available-shard"), Key("later-shard")]
         for key in keys:
             key.model_name, key.kv_rank = "fixture/model", 0
         client = Mock()
         client.iter_batch_responses.return_value = iter([
             (0, pb.CommandResponse(status=pb.Status(code="raft_error", message="old leader"))),
             (1, pb.CommandResponse(status=pb.Status(code="write_outcome_unknown"))),
+            (2, pb.CommandResponse(status=pb.Status(code="write_outcome_unknown"))),
         ])
         now = 0.0
 
@@ -589,21 +823,27 @@ class AdapterTest(unittest.TestCase):
         def read(commands, *, timeout_seconds):
             if commands[0].string_get.key == encode_storage_key(keys[0]):
                 raise RaftPrimaryUnavailable(73)
-            self.assertEqual(commands[0].string_get.key, encode_storage_key(keys[1]))
-            self.assertEqual(timeout_seconds, 1)
-            return [pb.CommandResponse(status=pb.Status(ok=True), value=b"tensor")]
+            if commands[0].string_get.key == encode_storage_key(keys[1]):
+                self.assertEqual(timeout_seconds, 1)
+                advance(0.25)
+                return [pb.CommandResponse(status=pb.Status(ok=True), value=b"tensor")]
+            self.assertEqual(commands[0].string_get.key, encode_storage_key(keys[2]))
+            self.assertEqual(timeout_seconds, 1.75)
+            return [pb.CommandResponse(status=pb.Status(ok=True), value=b"later")]
 
         client.batch_execute.side_effect = read
         with patch.object(backend, "_table", return_value=client), patch(
             "lmcache_temporalstore.grpc_kv.monotonic", side_effect=lambda: now,
         ), patch("lmcache_temporalstore.grpc_kv.sleep", side_effect=advance):
-            results = backend.iter_store_results([(key, memoryview(b"tensor")) for key in keys])
+            chunks = [(key, memoryview(payload)) for key, payload in zip(keys, (b"old", b"tensor", b"later"), strict=True)]
+            results = backend.iter_store_results(chunks)
             self.assertEqual(next(results), (1, False))
+            self.assertEqual(next(results), (2, False))
             with self.assertRaisesRegex(MetadataError, "old leader"):
                 next(results)
 
-        self.assertEqual(now, 1)
-        self.assertEqual(backend.stores_confirmed_by_read, 1)
+        self.assertEqual(now, 1.25)
+        self.assertEqual(backend.stores_confirmed_by_read, 2)
         client.iter_batch_responses.assert_called_once()
 
     def test_uncertain_write_can_become_visible_after_the_first_readback(self):
@@ -637,6 +877,41 @@ class AdapterTest(unittest.TestCase):
         for call in client.batch_execute.call_args_list:
             self.assertTrue(call.args[0][0].HasField("string_get"))
 
+    def test_large_raft_store_readback_uses_a_borrowed_reply_and_matches_every_byte(self):
+        from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
+        from temporalstore_sdk import MetadataError
+        from temporalstore_sdk.cache_load_wire import LoadReply
+
+        backend = TableValueBackend("grpc://127.0.0.1:1", "kvcache", 3, 1, 0)
+        self.addCleanup(backend.close)
+        key = Key("uncertain-raft-insert")
+        key.model_name, key.kv_rank = "fixture/model", 0
+        payload = b"\x00\x80\xff\x19" * (128 * 1024)
+
+        for equal in (True, False):
+            with self.subTest(equal=equal):
+                client = Mock()
+                client.iter_batch_responses.return_value = iter([
+                    (0, pb.CommandResponse(status=pb.Status(code="write_outcome_unknown"))),
+                ])
+                returned = payload if equal else payload[:-1] + b"\x18"
+                client.batch_execute.return_value = [
+                    LoadReply(pb.Status(ok=True), memoryview(returned), True),
+                ]
+                with patch.object(backend, "_table", return_value=client):
+                    inserts = backend.iter_store_results([(key, memoryview(payload))])
+                    if equal:
+                        self.assertEqual(list(inserts), [(0, False)])
+                    else:
+                        with self.assertRaisesRegex(MetadataError, "write_outcome_unknown"):
+                            list(inserts)
+                client.iter_batch_responses.assert_called_once()
+                client.batch_execute.assert_called_once()
+                request = client.batch_execute.call_args
+                self.assertTrue(request.kwargs["borrowed_load"])
+                self.assertEqual(request.args[0][0].string_get.key, key.name)
+        self.assertEqual(backend.stores_confirmed_by_read, 1)
+
     def test_proxy_unknown_durability_never_confirms_through_readback(self):
         from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
         from temporalstore_sdk import MetadataError
@@ -659,12 +934,81 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(backend.stores_confirmed_by_read, 0)
 
 
-    def test_store_reconciles_received_reply_before_propagating_batch_failure(self):
+    def test_proxy_write_unknown_or_cancelled_is_never_confirmed_by_a_read(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        import grpc
+        from temporalstore.v1.temporalstore_pb2_grpc import (
+            ProxyServiceServicer, add_ProxyServiceServicer_to_server,
+        )
+        from temporalstore_sdk import MetadataError
+
+        from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
+
+        payload = bytes(range(256)) * (36 * 1024)
+
+        class Proxy(ProxyServiceServicer):
+            def __init__(self, code):
+                self.code = code
+                self.commands = []
+                self.value = None
+
+            def ProxyExecuteStream(self, requests, context):
+                for request in requests:
+                    replies = []
+                    for command in request.batch_execute.commands:
+                        kind = command.WhichOneof("kind")
+                        self.commands.append(kind)
+                        if kind == "string_set_conditional":
+                            self.value = command.string_set_conditional.value
+                            if self.code == "cancelled":
+                                context.abort(grpc.StatusCode.CANCELLED, "grpc_timeout")
+                            replies.append(pb.CommandResponse(status=pb.Status(code=self.code)))
+                        elif kind == "string_get":
+                            replies.append(pb.CommandResponse(
+                                status=pb.Status(ok=True), value=self.value,
+                            ))
+                    yield pb.ProxyStreamEvent(
+                        batch_execute=pb.BatchExecuteResponse(responses=replies),
+                    )
+
+        for code in ("write_outcome_unknown", "write_durability_unconfirmed", "cancelled"):
+            with self.subTest(code=code), ThreadPoolExecutor(max_workers=2) as workers:
+                proxy = Proxy(code)
+                server = grpc.server(workers, options=[
+                    ("grpc.max_receive_message_length", 16 * 1024 * 1024),
+                    ("grpc.max_send_message_length", 16 * 1024 * 1024),
+                ])
+                add_ProxyServiceServicer_to_server(proxy, server)
+                port = server.add_insecure_port("127.0.0.1:0")
+                server.start()
+                backend = TableValueBackend(
+                    "grpc://127.0.0.1:1", "kvcache", 5, 1, 0,
+                    proxy_grpc_target=f"127.0.0.1:{port}",
+                )
+                try:
+                    key = Key("proxy-write")
+                    key.model_name, key.kv_rank = "fixture/model", 0
+                    error_type = grpc.RpcError if code == "cancelled" else MetadataError
+                    with self.assertRaises(error_type) as outcome:
+                        list(backend.iter_store_results([(key, memoryview(payload))]))
+                    if code == "cancelled":
+                        self.assertEqual(outcome.exception.code(), grpc.StatusCode.CANCELLED)
+                    else:
+                        self.assertEqual(outcome.exception.code, code)
+                    self.assertEqual(proxy.value, payload)
+                    self.assertEqual(proxy.commands, ["string_set_conditional"])
+                    self.assertEqual(backend.stores_confirmed_by_read, 0)
+                finally:
+                    backend.close()
+                    server.stop(0).wait()
+
+    def test_interrupted_store_reconciles_only_on_direct_route(self):
+        from contextlib import closing
+
         from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
         from temporalstore_sdk import MetadataError
 
-        backend = TableValueBackend("grpc://example.test", "kvcache", 5, 1, 0)
-        self.addCleanup(backend.close)
         keys = [Key("responded"), Key("interrupted")]
         for key in keys:
             key.model_name, key.kv_rank = "fixture/model", 0
@@ -673,23 +1017,29 @@ class AdapterTest(unittest.TestCase):
             yield 0, pb.CommandResponse(status=pb.Status(code="write_outcome_unknown"))
             raise MetadataError("invalid_batch", "incomplete replies")
 
-        client = Mock()
-        client.iter_batch_responses.return_value = replies()
-        client.batch_execute.return_value = [pb.CommandResponse(status=pb.Status(ok=True), value=b"tensor")]
-        chunks = [(key, memoryview(b"tensor")) for key in keys]
-
-        with patch.object(backend, "_table", return_value=client):
-            results = backend.iter_store_results(chunks)
-            self.assertEqual(next(results), (0, False))
-            with self.assertRaisesRegex(MetadataError, "incomplete replies"):
-                next(results)
-
-        self.assertEqual(backend.stores_confirmed_by_read, 1)
-        client.iter_batch_responses.assert_called_once()
-        client.batch_execute.assert_called_once()
-        write = client.iter_batch_responses.call_args.args[0][0]
-        read = client.batch_execute.call_args.args[0][0]
-        self.assertEqual(read.string_get.key, write.string_set_conditional.key)
+        chunks = [(keys[0], memoryview(b"tensor")), (keys[1], memoryview(b"other"))]
+        for proxy_target in (None, "proxy.test:17200"):
+            client = Mock()
+            client.iter_batch_responses.return_value = replies()
+            client.batch_execute.return_value = [pb.CommandResponse(status=pb.Status(ok=True), value=b"tensor")]
+            with self.subTest(proxy_target=proxy_target), closing(TableValueBackend(
+                "grpc://example.test", "kvcache", 5, 1, 0, proxy_grpc_target=proxy_target,
+            )) as backend, patch.object(backend, "_table", return_value=client):
+                results = backend.iter_store_results(chunks)
+                if proxy_target is None:
+                    self.assertEqual(next(results), (0, False))
+                with self.assertRaisesRegex(MetadataError, "incomplete replies"):
+                    next(results)
+                client.iter_batch_responses.assert_called_once()
+                if proxy_target is None:
+                    self.assertEqual(backend.stores_confirmed_by_read, 1)
+                    client.batch_execute.assert_called_once()
+                    write = client.iter_batch_responses.call_args.args[0][0]
+                    read = client.batch_execute.call_args.args[0][0]
+                    self.assertEqual(read.string_get.key, write.string_set_conditional.key)
+                else:
+                    self.assertEqual(backend.stores_confirmed_by_read, 0)
+                    client.batch_execute.assert_not_called()
 
     def test_interrupted_store_preserves_acknowledged_results_and_reports_the_error(self):
         from lmcache_temporalstore.grpc_kv import TableValueBackend, grpc, pb
@@ -942,6 +1292,62 @@ class AdapterTest(unittest.TestCase):
             ])
         self.assertEqual(client.iter_batch_responses.call_args.args[0], [commands[1], commands[3]])
         wait.assert_called_once_with(0.25)
+
+    def test_cache_load_releases_each_copied_response_before_yielding(self):
+        from weakref import ref
+
+        from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
+        from lmcache_temporalstore.kv import ValueBackend
+
+        class Response(dict):
+            pass
+
+        for mode in ("local", "direct", "proxy"):
+            with self.subTest(mode=mode):
+                if mode == "local":
+                    backend = ValueBackend(Mock(), Mock(), 0)
+                else:
+                    backend = TableValueBackend(
+                        "grpc://127.0.0.1:1", "kvcache", 2, 1, 0,
+                        proxy_grpc_target="127.0.0.1:2" if mode == "proxy" else "",
+                    )
+                keys = [Key("first"), Key("second")]
+                for key in keys:
+                    key.model_name, key.kv_rank = "fixture/model", 0
+                items = [(key, memoryview(bytearray(1024 * 1024))) for key in keys]
+                held = []
+
+                def local_replies(_):
+                    responses = [Response(value=b"a" * len(items[0][1])),
+                                 Response(value=b"b" * len(items[1][1]))]
+                    held.extend(ref(x) for x in responses)
+                    return responses
+
+                def grpc_replies(entries, **_):
+                    for index, (_, document) in enumerate(entries):
+                        response = types.SimpleNamespace(
+                            status=pb.Status(ok=True),
+                            value=memoryview(bytes((97 + index,)) * len(items[index][1])),
+                        )
+                        held.append(ref(response.value))
+                        yield index, document, response
+
+                runner = "_execute" if mode == "local" else "_iter_responses"
+                replies = local_replies if mode == "local" else grpc_replies
+                try:
+                    with patch.object(backend, runner, side_effect=replies):
+                        results = backend.load_into(items)
+                        self.assertTrue(next(results))
+                        self.assertEqual(bytes(items[0][1]), b"a" * len(items[0][1]))
+                        self.assertIsNone(held[0]())
+                        self.assertIsNotNone(held[1]())
+                        self.assertTrue(next(results))
+                        self.assertEqual(bytes(items[1][1]), b"b" * len(items[1][1]))
+                        self.assertIsNone(held[1]())
+                        with self.assertRaises(StopIteration):
+                            next(results)
+                finally:
+                    backend.close()
 
     def test_kv_backend_keeps_one_binary_value_and_rejects_wrong_destination_size(self):
         adapter = adapter_module.TemporalStoreL2Adapter({"storage_backend": "kv"})
