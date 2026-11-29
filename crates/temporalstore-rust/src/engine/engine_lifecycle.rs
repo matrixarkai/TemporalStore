@@ -601,6 +601,7 @@ impl TemporalEngine {
         Self {
             shards: Arc::default(),
             checkpoint_publications: Arc::default(),
+            oldest_dirty_claims: Arc::default(),
             retention_registry: Arc::default(),
             cache,
             block_store,
