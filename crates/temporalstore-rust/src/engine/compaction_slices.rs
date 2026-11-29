@@ -48,14 +48,28 @@ pub(crate) enum SliceProgress {
 /// One line per phase of a pass, to stderr, when `TS_COMPACTION_PHASE_TIMING=1`: the duration of the
 /// setup, each slice and finish. Physical-only finish reports its short guarded capture separately. Off by
 /// default; the read is one cached env lookup.
-fn phase_timing(phase: &str, shard_id: ShardId, started: std::time::Instant) {
+fn phase_timing_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| {
+    *ON.get_or_init(|| {
         matches!(std::env::var("TS_COMPACTION_PHASE_TIMING").as_deref(), Ok("1") | Ok("true"))
-    });
-    if on {
+    })
+}
+
+fn phase_timing(phase: &str, shard_id: ShardId, started: std::time::Instant) {
+    if phase_timing_on() {
         eprintln!(
             "COMPACTION_PHASE shard={shard_id} phase={phase} us={}",
+            started.elapsed().as_micros()
+        );
+    }
+}
+
+/// [`phase_timing`] with the number of string and container elements the round handled: the scan
+/// and the install walk every element of the chosen objects, so this is what their holds scale with.
+fn phase_timing_elements(phase: &str, shard_id: ShardId, started: std::time::Instant, elements: usize) {
+    if phase_timing_on() {
+        eprintln!(
+            "COMPACTION_PHASE shard={shard_id} phase={phase} us={} elements={elements}",
             started.elapsed().as_micros()
         );
     }
@@ -513,6 +527,7 @@ impl TemporalEngine {
                     None => return Ok(None),
                 }
             }
+            let scan_started = std::time::Instant::now();
             let pass = slot.as_mut().expect("a pass was just begun");
             let keys = Self::slice_keys(
                 shard_id, shard, start_routing_bucket, end_routing_bucket, pass, keys_per_slice,
@@ -540,6 +555,12 @@ impl TemporalEngine {
                     Ok::<(), Status>(())
                 });
             }
+            let elements = strings.len()
+                + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
+                + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
+                + lists.iter().map(|(_, items)| items.len()).sum::<usize>()
+                + sets.iter().map(|(_, members)| members.len()).sum::<usize>();
+            phase_timing_elements("scan", shard_id, scan_started, elements);
             Ok(Some(keys))
         })?;
         let Some(keys) = chosen else {
@@ -560,6 +581,7 @@ impl TemporalEngine {
             pass.drain_block_slab_ids.clone(),
         );
         let bucket_of = |key: &str| block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
+        let copy_started = std::time::Instant::now();
         let copied: Result<(), Status> = (|| {
             compact_block_addresses(
                 &self.block_store,
@@ -606,6 +628,16 @@ impl TemporalEngine {
             }
             Ok(())
         })();
+        phase_timing_elements(
+            "copy",
+            shard_id,
+            copy_started,
+            strings.len()
+                + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
+                + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
+                + lists.iter().map(|(_, items)| items.len()).sum::<usize>()
+                + sets.iter().map(|(_, members)| members.len()).sum::<usize>(),
+        );
 
         let step = self.shards.with_state_mut(shard_id, |shard| {
             let Some(shard) = shard else {
