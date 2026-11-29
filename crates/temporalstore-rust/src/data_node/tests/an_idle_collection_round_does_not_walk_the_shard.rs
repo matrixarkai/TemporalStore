@@ -164,6 +164,67 @@ fn a_slab_that_lost_its_last_live_block_is_still_collected() {
     assert!(!runtime.engine().block_store().slab_ids().unwrap().contains(&first_slab));
 }
 
+/// Removing a slab does not go looking for its cache entries. They are keyed by the slab's block
+/// addresses, nothing addresses a removed slab, and finding them was a scan of every cache key per
+/// removed slab. The arm caches the first slab's blocks, makes the slab dead, collects it, and
+/// requires the entries to be still there (the scan is the only thing that would drop them) while
+/// every read answers with the new value.
+#[test]
+fn a_removed_slab_is_collected_without_scanning_the_cache_for_its_entries() {
+    let (runtime, first_slab, retain_from) = runtime_with_slabs(3, 40);
+    assert_tally_derived(&runtime);
+    for key in 0..40 {
+        let response = runtime.engine().execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringGet { key: format!("slab0-key{key:04}") },
+        });
+        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'v'; 96]) });
+    }
+    let segment = format!("segment-{first_slab:020}");
+    let cached_in_slab = |runtime: &DataNodeRuntime| {
+        runtime
+            .engine()
+            .cache()
+            .keys_for_shard_matching(SHARD, |key| {
+                key.namespace == "page" && key.record_key.as_ref() == segment
+            })
+            .len()
+    };
+    let cached_before = cached_in_slab(&runtime);
+    assert!(
+        cached_before > 0,
+        "control: reading the first slab cached none of its blocks, so this arm proves nothing"
+    );
+    for key in 0..40 {
+        let response = runtime.engine().execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringSet {
+                key: format!("slab0-key{key:04}"),
+                value: vec![b'w'; 96],
+            },
+        });
+        assert!(response.status.ok);
+    }
+    let round = collect(&runtime, retain_from);
+    assert!(
+        round.response.block_slabs_removed >= 1,
+        "control: the dead slab was not collected, so its entries were never at risk"
+    );
+    assert!(!runtime.engine().block_store().slab_ids().unwrap().contains(&first_slab));
+    assert_eq!(
+        cached_in_slab(&runtime),
+        cached_before,
+        "the collection scanned the cache for the removed slab's entries"
+    );
+    for key in 0..40 {
+        let response = runtime.engine().execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringGet { key: format!("slab0-key{key:04}") },
+        });
+        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'w'; 96]) });
+    }
+}
+
 #[test]
 fn a_tally_that_forgot_a_live_slab_costs_a_walk_and_not_the_slab() {
     let (runtime, first_slab, retain_from) = runtime_with_slabs(3, 40);
