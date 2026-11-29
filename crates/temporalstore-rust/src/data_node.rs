@@ -1238,6 +1238,13 @@ pub struct StorageManagerOptions {
     /// The cold half of the same bound. 0 means no limit.
     #[serde(default)]
     pub max_expire_cold_buckets_per_round: usize,
+    /// Soft time budget in microseconds for expiry in the whole-round maintenance API.
+    /// Each slice retains the hot/cold bounds above, with zero disabling that class.
+    /// Zero takes one slice; positive budgets repeat productive slices until elapsed.
+    /// A running slice is not interrupted, so one slice may exceed the time budget.
+    /// The tick scheduler and direct bounded sweep remain single-slice operations.
+    #[serde(default = "default_expire_round_budget_micros")]
+    pub expire_round_budget_micros: u64,
     /// How many index-log records one round may reclaim.
     ///
     /// `apply_periodic_index_gc` built the cycle's request internally, so this loop could not
@@ -1425,6 +1432,10 @@ impl StorageManagerOptions {
     }
 }
 
+fn default_expire_round_budget_micros() -> u64 {
+    crate::engine::reports::DEFAULT_EXPIRE_ROUND_BUDGET_MICROS
+}
+
 impl Default for StorageManagerOptions {
     fn default() -> Self {
         Self {
@@ -1511,6 +1522,7 @@ impl Default for StorageManagerOptions {
                 crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND,
             max_expire_cold_buckets_per_round:
                 crate::engine::reports::DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND,
+            expire_round_budget_micros: crate::engine::reports::DEFAULT_EXPIRE_ROUND_BUDGET_MICROS,
             index_gc_max_entries_per_round:
                 crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
             index_gc_max_dump_buckets_per_round: 0,

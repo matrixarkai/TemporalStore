@@ -3546,6 +3546,9 @@ pub const DEFAULT_INDEX_GC_USAGE_RATIO_TRIGGER_BASIS_POINTS: u64 = 5_000;
 /// being followed scans 5 on-store slots against 100 in-memory ones.
 pub const DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND: usize = 100;
 pub const DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND: usize = 5;
+/// Soft expiry time budget for the whole-round maintenance API. Checked between slices;
+/// an individual slice may exceed it. The tick scheduler remains single-slice.
+pub const DEFAULT_EXPIRE_ROUND_BUDGET_MICROS: u64 = 50_000;
 /// Buckets evicted per round once the cache is over its memory pressure threshold.
 pub const DEFAULT_EVICTION_BATCH_LIMIT: usize = 10;
 
