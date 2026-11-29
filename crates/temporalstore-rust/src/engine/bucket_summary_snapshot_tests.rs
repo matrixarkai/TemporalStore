@@ -54,8 +54,9 @@ fn locked_result(
     Vec<BucketStorageSummary>,
     BTreeMap<u32, BucketFingerprintDigest>,
 ) {
-    let shards = engine.shards.read().unwrap();
-    let (summaries, digests) = bucket_summaries_and_digests(1, &shards[&1], 0, end, with_digests);
+    let (summaries, digests) = engine.shards.with_state(1, |state| {
+        bucket_summaries_and_digests(1, state.unwrap(), 0, end, with_digests)
+    });
     let summaries = match latest_bucket_dump_manifest_shared_at(&engine.index_dir, 1) {
         Some(manifest) => merge_last_dump_sequence(summaries, &manifest),
         None => summaries,
@@ -120,7 +121,7 @@ fn bucket_summary_snapshot_allows_writer_progress_before_digest_completion() {
             .capture_bucket_storage_summaries(1, with_digests)
             .unwrap();
         assert!(
-            engine.shards.try_write().is_ok(),
+            matches!(engine.shards.handle(1).unwrap().try_write_loaded_for_test(), Ok(true)),
             "capture retained a shard guard"
         );
         let (sent, received) = std::sync::mpsc::sync_channel(1);
@@ -245,7 +246,7 @@ fn bucket_summary_snapshot_metadata_scales_with_buckets_and_keeps_dirty_only_row
         assert!(snapshot.entries.input_block_count() >= count);
         assert_eq!(snapshot.finish(), locked_result(&engine, 3, true));
 
-        let mut model_only = engine.shards.read().unwrap()[&1].clone();
+        let mut model_only = engine.shards.with_state(1, |state| state.unwrap().clone());
         model_only.bucket_index.bucket_map.clear();
         let entries = collect_live_block_entries(&model_only);
         let metadata = BucketSummaryMetadata::capture(&model_only);
@@ -284,18 +285,10 @@ fn bucket_summary_snapshot_defers_identity_resolution_and_preserves_entry_detail
             let (released, blocks, _) = engine.release_all_releasable_bucket_index_blocks(1);
             assert!(released > 0 && blocks > 0);
         } else if mode == "model_only" {
-            engine
-                .shards
-                .write()
-                .unwrap()
-                .get_mut(&1)
-                .unwrap()
-                .bucket_index
-                .bucket_map
-                .clear();
+            engine.shards.with_state_mut(1, |state| state.unwrap().bucket_index.bucket_map.clear());
         } else if mode == "misfiled" {
-            let mut shards = engine.shards.write().unwrap();
-            let shard = shards.get_mut(&1).unwrap();
+            engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
             let from = *shard
                 .bucket_index
                 .bucket_map
@@ -314,8 +307,13 @@ fn bucket_summary_snapshot_defers_identity_resolution_and_preserves_entry_detail
                     ..node
                 },
             );
+            });
         }
-        let expected_entries = collect_live_block_entries(&engine.shards.read().unwrap()[&1]);
+        let expected_entries = engine.shards.with_state(1, |state| collect_live_block_entries(state.unwrap()));
+        if mode == "released" {
+            assert!(expected_entries.iter().any(|entry| entry.kind.as_str() == "string" && !entry.dirty),
+                "released String controls must include retained clean-page flags");
+        }
         let expected_result = locked_result(&engine, 1023, true);
         let (snapshot, builds) = state::measure_block_identity_builds_for_test(|| {
             engine.capture_bucket_storage_summaries(1, true).unwrap()
@@ -324,7 +322,7 @@ fn bucket_summary_snapshot_defers_identity_resolution_and_preserves_entry_detail
             builds, 0,
             "identity inversion ran under the capture guard: {mode}"
         );
-        assert!(engine.shards.try_write().is_ok());
+        assert!(matches!(engine.shards.handle(1).unwrap().try_write_loaded_for_test(), Ok(true)));
         write(&engine);
         assert_eq!(
             format!("{:?}", snapshot.entries.finish()),

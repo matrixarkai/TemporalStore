@@ -13,7 +13,42 @@
 //! single-shard behavior was byte-identical either way.
 
 use super::*;
-use crate::engine::reports::StageWalkCharges;
+use crate::engine::reports::{configured_eviction_memory_limit, StageWalkCharges};
+
+#[cfg(test)]
+thread_local! {
+    static OWNER_STAGE_OBSERVER: std::cell::RefCell<
+        Option<Box<dyn FnMut(&TemporalEngine, ShardId, &'static str)>>
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_owner_stage_observer<R>(
+    observer: impl FnMut(&TemporalEngine, ShardId, &'static str) + 'static,
+    run: impl FnOnce() -> R,
+) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OWNER_STAGE_OBSERVER.with(|slot| { slot.borrow_mut().take(); });
+        }
+    }
+    OWNER_STAGE_OBSERVER.with(|slot| {
+        assert!(slot.borrow().is_none(), "owner stage observers must not nest");
+        *slot.borrow_mut() = Some(Box::new(observer));
+    });
+    let _reset = Reset;
+    run()
+}
+
+#[cfg(test)]
+fn observe_owner_stage(engine: &TemporalEngine, shard: ShardId, boundary: &'static str) {
+    OWNER_STAGE_OBSERVER.with(|slot| {
+        if let Some(observer) = slot.borrow_mut().as_mut() {
+            observer(engine, shard, boundary);
+        }
+    });
+}
 
 /// One stage's measured span: how long its WORK took, and how much of the store that work walked.
 ///
@@ -31,9 +66,7 @@ use crate::engine::reports::StageWalkCharges;
 /// was still live for four more stages, which is why the round's own breakdown could not be used
 /// to decide which stage to bound.
 ///
-/// A stage whose work is in two pieces (`reclaim_wal` dumps before it reclaims, with `evict`
-/// between) closes a span for each and adds them, so the row reports the stage rather than the
-/// interval.
+/// Dump publication and physical log retirement close separate spans at their own boundaries.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct StageSpan {
     duration_ms: u64,
@@ -60,31 +93,6 @@ impl StageSpan {
         }
     }
 
-    /// The two pieces of a stage whose work is not one interval.
-    fn plus(self, other: Self) -> Self {
-        Self {
-            duration_ms: self.duration_ms.saturating_add(other.duration_ms),
-            duration_us: self.duration_us.saturating_add(other.duration_us),
-            walk: StageWalkCharges {
-                live_block_entries: self
-                    .walk
-                    .live_block_entries
-                    .saturating_add(other.walk.live_block_entries),
-                bucket_block_index_visits: self
-                    .walk
-                    .bucket_block_index_visits
-                    .saturating_add(other.walk.bucket_block_index_visits),
-                index_encodes: self
-                    .walk
-                    .index_encodes
-                    .saturating_add(other.walk.index_encodes),
-                index_encode_bytes: self
-                    .walk
-                    .index_encode_bytes
-                    .saturating_add(other.walk.index_encode_bytes),
-            },
-        }
-    }
 }
 
 /// How many live blocks one maintenance round checks for readability.
@@ -189,7 +197,11 @@ impl TemporalEngine {
             invalidate_cache: false,
             warm_cache: request.warm_cache,
         };
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "before_initial_plan");
         let plan = self.storage_lifecycle_plan(plan_request.clone());
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_initial_plan");
         let block_gc_dependency_plan = self.storage_block_gc_dependency_plan(
             request.shard_id,
             plan.reclaim_candidates
@@ -277,20 +289,19 @@ impl TemporalEngine {
             .filter(|candidate| candidate.reason == "delayed_destroy")
             .map(|candidate| candidate.physical_bytes)
             .sum::<u64>();
-        let expired_bucket_object_scan_debt = self
-            .shards
-            .read()
-            .expect("shards lock poisoned")
-            .get(&request.shard_id)
-            .map(|shard| shard.expires_at_ms().len())
-            .unwrap_or_default();
-        let compaction_utility = self
-            .shards
-            .read()
-            .expect("shards lock poisoned")
-            .get(&request.shard_id)
-            .map(|shard| compaction_utility_report(&self.block_store, shard))
-            .unwrap_or_default();
+        let (expired_bucket_object_scan_debt, compaction_utility) =
+            self.shards.handle(request.shard_id).map(|handle| {
+                let counts = super::compaction::slab_block_counts_by_slab(&self.block_store);
+                self.shards.with_handle_state(&handle, |shard| match shard {
+                    Some(shard) => (
+                        shard.expires_at_ms().len(),
+                        super::compaction::compaction_utility_report_from_counts(
+                            shard, &collect_live_block_entries(shard), &counts,
+                        ),
+                    ),
+                    None => (0, ShardCompactionUtilityReport::default()),
+                })
+            }).unwrap_or_default();
         let compaction_debt_model_count = compaction_utility
             .model_policies
             .iter()
@@ -427,7 +438,7 @@ impl TemporalEngine {
             };
             match self
                 .block_store()
-                .prepare_next_slab_with_target(slab_target_bytes)
+                .prepare_next_slab_for_shard(request.shard_id, slab_target_bytes)
             {
                 Ok(Some(roll)) => prepared_block_slab_id = Some(roll.new_block_slab_id),
                 Ok(None) => {}
@@ -436,6 +447,8 @@ impl TemporalEngine {
         }
         let prepare_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("prepare".to_string());
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_prepare");
         stages.push(StorageManagerStageReport {
             duration_ms: prepare_span.duration_ms,
             duration_us: prepare_span.duration_us,
@@ -476,9 +489,6 @@ impl TemporalEngine {
         let wal_resident_blocks_materialised = if request.enable_wal_reclaim
             && !request.dry_run
             && wal_resident_blocks_before > 0
-            && super::block_in_wal::registered_record_span_has_holes(
-                &self.block_store, request.shard_id, &self.wal_store,
-            )
         {
             let per_round = if request.max_dump_buckets_per_round == 0 {
                 usize::MAX
@@ -492,6 +502,8 @@ impl TemporalEngine {
         } else {
             0
         };
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_materialize_before_lifecycle");
         let mut lifecycle_report = if request.dry_run {
             None
         } else {
@@ -502,33 +514,14 @@ impl TemporalEngine {
             Some(self.apply_storage_lifecycle(lifecycle_request))
         };
         // Dump and warmup are charged to WAL reclaim; later cleanup stays in its own stage.
-        let reclaim_wal_dump_span = StageSpan::close(&mut stage_clock);
-        let wal_reclaim_plan = self.storage_wal_reclaim_plan(
-            request.shard_id,
-            request.follower_replay_cursors.clone(),
-            request.raft_snapshot_refs.clone(),
-        );
-        let wal_reclaim_report = if request.enable_wal_reclaim {
-            Some(if request.dry_run {
-                StorageWalReclaimReport {
-                    plan: wal_reclaim_plan.clone(),
-                    applied: false,
-                    ..StorageWalReclaimReport::default()
-                }
-            } else {
-                self.apply_storage_wal_reclaim(wal_reclaim_plan.clone())
-            })
-        } else {
-            None
-        };
-        let reclaim_wal_span = reclaim_wal_dump_span.plus(StageSpan::close(&mut stage_clock));
+        let reclaim_wal_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("reclaim_wal".to_string());
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_reclaim_wal");
         let mut expiry_report = None;
         if request.enable_expire && !request.dry_run {
-            match self.sweep_expired_records_with_request(ShardExpirySweepRequest {
+            match self.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
                 shard_id: request.shard_id,
-                hot_cursor: request.expire_hot_cursor.clone(),
-                cold_cursor: request.expire_cold_cursor.clone(),
                 max_hot_buckets_per_round: request.max_expire_hot_buckets_per_round,
                 max_cold_buckets_per_round: request.max_expire_cold_buckets_per_round,
                 load_cold_buckets: request.load_cold_buckets_for_expire,
@@ -540,6 +533,8 @@ impl TemporalEngine {
 
         let expire_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("expire".to_string());
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_expire");
 
         // apply_storage_lifecycle's warm phase brings freshly-dumped blocks into DRAM.
         // The pressure snapshot above was captured during prepare (pre-warm), so
@@ -562,27 +557,54 @@ impl TemporalEngine {
             pressure_signals.memory_cache_bytes = warmed_cache.memory_bytes;
             pressure_signals.memory_cache_pressure_score = warmed_memory_pressure;
         }
+        let eviction_limit = configured_eviction_memory_limit(
+            request.eviction_memory_pressure_threshold, request.index_resident_limit_bytes,
+        );
+        let index_bound_is_the_gate = request.index_resident_limit_bytes > 0
+            && (request.eviction_memory_pressure_threshold == 0
+                || request.index_resident_limit_bytes < request.eviction_memory_pressure_threshold);
         let eviction_report = if request.enable_evict {
-            Some(if request.dry_run {
+            let resident_bytes = pressure_signals.bucket_index_resident_bytes;
+            Some(if eviction_limit.is_none() || request.dry_run || request.eviction_batch_limit == 0 {
                 StorageEvictionReport {
                     shard_id: request.shard_id,
                     // ONE MODE, because there is one arm. The dry run used to echo the request's
                     // flag and name `delete_drop`, which is now a mode this stage cannot reach --
                     // a dry run that predicts an arm the real round will not take is worse than no
                     // prediction.
-                    mode: "evict_cache".to_string(),
-                    pressure_before: pressure_signals
-                        .memory_cache_pressure_score
-                        .saturating_add(pressure_signals.disk_cache_bytes),
-                    pressure_after: pressure_signals
-                        .memory_cache_pressure_score
-                        .saturating_add(pressure_signals.disk_cache_bytes),
-                    memory_pressure_threshold: request.eviction_memory_pressure_threshold,
+                    mode: if !request.dry_run && eviction_limit.is_some() && index_bound_is_the_gate {
+                        "index_resident_bound"
+                    } else {
+                        "evict_cache"
+                    }.to_string(),
+                    pressure_before: resident_bytes,
+                    pressure_after: resident_bytes,
+                    bucket_index_bytes_before: resident_bytes,
+                    bucket_index_bytes_after: resident_bytes,
+                    memory_pressure_threshold: eviction_limit.unwrap_or(0),
+                    pressure_gate_open: !request.dry_run
+                        && eviction_limit.is_some_and(|limit| resident_bytes > limit),
                     batch_limit: request.eviction_batch_limit,
                     dump_before_evict: request.eviction_dump_before_evict,
-                    skipped_reason: "dry_run".to_string(),
+                    cooldown: !request.dry_run
+                        && eviction_limit.is_some_and(|limit| resident_bytes > limit),
+                    skipped_reason: if eviction_limit.is_none() {
+                        "no_memory_limit"
+                    } else if request.dry_run {
+                        "dry_run"
+                    } else if resident_bytes <= eviction_limit.unwrap() {
+                        if index_bound_is_the_gate { "index_resident_below_bound" } else { "memory_pressure_below_threshold" }
+                    } else {
+                        "eviction_batch_limit"
+                    }.to_string(),
                     ..StorageEvictionReport::default()
                 }
+            } else if index_bound_is_the_gate {
+                self.apply_index_resident_bound(
+                    request.shard_id,
+                    request.index_resident_limit_bytes,
+                    request.eviction_batch_limit,
+                )
             } else {
                 self.apply_storage_eviction(
                     request.shard_id,
@@ -598,21 +620,6 @@ impl TemporalEngine {
                     false,
                 )
             })
-        } else if request.index_resident_limit_bytes > 0 && !request.dry_run {
-            // THE NARROW BOUND RUNS WITH THE WIDE STAGE OFF, which is the whole reason it is a
-            // separate arm. `enable_evict` carries a threshold, and the shipped threshold is 0 --
-            // "evicts whenever it runs" -- so a bound that inherited the flag's state would have
-            // inherited an always-open gate. On the periodic loop the two are reconciled by taking
-            // the higher bar; here, where the flag is explicit in the request, the flag wins and
-            // this arm is what a caller gets by setting only the bound.
-            //
-            // It reports through the same field because it reaches the same release, so an
-            // operator reads one eviction report either way -- `mode` says which gate opened.
-            Some(self.apply_index_resident_bound(
-                request.shard_id,
-                request.index_resident_limit_bytes,
-                request.eviction_batch_limit,
-            ))
         } else {
             None
         };
@@ -620,6 +627,38 @@ impl TemporalEngine {
         // rather than to the dump that warmed the cache.
         let evict_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("evict".to_string());
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_evict");
+        let page_log_plan_built = request.enable_block_reclaim
+            && self.storage_dump_wal_sequence(request.shard_id).unwrap_or(0) > 0;
+        let mut wal_reclaim_plan = if page_log_plan_built {
+            self.storage_wal_reclaim_plan(
+                request.shard_id,
+                request.follower_replay_cursors.clone(),
+                request.raft_snapshot_refs.clone(),
+            )
+        } else {
+            StorageWalReclaimPlan {
+                shard_id: request.shard_id,
+                blocker_reasons: vec!["page_collection_has_no_published_log_work".to_string()],
+                ..Default::default()
+            }
+        };
+        let wal_reclaim_report = if request.enable_block_reclaim || request.enable_wal_reclaim {
+            Some(if request.dry_run || !page_log_plan_built {
+                StorageWalReclaimReport {
+                    plan: wal_reclaim_plan.clone(),
+                    applied: false,
+                    ..StorageWalReclaimReport::default()
+                }
+            } else {
+                self.apply_storage_wal_reclaim(wal_reclaim_plan.clone())
+            })
+        } else {
+            None
+        };
+        let page_log_work = wal_reclaim_report.as_ref()
+            .is_some_and(|report| report.wal_records_removed > 0 || report.wal_segments_dropped > 0);
         // ONE PINNED SLAB NO LONGER SUPPRESSES THE REST.
         //
         // The dependency plan already works out, per slab, which candidates are pinned and which
@@ -677,6 +716,8 @@ impl TemporalEngine {
                 // built, a production round destroyed every eligible slab and the
                 // `skipped_by_budget_*` figures it reports could never be anything but 0.
                 BlockStoreGcPolicy {
+                    max_scan_slabs: 0,
+                    scan_after_slab_id: None,
                     max_destroy_slabs: request.block_gc_max_destroy_slabs_per_round,
                     max_destroy_physical_bytes: request
                         .block_gc_max_destroy_physical_bytes_per_round,
@@ -739,6 +780,15 @@ impl TemporalEngine {
         self.publish_block_slab_live_bytes();
         let reclaim_block_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("reclaim_page".to_string());
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_reclaim_page");
+        if request.enable_index_gc && !page_log_plan_built {
+            wal_reclaim_plan = self.storage_wal_reclaim_plan(
+                request.shard_id,
+                request.follower_replay_cursors.clone(),
+                request.raft_snapshot_refs.clone(),
+            );
+        }
         if request.enable_index_gc && !request.dry_run {
             if let Some(report) = lifecycle_report.as_mut() {
                 report.manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_follower_cursors(
@@ -753,12 +803,21 @@ impl TemporalEngine {
                         request.follower_replay_cursors.clone(),
                     ),
                 );
+                if let Some(error) = report.manifest_prune_report.as_ref()
+                    .and_then(|prune| prune.error.as_ref())
+                {
+                    errors.push(format!("index_gc: {}: {}", error.code, error.message));
+                }
                 report.refresh_public_lifecycle_metrics();
             }
         }
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_install_prune_before_catalog");
         if request.enable_index_gc && !request.dry_run {
             self.maybe_dump_index_catalog(request.shard_id);
         }
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_catalog_before_index_gc_report");
         let index_gc_report = Some(self.storage_index_gc_report(
             &plan,
             &wal_reclaim_plan,
@@ -768,6 +827,8 @@ impl TemporalEngine {
 
         let index_gc_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("index_gc".to_string());
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_index_gc");
         stages.push(StorageManagerStageReport {
             duration_ms: reclaim_wal_span.duration_ms,
             duration_us: reclaim_wal_span.duration_us,
@@ -775,54 +836,30 @@ impl TemporalEngine {
             stage: "reclaim_wal".to_string(),
             wal_resident_blocks_materialised,
             enabled: request.enable_wal_reclaim,
-            applied: wal_reclaim_report
-                .as_ref()
-                .map(|report| report.applied)
-                .unwrap_or(false),
+            applied: request.enable_wal_reclaim && !request.dry_run
+                && (wal_resident_blocks_materialised > 0 || lifecycle_report.as_ref()
+                    .and_then(|report| report.dump_manifest.as_ref()).is_some()),
             skipped: !request.enable_wal_reclaim
-                || plan.dump_delayed
-                || wal_reclaim_report
-                    .as_ref()
-                    .map(|report| !report.plan.safe_to_reclaim)
-                    .unwrap_or(true),
+                || plan.dump_delayed,
             reason: if !request.enable_wal_reclaim {
-                "wal reclaim disabled".to_string()
+                "dirty slot dump disabled".to_string()
             } else if plan.dump_delayed {
                 "dirty slot dump delayed until the configured undumped log threshold is reached"
                     .to_string()
-            } else if wal_reclaim_report
-                .as_ref()
-                .map(|report| !report.plan.safe_to_reclaim)
-                .unwrap_or(true)
-            {
-                format!(
-                    "WAL/index-log reclaim blocked until durable slot generations and retention cursors allow it: {}",
-                    wal_reclaim_report
-                        .as_ref()
-                        .map(|report| report.plan.blocker_reasons.join(","))
-                        .unwrap_or_default()
-                )
             } else {
-                "reclaimed WAL/index-log through the slot-generation durable dump frontier"
-                    .to_string()
+                "published dirty slot dumps; physical log retirement is deferred to page collection".to_string()
             },
             selected_buckets: plan.selected_dump_buckets.clone(),
             pressure_signal:
-                "durable_slot_generation_frontier+follower_snapshot_retention+wal_bytes+index_log_bytes"
+                "dirty_slots+undumped_wal_bytes"
                     .to_string(),
             pressure_score: pressure_signals
                 .undumped_wal_records
                 .saturating_add(pressure_signals.wal_bytes)
                 .saturating_add(pressure_signals.index_log_bytes),
-            pressure_threshold: wal_reclaim_report
-                .as_ref()
-                .map(|report| report.plan.retain_from_wal_sequence)
-                .unwrap_or(request.min_undumped_wal_records),
+            pressure_threshold: request.min_undumped_wal_records,
             pressure_triggered: request.enable_wal_reclaim
-                && wal_reclaim_report
-                    .as_ref()
-                    .map(|report| report.plan.safe_to_reclaim)
-                    .unwrap_or(false),
+                && !plan.dump_delayed,
             candidate_count: plan.dirty_buckets.len(),
             skipped_count: plan
                 .dirty_buckets
@@ -837,31 +874,6 @@ impl TemporalEngine {
                 .as_ref()
                 .and_then(|report| report.dump_manifest.as_ref())
                 .map(|manifest| manifest.bucket_ids.len())
-                .unwrap_or_default(),
-            wal_records_removed: wal_reclaim_report
-                .as_ref()
-                .map(|report| report.wal_records_removed)
-                .unwrap_or_default(),
-            index_log_records_removed: wal_reclaim_report
-                .as_ref()
-                .map(|report| report.index_log_records_removed)
-                .unwrap_or_default(),
-            retention_blockers: wal_reclaim_report
-                .as_ref()
-                .map(|report| {
-                    report
-                        .plan
-                        .follower_cursor_block_count
-                        .saturating_add(report.plan.raft_snapshot_block_count)
-                })
-                .unwrap_or_default(),
-            retain_from_wal_sequence: wal_reclaim_report
-                .as_ref()
-                .map(|report| report.plan.retain_from_wal_sequence)
-                .unwrap_or_default(),
-            retain_from_index_log_sequence: wal_reclaim_report
-                .as_ref()
-                .map(|report| report.plan.retain_from_index_log_sequence)
                 .unwrap_or_default(),
             ..StorageManagerStageReport::default()
         });
@@ -920,6 +932,7 @@ impl TemporalEngine {
                     report.cache_entries_removed > 0
                         || report.cache_disk_bytes_removed > 0
                         || report.dropped_object_count > 0
+                        || report.bucket_index_buckets_released > 0
                 })
                 .unwrap_or(false),
             skipped: !request.enable_evict
@@ -934,7 +947,7 @@ impl TemporalEngine {
                 .map(|report| !report.pressure_gate_open)
                 .unwrap_or(false)
             {
-                "eviction skipped because memory/cache pressure is below threshold".to_string()
+                eviction_report.as_ref().map(|report| report.skipped_reason.clone()).unwrap_or_default()
             } else if eviction_report
                 .as_ref()
                 .map(|report| report.cooldown)
@@ -963,16 +976,8 @@ impl TemporalEngine {
                         })
                         .unwrap_or_default(),
                 ),
-            pressure_threshold: request.eviction_memory_pressure_threshold,
-            pressure_triggered: pressure_signals.memory_cache_pressure_score > 0
-                || pressure_signals.disk_cache_bytes > 0
-                || pressure_signals.bucket_index_resident_bytes > 0
-                || eviction_report
-                    .as_ref()
-                    .map(|report| {
-                        report.cache_entries_removed > 0 || report.cache_disk_bytes_removed > 0
-                    })
-                    .unwrap_or(false),
+            pressure_threshold: eviction_limit.unwrap_or(0),
+            pressure_triggered: eviction_report.as_ref().is_some_and(|report| report.pressure_gate_open),
             before_bytes: eviction_report
                 .as_ref()
                 .map(|report| report.pressure_before)
@@ -1042,15 +1047,17 @@ impl TemporalEngine {
             enabled: request.enable_block_reclaim,
             applied: request.enable_block_reclaim
                 && !request.dry_run
-                && lifecycle_report
+                && (page_log_work || lifecycle_report
                     .as_ref()
                     .map(|report| !report.delayed_destroy_purged_slabs.is_empty())
-                    .unwrap_or(false),
+                    .unwrap_or(false)),
             skipped: !request.enable_block_reclaim
-                || plan.reclaim_candidates.is_empty()
-                || reclaimable_block_slab_ids.is_empty(),
+                || (!page_log_work && (plan.reclaim_candidates.is_empty()
+                    || reclaimable_block_slab_ids.is_empty())),
             reason: if !request.enable_block_reclaim {
                 "block reclaim disabled".to_string()
+            } else if page_log_work {
+                "retired published log segments under the durable dump and retention frontiers".to_string()
             } else if plan.reclaim_candidates.is_empty() {
                 "no stale or delayed-destroy block segments are reclaimable".to_string()
             } else if reclaimable_block_slab_ids.is_empty() {
@@ -1063,7 +1070,7 @@ impl TemporalEngine {
                     .to_string()
             },
             pressure_signal:
-                "stale_block_bytes+delayed_destroy_backlog+stale_density+dependency_retention"
+                "published_log_frontier+stale_block_bytes+delayed_destroy_backlog+stale_density+dependency_retention"
                     .to_string(),
             pressure_score: pressure_signals
                 .stale_block_bytes
@@ -1071,8 +1078,8 @@ impl TemporalEngine {
                 .saturating_add(pressure_signals.block_slab_stale_density_basis_points),
             pressure_threshold: 1,
             pressure_triggered: request.enable_block_reclaim
-                && !plan.reclaim_candidates.is_empty()
-                && !reclaimable_block_slab_ids.is_empty(),
+                && (page_log_work || (!plan.reclaim_candidates.is_empty()
+                    && !reclaimable_block_slab_ids.is_empty())),
             candidate_count: reclaim_candidate_count,
             skipped_count: reclaim_skipped_count
                 .saturating_add(block_gc_dependency_plan.blocked_block_slab_ids.len()),
@@ -1081,6 +1088,13 @@ impl TemporalEngine {
             live_bytes: reclaim_live_bytes,
             stale_bytes: reclaim_stale_bytes,
             selected_block_slab_ids: block_gc_dependency_plan.reclaimable_block_slab_ids.clone(),
+            wal_records_removed: wal_reclaim_report.as_ref()
+                .map(|report| report.wal_records_removed).unwrap_or_default(),
+            retain_from_wal_sequence: wal_reclaim_report.as_ref()
+                .map(|report| report.plan.retain_from_wal_sequence).unwrap_or_default(),
+            retention_blockers: wal_reclaim_report.as_ref()
+                .map(|report| report.plan.follower_cursor_block_count + report.plan.raft_snapshot_block_count)
+                .unwrap_or_default(),
             block_slabs_reclaimed: lifecycle_report
                 .as_ref()
                 .map(|report| report.delayed_destroy_purged_slabs.len())
@@ -1112,7 +1126,12 @@ impl TemporalEngine {
                         .map(|report| report.applied)
                         .unwrap_or(false)),
             skipped: !request.enable_index_gc,
-            reason: if request.enable_index_gc {
+            reason: if let Some(error) = lifecycle_report.as_ref()
+                .and_then(|report| report.manifest_prune_report.as_ref())
+                .and_then(|prune| prune.error.as_ref())
+            {
+                format!("manifest prune failed: {}: {}", error.code, error.message)
+            } else if request.enable_index_gc {
                 "pruned obsolete manifests, rolled forward safe install markers, and applied thresholded index-log GC"
                     .to_string()
             } else {
@@ -1209,6 +1228,15 @@ impl TemporalEngine {
                 .as_ref()
                 .map(|report| report.records_removed)
                 .unwrap_or_default(),
+            retain_from_index_log_sequence: index_gc_report
+                .as_ref()
+                .map(|report| report.retain_from_index_log_sequence)
+                .unwrap_or_default(),
+            retention_blockers: if request.enable_index_gc {
+                wal_reclaim_plan.follower_cursor_block_count + wal_reclaim_plan.raft_snapshot_block_count
+            } else {
+                0
+            },
             ..StorageManagerStageReport::default()
         });
 
@@ -1248,6 +1276,8 @@ impl TemporalEngine {
         // `skipped=true` and moving zero blocks, because it was being charged for work it does
         // not do. A stage report that names the wrong stage is worse than no stage report: it
         // sends whoever reads it to optimise the wrong function, which is exactly what it did.
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_merged_policy");
         let merged_dump_load_policy_span = StageSpan::close(&mut stage_clock);
         stages.push(StorageManagerStageReport {
             duration_ms: merged_dump_load_policy_span.duration_ms,
@@ -1280,6 +1310,8 @@ impl TemporalEngine {
         };
         let compact_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("compact".to_string());
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_compact");
         stages.push(StorageManagerStageReport {
             duration_ms: compact_span.duration_ms,
             duration_us: compact_span.duration_us,
@@ -1345,6 +1377,8 @@ impl TemporalEngine {
 
         let reap_metrics_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("reap_metrics".to_string());
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "after_reap_metrics");
         stages.push(StorageManagerStageReport {
             duration_ms: reap_metrics_span.duration_ms,
             duration_us: reap_metrics_span.duration_us,
@@ -1392,6 +1426,8 @@ counts on this stage are NOT MEASURED and read 0, they are not a measurement of 
                 .all(|stage| stages.iter().any(|report| &report.stage == stage))
             && stages.iter().all(|stage| stage.enabled)
             && merged_dump_load_policy.policy_ready;
+        #[cfg(test)]
+        observe_owner_stage(self, request.shard_id, "before_return");
         StorageManagerCycleReport {
             shard_id: request.shard_id,
             duration_ms: round_duration_ms,

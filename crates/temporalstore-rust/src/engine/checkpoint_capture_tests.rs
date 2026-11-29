@@ -32,9 +32,8 @@ fn checkpoint_capture_rebuilds_exact_state_after_writer_progress() {
     assert_send::<ShardCheckpointCapture>();
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
-    let (expected, captured) = {
-        let mut shards = engine.shards.write().unwrap();
-        let shard = shards.get_mut(&1).unwrap();
+    let (expected, captured) = engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
         for index in 0..4096 {
             shard.wal_resident_blocks.insert(
                 index,
@@ -68,8 +67,8 @@ fn checkpoint_capture_rebuilds_exact_state_after_writer_progress() {
             shard.bucket_index.bucket_map.len()
         );
         (shard.clone(), captured)
-    };
-    assert!(engine.shards.try_write().is_ok());
+    });
+    assert!(matches!(engine.shards.handle(1).unwrap().try_write_loaded_for_test(), Ok(true)));
     let writer = engine.clone();
     let (sent, received) = std::sync::mpsc::sync_channel(1);
     let thread = std::thread::spawn(move || {
@@ -122,6 +121,40 @@ fn checkpoint_capture_preserves_empty_groups_and_dirty_key_shapes() {
 }
 
 #[test]
+fn checkpoint_capture_preserves_lineage_and_bucket_dump_expiry_projection() {
+    let mut shard = ShardState::default();
+    let key: Arc<str> = Arc::from("ttl-owner");
+    shard.expires_at_ms_mut().insert(key.clone(), 123_456);
+    shard.expiry_by_deadline.insert((123_456, key.clone()), ());
+    shard.expiry_scan_positions = [Some((123_456, key.clone())), Some((99, key.clone()))];
+    shard.feature_max_age_ms = 543;
+    shard.file_restore_frontier = Some(("shared-file".into(), 71));
+    shard.captured_relocation_sequence = 37;
+    shard.source_owner_range = Some((11, 77));
+    shard.blockless_owners.entry(17).or_default().insert(key.clone());
+
+    let full = shard.capture_for_checkpoint().finish();
+    assert_eq!(format!("{full:?}"), format!("{:?}", shard.clone()));
+    assert_eq!(full.expiry_scan_positions, shard.expiry_scan_positions);
+    assert_eq!(full.expiry_by_deadline, shard.expiry_by_deadline);
+
+    let captured = shard.capture_for_bucket_dump_checkpoint();
+    assert!(captured.rest.expiry_by_deadline.is_empty());
+    assert_eq!(captured.rest.expiry_scan_positions, [None, None]);
+    let dump = captured.finish();
+    let expected = shard.clone_for_bucket_dump();
+    assert_eq!(format!("{dump:?}"), format!("{expected:?}"));
+    assert_eq!(serde_json::to_value(&dump).unwrap(), serde_json::to_value(&expected).unwrap());
+    assert_eq!(dump.expires_at_ms().get(key.as_ref()), Some(&123_456));
+    assert_eq!(dump.source_owner_range, Some((11, 77)));
+    assert_eq!(dump.file_restore_frontier, Some(("shared-file".into(), 71)));
+    assert_eq!(dump.captured_relocation_sequence, 37);
+    assert_eq!(dump.feature_max_age_ms, 543);
+    assert_eq!(dump.blockless_owners, shard.blockless_owners);
+    assert!(!shard.expiry_by_deadline.is_empty());
+}
+
+#[test]
 fn checkpoint_capture_restores_released_buckets_without_changing_live_eviction() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
@@ -129,13 +162,12 @@ fn checkpoint_capture_restores_released_buckets_without_changing_live_eviction()
     engine.clear_dumped_bucket_dirty_state(1, &manifest);
     let (released, blocks, _) = engine.release_all_releasable_bucket_index_blocks(1);
     assert!(released > 0 && blocks > 0);
-    let (mut expected, released_before) = {
-        let shards = engine.shards.read().unwrap();
-        let shard = &shards[&1];
+    let (mut expected, released_before) = engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
         let mut expected = shard.clone();
         expected.applied_wal_sequence = Some(shard.checkpoint_wal_sequence().unwrap());
         (expected, shard.bucket_index.released_buckets.clone())
-    };
+    });
     storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut expected, 1);
     let (actual, _) = engine.capture_shard_checkpoint(1).unwrap();
     assert!(actual.bucket_index.released_buckets.is_empty());
@@ -145,9 +177,7 @@ fn checkpoint_capture_restores_released_buckets_without_changing_live_eviction()
     );
     assert_eq!(actual.applied_wal_sequence, expected.applied_wal_sequence);
     assert_eq!(
-        engine.shards.read().unwrap()[&1]
-            .bucket_index
-            .released_buckets,
+        engine.shards.with_state(1, |state| state.unwrap().bucket_index.released_buckets.clone()),
         released_before
     );
 }

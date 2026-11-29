@@ -68,11 +68,15 @@ impl CapturedEntries {
             })
             .collect();
         let released = shard.bucket_index.released_buckets.clone();
-        let supplement = if released.is_empty() {
+        let mut supplement = if released.is_empty() {
             Vec::new()
         } else {
             collect_model_live_block_entries(shard)
         };
+        // These flags live on the retained String row, not in the detached model address.
+        for entry in &mut supplement {
+            storage_bucket_internals::restore_retained_inline_page_state(shard, entry);
+        }
         Self::Indexed {
             identities: identities.collect(),
             buckets,

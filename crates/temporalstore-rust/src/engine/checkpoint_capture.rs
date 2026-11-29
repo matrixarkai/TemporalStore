@@ -137,16 +137,31 @@ pub(in crate::engine) struct ShardCheckpointCapture {
 
 impl ShardState {
     pub(in crate::engine) fn capture_for_checkpoint(&self) -> ShardCheckpointCapture {
+        self.capture_checkpoint_parts(true)
+    }
+
+    pub(in crate::engine) fn capture_for_bucket_dump_checkpoint(&self) -> ShardCheckpointCapture {
+        self.capture_checkpoint_parts(false)
+    }
+
+    fn capture_checkpoint_parts(&self, include_expiry_scheduler: bool) -> ShardCheckpointCapture {
         // Exhaustive patterns make any new field a compile error until its copy is defined.
         macro_rules! capture_shard {
             ($($field:ident),* $(,)?) => {{
-                let Self { wal_resident_blocks, bucket_index, dirty_objects, $($field),* } = self;
+                let Self { wal_resident_blocks, bucket_index, dirty_objects,
+                    expiry_by_deadline, expiry_scan_positions, $($field),* } = self;
                 let (core, buckets, lookup) = capture_core(bucket_index);
                 ShardCheckpointCapture {
                     rest: Self {
                         wal_resident_blocks: BTreeMap::new(),
                         bucket_index: core,
                         dirty_objects: DirtyObjectIndex::default(),
+                        expiry_by_deadline: if include_expiry_scheduler {
+                            expiry_by_deadline.clone()
+                        } else { BTreeMap::new() },
+                        expiry_scan_positions: if include_expiry_scheduler {
+                            expiry_scan_positions.clone()
+                        } else { [None, None] },
                         $($field: $field.clone()),*
                     },
                     wal: DeferredTree::capture(wal_resident_blocks),
@@ -162,7 +177,6 @@ impl ShardState {
             live_user_bytes,
             live_objects_with_logical_size,
             durable_items,
-            expiry_by_deadline,
             side_tables,
             seen,
             buckets,
@@ -174,11 +188,15 @@ impl ShardState {
             control_state_max_size,
             control_distinct_sketch,
             set_listing_from_map,
+            feature_max_age_ms,
             context_event_timeline,
             context_dirty_index,
             applied_wal_sequence,
+            file_restore_frontier,
+            captured_relocation_sequence,
             wal_apply_discontinuous,
             bucket_recency,
+            blockless_owners,
             index_flush_countdown,
             publish_index_flush_countdown,
             promote_scan_done,
@@ -188,6 +206,7 @@ impl ShardState {
             routing_range_known,
             shard_id,
             shard_id_known,
+            source_owner_range,
         )
     }
 }
@@ -209,6 +228,7 @@ fn capture_core(source: &CoreIndex) -> (CoreIndex, CapturedBuckets, CapturedLook
         kind_pool,
         object_element_name_block_refs,
         released_buckets,
+        bucket_owners,
         hashes,
         sets,
         zsets,

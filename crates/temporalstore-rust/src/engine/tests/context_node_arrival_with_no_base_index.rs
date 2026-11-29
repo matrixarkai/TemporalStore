@@ -140,16 +140,15 @@ fn build_fixture(dir: &std::path::Path, flush_base: bool) {
     assert!(wrote.status.ok, "the setup write failed: {}", wrote.status.message);
 
     // THE PLANT. A clone of the live string entry, under the same key.
-    {
-        let mut shards = engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&7).expect("shard 7 is loaded");
+    engine.shards.with_state_mut(7, |shard_state| {
+        let shard = shard_state.expect("shard 7 is loaded");
         let live = shard
             .strings()
             .get(KEY)
             .expect("the written string is resident")
             .clone();
         shard.context_nodes_mut().insert(KEY.into(), live.address());
-    }
+    });
 
     // ARM A DEADLINE, so the capture fires with the planted entry in place.
     let expired = engine.execute(ExecuteRequest {
@@ -173,10 +172,10 @@ fn build_fixture(dir: &std::path::Path, flush_base: bool) {
 
 /// Is the planted entry in shard 7's `context_nodes` map, as this engine now holds it?
 fn planted_arrived(engine: &TemporalEngine) -> bool {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    shards
-        .get(&7)
-        .map_or(false, |shard| shard.context_nodes().contains_key(KEY))
+    engine.shards.with_state(7, |shard_state| {
+        shard_state
+            .map_or(false, |shard| shard.context_nodes().contains_key(KEY))
+    })
 }
 
 #[test]
@@ -208,18 +207,20 @@ fn no_context_node_entry_arrives_through_a_load_with_no_base_index() {
         "denominator: no file at all under the index-log root, so there is no third door to \
          drive"
     );
-    let carried = logs.iter().any(|path| {
-        std::fs::read(path).map_or(false, |bytes| {
-            bytes
-                .windows(b"context_nodes".len())
-                .any(|window| window == b"context_nodes")
-        })
-    });
+    // READ BACK THROUGH THE STORE'S OWN READER. A blob is a protobuf message on disk, with no field
+    // names in its bytes, so a scan of the file for the literal `context_nodes` finds nothing whether
+    // or not the capture wrote it; the question is whether a record's decoded blob names it.
+    let carried = crate::index_log::LocalIndexLogStore::new(dir.path().join("indexes").join("indexlogs"))
+        .read_delta_records(7, 0)
+        .map_or(false, |records| {
+            records.iter().any(|record| {
+                record.key_states.iter().any(|blob| blob.get("context_nodes").is_some())
+            })
+        });
     assert!(
         carried,
-        "CONTROL 1 FAILED: no index-log file contains the literal `context_nodes`, so the \
-         capture never wrote the blob and a no-arrival below would say nothing about the fold. \
-         Files checked: {logs:?}"
+        "no decoded index-log record carries a blob naming `context_nodes`, so the capture never \
+         wrote it and nothing below says anything about the fold. Files checked: {logs:?}"
     );
 
     // CONTROL 3: there is no base index to read a stamp from. Belt and braces -- the fixture was
@@ -260,18 +261,17 @@ fn no_context_node_entry_arrives_through_a_load_with_no_base_index() {
     //
     // Printed rather than asserted, for exactly that reason: nothing about this map can be
     // concluded from it.
-    let (deadline_arrived, string_arrived, anchor) = {
-        let shards = reloaded.shards.read().expect("engine lock poisoned");
-        shards.get(&7).map_or((false, false, None), |shard| {
+    let (deadline_arrived, string_arrived, anchor) = reloaded.shards.with_state(7, |shard_state| {
+        shard_state.map_or((false, false, None), |shard| {
             (
                 shard.expires_at_ms().contains_key(KEY),
                 shard.strings().contains_key(KEY),
                 shard.applied_wal_sequence,
             )
         })
-    };
+    });
     println!(
-        "  from the same blob: deadline arrived {deadline_arrived}, string arrived          {string_arrived}, anchor {anchor:?}"
+        "  from the same blob: deadline arrived {deadline_arrived}, string arrived {string_arrived}, anchor {anchor:?}"
     );
 
     let arrived = planted_arrived(&reloaded);
@@ -316,9 +316,8 @@ fn with_no_index_log_either_the_deadline_shows_which_source_delivered_it() {
 
     let reloaded = engine_at(dir.path());
     reloaded.load_shard(7);
-    let (deadline, string, planted, anchor) = {
-        let shards = reloaded.shards.read().expect("engine lock poisoned");
-        shards.get(&7).map_or((false, false, false, None), |shard| {
+    let (deadline, string, planted, anchor) = reloaded.shards.with_state(7, |shard_state| {
+        shard_state.map_or((false, false, false, None), |shard| {
             (
                 shard.expires_at_ms().contains_key(KEY),
                 shard.strings().contains_key(KEY),
@@ -326,9 +325,9 @@ fn with_no_index_log_either_the_deadline_shows_which_source_delivered_it() {
                 shard.applied_wal_sequence,
             )
         })
-    };
+    });
     println!(
-        "  no base index AND no index log -> deadline {deadline}, string {string}, planted          {planted}, anchor {anchor:?}"
+        "  no base index AND no index log -> deadline {deadline}, string {string}, planted {planted}, anchor {anchor:?}"
     );
 
     // The one thing that is a finding either way, and the reason this arm is safe to assert on:
@@ -336,6 +335,6 @@ fn with_no_index_log_either_the_deadline_shows_which_source_delivered_it() {
     // no command writes this map.
     assert!(
         !planted,
-        "with no base index and no index log, the entry still arrived -- so something other than          those two is writing this map, and the door census is incomplete"
+        "with no base index and no index log, the entry still arrived -- so something other than those two is writing this map, and the door census is incomplete"
     );
 }

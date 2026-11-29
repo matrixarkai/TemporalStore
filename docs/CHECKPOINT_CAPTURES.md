@@ -4,7 +4,7 @@
 # Checkpoint Captures
 
 A checkpoint must describe one coherent shard state and WAL application boundary. Capturing
-that state holds the engine guard, but rebuilding its large tree indexes need not.
+that state holds its shard-owner guard, but rebuilding its large tree indexes need not.
 
 The private checkpoint capture copies the WAL placement map, bucket map, object-to-block
 lookup, and both dirty-object indexes into owned vectors. After the guard is released, it
@@ -23,6 +23,11 @@ This is not a constant-time capture. It still walks the deferred indexes and clo
 state under the guard. Temporary vectors add a bounded-by-corpus copy, not a persistent cache.
 CPU, peak memory and foreground latency must be evaluated together on the complete workload;
 passing a checkpoint check alone does not establish a serving improvement.
+
+General capture preserves the expiry deadline tree and both scan cursors. Bucket-dump capture
+omits that derived scheduler state, as the existing dump clone does, while retaining the durable
+TTL ledger, source range, restore frontier, relocation sequence and blockless-owner inventory.
+String owner filing and the current checkpoint format are unchanged.
 
 ```bash
 cargo test -p temporalstore-rust --lib state::checkpoint_capture::tests:: -- --test-threads=1

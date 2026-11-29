@@ -6,6 +6,7 @@ use super::*;
 #[path = "bucket_summary_entries.rs"]
 mod captured_entries;
 use captured_entries::CapturedEntries;
+use super::storage_reporting::{BucketSummaryMetadata, BucketDumpSequenceAnnotation};
 
 /// An owned, short-lived capture. It holds neither a shard guard nor mutable engine data.
 pub(super) struct BucketSummarySnapshot {
@@ -59,8 +60,8 @@ impl TemporalEngine {
         shard_id: ShardId,
         with_digests: bool,
     ) -> Option<BucketSummarySnapshot> {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&shard_id)?;
+        let (start, end, entries, metadata) = self.shards.with_state(shard_id, |state| {
+        let shard = state?;
         let info = self
             .infos
             .read()
@@ -87,8 +88,10 @@ impl TemporalEngine {
             .map(|(_, key, refs)| (Arc::clone(key), refs.clone()));
         let entries = CapturedEntries::capture(shard, slot_refs.chain(lookup_refs));
         let metadata = BucketSummaryMetadata::capture(shard);
-        // Keep manifest selection inside the capture's read guard, as before. A newer dump
-        // published while finish() runs must not be paired with the older block snapshot.
+        Some((start, end, entries, metadata))
+        })?;
+        // Manifest I/O stays outside the owner guard, as on the current reporting path.
+        // Keep only its scalar annotation, not the full image, while finishing the capture.
         let dump_sequence = latest_bucket_dump_manifest_shared_at(&self.index_dir, shard_id)
             .map(|manifest| BucketDumpSequenceAnnotation::capture(&manifest));
         Some(BucketSummarySnapshot {

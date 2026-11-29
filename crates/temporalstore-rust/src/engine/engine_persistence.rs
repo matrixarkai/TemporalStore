@@ -3,6 +3,76 @@
 
 //! Index/manifest persistence + load/flush helper methods for TemporalEngine, split from engine.rs.
 use super::*;
+use crate::index_log::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
+
+// Only an owned durable image, before it is served or its WAL suffix is replayed.
+// Locators, deletion authority, generations, model maps and deadlines remain intact.
+pub(super) fn clear_durable_image_dirty_flags(shard: &mut ShardState) {
+    // Release markers are transient, but ObjectRecord page bits survive encoding.
+    // Clear every covered String's retained dirt before a rebuild can restore it.
+    for slot in shard.strings_mut().values_mut() {
+        let (_, deleted) = slot.record.retained_page_state();
+        slot.record.retain_page_state(false, deleted);
+    }
+    for bucket in shard.bucket_index.bucket_map.values_mut() {
+        bucket.set_dirty(false);
+        for block in bucket.block_index.blocks_mut_unaccounted() {
+            block.set_dirty(false);
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[path = "catalog_checkpoint_retirement_tests.rs"]
+mod catalog_checkpoint_retirement_tests;
+
+#[cfg(test)]
+#[path = "ordered_restore_tests.rs"]
+mod ordered_restore_tests;
+
+#[cfg(test)]
+mod ppm_ratio_tests {
+    use super::TemporalEngine;
+
+    #[test]
+    fn equal_maximum_counters_report_one_million_ppm() {
+        assert_eq!(TemporalEngine::ppm_ratio(u64::MAX, u64::MAX), 1_000_000);
+    }
+
+    #[test]
+    fn multi_tib_numerators_keep_precision_beyond_u64_multiply_limit() {
+        const TIB: u64 = 1_099_511_627_776;
+        assert_eq!(u64::MAX / 1_000_000, 18_446_744_073_709);
+        assert_eq!(TemporalEngine::ppm_ratio(18_446_744_073_710, 18_446_744_073_710), 1_000_000);
+        assert_eq!(TemporalEngine::ppm_ratio(20 * TIB, 16 * TIB), 1_250_000);
+        assert_eq!(TemporalEngine::ppm_ratio(32 * TIB, 16 * TIB), 2_000_000);
+        assert_eq!(TemporalEngine::ppm_ratio(20 * TIB + 1, 16 * TIB), 1_250_000);
+    }
+
+    #[test]
+    fn noninteger_ratios_floor_without_floating_point() {
+        assert_eq!(TemporalEngine::ppm_ratio(1, 3), 333_333);
+        assert_eq!(TemporalEngine::ppm_ratio(7, 6), 1_166_666);
+        assert_eq!(TemporalEngine::ppm_ratio(0, 7), 0);
+    }
+
+    #[test]
+    fn zero_denominator_remains_zero() {
+        assert_eq!(TemporalEngine::ppm_ratio(0, 0), 0);
+        assert_eq!(TemporalEngine::ppm_ratio(1, 0), 0);
+        assert_eq!(TemporalEngine::ppm_ratio(u64::MAX, 0), 0);
+    }
+
+    #[test]
+    fn only_final_ppm_result_clips_to_u64_maximum() {
+        assert_eq!(TemporalEngine::ppm_ratio(18_446_744_073_709, 1), 18_446_744_073_709_000_000);
+        assert_eq!(TemporalEngine::ppm_ratio(18_446_744_073_710, 1), u64::MAX);
+        assert_eq!(TemporalEngine::ppm_ratio(u64::MAX, 1_000_000), u64::MAX);
+        assert_eq!(TemporalEngine::ppm_ratio(u64::MAX, 999_999), u64::MAX);
+        assert_eq!(TemporalEngine::ppm_ratio(u64::MAX, 1), u64::MAX);
+    }
+}
 
 /// WHICH WAY A LOAD OF THE PERSISTED INDEX WENT.
 ///
@@ -71,6 +141,17 @@ pub fn reset_index_load_path_counts() {
     INDEX_LOADS_UNDECODABLE.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    // Report an ambiguous error after the real durable writer has already published.
+    static FAIL_CLOSED_INSTALL_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn fail_closed_install_after_rename_for_test() {
+    FAIL_CLOSED_INSTALL_AFTER_RENAME.with(|fail| fail.set(true));
+}
+
 impl TemporalEngine {
     /// Raft state images move materialized state into a fresh engine-WAL namespace.
     /// The source engine's sequence does not identify any record in that new log.
@@ -80,7 +161,7 @@ impl TemporalEngine {
         bytes: &[u8],
         routing_range: crate::engine::routing_range_stamp::RoutingRangeStamp,
     ) -> Result<(), std::io::Error> {
-        if self.shards.read().expect("engine lock poisoned").contains_key(&shard_id)
+        if self.shards.handle(shard_id).is_some()
             || self.wal_store.stats_without_rescan(shard_id).last_sequence != 0
         {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
@@ -105,12 +186,27 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
     ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication)> {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&shard_id)?;
-        let anchor = shard.checkpoint_wal_sequence()?;
-        let publication = self.checkpoint_publications.capture(shard_id);
-        let captured = shard.capture_for_checkpoint();
-        drop(shards);
+        self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_checkpoint)
+    }
+
+    pub(super) fn capture_bucket_dump_checkpoint(
+        &self,
+        shard_id: ShardId,
+    ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication)> {
+        self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_bucket_dump_checkpoint)
+    }
+
+    fn capture_shard_checkpoint_with(
+        &self,
+        shard_id: ShardId,
+        copy: fn(&ShardState) -> state::checkpoint_capture::ShardCheckpointCapture,
+    ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication)> {
+        let (captured, anchor, publication) = self.shards.with_state(shard_id, |shard| {
+            let shard = shard?;
+            let anchor = shard.checkpoint_wal_sequence()?;
+            let publication = self.checkpoint_publications.capture(shard_id);
+            Some((copy(shard), anchor, publication))
+        })?;
         let mut snapshot = captured.finish();
         snapshot.applied_wal_sequence = Some(anchor);
         // Release markers are memory-only. Persist complete block indexes in the owned
@@ -169,22 +265,35 @@ impl TemporalEngine {
         shard_id: ShardId,
     ) -> Result<Vec<u8>, std::io::Error> {
         if !bulk_ingest_mode() {
-            let shards = self.shards.read().expect("engine lock poisoned");
-            if let Some(shard) = shards.get(&shard_id) {
+            // Encode resident indexes under the owner read lock. A released image
+            // needs reconstruction, which can run on an owned copy after unlocking.
+            enum ServedIndex {
+                Bytes(Vec<u8>),
+                Released(state::checkpoint_capture::ShardCheckpointCapture),
+            }
+            let served = self.shards.with_state(shard_id, |shard| {
+                let Some(shard) = shard else { return Ok(None); };
                 if shard.checkpoint_wal_sequence().is_none() {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
                         "checkpoint state has an unapplied WAL prefix"));
                 }
-                if shard.bucket_index.released_buckets.is_empty() {
-                    return Ok(serialize_index(shard));
+                let image = if shard.bucket_index.released_buckets.is_empty() {
+                    ServedIndex::Bytes(serialize_index(shard))
+                } else {
+                    ServedIndex::Released(shard.capture_for_checkpoint())
+                };
+                Ok(Some(image))
+            })?;
+            match served {
+                Some(ServedIndex::Bytes(bytes)) => return Ok(bytes),
+                Some(ServedIndex::Released(captured)) => {
+                    let mut snapshot = captured.finish();
+                    storage_bucket_internals::restore_released_buckets_in_checkpoint(
+                        &mut snapshot, shard_id,
+                    );
+                    return Ok(serialize_index(&snapshot));
                 }
-                let captured = shard.capture_for_checkpoint();
-                drop(shards);
-                let mut snapshot = captured.finish();
-                storage_bucket_internals::restore_released_buckets_in_checkpoint(
-                    &mut snapshot, shard_id,
-                );
-                return Ok(serialize_index(&snapshot));
+                None => {}
             }
         }
         fs::read(self.index_path(shard_id))
@@ -194,6 +303,14 @@ impl TemporalEngine {
         &self,
         manifest: &BucketDumpManifest,
     ) -> Result<(), std::io::Error> {
+        self.persist_bucket_dump_manifest_metadata(manifest, false).map(|_| ())
+    }
+
+    pub(super) fn persist_bucket_dump_manifest_metadata(
+        &self,
+        manifest: &BucketDumpManifest,
+        capture_metadata: bool,
+    ) -> Result<Option<fs::Metadata>, std::io::Error> {
         let path =
             bucket_dump_manifest_path(&self.index_dir, manifest.shard_id, &manifest.manifest_id);
         // A bare protobuf body. This document carries one summary per bucket -- thousands of
@@ -208,7 +325,7 @@ impl TemporalEngine {
         // lost the records in between (the dumped index must be committed before
         // advancing the dumped-log id; both are waited on together). Atomic temp+rename
         // also prevents a torn manifest from hiding the whole listing on load.
-        atomic_write_bytes(&path, &bytes)
+        atomic_write_bytes_synced_metadata(&path, &bytes, true, capture_metadata)
     }
 
     pub(super) fn persist_bucket_dump_install_marker(
@@ -331,14 +448,38 @@ impl TemporalEngine {
         warm_cache: bool,
         fold_deltas: bool,
     ) -> Result<Option<ShardState>, Status> {
+        let Some((mut shard, base_present)) = self.read_index_base(shard_id) else {
+            return Ok(None);
+        };
+        if base_present {
+            qualified_empty_owners::reconcile_covered_image(&mut shard);
+        }
+        if fold_deltas {
+            self.fold_index_log_deltas(shard_id, &mut shard, false)?;
+        } else {
+            self.fold_relocation_records(shard_id, &mut shard, true);
+        }
+        Ok(self.finish_index_load(shard_id, shard, base_present, warm_cache))
+    }
+
+    fn read_index_base(&self, shard_id: ShardId) -> Option<(ShardState, bool)> {
+        self.read_index_base_with(shard_id, crate::engine::decode_index_bytes)
+    }
+
+    fn read_index_base_with(
+        &self,
+        shard_id: ShardId,
+        decode: fn(&[u8]) -> Result<ShardState, String>,
+    ) -> Option<(ShardState, bool)> {
         let read = fs::read(self.index_path(shard_id));
         let base_present = read.is_ok();
         // The base snapshot is materialized only at compaction/unload, so a crash before the
         // first compaction leaves no base -- start empty and rebuild from the index-log
         // deltas below.
-        let mut shard = match read {
-            Ok(bytes) => match crate::engine::decode_index_bytes(&bytes) {
-                Ok(shard) => {
+        let shard = match read {
+            Ok(bytes) => match decode(&bytes) {
+                Ok(mut shard) => {
+                    clear_durable_image_dirty_flags(&mut shard);
                     note_index_load(IndexLoadPath::Accepted);
                     shard
                 }
@@ -357,7 +498,7 @@ impl TemporalEngine {
                 // a caller cannot tell a refusal from an absence. See `index_load_path_counts`.
                 Err(_) => {
                     note_index_load(IndexLoadPath::Undecodable);
-                    return Ok(None);
+                    return None;
                 }
             },
             Err(_) => {
@@ -365,15 +506,16 @@ impl TemporalEngine {
                 ShardState::default()
             }
         };
-        // Fold the index-log deltas beyond the base snapshot's anchor into the bucket index
-        // (reconstructing the exact on-disk block layout at the ORIGINAL addresses) and apply
-        // the captured per-key non-block state, BEFORE reconcile. This is what lets a crash
-        // reload reconstruct the served index WITHOUT re-executing the WAL -- re-execution
-        // would write fresh blocks and relocate them to the active slab, doubling physical
-        // block counts and losing the recorded slab layout.
-        if fold_deltas {
-            self.fold_index_log_deltas(shard_id, &mut shard)?;
-        }
+        Some((shard, base_present))
+    }
+
+    fn finish_index_load(
+        &self,
+        shard_id: ShardId,
+        mut shard: ShardState,
+        base_present: bool,
+        warm_cache: bool,
+    ) -> Option<ShardState> {
         // object_*_lookup is a derived serving accelerator and is no longer persisted -- and it
         // is MAINTAINED now rather than rebuilt here. The decoder files each block as it decodes,
         // and the delta fold above files what it places and un-files what it drops, so by this
@@ -391,7 +533,7 @@ impl TemporalEngine {
             && shard.bucket_index.bucket_map.is_empty()
             && shard.applied_wal_sequence.is_none()
         {
-            return Ok(None);
+            return None;
         }
         // Fold disk->memory cache promotion into reconcile's block reads on a warming
         // load (normal restart): the blocks reconcile reads to rebuild the secondary
@@ -410,14 +552,154 @@ impl TemporalEngine {
         // dirty purely from the live (empty on load) dirty_objects set. This follows
         // the clear-dirty-on-load contract and keeps `bucket.dirty |= ...` from
         // resurrecting a stale persisted dirty flag.
-        for bucket in shard.bucket_index.bucket_map.values_mut() {
-            bucket.set_dirty(false);
-            for block in bucket.block_index.blocks_mut_unaccounted() {
-                block.set_dirty(false);
+        clear_durable_image_dirty_flags(&mut shard);
+        refresh_bucket_runtime_flags(&mut shard);
+        Some(shard)
+    }
+
+    pub(super) fn load_durable_index_with_catalog(
+        &self,
+        shard_id: ShardId,
+        warm_cache: bool,
+    ) -> Result<(Option<ShardState>, u64, Option<crate::index_log::MetaItem>,
+                 Option<super::dump_wal_dependencies::VerifiedDumpWal>), Status> {
+        let base = self.read_index_base_with(shard_id, crate::engine::decode_index_bytes_inner);
+        let mut watermark = base.as_ref().and_then(|(state, _)| state.applied_wal_sequence).unwrap_or(0);
+        let mut selected = base.map(|(state, present)| (state, present, false));
+        let mut wal_proof = None;
+        // Use the highest durable WAL frontier, not the last manifest in index-log order:
+        // WAL reclamation can already have removed records covered by an earlier manifest.
+        if let Some(manifest) = durable_recovery_bucket_dump_manifest_shared_at(&self.index_dir, shard_id)
+            .filter(|manifest| manifest.wal_sequence > watermark || (manifest.version == 4 && manifest.wal_sequence == watermark))
+        {
+            match installable_image(&manifest).map_err(|error| error.to_string())
+                .and_then(crate::engine::decode_index_bytes_inner)
+            {
+                Ok(state) => {
+                    if manifest.version >= 4 || !manifest.wal_frames.is_empty() {
+                        self.validate_bucket_dump_manifest(&manifest)?;
+                        let entries = collect_live_block_entries(&state);
+                        let mut proof = self.verify_committed_dump_wal(&manifest, &state, &entries)?
+                            .ok_or_else(|| Status::error("slot_dump_invalid_wal_binding", "missing WAL proof"))?;
+                        proof.arm_adoption();
+                        wal_proof = Some(proof);
+                    }
+                    watermark = manifest.wal_sequence;
+                    selected = Some((state, true, true));
+                }
+                Err(_) if manifest.version >= 4 => {
+                    return Err(Status::error("slot_dump_invalid_index", "cannot load committed WAL manifest image"));
+                }
+                Err(_) => note_index_load(IndexLoadPath::Undecodable),
             }
         }
-        refresh_bucket_runtime_flags(&mut shard);
-        Ok(Some(shard))
+        let Some((mut state, present, from_manifest)) = selected else {
+            let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
+            return Ok((None, watermark, catalog, None));
+        };
+        if present {
+            crate::engine::state::repack_decoded_btrees(&mut state);
+            qualified_empty_owners::reconcile_covered_image(&mut state);
+        }
+        let catalog = self.fold_relocations_and_catalog(shard_id, &mut state);
+        let loaded = if from_manifest {
+            clear_durable_image_dirty_flags(&mut state);
+            rebuild_unserialized_model_maps_from_bucket_index(&mut state);
+            rebuild_bucket_block_ownership(shard_id, &mut state, 0, u32::MAX);
+            if state.source_owner_range != Some((0, u32::MAX)) {
+                state.source_owner_range = None;
+            }
+            Some(state)
+        } else {
+            self.finish_index_load(shard_id, state, present, warm_cache)
+        };
+        Ok((loaded, watermark, catalog, wal_proof))
+    }
+
+    pub(super) fn load_index_checked_with_catalog(
+        &self,
+        shard_id: ShardId,
+        warm_cache: bool,
+    ) -> Result<(Option<ShardState>, Option<crate::index_log::MetaItem>), Status> {
+        let Some((mut state, present)) = self.read_index_base(shard_id) else {
+            let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
+            return Ok((None, catalog));
+        };
+        if present {
+            qualified_empty_owners::reconcile_covered_image(&mut state);
+        }
+        let catalog = self.fold_index_log_deltas(shard_id, &mut state, true)?;
+        Ok((self.finish_index_load(shard_id, state, present, warm_cache), catalog))
+    }
+
+    fn fold_relocations_and_catalog(
+        &self,
+        shard_id: ShardId,
+        shard: &mut ShardState,
+    ) -> Option<crate::index_log::MetaItem> {
+        let base_anchor = shard.applied_wal_sequence.unwrap_or(0);
+        let mut applied = 0;
+        let result = self.index_log_store.recover_delta_records(shard_id, |record| {
+            if !record.relocated_from.is_empty()
+                && !crate::index_log::delta_record_is_reflected_by(record, base_anchor)
+            {
+                applied += fold_relocation_record(shard, &record.relocated_from,
+                    &record.items, &record.relocated_elements, true);
+            }
+        });
+        if applied > 0 {
+            self.refresh_relocated_layouts(shard_id, shard);
+        }
+        // A valid base remains usable after a failed optional relocation scan. Never install
+        // a catalog recovered from only a prefix of a corrupt stream.
+        result.ok().flatten()
+    }
+
+    /// Apply the durable relocation records above the base to a state loaded from the base image
+    /// alone. See `IndexDeltaRecord::relocated_from` and `fold_relocation_record`.
+    ///
+    /// NEVER FAILS THE LOAD. A relocation only repoints a block the base already names, so skipping
+    /// one (a corrupt or holed log, a record that does not pair its items) leaves the base's own
+    /// address, which is where the block was when the base was cut and stays readable while the old
+    /// slab is pinned. Refusing the load instead would throw away a good base over a log it does not
+    /// need.
+    pub(super) fn fold_relocation_records(
+        &self,
+        shard_id: ShardId,
+        shard: &mut ShardState,
+        repoint_blocks: bool,
+    ) {
+        let base_anchor = shard.applied_wal_sequence.unwrap_or(0);
+        let mut applied = 0usize;
+        let _ = self
+            .index_log_store
+            .for_each_delta_record_above_anchor(shard_id, 0, base_anchor, |record| {
+                if record.relocated_from.is_empty() {
+                    return;
+                }
+                applied += fold_relocation_record(
+                    shard,
+                    &record.relocated_from,
+                    &record.items,
+                    &record.relocated_elements,
+                    repoint_blocks,
+                );
+            });
+        if applied == 0 {
+            return;
+        }
+        self.refresh_relocated_layouts(shard_id, shard);
+    }
+
+    fn refresh_relocated_layouts(&self, shard_id: ShardId, shard: &mut ShardState) {
+        let index = &mut shard.bucket_index;
+        let keys = crate::engine::state::BlockKeysByPosition::from_parts(
+            &index.objects,
+            &index.object_block_lookup,
+        );
+        for bucket in index.bucket_map.values_mut() {
+            update_bucket_layout(shard_id, bucket, &keys);
+        }
     }
 
     /// Fold the append-only index-log deltas onto a (possibly empty) base `ShardState`,
@@ -432,7 +714,8 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         shard: &mut ShardState,
-    ) -> Result<(), Status> {
+        recover_catalog: bool,
+    ) -> Result<Option<crate::index_log::MetaItem>, Status> {
         // Propagate a corrupt/holed delta stream instead of silently folding a prefix. A
         // silently-skipped delta advances the reconstructed anchor past a removal/eviction that
         // lives ONLY in the delta (not the WAL), so it is recovered from neither source -- a
@@ -469,9 +752,7 @@ impl TemporalEngine {
         // local of `load_shard_with`, the `?` at that call site returns before it is published,
         // and the load then falls back to replay exactly as a refusal always did. A caller that
         // folded into something it did not own would not have this property.
-        if let Err(err) = self
-            .index_log_store
-            .for_each_delta_record_above_anchor(shard_id, 0, base_anchor, |record| {
+        let mut fold_record = |record: &crate::index_log::IndexDeltaRecord| {
                 // A present base already reflects everything at/below its anchor; fold only
                 // the suffix. An absent base (anchor 0) folds the whole log. This read
                 // `applied_wal_sequence.unwrap_or(0) <= base_anchor` inline, which made a
@@ -484,6 +765,23 @@ impl TemporalEngine {
                 if crate::index_log::delta_record_is_reflected_by(&record, base_anchor) {
                     return;
                 }
+                // A RELOCATION RECORD IS NOT AN UPSERT OF ITS ITEMS. Folded as one it would file the new
+                // block beside the old (the upsert supersedes the block at the NEW address, which does
+                // not exist yet), so it goes through the conditional relocation fold, in log order
+                // with the ordinary records around it.
+                if !record.relocated_from.is_empty() {
+                    if fold_relocation_record(
+                        shard,
+                        &record.relocated_from,
+                        &record.items,
+                        &record.relocated_elements,
+                        true,
+                    ) > 0
+                    {
+                        applied = true;
+                    }
+                    return;
+                }
                 let covered = delta_record_covered_keys(&record);
                 fold_delta_block_items(
                     &mut shard.bucket_index,
@@ -491,6 +789,29 @@ impl TemporalEngine {
                     &record.items,
                     record.upsert,
                 );
+                // An upsert can append feature points without a full key-state snapshot.
+                // Recover those points before applying this record's explicit drops and edits.
+                if record.upsert {
+                    for item in &record.items {
+                        if item.kind != crate::index_log::IndexItemKind::Block
+                            || item.deleted
+                            || item.model_id != "feature"
+                        {
+                            continue;
+                        }
+                        if let Some(address) = &item.entry {
+                            storage_bucket_internals::insert_timestamped_secondary_view(
+                                &self.block_store,
+                                None,
+                                &mut Vec::new(),
+                                shard.features_mut(),
+                                item.object_key.to_string(),
+                                address.clone(),
+                                None,
+                            );
+                        }
+                    }
+                }
                 apply_key_states(shard, &record.key_states);
                 // The carried container elements are COLLECTED here and applied once the fold has
                 // finished, not folded in as they arrive. A fold replays a suffix of the log, so one
@@ -517,15 +838,25 @@ impl TemporalEngine {
                 #[cfg(test)]
                 crate::index_log::probe::note_fold_applied(shard_id, record.sequence);
                 applied = true;
-            })
-        {
-            return Err(Status::error(
-                "index_log_delta_corruption",
-                format!(
-                    "served-index delta log for shard {shard_id} is corrupt; refusing load: {err}"
-                ),
-            ));
-        }
+            };
+        let read = if recover_catalog {
+            self.index_log_store.recover_delta_records(shard_id, &mut fold_record)
+        } else {
+            self.index_log_store.for_each_delta_record_above_anchor(shard_id, 0, base_anchor,
+                |record| fold_record(&record)).map(|_| None)
+        };
+        drop(fold_record);
+        let catalog = match read {
+            Ok(catalog) => catalog,
+            Err(err) => {
+                return Err(Status::error(
+                    "index_log_delta_corruption",
+                    format!(
+                        "served-index delta log for shard {shard_id} is corrupt; refusing load: {err}"
+                    ),
+                ));
+            }
+        };
         if applied {
             // THE LOOKUP IS REBUILT BEFORE THE LAYOUT PASS NOW, NOT AFTER IT.
             //
@@ -554,7 +885,7 @@ impl TemporalEngine {
             fold_carried_container_elements(shard, &carried_container_elements);
             shard.applied_wal_sequence = Some(max_anchor);
         }
-        Ok(())
+        Ok(catalog)
     }
 
     /// Persist the in-memory shard index to disk once (used by bulk backfill
@@ -565,14 +896,15 @@ impl TemporalEngine {
         // the two numbers out and drops the guard before it returns, so no path ever HOLDS one of
         // these locks while acquiring the other.
         let (start_routing_bucket, end_routing_bucket) = self.shard_routing_range(shard_id);
-        let (captured, previous_anchor, anchor, publication) = {
+        let Some(owner) = self.shards.handle(shard_id) else { return; };
+        let Some((captured, previous_anchor, anchor, publication)) =
+            self.shards.with_handle_state_mut(&owner, |shard| {
             // Reconstruct everything the per-command bulk path deferred: promote
             // model-map blocks into bucket_index, rebuild the secondary views, refresh
             // runtime flags, then clone for encoding outside the write lock.
-            let mut shards = self.shards.write().expect("engine lock poisoned");
-            match shards.get_mut(&shard_id) {
+            match shard {
                 Some(shard) => {
-                    let Some(applied_anchor) = shard.checkpoint_wal_sequence() else { return; };
+                    let applied_anchor = shard.checkpoint_wal_sequence()?;
                     if promote_model_maps_to_bucket_index_authority(
                         shard_id,
                         shard,
@@ -613,11 +945,11 @@ impl TemporalEngine {
                         })
                         .unwrap_or(default_anchor);
                     let publication = self.checkpoint_publications.capture(shard_id);
-                    (shard.capture_for_checkpoint(), shard.applied_wal_sequence, anchor, publication)
+                    Some((shard.capture_for_checkpoint(), shard.applied_wal_sequence, anchor, publication))
                 }
-                None => return,
+                None => None,
             }
-        };
+        }) else { return; };
         let mut snapshot = captured.finish();
         snapshot.applied_wal_sequence = Some(anchor);
         let index_bytes = serialize_index(&snapshot);
@@ -635,11 +967,13 @@ impl TemporalEngine {
         if !matches!(published, Ok(Some(()))) {
             return;
         }
-        if let Some(shard) = self.shards.write().expect("engine lock poisoned").get_mut(&shard_id) {
-            if shard.applied_wal_sequence == previous_anchor {
-                shard.applied_wal_sequence = Some(anchor);
+        self.shards.with_handle_state_mut(&owner, |shard| {
+            if let Some(shard) = shard {
+                if shard.applied_wal_sequence == previous_anchor {
+                    shard.applied_wal_sequence = Some(anchor);
+                }
             }
-        }
+        });
     }
 
     /// MANIFEST-CONFORMANCE FOLD threshold check: dump the index catalog when the undumped index-log
@@ -704,21 +1038,73 @@ impl TemporalEngine {
     /// below the anchor, index-log records whose own anchor is at or below it) is redundant,
     /// while the folded anchor record itself must survive.
     pub(super) fn dump_index_catalog_anchored(&self, shard_id: ShardId) -> Option<(u64, u64)> {
+        self.dump_index_catalog_with_relocations(shard_id, false)
+            .map(|(anchor, meta_sequence, _, _, _)| (anchor, meta_sequence))
+    }
+
+    fn dump_index_catalog_with_relocations(
+        &self,
+        shard_id: ShardId,
+        prepare_bounded_gc: bool,
+    ) -> Option<(
+        u64, u64, crate::index_log::CapturedRelocations,
+        checkpoint_publication::CheckpointPublication, Option<CatalogIndexGc>,
+    )> {
         // A dump for a shard this engine does not serve is a no-op; check BEFORE the durability
         // barrier so a background caller polling an unloaded shard does not pay (or issue) an
         // fsync for nothing.
-        if !self
-            .shards
-            .read()
-            .expect("engine lock poisoned")
-            .contains_key(&shard_id)
-        {
+        if self.shards.handle(shard_id).is_none() {
             return None;
         }
+        // Sample Index before the image capture. A detached update can append at
+        // the same WAL anchor after capture, so the later relocation scan cannot
+        // define the ordinary delta cutoff.
+        let reclaim_cut = prepare_bounded_gc.then(|| {
+            self.index_log_store.cached_catalog_gc_capture_sequence(shard_id)
+        }).flatten();
         // Capture an immutable image and its anchor before syncing their backing storage.
         // Writers during the barrier belong to the next checkpoint, not to this image.
-        let (snapshot, publication) = self.capture_shard_checkpoint(shard_id)?;
+        let (mut snapshot, publication) = self.capture_shard_checkpoint(shard_id)?;
         let anchor = snapshot.applied_wal_sequence.unwrap_or(0);
+        let mut relocated = 0;
+        let relocations = self.index_log_store.capture_checkpoint_relocations(
+            shard_id,
+            anchor,
+            |record| {
+                relocated += fold_relocation_record(
+                    &mut snapshot,
+                    &record.relocated_from,
+                    &record.items,
+                    &record.relocated_elements,
+                    true,
+                );
+            },
+        ).ok()?;
+        if relocated > 0 {
+            self.refresh_relocated_layouts(shard_id, &mut snapshot);
+        }
+        snapshot.captured_relocation_sequence = relocations.through_sequence();
+        // Folding can change the owned image without changing the served state. Such a capture
+        // is not proof that the served state stopped using its registrations.
+        let retirements = if relocated == 0
+            && block_in_wal::has_registrations(&self.block_store, shard_id)
+        {
+            let mut retained_objects = std::collections::HashSet::new();
+            let mut described_wal_blocks = 0;
+            visit_live_block_entries(&snapshot, |entry| {
+                if crate::wal_record::is_wal_resident(entry.address.block_slab_id()) {
+                    retained_objects.insert(expected_live_block_object_id(shard_id, &entry));
+                    if !snapshot.bucket_index.released_buckets.contains(&entry.filed_routing_bucket) {
+                        described_wal_blocks += 1;
+                    }
+                }
+            });
+            self.prepare_checkpoint_wal_retirements(
+                shard_id, &mut snapshot, retained_objects, described_wal_blocks,
+            )
+        } else {
+            Vec::new()
+        };
         let index_bytes = serialize_index(&snapshot);
         drop(snapshot);
         if self.block_store.sync_durable().is_err() || self.wal_store.flush(shard_id).is_err() {
@@ -728,7 +1114,7 @@ impl TemporalEngine {
         //    index-log. This is this design's "dump the slab catalog into the index log" step:
         //    after it, the slab catalog is recoverable from the durable log, so the per-write
         //    slab-manifest file stops being the source of truth.
-        let meta_sequence = self.checkpoint_publications.publish(&publication, || {
+        let (meta_sequence, catalog_gc) = self.checkpoint_publications.publish(&publication, || {
             fs::create_dir_all(&self.index_dir)?;
             atomic_write_bytes(&self.index_path(shard_id), &index_bytes)?;
             let slabs = self.block_store.slab_catalog(anchor);
@@ -739,13 +1125,20 @@ impl TemporalEngine {
                 slab_version: anchor,
                 slabs,
             };
-            let sequence = self.index_log_store.append_delta(
-                shard_id, Vec::new(), Vec::new(), Some(anchor), Some(meta), false, true,
-            ).map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))?;
+            let result = if let Some(cut) = reclaim_cut {
+                self.index_log_store.append_catalog_for_gc(
+                    shard_id, meta, cut.min(relocations.through_sequence()),
+                )
+            } else {
+                self.index_log_store.append_delta(
+                    shard_id, Vec::new(), Vec::new(), Some(anchor), Some(meta), false, true,
+                ).map(|sequence| (sequence, None))
+            }.map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))?;
             self.index_log_store.mark_catalog_dumped(shard_id);
-            Ok(sequence)
+            Ok(result)
         }).ok()??;
-        Some((anchor, meta_sequence))
+        self.finish_checkpoint_wal_retirements(shard_id, &publication, anchor, retirements);
+        Some((anchor, meta_sequence, relocations, publication, catalog_gc))
     }
 
     /// Embedded-path log maintenance: when the undumped index-log gap has crossed
@@ -759,6 +1152,23 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
     ) -> Option<super::reports::CatalogDumpReclaimReport> {
+        if let Some(pending) = self.checkpoint_publications.current_catalog_prefix(shard_id)
+            .filter(|pending| !pending.authority.is_manifest())
+        {
+            let reclaim = self.run_catalog_prefix_step(shard_id, &pending).ok()?;
+            let CatalogPrefixStep::Removed(reclaim) = reclaim else { return None };
+            return Some(super::reports::CatalogDumpReclaimReport {
+                shard_id,
+                wal_anchor: pending.authority.wal_anchor(),
+                index_log_records_removed: reclaim.records_removed,
+                index_log_bytes_before: reclaim.bytes_before,
+                index_log_bytes_after: reclaim.bytes_after,
+                index_log_rewrite_skipped: true,
+                wal_rewrite_skipped: true,
+                wal_retention_floor: self.wal_store.block_retention_floor(shard_id),
+                ..Default::default()
+            });
+        }
         let gap = self.index_dump_threshold_bytes(shard_id);
         let undumped = self.index_log_store.undumped_len_since_dump(shard_id);
         if !crate::index_log::should_dump_index_catalog_now(
@@ -769,7 +1179,115 @@ impl TemporalEngine {
         ) {
             return None;
         }
-        self.dump_and_reclaim_index_logs(shard_id)
+        self.dump_and_reclaim_catalog_inner(
+            shard_id, crate::storage_config::index_gc_min_reclaimable_bytes(), true,
+        )
+    }
+
+    fn run_catalog_prefix_step(
+        &self,
+        shard_id: ShardId,
+        pending: &checkpoint_publication::PublishedCatalogPrefix,
+    ) -> Result<CatalogPrefixStep, crate::index_log::IndexLogError> {
+        self.run_index_prefix_step(
+            shard_id, pending, pending.authority.cut(),
+            super::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
+        )
+    }
+
+    pub(super) fn start_periodic_index_prefix(
+        &self,
+        plan: &super::reports::StorageWalReclaimPlan,
+        max_entries: usize,
+    ) -> Result<Option<CatalogPrefixStep>, crate::index_log::IndexLogError> {
+        if max_entries == 0 || !plan.safe_to_reclaim {
+            return Ok(None);
+        }
+        let Some(candidate) = self.checkpoint_publications.current_catalog_prefix(plan.shard_id)
+            .filter(|candidate| candidate.authority.is_manifest()) else {
+            return Ok(None);
+        };
+        let certified = IndexPrefixCut {
+            wal_through: plan.durable_bucket_generation_frontier_wal_sequence,
+            retain_index_from: plan.durable_bucket_generation_frontier_index_log_sequence.saturating_add(1),
+        };
+        let Some(pending) = self.checkpoint_publications.admit_periodic_prefix(candidate, certified)
+        else { return Ok(Some(CatalogPrefixStep::Stale)) };
+        let limit = IndexPrefixCut {
+            wal_through: plan.retain_from_wal_sequence.saturating_sub(1),
+            retain_index_from: plan.retain_from_index_log_sequence,
+        };
+        self.run_index_prefix_step(plan.shard_id, &pending, limit, max_entries).map(Some)
+    }
+
+    pub(crate) fn resume_periodic_index_prefix(
+        &self,
+        shard_id: ShardId,
+        max_entries: usize,
+        followers: &[super::reports::BucketDumpFollowerReplayCursor],
+        snapshots: &[super::reports::BucketDumpRaftSnapshotRef],
+    ) -> Result<Option<CatalogPrefixStep>, crate::index_log::IndexLogError> {
+        if max_entries == 0 {
+            return Ok(None);
+        }
+        let Some(pending) = self.checkpoint_publications.current_catalog_prefix(shard_id)
+        else { return Ok(None) };
+        let Some(mut limit) = pending.periodic_cut else { return Ok(None) };
+        for (wal, index) in followers.iter().filter(|item| item.shard_id == shard_id)
+            .map(|item| (item.wal_sequence, item.index_log_sequence))
+            .chain(snapshots.iter().filter(|item| item.shard_id == shard_id)
+                .map(|item| (item.wal_sequence, item.index_log_sequence)))
+        {
+            limit.wal_through = limit.wal_through.min(wal);
+            limit.retain_index_from = limit.retain_index_from.min(index.saturating_add(1));
+        }
+        self.run_index_prefix_step(shard_id, &pending, limit, max_entries).map(Some)
+    }
+
+    fn run_index_prefix_step(
+        &self,
+        shard_id: ShardId,
+        pending: &checkpoint_publication::PublishedCatalogPrefix,
+        limit: IndexPrefixCut,
+        max_entries: usize,
+    ) -> Result<CatalogPrefixStep, crate::index_log::IndexLogError> {
+        let prepared = self.index_log_store.prepare_index_prefix_gc(
+            &pending.authority, limit, max_entries,
+        );
+        let round = match prepared {
+            Ok(PreparedCatalogPrefix::Scan(round)) => round,
+            Ok(other) => {
+                let step = match other {
+                    PreparedCatalogPrefix::Ineligible => CatalogPrefixStep::Ineligible,
+                    PreparedCatalogPrefix::Pinned => CatalogPrefixStep::Pinned,
+                    _ => CatalogPrefixStep::Blocked,
+                };
+                let keep = matches!(&step, CatalogPrefixStep::Pinned);
+                return Ok(self.checkpoint_publications.with_catalog_prefix(
+                    pending, || (step, keep),
+                ).unwrap_or(CatalogPrefixStep::Stale));
+            }
+            Err(error) => {
+                self.checkpoint_publications.with_catalog_prefix(pending, || ((), false));
+                return Err(error);
+            }
+        };
+        let slot = self.pass_slot(shard_id);
+        // Installation owns the same reservation from prepare through publication.
+        let Ok(_install) = slot.try_lock() else { return Ok(CatalogPrefixStep::Pending) };
+        let outcome = self.checkpoint_publications.with_catalog_prefix(pending, || {
+            let result = if super::bucket_dump_io::interrupted_bucket_dump_installs_at(
+                &self.index_dir, shard_id,
+            ).is_ok_and(|markers| markers.is_empty()) {
+                self.index_log_store.adopt_catalog_prefix_gc(&pending.authority, round)
+            } else {
+                Ok(CatalogPrefixStep::Stale)
+            };
+            let keep = matches!(&result,
+                Ok(CatalogPrefixStep::Pending | CatalogPrefixStep::Removed(_)));
+            (result, keep)
+        });
+        outcome.unwrap_or(Ok(CatalogPrefixStep::Stale))
     }
 
     /// Unconditional (past the threshold check) dump + reclaim. See
@@ -796,39 +1314,63 @@ impl TemporalEngine {
         shard_id: ShardId,
         min_reclaimable_bytes: u64,
     ) -> Option<super::reports::CatalogDumpReclaimReport> {
-        let (wal_anchor, meta_sequence) = self.dump_index_catalog_anchored(shard_id)?;
-        // Index-log first: drop every record the durable base already reflects (per-record WAL
-        // anchor at or below the dump's), keeping the folded catalog anchor and any delta a
-        // concurrent writer landed after the dump serialized.
-        let index_gc = self
-            .index_log_store
-            .gc_reflected_before_anchor(shard_id, wal_anchor, meta_sequence, min_reclaimable_bytes)
-            .ok();
+        self.dump_and_reclaim_catalog_inner(shard_id, min_reclaimable_bytes, false)
+    }
+
+    fn dump_and_reclaim_catalog_inner(
+        &self,
+        shard_id: ShardId,
+        min_reclaimable_bytes: u64,
+        prepare_bounded_gc: bool,
+    ) -> Option<super::reports::CatalogDumpReclaimReport> {
+        let (wal_anchor, meta_sequence, relocations, publication, catalog_gc) =
+            self.dump_index_catalog_with_relocations(shard_id, prepare_bounded_gc)?;
+        let bounded = catalog_gc.map(|authority| {
+            match self.checkpoint_publications.remember_catalog_prefix(&publication, authority) {
+                Some(pending) => self.run_catalog_prefix_step(shard_id, &pending),
+                None => Ok(CatalogPrefixStep::Stale),
+            }
+        });
+        let legacy_sweep = matches!(&bounded, None | Some(Ok(CatalogPrefixStep::Ineligible)));
+        let index_gc = match bounded {
+            Some(Ok(CatalogPrefixStep::Removed(report))) => Some(report),
+            Some(Ok(CatalogPrefixStep::Pending | CatalogPrefixStep::Stale
+                | CatalogPrefixStep::Blocked | CatalogPrefixStep::Pinned)) => {
+                let bytes = self.index_log_store.log_len_bytes(shard_id);
+                Some(crate::index_log::IndexLogGcReport {
+                    shard_id, bytes_before: bytes, bytes_after: bytes, rewrite_skipped: true,
+                    ..Default::default()
+                })
+            }
+            Some(Err(_)) => None,
+            None | Some(Ok(CatalogPrefixStep::Ineligible)) => {
+                // Keep the existing certificate for relocation and active-piece work.
+                self.index_log_store.gc_reflected_after_relocations(
+                    shard_id, wal_anchor, meta_sequence, min_reclaimable_bytes, &relocations,
+                ).ok()
+            }
+        };
         // The sweep rewrote (shrank) the log file; re-mark the dumped watermark so the next
         // threshold measures growth from the POST-reclaim length. Without this the gap signal
         // would read `current - pre_reclaim_length`, saturating to zero until the file regrew
         // past its old size -- silently suspending the cadence right after its first success.
-        self.index_log_store.mark_catalog_dumped(shard_id);
-        // Blocks at or below the anchor are in the durable base now, so a log id is no longer
-        // the only way to find their bytes. Dropping those entries is what keeps this from
-        // growing with the log -- they cost index bytes, and a dumped block will never need one.
-        if let Ok(mut shards) = self.shards.write() {
-            if let Some(shard) = shards.get_mut(&shard_id) {
-                shard
-                    .wal_resident_blocks
-                    .retain(|_, placement| placement.sequence > wal_anchor);
-            }
+        if legacy_sweep {
+            self.index_log_store.mark_catalog_dumped(shard_id);
         }
+        // Publishing an index does not relocate WAL-backed values. Keep their locators
+        // until materialization or registration retirement makes the records unnecessary.
         // Pin the WAL floor to the lowest sequence a live block-in-WAL registration still
         // depends on: such a record holds the ONLY copy of a block the served index points at
         // (the write was acked off a synthetic address), so truncating it turns an acked write
         // into a MISSING read while the process is still serving.
-        let wal_retention_floor =
-            super::block_in_wal::min_registered_sequence(&self.block_store, shard_id, &self.wal_store);
-        match wal_retention_floor {
-            Some(sequence) => self.wal_store.set_block_retention_floor(shard_id, sequence),
-            None => self.wal_store.clear_block_retention_floor(shard_id),
-        }
+        //
+        // AND THE LOWEST SEQUENCE A PERSISTED IMAGE STILL NAMES. The registrations are the live
+        // process's view; a restart loads the served index or a dump manifest, and each can name a
+        // placement whose registration has since moved. This used to set the floor from the
+        // registrations alone, which also replaced the richer floor the reclaim stage had set, and
+        // the truncation below then freed a record a loadable image still needs. An image that
+        // cannot be read leaves the log untouched.
+        let floor_refreshed = self.refresh_wal_retention_floor(shard_id);
         // WAL prefix below the anchor: the durable base reflects those records, replay-on-load
         // starts above the anchor, and gc itself additionally retains the highest-sequence
         // record (sequence continuity) and everything at or above the floor just set.
@@ -837,10 +1379,13 @@ impl TemporalEngine {
         // `wal_anchor`. That completed work IS the proof this reclaim needs.
         let durable_index =
             crate::wal::DurableIndexAnchor::proven_durable_through(shard_id, wal_anchor);
-        let wal_gc = self
-            .wal_store
-            .gc_before_sequence(shard_id, wal_anchor.saturating_add(1), &durable_index)
-            .ok();
+        let wal_gc = if floor_refreshed.is_err() {
+            None
+        } else {
+            self.wal_store
+                .gc_before_sequence(shard_id, wal_anchor.saturating_add(1), &durable_index)
+                .ok()
+        };
         Some(super::reports::CatalogDumpReclaimReport {
             shard_id,
             wal_anchor,
@@ -873,12 +1418,28 @@ impl TemporalEngine {
                 .as_ref()
                 .map(|report| report.bytes_after)
                 .unwrap_or_default(),
+            wal_segments_dropped: wal_gc
+                .as_ref()
+                .map(|report| report.dropped_segments)
+                .unwrap_or_default(),
+            wal_segment_bytes_dropped: wal_gc
+                .as_ref()
+                .map(|report| report.dropped_segment_bytes)
+                .unwrap_or_default(),
+            wal_bytes_copied: wal_gc
+                .as_ref()
+                .map(|report| report.bytes_copied)
+                .unwrap_or_default(),
+            wal_rewrite_skipped: wal_gc
+                .as_ref()
+                .map(|report| report.skipped_not_worth_rewrite)
+                .unwrap_or_default(),
             // The `.ok()` above is kept -- a failed sweep must not fail the dump, which has
             // already completed and is what bounds the index log. What changes is that the
             // failure is now SAID rather than rendered as three zeros indistinguishable from an
             // empty log.
             wal_sweep_failed: wal_gc.is_none(),
-            wal_retention_floor,
+            wal_retention_floor: self.wal_store.block_retention_floor(shard_id),
         })
     }
 
@@ -993,7 +1554,27 @@ impl TemporalEngine {
         })
     }
 
-    pub(super) fn validate_load_version(
+    // The caller owns the shard lifecycle reservation. A drained token proves
+    // the old publishers have quiesced and no new one can enter this incarnation.
+    pub(super) fn persist_index_bytes_during_close(
+        &self,
+        bytes: &[u8],
+        drained: &checkpoint_publication::DrainedPublication,
+    ) -> Result<(), std::io::Error> {
+        if !self.checkpoint_publications.is_current_close(drained) {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                "checkpoint publication changed during shard install"));
+        }
+        fs::create_dir_all(&self.index_dir)?;
+        atomic_write_bytes(&self.index_path(drained.shard_id()), bytes)?;
+        #[cfg(test)]
+        if FAIL_CLOSED_INSTALL_AFTER_RENAME.with(|fail| fail.replace(false)) {
+            return Err(std::io::Error::other("injected failure after served index rename"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_load_version(
         &self,
         shard_id: ShardId,
         load_version: u64,
@@ -1033,26 +1614,39 @@ impl TemporalEngine {
     /// is the honest answer for a fresh store, where 1_000_000 would read as "no amplification
     /// measured" when nothing has been measured at all.
     ///
-    /// SATURATING, because `numerator * 1_000_000` overflows `u64` above about 18 TB and a report
-    /// that wraps is worse than one that caps.
+    /// Widen before multiplication so multi-TiB counters retain precision. Only
+    /// the final floored ppm value is capped to the public u64 field's range.
     fn ppm_ratio(numerator: u64, denominator: u64) -> u64 {
         if denominator == 0 {
             return 0;
         }
-        numerator.saturating_mul(1_000_000) / denominator
+        let ppm = (u128::from(numerator) * 1_000_000) / u128::from(denominator);
+        ppm.min(u128::from(u64::MAX)) as u64
     }
 
     pub(super) fn shard_stats(&self, shard_id: ShardId) -> Option<ShardStats> {
-        let shards = self.shards.read().expect("engine lock poisoned");
+        self.shard_stats_with_block_store(shard_id, None)
+    }
+
+    pub(super) fn shard_stats_with_block_store(
+        &self,
+        shard_id: ShardId,
+        captured: Option<crate::block_store::BlockStoreStats>,
+    ) -> Option<ShardStats> {
+        // THE BLOCK STORE IS ASKED BEFORE THE SHARD TABLE IS TAKEN. Both reads take the store's
+        // mutex; asked from inside the shard guard, every scrape nested that mutex in the shard
+        // lock and a writer (which takes them in the same order) queued behind both.
         let info = self
             .infos
             .read()
             .expect("info lock poisoned")
             .get(&shard_id)
             .cloned();
-        shards.get(&shard_id).map(|state| {
-            let block_store = self.block_store.stats();
-            let block_store_slabs = self.block_store.slab_summary();
+        let block_store = captured.unwrap_or_else(|| self.block_store.stats());
+        let block_store_slabs = self.block_store.slab_summary();
+        let write_ahead_log = self.wal_store.stats_without_rescan(shard_id);
+        let resident_visits_before = crate::engine::storage_bucket_internals::bucket_index_resident_bytes_visits();
+        self.shards.with_shard(shard_id, |state, visited| state.map(|state| {
             let string_records = state.strings().len();
             let hash_records = state.bucket_index.hashes.len();
             let set_records = state.bucket_index.sets.len();
@@ -1342,7 +1936,7 @@ impl TemporalEngine {
                 append_watermark: block_store.writes,
                 compaction_watermark: block_store_slabs.reclaimable_physical_bytes,
             };
-            ShardStats {
+            let stats = ShardStats {
                 shard_id,
                 loaded,
                 readonly,
@@ -1367,8 +1961,205 @@ impl TemporalEngine {
                 // whole log, which `what_one_stats_read_allocates` measures at 99.3% of everything
                 // this function allocates -- and this function is what a node answers a stats
                 // request with, so it was paid on every read. See `stats_without_rescan`.
-                write_ahead_log: self.wal_store.stats_without_rescan(shard_id),
-            }
-        })
+                write_ahead_log,
+            };
+            // What this hold walked: the slab tally (O(slabs)) plus the bucket nodes the resident
+            // bytes term had to visit when its cached total was cold.
+            visited.add(state.bucket_index.block_slab_live.iter().count() as u64);
+            visited.add(
+                crate::engine::storage_bucket_internals::bucket_index_resident_bytes_visits()
+                    .saturating_sub(resident_visits_before),
+            );
+            stats
+        }))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = dir.path().join("blocks");
+    let indexes = dir.path().join("indexes");
+    let engine = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join("cache-a"), &blocks, &indexes,
+    );
+    engine.load_shard(1);
+    assert!(engine.set_config(crate::control::SetConfigRequest {
+        shard_id: 1,
+        config: crate::control::Config {
+            version: 2,
+            async_storage: true,
+            ..Default::default()
+        },
+    }).ok);
+    for command in [
+        Command::SetAdd { key: "removed".into(), member: b"member".to_vec() },
+        Command::SetRemove { key: "removed".into(), member: b"member".to_vec() },
+        Command::SetAdd { key: "survivor".into(), member: b"kept".to_vec() },
+    ] {
+        let result = engine.execute(ExecuteRequest { shard_id: 1, command });
+        assert!(result.status.ok, "{:?}", result.status);
+    }
+    let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+    assert_eq!(manifest.wal_sequence, 3);
+    let captured = decode_index_bytes(installable_image(&manifest).unwrap()).unwrap();
+    assert!(captured.bucket_index.bucket_map.values().any(|node| node.dirty()));
+    let generations = captured.bucket_index.bucket_map.iter()
+        .map(|(&id, node)| (id, node.dirty_generation))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(super::storage_lifecycle_methods::wal_floor_of_index_image(&captured), Some(2));
+    let result = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::SetAdd { key: "suffix".into(), member: b"late".to_vec() },
+    });
+    assert!(result.status.ok, "{:?}", result.status);
+    let result = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::SetAdd { key: "survivor".into(), member: b"new".to_vec() },
+    });
+    assert!(result.status.ok, "{:?}", result.status);
+    let (records, truncated) = engine.wal_store.scan_decoded(1, 0, u64::MAX, 1 << 20).unwrap();
+    assert!(!truncated);
+    assert_eq!(records.iter().filter(|(_, record)| record.sequence > manifest.wal_sequence).count(), 2);
+    let mut suffix = Vec::new();
+    for (key, member, sequence) in [
+        ("suffix", b"late".as_slice(), 4),
+        ("survivor", b"new".as_slice(), 5),
+    ] {
+        let matching: Vec<_> = records.iter().filter(|(_, record)| record.sequence == sequence).collect();
+        assert_eq!(matching.len(), 1);
+        let (log_id, record) = matching[0];
+        let object_id = stable_block_object_id(1, "set", key);
+        let name = super::execute_on_shard::set_element_name(member);
+        let outcomes: Vec<_> = record.outcomes.iter().filter(|item| {
+            item.kind == "set" && item.object_key == key && item.object_id == object_id && !item.deleted
+        }).collect();
+        assert_eq!(outcomes.len(), 1);
+        let address = outcomes[0].resolved_address().expect("actual accepted suffix address");
+        assert!(crate::wal_record::is_wal_resident(address.block_slab_id()));
+        let staged: Vec<_> = record.staged_blocks.iter().filter(|block| {
+            block.object_id == object_id && block.element_name.as_deref() == Some(name.as_str())
+        }).collect();
+        assert_eq!(staged.len(), 1);
+        let folded = super::block_in_wal::wal_resident_key(object_id, Some(&name));
+        suffix.push((key, sequence, *log_id, object_id, name, folded, address, staged[0].bytes.clone()));
+    }
+    assert_eq!(engine.wal_store.stats_without_rescan(1).last_sequence, 5);
+    drop(engine);
+
+    let restarted = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join("cache-b"), &blocks, &indexes,
+    );
+    let (loaded, watermark, _, _) = restarted.load_durable_index_with_catalog(1, false)
+        .expect("load selected durable catalog image");
+    assert_eq!(watermark, manifest.wal_sequence, "must select the real durable manifest, not replay the whole WAL");
+    let loaded = loaded.expect("selected manifest image");
+    assert_eq!(loaded.applied_wal_sequence, Some(3));
+    assert!(loaded.dirty_objects.is_empty());
+    for (&id, node) in loaded.bucket_index.bucket_map.iter() {
+        assert!(!node.dirty(), "covered owner {id} is not pending work");
+        assert!(node.block_index.values().all(|block| !block.dirty()));
+        assert_eq!(Some(&node.dirty_generation), generations.get(&id));
+    }
+    assert_eq!(super::storage_lifecycle_methods::wal_floor_of_index_image(&loaded), Some(2));
+    assert!(collect_live_block_entries(&loaded).iter().any(|entry| {
+        entry.kind.as_str() == "set" && entry.object_key.as_ref() == "removed" && entry.deleted
+    }));
+    restarted.load_shard(1);
+    let assert_suffix_records = |engine: &TemporalEngine| {
+        for (key, sequence, log_id, object_id, name, folded, address, bytes) in &suffix {
+            engine.shards.with_state(1, |state| {
+                let state = state.unwrap();
+                assert_eq!(state.wal_resident_blocks.get(folded).map(|p| (p.log_id, p.sequence)), Some((*log_id, *sequence)));
+                assert!(collect_live_block_entries(state).iter().any(|entry| {
+                    entry.kind.as_str() == "set" && entry.object_key.as_ref() == *key && entry.address == *address
+                }));
+            });
+            let frame = engine.wal_store.read_frame_at_log_id(1, *log_id).unwrap().expect("real suffix frame retained");
+            let record = crate::wal::decode_wal_line(&frame).unwrap();
+            assert_eq!(record.sequence, *sequence);
+            assert!(record.outcomes.iter().any(|item| item.object_key == *key && item.resolved_address().as_ref() == Some(address)));
+            assert_eq!(super::block_in_wal::read_block_at(&engine.block_store, 1, *object_id, Some(name.as_str()), address), Some(bytes.clone()));
+        }
+    };
+    assert_suffix_records(&restarted);
+    let suffix_buckets = suffix.iter().map(|(key, _, _, _, _, _, _, _)|
+        restarted.routing_bucket_for_key(1, key)).collect::<Vec<_>>();
+    assert_eq!(suffix_buckets.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), 2);
+    restarted.shards.with_state(1, |state| {
+        let state = state.unwrap();
+        assert_eq!(state.applied_wal_sequence, Some(5));
+        let dirty = state.bucket_index.bucket_map.dirty_buckets();
+        for ((key, _, _, _, _, _, address, _), &bucket) in suffix.iter().zip(&suffix_buckets) {
+            let node = state.bucket_index.bucket_map.get(&bucket).expect("actual replayed owner");
+            assert!(node.dirty() && !node.deleted() && dirty.contains(&bucket));
+            assert!(node.dirty_generation > generations.get(&bucket).copied().unwrap_or_default());
+            assert!(node.block_index.values().any(|block| block.address == *address && block.dirty()));
+            // Recorded-outcome replay files dirty owners/blocks, not request dirty keys or
+            // first-log claims. Unknown claims must refuse reclaim, never mean covered.
+            assert!(!state.dirty_objects.contains(*key));
+            assert_eq!(node.first_dirty_wal_sequence, 0);
+            assert_eq!(node.first_dirty_index_log_sequence, 0);
+        }
+    });
+    assert_eq!(restarted.index_log_store.stats_without_rescan(1).last_sequence, 0);
+    let before_publication = restarted.storage_wal_reclaim_plan(1, [], []);
+    assert!(!before_publication.safe_to_reclaim, "{before_publication:?}");
+    assert!(before_publication.blocker_reasons.iter().any(|reason| reason == "slot_generation_without_durable_dump"));
+    assert!(before_publication.retain_from_wal_sequence <= 4);
+    assert!(!restarted.apply_storage_wal_reclaim(before_publication).applied);
+    assert_suffix_records(&restarted);
+    for (key, members) in [
+        ("removed", Vec::new()),
+        ("survivor", vec![b"kept".to_vec(), b"new".to_vec()]),
+        ("suffix", vec![b"late".to_vec()]),
+    ] {
+        let result = restarted.execute(ExecuteRequest {
+            shard_id: 1, command: Command::SetMembers { key: key.into() },
+        });
+        assert!(result.status.ok, "{:?}", result.status);
+        assert_eq!(result.response, CommandResponse::Members { members });
+    }
+    let completed = restarted.create_bucket_dump_manifest(1, []).unwrap();
+    assert_eq!(completed.wal_sequence, 5);
+    let persisted = bucket_dump_io::list_bucket_dump_manifests_shared_at(&indexes, 1).unwrap()
+        .into_iter().find(|held| held.manifest_id == completed.manifest_id).expect("actual durable suffix publication");
+    assert!(!persisted.checksum.is_empty());
+    assert_eq!(bucket_dump_io::bucket_dump_manifest_checksum(&persisted).unwrap(), persisted.checksum);
+    let image = decode_index_bytes(installable_image(&persisted).unwrap()).unwrap();
+    assert_eq!(image.applied_wal_sequence, Some(5));
+    assert_eq!(super::storage_lifecycle_methods::wal_floor_of_index_image(&image), Some(2));
+    restarted.clear_dumped_bucket_dirty_state(1, &persisted);
+    restarted.shards.with_state(1, |state| {
+        let state = state.unwrap();
+        let pending = state.bucket_index.bucket_map.dirty_buckets();
+        for bucket in &suffix_buckets {
+            assert!(!pending.contains(bucket));
+            assert!(!state.bucket_index.bucket_map.get(bucket).unwrap().dirty());
+        }
+    });
+    let after_publication = restarted.storage_wal_reclaim_plan(1, [], []);
+    assert!(after_publication.safe_to_reclaim, "{after_publication:?}");
+    let reclaimed = restarted.apply_storage_wal_reclaim(after_publication);
+    assert!(reclaimed.applied && reclaimed.wal_records_removed > 0, "{reclaimed:?}");
+    assert_eq!(restarted.wal_store.block_retention_floor(1), Some(2));
+    assert_suffix_records(&restarted);
+    drop(restarted);
+    let reopened = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join("cache-c"), &blocks, &indexes,
+    );
+    reopened.load_shard(1);
+    assert_suffix_records(&reopened);
+    for (key, members) in [
+        ("removed", Vec::new()),
+        ("survivor", vec![b"kept".to_vec(), b"new".to_vec()]),
+        ("suffix", vec![b"late".to_vec()]),
+    ] {
+        let result = reopened.execute(ExecuteRequest {
+            shard_id: 1, command: Command::SetMembers { key: key.into() },
+        });
+        assert!(result.status.ok, "{:?}", result.status);
+        assert_eq!(result.response, CommandResponse::Members { members });
     }
 }

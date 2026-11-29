@@ -8,10 +8,11 @@ Fingerprint hashing and sorting can be substantial for a large bucket. Holding t
 read lock through that work queues foreground writes and can delay unrelated reads behind them.
 
 The engine captures owned object-name handles, block positions and addresses, tombstone
-identities, routing information, per-bucket counts, flags and generations, dirty-bucket tallies,
-and the dump manifest's sequence coverage under one shard read guard. It then releases that
-guard before building identity lookups, resolving live entries, accumulating summaries,
-hashing, sorting and deduplicating. The finishing phase has no engine handle or lock guard, and the capture
+identities, routing information, per-bucket counts, flags and generations, and dirty-bucket tallies
+under one shard-owner read guard. After releasing it, the engine reads the latest manifest's
+sequence annotation, retaining no full image. This annotation is not an atomic capture with the
+owner state. The detached finish then builds identity lookups, resolves live entries, accumulates summaries,
+hashes, sorts and deduplicates. The finishing phase has no engine handle or lock guard, and the capture
 does not keep a full dump index image alive. Metadata is temporary and scales with bucket
 count; identity inputs and block rows scale with the indexed blocks. The capture does not copy
 payloads, object maps or the full shard. Transient inputs are released after computation.

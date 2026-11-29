@@ -1,0 +1,659 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+use super::{
+    decode_index_payload, delta_record_is_reflected_by, index_log_path, open_index_log_read,
+    payload_says_it_is_not_a_delta, sealed_index_log_span, sync_index_gc_parent,
+    CapturedPieceIdentity, IndexDeltaRecord, IndexLogError, IndexLogGcReport, IndexLogInner,
+    IndexItemKind, IndexLogReadTally, IndexRecordHead, IndexSegmentSpan, IndexStreams, LocalIndexLogStore,
+    SealedPieceFact,
+};
+use crate::types::ShardId;
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
+
+/// Bind the cut to the exact published recovery root. A manifest covers
+/// ordinary effects. A committed catalog can also supersede older catalog rows.
+#[derive(Debug)]
+pub(crate) struct CatalogIndexGc {
+    store: Weak<IndexStreams>,
+    shard_id: ShardId,
+    origin: PrefixRoot,
+    origin_sequence: u64,
+    wal_anchor: u64,
+    retain_from: u64,
+}
+
+#[derive(Debug)]
+enum PrefixRoot {
+    Catalog {
+        file: File,
+        committed_end: u64,
+    },
+    Manifest {
+        path: PathBuf,
+        file: File,
+        identity: CapturedPieceIdentity,
+        scan_epoch: Option<ManifestScanEpoch>,
+    },
+}
+
+/// In-memory progress can cross consecutive compatible manifest publications.
+/// This marker owns no recovery root and grants no retirement authority.
+#[derive(Clone, Debug)]
+struct ManifestScanEpoch(Arc<()>);
+
+impl PartialEq for ManifestScanEpoch {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ManifestScanEpoch {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexPrefixCut {
+    pub(crate) wal_through: u64,
+    pub(crate) retain_index_from: u64,
+}
+
+impl IndexPrefixCut {
+    fn covers(self, prior: Self) -> bool {
+        self.wal_through >= prior.wal_through && self.retain_index_from >= prior.retain_index_from
+    }
+}
+
+impl CatalogIndexGc {
+    /// Constructed under the writer, transferred to the caller after the barrier.
+    pub(super) fn capture(
+        store: &Arc<IndexStreams>,
+        shard_id: ShardId,
+        file: &File,
+        wal_anchor: u64,
+        catalog_sequence: u64,
+        captured_through: u64,
+    ) -> Option<Self> {
+        if !cfg!(unix) || catalog_sequence <= captured_through {
+            return None;
+        }
+        Some(Self {
+            store: Arc::downgrade(store),
+            shard_id,
+            origin: PrefixRoot::Catalog {
+                file: file.try_clone().ok()?,
+                committed_end: file.metadata().ok()?.len(),
+            },
+            origin_sequence: catalog_sequence,
+            wal_anchor,
+            retain_from: catalog_sequence.min(captured_through.saturating_add(1)),
+        })
+    }
+
+    pub(crate) fn published_manifest(
+        store: &LocalIndexLogStore,
+        shard_id: ShardId,
+        path: PathBuf,
+        metadata: &fs::Metadata,
+        wal_anchor: u64,
+        index_sequence: u64,
+    ) -> Option<Self> {
+        if !cfg!(unix) || !metadata.is_file() || wal_anchor == 0 || index_sequence == 0 {
+            return None;
+        }
+        let identity = CapturedPieceIdentity::of(metadata).ok()?;
+        let file = File::open(&path).ok()?;
+        if CapturedPieceIdentity::of(&file.metadata().ok()?).ok()? != identity {
+            return None;
+        }
+        Some(Self {
+            store: Arc::downgrade(&store.streams),
+            shard_id,
+            origin: PrefixRoot::Manifest {
+                path,
+                file,
+                identity,
+                scan_epoch: None,
+            },
+            origin_sequence: index_sequence,
+            wal_anchor,
+            retain_from: index_sequence.saturating_add(1),
+        })
+    }
+
+    pub(crate) fn is_manifest(&self) -> bool {
+        matches!(&self.origin, PrefixRoot::Manifest { .. })
+    }
+
+    fn manifest_scan_epoch(&self) -> Option<&ManifestScanEpoch> {
+        match &self.origin {
+            PrefixRoot::Manifest { scan_epoch, .. } => scan_epoch.as_ref(),
+            PrefixRoot::Catalog { .. } => None,
+        }
+    }
+
+    /// Called by the publisher with the displaced root from the same owner.
+    /// Install, failed publication and non-covering publication break the chain.
+    pub(crate) fn continue_manifest_scan_from(&mut self, previous: Option<&Self>) {
+        let inherited = previous
+            .filter(|prior| {
+                self.store.ptr_eq(&prior.store) && self.shard_id == prior.shard_id
+                    && self.cut().covers(prior.cut())
+            })
+            .and_then(Self::manifest_scan_epoch)
+            .cloned();
+        if let PrefixRoot::Manifest { scan_epoch, .. } = &mut self.origin {
+            *scan_epoch = Some(inherited.unwrap_or_else(|| ManifestScanEpoch(Arc::new(()))));
+        }
+    }
+
+    pub(crate) fn cut(&self) -> IndexPrefixCut {
+        IndexPrefixCut {
+            wal_through: self.wal_anchor,
+            retain_index_from: self.retain_from,
+        }
+    }
+
+    pub(crate) fn wal_anchor(&self) -> u64 {
+        self.wal_anchor
+    }
+
+    fn origin_is_retained(&self, inner: &IndexLogInner) -> bool {
+        // File-descriptor identity, never just a sequence in a sealed name.
+        let identity = |path: &std::path::Path| {
+            path.metadata()
+                .ok()
+                .and_then(|meta| CapturedPieceIdentity::of(&meta).ok())
+        };
+        let (file, committed_end) = match &self.origin {
+            PrefixRoot::Manifest {
+                path,
+                file,
+                identity: committed,
+                ..
+            } => {
+                return file
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.len() == committed.len)
+                    && identity(path).is_some_and(|visible| &visible == committed);
+            }
+            PrefixRoot::Catalog {
+                file,
+                committed_end,
+            } => (file, committed_end),
+        };
+        let Some(origin) = file
+            .metadata()
+            .ok()
+            .and_then(|meta| CapturedPieceIdentity::of(&meta).ok())
+        else {
+            return false;
+        };
+        if origin.len < *committed_end {
+            return false;
+        }
+        let active = index_log_path(&inner.root, self.shard_id);
+        if identity(&active).is_some_and(|found| origin.permits_append(&found)) {
+            return true;
+        }
+        inner
+            .sealed_ledger_by_shard
+            .get(&self.shard_id)
+            .and_then(|sealed| {
+                sealed.iter().find(|piece| {
+                    piece.span.is_some_and(|span| {
+                        span.start <= self.origin_sequence && self.origin_sequence < span.end
+                    })
+                })
+            })
+            .and_then(|piece| identity(&piece.path))
+            .is_some_and(|found| found == origin)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PrefixCursor {
+    origin_sequence: u64,
+    cut: IndexPrefixCut,
+    retains_catalog: bool,
+    manifest_scan_epoch: Option<ManifestScanEpoch>,
+    path: PathBuf,
+    span: IndexSegmentSpan,
+    identity: CapturedPieceIdentity,
+    offset: u64,
+    last_sequence: u64,
+    records: usize,
+}
+
+pub(crate) struct CatalogPrefixRound {
+    saved: Option<PrefixCursor>,
+    scanned: PrefixCursor,
+    source: File,
+    #[cfg(test)]
+    pub(super) frames_read: usize,
+}
+
+pub(crate) enum PreparedCatalogPrefix {
+    Ineligible,
+    Blocked,
+    Pinned,
+    Scan(CatalogPrefixRound),
+}
+
+pub(crate) enum CatalogPrefixStep {
+    Ineligible,
+    Blocked,
+    Pinned,
+    Stale,
+    Pending,
+    Removed(IndexLogGcReport),
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_PREFIX_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static PREFIX_WORK: std::cell::Cell<PrefixWork> = std::cell::Cell::new(PrefixWork::default());
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PrefixWork {
+    pub(crate) frames: usize,
+    pub(crate) framed_bytes: u64,
+    pub(crate) file_read_bytes: u64,
+    pub(crate) copied_bytes: u64,
+    pub(crate) removed_records: usize,
+    pub(crate) removed_bytes: u64,
+    pub(crate) writer_acquisitions: usize,
+    pub(crate) writer_wait_ns: u128,
+    pub(crate) writer_hold_ns: u128,
+    pub(crate) cold_inventory_pieces: usize,
+    pub(crate) cold_directory_entries: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn take_prefix_work_for_test() -> PrefixWork {
+    PREFIX_WORK.with(|work| work.take())
+}
+
+#[cfg(test)]
+fn note_work(note: impl FnOnce(&mut PrefixWork)) {
+    PREFIX_WORK.with(|cell| {
+        let mut work = cell.get();
+        note(&mut work);
+        cell.set(work);
+    });
+}
+
+#[cfg(test)]
+struct PrefixWriterProbe(std::time::Instant);
+
+#[cfg(test)]
+impl PrefixWriterProbe {
+    fn acquired(waiting_since: std::time::Instant) -> Self {
+        let held_since = std::time::Instant::now();
+        note_work(|work| {
+            work.writer_acquisitions += 1;
+            work.writer_wait_ns += held_since.duration_since(waiting_since).as_nanos();
+        });
+        Self(held_since)
+    }
+}
+
+#[cfg(test)]
+impl Drop for PrefixWriterProbe {
+    fn drop(&mut self) {
+        note_work(|work| work.writer_hold_ns += self.0.elapsed().as_nanos());
+    }
+}
+
+fn covered_manifest_record(record: &IndexDeltaRecord) -> bool {
+    record.applied_wal_sequence.is_some()
+        && record.meta.is_none()
+        && record.key_states.is_empty()
+        && record.relocated_from.is_empty()
+        && record.relocated_elements.is_empty()
+        && record.items.iter().all(|item| {
+            item.kind == IndexItemKind::Block
+                && matches!(item.model_id.as_str(), "string" | "hash" | "set" | "zset" | "list")
+                && !item.deleted
+                && item.entry.as_ref().is_some_and(|entry| {
+                    !crate::wal_record::is_wal_resident(entry.block_slab_id())
+                })
+        })
+}
+
+impl LocalIndexLogStore {
+    /// Sample the assigned cut before capturing the shard image. Unknown or
+    /// contended writers retain the existing checkpoint path.
+    pub(crate) fn cached_catalog_gc_capture_sequence(&self, shard_id: ShardId) -> Option<u64> {
+        let stream = self.stream(shard_id);
+        let inner = stream.try_lock().ok()?;
+        inner.check_append_fence().ok()?;
+        inner.last_sequence_by_shard.get(&shard_id).copied()
+    }
+
+    /// Capture the leading immutable piece under its writer. Decode a limited
+    /// number of physical frames from that captured inode outside the writer.
+    #[cfg(test)]
+    pub(crate) fn prepare_catalog_prefix_gc(
+        &self,
+        authority: &CatalogIndexGc,
+        max_entries: usize,
+    ) -> Result<PreparedCatalogPrefix, IndexLogError> {
+        self.prepare_index_prefix_gc(authority, authority.cut(), max_entries)
+    }
+
+    pub(crate) fn prepare_index_prefix_gc(
+        &self,
+        authority: &CatalogIndexGc,
+        limit: IndexPrefixCut,
+        max_entries: usize,
+    ) -> Result<PreparedCatalogPrefix, IndexLogError> {
+        let cut = IndexPrefixCut {
+            wal_through: limit.wal_through.min(authority.wal_anchor),
+            retain_index_from: limit.retain_index_from.min(authority.retain_from),
+        };
+        if cut.wal_through == 0 || cut.retain_index_from <= 1 {
+            return Ok(PreparedCatalogPrefix::Pinned);
+        }
+        if max_entries == 0 || !authority.store.ptr_eq(&Arc::downgrade(&self.streams)) {
+            return Ok(PreparedCatalogPrefix::Blocked);
+        }
+        let shard_id = authority.shard_id;
+        let stream = self.stream(shard_id);
+        let mut tally = IndexLogReadTally::start();
+        let (file, saved, mut scanned) = {
+            #[cfg(test)]
+            let waiting_since = std::time::Instant::now();
+            let mut inner = stream.lock().expect("index log lock poisoned");
+            #[cfg(test)]
+            let _hold = PrefixWriterProbe::acquired(waiting_since);
+            inner.check_append_fence()?;
+            inner.verify_catalog_inventory()?;
+            if !authority.origin_is_retained(&inner) {
+                return Ok(PreparedCatalogPrefix::Blocked);
+            }
+            let Some(first) = inner
+                .sealed_ledger_by_shard
+                .get(&shard_id)
+                .and_then(|sealed| sealed.front())
+            else {
+                return Ok(PreparedCatalogPrefix::Ineligible);
+            };
+            let Some(span) = first.span else {
+                return Ok(PreparedCatalogPrefix::Blocked);
+            };
+            if span.end > authority.retain_from {
+                return Ok(PreparedCatalogPrefix::Blocked);
+            }
+            if span.end > cut.retain_index_from {
+                return Ok(PreparedCatalogPrefix::Pinned);
+            }
+            let file = open_index_log_read(&first.path, &mut tally)?;
+            let identity = CapturedPieceIdentity::of(&file.metadata()?)?;
+            if identity.len != first.bytes {
+                // A stale inventory can never authorize removal.
+                inner.sealed_ledger_by_shard.remove(&shard_id);
+                return Ok(PreparedCatalogPrefix::Blocked);
+            }
+            let saved = inner.catalog_prefix_cursor.clone();
+            let mut cursor = PrefixCursor {
+                origin_sequence: authority.origin_sequence,
+                cut,
+                retains_catalog: authority.is_manifest(),
+                manifest_scan_epoch: authority.manifest_scan_epoch().cloned(),
+                path: first.path.clone(),
+                span,
+                identity,
+                offset: 0,
+                last_sequence: 0,
+                records: 0,
+            };
+            if let Some(prior) = saved.as_ref().filter(|prior| {
+                let same_origin = prior.origin_sequence == cursor.origin_sequence
+                    && prior.cut == cursor.cut;
+                let compatible_successor = cursor.manifest_scan_epoch.is_some()
+                    && cursor.origin_sequence >= prior.origin_sequence
+                    && cursor.cut.covers(prior.cut);
+                (same_origin || compatible_successor)
+                    && prior.manifest_scan_epoch == cursor.manifest_scan_epoch
+                    && prior.retains_catalog == cursor.retains_catalog
+                    && prior.path == cursor.path
+                    && prior.span == cursor.span
+                    && prior.identity == cursor.identity
+            }) {
+                cursor.offset = prior.offset;
+                cursor.last_sequence = prior.last_sequence;
+                cursor.records = prior.records;
+            }
+            (file, saved, cursor)
+        };
+
+        #[cfg(test)]
+        {
+            let hook = BEFORE_PREFIX_SCAN.with(|slot| slot.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let mut file = file;
+        file.seek(SeekFrom::Start(scanned.offset))?;
+        let mut reader = BufReader::new(file.take(scanned.identity.len - scanned.offset));
+        let mut frames_read = 0;
+        while frames_read < max_entries && scanned.offset < scanned.identity.len {
+            let Some((frame_bytes, payload)) = crate::log_framing::read_frame(&mut reader)? else {
+                return Err(IndexLogError::Corruption(
+                    "incomplete sealed Index frame".into(),
+                ));
+            };
+            frames_read += 1;
+            #[cfg(test)]
+            note_work(|work| {
+                work.frames += 1;
+                work.framed_bytes += frame_bytes as u64;
+            });
+            scanned.offset += frame_bytes as u64;
+            if payload.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let sequence = if payload_says_it_is_not_a_delta(&payload) {
+                let head: IndexRecordHead = decode_index_payload(&payload)?;
+                if head.shard_id != shard_id {
+                    return Ok(PreparedCatalogPrefix::Blocked);
+                }
+                head.sequence
+            } else {
+                let record: IndexDeltaRecord = decode_index_payload(&payload)?;
+                // The base reflects all anchored model and key-state effects at
+                // this cut. A later committed catalog replaces old catalog rows.
+                // A relocation needs its separate exact captured-piece proof.
+                if record.shard_id != shard_id
+                    || !record.relocated_from.is_empty()
+                    || !delta_record_is_reflected_by(&record, authority.wal_anchor)
+                    || (authority.is_manifest() && !covered_manifest_record(&record))
+                {
+                    return Ok(PreparedCatalogPrefix::Blocked);
+                }
+                if !delta_record_is_reflected_by(&record, cut.wal_through) {
+                    return Ok(PreparedCatalogPrefix::Pinned);
+                }
+                record.sequence
+            };
+            let first_valid = scanned.records != 0 || sequence == scanned.span.start;
+            if !first_valid || sequence <= scanned.last_sequence || sequence >= scanned.span.end {
+                return Err(IndexLogError::Corruption(
+                    "sealed Index extent disagrees with its records".into(),
+                ));
+            }
+            scanned.last_sequence = sequence;
+            scanned.records += 1;
+        }
+        if scanned.offset == scanned.identity.len
+            && scanned.last_sequence.checked_add(1) != Some(scanned.span.end)
+        {
+            return Err(IndexLogError::Corruption(
+                "sealed Index extent has no verified endpoint".into(),
+            ));
+        }
+        let source = reader.into_inner().into_inner().file;
+        #[cfg(test)]
+        note_work(|work| work.file_read_bytes += tally.bytes);
+        Ok(PreparedCatalogPrefix::Scan(CatalogPrefixRound {
+            saved,
+            scanned,
+            source,
+            #[cfg(test)]
+            frames_read,
+        }))
+    }
+
+    /// The caller holds the live checkpoint publication fence only for adoption.
+    /// Revalidate the leading immutable file, cursor and replacement catalog.
+    pub(crate) fn adopt_catalog_prefix_gc(
+        &self,
+        authority: &CatalogIndexGc,
+        round: CatalogPrefixRound,
+    ) -> Result<CatalogPrefixStep, IndexLogError> {
+        let shard_id = authority.shard_id;
+        let stream = self.stream(shard_id);
+        #[cfg(test)]
+        let waiting_since = std::time::Instant::now();
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        #[cfg(test)]
+        let _hold = PrefixWriterProbe::acquired(waiting_since);
+        inner.check_append_fence()?;
+        let cursor = round.scanned;
+        let eligible = authority.store.ptr_eq(&Arc::downgrade(&self.streams))
+            && inner.sealed_catalog_inventory_verified
+            && cursor.origin_sequence == authority.origin_sequence
+            && cursor.retains_catalog == authority.is_manifest()
+            && cursor.manifest_scan_epoch.as_ref() == authority.manifest_scan_epoch()
+            && cursor.cut.wal_through <= authority.wal_anchor
+            && cursor.span.end <= cursor.cut.retain_index_from
+            && cursor.cut.retain_index_from <= authority.retain_from
+            && inner.catalog_prefix_cursor == round.saved
+            && round.source.metadata().ok()
+                .and_then(|metadata| CapturedPieceIdentity::of(&metadata).ok())
+                .is_some_and(|identity| cursor.identity == identity)
+            && inner
+                .sealed_ledger_by_shard
+                .get(&shard_id)
+                .and_then(|sealed| sealed.front())
+                .is_some_and(|first| first.path == cursor.path && first.span == Some(cursor.span))
+            && cursor
+                .path
+                .metadata()
+                .ok()
+                .and_then(|meta| CapturedPieceIdentity::of(&meta).ok())
+                .is_some_and(|identity| cursor.identity == identity)
+            && authority.origin_is_retained(&inner);
+        if !eligible {
+            return Ok(CatalogPrefixStep::Stale);
+        }
+        if cursor.offset < cursor.identity.len {
+            inner.catalog_prefix_cursor = Some(cursor);
+            return Ok(CatalogPrefixStep::Pending);
+        }
+        let active = index_log_path(&inner.root, shard_id);
+        let active_bytes = active.metadata().map_or(0, |meta| meta.len());
+        let bytes_before = inner.verified_sealed_bytes.saturating_add(active_bytes);
+        inner.catalog_prefix_cursor = None;
+        let removed =
+            fs::remove_file(&cursor.path).and_then(|()| sync_index_gc_parent(&cursor.path));
+        match removed {
+            Ok(true) => {
+                inner
+                    .sealed_ledger_by_shard
+                    .get_mut(&shard_id)
+                    .expect("verified sealed prefix")
+                    .pop_front();
+                inner.verified_sealed_bytes = inner.verified_sealed_bytes.saturating_sub(cursor.identity.len);
+            }
+            Ok(false) => {
+                inner.sealed_ledger_by_shard.remove(&shard_id);
+                return Err(
+                    std::io::Error::other("Index prefix directory sync unavailable").into(),
+                );
+            }
+            Err(error) => {
+                inner.sealed_ledger_by_shard.remove(&shard_id);
+                return Err(error.into());
+            }
+        }
+        if let Some(dumped) = inner.last_dumped_len_by_shard.get_mut(&shard_id) {
+            *dumped = dumped.saturating_sub(cursor.identity.len);
+        }
+        let report = IndexLogGcReport {
+            shard_id,
+            retain_from_sequence: cursor.cut.retain_index_from,
+            records_removed: cursor.records,
+            dropped_segments: 1,
+            dropped_segment_bytes: cursor.identity.len,
+            bytes_before,
+            bytes_after: bytes_before.saturating_sub(cursor.identity.len),
+            rewrite_skipped: true,
+            ..IndexLogGcReport::default()
+        };
+        #[cfg(test)]
+        note_work(|work| {
+            work.removed_records += report.records_removed;
+            work.removed_bytes += report.dropped_segment_bytes;
+            work.copied_bytes += report.bytes_copied;
+        });
+        Ok(CatalogPrefixStep::Removed(report))
+    }
+}
+
+impl IndexLogInner {
+    fn verify_catalog_inventory(&mut self) -> Result<(), IndexLogError> {
+        let shard_id = self.shard_id;
+        if self.sealed_catalog_inventory_verified
+            && self.sealed_ledger_by_shard.contains_key(&shard_id)
+        {
+            return Ok(());
+        }
+        #[cfg(test)]
+        super::probe::DIR_LISTINGS.fetch_add(1, super::AtomicOrdering::Relaxed);
+        let mut sealed = Vec::new();
+        let mut bytes = 0_u64;
+        for entry in fs::read_dir(&self.root)? {
+            #[cfg(test)]
+            note_work(|work| work.cold_directory_entries += 1);
+            let entry = entry?;
+            let path = entry.path();
+            let Some(span) = sealed_index_log_span(&path, shard_id) else {
+                continue;
+            };
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_file() || span.start >= span.end {
+                return Err(IndexLogError::Corruption(
+                    "invalid sealed Index file".into(),
+                ));
+            }
+            #[cfg(test)]
+            note_work(|work| work.cold_inventory_pieces += 1);
+            bytes = bytes.saturating_add(metadata.len());
+            sealed.push(SealedPieceFact {
+                path,
+                span: Some(span),
+                bytes: metadata.len(),
+            });
+        }
+        sealed.sort_unstable_by_key(|piece| piece.span.expect("parsed sealed span").start);
+        if sealed.windows(2).any(|pair| {
+            pair[0].span.expect("parsed sealed span").end
+                > pair[1].span.expect("parsed sealed span").start
+        }) {
+            return Err(IndexLogError::Corruption(
+                "overlapping sealed Index files".into(),
+            ));
+        }
+        self.sealed_ledger_by_shard.insert(shard_id, sealed.into());
+        self.verified_sealed_bytes = bytes;
+        self.sealed_catalog_inventory_verified = true;
+        Ok(())
+    }
+}
