@@ -10,10 +10,10 @@
 //!   * SETUP (one guard hold): validate ownership, name the keys that own a block on a drain slab,
 //!     roll the slab the pass fills, pin the slabs the durable index still names, make the bucket
 //!     index complete.
-//!   * EACH SLICE (one guard hold): move the blocks of the next `keys_per_slice` keys and update the
+//!   * EACH SLICE (one guard hold): move the blocks of the next `round_size` routing buckets (keys, for a keyed pass) and update the
 //!     bucket index for the blocks moved.
-//!   * FINISH (one guard hold): make the bucket index complete again, fsync the moved bytes, publish
-//!     the index, release the pin.
+//!   * FINISH: capture the complete physical-only image under one guard hold, then sync and publish
+//!     outside that guard. Registration retirement keeps the guarded finish.
 //!
 //! THE INVARIANT AT EVERY POINT WHERE THE GUARD IS FREE: every key reads at its old address or its
 //! new one, and the bucket index, the object block lookup and the per-slab live tally agree with
@@ -46,16 +46,30 @@ pub(crate) enum SliceProgress {
 }
 
 /// One line per phase of a pass, to stderr, when `TS_COMPACTION_PHASE_TIMING=1`: the duration of the
-/// setup, of each slice and of the finish, each of which holds the shard write guard once. Off by
+/// setup, each slice and finish. Physical-only finish reports its short guarded capture separately. Off by
 /// default; the read is one cached env lookup.
-fn phase_timing(phase: &str, shard_id: ShardId, started: std::time::Instant) {
+fn phase_timing_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| {
+    *ON.get_or_init(|| {
         matches!(std::env::var("TS_COMPACTION_PHASE_TIMING").as_deref(), Ok("1") | Ok("true"))
-    });
-    if on {
+    })
+}
+
+fn phase_timing(phase: &str, shard_id: ShardId, started: std::time::Instant) {
+    if phase_timing_on() {
         eprintln!(
             "COMPACTION_PHASE shard={shard_id} phase={phase} us={}",
+            started.elapsed().as_micros()
+        );
+    }
+}
+
+/// [`phase_timing`] with the number of string and container elements the round handled: the scan
+/// and the install walk every element of the chosen objects, so this is what their holds scale with.
+fn phase_timing_elements(phase: &str, shard_id: ShardId, started: std::time::Instant, elements: usize) {
+    if phase_timing_on() {
+        eprintln!(
+            "COMPACTION_PHASE shard={shard_id} phase={phase} us={} elements={elements}",
             started.elapsed().as_micros()
         );
     }
@@ -97,15 +111,69 @@ thread_local! {
     pub(super) static FAIL_FINAL_RELOCATION_APPEND: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
+    pub(super) static FINISH_WITHOUT_IMAGE: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
 }
 
-/// Keys a slice moves when the caller does not say.
-pub(crate) const COMPACTION_SLICE_KEYS: usize = 128;
+/// What one guarded step of a pass hands back: its result, or a finished pass whose image is to be
+/// written once the shard guard is released.
+enum SliceStep {
+    Finished(Result<SliceProgress, Status>),
+    PublishOffGuard(Box<OffGuardPublish>),
+    /// A finished pass whose moves are all to be named by durable relocation records: no image is
+    /// captured under the guard, and none is written unless a record could not be made durable.
+    FinishWithoutImage(Box<SlicedPass>),
+}
 
-/// Moved blocks a pass lets pile up before it makes their records durable: one block fsync and one
-/// fsynced index-log record per this many blocks instead of per slice. A crash in between loses only
-/// records, never data: the base still names the old addresses and the old slabs stay pinned.
-const RELOCATION_FLUSH_BLOCKS: usize = 1024;
+/// Whether a finish whose every move is on a durable relocation record skips the whole-shard image.
+/// Tests opt in, so the tests of the image-writing finish keep exercising it.
+#[cfg(not(test))]
+fn finish_without_image_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+fn finish_without_image_enabled() -> bool {
+    FINISH_WITHOUT_IMAGE.with(std::cell::Cell::get)
+}
+
+/// A finished pass and the checkpoint captured for it under the guard: the image, the WAL anchor it
+/// reflects, and the publication it must be written as.
+struct OffGuardPublish {
+    pass: SlicedPass,
+    capture: state::checkpoint_capture::ShardCheckpointCapture,
+    anchor: u64,
+    publication: checkpoint_publication::CheckpointPublication,
+}
+
+#[cfg(test)]
+thread_local! {
+    static OFF_GUARD_CAPTURED: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine, &SlicedPass)>>> =
+        const { std::cell::RefCell::new(None) };
+    static OFF_GUARD_BEFORE_ANCHOR: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
+        const { std::cell::RefCell::new(None) };
+    /// A record-only finish, after the barrier and before the last records are appended.
+    pub(super) static NO_IMAGE_BEFORE_LAST_RECORD: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
+        const { std::cell::RefCell::new(None) };
+    /// A record-only finish, after the last records are durable and before the pin is released.
+    pub(super) static NO_IMAGE_BEFORE_PIN_RELEASE: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn no_image_hook(
+    hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>>>,
+    engine: &TemporalEngine,
+) {
+    if let Some(hook) = hook.with(|cell| cell.borrow_mut().take()) {
+        hook(engine);
+    }
+}
+
+/// Routing buckets one compaction round scans: the compactor's per-round slot cap. A round takes
+/// whole buckets from the pass's persistent cursor, so a bucket is never split across rounds.
+pub(crate) const COMPACTION_ROUND_BUCKETS: usize = 200;
 
 /// The two index items a relocation record carries for one moved block, and its element name: the
 /// block named at its old address and at its new one. Built from the block's own parts, the same
@@ -157,7 +225,6 @@ pub(crate) struct SlicedPass {
     /// O(slabs), not O(shard), and a restart of the pass resumes from a bucket id, not a key list.
     by_bucket: bool,
     bucket_cursor: Option<u32>,
-    pending_bucket_owners: Vec<(crate::engine::state::ModelKey, bool)>,
     buckets_exhausted: bool,
     /// Container blocks that were in the log before a slice moved them, and the placement each had
     /// then. The finish retires a registration only if it is still that placement.
@@ -181,6 +248,169 @@ pub(crate) struct SlicedPass {
 
 pub(crate) type PassSlot = Arc<Mutex<Option<SlicedPass>>>;
 
+/// Visit every string and container element of `keys`, handing each one's model, object key, element
+/// name and address to `visit`. A string's address is written back only when `visit` changed it.
+fn visit_slice_elements(
+    shard: &mut ShardState,
+    keys: &HashSet<crate::engine::state::ModelKey>,
+    visit: &mut dyn FnMut(&str, &str, Option<String>, &mut crate::block_store::ElementEntry),
+) {
+    for key in keys {
+        if let Some(mut address) = shard.string_address(key) {
+            let before = address.clone();
+            visit("string", key, None, &mut address);
+            if address != before {
+                if let Some(row) = shard.string_row_mut(key) {
+                    row.set_address(&address);
+                }
+            }
+        }
+    }
+    let _ = shard.bucket_index.hashes.try_visit_element_values_mut(Some(keys), |key, mut fields| {
+        for (field, address) in fields.iter_mut() {
+            let element = ContainerElementRef::bytes(field.as_bytes(), address).element_name("hash");
+            visit("hash", key, element, address);
+        }
+        Ok::<(), Status>(())
+    });
+    let _ = shard.bucket_index.zsets.try_visit_element_values_mut(Some(keys), |key, mut members| {
+        for (member, entry) in members.iter_mut() {
+            let element = ContainerElementRef::prefixed(entry.0.to_be_bytes(), member, &mut entry.1)
+                .element_name("zset");
+            visit("zset", key, element, &mut entry.1);
+        }
+        Ok::<(), Status>(())
+    });
+    let _ = shard.bucket_index.lists.try_visit_element_values_mut(Some(keys), |key, mut elements| {
+        for (sequence, address) in elements.iter_mut() {
+            let element = ContainerElementRef::inline(
+                (*sequence as u64).wrapping_sub(i64::MIN as u64).to_be_bytes(),
+                address,
+            )
+            .element_name("list");
+            visit("list", key, element, address);
+        }
+        Ok::<(), Status>(())
+    });
+    let _ = shard.bucket_index.sets.try_visit_element_values_mut(Some(keys), |key, mut members| {
+        for (member, address) in members.iter_mut() {
+            let element = ContainerElementRef::bytes(member, address).element_name("set");
+            visit("set", key, element, address);
+        }
+        Ok::<(), Status>(())
+    });
+}
+
+/// Install, under the shard guard, the moves a round copied without it: PER OBJECT, ALL OR NOTHING.
+///
+/// An object's moves are installed only if EVERY block of it the round copied is still at the
+/// address it was copied from. If a writer rewrote any one of them meanwhile (or deleted it, or
+/// another stage moved it), none of that object's moves is installed: its blocks stay where they
+/// are for a later round, and its copies are left on the target slab with nothing pointing at them.
+/// An object is never left half on its old blocks and half on its new ones by a round.
+///
+/// A rejected move gives back its counts (`CompactionRewriteStats::reject_move`), so only installed
+/// moves become relocation records. A read that failed during the copy for a block no element of
+/// these keys holds any more is a dropped move, not an unreadable block.
+fn install_copied_moves(
+    shard_id: ShardId,
+    shard: &mut ShardState,
+    keys: &HashSet<crate::engine::state::ModelKey>,
+    stats: &mut CompactionRewriteStats,
+) {
+    let unreadable = std::mem::take(&mut stats.unreadable_addresses);
+    let moved = std::mem::take(&mut stats.moved);
+    let index: HashMap<(String, String, Option<String>), usize> = moved
+        .iter()
+        .enumerate()
+        .map(|(at, block)| {
+            ((block.model_id.clone(), block.object_key.clone(), block.element_name.clone()), at)
+        })
+        .collect();
+    // CHECK: is each copied block still where it was copied from?
+    let mut still_old = vec![false; moved.len()];
+    let mut current: HashSet<crate::block_store::ElementEntry> = HashSet::new();
+    visit_slice_elements(shard, keys, &mut |model, key, element, address| {
+        current.insert(address.clone());
+        if let Some(&at) = index.get(&(model.to_string(), key.to_string(), element)) {
+            still_old[at] = *address == moved[at].old;
+        }
+    });
+    let mut intact: HashMap<(String, String), bool> = HashMap::new();
+    for (at, block) in moved.iter().enumerate() {
+        *intact
+            .entry((block.model_id.clone(), block.object_key.clone()))
+            .or_insert(true) &= still_old[at];
+    }
+    #[cfg(test)]
+    let (check, per_object) = (
+        INSTALL_CHECK.with(|cell| cell.get()),
+        INSTALL_PER_OBJECT.with(|cell| cell.get()),
+    );
+    #[cfg(not(test))]
+    let (check, per_object) = (true, true);
+    let install = |at: usize| -> bool {
+        if !check {
+            return true;
+        }
+        if per_object {
+            intact
+                .get(&(moved[at].model_id.clone(), moved[at].object_key.clone()))
+                .copied()
+                .unwrap_or(false)
+        } else {
+            still_old[at]
+        }
+    };
+    // INSTALL, in the same hold as the check, so nothing can change in between.
+    let mut applied = vec![false; moved.len()];
+    visit_slice_elements(shard, keys, &mut |model, key, element, address| {
+        if let Some(&at) = index.get(&(model.to_string(), key.to_string(), element)) {
+            if install(at) {
+                *address = moved[at].new.clone();
+                applied[at] = true;
+            }
+        }
+    });
+    let object_was_intact = |block: &super::compaction::MovedBlock| {
+        intact
+            .get(&(block.model_id.clone(), block.object_key.clone()))
+            .copied()
+            .unwrap_or(false)
+    };
+    for (at, block) in moved.into_iter().enumerate() {
+        if applied[at] {
+            debug_assert!(
+                !check || !per_object || object_was_intact(&block),
+                "a move of an object with a changed block was installed: {} {}",
+                block.model_id,
+                block.object_key
+            );
+            stats.moved.push(block);
+        } else {
+            #[cfg(test)]
+            REJECTED_MOVES.with(|count| count.set(count.get() + 1));
+            stats.reject_move(shard_id, &block);
+        }
+    }
+    let replaced = unreadable.iter().filter(|address| !current.contains(*address)).count();
+    stats.forgive_unreadable(replaced);
+    let still_unreadable = unreadable.into_iter().filter(|address| current.contains(address));
+    stats.unreadable_addresses.extend(still_unreadable);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the install step compares the current address with the copied one. Switched off only
+    /// by the test that proves the comparison is what keeps a concurrent write.
+    pub(crate) static INSTALL_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether the install step installs an object's moves all or nothing. Switched off only by the
+    /// test that proves the per-object rule is what keeps a half-moved object out.
+    pub(crate) static INSTALL_PER_OBJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Copied moves the install step rejected on this thread.
+    pub(crate) static REJECTED_MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// Called with the engine at each slice boundary, with no guard held.
@@ -192,6 +422,21 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn set_slice_boundary_for_test(hook: Option<Box<dyn FnMut(&TemporalEngine)>>) {
     SLICE_BOUNDARY.with(|cell| *cell.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called with the engine inside a slice, after its keys are chosen and before their blocks
+    /// are copied, with no shard guard held.
+    static SLICE_COPY: std::cell::RefCell<Option<Box<dyn FnMut(&TemporalEngine)>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Install (or clear) the callback run inside each slice between choosing its keys and copying
+/// their blocks.
+#[cfg(test)]
+pub(crate) fn set_slice_copy_for_test(hook: Option<Box<dyn FnMut(&TemporalEngine)>>) {
+    SLICE_COPY.with(|cell| *cell.borrow_mut() = hook);
 }
 
 impl TemporalEngine {
@@ -227,16 +472,16 @@ impl TemporalEngine {
         active
     }
 
-    /// Drain the named slabs in slices of `keys_per_slice` keys, releasing the shard write guard
+    /// Drain the named slabs in rounds of `round_size` routing buckets (keys, for a keyed pass), releasing the shard write guard
     /// between slices. Returns when the pass has published, or on the first failure.
     pub(crate) fn compact_shard_blocks_draining_sliced(
         &self,
         shard_id: ShardId,
         drain_block_slab_ids: BTreeSet<u64>,
-        keys_per_slice: usize,
+        round_size: usize,
     ) -> Result<(), Status> {
         loop {
-            match self.compact_shard_blocks_slice(shard_id, &drain_block_slab_ids, keys_per_slice)? {
+            match self.compact_shard_blocks_slice(shard_id, &drain_block_slab_ids, round_size)? {
                 SliceProgress::Done => return Ok(()),
                 SliceProgress::More => {
                     #[cfg(test)]
@@ -261,7 +506,7 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         drain_block_slab_ids: &BTreeSet<u64>,
-        keys_per_slice: usize,
+        round_size: usize,
     ) -> Result<SliceProgress, Status> {
         let slot = self.pass_slot(shard_id);
         let mut slot = slot.lock().expect("compaction pass lock poisoned");
@@ -272,14 +517,31 @@ impl TemporalEngine {
             .get(&shard_id)
             .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
             .unwrap_or((0, u32::MAX));
-        // THE RECORDS OF THE SLICES BEFORE THIS ONE, made durable here: no shard guard is held yet, so
-        // the block fsync they need (blocks first, then the record that names them) stalls no writer.
-        if let Some(pass) = slot.as_mut() {
-            if pass.pending_relocations.len() >= RELOCATION_FLUSH_BLOCKS {
-                self.flush_relocation_records(shard_id, pass, true);
-            }
-        }
-        self.shards.with_state_mut(shard_id, |shard| {
+        // A SLICE IS THREE STEPS, and only the first and the last hold the shard guard.
+        //
+        // 1. Under the guard: begin the pass if none is in flight, choose the slice's keys, and copy
+        //    out where each of their string and container blocks lives. O(the slice's elements).
+        // 2. With NO shard guard held (the pass slot still is): read every block that has to move
+        //    and append it to the target slab. This is the block IO that used to keep every writer
+        //    of the shard waiting.
+        // 3. Under the guard: install each new address ONLY where the element still holds the
+        //    address that was copied. An element a writer replaced, deleted or that another stage
+        //    moved meanwhile keeps what it has now, and its copy is left on the target slab
+        //    pointed at by nothing -- the live tally counts only what the index names, so those bytes are
+        //    dead from the moment they are written. Then the unkeyed objects (series, control state,
+        //    context) are relocated under this hold as before, and the rest of the slice is
+        //    unchanged.
+        //
+        // The source blocks stay readable through step 2 because the pass pinned every slab with
+        // live refs when it began (`pin_unpublished_compaction`), and that pin is in the live set
+        // page collection and purge consult. Only moves step 3 installs reach `stats.moved`, so
+        // only they become relocation records.
+        let mut strings = Vec::new();
+        let mut hashes = Vec::new();
+        let mut zsets = Vec::new();
+        let mut lists = Vec::new();
+        let mut sets = Vec::new();
+        let chosen = self.shards.with_state_mut(shard_id, |shard| {
             let Some(shard) = shard else {
                 *slot = None;
                 return Err(Status::error("shard_not_loaded", "shard is not loaded"));
@@ -296,26 +558,140 @@ impl TemporalEngine {
                 phase_timing("setup", shard_id, started);
                 match begun {
                     Some(pass) => *slot = Some(pass),
-                    None => return Ok(SliceProgress::Done),
+                    None => return Ok(None),
                 }
             }
-            let slice_started = std::time::Instant::now();
+            let scan_started = std::time::Instant::now();
             let pass = slot.as_mut().expect("a pass was just begun");
-            let mut stats = CompactionRewriteStats::for_drain_round(
-                pass.target_block_slab_id,
-                u64::MAX,
-                usize::MAX,
-                pass.drain_block_slab_ids.clone(),
+            let keys = Self::slice_keys(
+                shard_id, shard, start_routing_bucket, end_routing_bucket, pass, round_size,
             );
-            let moved = self.run_slice(
+            if let Ok(keys) = &keys {
+                for key in keys {
+                    if let Some(address) = shard.string_address(key) {
+                        strings.push((std::sync::Arc::clone(key), address));
+                    }
+                }
+                let _ = shard.bucket_index.hashes.try_visit_element_values_mut(Some(keys), |key, mut fields| {
+                    hashes.push((key.to_string(), fields.iter_mut().map(|(field, address)| (field.clone(), address.clone())).collect::<Vec<_>>()));
+                    Ok::<(), Status>(())
+                });
+                let _ = shard.bucket_index.zsets.try_visit_element_values_mut(Some(keys), |key, mut members| {
+                    zsets.push((key.to_string(), members.iter_mut().map(|(member, entry)| (member.clone(), entry.clone())).collect::<Vec<_>>()));
+                    Ok::<(), Status>(())
+                });
+                let _ = shard.bucket_index.lists.try_visit_element_values_mut(Some(keys), |key, mut elements| {
+                    lists.push((key.to_string(), elements.iter_mut().map(|(sequence, address)| (*sequence, address.clone())).collect::<Vec<_>>()));
+                    Ok::<(), Status>(())
+                });
+                let _ = shard.bucket_index.sets.try_visit_element_values_mut(Some(keys), |key, mut members| {
+                    sets.push((key.to_string(), members.iter_mut().map(|(member, address)| (member.clone(), address.clone())).collect::<Vec<_>>()));
+                    Ok::<(), Status>(())
+                });
+            }
+            let elements = strings.len()
+                + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
+                + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
+                + lists.iter().map(|(_, items)| items.len()).sum::<usize>()
+                + sets.iter().map(|(_, members)| members.len()).sum::<usize>();
+            phase_timing_elements("scan", shard_id, scan_started, elements);
+            Ok(Some(keys))
+        })?;
+        let Some(keys) = chosen else {
+            return Ok(SliceProgress::Done);
+        };
+
+        #[cfg(test)]
+        SLICE_COPY.with(|cell| {
+            if let Some(hook) = cell.borrow_mut().as_mut() {
+                hook(self);
+            }
+        });
+        let pass = slot.as_ref().expect("a pass is in flight");
+        let mut stats = CompactionRewriteStats::for_drain_round(
+            pass.target_block_slab_id,
+            u64::MAX,
+            usize::MAX,
+            pass.drain_block_slab_ids.clone(),
+        );
+        let bucket_of = |key: &str| block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
+        let copy_started = std::time::Instant::now();
+        let copied: Result<(), Status> = (|| {
+            compact_block_addresses(
+                &self.block_store,
+                &self.cache,
                 shard_id,
-                shard,
-                start_routing_bucket,
-                end_routing_bucket,
-                pass,
-                keys_per_slice,
+                "string",
+                strings
+                    .iter_mut()
+                    .map(|(key, address)| (bucket_of(key), std::borrow::Cow::Borrowed(&**key), address)),
                 &mut stats,
-            );
+            )?;
+            for (key, fields) in hashes.iter_mut() {
+                compact_container_blocks_batched(
+                    &self.block_store, &self.cache, shard_id, "hash", key, bucket_of(key),
+                    fields.iter_mut().map(|(field, address)| ContainerElementRef::bytes(field.as_bytes(), address)),
+                    &mut stats,
+                )?;
+            }
+            for (key, members) in zsets.iter_mut() {
+                compact_container_blocks_batched(
+                    &self.block_store, &self.cache, shard_id, "zset", key, bucket_of(key),
+                    members.iter_mut().map(|(member, entry)| {
+                        ContainerElementRef::prefixed(entry.0.to_be_bytes(), member, &mut entry.1)
+                    }),
+                    &mut stats,
+                )?;
+            }
+            for (key, elements) in lists.iter_mut() {
+                compact_container_blocks_batched(
+                    &self.block_store, &self.cache, shard_id, "list", key, bucket_of(key),
+                    elements.iter_mut().map(|(sequence, address)| ContainerElementRef::inline(
+                        (*sequence as u64).wrapping_sub(i64::MIN as u64).to_be_bytes(),
+                        address,
+                    )),
+                    &mut stats,
+                )?;
+            }
+            for (key, members) in sets.iter_mut() {
+                compact_container_blocks_batched(
+                    &self.block_store, &self.cache, shard_id, "set", key, bucket_of(key),
+                    members.iter_mut().map(|(member, address)| ContainerElementRef::bytes(member, address)),
+                    &mut stats,
+                )?;
+            }
+            Ok(())
+        })();
+        phase_timing_elements(
+            "copy",
+            shard_id,
+            copy_started,
+            strings.len()
+                + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
+                + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
+                + lists.iter().map(|(_, items)| items.len()).sum::<usize>()
+                + sets.iter().map(|(_, members)| members.len()).sum::<usize>(),
+        );
+
+        let step = self.shards.with_state_mut(shard_id, |shard| {
+            let Some(shard) = shard else {
+                *slot = None;
+                return Err(Status::error("shard_not_loaded", "shard is not loaded"));
+            };
+            let slice_started = std::time::Instant::now();
+            let pass = slot.as_mut().expect("a pass is in flight");
+            let moved = match keys {
+                Err(err) => Err(err),
+                Ok(keys) if keys.is_empty() => Ok(()),
+                Ok(keys) => {
+                    install_copied_moves(shard_id, shard, &keys, &mut stats);
+                    copied
+                        .and_then(|()| self.relocate_unkeyed_blocks(
+                            shard_id, shard, start_routing_bucket, end_routing_bucket, Some(&keys), &mut stats,
+                        ))
+                        .and_then(|()| Self::unreadable_blocks_failure(&stats))
+                }
+            };
             // The index is brought up to date for what the slice moved even when it failed part way:
             // the blocks it did move are where the maps say, and the index must say the same.
             update_compacted_bucket_views(
@@ -331,9 +707,44 @@ impl TemporalEngine {
                     pass.remaining_keys.is_empty()
                 };
             if !pass_ended {
-                return Ok(SliceProgress::More);
+                return Ok(SliceStep::Finished(Ok(SliceProgress::More)));
             }
             let mut pass = slot.take().expect("the pass is in flight");
+            // NO IMAGE AT ALL when the relocation records can carry the pass: every slice so far made
+            // its records durable, nothing log-resident is to be retired, and the bucket index is kept
+            // complete by the write path. The guard is released here with nothing captured; the last
+            // records are written after it (see `finish_without_image`).
+            // NOT IN BULK-INGEST MODE: its portable export reads the base image file as it is, without
+            // the index log, so the base must name where the blocks are.
+            if moved.is_ok()
+                && finish_without_image_enabled()
+                && !crate::engine::bulk_ingest_mode()
+                && pass.records_failed == 0
+                && self.finish_can_publish_off_guard(shard_id, &pass)
+                && self.bucket_index_is_confirmed_authoritative(shard)
+            {
+                phase_timing("finish_guarded", shard_id, std::time::Instant::now());
+                return Ok(SliceStep::FinishWithoutImage(Box::new(pass)));
+            }
+            // THE IMAGE IS CUT OUTSIDE THE SHARD GUARD when nothing in the finish needs the guard past
+            // the capture: no log-resident block to retire. Under the guard the finish only completes
+            // the index, refreshes the flags and captures; the barrier, the serialize and the durable
+            // write run after the guard is released (see `publish_off_guard`).
+            if moved.is_ok() && self.finish_can_publish_off_guard(shard_id, &pass) {
+                let started = std::time::Instant::now();
+                return Ok(match self.prepare_off_guard_publish(
+                    shard_id, shard, pass, start_routing_bucket, end_routing_bucket,
+                ) {
+                    Ok(publish) => {
+                        phase_timing("finish_guarded", shard_id, started);
+                        SliceStep::PublishOffGuard(Box::new(publish))
+                    }
+                    Err((pass, status)) => {
+                        pass_summary(shard_id, &pass, false);
+                        SliceStep::Finished(Err(status))
+                    }
+                });
+            }
             let result = match moved {
                 Err(err) => Err(self.fail_pass(shard_id, shard, &mut pass, err)),
                 Ok(()) => {
@@ -346,8 +757,211 @@ impl TemporalEngine {
                 }
             };
             pass_summary(shard_id, &pass, result.is_ok());
-            result
-        })
+            Ok(SliceStep::Finished(result))
+        })?;
+        match step {
+            SliceStep::Finished(result) => {
+                // THE ROUND'S COMMIT: the records of the moves this round installed are appended and
+                // made durable now, once per round, with no shard guard held. Their destination
+                // blocks are synced first (`flush_relocation_records`), so a record never names a
+                // block that is not on disk.
+                if matches!(result, Ok(SliceProgress::More)) {
+                    if let Some(pass) = slot.as_mut() {
+                        if !pass.pending_relocations.is_empty() {
+                            self.flush_relocation_records(shard_id, pass, true);
+                        }
+                    }
+                }
+                result
+            }
+            SliceStep::PublishOffGuard(publish) => {
+                // The pass slot is still held, so no other pass of this shard can begin while the
+                // image is written; writers run.
+                let started = std::time::Instant::now();
+                let (pass, result) = self.publish_off_guard(shard_id, *publish);
+                phase_timing("finish", shard_id, started);
+                pass_summary(shard_id, &pass, result.is_ok());
+                result.map(|()| SliceProgress::Done)
+            }
+            SliceStep::FinishWithoutImage(pass) => {
+                let started = std::time::Instant::now();
+                let (pass, result) = self.finish_without_image(
+                    shard_id, *pass, start_routing_bucket, end_routing_bucket,
+                );
+                phase_timing("finish", shard_id, started);
+                pass_summary(shard_id, &pass, result.is_ok());
+                result.map(|()| SliceProgress::Done)
+            }
+        }
+    }
+
+    /// Finish a pass on its relocation records alone. After the barrier the last records are made
+    /// durable; when every moved block is then named by a durable record, the pin is released and no
+    /// image is written. Every load folds those records onto the base it reads (they carry no WAL
+    /// anchor, so no base is taken to reflect them), and the index-log sweep keeps a record until a
+    /// published image has captured it, so the old slabs are no longer needed by any durable state.
+    /// When a record is missing, the finish falls back to capturing and publishing the image.
+    fn finish_without_image(
+        &self,
+        shard_id: ShardId,
+        mut pass: SlicedPass,
+        start_routing_bucket: u32,
+        end_routing_bucket: u32,
+    ) -> (SlicedPass, Result<(), Status>) {
+        let barrier_started = std::time::Instant::now();
+        if let Err(barrier) = self.compaction_barrier() {
+            self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+            return (pass, Err(Status::error(
+                "block_compaction_failed",
+                format!("durability barrier failed before the last relocation records: {barrier}"),
+            )));
+        }
+        phase_timing("finish_barrier", shard_id, barrier_started);
+        #[cfg(test)]
+        no_image_hook(&NO_IMAGE_BEFORE_LAST_RECORD, self);
+        // The barrier just synced every block, so the last records follow it with no second sync.
+        // The append is fsynced before it returns: THAT is the commit point of this finish, and
+        // the pin may only be released after it.
+        let records_started = std::time::Instant::now();
+        self.flush_relocation_records(shard_id, &mut pass, false);
+        phase_timing("finish_records", shard_id, records_started);
+        if pass.records_failed == 0
+            && pass.pending_relocations.is_empty()
+            && pass.records_written == pass.rewritten_block_refs
+        {
+            #[cfg(test)]
+            no_image_hook(&NO_IMAGE_BEFORE_PIN_RELEASE, self);
+            self.clear_unpublished_compaction(shard_id);
+            self.compaction_rounds
+                .write()
+                .expect("compaction round lock poisoned")
+                .remove(&shard_id);
+            if pass.rewritten_block_refs > 0 {
+                self.block_store
+                    .mark_write_window_at_compaction(pass.bytes_written_before_relocation);
+            }
+            return (pass, Ok(()));
+        }
+        // A record is missing: the old slabs stay pinned and the image is published instead.
+        let prepared = self.shards.with_state_mut(shard_id, |shard| match shard {
+            Some(shard) => self.prepare_off_guard_publish(
+                shard_id, shard, pass, start_routing_bucket, end_routing_bucket,
+            ),
+            None => Err((pass, Status::error("shard_not_loaded", "shard is not loaded"))),
+        });
+        match prepared {
+            Ok(publish) => self.publish_off_guard(shard_id, publish),
+            Err((pass, status)) => {
+                self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+                (pass, Err(status))
+            }
+        }
+    }
+
+    /// Whether this pass's finish can write its image outside the shard guard: no log-resident
+    /// block registration to retire, because retiring one needs the served state under the guard
+    /// after the image is durable (`publish_compacted_container_index`).
+    fn finish_can_publish_off_guard(&self, shard_id: ShardId, pass: &SlicedPass) -> bool {
+        pass.retired_container_wal_blocks.is_empty()
+            && pass.relocated_wal_blocks.is_empty()
+            && !crate::engine::block_in_wal::has_registrations(&self.block_store, shard_id)
+    }
+
+    /// The guarded half of an off-guard finish: complete the index, refresh the flags, and capture
+    /// the image and the publication it belongs to. Nothing here writes to disk.
+    fn prepare_off_guard_publish(
+        &self,
+        shard_id: ShardId,
+        shard: &mut ShardState,
+        pass: SlicedPass,
+        start_routing_bucket: u32,
+        end_routing_bucket: u32,
+    ) -> Result<OffGuardPublish, (SlicedPass, Status)> {
+        if !self.bucket_index_is_confirmed_authoritative(shard) {
+            storage_bucket_internals::promote_model_maps_to_bucket_index_authority(
+                shard_id, shard, start_routing_bucket, end_routing_bucket,
+            );
+        }
+        let Some(anchor) = shard.checkpoint_wal_sequence() else {
+            self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+            return Err((pass, Status::error(
+                "checkpoint_wal_apply_incomplete",
+                "cannot publish compacted state with an unapplied WAL prefix",
+            )));
+        };
+        // NO FLAG REFRESH UNDER THE GUARD: the image's flags are refreshed on the captured copy, after
+        // the guard is released (see `publish_off_guard`). The live shard keeps its pending set, and
+        // the next pending refresh on the write path covers the buckets the slices touched.
+        let publication = self.checkpoint_publications.capture(shard_id);
+        let capture = shard.capture_for_checkpoint();
+        Ok(OffGuardPublish { pass, capture, anchor, publication })
+    }
+
+    /// The unguarded half: sync the blocks the capture names, make the last relocation records
+    /// durable, then serialize the captured image and write it as a checkpoint publication. A
+    /// publication that a newer one superseded (a dump published after this capture) is not written,
+    /// and the pass's slab pin is then KEPT: that newer image may have been captured before some of
+    /// this pass's moves, so the old slabs can still be named by the durable index.
+    fn publish_off_guard(&self, shard_id: ShardId, publish: OffGuardPublish) -> (SlicedPass, Result<(), Status>) {
+        let OffGuardPublish { mut pass, capture, anchor, publication } = publish;
+        #[cfg(test)]
+        if let Some(hook) = OFF_GUARD_CAPTURED.with(|cell| cell.borrow_mut().take()) {
+            hook(self, &pass);
+        }
+        let barrier_started = std::time::Instant::now();
+        if let Err(barrier) = self.compaction_barrier() {
+            self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+            return (pass, Err(Status::error(
+                "block_compaction_failed",
+                format!("durability barrier failed before publishing the compacted base index: {barrier}"),
+            )));
+        }
+        phase_timing("finish_barrier", shard_id, barrier_started);
+        self.flush_relocation_records(shard_id, &mut pass, false);
+        let publish_started = std::time::Instant::now();
+        let mut snapshot = capture.finish();
+        snapshot.applied_wal_sequence = Some(anchor);
+        // Preserve the guarded finish's complete flag and TTL refresh on the owned capture.
+        // Pending write-path flags alone do not certify a checkpoint's expiry rollups.
+        let flags_started = std::time::Instant::now();
+        storage_bucket_internals::refresh_bucket_runtime_flags_after_reconstruct(&mut snapshot);
+        phase_timing("finish_flags", shard_id, flags_started);
+        storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
+        let index_bytes = serialize_index_stamped(&mut snapshot);
+        drop(snapshot);
+        let written = self.checkpoint_publications.publish(&publication, || {
+            fs::create_dir_all(&self.index_dir)?;
+            atomic_write_bytes(&self.index_path(shard_id), &index_bytes)?;
+            #[cfg(test)]
+            if let Some(hook) = OFF_GUARD_BEFORE_ANCHOR.with(|cell| cell.borrow_mut().take()) {
+                hook(self);
+            }
+            // Keep the optional history anchor in this same publication order. A newer
+            // checkpoint must not publish between this base and its anchor append.
+            let _ = self.index_log_store.append_index_bytes(shard_id, &index_bytes);
+            Ok(())
+        });
+        match written {
+            Err(err) => {
+                self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+                return (pass, Err(Status::error("block_compaction_failed", err.to_string())));
+            }
+            Ok(None) => {}
+            Ok(Some(())) => {
+                pass.image_published = true;
+                self.clear_unpublished_compaction(shard_id);
+            }
+        }
+        phase_timing("finish_publish", shard_id, publish_started);
+        self.compaction_rounds
+            .write()
+            .expect("compaction round lock poisoned")
+            .remove(&shard_id);
+        if pass.rewritten_block_refs > 0 {
+            self.block_store
+                .mark_write_window_at_compaction(pass.bytes_written_before_relocation);
+        }
+        (pass, Ok(()))
     }
 
     /// Validate, name the keys, roll or resume the slab, pin. `None` when no block sits on a drain
@@ -452,7 +1066,6 @@ impl TemporalEngine {
             remaining_keys,
             by_bucket,
             bucket_cursor: None,
-            pending_bucket_owners: Vec::new(),
             buckets_exhausted: false,
             retired_container_wal_blocks: Vec::new(),
             wal_placements_seen: HashMap::new(),
@@ -469,42 +1082,28 @@ impl TemporalEngine {
 
     /// Move the selected owners across every model, without a whole-shard first slice.
     #[allow(clippy::too_many_arguments)]
-    fn run_slice(
-        &self,
+    /// The keys of the next round. `round_size` counts ROUTING BUCKETS for a pass that walks the
+    /// bucket cursor (the ordinary case: up to 200 whole buckets), and KEYS for a pass that carries an
+    /// explicit key list, which takes the next `round_size` of its remaining keys.
+    fn slice_keys(
         shard_id: ShardId,
-        shard: &mut ShardState,
+        shard: &ShardState,
         start_routing_bucket: u32,
         end_routing_bucket: u32,
         pass: &mut SlicedPass,
-        keys_per_slice: usize,
-        stats: &mut CompactionRewriteStats,
-    ) -> Result<(), Status> {
-        let keys: HashSet<crate::engine::state::ModelKey> = if pass.by_bucket {
+        round_size: usize,
+    ) -> Result<HashSet<crate::engine::state::ModelKey>, Status> {
+        if pass.by_bucket {
             Self::next_bucket_keys(
-                shard_id, shard, start_routing_bucket, end_routing_bucket, pass, keys_per_slice,
-            )?
+                shard_id, shard, start_routing_bucket, end_routing_bucket, pass, round_size,
+            )
         } else {
-            let take = pass.remaining_keys.len().min(keys_per_slice.max(1));
-            pass.remaining_keys
+            let take = pass.remaining_keys.len().min(round_size.max(1));
+            Ok(pass.remaining_keys
                 .split_off(pass.remaining_keys.len() - take)
                 .into_iter()
-                .collect()
-        };
-        if keys.is_empty() {
-            return Ok(());
+                .collect())
         }
-        self.relocate_keyed_blocks(
-            shard_id,
-            shard,
-            start_routing_bucket,
-            end_routing_bucket,
-            Some(&keys),
-            stats,
-        )?;
-        self.relocate_unkeyed_blocks(
-            shard_id, shard, start_routing_bucket, end_routing_bucket, Some(&keys), stats,
-        )?;
-        Self::unreadable_blocks_failure(stats)
     }
 
     fn owner_mismatch_failure(mismatches: usize) -> Status {
@@ -516,25 +1115,21 @@ impl TemporalEngine {
         )
     }
 
-    /// Examine at most the requested number of owners, retaining a bucket's unvisited owners
-    /// for later slices. Validate each bucket before moving any of its blocks.
+    /// The owners holding a block on a drain slab in the next `buckets_per_round` routing buckets
+    /// after the pass's cursor. A bucket is taken whole, never split across rounds, and each is
+    /// validated before any of its blocks moves. The scan reads the index only; no block is read.
     fn next_bucket_keys(
         shard_id: ShardId,
         shard: &ShardState,
         start_routing_bucket: u32,
         end_routing_bucket: u32,
         pass: &mut SlicedPass,
-        keys_per_slice: usize,
+        buckets_per_round: usize,
     ) -> Result<HashSet<crate::engine::state::ModelKey>, Status> {
-        let budget = keys_per_slice.max(1);
-        let mut examined = 0usize;
+        let budget = buckets_per_round.max(1);
+        let mut scanned = 0usize;
         let mut keys = HashSet::new();
-        while examined < budget {
-            if let Some((key, on_drain)) = pass.pending_bucket_owners.pop() {
-                examined += 1;
-                if on_drain { keys.insert(key); }
-                continue;
-            }
+        while scanned < budget {
             let Some((routing_bucket, bucket)) = shard
                 .bucket_index
                 .bucket_map
@@ -545,6 +1140,7 @@ impl TemporalEngine {
                 break;
             };
             pass.bucket_cursor = Some(*routing_bucket);
+            scanned += 1;
             let mut entries = Vec::new();
             storage_bucket_internals::visit_owned_bucket_live_block_entries(
                 shard, routing_bucket, bucket,
@@ -556,14 +1152,11 @@ impl TemporalEngine {
             if !ownership.mismatches.is_empty() {
                 return Err(Self::owner_mismatch_failure(ownership.mismatches.len()));
             }
-            let mut owners = std::collections::BTreeMap::new();
             for entry in entries {
-                let on_drain = pass.drain_block_slab_ids.contains(&entry.address.block_slab_id());
-                owners.entry(entry.object_key)
-                    .and_modify(|held| *held |= on_drain).or_insert(on_drain);
+                if pass.drain_block_slab_ids.contains(&entry.address.block_slab_id()) {
+                    keys.insert(entry.object_key);
+                }
             }
-            if owners.is_empty() { examined += 1; }
-            pass.pending_bucket_owners = owners.into_iter().rev().collect();
         }
         Ok(keys)
     }
@@ -746,6 +1339,217 @@ impl TemporalEngine {
     }
 }
 
+#[cfg(test)]
+mod off_guard_finish_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    fn put(engine: &TemporalEngine, shard_id: ShardId, key: &str, value: &[u8]) {
+        let result = engine.execute_durable(ExecuteRequest {
+            shard_id,
+            command: Command::StringSet { key: key.into(), value: value.to_vec() },
+        });
+        assert!(result.status.ok, "{:?}", result.status);
+    }
+
+    fn check(engine: &TemporalEngine, updated: bool) {
+        engine.cache().invalidate_shard(1).unwrap();
+        for index in 0..8 {
+            let expected = if updated && index == 0 { b"later".to_vec() }
+                else { format!("value-{index}").into_bytes() };
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: format!("key-{index}") },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(expected) });
+        }
+    }
+
+    fn fixture(root: &std::path::Path, retire: bool) -> (TemporalEngine, BTreeSet<u64>) {
+        let engine = TemporalEngine::with_local_dirs(
+            1 << 20, root.join("cache"), root.join("blocks"), root.join("indexes"),
+        );
+        engine.load_shard(1);
+        engine.load_shard(2);
+        for index in 0..8 {
+            put(&engine, 1, &format!("key-{index}"), format!("value-{index}").as_bytes());
+        }
+        assert!(engine.registration_count_for_test(1) > 0);
+        if retire {
+            engine.dump_and_reclaim_index_logs_with_min_reclaimable(1, 0).unwrap();
+            assert_eq!(engine.registration_count_for_test(1), 0);
+        }
+        let drain = (0..8).map(|index| {
+            let address = engine.string_block_address(1, &format!("key-{index}")).unwrap();
+            assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
+            address.block_slab_id()
+        }).collect();
+        (engine, drain)
+    }
+
+    fn reopen(root: &std::path::Path, engine: TemporalEngine, updated: bool) -> TemporalEngine {
+        check(&engine, updated);
+        drop(engine);
+        let recovered = TemporalEngine::with_local_dirs(
+            1 << 20, root.join("restart-cache"), root.join("blocks"), root.join("indexes"),
+        );
+        recovered.load_shard(1);
+        check(&recovered, updated);
+        recovered
+    }
+
+    fn parked_finish(supersede: bool) {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl ReleaseOnDrop {
+            fn release(&mut self) {
+                if let Some(sender) = self.0.take() { let _ = sender.send(()); }
+            }
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) { self.release(); }
+        }
+        let _placement = crate::engine::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), true);
+        let old = engine.string_block_address(1, "key-0").unwrap();
+        let parked = Arc::new(AtomicBool::new(false));
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut release = ReleaseOnDrop(Some(release_tx));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let compact_engine = engine.clone();
+        let hook_parked = Arc::clone(&parked);
+        let compact = std::thread::spawn(move || {
+            let _placement = crate::engine::value_once_in_test(false);
+            OFF_GUARD_CAPTURED.with(|cell| *cell.borrow_mut() = Some(Box::new(move |_, pass| {
+                assert!(pass.rewritten_block_refs > 0);
+                hook_parked.store(true, Ordering::Release);
+                arrived_tx.send(()).unwrap();
+                let result = release_rx.recv_timeout(Duration::from_secs(10));
+                hook_parked.store(false, Ordering::Release);
+                result.expect("finish was not explicitly released");
+            })));
+            compact_engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
+            PASS_SUMMARY.with(|cell| cell.borrow().clone().unwrap())
+        });
+        arrived_rx.recv_timeout(Duration::from_secs(12)).unwrap();
+        let foreground = engine.clone();
+        let expected_old = old.clone();
+        let writer = std::thread::spawn(move || {
+            let _placement = crate::engine::value_once_in_test(false);
+            assert_ne!(foreground.string_block_address(1, "key-0").unwrap(), expected_old);
+            foreground.shards.with_state_mut(1, |state| assert!(state.is_some()));
+            put(&foreground, 2, "peer", b"peer-value");
+            if supersede {
+                put(&foreground, 1, "key-0", b"later");
+                foreground.flush_shard_index(1);
+            }
+            done_tx.send(std::fs::read(foreground.index_path(1)).unwrap()).unwrap();
+        });
+        let completed = done_rx.recv_timeout(Duration::from_secs(3));
+        let completed_while_parked = completed.is_ok() && parked.load(Ordering::Acquire);
+        release.release();
+        writer.join().unwrap();
+        let summary = compact.join().unwrap();
+        assert!(completed_while_parked, "owner/peer progress required before finish release");
+        assert!(summary.contains(if supersede { "image_published=false" } else { "image_published=true" }));
+        let pins = engine.unpublished_compaction_slabs.read().unwrap();
+        assert_eq!(pins.get(&1).is_some_and(|slabs| slabs.contains(&old.block_slab_id())), supersede);
+        drop(pins);
+        if supersede {
+            assert_eq!(std::fs::read(engine.index_path(1)).unwrap(), completed.unwrap());
+        }
+        reopen(root.path(), engine, supersede);
+    }
+
+    #[test]
+    fn productive_finish_publishes_physical_capture_off_guard() { parked_finish(false); }
+
+    #[test]
+    fn newer_checkpoint_wins_while_finish_is_parked() { parked_finish(true); }
+
+    #[test]
+    fn failed_detached_barrier_keeps_sources_and_previous_base() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), true);
+        let before = std::fs::read(engine.index_path(1)).unwrap();
+        let expected = drain.clone();
+        OFF_GUARD_CAPTURED.with(|cell| *cell.borrow_mut() = Some(Box::new(|_, pass| {
+            assert!(pass.rewritten_block_refs > 0);
+            super::super::FAIL_NEXT_BARRIER.with(|cell| cell.set(true));
+        })));
+        let error = engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap_err();
+        assert!(error.message.contains("injected barrier failure"), "{error:?}");
+        assert_eq!(std::fs::read(engine.index_path(1)).unwrap(), before);
+        assert!(expected.is_subset(engine.unpublished_compaction_slabs.read().unwrap().get(&1).unwrap()));
+        reopen(root.path(), engine, false);
+    }
+
+    #[test]
+    fn wal_registration_finish_keeps_guarded_fallback() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), false);
+        OFF_GUARD_CAPTURED.with(|cell| *cell.borrow_mut() = Some(Box::new(|_, _| {
+            panic!("registration-bearing finish must not take detached route");
+        })));
+        engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
+        assert!(OFF_GUARD_CAPTURED.with(|cell| cell.borrow_mut().take().is_some()));
+        assert!(PASS_SUMMARY.with(|cell| cell.borrow().as_ref().unwrap().contains("image_published=true")));
+        reopen(root.path(), engine, false);
+    }
+
+    #[test]
+    fn history_anchor_stays_inside_the_same_publication_gate() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), true);
+        let visited = Arc::new(AtomicBool::new(false));
+        let hook_visited = Arc::clone(&visited);
+        OFF_GUARD_BEFORE_ANCHOR.with(|cell| *cell.borrow_mut() = Some(Box::new(move |engine| {
+            assert!(!super::super::super::shard_write_guard::held());
+            assert!(engine.checkpoint_publications.active_publication_is_locked_for_test(1));
+            hook_visited.store(true, Ordering::Release);
+        })));
+        engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
+        assert!(visited.load(Ordering::Acquire));
+        reopen(root.path(), engine, false);
+    }
+
+    #[test]
+    fn detached_finish_preserves_the_changed_deadline_and_refreshes_its_rollup() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), true);
+        let changed = engine.execute_durable(ExecuteRequest {
+            shard_id: 1, command: Command::CommonExpire { key: "key-0".into(), ttl_ms: 3_600_000 },
+        });
+        assert!(changed.status.ok, "{:?}", changed.status);
+        assert_eq!(engine.registration_count_for_test(1), 0);
+        let deadline = engine.shards.with_state(1, |state| {
+            *state.unwrap().expires_at_ms().get("key-0").unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let before = now_ms();
+        engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
+        let after = now_ms();
+        assert!(PASS_SUMMARY.with(|cell| cell.borrow().as_ref().unwrap().contains("image_published=true")));
+        let bytes = std::fs::read(engine.index_path(1)).unwrap();
+        let snapshot = decode_index_bytes(&bytes).unwrap();
+        assert_eq!(snapshot.expires_at_ms().get("key-0"), Some(&deadline));
+        let bucket = block_routing_bucket("key-0", 0, u32::MAX);
+        let ttl = snapshot.bucket_index.bucket_map.get(&bucket).unwrap().ttl_ms.ms().unwrap();
+        assert!((deadline.saturating_sub(after)..=deadline.saturating_sub(before)).contains(&ttl));
+        drop(snapshot);
+        let recovered = reopen(root.path(), engine, false);
+        recovered.shards.with_state(1, |state| {
+            assert_eq!(state.unwrap().expires_at_ms().get("key-0"), Some(&deadline));
+        });
+    }
+}
+
 impl SlicedPass {
     /// Fold one slice's outcome into the pass, and record the placement each container block the
     /// slice retired had in the log when it did, so the finish can tell a registration a writer has
@@ -800,7 +1604,7 @@ mod relocation_barrier_tests {
             drain_block_slab_ids: BTreeSet::from([old.block_slab_id()]),
             pre_round_slabs: BTreeSet::from([old.block_slab_id()]),
             remaining_keys: Vec::new(), by_bucket: false, bucket_cursor: None,
-            pending_bucket_owners: Vec::new(), buckets_exhausted: true,
+            buckets_exhausted: true,
             retired_container_wal_blocks: Vec::new(), wal_placements_seen: HashMap::new(),
             relocated_wal_blocks: Vec::new(), rewritten_block_refs: 1, slices: 1,
             pending_relocations: vec![relocation_pair(0, 0, u32::MAX, &moved)],

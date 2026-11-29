@@ -315,6 +315,86 @@ jobs:
           name: expiry-round-budget-checks
           path: /tmp/expiry-round-budget-checks/
 
+      - name: Off-guard compaction publication controls
+        timeout-minutes: 30
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/off-guard-compaction-checks
+          passed_tests=0
+          for t in \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::productive_finish_publishes_physical_capture_off_guard \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::newer_checkpoint_wins_while_finish_is_parked \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::failed_detached_barrier_keeps_sources_and_previous_base \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::wal_registration_finish_keeps_guarded_fallback \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::history_anchor_stays_inside_the_same_publication_gate \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::detached_finish_preserves_the_changed_deadline_and_refreshes_its_rollup \
+            engine::recovery_sweep_compact::compaction_slices::relocation_barrier_tests::delta_flush_validates_destination_owner_before_publishing
+          do
+            log="/tmp/off-guard-compaction-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 7 ]
+
+      - name: Retain off-guard compaction publication controls evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: off-guard-compaction-checks
+          path: /tmp/off-guard-compaction-checks/
+
+      - name: Relocation reclamation admission controls
+        timeout-minutes: 30
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/relocation-reclaim-checks
+          passed_tests=0
+          for t in \
+            engine::persistence::catalog_checkpoint_retirement_tests::a_relocation_record_is_unlinked_by_the_next_dump_and_does_not_stop_reclaim \
+            engine::persistence::catalog_checkpoint_retirement_tests::the_index_log_stays_bounded_while_relocation_records_keep_arriving \
+            engine::persistence::catalog_checkpoint_retirement_tests::a_zero_prefix_budget_does_not_escalate_to_the_reflected_sweep \
+            index_log::tests::relocation_admission_keeps_budget_foreign_store_and_opaque_refusals_distinct \
+            index_log::tests::catalog_prefix_gc_requires_successful_catalog_barrier_and_keeps_anchorless_updates \
+            index_log::tests::relocation_capture_rejects_other_store_and_replaced_piece \
+            index_log::tests::catalog_prefix_gc_scans_two_hundred_physical_frames_and_resumes_after_roll \
+            index_log::tests::relocation_capture_preserves_unknown_content_and_later_wal \
+            index_log::tests::relocation_admission_validates_the_sequence_and_endpoint_before_requesting_a_sweep
+          do
+            log="/tmp/relocation-reclaim-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 9 ]
+
+      - name: Retain relocation reclamation admission controls evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relocation-reclaim-checks
+          path: /tmp/relocation-reclaim-checks/
+
       - name: Sparse journal and serving buffer checks
         timeout-minutes: 60
         env:
@@ -628,6 +708,34 @@ jobs:
             passed_tests=$((passed_tests + 1))
           done
           [ "$passed_tests" = 2 ]
+
+      - name: cargo test (manifest slab ids read without a copy, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/image-lifecycle
+          t="engine::bucket_dump_manifest_methods::manifest_slab_ids_copy_no_manifest_tests::the_slab_ids_of_retained_manifests_are_read_without_copying_a_manifest"
+          log="/tmp/image-lifecycle/manifest_slab_ids_copy.log"
+          cargo test --locked --release -p temporalstore-rust --lib "$t"             -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+
+      - name: cargo test (removed slab collected without a cache scan, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/image-lifecycle
+          t="data_node::tests::an_idle_collection_round_does_not_walk_the_shard::a_removed_slab_is_collected_without_scanning_the_cache_for_its_entries"
+          log="/tmp/image-lifecycle/removed_slab_no_cache_scan.log"
+          cargo test --locked --release -p temporalstore-rust --lib "$t" -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
 
       - name: Retain image lifecycle execution evidence
         if: always()
@@ -2958,6 +3066,64 @@ jobs:
               exit 1
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-wal-sink.log               || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: cargo test (maintenance mirror read without a lock, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The engine's maintenance mirror is installed once and read without a lock from inside the
+          # shard-table write guard; a second install is refused. Pinned by exact name.
+          for t in             engine::tests::the_maintenance_mirror_is_read_without_a_lock::the_maintenance_mirror_is_read_without_a_lock             engine::tests::the_maintenance_mirror_is_read_without_a_lock::a_second_install_of_the_maintenance_mirror_is_refused
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-mirror.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-mirror.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-mirror.log               || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: cargo test (shard leadership source read without a lock, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The shard leadership source is installed once and every maintenance round reads it without
+          # a lock; a second install is refused. Pinned by exact name.
+          for t in \
+            data_node::tests::the_shard_leadership_source_is_read_without_a_lock::the_shard_leadership_source_is_read_without_a_lock \
+            data_node::tests::the_shard_leadership_source_is_read_without_a_lock::a_second_install_of_the_shard_leadership_source_is_refused
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-leadership.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-leadership.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-leadership.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: cargo test (shard lifecycle checked on write without a lock, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A write outside a shard transition reads a count instead of the node-wide lifecycle lock,
+          # the count follows every transition and restore, a load in progress refuses writes, and a
+          # checked write past the count read finishes before a reload begins. Pinned by exact name.
+          for t in \
+            data_node::tests::a_write_checks_the_shard_lifecycle_without_a_lock::a_write_outside_a_shard_transition_does_not_wait_for_the_lifecycle_lock \
+            data_node::tests::a_write_checks_the_shard_lifecycle_without_a_lock::the_blocking_count_follows_every_lifecycle_transition             data_node::tests::a_write_checks_the_shard_lifecycle_without_a_lock::a_write_during_a_load_in_progress_is_refused             data_node::tests::a_write_checks_the_shard_lifecycle_without_a_lock::a_checked_write_past_the_count_read_finishes_before_a_reload_begins
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-lifecycle.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-lifecycle.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-lifecycle.log \
+              || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (compaction hold and drain guards, hard gate)
         timeout-minutes: 20

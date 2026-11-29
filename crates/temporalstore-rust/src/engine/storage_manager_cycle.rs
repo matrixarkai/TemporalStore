@@ -703,7 +703,24 @@ impl TemporalEngine {
             // Retain slabs live in ANY shard sharing this engine's page_store, not just the
             // shard being cycled (see the module header): otherwise a slab whose blocks belong to
             // another shard is absent from this shard's live set and gets deleted.
-            let reclaim_live_refs = self.live_block_slab_ids_all_shards();
+            // The tally names the slabs below the floor it calls dead; only those are looked for,
+            // in bucket slices. The whole walk is the fallback when the tally cannot be confirmed.
+            let reclaim_live_refs = self
+                .live_block_slab_ids_confirming_within(
+                    ConfirmPurpose::Collect,
+                    SLAB_CONFIRM_BUCKETS_PER_ROUND,
+                    |tally| {
+                    reclaimable_block_slab_ids
+                        .iter()
+                        .copied()
+                        .filter(|block_slab_id| {
+                            *block_slab_id < retain_from_block_slab_id && !tally.contains(block_slab_id)
+                        })
+                        .collect()
+                    },
+                )
+                .map(|confirmed| confirmed.live)
+                .unwrap_or_else(|| self.live_block_slab_ids_all_shards());
             match self.block_store.gc_slabs_before_with_live_refs_policy_limited(
                 retain_from_block_slab_id,
                 reclaim_live_refs,
@@ -731,26 +748,30 @@ impl TemporalEngine {
                 Some(reclaimable_block_slab_ids.clone()),
             ) {
                 Ok(report) => {
+                    // The removed slabs' cache entries are not looked for: no index entry
+                    // addresses those slabs any more, so the entries are unreachable and age out
+                    // by eviction (see `run_gc_inner`). Finding them was a scan of the whole cache
+                    // per slab. A WAL-resident sentinel id (no file, so its cache entry may be the
+                    // only home of an acked write) still goes through the eviction spill.
                     for block_slab_id in report
                         .removed_block_slab_ids
                         .iter()
                         .chain(report.delayed_destroy_block_slab_ids.iter())
+                        .filter(|id| crate::wal_record::is_wal_resident(**id))
                     {
+                        debug_assert!(!crate::wal_record::is_wal_resident(*block_slab_id), "collection removed WAL-resident slab {block_slab_id}");
                         let _ = self
                             .cache
                             .invalidate_page_segment(request.shard_id, *block_slab_id);
                     }
-                    // AND THE RECORDED STALE RANGES FOR THOSE SLABS GO WITH THEM. The prune that
+                    //
+                    // THE RECORDED STALE RANGES FOR THOSE SLABS GO, THOUGH. The prune that
                     // bounds the record by the collector's own progress rather than only by its
                     // cap: a slab that has been removed, or quarantined for destruction, is no
                     // longer carrying bytes PENDING a discard -- it is carrying bytes the collector
                     // has taken, which `reclaimable_physical_bytes` already reports. Leaving the
                     // ranges here would count the same garbage in two fields of one report and
                     // would keep `compaction_recommended` true over slabs that no longer exist.
-                    //
-                    // The same iteration as the cache invalidation above, and for the same reason
-                    // it is written beside it: both are "this slab is gone, forget what you knew
-                    // about it", and splitting them invites one to be updated without the other.
                     let _ = self.discard_recorded_stale_ranges(
                         report
                             .removed_block_slab_ids

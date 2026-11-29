@@ -7644,6 +7644,87 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn relocation_admission_keeps_budget_foreign_store_and_opaque_refusals_distinct() {
+        for canonical in [true, false] {
+            let _rolling = roll_at(0);
+            let dir = tempfile::tempdir().unwrap();
+            let log = LocalIndexLogStore::new(dir.path());
+            let item = block_item(1, "relocated", false);
+            let original = if canonical {
+                log.append_relocation(7, vec![item.clone()], vec![item], vec![String::new()]).unwrap()
+            } else {
+                // A relocation-shaped record with metadata is not a pure move.
+                log.append_delta_inner(7, vec![item.clone()], vec![], None,
+                    Some(restore_catalog(10)), true.into(), true,
+                    Relocation { from: vec![item], elements: vec![String::new()] }, None, None).unwrap()
+            };
+            assert!(original > 0);
+            set_index_log_segment_bytes_for_test(Some(1));
+            let (_, proof) = log.append_catalog_for_gc(7, restore_catalog(10), original).unwrap();
+            let proof = proof.unwrap();
+            let source = index_log_segment_paths(dir.path(), 7)[0].clone();
+            let bytes = fs::read(&source).unwrap();
+            assert!(matches!(log.prepare_catalog_prefix_gc(&proof, 0).unwrap(),
+                PreparedCatalogPrefix::Blocked));
+            let other_dir = tempfile::tempdir().unwrap();
+            let other = LocalIndexLogStore::new(other_dir.path());
+            assert!(matches!(other.prepare_catalog_prefix_gc(&proof, 200).unwrap(),
+                PreparedCatalogPrefix::Blocked));
+            let prepared = log.prepare_catalog_prefix_gc(&proof, 200).unwrap();
+            assert!(if canonical {
+                matches!(prepared, PreparedCatalogPrefix::NeedsRelocationProof)
+            } else { matches!(prepared, PreparedCatalogPrefix::Blocked) });
+            assert_eq!(fs::read(source).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocation_admission_validates_the_sequence_and_endpoint_before_requesting_a_sweep() {
+        for fault in 0..4 {
+            let _rolling = roll_at(0);
+            let dir = tempfile::tempdir().unwrap();
+            let log = LocalIndexLogStore::new(dir.path());
+            if fault == 2 {
+                log.append_delta(7, vec![block_item(1, "prior", false)], vec![], Some(1), None, false, true).unwrap();
+            }
+            let item = block_item(1, "moved", false);
+            let moved = log.append_relocation(7, vec![item.clone()], vec![item], vec![String::new()]).unwrap();
+            if fault == 3 {
+                log.append_delta(7, vec![block_item(1, "tail", false)], vec![], Some(1), None, false, true).unwrap();
+            }
+            let cut = log.stats_without_rescan(7).last_sequence;
+            set_index_log_segment_bytes_for_test(Some(1));
+            let (_, proof) = log.append_catalog_for_gc(7, restore_catalog(10), cut).unwrap();
+            let mut records: Vec<_> = log.read_delta_records(7, 0).unwrap().into_iter()
+                .filter(|record| record.sequence <= cut).collect();
+            let position = records.iter().position(|record| record.sequence == moved).unwrap();
+            match fault {
+                0 => records[position].sequence += 1,
+                1 => records[position].sequence = 0,
+                2 => records[position].sequence = records[position - 1].sequence,
+                3 => records.retain(|record| record.sequence == moved),
+                _ => unreachable!(),
+            }
+            assert!(is_relocation_record(&records[position.min(records.len() - 1)]));
+            let bytes: Vec<u8> = records.iter().flat_map(|record| {
+                crate::log_framing::encode_record(&encode_index_payload(record, INDEX_LOG_SHAPE_DELTA).unwrap())
+            }).collect();
+            let source = index_log_segment_paths(dir.path(), 7)[0].clone();
+            fs::write(&source, &bytes).unwrap();
+            // Re-census the actual changed extent, leaving its original sequence span intact.
+            log.stream(7).lock().unwrap().sealed_catalog_inventory_verified = false;
+            let error = log.prepare_catalog_prefix_gc(&proof.unwrap(), 200).err()
+                .expect("malformed relocation must not request a fallback sweep");
+            assert!(matches!(error, IndexLogError::Corruption(ref message) if message ==
+                if fault == 3 { "sealed Index extent has no verified endpoint" }
+                else { "sealed Index extent disagrees with its records" }), "{error:?}");
+            assert_eq!(fs::read(source).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn catalog_prefix_gc_requires_successful_catalog_barrier_and_keeps_anchorless_updates() {
         let _rolling = roll_at(0);
         let dir = tempfile::tempdir().unwrap();

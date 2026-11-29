@@ -152,9 +152,16 @@ pub(crate) mod routing_range_reads {
 // which previously kept a drifted subset that mis-classified context/control-state writes
 // as reads -> lifecycle-write-barrier bypass + missing dump scheduling).
 pub(crate) use command_validation::{command_object_keys, is_write_command};
-pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_SLICE_KEYS};
+pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS};
 #[cfg(test)]
 pub(crate) use recovery_sweep_compact::set_slice_boundary_for_test;
+pub use recovery_sweep_compact::{
+    slab_confirm_disagreements, slab_confirm_passes, slab_confirm_pending_rounds, whole_live_slab_walks,
+    SlabDeathConfirmation,
+};
+pub(crate) use recovery_sweep_compact::{ConfirmPurpose, ConfirmStep, SLAB_CONFIRM_BUCKETS_PER_ROUND};
+#[cfg(test)]
+pub(crate) use recovery_sweep_compact::set_confirm_round_budget_for_test;
 #[cfg(test)]
 pub(crate) use storage_bucket_internals::uncovered_maintenance;
 mod storage_bucket_internals;
@@ -343,6 +350,10 @@ pub struct TemporalEngine {
     /// The sliced compaction pass each shard has in flight, if any. One slot per shard so a slice
     /// holds only its own shard's lock; see `compaction_slices.rs`.
     compaction_passes: Arc<std::sync::Mutex<HashMap<ShardId, recovery_sweep_compact::PassSlot>>>,
+    /// The resumable dead-slab confirmation pass each purpose has in flight, if any.
+    slab_confirm_passes: Arc<
+        std::sync::Mutex<HashMap<recovery_sweep_compact::ConfirmPurpose, recovery_sweep_compact::SlabConfirmPass>>,
+    >,
     /// Metrics-only directory of incarnation-bound summary caches. Each entry
     /// coalesces its own refresh; no listing runs under this directory mutex.
     /// Lifecycle retirement detaches the matching entry without waiting for refresh.
@@ -476,7 +487,11 @@ pub struct TemporalEngine {
     /// reached the local log and no other, so a successor replaying the shared log never saw
     /// them and the key came back -- the same failure the tombstone was introduced to fix, one
     /// level up from where it was fixed.
-    maintenance_mirror: Arc<RwLock<Option<Arc<dyn crate::data_node::SharedWalSink>>>>,
+    ///
+    /// Installed once, at startup, and read without a lock: the expiry sweep and the delete-drop
+    /// eviction read it from inside the shard-table WRITE guard, where a second lock is a second
+    /// thing to wait on while holding the one lock that excludes everyone.
+    maintenance_mirror: Arc<std::sync::OnceLock<Arc<dyn crate::data_node::SharedWalSink>>>,
 }
 
 
@@ -635,11 +650,14 @@ impl TemporalEngine {
     /// to the same place request-path writes go.
     ///
     /// Opt-in. With nothing attached the engine behaves exactly as it did.
+    ///
+    /// Installed ONCE. A second install panics rather than replacing a live mirror: a swap would
+    /// send part of the maintenance deletions to one place and the rest to another.
     pub fn set_maintenance_wal_mirror(&self, sink: Arc<dyn crate::data_node::SharedWalSink>) {
-        *self
-            .maintenance_mirror
-            .write()
-            .expect("maintenance mirror lock poisoned") = Some(sink);
+        assert!(
+            self.maintenance_mirror.set(sink).is_ok(),
+            "the maintenance WAL mirror is installed once; a second install is refused"
+        );
     }
 
     /// Hand a maintenance-generated command to the mirror, if one is attached.
@@ -654,23 +672,18 @@ impl TemporalEngine {
 
     /// Look the mirror sink up ONCE, for a caller that is about to mirror a run of commands.
     ///
-    /// The per-key form above takes the mirror lock and bumps an `Arc` refcount for every
+    /// The per-key form above looks the mirror up and bumps an `Arc` refcount for every
     /// command, and the two callers that mirror a run of them -- the expiry sweep and the
     /// delete-drop eviction -- do it from inside the shard-table WRITE guard, so a round
     /// removing N keys took N+1 locks while holding the one lock that excludes everyone.
     ///
-    /// Hoisting is not merely cheaper, it is more correct for a run: a sink swapped by
-    /// `set_maintenance_wal_mirror` halfway through a loop would send some of one round's
-    /// tombstones to the old sink and the rest to the new one, and neither would have the whole
-    /// deletion. One lookup gives the whole run one destination.
+    /// The mirror is installed once and never swapped, so one lookup gives the whole run one
+    /// destination.
     pub(crate) fn maintenance_mirror_sink(
         &self,
     ) -> Option<Arc<dyn crate::data_node::SharedWalSink>> {
         shard_write_guard::note_mirror_sink_lookup();
-        self.maintenance_mirror
-            .read()
-            .expect("maintenance mirror lock poisoned")
-            .clone()
+        self.maintenance_mirror.get().cloned()
     }
 
     /// Set a shard's read and write rate limits, on a running engine.
@@ -3300,24 +3313,50 @@ impl TemporalEngine {
         snapshot.finish()
     }
 
-    /// What the reclaim plan asks of the shard, taken under ONE read of it: the dirty buckets and
-    /// their claims, the summaries and digests of those buckets only, and how many bucket nodes
-    /// the shard has. The copy under the guard is O(dirty buckets); the rest of the shard is not
-    /// listed.
+    /// What the reclaim plan asks of the shard: the dirty buckets and their claims, the summaries
+    /// and digests of those buckets only, and how many bucket nodes the shard has.
+    ///
+    /// NO READ OF THE SHARD LISTS MORE THAN [`PLAN_LISTING_ENTRIES_PER_HOLD`] BLOCKS (one bucket
+    /// is always listed whole, so a single larger bucket is the only exception). A read hold blocks
+    /// every writer on the shard, and while a store is being written nearly every bucket is dirty,
+    /// so one hold that listed every dirty bucket's blocks was a walk of the whole store with the
+    /// writers waiting on it. The claims are copied under a first hold, the listing is taken in
+    /// bounded holds with the guard released between them, and a last hold checks that no listed
+    /// bucket's claim or dirty generation moved meanwhile.
+    ///
+    /// WHY A LISTING TAKEN IN PIECES IS SAFE. Each bucket is listed whole inside one hold, so each
+    /// bucket's facts are a consistent view of that bucket. The views are of different moments,
+    /// and the only writes that can separate them land after the plan read the log tails, so they
+    /// carry sequences above every floor the plan can set and are never reclaimed. What can move
+    /// a floor is a dump clearing a bucket between the holds; the last hold sees that as a moved
+    /// claim, the bucket is listed again, and a bucket still moving after that is returned in
+    /// `moved`, which the plan treats as a bucket with no durable dump and so refuses the round.
     pub(crate) fn dirty_bucket_plan_inputs(&self, shard_id: ShardId) -> DirtyBucketPlanInputs {
-        let Some((claims, listing, start, end, bucket_node_count)) = self.shards.with_state(shard_id, |shard| {
+        let Some((claims, generations, start, end, bucket_node_count)) = self.shards.with_state(shard_id, |shard| {
             let shard = shard?;
             let info = self.infos.read().expect("info lock poisoned").get(&shard_id).cloned();
             let start = info.as_ref().map(|info| info.start_routing_bucket).unwrap_or_default();
             let end = info.as_ref().map(|info| info.end_routing_bucket).unwrap_or(u32::MAX);
             let claims = storage_reporting::dirty_bucket_claims(shard);
-            let dirty: BTreeSet<u32> = claims.keys().copied().collect();
-            let listing = storage_reporting::capture_live_listing_for(shard, &dirty);
+            let generations = storage_reporting::dirty_generations_of_nodes(shard, claims.keys().copied());
             let bucket_node_count = shard.bucket_index.bucket_map.len();
-            Some((claims, listing, start, end, bucket_node_count))
+            Some((claims, generations, start, end, bucket_node_count))
         }) else {
             return DirtyBucketPlanInputs::default();
         };
+        let dirty: Vec<u32> = claims.keys().copied().collect();
+        let mut listing = self.capture_dirty_listing_in_bounded_holds(shard_id, &dirty);
+        // THE RE-CHECK, and one retry for the buckets it names. The last check also returns the
+        // claims of buckets that became dirty after the first hold: their claims are the floor
+        // for appends that landed while the listing was taken, and the plan clamps below them.
+        let (mut moved, mut late_claims) = self.dirty_buckets_that_moved(shard_id, &claims, &generations);
+        if !moved.is_empty() {
+            listing.drop_buckets(&moved);
+            let again = self.capture_dirty_listing_in_bounded_holds(shard_id, &moved);
+            listing.extend(again);
+            (moved, late_claims) = self.dirty_buckets_that_moved(shard_id, &claims, &generations);
+            listing.drop_buckets(&moved);
+        }
         let (summaries, digests) = storage_reporting::build_summaries_and_digests(shard_id, listing, start, end, true);
         let summaries =
             if let Some(manifest) = latest_bucket_dump_manifest_shared_at(&self.index_dir, shard_id) {
@@ -3325,7 +3364,82 @@ impl TemporalEngine {
             } else {
                 summaries
             };
-        DirtyBucketPlanInputs { claims, summaries, digests, bucket_node_count }
+        DirtyBucketPlanInputs { claims, summaries, digests, bucket_node_count, moved, late_claims }
+    }
+
+    /// The live listing of `buckets`, taken in reads of the shard that each list at most
+    /// [`PLAN_LISTING_ENTRIES_PER_HOLD`] blocks (and always at least one whole bucket).
+    fn capture_dirty_listing_in_bounded_holds(
+        &self,
+        shard_id: ShardId,
+        buckets: &[u32],
+    ) -> storage_reporting::LiveListing {
+        let mut listing = storage_reporting::LiveListing::empty();
+        let cap = plan_listing_entries_per_hold();
+        let mut next = 0usize;
+        while next < buckets.len() {
+            let taken = self.shards.with_state(shard_id, |shard| {
+                let shard = shard?;
+                let held = std::time::Instant::now();
+                let mut chunk = BTreeSet::new();
+                let mut entries = 0usize;
+                let mut cursor = next;
+                while cursor < buckets.len() {
+                    let blocks = shard
+                        .bucket_index
+                        .bucket_map
+                        .get(&buckets[cursor])
+                        .map_or(0, |node| node.block_index.len());
+                    if !chunk.is_empty() && entries.saturating_add(blocks) > cap {
+                        break;
+                    }
+                    entries = entries.saturating_add(blocks);
+                    chunk.insert(buckets[cursor]);
+                    cursor += 1;
+                }
+                let piece = storage_reporting::capture_live_listing_for(shard, &chunk);
+                PLAN_LISTING_HOLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PLAN_LISTING_MAX_ENTRIES_PER_HOLD.fetch_max(entries as u64, std::sync::atomic::Ordering::Relaxed);
+                PLAN_LISTING_MAX_HOLD_NANOS
+                    .fetch_max(held.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                Some((piece, cursor))
+            });
+            let Some((piece, cursor)) = taken else { break };
+            listing.extend(piece);
+            next = cursor;
+            #[cfg(test)]
+            if next < buckets.len() {
+                run_between_plan_listing_holds();
+            }
+        }
+        listing
+    }
+
+    /// The dirty buckets whose claim or dirty generation is no longer what the first hold copied,
+    /// and the claims of buckets that are dirty now and were not then, read under ONE hold:
+    /// O(dirty buckets), no blocks listed.
+    fn dirty_buckets_that_moved(
+        &self,
+        shard_id: ShardId,
+        claims: &BTreeMap<u32, (u64, u64)>,
+        generations: &BTreeMap<u32, u64>,
+    ) -> (Vec<u32>, BTreeMap<u32, (u64, u64)>) {
+        self.shards.with_state(shard_id, |shard| {
+            let Some(shard) = shard else { return (claims.keys().copied().collect(), BTreeMap::new()) };
+            let mut late = storage_reporting::dirty_bucket_claims(shard);
+            late.retain(|routing_bucket, _| !claims.contains_key(routing_bucket));
+            let moved = claims
+                .iter()
+                .filter(|(routing_bucket, claim)| {
+                    let Some(node) = shard.bucket_index.bucket_map.get(*routing_bucket) else { return true };
+                    !node.dirty()
+                        || (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence) != **claim
+                        || generations.get(*routing_bucket) != Some(&node.dirty_generation)
+                })
+                .map(|(routing_bucket, _)| *routing_bucket)
+                .collect();
+            (moved, late)
+        })
     }
 
     pub fn storage_physical_index_report(&self, shard_id: ShardId) -> StoragePhysicalIndexReport {
@@ -4735,7 +4849,7 @@ pub mod shard_write_guard {
         MIRROR_SINK_LOOKUPS.with(|count| count.set(count.get().saturating_add(1)));
     }
 
-    /// Maintenance-mirror lock acquisitions on this thread since the last reset.
+    /// Maintenance-mirror lookups on this thread since the last reset.
     pub fn maintenance_mirror_sink_lookups() -> u64 {
         MIRROR_SINK_LOOKUPS.with(|count| count.get())
     }
@@ -11518,7 +11632,64 @@ pub(crate) struct DirtyBucketPlanInputs {
     pub(crate) summaries: Vec<BucketStorageSummary>,
     pub(crate) digests: BTreeMap<u32, BucketFingerprintDigest>,
     pub(crate) bucket_node_count: usize,
+    /// Dirty buckets whose claim or generation moved while they were listed, twice. Not listed;
+    /// the plan counts them as buckets without a durable dump, which refuses the round.
+    pub(crate) moved: Vec<u32>,
+    /// Claims of buckets that were clean at the first hold and dirty at the last. Not listed; the
+    /// plan keeps its frontiers below each of them, so an append that landed while the listing
+    /// was taken is never behind the floor.
+    pub(crate) late_claims: BTreeMap<u32, (u64, u64)>,
 }
+
+/// The most blocks one read of the shard lists for the reclaim plan. A read hold blocks every
+/// writer on the shard, so this bounds how long the plan holds them up per hold.
+pub(crate) const PLAN_LISTING_ENTRIES_PER_HOLD: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller bound for a test, so a fixture of a few thousand keys is listed in several reads.
+    pub(crate) static PLAN_LISTING_ENTRIES_PER_HOLD_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    /// Run on this thread between two reads of the listing, with no guard held: a test changes the
+    /// shard here to see what the listing does when the shard moves under it.
+    pub(crate) static BETWEEN_PLAN_LISTING_HOLDS: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn plan_listing_entries_per_hold() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = PLAN_LISTING_ENTRIES_PER_HOLD_FOR_TEST.with(|cap| cap.get()) {
+        return cap;
+    }
+    PLAN_LISTING_ENTRIES_PER_HOLD
+}
+
+#[cfg(test)]
+fn run_between_plan_listing_holds() {
+    // Taken out while it runs, so a hook that builds a plan of its own does not run itself.
+    let hook = BETWEEN_PLAN_LISTING_HOLDS.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook();
+        BETWEEN_PLAN_LISTING_HOLDS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        });
+    }
+}
+
+/// Reads of the shard the reclaim plan's listing took, and the most blocks one of them listed.
+/// Process-wide; a test resets them around one plan.
+pub(crate) static PLAN_LISTING_HOLDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PLAN_LISTING_MAX_ENTRIES_PER_HOLD: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PLAN_LISTING_MAX_HOLD_NANOS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Buckets that became dirty while the reclaim plan listed and carried no claim, each of which
+/// refused that plan's round. A path that re-dirties a bucket without a claim shows up here.
+pub(crate) static PLAN_LATE_UNCLAIMED_REFUSALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 #[test]

@@ -47,3 +47,35 @@ fn a_collection_round_reports_each_of_its_phases() {
         assert!(row.max_us <= row.total_us, "phase {phase}: max exceeds total: {row:?}");
     }
 }
+
+/// A round that reclaims the write-ahead log inside the page stage charges that to
+/// `reclaim_page.wal_reclaim`, so a long log reclaim is not read as page collection.
+/// Control: no row before any round ran. Planted fault: drop the `record_gc_phase` call around
+/// `reclaim_page_log` and the row is absent.
+#[test]
+fn a_log_reclaim_inside_the_page_stage_reports_its_own_row() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+    );
+    for index in 0..200usize {
+        runtime.engine().execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("log-{index:04}"), value: vec![b'v'; 64] },
+        });
+    }
+    assert!(runtime.engine().dump_index_catalog(1), "the fixture needs a dumped catalog for the log reclaim to run");
+    assert!(
+        runtime.stats().storage_manager_stage_timing.get("reclaim_page.wal_reclaim").is_none(),
+        "a log-reclaim row existed before any round ran"
+    );
+    runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    let timing = runtime.stats().storage_manager_stage_timing;
+    let row = timing
+        .get("reclaim_page.wal_reclaim")
+        .unwrap_or_else(|| panic!("no log-reclaim row: {:?}", timing.keys().collect::<Vec<_>>()));
+    assert!(row.rounds_executed >= 1, "{row:?}");
+    assert!(row.max_us <= row.total_us, "{row:?}");
+}

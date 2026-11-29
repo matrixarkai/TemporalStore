@@ -152,7 +152,9 @@ fn manifest_head_to_proto(manifest: &BucketDumpManifest) -> v1::DurableBucketDum
         index_sha256: manifest.index_sha256.clone(),
         index_bytes: Vec::new(),
         checksum: String::new(),
+        // Written after the image and the checksum, by `encoded_wal_frame_tail`.
         wal_frames: Vec::new(),
+        carried_bucket_summaries: Vec::new(),
     }
 }
 
@@ -204,6 +206,11 @@ fn manifest_from_proto(manifest: v1::DurableBucketDumpManifest) -> BucketDumpMan
         wal_frames: manifest.wal_frames.into_iter().map(|frame| super::DumpWalFrameCommitment {
             log_id: frame.log_id, sha256: frame.sha256,
         }).collect(),
+        carried_bucket_summaries: manifest
+            .carried_bucket_summaries
+            .into_iter()
+            .map(summary_from_proto)
+            .collect(),
     }
 }
 
@@ -265,14 +272,21 @@ pub(crate) fn decode_bucket_dump_install_marker(
 /// Streamed in the order prost writes the message: the head (every field below the index image),
 /// then the image's tag and length and the image itself from the borrowed slice. `checksum` is the
 /// highest tag and is empty here, so it contributes nothing.
+/// Every field above the checksum's tag, in tag order: the frame commitments (24), then the carried
+/// summaries (25). Encoded as one message holding only those two, which prost writes in tag order.
 fn encoded_wal_frame_tail(manifest: &BucketDumpManifest) -> Vec<u8> {
-    if manifest.wal_frames.is_empty() {
+    if manifest.wal_frames.is_empty() && manifest.carried_bucket_summaries.is_empty() {
         return Vec::new();
     }
     v1::DurableBucketDumpManifest {
         wal_frames: manifest.wal_frames.iter().map(|frame| v1::DurableBucketDumpWalFrame {
             log_id: frame.log_id, sha256: frame.sha256.clone(),
         }).collect(),
+        carried_bucket_summaries: manifest
+            .carried_bucket_summaries
+            .iter()
+            .map(summary_to_proto)
+            .collect(),
         ..Default::default()
     }.encode_to_vec()
 }

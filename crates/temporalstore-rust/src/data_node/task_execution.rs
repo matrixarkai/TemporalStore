@@ -106,7 +106,7 @@ pub(super) fn run_compaction_background_draining(
     let result = inner.engine.compact_shard_blocks_draining_sliced(
         shard_id,
         drain_block_slab_ids,
-        crate::engine::COMPACTION_SLICE_KEYS,
+        crate::engine::COMPACTION_ROUND_BUCKETS,
     );
     inner.stats.lock().expect("runtime stats lock poisoned").compaction_runs += 1;
     match result {
@@ -176,6 +176,28 @@ fn live_block_slab_ids_for_collection(
             });
             if !anything_collectable {
                 return tally_live.into_iter().collect();
+            }
+            // Something is collectable on the tally's word: confirm just those slabs in bucket
+            // slices instead of walking every map of every shard under one guard.
+            let confirmed = inner.engine.live_block_slab_ids_confirming_within(
+                crate::engine::ConfirmPurpose::Collect,
+                crate::engine::SLAB_CONFIRM_BUCKETS_PER_ROUND,
+                |tally| {
+                on_disk
+                    .iter()
+                    .copied()
+                    .filter(|block_slab_id| {
+                        *block_slab_id < retain_from_block_slab_id
+                            && !active.contains(block_slab_id)
+                            && !tally.contains(block_slab_id)
+                            && !manifest_block_slab_ids.contains(block_slab_id)
+                    })
+                    .collect()
+            });
+            // A pass still in flight keeps every candidate live: nothing is collected on a
+            // confirmation that has not visited every bucket.
+            if let Some(confirmed) = confirmed {
+                return confirmed.live;
             }
         }
     }
@@ -401,10 +423,7 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
             let phase_started = std::time::Instant::now();
             let manifest_block_slab_ids: std::collections::BTreeSet<u64> = inner
                 .engine
-                .list_bucket_dump_manifests(request.shard_id)
-                .iter()
-                .flat_map(|manifest| manifest.block_slab_ids.iter().copied())
-                .collect();
+                .bucket_dump_manifest_block_slab_ids(request.shard_id);
             record_gc_phase(inner, "manifests", phase_started);
             let phase_started = std::time::Instant::now();
             let mut live_block_slab_ids = live_block_slab_ids_for_collection(
@@ -505,15 +524,25 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
             record_gc_phase(inner, "store_gc", phase_started);
             match gc_result {
                 Ok(report) => {
+                    // A REMOVED SLAB'S CACHE ENTRIES ARE LEFT TO AGE OUT. A slab is removed only
+                    // once no index entry addresses it, and a block's cache key is its address
+                    // (slab, offset, length), so nothing can read those entries again; slab ids
+                    // only grow, so no later slab can share their key. Finding them meant scanning
+                    // every key of every cache shard under that shard's write lock, once per
+                    // removed slab: 10.7 s of an 11.0 s collection round at 300k keys, to drop
+                    // entries no reader could reach. Eviction reclaims them like any cold entry.
+                    //
+                    // The one exception is a WAL-resident sentinel id: a block at such an address
+                    // has no slab file, so its cache entry can be the only home of an acked write,
+                    // and dropping it must go through the eviction spill. Collection never names
+                    // one (only files are collected), so this is a guard, not a path.
                     if request.block_gc_invalidate_removed_slabs_only {
-                        // The entries that went stale are the ones whose slab went away, and
-                        // nothing else in the shard did.
-                        //
-                        // `removed_block_slab_ids` alone, NOT chained with the delayed-destroy
-                        // list: a quarantined slab is pushed onto BOTH, so chaining them -- as the
-                        // cycle does -- visits it twice. Harmless for the invalidation itself,
-                        // which is idempotent, but it would double-count the totals reported here.
-                        for block_slab_id in report.removed_block_slab_ids.iter() {
+                        for block_slab_id in report
+                            .removed_block_slab_ids
+                            .iter()
+                            .filter(|id| crate::wal_record::is_wal_resident(**id))
+                        {
+                            debug_assert!(!crate::wal_record::is_wal_resident(*block_slab_id), "collection removed WAL-resident slab {block_slab_id}");
                             match inner
                                 .engine
                                 .cache()
@@ -526,8 +555,7 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
                                         .saturating_add(cache_report.disk_bytes_removed);
                                 }
                                 Err(err) => {
-                                    status =
-                                        Status::error("cache_gc_failed", &err.to_string());
+                                    status = Status::error("cache_gc_failed", &err.to_string());
                                 }
                             }
                         }

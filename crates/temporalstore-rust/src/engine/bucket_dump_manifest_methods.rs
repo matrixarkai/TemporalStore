@@ -23,6 +23,10 @@ mod capture_tests;
 mod prune_failure_tests;
 
 #[cfg(test)]
+#[path = "manifest_slab_ids_copy_no_manifest_tests.rs"]
+mod manifest_slab_ids_copy_no_manifest_tests;
+
+#[cfg(test)]
 #[path = "dump_completion_identity_tests.rs"]
 mod completion_identity_tests;
 
@@ -63,6 +67,108 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn stop_bucket_dump_prune_after_first_phase_for_test(stop: bool) {
     STOP_PRUNE_AFTER_FIRST_PHASE.with(|cell| cell.set(stop));
+}
+
+/// Most fallback retirements a dump applies under one write hold of the shard.
+pub(super) const RETIREMENTS_PER_HOLD: usize = 1024;
+
+#[cfg(not(test))]
+fn retirements_per_hold() -> usize {
+    RETIREMENTS_PER_HOLD
+}
+
+#[cfg(not(test))]
+fn note_retirement_hold(_chunk: usize) {}
+
+#[cfg(not(test))]
+fn after_retirement_hold() {}
+
+#[cfg(not(test))]
+fn note_retirements_left(_left: usize) {}
+
+/// What the chunked retirement did on this thread, for tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RetirementTally {
+    /// Write holds that applied a chunk.
+    pub holds: usize,
+    /// Proposals offered to those holds.
+    pub offered: usize,
+    /// The largest chunk offered to one hold.
+    pub largest: usize,
+    /// Proposals not offered because a chunk found the shard changed.
+    pub left: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PER_HOLD_IN_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TALLY_IN_TEST: std::cell::Cell<RetirementTally> =
+        std::cell::Cell::new(RetirementTally::default());
+    static AFTER_HOLD_IN_TEST: std::cell::RefCell<Option<(usize, Box<dyn FnOnce()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn retirements_per_hold() -> usize {
+    PER_HOLD_IN_TEST.with(|cap| cap.get()).unwrap_or(RETIREMENTS_PER_HOLD)
+}
+
+#[cfg(test)]
+fn note_retirement_hold(chunk: usize) {
+    TALLY_IN_TEST.with(|cell| {
+        let mut tally = cell.get();
+        tally.holds += 1;
+        tally.offered += chunk;
+        tally.largest = tally.largest.max(chunk);
+        cell.set(tally);
+    });
+}
+
+#[cfg(test)]
+fn after_retirement_hold() {
+    let holds = TALLY_IN_TEST.with(|cell| cell.get().holds);
+    let due = AFTER_HOLD_IN_TEST.with(|hook| {
+        let mut hook = hook.borrow_mut();
+        if hook.as_ref().is_some_and(|(after, _)| *after == holds) { hook.take() } else { None }
+    });
+    if let Some((_, run)) = due {
+        run();
+    }
+}
+
+#[cfg(test)]
+fn note_retirements_left(left: usize) {
+    TALLY_IN_TEST.with(|cell| {
+        let mut tally = cell.get();
+        tally.left += left;
+        cell.set(tally);
+    });
+}
+
+/// Caps this thread's retirement chunks at `per_hold` until the guard drops, zeroes the tally,
+/// and runs `between` (outside any hold) once the `after`-th chunk has been applied.
+#[cfg(test)]
+pub(super) fn retirements_per_hold_in_test(
+    per_hold: usize,
+    between: Option<(usize, Box<dyn FnOnce()>)>,
+) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PER_HOLD_IN_TEST.with(|cap| cap.set(None));
+            AFTER_HOLD_IN_TEST.with(|hook| hook.borrow_mut().take());
+        }
+    }
+    PER_HOLD_IN_TEST.with(|cap| cap.set(Some(per_hold)));
+    TALLY_IN_TEST.with(|cell| cell.set(RetirementTally::default()));
+    AFTER_HOLD_IN_TEST.with(|hook| *hook.borrow_mut() = between);
+    Restore
+}
+
+#[cfg(test)]
+pub(super) fn retirement_tally_in_test() -> RetirementTally {
+    TALLY_IN_TEST.with(|cell| cell.get())
 }
 
 impl TemporalEngine {
@@ -152,6 +258,15 @@ impl TemporalEngine {
     }
 
     /// Commit proposals only after durable publication, never over a newer load or write.
+    ///
+    /// The proposals are applied in chunks of at most `RETIREMENTS_PER_HOLD`, each under its own
+    /// write hold of the shard, so a dump that retires a whole seeded shard's fallbacks does not
+    /// keep every writer out for the length of the list (one hold of ~1 s at 100k keys before).
+    /// Each retirement is independent of the others -- it drops one placement that the published
+    /// image already describes, and only if that placement is still the one proposed -- so a
+    /// prefix of the list is as safe to apply as all or none of it. Every chunk re-checks, under
+    /// its own hold, the two conditions the single hold checked once, and the first chunk that
+    /// finds them false stops the rest; those are left for a later dump, as before.
     pub(super) fn finish_checkpoint_wal_retirements(
         &self,
         shard_id: ShardId,
@@ -159,29 +274,41 @@ impl TemporalEngine {
         anchor: u64,
         mut retirements: Vec<block_in_wal::RegistrationRetirement>,
     ) {
-        if !retirements.is_empty() {
-            self.shards.with_state_mut(shard_id, |state| {
-                if let Some(shard) = state {
-                    // A changed shard may need a newer frame, or belong to a different load.
-                    // Leave its bookkeeping alone; a later dump can retry the retirement.
-                    if self.checkpoint_publications.is_current_after_publish(publication)
-                        && self.wal_store.stats_without_rescan(shard_id).last_sequence
-                            == anchor
-                    {
-                        retirements.retain(|retirement| {
-                            shard.wal_resident_blocks.get(&retirement.folded_key)
-                                .is_some_and(|placement| placement.log_id == retirement.log_id
-                                    && placement.sequence == retirement.sequence)
-                        });
-                        for retirement in &retirements {
-                            shard.wal_resident_blocks.remove(&retirement.folded_key);
-                        }
-                        block_in_wal::retire_unchanged_registrations(
-                            &self.block_store, shard_id, &retirements,
-                        );
-                    }
+        // Lowest sequence first: the oldest registration pins the log's retention floor, so when
+        // a later chunk is skipped the chunks that did land moved the floor as far as they could.
+        retirements.sort_unstable_by_key(|retirement| (retirement.sequence, retirement.log_id));
+        let per_hold = retirements_per_hold();
+        let mut remaining = retirements.into_iter().peekable();
+        while remaining.peek().is_some() {
+            let mut chunk: Vec<_> = remaining.by_ref().take(per_hold).collect();
+            let applied = self.shards.with_state_mut(shard_id, |state| {
+                let Some(shard) = state else { return false };
+                // A changed shard may need a newer frame, or belong to a different load.
+                // Leave its bookkeeping alone; a later dump can retry the retirement.
+                if !(self.checkpoint_publications.is_current_after_publish(publication)
+                    && self.wal_store.stats_without_rescan(shard_id).last_sequence == anchor)
+                {
+                    return false;
                 }
+                note_retirement_hold(chunk.len());
+                chunk.retain(|retirement| {
+                    shard.wal_resident_blocks.get(&retirement.folded_key)
+                        .is_some_and(|placement| placement.log_id == retirement.log_id
+                            && placement.sequence == retirement.sequence)
+                });
+                for retirement in &chunk {
+                    shard.wal_resident_blocks.remove(&retirement.folded_key);
+                }
+                block_in_wal::retire_unchanged_registrations(&self.block_store, shard_id, &chunk);
+                true
             });
+            if !applied {
+                let left = chunk.len() + remaining.count();
+                note_retirements_left(left);
+                tracing::debug!(shard_id, left, "dump left WAL fallback retirements for a later dump");
+                break;
+            }
+            after_retirement_hold();
         }
     }
 
@@ -221,9 +348,27 @@ impl TemporalEngine {
         // Summaries and physical coverage must describe the same captured image, including
         // when bulk export reads an older base instead of the live owner.
         let bulk_capture = bulk_ingest_mode();
+        // THE DUMPED BUCKETS' LOG-RESIDENT VALUES MOVE INTO BLOCKS FIRST, so the image captured below
+        // names a block address for each of them, and the log record stops being their only copy
+        // once this manifest is published. Without it a value written once stays in the log for
+        // good and holds the log's retention floor at its record. Only a completing dump moves, and
+        // only for the buckets it captures. See `materialize_resident_blocks_in_buckets`.
+        if completion.is_some() && !bulk_capture {
+            #[cfg(test)]
+            super::writer_stall_probe::set_phase("dump: move the dumped buckets' log-resident values");
+            let moved = self.materialize_resident_blocks_in_buckets(shard_id, &selected_buckets);
+            // The block copies are durable before anything else runs on the dropped registrations.
+            // The publication barrier below would also cover them, but the order it relies on --
+            // no log reclaim between the move and the publish -- is not this function's to promise.
+            if moved > 0 {
+                self.block_store.sync_durable().map_err(|err| {
+                    Status::error("slot_dump_failed", format!("block durability barrier failed after moving log-resident values: {err}"))
+                })?;
+            }
+        }
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: capture checkpoint (clone under read guard)");
-        let index_log_sequence = self.index_log_store.stats(shard_id).last_sequence;
+        let index_log_sequence = self.index_log_store.stats_without_rescan(shard_id).last_sequence;
         let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if bulk_capture {
             let publication = self.shards.with_state(shard_id, |state| {
                 state.map(|_| self.checkpoint_publications.capture(shard_id))
@@ -288,8 +433,10 @@ impl TemporalEngine {
                 } else {
                     lifecycle.observe(shard_id, entry);
                 }
-                coverage_digests.observe(shard_id, entry);
             }
+            // Every bucket of the image, not only the selected ones: a bucket this dump carries a
+            // summary for is matched against the live bucket by this image's digest too.
+            coverage_digests.observe(shard_id, entry);
         };
         let (start, end) = self
             .infos
@@ -361,6 +508,27 @@ impl TemporalEngine {
             now_ms(), parent.as_ref().map_or(0, |manifest| manifest.created_unix_ms),
         ).map_err(|error| Status::error("slot_dump_failed", error.to_string()))?;
         let manifest_id = format!("{shard_id}-{index_log_sequence}-{created_unix_ms}");
+        // EVERY BUCKET THIS DUMP DID NOT SELECT KEEPS THE STATE THE MANIFEST BEFORE IT RECORDED.
+        // Without it a bucket nobody rewrites is named only by the dump that last selected it, so
+        // retention must keep that dump for good -- and its whole-shard image names every value that
+        // was still in the log when it was captured, which held the log's retention floor at the run's
+        // first records. Copied, not recomputed: O(buckets), no block walk. A full dump carries
+        // nothing, because it selected every bucket.
+        let carried_bucket_summaries = if selected_buckets.is_empty() {
+            Vec::new()
+        } else {
+            let fresh = bucket_summaries.iter().map(|summary| summary.routing_bucket)
+                .collect::<BTreeSet<_>>();
+            let mut carried = parent.as_ref().map(|parent| {
+                parent.bucket_summaries.iter().chain(&parent.carried_bucket_summaries)
+                    .filter(|summary| !fresh.contains(&summary.routing_bucket))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }).unwrap_or_default();
+            carried.sort_by_key(|summary| summary.routing_bucket);
+            carried.dedup_by_key(|summary| summary.routing_bucket);
+            carried
+        };
         let parent_manifest_id = parent.map(|manifest| manifest.manifest_id);
         // EVERY SLAB THE EMBEDDED INDEX WILL INSTALL, not only the dumped buckets'.
         //
@@ -468,6 +636,7 @@ impl TemporalEngine {
                 .map(|summary| summary.physical_bytes)
                 .sum(),
             bucket_summaries,
+            carried_bucket_summaries,
             object_lifecycle,
             index_bytes,
             index_sha256,
@@ -734,6 +903,34 @@ impl TemporalEngine {
     #[track_caller]
     pub fn list_bucket_dump_manifests(&self, shard_id: ShardId) -> Vec<BucketDumpManifest> {
         list_bucket_dump_manifests_at(&self.index_dir, shard_id).unwrap_or_default()
+    }
+
+    /// Every block slab a retained dump manifest of this shard names.
+    ///
+    /// READ OFF THE SHARED LISTING, NOT AN OWNED ONE. A manifest carries its whole index image, so
+    /// `list_bucket_dump_manifests` hands back a full copy of every retained manifest -- image
+    /// included -- whenever the parse memo is holding it, which is every time after the first. The
+    /// collection paths want one small field out of each, so they read it through the shared
+    /// handles and copy nothing. Same listing, same failure reading (an unreadable directory names
+    /// no slab), same set.
+    #[track_caller]
+    pub(crate) fn bucket_dump_manifest_block_slab_ids(
+        &self,
+        shard_id: ShardId,
+    ) -> std::collections::BTreeSet<u64> {
+        bucket_dump_io::list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|manifest| manifest.block_slab_ids.iter().copied())
+            .collect()
+    }
+
+    /// How many dump manifests this shard retains, without copying any of them.
+    #[track_caller]
+    pub(crate) fn bucket_dump_manifest_count(&self, shard_id: ShardId) -> usize {
+        bucket_dump_io::list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id)
+            .map(|manifests| manifests.len())
+            .unwrap_or_default()
     }
 
     /// Land a manifest in this node's index dir durably, without installing it.

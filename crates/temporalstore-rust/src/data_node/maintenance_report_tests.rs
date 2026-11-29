@@ -180,7 +180,7 @@ fn the_draining_stage_always_runs_the_sliced_pass() {
     };
 
     // More keys than one slice holds, or the pass is a single slice and never pauses.
-    let keys = crate::engine::COMPACTION_SLICE_KEYS * 3;
+    let keys = crate::engine::COMPACTION_ROUND_BUCKETS * 3;
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded_keys(dir.path(), keys);
     let drain: BTreeSet<u64> = runtime.engine().live_block_slab_ids(1).into_iter().collect();
@@ -238,7 +238,7 @@ fn a_compaction_step_returns_when_its_budget_is_spent_and_the_pass_resumes() {
     };
     let context = StageContext { options: &options, plan: None };
     let mut stage = CompactionStage::new(&runtime);
-    stage.keys_per_slice = 2;
+    stage.round_size = 2;
     let mut cursor = CompactionCursor::default();
 
     // Room for one slice: one slice is moved and the pass is left in flight.

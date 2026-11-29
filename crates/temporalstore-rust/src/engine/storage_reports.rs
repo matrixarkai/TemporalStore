@@ -331,7 +331,7 @@ impl TemporalEngine {
             .unwrap_or_else(|| self.block_store.stats());
         let log_compatibility = self.storage_log_compatibility_report(shard_id);
         let block_format_compatibility = self.storage_block_format_compatibility_report(shard_id);
-        let bucket_dump_manifest_count = self.list_bucket_dump_manifests(shard_id).len();
+        let bucket_dump_manifest_count = self.bucket_dump_manifest_count(shard_id);
         let interrupted_bucket_dump_install_count = boundary.interrupted_bucket_dump_installs.len();
         let undumped_wal_records = boundary
             .latest_safe_wal_sequence

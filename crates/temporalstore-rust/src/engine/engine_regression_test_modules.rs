@@ -571,6 +571,8 @@ mod a_whole_container_read_shares_its_work;
 mod a_worked_example_of_window_reduce;
 #[path = "tests/a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key.rs"]
 mod a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key;
+#[path = "tests/a_move_after_capture_keeps_the_buckets_log_claim.rs"]
+mod a_move_after_capture_keeps_the_buckets_log_claim;
 
 #[path = "tests/a_container_point_read_searches_without_building_its_key.rs"]
 mod a_container_point_read_searches_without_building_its_key;
@@ -601,6 +603,10 @@ mod an_expiry_sweep_that_fails_is_counted;
 mod a_real_slab_block_lost_after_the_ack_is_read_from_its_log_record;
 #[path = "tests/the_dirty_only_reclaim_plan_equals_the_whole_plan.rs"]
 mod the_dirty_only_reclaim_plan_equals_the_whole_plan;
+#[path = "tests/the_reclaim_plan_listing_holds_the_shard_for_a_bounded_slice.rs"]
+mod the_reclaim_plan_listing_holds_the_shard_for_a_bounded_slice;
+#[path = "tests/the_reclaim_plan_listing_in_reads_matches_one_read.rs"]
+mod the_reclaim_plan_listing_in_reads_matches_one_read;
 #[path = "tests/the_figure_after_a_dump_is_the_bytes_appended_since_it.rs"]
 mod the_figure_after_a_dump_is_the_bytes_appended_since_it;
 #[path = "tests/a_hash_field_presence_is_read_from_its_row.rs"]
@@ -669,6 +675,10 @@ mod a_feature_series_drops_points_past_its_age_cut;
 mod a_model_read_takes_the_shared_lock;
 #[path = "tests/the_tally_names_the_walks_slabs_in_every_model.rs"]
 mod the_tally_names_the_walks_slabs_in_every_model;
+#[path = "tests/a_tally_dead_slab_is_confirmed_in_bucket_slices.rs"]
+mod a_tally_dead_slab_is_confirmed_in_bucket_slices;
+#[path = "tests/a_confirmation_pass_resumes_across_rounds.rs"]
+mod a_confirmation_pass_resumes_across_rounds;
 #[path = "tests/every_maintenance_step_queues_behind_a_command.rs"]
 mod every_maintenance_step_queues_behind_a_command;
 #[path = "tests/a_scalar_reporter_visits_at_most_its_cap_at_every_scale.rs"]
@@ -688,3 +698,5 @@ mod a_feature_aggregate_takes_a_typed_reducer;
 mod the_distinct_bound_is_the_keys_not_one_buckets;
 #[path = "tests/the_object_table_is_an_ordered_tree.rs"]
 mod the_object_table_is_an_ordered_tree;
+#[path = "tests/the_maintenance_mirror_is_read_without_a_lock.rs"]
+mod the_maintenance_mirror_is_read_without_a_lock;
