@@ -2699,6 +2699,8 @@ fn update_compacted_bucket_views(
     refresh: CompactionIndexRefresh,
 ) {
     #[cfg(test)]
+    let _work = compaction_view_rebuild_tests::UpdateWork::start();
+    #[cfg(test)]
     let ordered_moves = dirty_owner_rebuild_tests::order_moves_for_test(moved);
     #[cfg(test)]
     let moved = ordered_moves.as_deref().unwrap_or(moved);
@@ -2706,7 +2708,11 @@ fn update_compacted_bucket_views(
     #[cfg(test)]
     LAST_ROUND_INDEX_UPDATE.with(|cell| cell.set(if in_place { 1 } else { 2 }));
     #[cfg(test)]
-    dirty_owner_rebuild_tests::observe_partial_move_for_test(shard, moved, in_place);
+    {
+        // The observer enumerates model rows to validate the partial move; it is not production work.
+        let _pause = compaction_view_rebuild_tests::PausedWork::start();
+        dirty_owner_rebuild_tests::observe_partial_move_for_test(shard, moved, in_place);
+    }
     if !in_place {
         storage_bucket_internals::rebuild_bucket_block_ownership_with_relocations(
             shard_id, shard, start_routing_bucket, end_routing_bucket, moved,
@@ -2722,6 +2728,10 @@ fn update_compacted_bucket_views(
 #[cfg(test)]
 #[path = "dirty_owner_rebuild_tests.rs"]
 mod dirty_owner_rebuild_tests;
+
+#[cfg(test)]
+#[path = "compaction_view_rebuild_tests.rs"]
+pub(super) mod compaction_view_rebuild_tests;
 
 #[track_caller]
 fn retained_objects_outside_slab(

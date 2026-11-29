@@ -150,10 +150,18 @@ fn compact(engine: &TemporalEngine, expected_path: u8) {
         shard.unwrap().strings().get(LIVE).unwrap().address()
     });
     LAST_ROUND_INDEX_UPDATE.with(|cell| cell.set(0));
+    compaction_view_rebuild_tests::reset();
     let report = engine.compact_shard_blocks(SHARD).expect("real compaction");
     assert!(report.rewritten_block_refs > 0, "the round must move actual blocks");
     assert!(report.relocated_bytes > 0);
     assert_eq!(last_round_index_update_for_test(), expected_path);
+    let work = compaction_view_rebuild_tests::last();
+    assert_eq!(work.walks, u64::from(expected_path == 2), "{work:?}");
+    if expected_path == 2 {
+        assert!(work.emitted > 0 && work.visited >= work.emitted, "{work:?}");
+    } else {
+        assert_eq!((work.visited, work.emitted), (0, 0), "{work:?}");
+    }
     let new_live_address = engine.shards.with_state(SHARD, |shard| {
         shard.unwrap().strings().get(LIVE).unwrap().address()
     });

@@ -5220,6 +5220,12 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         },
     );
     MODEL_MAP_ADDRESSES_VISITED.fetch_add(visited.get(), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    if matches!(&tally, ModelWalkTally::WholeShardEntries) {
+        super::recovery_sweep_compact::compaction_view_rebuild_tests::note_enumeration(
+            visited.get(), emitted as u64,
+        );
+    }
     match tally {
         ModelWalkTally::WholeShardEntries => note_live_block_scan(emitted),
         ModelWalkTally::BucketScopedEntries => {
