@@ -46,6 +46,9 @@ fn decode_segment_runtime_state(bytes: &[u8]) -> Option<RaftWalSegmentRuntimeSta
 /// the expensive part and the part that concurrent writers can share.
 #[must_use = "a staged append must be finished before use"]
 pub struct StagedWalAppend {
+    owner: Arc<Mutex<NodeWalOwner>>,
+    incarnation: Arc<()>,
+    active_segment_id: u64,
     gate: Arc<crate::flush_gate::FlushGate>,
     ticket: crate::flush_gate::FlushTicket,
     file: fs::File,
@@ -60,12 +63,20 @@ pub struct StagedWalAppend {
 }
 
 impl LocalRaftWal {
+    fn node_cursor_owner(&self, shard_id: ShardId, node_id: RaftNodeId) -> Arc<Mutex<NodeWalOwner>> {
+        self.cursors.lock().expect("raft wal cursor registry poisoned")
+            .entry((shard_id, node_id)).or_default().clone()
+    }
+
+    fn cached_node_cursor_owner(&self, shard_id: ShardId, node_id: RaftNodeId) -> Option<Arc<Mutex<NodeWalOwner>>> {
+        self.cursors.lock().expect("raft wal cursor registry poisoned")
+            .get(&(shard_id, node_id)).cloned()
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
             cursors: Arc::new(Mutex::new(BTreeMap::new())),
-            flush_gates: Arc::new(crate::flush_gate::FlushRegistry::default()),
-            unsynced_gates: Arc::new(crate::flush_gate::FlushRegistry::default()),
         }
     }
 
@@ -398,6 +409,10 @@ impl LocalRaftWal {
         // A state image is written once, to its own file, before any record that references it;
         // the record then carries the reference. Embedding it re-serialized the whole image into
         // every subsequent record.
+        let owner = self.node_cursor_owner(shard_id, node_id);
+        let mut state = owner.lock().expect("raft wal node cursor poisoned");
+        #[cfg(test)]
+        node_cursor_tests::after_owner_lock();
         let externalized = self.externalize_state_image(shard_id, node_id, record)?;
         let record = externalized.as_ref().unwrap_or(record);
         let marker_index = record
@@ -415,14 +430,11 @@ impl LocalRaftWal {
         // corrupt tail exactly like the legacy first-append path) and then updated
         // incrementally. On-disk format, filenames, and the sequence values written
         // are byte-for-byte identical to the previous full-scan implementation.
-        let mut cursors = self.cursors.lock().expect("raft wal cursor lock poisoned");
-        if !cursors.contains_key(&(shard_id, node_id)) {
-            let seeded = self.seed_node_cursor(shard_id, node_id)?;
-            cursors.insert((shard_id, node_id), seeded);
+        if state.cursor.is_none() {
+            state.cursor = Some(self.seed_node_cursor(shard_id, node_id)?);
         }
-        let cursor = cursors
-            .get_mut(&(shard_id, node_id))
-            .expect("cursor seeded above");
+        let incarnation = state.incarnation.clone();
+        let cursor = state.cursor.as_mut().expect("cursor seeded above");
 
         let sequence = cursor.next_sequence;
 
@@ -560,8 +572,11 @@ impl LocalRaftWal {
         // under the cursor lock is what kept barriers-per-write pinned at 1.0 however many
         // writers there were: each queued for the lock and then paid for an fsync that would have
         // covered all of them. The barrier is taken below, once the lock is released.
-        let gate = if wal_sync { &self.flush_gates } else { &self.unsynced_gates }
-            .gate((shard_id, node_id));
+        if rotate {
+            cursor.active_flush_gate = Arc::default();
+            cursor.active_unsynced_gate = Arc::default();
+        }
+        let gate = if wal_sync { &cursor.active_flush_gate } else { &cursor.active_unsynced_gate }.clone();
         let ticket = gate.register_write();
 
         // Update the in-memory segment metadata to mirror what a fresh on-disk scan
@@ -619,8 +634,11 @@ impl LocalRaftWal {
         // Everything the cursor must record about this append is in place, so the lock can go
         // before the expensive part. Writers blocked behind it now proceed and register against
         // the same gate, and one barrier covers all of them.
-        drop(cursors);
+        drop(state);
         Ok(StagedWalAppend {
+            owner,
+            incarnation,
+            active_segment_id,
             gate,
             ticket,
             file,
@@ -639,6 +657,9 @@ impl LocalRaftWal {
     /// is durable would trade a retention rule for a hole in the log.
     pub fn finish_staged(&self, staged: StagedWalAppend) -> io::Result<RaftWalSegmentReport> {
         let StagedWalAppend {
+            owner,
+            incarnation,
+            active_segment_id,
             gate,
             ticket,
             file,
@@ -649,23 +670,31 @@ impl LocalRaftWal {
             wal_sync,
             compacting_base,
         } = staged;
+        if !self.cached_node_cursor_owner(shard_id, node_id)
+            .is_some_and(|registered| Arc::ptr_eq(&registered, &owner))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "staged WAL append belongs to a different cursor registry"));
+        }
         let last_fsync_elapsed_ms = gate.await_durable(ticket, || {
             if wal_sync {
+                #[cfg(test)]
+                node_cursor_tests::before_barrier()?;
                 crate::durability_metrics::record_barrier("raft_wal_append");
                 file.sync_data()
             } else {
                 Ok(())
             }
         })?;
-        let mut cursors = self.cursors.lock().expect("raft wal cursor lock poisoned");
-        let Some(cursor) = cursors.get_mut(&(shard_id, node_id)) else {
-            // A concurrent `recover_node_segmented` dropped the cached cursor so the next append
-            // rebuilds it from disk. This append is already durable -- the barrier above saw to
-            // that -- and only the in-memory bookkeeping is gone, so read the report off disk
-            // rather than insist on state that was deliberately discarded.
-            drop(cursors);
+        let mut retired_segments = Vec::new();
+        let mut state = owner.lock().expect("raft wal node cursor poisoned");
+        if !Arc::ptr_eq(&incarnation, &state.incarnation) || state.cursor.is_none() {
+            // Recovery superseded this append's bookkeeping; its completed barrier must not
+            // authorize pruning a later cursor incarnation.
+            drop(state);
             return self.segment_report(shard_id, node_id);
-        };
+        }
+        let cursor = state.cursor.as_mut().expect("cursor checked above");
 
         // Prune the oldest segments, keeping at least `min_keep_segments`. Removing a
         // segment drops its records from the retained window, so the next sequence
@@ -681,16 +710,23 @@ impl LocalRaftWal {
         } else {
             min_keep_segments
         };
-        if cursor.segments.len() > effective_keep {
+        let completed_active = cursor.segments.last()
+            .is_some_and(|segment| segment.segment_id == active_segment_id);
+        if wal_sync && completed_active && cursor.segments.len() > effective_keep {
             let remove = cursor.segments.len() - effective_keep;
-            let pruned: Vec<RaftWalSegmentInfo> = cursor.segments.drain(0..remove).collect();
-            for segment in &pruned {
-                fs::remove_file(&segment.path)?;
-                cursor.next_sequence = cursor
-                    .next_sequence
-                    .saturating_sub(segment.record_count);
-            }
-            released_segment_count = pruned.len() as u64;
+            let outcome: io::Result<()> = (|| {
+                for segment in cursor.segments.iter().take(remove) {
+                    fs::remove_file(&segment.path)?;
+                    cursor.next_sequence = cursor.next_sequence.saturating_sub(segment.record_count);
+                    released_segment_count += 1;
+                }
+                Ok(())
+            })();
+            // Only detach files actually removed. On a partial error the failed file and
+            // every unattempted successor remain tracked for the next completion's retry.
+            retired_segments.extend(cursor.segments.drain(..released_segment_count as usize));
+            cursor.released_segment_count = released_segment_count;
+            outcome?;
         }
 
         let slow_fsync_backpressure_observed = last_fsync_elapsed_ms >= slow_fsync_threshold_ms;
@@ -723,6 +759,8 @@ impl LocalRaftWal {
         let segments = self.node_segments(shard_id, node_id)?;
         let runtime_state = self.read_segment_runtime_state(shard_id, node_id);
         Ok(NodeWalCursor {
+            active_flush_gate: Arc::default(),
+            active_unsynced_gate: Arc::default(),
             persisted_marker_index: recovered_marker,
             next_sequence: recovery.valid_records as u64 + 1,
             segments,
@@ -770,16 +808,34 @@ impl LocalRaftWal {
         shard_id: ShardId,
         node_id: RaftNodeId,
     ) -> io::Result<RaftWalRecovery> {
-        // Recovery may truncate a corrupt tail on disk, so any cached cursor must be
-        // rebuilt from disk on the next append.
-        if let Ok(mut cursors) = self.cursors.lock() {
-            cursors.remove(&(shard_id, node_id));
-        }
-        let mut recovery = self.recover_node_segmented_scan(shard_id, node_id)?;
-        if let Some(record) = recovery.record.as_mut() {
-            self.reattach_state_image(shard_id, node_id, record)?;
-        }
-        Ok(recovery)
+        let owner = match self.cached_node_cursor_owner(shard_id, node_id) {
+            Some(owner) => owner,
+            None if !self.node_segment_dir(shard_id, node_id).try_exists()?
+                && !self.node_path(shard_id, node_id).try_exists()? =>
+            {
+                // An unreserved, absent log has no cursor or bytes to invalidate. An append
+                // creating its owner after this observation linearizes after the empty read.
+                return Ok(RaftWalRecovery {
+                    record: None, valid_records: 0, truncated_bytes: 0, corrupt_tail: false,
+                });
+            }
+            None => self.node_cursor_owner(shard_id, node_id),
+        };
+        // Keep the same node owner across recovery so old waiters cannot append through a
+        // detached mutex. A staged completion from the old incarnation may report, not prune.
+        let mut state = owner.lock().expect("raft wal node cursor poisoned");
+        let retired = state.cursor.take();
+        state.incarnation = Arc::new(());
+        let result = (|| {
+            let mut recovery = self.recover_node_segmented_scan(shard_id, node_id)?;
+            if let Some(record) = recovery.record.as_mut() {
+                self.reattach_state_image(shard_id, node_id, record)?;
+            }
+            Ok(recovery)
+        })();
+        drop(state);
+        drop(retired);
+        result
     }
 
     fn recover_node_segmented_scan(
@@ -1235,10 +1291,10 @@ impl LocalRaftWal {
         node_id: RaftNodeId,
         snapshot_index: u64,
     ) -> u64 {
-        {
-            let cursors = self.cursors.lock().expect("raft wal cursor lock poisoned");
-            if let Some(cursor) = cursors.get(&(shard_id, node_id)) {
-                return cursor
+        let owner = self.cached_node_cursor_owner(shard_id, node_id);
+        let state = owner.as_ref().map(|owner| owner.lock().expect("raft wal node cursor poisoned"));
+        if let Some(cursor) = state.as_ref().and_then(|state| state.cursor.as_ref()) {
+            return cursor
                     .segments
                     .iter()
                     .filter(|segment| {
@@ -1249,7 +1305,6 @@ impl LocalRaftWal {
                     })
                     .map(|segment| segment.bytes)
                     .sum();
-            }
         }
         self.node_log_bytes(shard_id, node_id)
     }
@@ -1314,15 +1369,14 @@ impl LocalRaftWal {
         shard_id: ShardId,
         node_id: RaftNodeId,
     ) -> io::Result<RaftWalSegmentReport> {
-        {
-            let cursors = self.cursors.lock().expect("raft wal cursor lock poisoned");
-            if let Some(cursor) = cursors.get(&(shard_id, node_id)) {
-                let mut report = Self::segment_report_from_segments(&cursor.segments);
-                report.released_segment_count = cursor.released_segment_count;
-                report.last_fsync_elapsed_ms = cursor.last_fsync_elapsed_ms;
-                report.slow_fsync_backpressure_observed = cursor.slow_fsync_backpressure_observed;
-                return Ok(report);
-            }
+        let owner = self.cached_node_cursor_owner(shard_id, node_id);
+        let state = owner.as_ref().map(|owner| owner.lock().expect("raft wal node cursor poisoned"));
+        if let Some(cursor) = state.as_ref().and_then(|state| state.cursor.as_ref()) {
+            let mut report = Self::segment_report_from_segments(&cursor.segments);
+            report.released_segment_count = cursor.released_segment_count;
+            report.last_fsync_elapsed_ms = cursor.last_fsync_elapsed_ms;
+            report.slow_fsync_backpressure_observed = cursor.slow_fsync_backpressure_observed;
+            return Ok(report);
         }
         let segments = self.node_segments(shard_id, node_id)?;
         let runtime_state = self.read_segment_runtime_state(shard_id, node_id);
@@ -1379,6 +1433,402 @@ fn decompress_state_image(payload: &[u8]) -> io::Result<std::borrow::Cow<'_, [u8
             .map(std::borrow::Cow::Owned)
             .map_err(|err| io::Error::other(format!("state image decompress failed: {err}"))),
         None => Ok(std::borrow::Cow::Borrowed(payload)),
+    }
+}
+
+#[cfg(test)]
+mod node_cursor_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    thread_local! {
+        static AFTER_OWNER_LOCK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        static BEFORE_BARRIER: RefCell<Option<Box<dyn FnOnce() -> io::Result<()>>>> = RefCell::new(None);
+    }
+
+    pub(super) fn after_owner_lock() {
+        let hook = AFTER_OWNER_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook { hook(); }
+    }
+
+    pub(super) fn before_barrier() -> io::Result<()> {
+        let hook = BEFORE_BARRIER.with(|slot| slot.borrow_mut().take());
+        match hook { Some(hook) => hook(), None => Ok(()) }
+    }
+
+    struct ClearBarrier;
+    impl Drop for ClearBarrier {
+        fn drop(&mut self) { BEFORE_BARRIER.with(|slot| { slot.borrow_mut().take(); }); }
+    }
+
+    fn seeded_record(root: &Path, shard: ShardId) -> RaftWalRecord {
+        let cluster = RaftCluster::new_single_shard_with_wal(
+            root, shard, [1], RaftConfig::default(),
+        ).unwrap();
+        cluster.propose(Command::StringSet {
+            key: "node-local-cursor".to_owned(), value: vec![71; 32],
+        }).unwrap();
+        drop(cluster);
+        LocalRaftWal::new(root).load_node(shard, 1).unwrap().unwrap()
+    }
+
+    struct Release(Option<mpsc::Sender<()>>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() { let _ = sender.send(()); }
+        }
+    }
+
+    #[test]
+    fn a_parked_node_append_does_not_hold_the_cursor_registry_or_peer_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = seeded_record(dir.path(), 401);
+        let b = seeded_record(dir.path(), 402);
+        let wal = LocalRaftWal::new(dir.path());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (peer_tx, peer_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let release = Release(Some(release_tx));
+            let wal_a = &wal;
+            let a_ref = &a;
+            let first = scope.spawn(move || {
+                AFTER_OWNER_LOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                })));
+                wal_a.persist_node_segmented(401, 1, a_ref, 4096, 64).unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(wal.cursors.try_lock().is_ok(), "node work must not hold the registry");
+            let wal_b = &wal;
+            let b_ref = &b;
+            let peer = scope.spawn(move || {
+                let result = wal_b.persist_node_segmented(402, 1, b_ref, 4096, 64);
+                peer_tx.send(result.map(|_| ())).unwrap();
+            });
+            peer_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            drop(release);
+            first.join().unwrap();
+            peer.join().unwrap();
+        });
+        assert_eq!(wal.load_node(401, 1).unwrap().unwrap(), a);
+        assert_eq!(wal.load_node(402, 1).unwrap().unwrap(), b);
+        let reopened = LocalRaftWal::new(dir.path());
+        assert_eq!(reopened.load_node(401, 1).unwrap().unwrap(), a);
+        assert_eq!(reopened.load_node(402, 1).unwrap().unwrap(), b);
+    }
+
+    #[test]
+    fn a_completion_from_before_recovery_cannot_prune_the_replacement_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = seeded_record(dir.path(), 403);
+        let wal = LocalRaftWal::new(dir.path());
+        let staged = wal.stage_node_segmented(403, 1, &record, 1, 1).unwrap();
+        let original_owner = staged.owner.clone();
+        let original_incarnation = staged.incarnation.clone();
+        assert_eq!(wal.recover_node_segmented(403, 1).unwrap().record.unwrap(), record);
+        let current = wal.node_cursor_owner(403, 1);
+        assert!(Arc::ptr_eq(&current, &original_owner));
+        assert!(!Arc::ptr_eq(&current.lock().unwrap().incarnation, &original_incarnation));
+        for _ in 0..4 {
+            wal.persist_node_segmented(403, 1, &record, 1, 64).unwrap();
+        }
+        let before = wal.segment_report(403, 1).unwrap();
+        assert!(before.segments.len() > 1, "stale pruning must have real victims");
+        let bytes: Vec<_> = before.segments.iter()
+            .map(|segment| (segment.path.clone(), fs::read(&segment.path).unwrap())).collect();
+        wal.finish_staged(staged).unwrap();
+        assert_eq!(wal.segment_report(403, 1).unwrap(), before);
+        for (path, expected) in bytes { assert_eq!(fs::read(path).unwrap(), expected); }
+        assert_eq!(LocalRaftWal::new(dir.path()).load_node(403, 1).unwrap().unwrap(), record);
+    }
+
+    #[test]
+    fn a_failed_barrier_keeps_sources_and_allows_queued_writes_to_retry() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let record = seeded_record(dir.path(), 412);
+        let peer_record = seeded_record(dir.path(), 413);
+        let wal = LocalRaftWal::new(dir.path());
+        let first = wal.stage_node_segmented(412, 1, &record, 1, 1).unwrap();
+        let owner = first.owner.clone();
+        let gate = first.gate.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (failed_tx, failed_rx) = mpsc::channel();
+        let (next_tx, next_rx) = mpsc::channel();
+        let (peer_tx, peer_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let release = Release(Some(release_tx));
+            let wal_ref = &wal;
+            let failing = scope.spawn(move || {
+                let _clear = ClearBarrier;
+                BEFORE_BARRIER.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).map_err(io::Error::other)?;
+                    release_rx.recv_timeout(Duration::from_secs(15))
+                        .map_err(|_| io::Error::other("barrier test release timed out"))?;
+                    Err(io::Error::other("injected node WAL barrier failure"))
+                })));
+                failed_tx.send(wal_ref.finish_staged(first)).unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(wal.cursors.try_lock().is_ok());
+            assert!(owner.try_lock().is_ok());
+            let wal_ref = &wal;
+            let record_ref = &record;
+            let writer = scope.spawn(move || {
+                next_tx.send(wal_ref.stage_node_segmented(412, 1, record_ref, u64::MAX, 1)).unwrap();
+            });
+            let next = next_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&gate, &next.gate));
+            let wal_ref = &wal;
+            let peer_ref = &peer_record;
+            let peer = scope.spawn(move || {
+                peer_tx.send(wal_ref.persist_node_segmented(413, 1, peer_ref, 4096, 64)).unwrap();
+            });
+            peer_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            let before = wal.segment_report(412, 1).unwrap();
+            assert!(before.segments.len() > 1);
+            let bytes: Vec<_> = before.segments.iter()
+                .map(|segment| (segment.path.clone(), fs::read(&segment.path).unwrap())).collect();
+            drop(release);
+            let error = failed_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(error.to_string(), "injected node WAL barrier failure");
+            assert_eq!(wal.segment_report(412, 1).unwrap(), before);
+            for (path, expected) in bytes { assert_eq!(fs::read(path).unwrap(), expected); }
+            let retries = Arc::new(AtomicU64::new(0));
+            let observed = retries.clone();
+            let _clear = ClearBarrier;
+            BEFORE_BARRIER.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })));
+            let report = wal.finish_staged(next).unwrap();
+            assert_eq!(retries.load(Ordering::SeqCst), 1, "failed barrier must not acknowledge the queued ticket");
+            assert_eq!(report.segments.len(), 1);
+            assert!(report.released_segment_count > 0);
+            failing.join().unwrap();
+            writer.join().unwrap();
+            peer.join().unwrap();
+        });
+        let reopened = LocalRaftWal::new(dir.path());
+        assert_eq!(reopened.load_node(412, 1).unwrap().unwrap(), record);
+        assert_eq!(reopened.load_node(413, 1).unwrap().unwrap(), peer_record);
+    }
+
+    #[test]
+    fn an_unsynced_completion_retains_predecessors_until_a_real_file_barrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = seeded_record(dir.path(), 409);
+        let wal = LocalRaftWal::new(dir.path());
+        let unsynced = wal.stage_node_segmented_with_sync(409, 1, &record, 1, 1, false).unwrap();
+        let active = unsynced.active_segment_id;
+        let before = wal.segment_report(409, 1).unwrap();
+        assert!(before.segments.len() > 1);
+        let bytes: Vec<_> = before.segments.iter()
+            .map(|segment| (segment.path.clone(), fs::read(&segment.path).unwrap())).collect();
+        let report = wal.finish_staged(unsynced).unwrap();
+        assert_eq!(report.segments, before.segments);
+        assert_eq!(report.released_segment_count, 0);
+        for (path, expected) in bytes { assert_eq!(fs::read(path).unwrap(), expected); }
+        let synced = wal.stage_node_segmented(409, 1, &record, u64::MAX, 1).unwrap();
+        assert_eq!(synced.active_segment_id, active);
+        let report = wal.finish_staged(synced).unwrap();
+        assert_eq!(report.segments.len(), 1);
+        assert!(report.released_segment_count > 0);
+        assert_eq!(LocalRaftWal::new(dir.path()).load_node(409, 1).unwrap().unwrap(), record);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_unlink_failure_keeps_failed_and_unattempted_segments_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = seeded_record(dir.path(), 410);
+        let wal = LocalRaftWal::new(dir.path());
+        for _ in 0..3 { wal.persist_node_segmented(410, 1, &record, 1, 64).unwrap(); }
+        let staged = wal.stage_node_segmented(410, 1, &record, 1, 1).unwrap();
+        let before = wal.segment_report(410, 1).unwrap();
+        assert!(before.segments.len() >= 3);
+        let owner = wal.node_cursor_owner(410, 1);
+        let next_sequence = owner.lock().unwrap().cursor.as_ref().unwrap().next_sequence;
+        let blocked = &before.segments[1];
+        let saved = Path::new(&blocked.path).with_extension("saved");
+        let original = fs::read(&blocked.path).unwrap();
+        fs::rename(&blocked.path, &saved).unwrap();
+        fs::create_dir(&blocked.path).unwrap();
+        let error = wal.finish_staged(staged).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+        assert!(!Path::new(&before.segments[0].path).exists());
+        let report = wal.segment_report(410, 1).unwrap();
+        assert_eq!(report.segments, before.segments[1..]);
+        assert_eq!(report.released_segment_count, 1);
+        assert_eq!(owner.lock().unwrap().cursor.as_ref().unwrap().next_sequence,
+            next_sequence.saturating_sub(before.segments[0].record_count));
+        fs::remove_dir(&blocked.path).unwrap();
+        fs::rename(&saved, &blocked.path).unwrap();
+        assert_eq!(fs::read(&blocked.path).unwrap(), original);
+        let report = wal.persist_node_segmented(410, 1, &record, u64::MAX, 1).unwrap();
+        assert_eq!(report.segments.len(), 1);
+        assert!(report.released_segment_count > 0);
+        assert_eq!(LocalRaftWal::new(dir.path()).load_node(410, 1).unwrap().unwrap(), record);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_log_probe_propagates_metadata_errors_without_allocating_an_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("not-a-directory");
+        fs::write(&root, b"existing-file").unwrap();
+        let wal = LocalRaftWal::new(&root);
+        let expected = fs::metadata(wal.node_segment_dir(411, 1)).unwrap_err();
+        assert_ne!(expected.kind(), io::ErrorKind::NotFound);
+        let error = wal.recover_node_segmented(411, 1).unwrap_err();
+        assert_eq!(error.kind(), expected.kind());
+        assert!(wal.cursors.lock().unwrap().is_empty());
+        assert_eq!(fs::read(root).unwrap(), b"existing-file");
+    }
+
+    #[test]
+    fn rotated_segments_and_unsynced_appends_do_not_share_a_file_barrier() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let record = seeded_record(dir.path(), 407);
+        let wal = LocalRaftWal::new(dir.path());
+        let first = wal.stage_node_segmented(407, 1, &record, u64::MAX, 64).unwrap();
+        let same = wal.stage_node_segmented(407, 1, &record, u64::MAX, 64).unwrap();
+        assert_eq!(first.active_segment_id, same.active_segment_id);
+        assert!(Arc::ptr_eq(&first.gate, &same.gate));
+        let unsynced = wal.stage_node_segmented_with_sync(407, 1, &record, u64::MAX, 64, false).unwrap();
+        assert_eq!(same.active_segment_id, unsynced.active_segment_id);
+        assert!(!Arc::ptr_eq(&same.gate, &unsynced.gate));
+        let next = wal.stage_node_segmented(407, 1, &record, 1, 64).unwrap();
+        assert_ne!(first.active_segment_id, next.active_segment_id);
+        assert!(!Arc::ptr_eq(&first.gate, &next.gate));
+        let barriers = AtomicU64::new(0);
+        first.gate.await_durable(first.ticket, || {
+            barriers.fetch_add(1, Ordering::SeqCst);
+            first.file.sync_data()
+        }).unwrap();
+        same.gate.await_durable(same.ticket, || {
+            panic!("same-file ticket was registered before the first barrier");
+        }).unwrap();
+        next.gate.await_durable(next.ticket, || {
+            barriers.fetch_add(1, Ordering::SeqCst);
+            next.file.sync_data()
+        }).unwrap();
+        assert_eq!(barriers.load(Ordering::SeqCst), 2);
+        wal.finish_staged(first).unwrap();
+        wal.finish_staged(same).unwrap();
+        wal.finish_staged(unsynced).unwrap();
+        wal.finish_staged(next).unwrap();
+        assert_eq!(LocalRaftWal::new(dir.path()).load_node(407, 1).unwrap().unwrap(), record);
+    }
+
+    #[test]
+    fn an_older_file_completion_cannot_prune_a_newer_unfinished_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = seeded_record(dir.path(), 408);
+        let wal = LocalRaftWal::new(dir.path());
+        let first = wal.stage_node_segmented(408, 1, &record, 1, 1).unwrap();
+        let next = wal.stage_node_segmented(408, 1, &record, 1, 1).unwrap();
+        assert_ne!(first.active_segment_id, next.active_segment_id);
+        let before = wal.segment_report(408, 1).unwrap();
+        assert!(before.segments.len() > 1);
+        let bytes: Vec<_> = before.segments.iter()
+            .map(|segment| (segment.path.clone(), fs::read(&segment.path).unwrap())).collect();
+        let old_report = wal.finish_staged(first).unwrap();
+        assert_eq!(old_report.segments, before.segments);
+        assert_eq!(old_report.released_segment_count, 0);
+        for (path, expected) in bytes { assert_eq!(fs::read(path).unwrap(), expected); }
+        let new_report = wal.finish_staged(next).unwrap();
+        assert_eq!(new_report.segments.len(), 1);
+        assert!(new_report.released_segment_count > 0);
+        assert_eq!(LocalRaftWal::new(dir.path()).load_node(408, 1).unwrap().unwrap(), record);
+    }
+
+    #[test]
+    fn empty_recovery_does_not_allocate_or_skip_a_reserved_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = LocalRaftWal::new(dir.path());
+        for shard in 1..=256 {
+            let recovery = wal.recover_node_segmented(shard, 1).unwrap();
+            assert!(recovery.record.is_none());
+            assert_eq!(recovery.valid_records, 0);
+            assert_eq!(recovery.truncated_bytes, 0);
+            assert!(!recovery.corrupt_tail);
+        }
+        assert!(wal.cursors.lock().unwrap().is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let owner = wal.node_cursor_owner(406, 1);
+        let before = owner.lock().unwrap().incarnation.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let state = owner.lock().unwrap();
+            let wal_ref = &wal;
+            let worker = scope.spawn(move || {
+                entered_tx.send(()).unwrap();
+                done_tx.send(wal_ref.recover_node_segmented(406, 1)).unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(wal.cursors.try_lock().is_ok());
+            drop(state);
+            assert!(done_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap().record.is_none());
+            worker.join().unwrap();
+        });
+        assert!(Arc::ptr_eq(&owner, &wal.node_cursor_owner(406, 1)));
+        assert!(!Arc::ptr_eq(&before, &owner.lock().unwrap().incarnation));
+    }
+
+    #[test]
+    fn a_staged_append_requires_its_original_registry_but_accepts_a_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let record = seeded_record(dir.path(), 405);
+        let wal = LocalRaftWal::new(dir.path());
+        let staged = wal.stage_node_segmented(405, 1, &record, 4096, 64).unwrap();
+        let foreign = LocalRaftWal::new(other.path());
+        let error = foreign.finish_staged(staged).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "staged WAL append belongs to a different cursor registry");
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+        let staged = wal.stage_node_segmented(405, 1, &record, 4096, 64).unwrap();
+        wal.clone().finish_staged(staged).unwrap();
+        assert_eq!(LocalRaftWal::new(dir.path()).load_node(405, 1).unwrap().unwrap(), record);
+    }
+
+    #[test]
+    fn recovery_keeps_the_same_node_owner_while_waiters_are_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = seeded_record(dir.path(), 404);
+        let wal = LocalRaftWal::new(dir.path());
+        wal.persist_node_segmented(404, 1, &record, 4096, 64).unwrap();
+        let owner = wal.node_cursor_owner(404, 1);
+        let before = owner.lock().unwrap().incarnation.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let state = owner.lock().unwrap();
+            let wal_ref = &wal;
+            let worker = scope.spawn(move || {
+                entered_tx.send(()).unwrap();
+                done_tx.send(wal_ref.recover_node_segmented(404, 1)).unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(wal.cursors.try_lock().is_ok());
+            assert!(Arc::ptr_eq(&owner, &wal.node_cursor_owner(404, 1)));
+            drop(state);
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap().record.unwrap(), record);
+            worker.join().unwrap();
+        });
+        assert!(Arc::ptr_eq(&owner, &wal.node_cursor_owner(404, 1)));
+        assert!(!Arc::ptr_eq(&before, &owner.lock().unwrap().incarnation));
     }
 }
 
