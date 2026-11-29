@@ -2714,6 +2714,168 @@ struct SealedPieceFact {
     bytes: u64,
 }
 
+/// The sealed pieces of one shard, in log order, with the totals the index-GC gate asks for kept
+/// up to date as pieces are sealed and unlinked, so the gate reads them instead of adding them up.
+///
+/// The totals are RUNNING, not cached: every push and pop adjusts them, the way an append-time
+/// counter is kept, and there is no walk for them to go stale against. `ends` holds the cumulative
+/// (records, bytes) through each piece, counted from when the ledger was built; `base` is the
+/// cumulative value before the front piece, so a prefix sum is a subtraction and a pop is O(1).
+///
+/// `irregular` counts what would make that prefix arithmetic wrong: a piece whose name does not
+/// parse, and each neighbouring pair whose spans are not in order. While it is zero, every piece
+/// before the one the floor falls inside is wholly below the floor and every piece after it wholly
+/// above, so the gate's answer is a prefix sum plus one share -- exactly what the per-piece loop
+/// computes. While it is not, the gate keeps that loop.
+#[derive(Debug, Default)]
+struct SealedLedger {
+    facts: VecDeque<SealedPieceFact>,
+    ends: VecDeque<(u64, u64)>,
+    base: (u64, u64),
+    named: usize,
+    irregular: usize,
+}
+
+impl SealedLedger {
+    fn held_records(fact: &SealedPieceFact) -> u64 {
+        fact.span.map_or(0, |span| span.end.saturating_sub(span.start))
+    }
+
+    /// Whether `next` may follow `previous` in a ledger the prefix arithmetic can trust.
+    fn in_order(previous: &SealedPieceFact, next: &SealedPieceFact) -> bool {
+        matches!((previous.span, next.span), (Some(before), Some(after)) if before.end <= after.start)
+    }
+
+    fn push_back(&mut self, fact: SealedPieceFact) {
+        let before = self.ends.back().copied().unwrap_or(self.base);
+        self.ends.push_back((
+            before.0.saturating_add(Self::held_records(&fact)),
+            before.1.saturating_add(fact.bytes),
+        ));
+        if fact.span.is_some() {
+            self.named += 1;
+        } else {
+            self.irregular += 1;
+        }
+        if let Some(previous) = self.facts.back() {
+            if fact.span.is_some() && previous.span.is_some() && !Self::in_order(previous, &fact) {
+                self.irregular += 1;
+            }
+        }
+        self.facts.push_back(fact);
+    }
+
+    fn pop_front(&mut self) -> Option<SealedPieceFact> {
+        let fact = self.facts.pop_front()?;
+        self.base = self.ends.pop_front().expect("one cumulative end per sealed piece");
+        if fact.span.is_some() {
+            self.named -= 1;
+        } else {
+            self.irregular -= 1;
+        }
+        if let Some(next) = self.facts.front() {
+            if fact.span.is_some() && next.span.is_some() && !Self::in_order(&fact, next) {
+                self.irregular -= 1;
+            }
+        }
+        Some(fact)
+    }
+
+    fn drain_front(&mut self, count: usize) {
+        for _ in 0..count {
+            if self.pop_front().is_none() {
+                break;
+            }
+        }
+    }
+
+    fn front(&self) -> Option<&SealedPieceFact> {
+        self.facts.front()
+    }
+
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, SealedPieceFact> {
+        self.facts.iter()
+    }
+
+    fn len(&self) -> usize {
+        self.facts.len()
+    }
+
+    /// Cumulative (records, bytes) of the first `count` pieces.
+    fn prefix(&self, count: usize) -> (u64, u64) {
+        let end = if count == 0 { self.base } else { self.ends[count - 1] };
+        (end.0 - self.base.0, end.1 - self.base.1)
+    }
+
+    /// On-disk bytes of every sealed piece.
+    fn bytes(&self) -> u64 {
+        self.prefix(self.facts.len()).1
+    }
+
+    /// Add this ledger's share of the gate's answer against `retain_from_sequence`.
+    fn summarize(&self, summary: &mut IndexLogGateSummary, retain_from_sequence: u64) {
+        if self.irregular > 0 {
+            for fact in &self.facts {
+                #[cfg(test)]
+                SEALED_FACTS_VISITED.with(|visited| visited.set(visited.get() + 1));
+                summary.pieces += 1;
+                summary.bytes = summary.bytes.saturating_add(fact.bytes);
+                if let Some(span) = fact.span {
+                    add_sealed_piece(summary, span, fact.bytes, retain_from_sequence);
+                }
+            }
+            return;
+        }
+        let (records, bytes) = self.prefix(self.facts.len());
+        summary.pieces += self.facts.len();
+        summary.pieces_named += self.named;
+        summary.bytes = summary.bytes.saturating_add(bytes);
+        summary.records = summary.records.saturating_add(records as usize);
+        // Every span is named and in order, so `end` is non-decreasing along the ledger.
+        let below = self.facts.partition_point(|fact| {
+            fact.span.expect("a regular ledger names every piece").end <= retain_from_sequence
+        });
+        let (removable_records, removable_bytes) = self.prefix(below);
+        summary.removable_records = summary.removable_records.saturating_add(removable_records as usize);
+        summary.removable_bytes = summary.removable_bytes.saturating_add(removable_bytes);
+        if let Some(straddling) = self.facts.get(below) {
+            let span = straddling.span.expect("a regular ledger names every piece");
+            let held = span.end.saturating_sub(span.start);
+            let removable = span.end.min(retain_from_sequence).saturating_sub(span.start);
+            summary.removable_records = summary.removable_records.saturating_add(removable as usize);
+            if held > 0 {
+                let share = (straddling.bytes as u128).saturating_mul(removable as u128) / held as u128;
+                summary.removable_bytes = summary
+                    .removable_bytes
+                    .saturating_add(u64::try_from(share).unwrap_or(u64::MAX));
+            }
+        }
+    }
+}
+
+impl From<VecDeque<SealedPieceFact>> for SealedLedger {
+    fn from(facts: VecDeque<SealedPieceFact>) -> Self {
+        let mut ledger = SealedLedger::default();
+        for fact in facts {
+            ledger.push_back(fact);
+        }
+        ledger
+    }
+}
+
+impl From<Vec<SealedPieceFact>> for SealedLedger {
+    fn from(facts: Vec<SealedPieceFact>) -> Self {
+        VecDeque::from(facts).into()
+    }
+}
+
+// Sealed pieces the gate visited one at a time on this thread: zero for a regular ledger, whatever
+// its length. Per thread so a test reads only its own gate calls.
+#[cfg(test)]
+thread_local! {
+    static SEALED_FACTS_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug)]
 struct IndexLogInner {
     shard_id: ShardId,
@@ -2733,7 +2895,7 @@ struct IndexLogInner {
     /// time a shard's gate is asked and updated at the seal and unlink boundaries. A successful
     /// sweep retains the remaining facts after verifying the inventory and syncing the directory.
     /// Absent means unknown. One writer store per log directory makes the facts reusable.
-    sealed_ledger_by_shard: HashMap<ShardId, VecDeque<SealedPieceFact>>,
+    sealed_ledger_by_shard: HashMap<ShardId, SealedLedger>,
     catalog_prefix_cursor: Option<catalog_prefix_gc::PrefixCursor>,
     sealed_catalog_inventory_verified: bool,
     verified_sealed_bytes: u64,
@@ -2823,7 +2985,7 @@ impl IndexLogInner {
                 bytes: metadata.len(),
             });
         }
-        self.sealed_ledger_by_shard.insert(shard_id, facts);
+        self.sealed_ledger_by_shard.insert(shard_id, facts.into());
     }
 
     fn reclaim_sealed_prefix(
@@ -2843,7 +3005,7 @@ impl IndexLogInner {
                         })
                     }) =>
                 {
-                    drop(ledger.drain(..removed.segments));
+                    ledger.drain_front(removed.segments);
                     if self.sealed_catalog_inventory_verified {
                         self.verified_sealed_bytes = self.verified_sealed_bytes.saturating_sub(removed.bytes);
                     }
@@ -3276,7 +3438,7 @@ fn log_len_bytes_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> u64 {
         let sealed = inner
             .sealed_ledger_by_shard
             .get(&shard_id)
-            .map(|ledger| ledger.iter().map(|fact| fact.bytes).sum::<u64>())
+            .map(SealedLedger::bytes)
             .unwrap_or(0);
         let active = index_log_path(&inner.root, shard_id)
             .metadata()
@@ -4458,13 +4620,9 @@ impl LocalIndexLogStore {
         // The sealed pieces from the ledger: no directory listing and no `stat` per piece once the
         // shard's ledger is kept. The arithmetic is the walk's own (`add_sealed_piece`).
         if let Some(ledger) = inner.sealed_ledger_by_shard.get(&shard_id) {
-            for fact in ledger {
-                summary.pieces += 1;
-                summary.bytes = summary.bytes.saturating_add(fact.bytes);
-                if let Some(span) = fact.span {
-                    add_sealed_piece(&mut summary, span, fact.bytes, retain_from_sequence);
-                }
-            }
+            // Running totals plus one binary search for the floor: no per-piece loop while the
+            // ledger is regular (see `SealedLedger`).
+            ledger.summarize(&mut summary, retain_from_sequence);
         }
         // The piece being written: one `stat`, then the append-maintained record boundaries when they
         // still describe the file, or one walk of the piece (at most the rolling threshold).
@@ -6653,6 +6811,121 @@ mod tests {
     }
 
     use super::*;
+
+    /// The gate's answer for a ledger as the per-piece loop computes it: the meaning the running
+    /// totals have to keep.
+    fn sealed_summary_by_loop(ledger: &SealedLedger, floor: u64) -> IndexLogGateSummary {
+        let mut summary = IndexLogGateSummary::default();
+        for fact in ledger.iter() {
+            summary.pieces += 1;
+            summary.bytes = summary.bytes.saturating_add(fact.bytes);
+            if let Some(span) = fact.span {
+                add_sealed_piece(&mut summary, span, fact.bytes, floor);
+            }
+        }
+        summary
+    }
+
+    fn sealed_fact(start: u64, end: u64, bytes: u64) -> SealedPieceFact {
+        SealedPieceFact {
+            path: PathBuf::from(format!("piece-{start}-{end}")),
+            span: Some(IndexSegmentSpan { start, end, max_applied_wal: 0 }),
+            bytes,
+        }
+    }
+
+    /// The running totals give the per-piece loop's answer after every seal and every unlink, at
+    /// every floor that can matter: below the log, on each piece's boundaries, inside each piece,
+    /// and above the log. The sequence of changes is fixed (a linear congruential stream, not a
+    /// seeded hash), and it includes the shapes that send the gate back to the loop -- a name
+    /// that does not parse and a piece out of order -- so both paths are held to the same answer,
+    /// and the test proves it took each of them.
+    #[test]
+    fn the_sealed_ledger_totals_give_the_per_piece_answer_through_every_seal_and_unlink() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        let mut ledger = SealedLedger::default();
+        let mut sequence = 1_u64;
+        let (mut regular_checks, mut irregular_checks) = (0_usize, 0_usize);
+        // Cycles of 200 changes: 150 that mostly seal, then 50 that unlink until the ledger is
+        // empty again. Odd cycles plant one irregular piece mid-growth -- alternately a name that
+        // does not parse and a piece behind its predecessor -- which the unlinks later clear, so
+        // the ledger goes regular -> irregular -> regular through pops alone.
+        for step in 0..2_000_u64 {
+            let (cycle, phase) = (step / 200, step % 200);
+            if phase == 75 && cycle % 2 == 1 {
+                if cycle % 4 == 1 {
+                    ledger.push_back(SealedPieceFact {
+                        path: PathBuf::from(format!("unparsed-{step}")),
+                        span: None,
+                        bytes: next() % 4_096,
+                    });
+                } else {
+                    let start = sequence.saturating_sub(30);
+                    ledger.push_back(sealed_fact(start, start + 3, 512));
+                }
+            } else if phase < 150 && next() % 5 != 0 {
+                // A sealed piece: usually contiguous, sometimes after a gap the sweep left.
+                let start = sequence + if next() % 4 == 0 { next() % 5 } else { 0 };
+                let end = start + 1 + next() % 40;
+                ledger.push_back(sealed_fact(start, end, 64 + next() % 65_536));
+                sequence = end;
+            } else if next() % 2 == 0 {
+                ledger.drain_front(1 + (next() % 4) as usize);
+            } else {
+                ledger.pop_front().map_or((), drop);
+            }
+            // Floors below, inside, on the edges of, and above a sample of the pieces.
+            let mut floors = vec![0, 1, sequence, sequence + 1, u64::MAX];
+            let stride = (ledger.len() / 8).max(1);
+            for fact in ledger.iter().step_by(stride) {
+                if let Some(span) = fact.span {
+                    floors.extend([span.start, span.start + 1, (span.start + span.end) / 2, span.end, span.end + 1]);
+                }
+            }
+            for floor in floors {
+                let mut by_totals = IndexLogGateSummary::default();
+                ledger.summarize(&mut by_totals, floor);
+                assert_eq!(by_totals, sealed_summary_by_loop(&ledger, floor),
+                           "step {step}, floor {floor}, {} pieces, irregular {}", ledger.len(), ledger.irregular);
+                if ledger.irregular == 0 { regular_checks += 1 } else { irregular_checks += 1 }
+            }
+        }
+        assert!(regular_checks > 1_000 && irregular_checks > 100,
+                "both paths must be exercised: regular {regular_checks}, irregular {irregular_checks}");
+    }
+
+    /// On a regular ledger the gate costs the same at ten pieces and at a hundred thousand: it
+    /// reads running totals and binary-searches the floor, visiting no piece one at a time.
+    #[test]
+    fn the_index_gate_visits_no_sealed_piece_on_a_regular_ledger_of_any_length() {
+        for pieces in [10_u64, 100_000] {
+            let mut ledger = SealedLedger::default();
+            for piece in 0..pieces {
+                ledger.push_back(sealed_fact(piece * 16, piece * 16 + 16, 4_096));
+            }
+            let floor = pieces * 8 + 5;
+            let visited_before = SEALED_FACTS_VISITED.with(std::cell::Cell::get);
+            let mut summary = IndexLogGateSummary::default();
+            ledger.summarize(&mut summary, floor);
+            assert_eq!(SEALED_FACTS_VISITED.with(std::cell::Cell::get), visited_before,
+                       "{pieces} pieces: the gate walked the ledger");
+            assert_eq!(summary, sealed_summary_by_loop(&ledger, floor));
+            assert_eq!(summary.removable_records as u64, floor, "every sequence below the floor");
+            assert_eq!(summary.pieces, pieces as usize);
+        }
+        // The control: one unparsed name sends the gate back to the loop, and the counter sees it.
+        let mut ledger = SealedLedger::default();
+        ledger.push_back(sealed_fact(0, 16, 4_096));
+        ledger.push_back(SealedPieceFact { path: PathBuf::from("unparsed"), span: None, bytes: 9 });
+        let visited_before = SEALED_FACTS_VISITED.with(std::cell::Cell::get);
+        ledger.summarize(&mut IndexLogGateSummary::default(), 8);
+        assert_eq!(SEALED_FACTS_VISITED.with(std::cell::Cell::get), visited_before + 2,
+                   "the counter must see a walk when one happens");
+    }
 
     #[test]
     fn cached_active_span_matches_disk_and_is_cleared_by_rewrite() {
