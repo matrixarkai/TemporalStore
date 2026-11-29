@@ -669,30 +669,44 @@ fn terminal_receipt_distinguishes_failed_tail_from_published_image() {
     assert_receipt_field(&receipt, "status", "ok");
 }
 
-/// Overwrite every byte of the named slabs' files with zeros, keeping their lengths: a read served
-/// from one of them can no longer return the value that was written there.
-fn zero_slab_files(blocks: &std::path::Path, slab_ids: &BTreeSet<u64>) -> usize {
-    let names: BTreeSet<String> = slab_ids.iter().map(|id| format!("block_segment_{id:020}.seg")).collect();
-    let mut zeroed = 0;
-    let mut pending = vec![blocks.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if names.contains(&entry.file_name().to_string_lossy().to_string()) {
-                let length = std::fs::metadata(&path).unwrap().len() as usize;
-                std::fs::write(&path, vec![0u8; length]).unwrap();
-                zeroed += 1;
-            }
+/// Write `expected` in two batches. The write path confirms the bucket index (`promote_scan_done`)
+/// when a batch lands on a shard that already holds entries, so a shard written once never reaches
+/// the record-only finish, which needs that confirmation. A live shard has always written twice.
+fn seed_confirmed(engine: &TemporalEngine, expected: &BTreeMap<String, Vec<u8>>) {
+    let mut commands: Vec<Command> = expected.iter()
+        .map(|(key, value)| Command::StringSet { key: key.clone(), value: value.clone() })
+        .collect();
+    let last = commands.pop().expect("at least one key");
+    assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands: vec![last] }).status.ok);
+    assert!(engine.shards.with_state(1, |shard| shard.expect("shard").promote_scan_done),
+        "the second write must confirm the bucket index");
+}
+
+/// Run the storage manager's block reclaim, the path that deletes slabs in service, until none of
+/// `slabs` is left or `rounds` cycles have run. Returns whether every one of them is gone.
+fn reclaim_until_gone(engine: &TemporalEngine, slabs: &BTreeSet<u64>, rounds: usize) -> bool {
+    for _ in 0..rounds {
+        let cycle = engine.run_storage_manager_cycle(crate::engine::reports::StorageManagerCycleRequest {
+            shard_id: 1, enable_prepare: false, enable_wal_reclaim: false,
+            enable_evict: false, enable_expire: false, enable_block_reclaim: true,
+            enable_block_compaction: false, enable_index_gc: false,
+            min_undumped_wal_records: u64::MAX, min_undumped_wal_bytes: u64::MAX,
+            max_dump_buckets_per_round: 0,
+            ..crate::engine::reports::StorageManagerCycleRequest::default()
+        });
+        assert!(cycle.errors.is_empty(), "block reclaim failed: {:?}", cycle.errors);
+        let present = engine.block_store.slab_ids().unwrap();
+        if slabs.iter().all(|slab| !present.contains(slab)) {
+            return true;
         }
     }
-    zeroed
+    false
 }
 
 /// A pass whose finish takes the record-only route; `fail_tail` makes the final relocation append fail,
-/// which must send the finish back to publishing the image. Both cases then destroy the old slabs'
-/// bytes and reopen: every key must read back from where the pass moved it.
+/// which must send the finish back to publishing the image. Both cases then let block reclaim delete
+/// the old slabs and restart: every key must read back from where the pass moved it.
 fn finish_without_image_case(keys: usize, fail_tail: bool) -> String {
     use super::compaction_slices::{FAIL_FINAL_RELOCATION_APPEND, FINISH_WITHOUT_IMAGE, PASS_SUMMARY};
     struct Reset;
@@ -709,10 +723,7 @@ fn finish_without_image_case(keys: usize, fail_tail: bool) -> String {
     let expected: BTreeMap<_, _> = (0..keys)
         .map(|i| (format!("recorded-{i}"), value_of(i, 0)))
         .collect();
-    let commands = expected.iter()
-        .map(|(key, value)| Command::StringSet { key: key.clone(), value: value.clone() })
-        .collect();
-    assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    seed_confirmed(&engine, &expected);
     // A durable base that names every key at its old address.
     engine.flush_shard_index(1);
     let base_before = std::fs::read(engine.index_path(1)).expect("a base index was written");
@@ -735,11 +746,10 @@ fn finish_without_image_case(keys: usize, fail_tail: bool) -> String {
     } else {
         assert_eq!(base_after, base_before, "a pass carried by its records wrote an image: {receipt}");
     }
+    // THE OLD SLABS ARE RECLAIMED: nothing pins them any more, so block reclaim deletes them.
+    assert!(reclaim_until_gone(&engine, &drain, 64), "block reclaim never deleted the drained slabs: {receipt}");
     drop(engine);
 
-    // THE OLD SLABS ARE RECLAIMED: nothing pins them any more, so their bytes may be gone.
-    assert_eq!(zero_slab_files(&dir.path().join("blocks"), &drain), drain.len(),
-        "every drained slab file was found and destroyed");
     let reopened = open(dir.path());
     for (key, value) in &expected {
         assert_eq!(read(&reopened, key).as_ref(), Some(value), "after the old slabs are gone: {key}");
@@ -788,10 +798,11 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
 }
 
 /// A CRASH IN THE MIDDLE OF A RECORD-ONLY FINISH. The files are copied as they stand at the crash
-/// point and reopened. Before the last records are appended, the old slabs must still be pinned: a
-/// reopen from that copy reads the last batch's keys from them. After the records are durable and
-/// before the pin is released, the reopen must fold every record: the copy's old slabs are zeroed,
-/// so a key it does not fold reads back wrong.
+/// point and reopened, and block reclaim runs on the reopened copy before a second restart. Before the
+/// last records are appended, the old slabs must still be pinned, and after the crash reclaim must keep
+/// them: the last batch's keys are read from them. After the records are durable and before the pin
+/// is released, the reopen must fold every record, so reclaim may delete the old slabs and every key
+/// still reads back from where the pass moved it.
 fn finish_crash_case(before_pin_release: bool) {
     use super::compaction_slices::{
         FINISH_WITHOUT_IMAGE, NO_IMAGE_BEFORE_LAST_RECORD, NO_IMAGE_BEFORE_PIN_RELEASE, PASS_SUMMARY,
@@ -813,10 +824,7 @@ fn finish_crash_case(before_pin_release: bool) {
     let expected: BTreeMap<_, _> = (0..keys)
         .map(|i| (format!("crash-{i}"), value_of(i, 0)))
         .collect();
-    let commands = expected.iter()
-        .map(|(key, value)| Command::StringSet { key: key.clone(), value: value.clone() })
-        .collect();
-    assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    seed_confirmed(&engine, &expected);
     engine.flush_shard_index(1);
     let drain: BTreeSet<u64> = engine.block_store.slab_ids().unwrap().into_iter().collect();
     engine.block_store.roll_slab_for_shard(1).unwrap();
@@ -851,10 +859,14 @@ fn finish_crash_case(before_pin_release: bool) {
     drop(engine);
 
     let copy = crashed.path().join("copy");
+    let recovered = open(&copy);
+    let gone = reclaim_until_gone(&recovered, &drain, 64);
     if before_pin_release {
-        assert_eq!(zero_slab_files(&copy.join("blocks"), &drain), drain.len(),
-            "every drained slab file was found in the crash copy and destroyed");
+        assert!(gone, "the records are durable, yet block reclaim kept the drained slabs");
+    } else {
+        assert!(!gone, "block reclaim deleted slabs that the last batch's keys still live on");
     }
+    drop(recovered);
     let reopened = open(&copy);
     for (key, value) in &expected {
         assert_eq!(read(&reopened, key).as_ref(), Some(value), "after the crash: {key}");
