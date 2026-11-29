@@ -60,6 +60,82 @@ fn claim_after_clear(move_after_capture: bool) -> (bool, u64) {
     })
 }
 
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+fn restore_tree(snapshot: &std::path::Path, live: &std::path::Path) {
+    if live.exists() {
+        std::fs::remove_dir_all(live).unwrap();
+    }
+    if snapshot.exists() {
+        copy_tree(snapshot, live);
+    }
+}
+
+/// The dump re-points each moved key at its new block before one sync covers all of them. A crash
+/// in that window loses the block bytes, but nothing durable names them: the served index and the
+/// manifests still name the log records, and the records are still there because the buckets'
+/// dirty claims pin them. The reopen must read every key from its log record.
+#[test]
+fn a_crash_between_the_move_and_its_sync_reads_every_key_from_the_log() {
+    const KEYS: usize = 40;
+    let _on = crate::engine::value_once_in_test(true);
+    let dir = tempfile::tempdir().unwrap();
+    let saved = tempfile::tempdir().unwrap();
+    let value = |item: usize| format!("crash-window-value-{item:03}").into_bytes();
+    let engine = open(dir.path());
+    for item in 0..KEYS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("crash-key-{item:03}"), value: value(item) },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    // The durable state a crash falls back to: a served index naming the log addresses.
+    engine.flush_shard_index(1);
+    assert_eq!(engine.wal_resident_block_count(1), KEYS, "every value must be log-resident before the move");
+    for part in ["blocks", "cache"] {
+        if dir.path().join(part).exists() {
+            copy_tree(&dir.path().join(part), &saved.path().join(part));
+        }
+    }
+    let moved = engine.materialize_resident_blocks_in_buckets(1, &std::collections::BTreeSet::new());
+    assert_eq!(moved, KEYS, "the move must re-point every value");
+    // NON-VACUITY: the live index now names blocks, so a reopen that still finds the values found
+    // them somewhere other than where this process last pointed.
+    assert_eq!(engine.wal_resident_block_count(1), 0, "the move left values log-resident");
+    // The crash: no sync, no dump, no flush; the block bytes written since the snapshot are lost.
+    drop(engine);
+    for part in ["blocks", "cache"] {
+        restore_tree(&saved.path().join(part), &dir.path().join(part));
+    }
+
+    let reopened = open(dir.path());
+    assert!(reopened.synthetic_address_count_for_test(1) > 0,
+        "the reopened index does not name the log records, so this did not test the crash window");
+    let wrong: Vec<usize> = (0..KEYS)
+        .filter(|item| {
+            let response = reopened.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key: format!("crash-key-{item:03}") },
+            });
+            !matches!(&response.response, CommandResponse::Bytes { value: Some(bytes) } if *bytes == value(*item))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{} of {KEYS} keys unreadable after a crash before the move's sync, first {:?}",
+        wrong.len(), &wrong[..wrong.len().min(5)]);
+}
+
 #[test]
 fn a_move_after_the_capture_leaves_the_claim_in_place() {
     let (dirty, claim) = claim_after_clear(true);
