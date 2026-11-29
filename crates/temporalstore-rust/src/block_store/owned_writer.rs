@@ -2615,19 +2615,19 @@ mod tests {
                 .max(inner.slabs.last_key_value().map_or(0, |(id, _)| *id))
                 + 1
         };
-        let colliding_temp = slab_path(root, blocked_id).with_extension("writing");
-        fs::write(&colliding_temp, b"occupied").unwrap();
+        // Fail the publication between writing the new incarnation and naming it.
+        super::super::slab_operations::ERROR.with(|slot| slot.set(Some("identity_before_rename")));
+        let failed = store.roll_slab_for_shard(0);
+        super::super::slab_operations::ERROR.with(|slot| slot.set(None));
         assert!(matches!(
-            store.roll_slab_for_shard(0),
-            Err(BlockStoreError::Io(error)) if error.kind() == ErrorKind::AlreadyExists
+            failed,
+            Err(BlockStoreError::Io(error)) if error.to_string().contains("injected slab identity_before_rename failure")
         ));
-        assert_eq!(fs::read(&colliding_temp).unwrap(), b"occupied");
         assert!(!slab_path(root, blocked_id).exists());
         assert_eq!(stored_slab_owner(root, blocked_id).unwrap(), Some(0));
         assert_eq!(fs::read(cursor_path(root, 0)).unwrap(), old_cursor);
         assert_eq!(fs::read(cursor_path(root, 42)).unwrap(), peer_cursor);
         assert_eq!(store.active_block_slab_ids(), active);
-        fs::remove_file(colliding_temp).unwrap();
         drop(store);
 
         let reopened = BlockStore::new(root);
