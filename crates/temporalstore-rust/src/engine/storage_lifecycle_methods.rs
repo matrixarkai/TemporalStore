@@ -317,6 +317,9 @@ pub fn reset_storage_plan_build_counts() {
 #[cfg(test)]
 thread_local! {
     static DUMP_RANK_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether the last plan on this thread was a round's plan that had dirty objects and still
+    /// skipped the whole-shard listing, which is the case the round's change is about.
+    pub(crate) static ROUND_PLAN_SKIPPED_SUMMARIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn oldest_dirty_buckets(
@@ -476,6 +479,25 @@ impl TemporalEngine {
         self.storage_lifecycle_plan_with_report_details(request, true)
     }
 
+    /// The detailed plan a maintenance ROUND acts on, without listing the shard's live blocks to
+    /// report them.
+    ///
+    /// [`Self::storage_lifecycle_plan`] lists every live block of the shard under one read of it
+    /// (`bucket_storage_summaries`) whenever any object is dirty, and the round used it only for
+    /// report figures: per-bucket bytes, block refs and the bucket count. The dump selection does
+    /// not need it -- every dirty bucket's node is in its own claims, so the claims rank the same
+    /// buckets in the same order -- and that read held every writer of the shard for as long as the
+    /// listing took. This plan leaves `bucket_summaries` as `None`, which every reader already
+    /// treats as NOT MEASURED, exactly as on a round with no dirty bucket. The one exception keeps
+    /// the selection exact: a dirty-set bucket whose node is not marked dirty cannot be ranked from
+    /// its claim alone, and then the listing is taken as before.
+    pub(crate) fn storage_lifecycle_plan_for_round(
+        &self,
+        request: StorageLifecycleRequest,
+    ) -> StorageLifecyclePlan {
+        self.storage_lifecycle_plan_and_pressure_with_inventory(request, true, true, false).0
+    }
+
     pub(crate) fn storage_lifecycle_plan_with_report_details(
         &self,
         request: StorageLifecycleRequest,
@@ -490,7 +512,7 @@ impl TemporalEngine {
         detailed_report: bool,
     ) -> (StorageLifecyclePlan, u64) {
         // The pressure signal and dump decision use the same captured dirty claims.
-        self.storage_lifecycle_plan_and_pressure_with_inventory(request, detailed_report, detailed_report)
+        self.storage_lifecycle_plan_and_pressure_with_inventory(request, detailed_report, detailed_report, true)
     }
 
     fn storage_lifecycle_plan_with_inventory(
@@ -499,7 +521,7 @@ impl TemporalEngine {
         detailed_report: bool,
         authoritative_inventory: bool,
     ) -> StorageLifecyclePlan {
-        self.storage_lifecycle_plan_and_pressure_with_inventory(request, detailed_report, authoritative_inventory).0
+        self.storage_lifecycle_plan_and_pressure_with_inventory(request, detailed_report, authoritative_inventory, true).0
     }
 
     fn storage_lifecycle_plan_and_pressure_with_inventory(
@@ -507,6 +529,9 @@ impl TemporalEngine {
         request: StorageLifecycleRequest,
         detailed_report: bool,
         authoritative_inventory: bool,
+        // Whether a detailed plan lists the shard's live blocks for its report figures. Only
+        // `storage_lifecycle_plan_for_round` passes false.
+        with_bucket_summaries: bool,
     ) -> (StorageLifecyclePlan, u64) {
         LIFECYCLE_PLAN_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // DO NOT WALK THE SHARD TO FIND OUT THERE IS NOTHING TO DO.
@@ -569,7 +594,7 @@ impl TemporalEngine {
                         ranked_ids: None,
                     });
                 }
-                let claims_are_summarized = detailed_report || all_marked_dirty;
+                let claims_are_summarized = (detailed_report && with_bucket_summaries) || all_marked_dirty;
                 (
                     !shard.dirty_objects.is_empty(),
                     claims,
@@ -612,13 +637,19 @@ impl TemporalEngine {
         // only buckets that hold a dirty claim (`rank_dirty_buckets` looks each candidate up in
         // `dirty_claims`), and orders them by the oldest undumped write, then by whether the newest
         // dump covers them. `oldest_dirty_bucket_claims` asks exactly that of the claims and the
-        // newest manifest's bucket list, so execution ranks from what the one read above already
-        // holds. The listing was a read of every ref holder in the shard under one hold, 82 ms at
-        // 100k keys and 184 ms at 300k in the quiet round, to compute a tiebreak.
+        // newest manifest's bucket list, so a plan ranks from what the one read above already
+        // holds. The listing is a read of every ref holder in the shard under one hold: 82 ms at
+        // 100k keys and 184 ms at 300k in a quiet round.
         //
-        // A detailed report still lists the shard, because the report carries the summaries.
+        // So the shard is listed only for a detailed plan that asks for its summaries, because
+        // that report carries them. A round's plan (`storage_lifecycle_plan_for_round`) and an
+        // execution plan take no listing.
+        #[cfg(test)]
+        ROUND_PLAN_SKIPPED_SUMMARIES.with(|skipped| {
+            skipped.set(shard_has_dirty_objects && detailed_report && !with_bucket_summaries)
+        });
         let mut bucket_summaries: Option<Vec<BucketStorageSummary>> = (shard_has_dirty_objects
-            && detailed_report)
+            && detailed_report && with_bucket_summaries)
             .then(|| self.bucket_storage_summaries(request.shard_id));
         // Select the least-recently-dumped (most overdue) dirty buckets first, matching the
         // WAL-reclaim routine's oldest-first-dirty ordering (dirty buckets are consumed

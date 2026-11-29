@@ -744,3 +744,5 @@ mod a_set_with_a_live_member_always_lists_it;
 mod a_compaction_pass_pins_the_bound_slabs_without_listing_the_root;
 #[path = "tests/a_dump_selection_lists_no_shard.rs"]
 mod a_dump_selection_lists_no_shard;
+#[path = "tests/a_round_plan_does_not_list_the_shard_to_report_it.rs"]
+mod a_round_plan_does_not_list_the_shard_to_report_it;

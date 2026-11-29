@@ -12,7 +12,7 @@
 #![allow(clippy::all)]
 use super::*;
 
-use crate::engine::bucket_summary_snapshot::SUMMARY_LISTINGS_FOR_TEST;
+use crate::engine::bucket_summary_snapshot::WHOLE_SHARD_SUMMARY_CAPTURES;
 
 fn open(dir: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
@@ -48,8 +48,8 @@ fn write(engine: &TemporalEngine, from: usize, to: usize, generation: usize) {
     }
 }
 
-fn listings() -> usize {
-    SUMMARY_LISTINGS_FOR_TEST.with(|count| count.get())
+fn listings() -> u64 {
+    WHOLE_SHARD_SUMMARY_CAPTURES.with(|count| count.get())
 }
 
 #[test]
