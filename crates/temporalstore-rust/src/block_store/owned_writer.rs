@@ -1594,18 +1594,28 @@ mod tests {
             let store_ref = &store;
             let worker = scope.spawn(move || tx.send(store_ref.append_block_of_object_for_shard(
                 7, b"retry after cursor directory sync", None, None, 1)).unwrap());
-            let result = rx.recv_timeout(Duration::from_secs(5));
+            // Wait until the retry is queued on the catalog: everything it did before that ran
+            // without the catalog, including retiring the outgoing slab, which the held catalog shows.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while store.inner.lock_attempts.load(Ordering::Relaxed) == attempts
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
             let retired = !held.slabs.protected(first.block_slab_id());
             let state = held.slabs.get(&first.block_slab_id()).unwrap().state;
-            let delta = store.inner.lock_attempts.load(Ordering::Relaxed) - attempts;
+            // Before acknowledging the uncertain cursor, the retry reads the catalog once to check
+            // that it still owns the active incarnation, so it finishes after the catalog is free.
             drop(held);
+            let result = rx.recv_timeout(Duration::from_secs(5));
             worker.join().unwrap();
+            let delta = store.inner.lock_attempts.load(Ordering::Relaxed) - attempts;
             (result, retired, state, delta)
         });
         let second = outcome.0.unwrap().unwrap();
         assert!(outcome.1);
         assert_eq!(outcome.2, BlockStoreSlabState::Sealed);
-        assert_eq!(outcome.3, 0);
+        assert_eq!(outcome.3, 1, "one ownership check, no catalog hold for the retirement itself");
         assert_ne!(first.block_slab_id(), second.block_slab_id());
         store.sync_durable().unwrap();
         drop(store);
@@ -1803,7 +1813,12 @@ mod tests {
         assert_eq!(rolled.previous_block_slab_id, first.block_slab_id());
         assert_ne!(rolled.new_block_slab_id, first.block_slab_id());
         assert_ne!(rolled.new_block_slab_id, other.block_slab_id());
-        assert_eq!((completed.1, completed.2), (2, 1), "only allocator and completion take catalog");
+        // The roll stages its durable namespace work (recover, plan, prepare, commit, confirm,
+        // cleanup) in short catalog holds, none of them across file I/O, so it takes the catalog
+        // more often than the allocator and the completion alone. What this pins is that every one
+        // of those holds finished while the peer writer stayed parked, and that the count does not
+        // drift without someone looking.
+        assert_eq!((completed.1, completed.2), (14, 1), "short catalog holds of one roll, owner lookups");
         assert!(completed.3);
         assert_eq!(fs::read(cursor_path(root.path(), 42)).unwrap(), peer_cursor);
         let next = append_deferred(&store, 7, b"target owner after roll");

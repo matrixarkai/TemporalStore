@@ -15,7 +15,7 @@ GROUP_COUNTS = dict(prepare=8, record=9, active=7, api_open_io=2, retirement=1,
                     accounting=8, accounting_math=2, accounting_batch=2, ppm_precision=5)
 EXISTING_COUNT = 73
 NEW_COUNT = 44
-ROWS_SHA256 = '4eb0bb57e5a7a8912db019c76beac81a44136f1cb4e8ddfff8f957c50a31934e'
+ROWS_SHA256 = '7cf962459f5299e37c0c4efb49af1ec16ea3e3d0320e13e3e23197dffd0ff40a'
 REPLACEMENT = {
     'from': 'block_store::owned_writer::tests::parked_accounting_blocks_both_owners_but_not_catalog_or_record_access',
     'to': 'block_store::owned_writer::tests::legacy_accounting_pause_does_not_block_owned_appends_or_catalog_records',
@@ -79,7 +79,7 @@ def main():
     rows = controls_from(json.loads((here / 'owned_slab_locking_controls.json').read_text()))
     folder = Path(os.environ.get('RUNNER_TEMP', tempfile.gettempdir())) / 'owned-slab-locking'
     folder.mkdir(parents=True, exist_ok=True)
-    receipt = dict(status='running', complete=False, expected=len(rows), results=[], started_at=time.time(),
+    receipt = dict(status='running', complete=False, expected=len(rows), results=[], failures=[], started_at=time.time(),
                    controls_sha256=ROWS_SHA256, replacement_mapping=REPLACEMENT)
     path = folder / 'receipt.json'
     write_receipt(path, receipt)
@@ -102,9 +102,20 @@ def main():
                     process.wait()
                     raise
             if log.stat().st_size > 8 * 1024 * 1024: raise ValueError('control log exceeded bounded size')
-            summary = require_one_pass(row['selector'], log.read_text(encoding='utf-8', errors='replace'), code)
+            # A failed control is recorded and the run goes on, so one run names every red
+            # control. The gate still passes only when every control passes.
+            try:
+                summary = require_one_pass(row['selector'], log.read_text(encoding='utf-8', errors='replace'), code)
+            except ValueError as failure:
+                print(f'FAILED {failure} (log {log.name})', flush=True)
+                receipt['failures'].append(dict(selector=row['selector'], log=log.name, exit_code=code, error=str(failure)))
+                write_receipt(path, receipt)
+                continue
             receipt['results'].append(dict(selector=row['selector'], command=argv, exit_code=code, summary=summary))
             write_receipt(path, receipt)
+        if receipt['failures']:
+            raise ValueError(f"{len(receipt['failures'])} of {receipt['expected']} controls failed: "
+                             + ', '.join(failure['selector'] for failure in receipt['failures']))
         if len(receipt['results']) != receipt['expected']: raise ValueError('control list did not finish')
         receipt.update(status='passed', complete=True)
     except BaseException as error:
