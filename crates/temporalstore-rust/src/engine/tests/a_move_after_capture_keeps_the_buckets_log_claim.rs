@@ -142,3 +142,50 @@ fn without_a_move_the_clear_does_zero_the_claim() {
     let (dirty, claim) = claim_after_clear(false);
     assert!(!dirty && claim == 0, "a bucket unchanged since the capture kept dirty {dirty}, claim {claim}");
 }
+
+/// THE MOVE FOR A DUMP'S BUCKETS TAKES EXACTLY THOSE BUCKETS' VALUES, IN ONE WALK.
+///
+/// The bucket test rides on the capture's walk of the strings instead of a walk of its own. What
+/// must not change is the set moved: every log-resident value routed to a selected bucket, and no
+/// other. The two selected buckets are the ones holding the most keys, so a selection that took too
+/// few or too many would show in the counts on both sides.
+#[test]
+fn a_bucket_scoped_move_takes_exactly_the_selected_buckets_values() {
+    const KEYS: usize = 300;
+    let _on = crate::engine::value_once_in_test(true);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let keys = (0..KEYS).map(|item| format!("scoped-move-{item:05}")).collect::<Vec<_>>();
+    for key in &keys {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: key.clone(), value: format!("value-of-{key}").into_bytes() },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    assert_eq!(engine.wal_resident_block_count(1), KEYS, "every value must start log-resident");
+    let mut by_bucket = std::collections::BTreeMap::<u32, usize>::new();
+    for key in &keys {
+        *by_bucket.entry(engine.routing_bucket_for_key(1, key)).or_default() += 1;
+    }
+    let mut ranked = by_bucket.iter().map(|(bucket, count)| (*count, *bucket)).collect::<Vec<_>>();
+    ranked.sort_unstable_by(|left, right| right.cmp(left));
+    let selected = ranked.iter().take(2).map(|(_, bucket)| *bucket).collect::<std::collections::BTreeSet<_>>();
+    let expected = selected.iter().map(|bucket| by_bucket[bucket]).sum::<usize>();
+    // NON-VACUITY: the selection holds keys, and keys remain outside it.
+    assert!(expected > 0 && expected < KEYS, "selected {expected} of {KEYS}");
+
+    assert_eq!(engine.materialize_resident_blocks_in_buckets(1, &selected), expected,
+        "the move must take every log-resident value of the selected buckets and nothing else");
+    assert_eq!(engine.wal_resident_block_count(1), KEYS - expected,
+        "the values outside the selected buckets must stay log-resident");
+    // A second call finds nothing left to move in those buckets.
+    assert_eq!(engine.materialize_resident_blocks_in_buckets(1, &selected), 0);
+    engine.cache().invalidate_shard(1).unwrap();
+    for key in &keys {
+        let response = engine.execute(ExecuteRequest { shard_id: 1, command: Command::StringGet { key: key.clone() } });
+        assert!(matches!(&response.response,
+            CommandResponse::Bytes { value: Some(bytes) } if *bytes == format!("value-of-{key}").into_bytes()),
+            "{key} reads wrong after the move");
+    }
+}

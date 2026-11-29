@@ -2968,33 +2968,18 @@ impl TemporalEngine {
         if self.wal_resident_block_count(shard_id) == 0 {
             return 0;
         }
-        let Some(handle) = self.shards.handle(shard_id) else {
-            return 0;
-        };
-        let wanted: std::collections::HashSet<u64> = handle
-            .with_read(|state| {
-                let shard = state?;
-                let (start, end) = shard.routing_range();
-                Some(
-                    shard
-                        .strings()
-                        .iter()
-                        .filter(|(_, slot)| {
-                            crate::wal_record::is_wal_resident(slot.address().block_slab_id())
-                        })
-                        .filter(|(key, _)| {
-                            buckets.is_empty()
-                                || buckets.contains(&super::hashing::block_routing_bucket(key, start, end))
-                        })
-                        .map(|(key, _)| super::stable_block_object_id(shard_id, "string", key))
-                        .collect(),
-                )
-            })
-            .unwrap_or_default();
-        if wanted.is_empty() {
-            return 0;
-        }
-        self.materialize_resident_blocks_where(shard_id, |object_id| wanted.contains(&object_id))
+        // ONE WALK OF THE STRINGS, NOT TWO. The bucket test rides on the capture's own walk, so the
+        // shard is read once under its guard, and the routing bucket is hashed outside it, once per
+        // resident key. The bucket's object index holds hashed ids with no way back to a key, so the
+        // strings are still where the keys are found.
+        self.materialize_selected_resident_blocks(
+            shard_id,
+            |key, _, (start, end)| {
+                buckets.is_empty()
+                    || buckets.contains(&super::hashing::block_routing_bucket(key, start, end))
+            },
+            |_| {},
+        )
     }
 
     /// Moves every log-resident CONTAINER element of the given routing buckets into a block --
@@ -3119,6 +3104,16 @@ impl TemporalEngine {
         shard_id: ShardId,
         wanted: impl Fn(u64) -> bool,
     ) -> Option<ResidentStringCapture> {
+        self.capture_selected_resident_string_blocks(shard_id, |_, object_id, _| wanted(object_id))
+    }
+
+    /// The capture, selecting on the key, its object id and the shard's routing range together, so
+    /// a caller that selects by bucket needs no walk of its own.
+    fn capture_selected_resident_string_blocks(
+        &self,
+        shard_id: ShardId,
+        select: impl Fn(&str, u64, (u32, u32)) -> bool,
+    ) -> Option<ResidentStringCapture> {
         let handle = self.shards.handle(shard_id)?;
         let (resident, start, end) = handle.with_read(|state| {
             let shard = state?;
@@ -3136,7 +3131,7 @@ impl TemporalEngine {
         let mut addresses = Vec::new();
         for (key, address) in resident {
             let object_id = super::stable_block_object_id(shard_id, "string", &key);
-            if wanted(object_id) {
+            if select(&key, object_id, (start, end)) {
                 addresses.push((key, address, object_id));
             }
         }
@@ -3147,13 +3142,26 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         wanted: impl Fn(u64) -> bool,
+        before_publish: impl FnMut(&str),
+    ) -> usize {
+        self.materialize_selected_resident_blocks(
+            shard_id,
+            |_, object_id, _| wanted(object_id),
+            before_publish,
+        )
+    }
+
+    fn materialize_selected_resident_blocks(
+        &self,
+        shard_id: ShardId,
+        select: impl Fn(&str, u64, (u32, u32)) -> bool,
         mut before_publish: impl FnMut(&str),
     ) -> usize {
         // The range is read under the same guard as the addresses, so a block is read and
         // rewritten under the bucket the shard is actually loaded on.
         let Some(ResidentStringCapture {
             handle, addresses, start: start_routing_bucket, end: end_routing_bucket,
-        }) = self.capture_resident_string_blocks(shard_id, wanted)
+        }) = self.capture_selected_resident_string_blocks(shard_id, select)
         else {
             return 0;
         };
