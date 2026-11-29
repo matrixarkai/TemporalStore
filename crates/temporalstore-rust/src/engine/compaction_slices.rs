@@ -99,6 +99,22 @@ thread_local! {
     };
 }
 
+/// What one guarded step of a pass hands back: its result, or a finished pass whose image is to be
+/// written once the shard guard is released.
+enum SliceStep {
+    Finished(Result<SliceProgress, Status>),
+    PublishOffGuard(Box<OffGuardPublish>),
+}
+
+/// A finished pass and the checkpoint captured for it under the guard: the image, the WAL anchor it
+/// reflects, and the publication it must be written as.
+struct OffGuardPublish {
+    pass: SlicedPass,
+    capture: state::checkpoint_capture::ShardCheckpointCapture,
+    anchor: u64,
+    publication: checkpoint_publication::CheckpointPublication,
+}
+
 /// Keys a slice moves when the caller does not say.
 pub(crate) const COMPACTION_SLICE_KEYS: usize = 128;
 
@@ -279,7 +295,7 @@ impl TemporalEngine {
                 self.flush_relocation_records(shard_id, pass, true);
             }
         }
-        self.shards.with_state_mut(shard_id, |shard| {
+        let step = self.shards.with_state_mut(shard_id, |shard| {
             let Some(shard) = shard else {
                 *slot = None;
                 return Err(Status::error("shard_not_loaded", "shard is not loaded"));
@@ -296,7 +312,7 @@ impl TemporalEngine {
                 phase_timing("setup", shard_id, started);
                 match begun {
                     Some(pass) => *slot = Some(pass),
-                    None => return Ok(SliceProgress::Done),
+                    None => return Ok(SliceStep::Finished(Ok(SliceProgress::Done))),
                 }
             }
             let slice_started = std::time::Instant::now();
@@ -331,9 +347,28 @@ impl TemporalEngine {
                     pass.remaining_keys.is_empty()
                 };
             if !pass_ended {
-                return Ok(SliceProgress::More);
+                return Ok(SliceStep::Finished(Ok(SliceProgress::More)));
             }
             let mut pass = slot.take().expect("the pass is in flight");
+            // THE IMAGE IS CUT OUTSIDE THE SHARD GUARD when nothing in the finish needs the guard past
+            // the capture: no log-resident block to retire. Under the guard the finish only completes
+            // the index, refreshes the flags and captures; the barrier, the serialize and the durable
+            // write run after the guard is released (see `publish_off_guard`).
+            if moved.is_ok() && self.finish_can_publish_off_guard(shard_id, &pass) {
+                let started = std::time::Instant::now();
+                return Ok(match self.prepare_off_guard_publish(
+                    shard_id, shard, pass, start_routing_bucket, end_routing_bucket,
+                ) {
+                    Ok(publish) => {
+                        phase_timing("finish_guarded", shard_id, started);
+                        SliceStep::PublishOffGuard(Box::new(publish))
+                    }
+                    Err((pass, status)) => {
+                        pass_summary(shard_id, &pass, false);
+                        SliceStep::Finished(Err(status))
+                    }
+                });
+            }
             let result = match moved {
                 Err(err) => Err(self.fail_pass(shard_id, shard, &mut pass, err)),
                 Ok(()) => {
@@ -346,8 +381,110 @@ impl TemporalEngine {
                 }
             };
             pass_summary(shard_id, &pass, result.is_ok());
-            result
-        })
+            Ok(SliceStep::Finished(result))
+        })?;
+        match step {
+            SliceStep::Finished(result) => result,
+            SliceStep::PublishOffGuard(publish) => {
+                // The pass slot is still held, so no other pass of this shard can begin while the
+                // image is written; writers run.
+                let started = std::time::Instant::now();
+                let (pass, result) = self.publish_off_guard(shard_id, *publish);
+                phase_timing("finish", shard_id, started);
+                pass_summary(shard_id, &pass, result.is_ok());
+                result.map(|()| SliceProgress::Done)
+            }
+        }
+    }
+
+    /// Whether this pass's finish can write its image outside the shard guard: no log-resident
+    /// block registration to retire, because retiring one needs the served state under the guard
+    /// after the image is durable (`publish_compacted_container_index`).
+    fn finish_can_publish_off_guard(&self, shard_id: ShardId, pass: &SlicedPass) -> bool {
+        pass.retired_container_wal_blocks.is_empty()
+            && pass.relocated_wal_blocks.is_empty()
+            && !crate::engine::block_in_wal::has_registrations(&self.block_store, shard_id)
+    }
+
+    /// The guarded half of an off-guard finish: complete the index, refresh the flags, and capture
+    /// the image and the publication it belongs to. Nothing here writes to disk.
+    fn prepare_off_guard_publish(
+        &self,
+        shard_id: ShardId,
+        shard: &mut ShardState,
+        pass: SlicedPass,
+        start_routing_bucket: u32,
+        end_routing_bucket: u32,
+    ) -> Result<OffGuardPublish, (SlicedPass, Status)> {
+        if !self.bucket_index_is_confirmed_authoritative(shard) {
+            storage_bucket_internals::promote_model_maps_to_bucket_index_authority(
+                shard_id, shard, start_routing_bucket, end_routing_bucket,
+            );
+        }
+        let Some(anchor) = shard.checkpoint_wal_sequence() else {
+            self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+            return Err((pass, Status::error(
+                "checkpoint_wal_apply_incomplete",
+                "cannot publish compacted state with an unapplied WAL prefix",
+            )));
+        };
+        let flags_started = std::time::Instant::now();
+        storage_bucket_internals::refresh_bucket_runtime_flags_after_reconstruct(shard);
+        phase_timing("finish_flags", shard_id, flags_started);
+        let publication = self.checkpoint_publications.capture(shard_id);
+        let capture = shard.capture_for_checkpoint();
+        Ok(OffGuardPublish { pass, capture, anchor, publication })
+    }
+
+    /// The unguarded half: sync the blocks the capture names, make the last relocation records
+    /// durable, then serialize the captured image and write it as a checkpoint publication. A
+    /// publication that a newer one superseded (a dump published after this capture) is not written,
+    /// and the pass's slab pin is then KEPT: that newer image may have been captured before some of
+    /// this pass's moves, so the old slabs can still be named by the durable index.
+    fn publish_off_guard(&self, shard_id: ShardId, publish: OffGuardPublish) -> (SlicedPass, Result<(), Status>) {
+        let OffGuardPublish { mut pass, capture, anchor, publication } = publish;
+        let barrier_started = std::time::Instant::now();
+        if let Err(barrier) = self.compaction_barrier() {
+            self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+            return (pass, Err(Status::error(
+                "block_compaction_failed",
+                format!("durability barrier failed before publishing the compacted base index: {barrier}"),
+            )));
+        }
+        phase_timing("finish_barrier", shard_id, barrier_started);
+        self.flush_relocation_records(shard_id, &mut pass, false);
+        let publish_started = std::time::Instant::now();
+        let mut snapshot = capture.finish();
+        snapshot.applied_wal_sequence = Some(anchor);
+        storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
+        let index_bytes = serialize_index_stamped(&mut snapshot);
+        drop(snapshot);
+        let written = self.checkpoint_publications.publish(&publication, || {
+            fs::create_dir_all(&self.index_dir)?;
+            atomic_write_bytes(&self.index_path(shard_id), &index_bytes)
+        });
+        match written {
+            Err(err) => {
+                self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+                return (pass, Err(Status::error("block_compaction_failed", err.to_string())));
+            }
+            Ok(None) => {}
+            Ok(Some(())) => {
+                pass.image_published = true;
+                self.clear_unpublished_compaction(shard_id);
+                let _ = self.index_log_store.append_index_bytes(shard_id, &index_bytes);
+            }
+        }
+        phase_timing("finish_publish", shard_id, publish_started);
+        self.compaction_rounds
+            .write()
+            .expect("compaction round lock poisoned")
+            .remove(&shard_id);
+        if pass.rewritten_block_refs > 0 {
+            self.block_store
+                .mark_write_window_at_compaction(pass.bytes_written_before_relocation);
+        }
+        (pass, Ok(()))
     }
 
     /// Validate, name the keys, roll or resume the slab, pin. `None` when no block sits on a drain
