@@ -88,6 +88,18 @@ impl CapturedEntries {
 
     #[track_caller]
     pub(super) fn finish(self) -> Vec<LiveBlockEntry> {
+        match self {
+            Self::Model(entries) => entries,
+            indexed => {
+                let mut entries = Vec::new();
+                indexed.visit(|entry| entries.push(entry));
+                entries
+            }
+        }
+    }
+
+    #[track_caller]
+    pub(super) fn visit(self, mut visit: impl FnMut(LiveBlockEntry)) {
         let Self::Indexed {
             identities,
             buckets,
@@ -99,7 +111,8 @@ impl CapturedEntries {
             let Self::Model(entries) = self else {
                 unreachable!()
             };
-            return entries;
+            entries.into_iter().for_each(visit);
+            return;
         };
         // Preserve source order and last-writer precedence of the existing inversion.
         let mut by_position = HashMap::new();
@@ -110,7 +123,7 @@ impl CapturedEntries {
                 by_handle.insert(position.block_ref_key, key);
             }
         }
-        let mut entries = Vec::new();
+        let mut from_index = 0;
         for bucket in buckets {
             let mut deleted = HashMap::new();
             for (block, key) in &bucket.tombstones {
@@ -131,7 +144,8 @@ impl CapturedEntries {
                     );
                     continue;
                 };
-                entries.push(LiveBlockEntry {
+                from_index += 1;
+                visit(LiveBlockEntry {
                     object_key: Arc::clone(key),
                     kind: block.model_id(),
                     element_name: None,
@@ -144,15 +158,14 @@ impl CapturedEntries {
                 });
             }
         }
-        storage_bucket_internals::note_live_block_scan(entries.len());
+        storage_bucket_internals::note_live_block_scan(from_index);
         for mut entry in supplement {
             let bucket = block_routing_bucket(&entry.object_key, range.0, range.1);
             if released.contains(&bucket) {
                 entry.filed_routing_bucket = bucket;
                 entry.filing_is_known = true;
-                entries.push(entry);
+                visit(entry);
             }
         }
-        entries
     }
 }

@@ -409,6 +409,9 @@ pub(super) fn bucket_summaries_and_digests(
     Vec<BucketStorageSummary>,
     BTreeMap<u32, BucketFingerprintDigest>,
 ) {
+    if !with_digests {
+        return (bucket_storage_summaries(shard, start_routing_bucket, end_routing_bucket), BTreeMap::new());
+    }
     build_summaries_and_digests(
         shard_id,
         capture_live_listing(shard),
@@ -461,6 +464,15 @@ impl BucketSummaryMetadata {
         entries: &[LiveBlockEntry],
     ) -> Vec<BucketStorageSummary> {
         summaries_from_listing(start, end, entries, &self.facts)
+    }
+
+    pub(super) fn summaries_from_visit(
+        self,
+        start: u32,
+        end: u32,
+        visit: impl FnOnce(&mut dyn FnMut(&LiveBlockEntry)),
+    ) -> Vec<BucketStorageSummary> {
+        summaries_from_visit_and_facts(start, end, visit, &self.facts, None)
     }
 
     #[cfg(test)]
@@ -1350,6 +1362,10 @@ pub(super) fn bucket_dump_manifest_comparable_summaries(
             .collect(),
     )
 }
+
+#[cfg(test)]
+#[path = "streamed_bucket_summary_tests.rs"]
+mod streamed_bucket_summary_tests;
 
 pub(super) fn comparable_bucket_dump_summaries(
     mut summaries: Vec<BucketStorageSummary>,

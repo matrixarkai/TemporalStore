@@ -1589,6 +1589,9 @@ impl Drop for WalkTimer {
 /// `#[track_caller]` so a charge made further down still attributes to ITS caller.
 #[track_caller]
 pub(super) fn collect_live_block_entries(shard: &ShardState) -> Vec<LiveBlockEntry> {
+    if shard.bucket_index.bucket_map.is_empty() {
+        return collect_model_live_block_entries(shard);
+    }
     let mut entries = Vec::new();
     visit_live_block_entries(shard, |entry| entries.push(entry));
     entries

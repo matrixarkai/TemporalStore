@@ -37,15 +37,19 @@ impl BucketSummarySnapshot {
         } = self;
         // Identity resolution, folding and hashing use only immutable captured values.
         // No engine lock or full dump index image is available here.
-        let entries = entries.finish();
-        let summaries =
-            metadata.summaries_from_entries(start_routing_bucket, end_routing_bucket, &entries);
-        let digests = if with_digests {
-            bucket_generation_digests_from_entries(shard_id, &entries)
+        let (summaries, digests) = if with_digests {
+            let entries = entries.finish();
+            let summaries = metadata.summaries_from_entries(
+                start_routing_bucket, end_routing_bucket, &entries);
+            let digests = bucket_generation_digests_from_entries(shard_id, &entries);
+            (summaries, digests)
         } else {
-            BTreeMap::new()
+            let summaries = metadata.summaries_from_visit(
+                start_routing_bucket, end_routing_bucket,
+                |consume| entries.visit(|entry| consume(&entry)),
+            );
+            (summaries, BTreeMap::new())
         };
-        drop(entries);
         let summaries = match dump_sequence {
             Some(annotation) => annotation.apply(summaries),
             None => summaries,
