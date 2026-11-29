@@ -123,6 +123,17 @@ impl CheckpointPublications {
             .clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn active_publication_is_locked_for_test(&self, shard_id: ShardId) -> bool {
+        let state = self.state(shard_id);
+        let result = match state.active.try_lock() {
+            Ok(_) => false,
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("publication lock poisoned"),
+        };
+        result
+    }
+
     pub(super) fn capture(&self, shard_id: ShardId) -> CheckpointPublication {
         let state = self.state(shard_id);
         // Captures run under the shard guard; never wait there for publication I/O.

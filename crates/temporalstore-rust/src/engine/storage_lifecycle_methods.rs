@@ -2493,7 +2493,8 @@ impl TemporalEngine {
                 bounded_reason = Some("covered sealed prefix retained for a follower or snapshot");
                 None
             }
-            Some(Ok(Some(CatalogPrefixStep::Blocked | CatalogPrefixStep::Stale))) => {
+            Some(Ok(Some(CatalogPrefixStep::Blocked | CatalogPrefixStep::Stale
+                | CatalogPrefixStep::NeedsRelocationProof))) => {
                 bounded_reason = Some("covered sealed prefix has no current retirement proof");
                 None
             }

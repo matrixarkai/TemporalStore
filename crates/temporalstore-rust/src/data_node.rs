@@ -2324,9 +2324,12 @@ struct DataNodeRuntimeInner {
     /// mirrored to shared storage for cross-restart / local-loss recovery.
     /// A read guard spans unmirrored execution so attachment cannot race a moved request.
     shared_wal_sink: std::sync::OnceLock<Arc<dyn SharedWalSink>>,
-    /// Who answers "do I lead this shard". `None` means nobody has been told to answer, which
+    /// Who answers "do I lead this shard". Unset means nobody has been told to answer, which
     /// reads as [`ShardLeadership::Unknown`] and NOT as "not the leader".
-    shard_leadership: Mutex<Option<Arc<dyn ShardLeadershipSource>>>,
+    ///
+    /// Installed once and read without a lock: every maintenance round asks it, per stage, and a
+    /// `Mutex` made those readers queue behind one another.
+    shard_leadership: std::sync::OnceLock<Arc<dyn ShardLeadershipSource>>,
 }
 
 impl DataNodeRuntimeInner {
@@ -2343,11 +2346,7 @@ impl DataNodeRuntimeInner {
             .iter()
             .find(|budget| budget.shard_id == shard_id)
             .copied()?;
-        let leadership = self
-            .shard_leadership
-            .lock()
-            .expect("shard leadership lock poisoned")
-            .clone()?;
+        let leadership = self.shard_leadership.get()?;
         let _generation = self
             .shard_generation_lock(shard_id)
             .read()
@@ -2364,12 +2363,8 @@ impl DataNodeRuntimeInner {
     }
 
     fn storage_engine(&self, shard_id: ShardId) -> TemporalEngine {
-        let source = self
-            .shard_leadership
-            .lock()
-            .expect("shard leadership lock poisoned")
-            .clone();
-        source
+        self.shard_leadership
+            .get()
             .and_then(|source| source.shard_storage_engine(shard_id))
             .unwrap_or_else(|| self.engine.clone())
     }
@@ -2694,7 +2689,7 @@ impl DataNodeRuntime {
             last_storage_manager_cycle: Mutex::default(),
             next_job_id: AtomicU64::new(1),
             shared_wal_sink: std::sync::OnceLock::new(),
-            shard_leadership: Mutex::new(None),
+            shard_leadership: std::sync::OnceLock::new(),
         });
         restore_lifecycle_snapshot_from_path_inner(&inner);
         for _ in 0..inner.options.worker_threads {
@@ -2714,15 +2709,17 @@ impl DataNodeRuntime {
     /// exactly as before.
     /// Attach the thing that answers "do I lead this shard".
     ///
-    /// Opt-in and idempotent. Until it is called -- and on every deployment that never calls it
-    /// -- `shard_leadership` answers `Unknown` and every stage that consults it runs exactly as
-    /// it did before.
+    /// Opt-in. Until it is called -- and on every deployment that never calls it -- the
+    /// `shard_leadership` answers `Unknown` and every stage that consults it runs exactly as it
+    /// did before.
+    ///
+    /// Installed ONCE. A second install panics rather than replacing a live source, so one
+    /// round cannot ask two different sources who leads.
     pub fn set_shard_leadership_source(&self, source: Arc<dyn ShardLeadershipSource>) {
-        *self
-            .inner
-            .shard_leadership
-            .lock()
-            .expect("shard leadership lock poisoned") = Some(source);
+        assert!(
+            self.inner.shard_leadership.set(source).is_ok(),
+            "the shard leadership source is installed once; a second install is refused"
+        );
     }
 
     /// What this node knows about its role for `shard_id`, as one of three states.
@@ -2731,13 +2728,7 @@ impl DataNodeRuntime {
     /// maintenance scheduler starting and consensus being constructed, and it is the permanent
     /// answer for a standalone node, which is the shipped default.
     pub fn shard_leadership(&self, shard_id: ShardId) -> ShardLeadership {
-        let source = self
-            .inner
-            .shard_leadership
-            .lock()
-            .expect("shard leadership lock poisoned")
-            .clone();
-        match source {
+        match self.inner.shard_leadership.get() {
             Some(source) => source.shard_leadership(shard_id),
             None => ShardLeadership::Unknown,
         }
@@ -2855,7 +2846,7 @@ impl DataNodeRuntime {
             last_storage_manager_cycle: Mutex::default(),
             next_job_id: AtomicU64::new(1),
             shared_wal_sink: std::sync::OnceLock::new(),
-            shard_leadership: Mutex::new(None),
+            shard_leadership: std::sync::OnceLock::new(),
         });
         restore_lifecycle_snapshot_from_path_inner(&inner);
         Self { inner }
