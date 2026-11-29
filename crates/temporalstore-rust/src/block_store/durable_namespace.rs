@@ -682,10 +682,15 @@ fn rollback(
     if let Some(owner) = plan.created_reservation_owner {
         let expected = super::record::encode_slab_owner(plan.id, owner);
         let published = owned_writer::reservation_path(root, plan.id);
-        for (path, partial) in [
+        // An id this intent allocated (no prior binding) keeps its published reservation: the
+        // id stays recorded as allocated to its owner, and the next roll moves past it. Only an
+        // install over an existing binding hands its reservation back, along with the binding.
+        let allocated = matches!(plan.before, Binding::Absent);
+        let staged = [
             (published.clone(), false),
             (published.with_extension("writing"), true),
-        ] {
+        ];
+        for (path, partial) in staged.into_iter().filter(|(_, partial)| *partial || !allocated) {
             match read_block_store_file(&path, tally)
                 .map(|read| read.into_bytes_charged_to_the_process_only())
             {

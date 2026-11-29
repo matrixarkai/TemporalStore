@@ -2636,9 +2636,9 @@ mod tests {
         let retry = reopened.roll_slab_for_shard(0).unwrap();
         assert_eq!(retry.previous_block_slab_id, outgoing.block_slab_id());
         assert!(retry.new_block_slab_id > blocked_id);
-        // Recovery rolls the failed install intent back, reservation included; the id stays
-        // fenced by the durable high-water mark the intent was admitted under.
-        assert_eq!(stored_slab_owner(root, blocked_id).unwrap(), None);
+        // Recovery rolls the failed install intent back but keeps the reservation of the id it
+        // allocated; the id also stays under the durable high-water mark.
+        assert_eq!(stored_slab_owner(root, blocked_id).unwrap(), Some(0));
         assert!(reopened
             .inner
             .lock()
