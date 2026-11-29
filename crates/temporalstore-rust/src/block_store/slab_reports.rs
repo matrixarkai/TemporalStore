@@ -26,13 +26,21 @@ fn catalog_state_to_slab_state(state: crate::index_log::SlabCatalogState) -> Blo
 }
 
 impl BlockStore {
+    pub(crate) fn checkpoint_slab_descriptors(
+        &self,
+        ids: &BTreeSet<u64>,
+    ) -> BTreeMap<u64, BlockStoreSlabDescriptor> {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        ids.iter().filter_map(|&id| inner.slabs.get(&id).map(|slab| (id, slab.clone()))).collect()
+    }
+
     pub fn slab_descriptors(&self) -> Vec<BlockStoreSlabDescriptor> {
         self.inner
             .lock()
             .expect("block store lock poisoned")
             .slabs
             .values()
-            .cloned()
+            .map(|slab| slab.clone())
             .collect()
     }
 
@@ -112,17 +120,21 @@ impl BlockStore {
         &self,
         catalog: &[crate::index_log::SlabCatalogEntry],
     ) -> Result<bool, BlockStoreError> {
-        let mut inner = self.inner.lock().expect("block store lock poisoned");
-        let active = inner.block_slab_id;
+        let mut retired = Vec::new();
+        let ids = catalog.iter().map(|entry| entry.block_slab_id).collect::<BTreeSet<_>>();
+        let mut tickets = ids.into_iter().map(|id| self.slab_operation(id)).collect::<Result<Vec<_>, _>>()?;
+        self.recover_namespace(&tickets)?;
+        let mut inner = self.catalog();
         let mut changed = false;
         for entry in catalog {
             let state = catalog_state_to_slab_state(entry.state);
-            match inner.slabs.get_mut(&entry.block_slab_id) {
-                Some(slab) => {
+            let active = inner.protects_writer_slab(entry.block_slab_id);
+            if inner.slabs.contains_key(&entry.block_slab_id) {
+                    let mut slab = inner.slabs.get_mut(&entry.block_slab_id).expect("folded record");
                     let before = slab.clone();
                     // Never override the live ACTIVE slab's disk-derived state (it holds the open
                     // write frontier); for every other slab adopt the folded lifecycle state.
-                    if entry.block_slab_id != active {
+                    if !active {
                         slab.state = state;
                     }
                     slab.created_unix_ms = slab.created_unix_ms.or(entry.created_unix_ms);
@@ -135,8 +147,7 @@ impl BlockStore {
                     slab.first_block_id = slab.first_block_id.or(entry.first_block_id);
                     slab.last_block_id = slab.last_block_id.or(entry.last_block_id);
                     changed |= *slab != before;
-                }
-                None => {
+            } else {
                     // A slab the disk scan did not surface (e.g. a purged/reclaimed slab with no
                     // live file): install it from the fold so accounting/GC see the full history.
                     inner.slabs.insert(
@@ -144,6 +155,7 @@ impl BlockStore {
                         BlockStoreSlabDescriptor {
                             stored_slab_id: entry.block_slab_id,
                             block_slab_id: entry.block_slab_id,
+                            owner_shard_id: None,
                             state,
                             physical_bytes: entry.physical_bytes,
                             logical_bytes: entry.logical_bytes,
@@ -156,19 +168,32 @@ impl BlockStore {
                             has_corruption: false,
                             first_error_offset: None,
                             first_error: None,
-                        },
+                        }, &mut retired,
                     );
                     changed = true;
-                }
+            }
+        }
+        let namespace = inner.namespace.clone();
+        for entry in catalog {
+            let id = entry.block_slab_id;
+            let active = inner.protects_writer_slab(id);
+            let mut row = inner.slabs.get_mut(&id).expect("folded descriptor");
+            changed |= namespace.apply_lifecycle_row(id, &mut row);
+            if !namespace.current.contains_key(&id) && !active {
+                changed |= row.state != BlockStoreSlabState::Purged;
+                row.state = BlockStoreSlabState::Purged;
             }
         }
         if changed {
             inner.persist_slab_manifest_counted()?;
         }
+        drop(inner);
+        drop(tickets);
         Ok(changed)
     }
 
     pub fn slab_summary(&self) -> BlockStoreSlabSummary {
+        crate::engine::shard_guard::note_store_read();
         summarize_slabs(
             &self
                 .inner
@@ -182,13 +207,20 @@ impl BlockStore {
         &self,
     ) -> Result<StreamBackedSlabRuntimeReport, BlockStoreError> {
         let inner = self.inner.lock().expect("block store lock poisoned");
-        let slabs = inner.slabs.clone();
+        inner.check_owned_recovery()?;
+        if !inner.namespace.pending.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "slab namespace recovery is pending").into());
+        }
+        let namespace_epoch = inner.quarantine_epoch;
+        let slabs = inner.slabs.snapshot();
         let root = inner.root.clone();
-        let options = inner.options;
-        let stats = inner.stats;
+        let options = inner.owned_directory.options();
+        let mut stats = inner.stats;
         let slab_manifest_reconciled_on_open = inner.slab_manifest_reconciled_on_open;
         drop(inner);
 
+        // This report consumes read counters only, not append accounting totals.
+        self.read_view.counters.merge_into(&mut stats);
         let summary = summarize_slabs(&slabs);
         let slab_usage = compute_slab_usage(&slabs);
         let slab_stats_ready = slab_usage.iter().all(|slab| {
@@ -203,10 +235,11 @@ impl BlockStore {
             let mut tally = BlockStoreReadTally::start();
             let mut reports = Vec::new();
             for id in slab_ids_at(&root)? {
+                let _incarnation = self.slab_read_guard(id)?;
                 let bytes = LocalSlabBackend::new(&root)
                     .read_all(id, &mut tally)?
                     .into_bytes_charged_to_the_process_only();
-                reports.push(inspect_slab(&bytes, id));
+                reports.push(inspect_slab(&bytes, id, owned_writer::has_owned_format(&root, id)?));
             }
             reports
         };
@@ -382,6 +415,13 @@ impl BlockStore {
             blockers.push("stream block ids are not contiguous across bands".to_string());
         }
 
+        {
+            let inner = self.inner.lock().expect("block store lock poisoned");
+            inner.check_owned_recovery()?;
+            if inner.quarantine_epoch != namespace_epoch || !inner.namespace.pending.is_empty() {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "slab namespace changed while building the runtime report").into());
+            }
+        }
         let runtime_ready = blockers.is_empty();
         Ok(StreamBackedSlabRuntimeReport {
             runtime_ready,

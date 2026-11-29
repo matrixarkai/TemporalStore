@@ -102,6 +102,49 @@ pub fn chunk_behind<T>(boxed: &Box<T>) -> usize {
     chunk_of(&**boxed as *const T as *mut u8, std::mem::size_of::<T>())
 }
 
+/// LIVE ALLOCATIONS BY EXACT REQUEST SIZE, 0..=254 B one row each and row 255 for everything larger.
+///
+/// A size is a fingerprint: a 64-byte value, a 24-byte string handle and a 16-byte entry each land
+/// in their own row, so the difference between two corpora says WHICH structure grew without any
+/// class label having to be right about who was in scope when a free happened.
+pub const SIZE_ROWS: usize = 256;
+pub static LIVE_BY_SIZE: [std::sync::atomic::AtomicI64; SIZE_ROWS] =
+    [const { std::sync::atomic::AtomicI64::new(0) }; SIZE_ROWS];
+
+fn size_row(size: usize) -> usize {
+    size.min(SIZE_ROWS - 1)
+}
+
+/// A copy of the live-by-size table, for a before/after difference.
+pub fn live_by_size_now() -> [i64; SIZE_ROWS] {
+    let mut out = [0i64; SIZE_ROWS];
+    for (slot, live) in out.iter_mut().zip(LIVE_BY_SIZE.iter()) {
+        *slot = live.load(Ordering::Relaxed);
+    }
+    out
+}
+
+/// LIVE BYTES BY POWER-OF-TWO SIZE CLASS (row n holds requests of 2^(n-1) < size <= 2^n bytes).
+///
+/// The exact-size table above names the small blocks; this one names the BIG buffers, where a table
+/// that grows with the store keeps its capacity. Compared across two corpus sizes it says which
+/// size class gained the bytes, and a hash table or vector shows up as the class of its capacity.
+pub const LOG2_ROWS: usize = 48;
+pub static LIVE_BYTES_LOG2: [std::sync::atomic::AtomicI64; LOG2_ROWS] =
+    [const { std::sync::atomic::AtomicI64::new(0) }; LOG2_ROWS];
+
+fn log2_row(size: usize) -> usize {
+    ((usize::BITS - size.saturating_sub(1).leading_zeros()) as usize).min(LOG2_ROWS - 1)
+}
+
+pub fn live_bytes_by_log2_now() -> [i64; LOG2_ROWS] {
+    let mut out = [0i64; LOG2_ROWS];
+    for (slot, live) in out.iter_mut().zip(LIVE_BYTES_LOG2.iter()) {
+        *slot = live.load(Ordering::Relaxed);
+    }
+    out
+}
+
 pub struct CountingAllocator;
 
 unsafe impl GlobalAlloc for CountingAllocator {
@@ -109,6 +152,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
         ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         charge_class_alloc(layout.size());
+        LIVE_BY_SIZE[size_row(layout.size())].fetch_add(1, Ordering::Relaxed);
+        LIVE_BYTES_LOG2[log2_row(layout.size())].fetch_add(layout.size() as i64, Ordering::Relaxed);
         let ptr = System.alloc(layout);
         ALLOC_CHUNK_BYTES.fetch_add(chunk_of(ptr, layout.size()) as u64, Ordering::Relaxed);
         ptr
@@ -118,6 +163,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
         FREE_CALLS.fetch_add(1, Ordering::Relaxed);
         FREE_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         charge_class_free(layout.size());
+        LIVE_BY_SIZE[size_row(layout.size())].fetch_sub(1, Ordering::Relaxed);
+        LIVE_BYTES_LOG2[log2_row(layout.size())].fetch_sub(layout.size() as i64, Ordering::Relaxed);
         System.dealloc(ptr, layout)
     }
 
@@ -133,6 +180,10 @@ unsafe impl GlobalAlloc for CountingAllocator {
         // total treat a grow identically and a `Vec` push storm cannot land in one and not the
         // other.
         charge_class_alloc(new_size.saturating_sub(layout.size()));
+        LIVE_BY_SIZE[size_row(layout.size())].fetch_sub(1, Ordering::Relaxed);
+        LIVE_BY_SIZE[size_row(new_size)].fetch_add(1, Ordering::Relaxed);
+        LIVE_BYTES_LOG2[log2_row(layout.size())].fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        LIVE_BYTES_LOG2[log2_row(new_size)].fetch_add(new_size as i64, Ordering::Relaxed);
         // The chunk column charges the GROWTH in set-aside bytes, the same net-change rule the
         // request column above uses, so a `Vec` push storm lands identically in both.
         let before = chunk_of(ptr, layout.size());
@@ -338,6 +389,8 @@ thread_local! {
 
 #[inline]
 fn charge_class_alloc(size: usize) {
+    #[cfg(all(test, feature = "alloc-probe"))]
+    charge_current_thread_allocation(size);
     let _ = CURRENT_CLASS.try_with(|cell| {
         let slot = cell.get() as usize;
         if slot < CLASS_COUNT {
@@ -667,19 +720,33 @@ impl AllocCounts {
 /// able to tell "this span allocated nothing" from "nothing was counting", and reading the
 /// statics directly cannot -- both answer zero. This says which, so the caller can record it
 /// alongside its numbers and a reader is never shown a zero that means the opposite.
+/// A feature-enabled binary still has no library test allocator and returns `None`.
 ///
 /// `restore_phase_probe` in `engine/engine_lifecycle.rs` is the caller this exists for.
 pub fn counted_now() -> Option<(u64, u64)> {
-    #[cfg(feature = "alloc-probe")]
+    #[cfg(all(test, feature = "alloc-probe"))]
     {
         Some((
             ALLOC_CALLS.load(Ordering::Relaxed),
             ALLOC_BYTES.load(Ordering::Relaxed),
         ))
     }
-    #[cfg(not(feature = "alloc-probe"))]
+    #[cfg(not(all(test, feature = "alloc-probe")))]
     {
         None
+    }
+}
+
+#[cfg(all(test, feature = "alloc-probe"))]
+mod counted_presence_tests {
+    #[test]
+    fn installed_test_allocator_reports_real_requested_allocations() {
+        let before = super::counted_now().expect("the library test allocator is installed");
+        let mut bytes = vec![7u8; 8193];
+        std::hint::black_box(&mut bytes);
+        let after = super::counted_now().unwrap();
+        assert!(after.0 > before.0);
+        assert!(after.1 >= before.1 + 8193);
     }
 }
 
@@ -691,6 +758,110 @@ pub struct Probe {
     chunk_bytes: u64,
     frees: u64,
     free_bytes: u64,
+}
+
+#[cfg(all(test, feature = "alloc-probe"))]
+thread_local! {
+    static THREAD_ALLOCATIONS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(all(test, feature = "alloc-probe"))]
+#[inline]
+fn charge_current_thread_allocation(size: usize) {
+    let _ = THREAD_ALLOCATIONS.try_with(|counts| {
+        let (calls, bytes) = counts.get();
+        counts.set((calls.wrapping_add(1), bytes.wrapping_add(size as u64)));
+    });
+}
+
+/// Allocation calls and requested bytes on this thread, for synchronous test operations.
+/// Global counters remain unchanged and still include other threads' work.
+#[cfg(all(test, feature = "alloc-probe"))]
+pub(crate) struct ThreadAllocationProbe {
+    before: (u64, u64),
+    _thread_affine: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(all(test, feature = "alloc-probe"))]
+impl ThreadAllocationProbe {
+    pub(crate) fn start() -> Self {
+        Self {
+            before: THREAD_ALLOCATIONS.with(std::cell::Cell::get),
+            _thread_affine: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn stop(&self) -> u64 {
+        self.stop_with_bytes().0
+    }
+
+    pub(crate) fn stop_with_bytes(&self) -> (u64, u64) {
+        let (calls, bytes) = THREAD_ALLOCATIONS.with(std::cell::Cell::get);
+        (calls.wrapping_sub(self.before.0), bytes.wrapping_sub(self.before.1))
+    }
+}
+
+#[cfg(all(test, feature = "alloc-probe"))]
+mod thread_allocation_tests {
+    use super::ThreadAllocationProbe;
+
+    #[test]
+    fn a_thread_probe_counts_real_allocations_and_nested_scopes() {
+        const PLANTED: u64 = 64;
+        let outer = ThreadAllocationProbe::start();
+        let inner = ThreadAllocationProbe::start();
+        for _ in 0..PLANTED {
+            drop(std::hint::black_box(vec![0x5au8; 128]));
+        }
+        let (inner_calls, inner_bytes) = inner.stop_with_bytes();
+        let outer_calls = outer.stop();
+        assert_eq!(inner_calls, PLANTED);
+        assert_eq!(inner_bytes, PLANTED * 128);
+        assert_eq!(outer_calls, PLANTED);
+        let empty = ThreadAllocationProbe::start();
+        assert_eq!(empty.stop(), 0);
+    }
+
+    #[test]
+    fn a_thread_probe_counts_alloc_alloc_zeroed_and_realloc() {
+        use std::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, realloc, Layout};
+
+        let small = Layout::from_size_align(64, 8).unwrap();
+        let large = Layout::from_size_align(128, 8).unwrap();
+        let probe = ThreadAllocationProbe::start();
+        // All pointers below originate from the global allocator and keep the
+        // original alignment on growth. The old pointer is not used after realloc.
+        let (zeroed, grown) = unsafe {
+            let first = std::hint::black_box(alloc(small));
+            if first.is_null() {
+                handle_alloc_error(small);
+            }
+            first.write_bytes(0x5a, small.size());
+            let zeroed = std::hint::black_box(alloc_zeroed(small));
+            if zeroed.is_null() {
+                dealloc(first, small);
+                handle_alloc_error(small);
+            }
+            let grown = std::hint::black_box(realloc(first, small, large.size()));
+            if grown.is_null() {
+                dealloc(first, small);
+                dealloc(zeroed, small);
+                handle_alloc_error(large);
+            }
+            (zeroed, grown)
+        };
+        let calls = probe.stop();
+        let (was_zeroed, preserved) = unsafe {
+            let was_zeroed = std::slice::from_raw_parts(zeroed, small.size()).iter().all(|b| *b == 0);
+            let preserved = std::slice::from_raw_parts(grown, small.size()).iter().all(|b| *b == 0x5a);
+            dealloc(zeroed, small);
+            dealloc(grown, large);
+            (was_zeroed, preserved)
+        };
+        assert_eq!(calls, 3, "alloc, alloc_zeroed and realloc must each be charged once");
+        assert!(was_zeroed);
+        assert!(preserved);
+    }
 }
 
 impl Probe {
@@ -719,6 +890,21 @@ impl Probe {
                 .saturating_sub(self.free_bytes),
         }
     }
+}
+
+/// A fixed two-buffer-per-item control, independent of storage reader optimizations.
+#[cfg(all(test, feature = "alloc-probe"))]
+pub(crate) fn owned_buffer_control_allocations(operations: usize, items: usize) -> f64 {
+    assert!(operations > 0);
+    let probe = Probe::start();
+    for _ in 0..operations {
+        for _ in 0..items {
+            let decoded = std::hint::black_box(vec![0u8; 8]);
+            let copied = std::hint::black_box(decoded.clone());
+            std::hint::black_box((&decoded, &copied));
+        }
+    }
+    probe.stop().allocs as f64 / operations as f64
 }
 
 // These assert the counters MOVE, which they only do when this module is actually installed as the

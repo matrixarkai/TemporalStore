@@ -21,6 +21,8 @@ pub(super) fn command_read_key(command: &Command) -> Option<&str> {
         Command::CommonTtl { key, .. }
         | Command::CommonExists { key, .. }
         | Command::StringGet { key, .. }
+        | Command::StringLen { key }
+        | Command::StringGetRange { key, .. }
         | Command::HashGet { key, .. }
         | Command::HashMultiGet { key, .. }
         | Command::HashGetAll { key, .. }
@@ -160,14 +162,20 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::HashDelete { key, .. }
         | Command::SetAdd { key, .. }
         | Command::SetRemove { key, .. }
+        | Command::SetAddMany { key, .. }
+        | Command::SetRemoveMany { key, .. }
         | Command::ListPush { key, .. }
         | Command::ListPop { key, .. }
+        | Command::ListPushMany { key, .. }
+        | Command::ListPopMany { key, .. }
         | Command::ListRange { key, .. }
         | Command::ListLen { key }
         | Command::ListSet { key, .. }
         | Command::ListRemove { key, .. }
         | Command::ListTrim { key, .. }
         | Command::ZSetAdd { key, .. }
+        | Command::ZSetAddMany { key, .. }
+        | Command::ZSetRemoveMany { key, .. }
         | Command::ZSetScore { key, .. }
         | Command::ZSetRemove { key, .. }
         | Command::ZSetCard { key }
@@ -353,6 +361,8 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::CommonTtl { .. }
         | Command::CommonExists { .. }
         | Command::StringGet { .. }
+        | Command::StringLen { .. }
+        | Command::StringGetRange { .. }
         | Command::HashGet { .. }
         | Command::HashMultiGet { .. }
         | Command::HashGetAll { .. }
@@ -367,6 +377,7 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::FeatureQueryFiltered { .. }
         | Command::FeatureAggQuery { .. }
         | Command::FeatureProtoAggQuery { .. }
+        | Command::FeatureReduceQuery { .. }
         | Command::SequenceQuery { .. }
         | Command::WindowReduceRank { .. }
         | Command::ControlStateCount { .. }
@@ -406,6 +417,9 @@ pub(super) fn command_updates_bucket_index_directly(command: &Command) -> bool {
     matches!(
         command,
         Command::CommonDelete { .. }
+            // TTL edits leave blocks in place; lazy expiry uses the same filed deletion path.
+            | Command::CommonExpire { .. }
+            | Command::CommonPersist { .. }
             | Command::StringDelete { .. }
             | Command::StringSet { .. }
             | Command::StringSetEx { .. }
@@ -420,12 +434,18 @@ pub(super) fn command_updates_bucket_index_directly(command: &Command) -> bool {
             | Command::HashDelete { .. }
             | Command::SetAdd { .. }
             | Command::SetRemove { .. }
+            | Command::SetAddMany { .. }
+            | Command::SetRemoveMany { .. }
             | Command::ListPush { .. }
             | Command::ListPop { .. }
+            | Command::ListPushMany { .. }
+            | Command::ListPopMany { .. }
             | Command::ListSet { .. }
             | Command::ListRemove { .. }
             | Command::ListTrim { .. }
             | Command::ZSetAdd { .. }
+            | Command::ZSetAddMany { .. }
+            | Command::ZSetRemoveMany { .. }
             | Command::ZSetRemove { .. }
             | Command::ZSetIncrBy { .. }
             | Command::ZSetCountAdjust { .. }
@@ -490,12 +510,18 @@ pub(crate) fn is_write_command(command: &Command) -> bool {
             | Command::HashDelete { .. }
             | Command::SetAdd { .. }
             | Command::SetRemove { .. }
+            | Command::SetAddMany { .. }
+            | Command::SetRemoveMany { .. }
             | Command::ListPush { .. }
             | Command::ListPop { .. }
+            | Command::ListPushMany { .. }
+            | Command::ListPopMany { .. }
             | Command::ListSet { .. }
             | Command::ListRemove { .. }
             | Command::ListTrim { .. }
             | Command::ZSetAdd { .. }
+            | Command::ZSetAddMany { .. }
+            | Command::ZSetRemoveMany { .. }
             | Command::ZSetRemove { .. }
             | Command::ZSetIncrBy { .. }
             | Command::ZSetCountAdjust { .. }
@@ -649,6 +675,66 @@ pub(super) fn validate_command_preconditions(
     command: &Command,
 ) -> Result<(), Status> {
     match command {
+        Command::ListPushMany { members, .. }
+            if members.is_empty() || members.len() > crate::types::MAX_LIST_ELEMENTS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a list push names between 1 and {} elements, not {}",
+                    crate::types::MAX_LIST_ELEMENTS_PER_COMMAND,
+                    members.len()
+                ),
+            ));
+        }
+        Command::ListPopMany { count, .. }
+            if *count == 0 || *count > crate::types::MAX_LIST_ELEMENTS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a list pop takes between 1 and {} elements, not {}",
+                    crate::types::MAX_LIST_ELEMENTS_PER_COMMAND,
+                    count
+                ),
+            ));
+        }
+        Command::ZSetAddMany { members, .. }
+            if members.is_empty() || members.len() > crate::types::MAX_ZSET_MEMBERS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a sorted set command names between 1 and {} members, not {}",
+                    crate::types::MAX_ZSET_MEMBERS_PER_COMMAND,
+                    members.len()
+                ),
+            ));
+        }
+        Command::ZSetRemoveMany { members, .. }
+            if members.is_empty() || members.len() > crate::types::MAX_ZSET_MEMBERS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a sorted set command names between 1 and {} members, not {}",
+                    crate::types::MAX_ZSET_MEMBERS_PER_COMMAND,
+                    members.len()
+                ),
+            ));
+        }
+        Command::SetAddMany { members, .. } | Command::SetRemoveMany { members, .. }
+            if members.is_empty() || members.len() > crate::types::MAX_SET_MEMBERS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a set command names between 1 and {} members, not {}",
+                    crate::types::MAX_SET_MEMBERS_PER_COMMAND,
+                    members.len()
+                ),
+            ));
+        }
         Command::SetScan { limit, .. } if *limit == 0 || *limit > 10_000 => {
             return Err(Status::error(
                 "invalid_argument",
@@ -710,6 +796,11 @@ pub(super) fn validate_command_preconditions(
                 || !record_exists(shard, key)
             {
                 return Err(Status::error("not_found", "key not found"));
+            }
+        }
+        Command::FeatureReduceQuery { reducer, scale, .. } => {
+            if let Err(error) = super::window_aggregate::check_typed(reducer, *scale) {
+                return Err(Status::error("invalid_argument", error.0));
             }
         }
         Command::FeatureAppend { key, points }
@@ -1365,6 +1456,26 @@ struct CachedValues {
     values: Vec<Option<Vec<u8>>>,
 }
 
+#[derive(serde::Deserialize)]
+struct CachedFeaturePoints {
+    points: Vec<crate::types::FeaturePoint>,
+}
+
+#[derive(serde::Deserialize)]
+struct CachedFeaturePointGroups {
+    groups: Vec<(String, Vec<crate::types::FeaturePoint>)>,
+}
+
+#[derive(serde::Deserialize)]
+struct CachedSequenceRows {
+    rows: Vec<crate::types::SequenceFeatureRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct CachedSequenceRowGroups {
+    groups: Vec<(String, Vec<crate::types::SequenceFeatureRow>)>,
+}
+
 /// Encode a cached response.
 ///
 /// Nothing on disk depends on this being msgpack rather than anything else, but it does depend on
@@ -1393,9 +1504,19 @@ pub(super) fn decode_cached_response(bytes: &[u8]) -> Option<CommandResponse> {
         "values" => Some(CommandResponse::Values {
             values: rmp_serde::from_slice::<CachedValues>(bytes).ok()?.values,
         }),
-        // Every other shape carries no bulk payload, so the buffering costs nothing worth avoiding
-        // and the whole enum reads back as itself. A variant added later lands here: slower than it
-        // could be, never wrong.
+        "feature_points" => Some(CommandResponse::FeaturePoints {
+            points: rmp_serde::from_slice::<CachedFeaturePoints>(bytes).ok()?.points,
+        }),
+        "feature_point_groups" => Some(CommandResponse::FeaturePointGroups {
+            groups: rmp_serde::from_slice::<CachedFeaturePointGroups>(bytes).ok()?.groups,
+        }),
+        "sequence_rows" => Some(CommandResponse::SequenceRows {
+            rows: rmp_serde::from_slice::<CachedSequenceRows>(bytes).ok()?.rows,
+        }),
+        "sequence_row_groups" => Some(CommandResponse::SequenceRowGroups {
+            groups: rmp_serde::from_slice::<CachedSequenceRowGroups>(bytes).ok()?.groups,
+        }),
+        // Retain the general decoder for the other response shapes.
         _ => rmp_serde::from_slice::<CommandResponse>(bytes).ok(),
     }
 }
@@ -1464,6 +1585,10 @@ pub(super) fn cached_bytes_with<R>(
 #[cfg(test)]
 #[path = "tests/borrowed_cache.rs"]
 mod borrowed_cache_tests;
+
+#[cfg(test)]
+#[path = "tests/series_cache.rs"]
+mod series_cache_tests;
 
 pub(super) fn invalidate_if_cached(cache: &MultiLayerCache, key: CacheKey) {
     invalidate_if_cached_ref(cache, &key);

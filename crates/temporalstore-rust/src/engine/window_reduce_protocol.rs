@@ -30,9 +30,10 @@
 //! ([`Command::WindowReduceRemove`]); see [`remove`].
 //! `MEMBERS_ONLY` reads exactly the include set, ordered by time.
 //!
-//! The selector's `want_sample_info` and `limit_members` are accepted by the wire shape and
-//! honoured by no read, so a request that sets either is refused by name
-//! ([`refuse_unbuilt_options`]) and never answered as if the option were absent.
+//! The selector's `limit_members` is the row count of a stored-cell (`RECENT`) read that names no
+//! `limit`; every other read ignores it. `skip_existing` on a write is ignored: an add merges.
+//! `want_sample_info` asks the answer to say which samples the read used and how many cells each
+//! held (`SampleInfo`, oldest sample first).
 
 use super::window_reduce_fan_in;
 use super::window_reduce_rank;
@@ -44,8 +45,8 @@ use super::cell_set::{
 };
 use crate::types::{
     WindowReduceAnchor, WindowReduceLaneQuota, CellMemberFilter, CellMemberId, WindowReduceQuota, WindowReduceRankBatchItem, WindowReduceRankSpec,
-    WindowReduceScore, WindowReduceWindow, Command, FeatureFilter, FeatureFilterOp, FeaturePoint, FeatureWritePolicy,
-    RankedCells,
+    WindowReduceSampleInfo, WindowReduceScore, WindowReduceWindow, Command, FeatureFilter, FeatureFilterOp, FeaturePoint,
+    FeatureWritePolicy, RankedCells,
 };
 
 pub(crate) mod wire {
@@ -189,7 +190,7 @@ impl Profiles {
             .iter()
             .find(|profile| profile.name.as_bytes() == table)
             .ok_or_else(|| Refusal {
-                code: WindowReduceStatusCode::NoSuchTable,
+                code: WindowReduceStatusCode::NoData,
                 message: format!("no table named `{}`", String::from_utf8_lossy(table)),
             })
     }
@@ -318,17 +319,6 @@ fn micros_to_ms(micros: i64) -> u64 {
     micros.div_euclid(1000) as u64
 }
 
-/// The flag is carried on the wire, but no write mode implements it yet: a retried add is covered
-/// by the retry token, and a silent merge would double-count what the sender meant to skip.
-fn refuse_skip_existing(requested: bool) -> Result<(), Refusal> {
-    if requested {
-        return Err(invalid(
-            "skip_existing is not supported yet: use a retry token to make a retried add safe",
-        ));
-    }
-    Ok(())
-}
-
 /// One request's observations as feature appends: one command per distinct key, each holding one
 /// point per distinct millisecond. `now_us` is the clock the accepted range is measured from.
 pub(crate) fn translate_add(
@@ -336,7 +326,8 @@ pub(crate) fn translate_add(
     request: &wire::WindowReduceAddRequest,
     now_us: i64,
 ) -> Result<Vec<Command>, Refusal> {
-    refuse_skip_existing(request.skip_existing)?;
+    // `skip_existing` is carried on the wire and means nothing to a write: an add always merges.
+    // A retried add is made safe by the retry token.
     let observations: Vec<Obs<'_>> = request
         .observations
         .iter()
@@ -361,7 +352,6 @@ pub(crate) fn translate_restore(
     request: &wire::WindowReduceRestoreRequest,
     now_us: i64,
 ) -> Result<Vec<Command>, Refusal> {
-    refuse_skip_existing(request.skip_existing)?;
     for o in &request.observations {
         if o.earliest_us > o.latest_us {
             return Err(invalid(format!(
@@ -526,7 +516,10 @@ fn lane_name(profile: &TableProfile, at: i32, what: &str) -> Result<String, Refu
         .ok_or_else(|| invalid(format!("{what} {at} is not a lane of this table")))
 }
 
-fn window_of(window: &wire::Window) -> Result<WindowReduceWindow, Refusal> {
+/// `closed_end`: the window of a read that selects cells by member or by lane value (`MEMBERS_ONLY`,
+/// `MATCH_LANE`) holds the stamp at its very end, `[start, start + span]`; every other read's
+/// `FROM_START` window stops before it, `[start, start + span)`.
+fn window_of(window: &wire::Window, closed_end: bool) -> Result<WindowReduceWindow, Refusal> {
     if window.span < 0 {
         return Err(invalid(format!("window span {} is negative", window.span)));
     }
@@ -539,22 +532,34 @@ fn window_of(window: &wire::Window) -> Result<WindowReduceWindow, Refusal> {
             Ok(WindowReduceWindow::Last { duration_ms: (window.span / 1000) as u64 })
         }
         wire::WindowKind::FromStart => {
-            if window.span == 0 {
+            if window.span == 0 && !closed_end {
                 return Err(invalid("a window of span 0 holds nothing"));
             }
             let start = window.start_us;
             let end = start.saturating_add(window.span);
-            // Samples stamped t ms hold t * 1000 microseconds: [start, end) in whole ms.
+            // Samples stamped t ms hold t * 1000 microseconds: [start, end) in whole ms, or
+            // [start, end] when the end is closed (the first ms after it is one past the end).
             let first = start.div_euclid(1000) + i64::from(start.rem_euclid(1000) != 0);
-            let after = end.div_euclid(1000) + i64::from(end.rem_euclid(1000) != 0);
+            let after = if closed_end {
+                end.div_euclid(1000) + 1
+            } else {
+                end.div_euclid(1000) + i64::from(end.rem_euclid(1000) != 0)
+            };
             if first < 0 || after <= first {
                 return Err(invalid("window holds no whole millisecond"));
             }
             Ok(WindowReduceWindow::Between { start_ms: first as u64, end_ms: (after - 1) as u64 })
         }
-        other => Err(invalid(format!(
-            "window kind {other:?} is not translated yet: it needs a read-side option that is not built"
-        ))),
+        // `span` is a count of rows here, not a length of time. A window of no rows holds nothing;
+        // the bound on the count is the engine's, applied by the admission every plan passes.
+        wire::WindowKind::NewestRows => {
+            if window.span == 0 {
+                return Err(invalid("a window of the newest 0 rows holds nothing"));
+            }
+            let rows = usize::try_from(window.span)
+                .map_err(|_| invalid(format!("window of the newest {} rows is too many", window.span)))?;
+            Ok(WindowReduceWindow::NewestRows { n: rows })
+        }
     }
 }
 
@@ -637,7 +642,16 @@ fn score_of(profile: &TableProfile, selector: &wire::WindowReduceSelector) -> Re
         Mode::Member => WindowReduceScore::Member,
         Mode::NamedLane => {
             let at = if selector.has_sort_lane { selector.sort_lane } else { 0 };
-            WindowReduceScore::Lane { lane: lane_name(profile, at, "sort lane")? }
+            if at < 0 {
+                return Err(invalid(format!("sort lane {at} is negative")));
+            }
+            // A list table answers a lane past its last as a value of 0 for every member, so
+            // the members come back in member order; a pair table has two lanes and no more.
+            if profile.shape == Shape::List && usize::try_from(at).is_ok_and(|at| at >= profile.lanes.len()) {
+                WindowReduceScore::Weighted { lanes: vec![lane_name(profile, 0, "lane")?], weights: vec![0.0] }
+            } else {
+                WindowReduceScore::Lane { lane: lane_name(profile, at, "sort lane")? }
+            }
         }
         Mode::Wilson => {
             let z = if selector.has_wilson_z && selector.wilson_z > 0.0 { selector.wilson_z } else { DEFAULT_WILSON_Z };
@@ -679,45 +693,25 @@ fn score_of(profile: &TableProfile, selector: &wire::WindowReduceSelector) -> Re
     })
 }
 
-/// The two selector options no read honours: a per-sample summary in the answer
-/// (`want_sample_info`) and a cap on the members one read may consider (`limit_members`).
-/// Neither is built, and dropping one silently would answer a question the caller did not ask, so
-/// a request that sets either is refused and the message names the field.
-///
-/// `want_sample_info` is unset when false whatever its presence flag says. `limit_members` is
-/// unset when it is 0 (with or without its flag): a flagged 0 limits nothing. A negative one is a
-/// limit, so it is refused like any other.
-fn refuse_unbuilt_options(selector: &wire::WindowReduceSelector) -> Result<(), Refusal> {
-    if selector.want_sample_info {
-        return Err(invalid(
-            "want_sample_info is not supported: an answer carries no per-sample summary, leave it unset",
-        ));
-    }
-    if selector.limit_members != 0 {
-        return Err(invalid(format!(
-            "limit_members {} is not supported: a read cannot cap the members it considers, \
-             use `limit` to cap the rows it returns",
-            selector.limit_members
-        )));
-    }
-    Ok(())
+/// A test no cell passes: a member is never below 0.
+fn matches_nothing() -> FeatureFilter {
+    FeatureFilter { field: "member".to_string(), op: FeatureFilterOp::LessThan, value: 0 }
 }
 
 /// The lane test of a `MATCH_LANE` read: the stored cells whose lane at `match_lane` (the first
-/// when absent) holds `match_value` (0 when absent). A lane is a signed number and a predicate
-/// compares an unsigned one, so a negative `match_value` is refused rather than wrapped.
+/// when absent) holds `match_value` (0 when absent, and any signed number: a lane is signed, and
+/// the filter carries the value as the 64 bits it was sent in). A lane the table does not declare
+/// holds nothing, so no cell matches and the read answers nothing.
 fn match_filter_of(profile: &TableProfile, selector: &wire::WindowReduceSelector) -> Result<Option<FeatureFilter>, Refusal> {
     if selector.mode() != wire::RankMode::MatchLane {
         return Ok(None);
     }
     let at = if selector.has_match_lane { selector.match_lane } else { 0 };
-    let at = i32::try_from(at).map_err(|_| invalid(format!("match lane {at} is not a lane of this table")))?;
     let value = if selector.has_match_value { selector.match_value } else { 0 };
-    let value = u64::try_from(value).map_err(|_| invalid(format!("match value {value} is negative")))?;
-    Ok(Some(FeatureFilter {
-        field: lane_name(profile, at, "match lane")?,
-        op: FeatureFilterOp::Equal,
-        value,
+    let lane = usize::try_from(at).ok().and_then(|at| profile.lanes.get(at));
+    Ok(Some(match lane {
+        Some(lane) => FeatureFilter { field: lane.name.clone(), op: FeatureFilterOp::Equal, value: value as u64 },
+        None => matches_nothing(),
     }))
 }
 
@@ -730,7 +724,6 @@ pub(crate) fn translate_query(profile: &TableProfile, query: &wire::WindowReduce
     }
     let window = query.window.as_ref().ok_or_else(|| invalid("a query needs a window"))?;
     let selector = query.selector.as_ref().ok_or_else(|| invalid("a query needs a selector"))?;
-    refuse_unbuilt_options(selector)?;
     let entity = entity_of(profile, query.entity, &query.entity_text, &query.entity_bytes)?;
     let key = key_of(profile, entity, selector.channel, selector.kind)?;
     let mut more_keys = Vec::with_capacity(query.more_entities.len());
@@ -746,7 +739,10 @@ pub(crate) fn translate_query(profile: &TableProfile, query: &wire::WindowReduce
         window_reduce_fan_in::validate_keys(&named).map_err(invalid)?;
     }
     let anchor = anchor_of(window);
-    let window = window_of(window)?;
+    // A quota on stored cells is the walk of newest rows with a closed end, as the other cell selections.
+    let closed_end = matches!(selector.mode(), wire::RankMode::MembersOnly | wire::RankMode::MatchLane)
+        || (selector.mode() == wire::RankMode::Recent && !selector.quota_lanes.is_empty());
+    let window = window_of(window, closed_end)?;
     let score = score_of(profile, selector)?;
     let quota = quota_of(profile, selector)?;
     let members = member_filter_of(selector);
@@ -762,6 +758,17 @@ pub(crate) fn translate_query(profile: &TableProfile, query: &wire::WindowReduce
             None => return Err(invalid("a members-only read needs the members to read")),
         }
     } else {
+        // A stored-cell read (`RECENT`) with no `limit` takes the member count `limit_members`
+        // names as its row count; in every other case `limit_members` asks nothing of the read.
+        let limit = if selector.mode() == wire::RankMode::Recent
+            && limit <= 0
+            && selector.has_limit_members
+            && selector.limit_members > 0
+        {
+            selector.limit_members
+        } else {
+            limit
+        };
         let top_k = usize::try_from(limit)
             .ok()
             .filter(|k| *k > 0)
@@ -783,7 +790,19 @@ pub(crate) fn translate_query(profile: &TableProfile, query: &wire::WindowReduce
         None => {}
     }
     filters.extend(match_filter_of(profile, selector)?);
-    let spec = WindowReduceRankSpec { window, filters, score, top_k, project: Vec::new(), members, anchor, quota };
+    // A false `want_sample_info` asks for nothing, with or without its presence flag.
+    let sample_info = selector.want_sample_info;
+    let spec = WindowReduceRankSpec {
+        window,
+        filters,
+        score,
+        top_k,
+        project: Vec::new(),
+        members,
+        anchor,
+        quota,
+        sample_info,
+    };
     // The engine's own admission: what is accepted here is accepted by the command.
     window_reduce_rank::validate_spec(&spec).map_err(invalid)?;
     Ok(ReadPlan { key, more_keys, spec })
@@ -900,12 +919,40 @@ pub(crate) fn answer_of(profile: &TableProfile, query: &wire::WindowReduceQuery,
         })
         .collect::<Vec<_>>();
     let echoed = query.echo && query.has_echo;
+    // The span the read scanned: the oldest and the newest sample of the window, before the top-k
+    // kept any of it. A `MEMBERS_ONLY` read reports the oldest and the newest sample that held one of
+    // its members, and a `MATCH_LANE` read the span of the rows it returned: only those cells were
+    // looked for.
+    let by_rows = matches!(query.selector.as_ref().map(|s| s.mode()), Some(wire::RankMode::MatchLane));
+    let matched = matches!(query.selector.as_ref().map(|s| s.mode()), Some(wire::RankMode::MembersOnly));
+    let (first_us, last_us) = if matched {
+        if ranked.rows.is_empty() {
+            (0, 0)
+        } else {
+            (
+                (ranked.matched_first_ms as i64).saturating_mul(1000),
+                (ranked.matched_last_ms as i64).saturating_mul(1000),
+            )
+        }
+    } else if by_rows {
+        (
+            if entries.is_empty() { 0 } else { (first as i64).saturating_mul(1000) },
+            (last as i64).saturating_mul(1000),
+        )
+    } else if ranked.samples == 0 {
+        (0, 0)
+    } else {
+        (
+            (ranked.window_first_ms as i64).saturating_mul(1000),
+            (ranked.window_last_ms as i64).saturating_mul(1000),
+        )
+    };
     wire::WindowReduceAnswer {
         entity: query.entity,
-        first_us: if entries.is_empty() { 0 } else { (first as i64).saturating_mul(1000) },
-        last_us: (last as i64).saturating_mul(1000),
+        first_us,
+        last_us,
         entries,
-        sample_info: None,
+        sample_info: sample_info_of(&ranked.sample_info),
         echoed_selector: echoed.then(|| query.selector.clone()).flatten(),
         echoed_window: echoed.then(|| query.window.clone()).flatten(),
         code: WindowReduceStatusCode::Ok as i32,
@@ -914,6 +961,21 @@ pub(crate) fn answer_of(profile: &TableProfile, query: &wire::WindowReduceQuery,
         unscored: ranked.unscored,
         keys: ranked.keys as u64,
     }
+}
+
+/// The per-sample summary of an answer: stamps in microseconds (a sample is one instant, so its
+/// start and its end are the same) and the cells each held. `None` when the read did not ask, which
+/// leaves the field out of the encoded answer.
+fn sample_info_of(used: &[WindowReduceSampleInfo]) -> Option<wire::SampleInfo> {
+    if used.is_empty() {
+        return None;
+    }
+    let stamps: Vec<i64> = used.iter().map(|sample| (sample.timestamp_ms as i64).saturating_mul(1000)).collect();
+    Some(wire::SampleInfo {
+        starts_us: stamps.clone(),
+        ends_us: stamps,
+        member_counts: used.iter().map(|sample| sample.cells as i64).collect(),
+    })
 }
 
 // `REMOVE` and `DELETE`, as the one command that removes cells.
