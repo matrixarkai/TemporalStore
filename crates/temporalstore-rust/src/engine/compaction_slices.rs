@@ -76,6 +76,25 @@ fn phase_timing_elements(phase: &str, shard_id: ShardId, started: std::time::Ins
 }
 
 /// Report the durable outcome after the terminal attempt.
+/// Target slabs rolled INSIDE the shard write hold, across the process: the fallback taken when
+/// the tally could not say before the guard whether a pass has work, or said it had none and a
+/// write gave it some before the guard was taken. Read by the round's receipt and by
+/// [`compaction_rolls_under_guard`]; a value that grows with every round says the fallback is not
+/// the rare path it is meant to be.
+pub(crate) static COMPACTION_ROLLS_UNDER_GUARD: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many compaction target slabs were rolled inside the shard write hold since the process began.
+pub fn compaction_rolls_under_guard() -> u64 {
+    COMPACTION_ROLLS_UNDER_GUARD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The same count, for the calling thread only, so a test is not read by another test's pass.
+    pub(crate) static ROLLS_UNDER_GUARD_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
@@ -86,13 +105,14 @@ fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
         let complete = pass.records_failed == 0 && pending == 0
             && pass.records_written == pass.rewritten_block_refs;
         let summary = format!(
-            "COMPACTION_PASS shard={shard_id} slices={} moved_refs={} drain_slabs={} records={} records_complete={complete} records_failed={} records_pending={pending} image_published={} status={}",
+            "COMPACTION_PASS shard={shard_id} slices={} moved_refs={} drain_slabs={} records={} records_complete={complete} records_failed={} records_pending={pending} image_published={} rolls_under_guard={} status={}",
             pass.slices,
             pass.rewritten_block_refs,
             pass.drain_block_slab_ids.len(),
             pass.records_written,
             pass.records_failed,
             pass.image_published,
+            compaction_rolls_under_guard(),
             if succeeded { "ok" } else { "error" },
         );
         if on {
@@ -1156,9 +1176,16 @@ impl TemporalEngine {
         let (previous_block_slab_id, target_block_slab_id) = match (resumed, rolled_before_guard) {
             (Some(round), _) => round,
             (None, Some(rolled)) => rolled,
-            // Only when the tally is not ready: the pre-check could not tell whether the pass has
-            // work, and rolling for nothing every round would churn slabs. The roll stays here.
+            // THE FALLBACK, under the guard. Two ways here: the tally was not ready, so the pre-check
+            // could not tell whether the pass has work (rolling for nothing every round would churn
+            // slabs); or the pre-check, taken under a READ that ended before this write hold, found
+            // no work and a write has since given the drain slabs a live ref. This hold has just
+            // re-checked that against the current state above, so a fresh slab is rolled here --
+            // never compact into what is there -- and the fallback is counted.
             (None, None) => {
+                COMPACTION_ROLLS_UNDER_GUARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(test)]
+                ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
                 let roll = self
                     .block_store
                     .roll_slab_for_shard(shard_id)
@@ -1166,6 +1193,12 @@ impl TemporalEngine {
                 (roll.previous_block_slab_id, roll.new_block_slab_id)
             }
         };
+        // The target is a slab this pass rolled, or the one a resumed round recorded: never a slab the
+        // pass is draining, whichever path it came by.
+        assert!(
+            !drain_block_slab_ids.contains(&target_block_slab_id),
+            "a compaction pass would move blocks onto slab {target_block_slab_id}, which it is draining"
+        );
         self.compaction_rounds
             .write()
             .expect("compaction round lock poisoned")

@@ -652,3 +652,31 @@ fn a_write_completes_while_a_pass_rolls_its_target_slab() {
     assert_eq!(read(&engine, "written-during-the-roll"), Some(vec![7u8; 32]));
     assert_tally_agrees(&engine, "after the pass");
 }
+
+#[test]
+fn a_pass_the_tally_cannot_gate_rolls_under_the_guard_and_counts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (expected, drain) = seed(&engine);
+    // With the tally forgotten the pre-check cannot tell whether the pass has work, so the roll is
+    // the fallback inside the guard -- and it must be counted, or e18 cannot see how often it runs.
+    engine.shards.with_state_mut(1, |owner_state| {
+        owner_state.unwrap().bucket_index.block_slab_live.forget_for_test();
+    });
+    let before = super::compaction_slices::ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.get());
+    engine.compact_shard_blocks_draining_sliced(1, drain, 32).expect("the pass failed");
+    let counted = super::compaction_slices::ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.get()) - before;
+    assert_eq!(counted, 1, "the fallback roll under the guard was not counted once");
+    assert!(wrong_keys(&engine, &expected).is_empty(), "a key changed across the fallback pass");
+}
+
+#[test]
+fn a_pass_the_tally_can_gate_does_not_roll_under_the_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (_expected, drain) = seed(&engine);
+    let before = super::compaction_slices::ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.get());
+    engine.compact_shard_blocks_draining_sliced(1, drain, 32).expect("the pass failed");
+    let counted = super::compaction_slices::ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.get()) - before;
+    assert_eq!(counted, 0, "a pass whose tally answered before the guard still rolled under it");
+}
