@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 use super::{
     is_write_command, now_ms, Command, DataNodeLifecyclePersistenceReport,
@@ -162,6 +163,13 @@ pub(super) fn restore_lifecycle_snapshot_inner(
         for state in snapshot.transitions {
             lifecycle.insert(state.shard_id, state);
         }
+        let blocking = lifecycle
+            .values()
+            .filter(|state| lifecycle_state_blocks_writes(&state.state))
+            .count();
+        inner
+            .lifecycle_blocking_writes
+            .store(blocking, AtomicOrdering::SeqCst);
     }
     {
         let mut tokens = inner
@@ -267,11 +275,12 @@ pub(super) fn record_lifecycle_state_inner(
         .expect("runtime lifecycle token lock poisoned")
         .get(&(shard_id, operation.to_string()))
         .cloned();
-    inner
-        .lifecycle
-        .lock()
-        .expect("runtime lifecycle lock poisoned")
-        .insert(
+    {
+        let mut lifecycle = inner
+            .lifecycle
+            .lock()
+            .expect("runtime lifecycle lock poisoned");
+        let replaced = lifecycle.insert(
             shard_id,
             DataNodeShardLifecycleState {
                 shard_id,
@@ -284,6 +293,25 @@ pub(super) fn record_lifecycle_state_inner(
                 scheduler_generation: token.as_ref().map(|token| token.generation),
             },
         );
+        // The count moves while the map lock is still held, so the two never disagree once the
+        // lock is released.
+        let was_blocking = replaced
+            .as_ref()
+            .is_some_and(|previous| lifecycle_state_blocks_writes(&previous.state));
+        match (was_blocking, lifecycle_state_blocks_writes(state)) {
+            (false, true) => {
+                inner
+                    .lifecycle_blocking_writes
+                    .fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            (true, false) => {
+                inner
+                    .lifecycle_blocking_writes
+                    .fetch_sub(1, AtomicOrdering::SeqCst);
+            }
+            _ => {}
+        }
+    }
     persist_lifecycle_snapshot_inner(inner);
 }
 
@@ -331,28 +359,34 @@ pub(super) fn validate_foreground_write_allowed_inner(
     if !commands.iter().any(is_write_command) {
         return Ok(());
     }
+    // No shard on this node is loading, reloading or unloading: nothing can refuse the write, so
+    // it does not take the node-wide lifecycle lock. This is the case for every write outside a
+    // shard transition.
+    if inner.lifecycle_blocking_writes.load(AtomicOrdering::SeqCst) == 0 {
+        return Ok(());
+    }
     let lifecycle = inner
         .lifecycle
         .lock()
-        .expect("runtime lifecycle lock poisoned")
-        .get(&shard_id)
-        .cloned();
-    let Some(lifecycle) = lifecycle else {
+        .expect("runtime lifecycle lock poisoned");
+    let Some(state) = lifecycle.get(&shard_id) else {
         return Ok(());
     };
-    if matches!(
-        lifecycle.state.as_str(),
-        "loading" | "reloading" | "unloading"
-    ) {
+    if lifecycle_state_blocks_writes(&state.state) {
         return Err(Status::error(
             "lifecycle_write_blocked",
             format!(
                 "foreground write rejected while shard {} is {} for {}",
-                shard_id, lifecycle.state, lifecycle.operation
+                shard_id, state.state, state.operation
             ),
         ));
     }
     Ok(())
+}
+
+/// The lifecycle states in which a shard refuses foreground writes.
+pub(super) fn lifecycle_state_blocks_writes(state: &str) -> bool {
+    matches!(state, "loading" | "reloading" | "unloading")
 }
 
 pub(super) fn final_loaded_lifecycle_state(readonly: bool, status: &Status) -> &'static str {
