@@ -184,11 +184,9 @@ fn a_slab_the_tally_forgot_is_kept_and_the_disagreement_is_counted() {
     let dir = tempfile::tempdir().unwrap();
     let engine = populated(dir.path());
     let walked: BTreeSet<u64> = engine.live_block_slab_ids_all_shards().into_iter().collect();
-    let active = engine.block_store().active_block_slab_ids();
-    let live_slab = *walked
-        .iter()
-        .find(|id| !active.contains(id))
-        .expect("a non-active slab holding live blocks");
+    // Any slab the walk names live. The test names it as the candidate itself below, so whether
+    // the store currently protects it as active does not decide whether the drift path runs.
+    let live_slab = *walked.iter().next().expect("a slab holding live blocks");
     engine.forget_tally_slab_for_test(1, live_slab);
     let tally: BTreeSet<u64> = engine.live_block_slab_ids_from_tally().unwrap().into_iter().collect();
     assert!(!tally.contains(&live_slab), "the plant did not take");
@@ -204,6 +202,7 @@ fn a_slab_the_tally_forgot_is_kept_and_the_disagreement_is_counted() {
     let live: BTreeSet<u64> = engine
         .live_block_slab_ids_confirming_candidates(|tally| {
             candidates = candidates_of(&engine, tally);
+            candidates.insert(live_slab);
             candidates.clone()
         })
         .expect("confirmation")
