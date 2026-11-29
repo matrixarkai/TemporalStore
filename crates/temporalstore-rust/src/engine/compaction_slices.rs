@@ -84,6 +84,16 @@ fn phase_timing_elements(phase: &str, shard_id: ShardId, started: std::time::Ins
 pub(crate) static COMPACTION_ROLLS_UNDER_GUARD: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Passes refused because their target slab was one they were draining. Always 0 unless a defect
+/// lets a pass pick such a target; each one stops that pass, not the node.
+pub(crate) static COMPACTION_TARGET_ON_DRAIN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many compaction passes were refused because their target was a drain slab.
+pub fn compaction_targets_on_drain() -> u64 {
+    COMPACTION_TARGET_ON_DRAIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// How many compaction target slabs were rolled inside the shard write hold since the process began.
 pub fn compaction_rolls_under_guard() -> u64 {
     COMPACTION_ROLLS_UNDER_GUARD.load(std::sync::atomic::Ordering::Relaxed)
@@ -1194,11 +1204,19 @@ impl TemporalEngine {
             }
         };
         // The target is a slab this pass rolled, or the one a resumed round recorded: never a slab the
-        // pass is draining, whichever path it came by.
-        assert!(
-            !drain_block_slab_ids.contains(&target_block_slab_id),
-            "a compaction pass would move blocks onto slab {target_block_slab_id}, which it is draining"
-        );
+        // pass is draining, whichever path it came by. A violation stops THIS pass with an error and is
+        // counted; it must not take the node down (a test still panics on it).
+        if drain_block_slab_ids.contains(&target_block_slab_id) {
+            COMPACTION_TARGET_ON_DRAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            debug_assert!(
+                false,
+                "a compaction pass would move blocks onto slab {target_block_slab_id}, which it is draining"
+            );
+            return Err(Status::error(
+                "compaction_target_is_draining",
+                format!("the pass's target slab {target_block_slab_id} is one it is draining"),
+            ));
+        }
         self.compaction_rounds
             .write()
             .expect("compaction round lock poisoned")
