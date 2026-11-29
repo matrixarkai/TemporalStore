@@ -75,7 +75,7 @@ fn a_counter_re_created_after_its_keys_dump_and_delete_reads_back() {
 
     // A dump of the key's bucket alone, then a delete of the key and everything associated with it,
     // then the counter re-created.
-    engine.create_bucket_dump_manifest_and_clear(1, [bucket]).expect("dump the key's bucket");
+    engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).expect("dump the key's bucket");
     run(&engine, Command::CommonDelete { key: key.to_string() });
     run(&engine, Command::ControlStateIncrement { key: key.to_string(), timestamp_ms: 2_000, amount: 7 });
     engine.cache().invalidate_shard(1).unwrap();
