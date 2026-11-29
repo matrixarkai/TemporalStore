@@ -2000,4 +2000,54 @@ mod tests {
         let stale = verify(&second, &parent).err().expect("a collected frame is never carried");
         assert_eq!(stale.code, "slot_dump_invalid_wal_binding");
     }
+
+    /// Measurement, not a gate: what one dump's verify costs at N WAL-resident values, reading
+    /// every frame, against carrying a parent's proofs after 1% new writes. Debug-build seconds:
+    /// compare the two columns, not the absolute values.
+    #[test]
+    #[ignore = "measurement: cargo test --lib what_a_dump_verify_costs -- --ignored --nocapture"]
+    fn what_a_dump_verify_costs_with_and_without_its_parent() {
+        for n in [10_000usize, 100_000] {
+            let root = tempfile::tempdir().unwrap();
+            let engine = engine_at(root.path());
+            engine.load_shard(1);
+            assert!(engine.set_config(SetConfigRequest {
+                shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+            }).ok);
+            let write = |key: String| assert!(engine.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringSet { key: key.into(), value: vec![9; 64] },
+            }).status.ok);
+            let verify = |capture: &ShardState, base: &[DumpWalFrameCommitment]| {
+                let entries = super::super::storage_bucket_internals::collect_live_block_entries(capture);
+                let started = std::time::Instant::now();
+                let commitments = engine.read_local_dump_wal_dependencies_over(
+                    1, capture.applied_wal_sequence.unwrap(), capture, &entries,
+                    DumpWalSource::PortableCapture, base,
+                ).unwrap().unwrap().commitments.clone();
+                (started.elapsed(), commitments)
+            };
+            for i in 0..n {
+                write(format!("v-{i:07}"));
+            }
+            let (first, _) = engine.capture_shard_checkpoint(1).unwrap();
+            take_frames_read();
+            let (parent_time, parent) = verify(&first, &[]);
+            let parent_reads = take_frames_read();
+            for i in 0..n / 100 {
+                write(format!("w-{i:07}"));
+            }
+            let (second, _) = engine.capture_shard_checkpoint(1).unwrap();
+            let (full_time, full) = verify(&second, &[]);
+            let full_reads = take_frames_read();
+            let (carried_time, carried) = verify(&second, &parent);
+            let carried_reads = take_frames_read();
+            assert_eq!(carried, full);
+            eprintln!(
+                "VERIFY n={n} frames={} | first dump {:.3}s reads={parent_reads} | \
+                 after +1%: full {:.3}s reads={full_reads}, carried {:.3}s reads={carried_reads}",
+                full.len(), parent_time.as_secs_f64(), full_time.as_secs_f64(),
+                carried_time.as_secs_f64(),
+            );
+        }
+    }
 }
