@@ -69,6 +69,108 @@ pub(crate) fn stop_bucket_dump_prune_after_first_phase_for_test(stop: bool) {
     STOP_PRUNE_AFTER_FIRST_PHASE.with(|cell| cell.set(stop));
 }
 
+/// Most fallback retirements a dump applies under one write hold of the shard.
+pub(super) const RETIREMENTS_PER_HOLD: usize = 1024;
+
+#[cfg(not(test))]
+fn retirements_per_hold() -> usize {
+    RETIREMENTS_PER_HOLD
+}
+
+#[cfg(not(test))]
+fn note_retirement_hold(_chunk: usize) {}
+
+#[cfg(not(test))]
+fn after_retirement_hold() {}
+
+#[cfg(not(test))]
+fn note_retirements_left(_left: usize) {}
+
+/// What the chunked retirement did on this thread, for tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RetirementTally {
+    /// Write holds that applied a chunk.
+    pub holds: usize,
+    /// Proposals offered to those holds.
+    pub offered: usize,
+    /// The largest chunk offered to one hold.
+    pub largest: usize,
+    /// Proposals not offered because a chunk found the shard changed.
+    pub left: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PER_HOLD_IN_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TALLY_IN_TEST: std::cell::Cell<RetirementTally> =
+        std::cell::Cell::new(RetirementTally::default());
+    static AFTER_HOLD_IN_TEST: std::cell::RefCell<Option<(usize, Box<dyn FnOnce()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn retirements_per_hold() -> usize {
+    PER_HOLD_IN_TEST.with(|cap| cap.get()).unwrap_or(RETIREMENTS_PER_HOLD)
+}
+
+#[cfg(test)]
+fn note_retirement_hold(chunk: usize) {
+    TALLY_IN_TEST.with(|cell| {
+        let mut tally = cell.get();
+        tally.holds += 1;
+        tally.offered += chunk;
+        tally.largest = tally.largest.max(chunk);
+        cell.set(tally);
+    });
+}
+
+#[cfg(test)]
+fn after_retirement_hold() {
+    let holds = TALLY_IN_TEST.with(|cell| cell.get().holds);
+    let due = AFTER_HOLD_IN_TEST.with(|hook| {
+        let mut hook = hook.borrow_mut();
+        if hook.as_ref().is_some_and(|(after, _)| *after == holds) { hook.take() } else { None }
+    });
+    if let Some((_, run)) = due {
+        run();
+    }
+}
+
+#[cfg(test)]
+fn note_retirements_left(left: usize) {
+    TALLY_IN_TEST.with(|cell| {
+        let mut tally = cell.get();
+        tally.left += left;
+        cell.set(tally);
+    });
+}
+
+/// Caps this thread's retirement chunks at `per_hold` until the guard drops, zeroes the tally,
+/// and runs `between` (outside any hold) once the `after`-th chunk has been applied.
+#[cfg(test)]
+pub(super) fn retirements_per_hold_in_test(
+    per_hold: usize,
+    between: Option<(usize, Box<dyn FnOnce()>)>,
+) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PER_HOLD_IN_TEST.with(|cap| cap.set(None));
+            AFTER_HOLD_IN_TEST.with(|hook| hook.borrow_mut().take());
+        }
+    }
+    PER_HOLD_IN_TEST.with(|cap| cap.set(Some(per_hold)));
+    TALLY_IN_TEST.with(|cell| cell.set(RetirementTally::default()));
+    AFTER_HOLD_IN_TEST.with(|hook| *hook.borrow_mut() = between);
+    Restore
+}
+
+#[cfg(test)]
+pub(super) fn retirement_tally_in_test() -> RetirementTally {
+    TALLY_IN_TEST.with(|cell| cell.get())
+}
+
 impl TemporalEngine {
     /// Remove only fallback placements that the captured physical image makes redundant.
     pub(super) fn prepare_checkpoint_wal_retirements(
@@ -156,6 +258,15 @@ impl TemporalEngine {
     }
 
     /// Commit proposals only after durable publication, never over a newer load or write.
+    ///
+    /// The proposals are applied in chunks of at most `RETIREMENTS_PER_HOLD`, each under its own
+    /// write hold of the shard, so a dump that retires a whole seeded shard's fallbacks does not
+    /// keep every writer out for the length of the list (one hold of ~1 s at 100k keys before).
+    /// Each retirement is independent of the others -- it drops one placement that the published
+    /// image already describes, and only if that placement is still the one proposed -- so a
+    /// prefix of the list is as safe to apply as all or none of it. Every chunk re-checks, under
+    /// its own hold, the two conditions the single hold checked once, and the first chunk that
+    /// finds them false stops the rest; those are left for a later dump, as before.
     pub(super) fn finish_checkpoint_wal_retirements(
         &self,
         shard_id: ShardId,
@@ -163,29 +274,41 @@ impl TemporalEngine {
         anchor: u64,
         mut retirements: Vec<block_in_wal::RegistrationRetirement>,
     ) {
-        if !retirements.is_empty() {
-            self.shards.with_state_mut(shard_id, |state| {
-                if let Some(shard) = state {
-                    // A changed shard may need a newer frame, or belong to a different load.
-                    // Leave its bookkeeping alone; a later dump can retry the retirement.
-                    if self.checkpoint_publications.is_current_after_publish(publication)
-                        && self.wal_store.stats_without_rescan(shard_id).last_sequence
-                            == anchor
-                    {
-                        retirements.retain(|retirement| {
-                            shard.wal_resident_blocks.get(&retirement.folded_key)
-                                .is_some_and(|placement| placement.log_id == retirement.log_id
-                                    && placement.sequence == retirement.sequence)
-                        });
-                        for retirement in &retirements {
-                            shard.wal_resident_blocks.remove(&retirement.folded_key);
-                        }
-                        block_in_wal::retire_unchanged_registrations(
-                            &self.block_store, shard_id, &retirements,
-                        );
-                    }
+        // Lowest sequence first: the oldest registration pins the log's retention floor, so when
+        // a later chunk is skipped the chunks that did land moved the floor as far as they could.
+        retirements.sort_unstable_by_key(|retirement| (retirement.sequence, retirement.log_id));
+        let per_hold = retirements_per_hold();
+        let mut remaining = retirements.into_iter().peekable();
+        while remaining.peek().is_some() {
+            let mut chunk: Vec<_> = remaining.by_ref().take(per_hold).collect();
+            let applied = self.shards.with_state_mut(shard_id, |state| {
+                let Some(shard) = state else { return false };
+                // A changed shard may need a newer frame, or belong to a different load.
+                // Leave its bookkeeping alone; a later dump can retry the retirement.
+                if !(self.checkpoint_publications.is_current_after_publish(publication)
+                    && self.wal_store.stats_without_rescan(shard_id).last_sequence == anchor)
+                {
+                    return false;
                 }
+                note_retirement_hold(chunk.len());
+                chunk.retain(|retirement| {
+                    shard.wal_resident_blocks.get(&retirement.folded_key)
+                        .is_some_and(|placement| placement.log_id == retirement.log_id
+                            && placement.sequence == retirement.sequence)
+                });
+                for retirement in &chunk {
+                    shard.wal_resident_blocks.remove(&retirement.folded_key);
+                }
+                block_in_wal::retire_unchanged_registrations(&self.block_store, shard_id, &chunk);
+                true
             });
+            if !applied {
+                let left = chunk.len() + remaining.count();
+                note_retirements_left(left);
+                tracing::debug!(shard_id, left, "dump left WAL fallback retirements for a later dump");
+                break;
+            }
+            after_retirement_hold();
         }
     }
 
