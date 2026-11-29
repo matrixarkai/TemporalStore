@@ -3290,6 +3290,29 @@ impl LocalWriteAheadLogStore {
     }
 
     // Discover a verified frame boundary without the recovery tail repair.
+    /// The first log id this shard's log still holds, from one listing of its pieces.
+    ///
+    /// Collection removes the log from its front, so every log id at or above this one is still
+    /// present while a read lease holds collection off. `None` when no piece holds a record.
+    pub(crate) fn oldest_retained_log_id(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Option<u64>, WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner();
+        for piece in wal_segment_pieces(&inner.root, shard_id) {
+            if !piece.path.exists() {
+                continue;
+            }
+            let (base, header_len) = read_wal_base(&piece.path)?;
+            let length = piece.path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            if length > header_len {
+                return Ok(Some(base));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn dump_segment_start_at(
         &self,
         shard_id: ShardId,

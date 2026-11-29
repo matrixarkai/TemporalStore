@@ -53,6 +53,78 @@ fn examined() {
     OUTCOMES_EXAMINED.with(|count| count.set(count.get() + 1));
 }
 
+#[cfg(test)]
+thread_local! {
+    static FRAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Resident frames the verifier read from the log since the last call, on this thread.
+#[cfg(test)]
+pub(super) fn take_frames_read() -> usize {
+    FRAMES_READ.with(|count| count.replace(0))
+}
+
+fn frames_read(count: usize) {
+    #[cfg(test)]
+    FRAMES_READ.with(|read| read.set(read.get() + count));
+    #[cfg(not(test))]
+    let _ = count;
+}
+
+/// What one frame's successful verification proved, keyed by everything the proof read.
+///
+/// The key is the shard, the frame's log id and a digest of every resident requirement the frame
+/// was asked to bind (sequence, owner, object, model, key, selector, address, deletion and Zset
+/// score). The value carries the frame's own sha256 and, for an atomic carrier, its group's start
+/// and member commitments. The proof is a function of the frame bytes, the group members' bytes and
+/// those requirements, so a later dump whose parent manifest commits the same sha256 for the
+/// frame and every member, and which asks the same requirements of it, has nothing left to prove
+/// about it. Bytes changed on disk since are refused when the image is loaded, which re-reads and
+/// re-hashes every committed frame.
+#[derive(Clone)]
+struct ProvenFrame {
+    sha256: String,
+    group: Option<(u64, Vec<DumpWalFrameCommitment>)>,
+}
+
+type ProvenKey = (ShardId, u64, String);
+
+const PROVEN_FRAMES_CAP: usize = 1 << 18;
+
+fn proven_frames() -> &'static std::sync::Mutex<HashMap<ProvenKey, ProvenFrame>> {
+    static PROVEN: std::sync::OnceLock<std::sync::Mutex<HashMap<ProvenKey, ProvenFrame>>> =
+        std::sync::OnceLock::new();
+    PROVEN.get_or_init(Default::default)
+}
+
+/// Reuse a proof only when the parent manifest commits the same bytes for the frame and for
+/// every member of its atomic group.
+fn carried_proof(
+    key: &ProvenKey,
+    base: &std::collections::BTreeMap<u64, &str>,
+) -> Option<ProvenFrame> {
+    let proven = proven_frames().lock().ok()?.get(key).cloned()?;
+    let committed = |log_id: &u64, sha256: &str| base.get(log_id).is_some_and(|base| *base == sha256);
+    if !committed(&key.1, &proven.sha256) {
+        return None;
+    }
+    if let Some((_, members)) = &proven.group {
+        if !members.iter().all(|member| committed(&member.log_id, &member.sha256)) {
+            return None;
+        }
+    }
+    Some(proven)
+}
+
+fn remember_proof(key: ProvenKey, proof: ProvenFrame) {
+    if let Ok(mut proven) = proven_frames().lock() {
+        if proven.len() >= PROVEN_FRAMES_CAP {
+            proven.clear();
+        }
+        proven.insert(key, proof);
+    }
+}
+
 /// One WAL record's outcomes, indexed once by the block address each resolves to.
 ///
 /// The resident-binding check asks, for every resident block a record carries, which outcomes
@@ -263,6 +335,24 @@ impl TemporalEngine {
         restored: &ShardState,
         entries: &[LiveBlockEntry],
         source: DumpWalSource<'_>,
+    ) -> Result<Option<VerifiedDumpWal>, Status> {
+        self.read_local_dump_wal_dependencies_over(shard_id, anchor, restored, entries, source, &[])
+    }
+
+    /// As [`Self::read_local_dump_wal_dependencies`], carrying proofs forward from a parent.
+    ///
+    /// `base` is the parent manifest's `wal_frames`. A frame this process already proved, with
+    /// the same requirements, whose bytes (and whose atomic group members' bytes) the parent
+    /// commits under the same sha256, is not read again: its commitment is carried. Every other
+    /// frame is read, hashed, decoded and bound exactly as without a base.
+    pub(super) fn read_local_dump_wal_dependencies_over(
+        &self,
+        shard_id: ShardId,
+        anchor: u64,
+        restored: &ShardState,
+        entries: &[LiveBlockEntry],
+        source: DumpWalSource<'_>,
+        base: &[DumpWalFrameCommitment],
     ) -> Result<Option<VerifiedDumpWal>, Status> {
         use crate::engine::{live_block_key, storage_bucket_internals::ModelWalkTally};
         use crate::wal_record::is_wal_resident;
@@ -494,13 +584,71 @@ impl TemporalEngine {
         // physical cursor, so later groups do not rescan the same WAL prefix.
         let mut after_previous_group = None;
         let mut commitments = std::collections::BTreeMap::new();
-        let requirements: Vec<_> = requirements.into_iter().collect();
-        for batch in requirements.chunks(256) {
-            let ids = batch.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let base: std::collections::BTreeMap<u64, &str> =
+            base.iter().map(|frame| (frame.log_id, frame.sha256.as_str())).collect();
+        let requirements: Vec<_> = requirements.into_iter().map(|(id, wants)| {
+            // Everything the binding proof below reads besides the frame bytes.
+            let mut lines: Vec<String> = wants.iter().map(
+                |(sequence, owner, object, kind, key, field, locator, deleted)| {
+                    let score = (kind.as_str() == "zset").then(|| field.as_ref().and_then(|name| {
+                        zset_scores.get(&(*object, *locator, name.clone()))
+                    })).flatten();
+                    format!("{sequence}|{owner}|{object}|{kind}|{key:?}|{field:?}|{locator:?}|{deleted}|{score:?}")
+                },
+            ).collect();
+            lines.sort_unstable();
+            let key: ProvenKey = (shard_id, id, sha256_hex_bytes(lines.join("\n").as_bytes()));
+            (id, wants, key)
+        }).collect();
+        // A parent's frame can have been collected since its proof, for example when a full
+        // image replaced the chain between two deltas. The lease above holds collection off from
+        // here on, and collection only trims the log's front: a frame below the first id the log
+        // still holds is never carried, it is read, and a missing frame is refused there.
+        let retained_from = if base.is_empty() {
+            None
+        } else {
+            self.wal_store.oldest_retained_log_id(shard_id)
+                .map_err(|_| bad("resident frame retention could not be listed"))?
+        };
+        let retained = |log_id: u64| retained_from.is_some_and(|first| log_id >= first);
+        let mut unread = Vec::with_capacity(requirements.len());
+        for (id, wants, key) in requirements {
+            let proof = (!base.is_empty()).then(|| carried_proof(&key, &base)).flatten()
+                .filter(|proof| retained(id) && proof.group.as_ref().is_none_or(|(_, members)| {
+                    members.iter().all(|member| retained(member.log_id))
+                }));
+            let Some(proof) = proof else {
+                unread.push((id, wants, key));
+                continue;
+            };
+            match proof.group {
+                None => {
+                    commitments.insert(id, proof.sha256);
+                }
+                Some((start, group)) => {
+                    if start < floor {
+                        let lease = self.wal_store.try_retain_unprotected_read_sequence(shard_id, start)
+                            .ok_or_else(|| Status::error("slot_dump_wal_gc_busy", "retry validation after WAL collection"))?;
+                        leases.push(lease);
+                    }
+                    floor = floor.min(start);
+                    for frame in group {
+                        if commitments.insert(frame.log_id, frame.sha256).is_some() {
+                            return Err(bad("resident atomic groups overlap"));
+                        }
+                    }
+                }
+            }
+        }
+        for batch in unread.chunks(256) {
+            let ids = batch.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
             let frames = self.wal_store.read_frames_with_ends(shard_id, &ids).map_err(|_| bad("dump contains an unsupported or inconsistent resident binding"))?;
             if frames.len() != batch.len() { return Err(bad("dump contains an unsupported or inconsistent resident binding")); }
-            for ((id, wants), frame) in batch.iter().zip(frames) {
+            frames_read(frames.len());
+            for ((id, wants, proven_key), frame) in batch.iter().zip(frames) {
                 let (bytes, frame_end) = frame.ok_or_else(|| bad("resident frame is missing"))?;
+                let proven_sha256;
+                let mut proven_group = None;
                 let record = crate::wal::decode_wal_line(&bytes)
                     .map_err(|_| bad("resident frame does not decode"))?;
                 if record.shard_id != shard_id {
@@ -509,7 +657,8 @@ impl TemporalEngine {
                 let batch = record.metadata.as_ref()
                     .map(|metadata| (metadata.batch_id, metadata.batch_size, metadata.batch_index));
                 if matches!(batch, None | Some((None, None, None))) {
-                    commitments.insert(*id, sha256_hex_bytes(&bytes));
+                    proven_sha256 = sha256_hex_bytes(&bytes);
+                    commitments.insert(*id, proven_sha256.clone());
                 } else {
                     let Some((Some(_), Some(size), Some(index))) = batch else {
                         return Err(bad("resident frame has incomplete atomic metadata"));
@@ -531,6 +680,10 @@ impl TemporalEngine {
                     )?;
                     after_previous_group = Some(frame_end);
                     floor = floor.min(start);
+                    // The carrier is the group's last member; the group proof compared its bytes.
+                    proven_sha256 = group.last().map(|frame| frame.sha256.clone())
+                        .ok_or_else(|| bad("resident atomic group is empty"))?;
+                    proven_group = Some((start, group.clone()));
                     for frame in group {
                         if commitments.insert(frame.log_id, frame.sha256).is_some() {
                             return Err(bad("resident atomic groups overlap"));
@@ -648,6 +801,10 @@ impl TemporalEngine {
                         )));
                     }
                 }
+                remember_proof(proven_key.clone(), ProvenFrame {
+                    sha256: proven_sha256,
+                    group: proven_group,
+                });
             }
         }
         if committed_frames.is_some_and(|frames| *frames != commitments) {
@@ -1736,5 +1893,111 @@ mod tests {
             assert!(read.status.ok);
             assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![value; 64]) });
         }
+    }
+
+    #[test]
+    fn a_dump_reads_only_frames_its_parent_has_not_committed() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine_at(root.path());
+        engine.load_shard(1);
+        assert!(engine.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+        }).ok);
+        let write = |key: String, byte: u8| assert!(engine.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringSet { key: key.into(), value: vec![byte; 64] },
+        }).status.ok);
+        let verify = |capture: &ShardState, base: &[DumpWalFrameCommitment]| {
+            let entries = super::super::storage_bucket_internals::collect_live_block_entries(capture);
+            engine.read_local_dump_wal_dependencies_over(
+                1, capture.applied_wal_sequence.unwrap(), capture, &entries,
+                DumpWalSource::PortableCapture, base,
+            ).map(|verified| verified.expect("the values are WAL-resident").commitments.clone())
+        };
+        const OLD: usize = 12;
+        const NEW: usize = 3;
+        for i in 0..OLD {
+            write(format!("old-{i:02}"), i as u8);
+        }
+        let (first, _) = engine.capture_shard_checkpoint(1).unwrap();
+        take_frames_read();
+        let parent = verify(&first, &[]).unwrap();
+        assert!(parent.len() >= 3, "the old values sit in several frames");
+        assert_eq!(take_frames_read(), parent.len(), "with no parent every frame is read");
+
+        for i in 0..NEW {
+            write(format!("new-{i:02}"), 100 + i as u8);
+        }
+        let (second, _) = engine.capture_shard_checkpoint(1).unwrap();
+        let child = verify(&second, &parent).unwrap();
+        let newer = child.len() - parent.len();
+        assert!(newer >= 1);
+        assert_eq!(take_frames_read(), newer, "only the frames newer than the parent are read");
+        assert!(parent.iter().all(|frame| child.contains(frame)),
+                "the parent's commitments are carried unchanged");
+        let full = verify(&second, &[]).unwrap();
+        assert_eq!(take_frames_read(), child.len());
+        assert_eq!(child, full, "carrying a proof commits exactly what reading proves");
+
+        // A parent that commits different bytes for an old frame carries nothing for it: that
+        // frame is read again and its true commitment is the one reported.
+        let mut forged = parent.clone();
+        forged[0].sha256 = "0".repeat(64);
+        let reread = verify(&second, &forged).unwrap();
+        assert_eq!(take_frames_read(), newer + 1);
+        assert_eq!(reread, full);
+
+        // A requirement that changed since the proof is proved again, and here refused: an old
+        // value's placement is repointed at another old value's frame, which carries no block
+        // at that value's address.
+        let (mut rebound, _) = engine.capture_shard_checkpoint(1).unwrap();
+        let (victim, decoy) = (parent[0].log_id, parent[1].log_id);
+        let decoy_sequence = rebound.wal_resident_blocks.values()
+            .find(|placement| placement.log_id == decoy).unwrap().sequence;
+        let mut repointed = 0;
+        for placement in rebound.wal_resident_blocks.values_mut().filter(|p| p.log_id == victim) {
+            placement.log_id = decoy;
+            placement.sequence = decoy_sequence;
+            repointed += 1;
+        }
+        assert!(repointed > 0);
+        let refused = verify(&rebound, &parent).err().expect("a rebound requirement is proved again");
+        assert_eq!(refused.code, "slot_dump_invalid_wal_binding");
+        assert!(take_frames_read() >= 1, "the decoy frame was read, not carried");
+
+        // Bytes changed on disk after the parent's proof: a carried dump still names the
+        // parent's sha256, and loading against that commitment re-reads the frame and refuses.
+        use std::io::{Seek, SeekFrom, Write};
+        let offset = engine.wal_store.resolve_log_id(1, parent[2].log_id).unwrap().unwrap();
+        let log = root.path().join("indexes/wals/shard-1.wal.bin");
+        let mut writer = std::fs::OpenOptions::new().write(true).open(log).unwrap();
+        writer.seek(SeekFrom::Start(offset + 24)).unwrap();
+        writer.write_all(&[0x5a; 8]).unwrap();
+        writer.sync_all().unwrap();
+        let carried = verify(&second, &parent).unwrap();
+        assert_eq!(carried, full, "the carried commitment is the parent's, not the tampered bytes'");
+        let committed: std::collections::BTreeMap<u64, String> =
+            carried.iter().map(|frame| (frame.log_id, frame.sha256.clone())).collect();
+        let entries = super::super::storage_bucket_internals::collect_live_block_entries(&second);
+        let load = engine.read_local_dump_wal_dependencies(
+            1, second.applied_wal_sequence.unwrap(), &second, &entries,
+            DumpWalSource::Committed(&committed),
+        );
+        assert!(load.is_err(), "a tampered frame is refused when the image is loaded");
+
+        // A parent from a generation that was replaced: the log below the new values was
+        // collected after the parent's proof. A sha256 match against those stale commitments
+        // carries nothing; the frames are read, and their absence is refused.
+        let cut = first.applied_wal_sequence.unwrap() + 1;
+        let anchor = crate::wal::DurableIndexAnchor::proven_durable_through(1, cut);
+        let report = engine.wal_store.gc_before_sequence(1, cut, &anchor).unwrap();
+        assert!(report.records_removed >= 1, "the old values' frames must actually be collected");
+        let oldest = engine.wal_store.oldest_retained_log_id(1).unwrap().unwrap();
+        assert!(parent.iter().all(|frame| frame.log_id < oldest),
+                "every frame the parent proved is below the retained log");
+        assert!(child.iter().any(|frame| frame.log_id >= oldest),
+                "the newer frames are still held, so only the carry can hide the loss");
+        take_frames_read();
+        let stale = verify(&second, &parent).err().expect("a collected frame is never carried");
+        assert_eq!(stale.code, "slot_dump_invalid_wal_binding");
     }
 }
