@@ -187,35 +187,35 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
         .collect::<std::collections::BTreeSet<_>>();
     assert!(occupied.is_subset(&named),
         "the newest dump names {} buckets, but keys live in {}", named.len(), occupied.len());
-    drop(reopened);
+    reopened.validate_bucket_dump_manifest(&newest)
+        .expect("the retained dump must remain readable in its source store");
 
     // A FRESH STORE INSTALLS THE NEWEST RETAINED DUMP AND READS EVERY KEY: with the older dumps
-    // pruned, it alone has to hold the whole shard. Same blocks, no index, no log.
+    // pruned, it alone has to hold the whole shard. Transfer the same blocks through checked
+    // admission; copying a namespace journal does not transfer its source file identities.
+    // No source index or log is installed on the destination.
     let fresh = tempfile::tempdir().unwrap();
-    copy_tree(&dir.path().join("blocks"), &fresh.path().join("blocks"));
     let installer = TemporalEngine::with_local_dirs(
         16 * 1024 * 1024,
         fresh.path().join("cache"),
         fresh.path().join("blocks"),
         fresh.path().join("indexes"),
     );
+    let source = reopened.block_store();
+    let destination = installer.block_store();
+    for slab_id in &newest.block_slab_ids {
+        let (bytes, owner) = source.read_slab_for_transfer(*slab_id)
+            .expect("export a retained physical slab with its owner");
+        destination.install_transferred_slab(*slab_id, &bytes, owner)
+            .expect("admit the slab under the destination's own file identity");
+    }
     installer.install_bucket_dump_manifest(&newest).expect("install the newest retained dump on a fresh store");
+    drop(destination);
+    drop(source);
+    drop(reopened);
     drop(installer);
     let installed = open(fresh.path());
     let gone = missing(&installed, &latest);
     assert!(gone.is_empty(), "{} keys wrong or missing after a fresh install of the newest dump, first {:?}",
         gone.len(), &gone[..gone.len().min(5)]);
-}
-
-fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
 }
