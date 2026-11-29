@@ -267,7 +267,18 @@ fn selected_entity_compaction_moves_only_the_named_point_and_keeps_its_bytes() {
         Some(block_routing_bucket(key, 0, u32::MAX))).unwrap(), value_of(2, 0));
 }
 
+/// Objects a round of this test may choose: a round takes whole buckets until it has this many.
+const FEATURE_ROUND_OBJECTS: usize = 16;
+
 fn feature_slice_case(count: usize, cursor: bool, routing_end: u32) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::compaction_slices::ROUND_OBJECTS_FOR_TEST.with(|cap| cap.set(None));
+        }
+    }
+    let _reset = Reset;
+    super::compaction_slices::ROUND_OBJECTS_FOR_TEST.with(|cap| cap.set(Some(FEATURE_ROUND_OBJECTS)));
     let dir = tempfile::tempdir().unwrap();
     let engine = open_over(dir.path(), routing_end);
     let commands = (0..count).map(|index| Command::FeatureAppend {
@@ -292,8 +303,22 @@ fn feature_slice_case(count: usize, cursor: bool, routing_end: u32) {
         collect_model_live_block_entries(owner_state.unwrap()).iter()
             .filter(|entry| drain.contains(&entry.address.block_slab_id())).count()
     });
-    assert!(remaining < count && remaining >= count - 16,
-        "first slice moved {} of {count} owners, cursor={cursor}", count - remaining);
+    // A round takes WHOLE buckets until it has chosen its objects. With one routing bucket
+    // (`routing_end == 0`) every owner is in it, so the first round moves them all; with a wide
+    // range a bucket holds few owners and the round stops just past its object cap.
+    let moved = count - remaining;
+    if routing_end == 0 {
+        assert_eq!(moved, count, "the only bucket was not taken whole, cursor={cursor}");
+    } else if cursor {
+        assert!(moved > 0 && moved < count,
+            "first round moved {moved} of {count} owners, cursor={cursor}, end={routing_end}");
+        assert!(moved <= 2 * FEATURE_ROUND_OBJECTS,
+            "first round moved {moved} owners past an object cap of {FEATURE_ROUND_OBJECTS}");
+    } else {
+        // A pass with no tally takes an explicit key list, `round_size` keys at a time.
+        assert!(remaining < count && remaining >= count - 16,
+            "first slice moved {moved} of {count} owners, cursor={cursor}");
+    }
     if cursor && routing_end >= 1023 {
         assert!(identity_visits < count / 2,
             "first slice visited {identity_visits} identity owners out of {count}");
