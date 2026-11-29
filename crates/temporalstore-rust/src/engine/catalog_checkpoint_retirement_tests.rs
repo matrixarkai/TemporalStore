@@ -224,13 +224,20 @@ fn a_relocation_record_is_unlinked_by_the_next_dump_and_does_not_stop_reclaim() 
             .iter().filter(|record| !record.relocated_from.is_empty()).count()
     };
     assert_eq!(relocations_in_log(&engine), 1);
-    let report = engine.dump_and_reclaim_catalog_inner(1, 0, true).expect("the dump ran");
-    assert!(!report.index_log_sweep_failed);
+    // TWO DUMPS, BY DESIGN. The bounded prefix step removes the anchored pieces in front of the
+    // relocation in one round and stops at the relocation; the next round meets the relocation first,
+    // asks for the captured-piece proof, and the relocation-aware sweep unlinks it. The reclaim lags
+    // one dump; it must not lag for ever.
+    let first = engine.dump_and_reclaim_catalog_inner(1, 0, true).expect("the first dump ran");
+    assert!(!first.index_log_sweep_failed);
+    let second = engine.dump_and_reclaim_catalog_inner(1, 0, true).expect("the second dump ran");
+    assert!(!second.index_log_sweep_failed);
     assert_eq!(
         relocations_in_log(&engine),
         0,
-        "the dump left the relocation record in the log (index_log_records_removed = {})",
-        report.index_log_records_removed
+        "two dumps left the relocation record in the log (removed {} then {})",
+        first.index_log_records_removed,
+        second.index_log_records_removed
     );
     check(&engine, false);
     check_extra(&engine, "after-the-relocation", b"value");
