@@ -213,10 +213,26 @@ pub(crate) const COMPACTION_ROUND_BUCKETS: usize = 200;
 /// the hold without splitting an object's blocks across rounds.
 pub(crate) const COMPACTION_ROUND_BLOCKS: usize = 2048;
 
+/// The objects one round may move before it stops taking buckets: the per-round slot cap counted
+/// in what a slot holds, about one object. A round takes whole buckets until the objects it has
+/// chosen reach this, so a bucket of many small objects ends a round as early as many buckets of
+/// one object each. [`COMPACTION_ROUND_BLOCKS`] still bounds a round of a few very large objects.
+pub(crate) const COMPACTION_ROUND_OBJECTS: usize = 200;
+
 #[cfg(test)]
 thread_local! {
     /// A smaller block cap for a test, so a fixture of a few thousand keys takes several rounds.
     pub(crate) static ROUND_BLOCKS_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// A smaller object cap for a test.
+    pub(crate) static ROUND_OBJECTS_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn round_object_cap() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = ROUND_OBJECTS_FOR_TEST.with(|cap| cap.get()) {
+        return cap.max(1);
+    }
+    COMPACTION_ROUND_OBJECTS
 }
 
 fn round_block_cap() -> usize {
@@ -1356,7 +1372,7 @@ impl TemporalEngine {
 
     /// The owners holding a block on a drain slab in the next `buckets_per_round` routing buckets
     /// after the pass's cursor, stopping early once the buckets taken hold
-    /// [`COMPACTION_ROUND_BLOCKS`] blocks. A bucket is taken whole, never split across rounds, and
+    /// [`COMPACTION_ROUND_OBJECTS`] objects to move or [`COMPACTION_ROUND_BLOCKS`] blocks. A bucket is taken whole, never split across rounds, and
     /// each is validated before any of its blocks moves. The scan reads the index only; no block is
     /// read.
     fn next_bucket_keys(
@@ -1369,10 +1385,11 @@ impl TemporalEngine {
     ) -> Result<HashSet<crate::engine::state::ModelKey>, Status> {
         let budget = buckets_per_round.max(1);
         let block_cap = round_block_cap();
+        let object_cap = round_object_cap();
         let mut scanned = 0usize;
         let mut blocks = 0usize;
         let mut keys = HashSet::new();
-        while scanned < budget && blocks < block_cap {
+        while scanned < budget && blocks < block_cap && keys.len() < object_cap {
             let Some((routing_bucket, bucket)) = shard
                 .bucket_index
                 .bucket_map
