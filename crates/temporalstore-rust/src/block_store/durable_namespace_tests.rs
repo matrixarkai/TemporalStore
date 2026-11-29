@@ -638,8 +638,15 @@ fn reports_and_scans_refuse_busy_or_failed_identity_authority() {
     assert!(store.stream_backed_slab_runtime_report().is_err());
     drop(ticket);
     assert!(store.slab_block_counts().is_ok());
+    let descriptors = store.slab_descriptors();
     drop(store);
-    fs::remove_file(slab_manifest_path(root.path())).unwrap();
+    // A manifest without an identity catalog (a downgrade) still fails identity recovery; a
+    // missing one is rebuilt from anchors and would leave nothing to refuse.
+    fs::write(
+        slab_manifest_path(root.path()),
+        slab_manifest_wire::encode_slab_manifest(1, &descriptors),
+    )
+    .unwrap();
     let failed = BlockStore::new(root.path());
     assert!(failed.slab_block_counts().is_err());
     assert!(failed.slab_reports().is_err());
