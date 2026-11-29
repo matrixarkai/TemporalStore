@@ -3305,11 +3305,49 @@ impl TemporalEngine {
         snapshot.finish()
     }
 
-    /// What the reclaim plan asks of the shard, taken under ONE read of it: the dirty buckets and
-    /// their claims, the summaries and digests of those buckets only, and how many bucket nodes
-    /// the shard has. The copy under the guard is O(dirty buckets); the rest of the shard is not
-    /// listed.
+    /// What the reclaim plan asks of the shard: the dirty buckets and their claims, the summaries and
+    /// digests of those buckets only, and how many bucket nodes the shard has.
+    ///
+    /// The dirty set and the node count come from one short read, O(dirty buckets) ids. The claims
+    /// and live blocks are then copied in slices of `PLAN_INPUT_BUCKETS_PER_HOLD` buckets, one read
+    /// of the shard per slice, so the shard's writers wait for one slice at a time rather than for
+    /// a copy of every dirty bucket's blocks. Each bucket's claim and blocks still come from one
+    /// read (see `capture_plan_slice`). The routing range is read before any read of the shard.
     pub(crate) fn dirty_bucket_plan_inputs(&self, shard_id: ShardId) -> DirtyBucketPlanInputs {
+        let info = self.infos.read().expect("info lock poisoned").get(&shard_id).cloned();
+        let start = info.as_ref().map(|info| info.start_routing_bucket).unwrap_or_default();
+        let end = info.as_ref().map(|info| info.end_routing_bucket).unwrap_or(u32::MAX);
+        let Some((dirty, bucket_node_count)) = self.shards.with_state(shard_id, |shard| {
+            let shard = shard?;
+            Some((storage_reporting::dirty_bucket_ids(shard), shard.bucket_index.bucket_map.len()))
+        }) else {
+            return DirtyBucketPlanInputs::default();
+        };
+        let mut claims = BTreeMap::new();
+        let mut listing = storage_reporting::LiveListing::empty();
+        for slice in dirty.chunks(storage_reporting::PLAN_INPUT_BUCKETS_PER_HOLD) {
+            let Some((slice_claims, slice_listing)) = self.shards.with_state(shard_id, |shard| {
+                shard.map(|shard| storage_reporting::capture_plan_slice(shard, slice))
+            }) else {
+                return DirtyBucketPlanInputs::default();
+            };
+            claims.extend(slice_claims);
+            listing.append(slice_listing);
+        }
+        let (summaries, digests) = storage_reporting::build_summaries_and_digests(shard_id, listing, start, end, true);
+        let summaries =
+            if let Some(manifest) = latest_bucket_dump_manifest_shared_at(&self.index_dir, shard_id) {
+                merge_last_dump_sequence(summaries, &manifest)
+            } else {
+                summaries
+            };
+        DirtyBucketPlanInputs { claims, summaries, digests, bucket_node_count }
+    }
+
+    /// The plan inputs copied under ONE read of the shard, as they were before the slices. Kept only
+    /// so a test can require the sliced copy to produce the same inputs.
+    #[cfg(test)]
+    pub(crate) fn dirty_bucket_plan_inputs_in_one_read(&self, shard_id: ShardId) -> DirtyBucketPlanInputs {
         let Some((claims, listing, start, end, bucket_node_count)) = self.shards.with_state(shard_id, |shard| {
             let shard = shard?;
             let info = self.infos.read().expect("info lock poisoned").get(&shard_id).cloned();

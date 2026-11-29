@@ -3090,6 +3090,27 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-leadership.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (reclaim plan copies dirty buckets in slices, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The reclaim plan copies at most PLAN_INPUT_BUCKETS_PER_HOLD dirty buckets under one read of
+          # the shard, the slices equal the one-read copy, and a slice follows the current dirty set.
+          # Pinned by exact name.
+          for t in \
+            engine::tests::the_reclaim_plan_copies_dirty_buckets_in_slices::the_reclaim_plan_copies_at_most_its_cap_of_dirty_buckets_under_one_read \
+            engine::tests::the_reclaim_plan_copies_dirty_buckets_in_slices::a_bucket_dumped_between_slices_is_left_out_and_a_written_one_keeps_its_claim
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-plan-slices.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-plan-slices.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-plan-slices.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (compaction hold and drain guards, hard gate)
         timeout-minutes: 20
         run: |

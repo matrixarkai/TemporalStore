@@ -6869,6 +6869,17 @@ impl DirtyObjectIndex {
             .map(|(routing_bucket, keys)| (*routing_bucket, keys.len() as u64))
     }
 
+    /// [`Self::bucket_counts`] for the buckets in `range` only: one ordered-map range, so a caller
+    /// that asks slice by slice pays for each slice, not for the whole set each time.
+    pub(super) fn bucket_counts_in(
+        &self,
+        range: std::ops::RangeInclusive<u32>,
+    ) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.by_bucket
+            .range(range)
+            .map(|(routing_bucket, keys)| (*routing_bucket, keys.len() as u64))
+    }
+
     /// The routing buckets holding at least one dirty object.
     pub(super) fn bucket_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_bucket.keys().copied()

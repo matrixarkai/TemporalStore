@@ -489,6 +489,7 @@ impl BucketSummaryMetadata {
 /// they are the FILED blocks; a live block with no filing is not reached. The reclaim plan asks
 /// this only about dirty buckets, and the differential test of the plan names any difference from
 /// the whole-shard walk.
+#[cfg(test)]
 pub(super) fn capture_live_listing_for(
     shard: &ShardState,
     buckets: &BTreeSet<u32>,
@@ -526,6 +527,110 @@ pub(super) fn capture_live_listing_for(
                 .collect(),
         },
     }
+}
+
+/// How many dirty buckets the reclaim plan copies under ONE read of the shard.
+///
+/// The plan needs the claim and the live blocks of every dirty bucket, and on a freshly written
+/// shard every bucket is dirty, so one read copied every live block entry of the shard while the
+/// shard's writers waited (measured at 100k keys: the longest read hold of a tick cycle). The plan
+/// now takes the dirty set in one short read and then copies the buckets in slices of this many,
+/// one read per slice, so a writer waits for at most one slice. 200 is the per-step slot cap of
+/// the dump, the stage these buckets are waiting for.
+pub(crate) const PLAN_INPUT_BUCKETS_PER_HOLD: usize = 200;
+
+/// The dirty buckets of `shard`, in ascending order. O(dirty buckets).
+pub(super) fn dirty_bucket_ids(shard: &ShardState) -> Vec<u32> {
+    shard.bucket_index.bucket_map.dirty_buckets().iter().copied().collect()
+}
+
+/// One slice of the reclaim plan's inputs, copied under the caller's read of the shard: the claims
+/// and the live listing of the buckets of `slice` that are STILL dirty.
+///
+/// A bucket's claim and its blocks come from the same read, as they did when the whole dirty set
+/// was copied in one read; only different buckets may now be read at different moments. A bucket
+/// dumped since the dirty set was taken is no longer dirty and is left out, exactly as a plan
+/// started a moment later would have left it out. `slice` must be ascending.
+pub(super) fn capture_plan_slice(
+    shard: &ShardState,
+    slice: &[u32],
+) -> (BTreeMap<u32, (u64, u64)>, LiveListing) {
+    #[cfg(test)]
+    PLAN_SLICE_SIZES_FOR_TEST.with(|sizes| sizes.borrow_mut().push(slice.len()));
+    let buckets = &shard.bucket_index.bucket_map;
+    let dirty = buckets.dirty_buckets();
+    let still_dirty: BTreeSet<u32> = slice.iter().copied().filter(|bucket| dirty.contains(bucket)).collect();
+    let claims = still_dirty
+        .iter()
+        .filter_map(|routing_bucket| {
+            buckets.get(routing_bucket).map(|bucket| {
+                (
+                    *routing_bucket,
+                    (bucket.first_dirty_wal_sequence, bucket.first_dirty_index_log_sequence),
+                )
+            })
+        })
+        .collect();
+    let mut entries = Vec::new();
+    visit_bucket_nodes_live_block_entries(
+        shard,
+        still_dirty
+            .iter()
+            .filter_map(|routing_bucket| buckets.get(routing_bucket).map(|node| (routing_bucket, node))),
+        |entry| entries.push(entry),
+    );
+    let dirty_object_counts = match (still_dirty.first(), still_dirty.last()) {
+        (Some(&first), Some(&last)) => shard
+            .dirty_objects
+            .bucket_counts_in(first..=last)
+            .filter(|(routing_bucket, _)| still_dirty.contains(routing_bucket))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let listing = LiveListing {
+        entries,
+        facts: BucketNodeFacts {
+            nodes: still_dirty
+                .iter()
+                .filter_map(|routing_bucket| {
+                    buckets.get(routing_bucket).map(|bucket| {
+                        (
+                            *routing_bucket,
+                            bucket.dirty(),
+                            bucket.object_index.object_count() as u64,
+                            bucket.dirty_generation,
+                        )
+                    })
+                })
+                .collect(),
+            dirty_object_counts,
+        },
+    };
+    (claims, listing)
+}
+
+impl LiveListing {
+    /// An empty listing, to which slices are appended in bucket order.
+    pub(super) fn empty() -> Self {
+        LiveListing {
+            entries: Vec::new(),
+            facts: BucketNodeFacts { nodes: Vec::new(), dirty_object_counts: Vec::new() },
+        }
+    }
+
+    /// Append a listing of buckets that all sort after this one's, keeping bucket order.
+    pub(super) fn append(&mut self, mut later: LiveListing) {
+        self.entries.append(&mut later.entries);
+        self.facts.nodes.append(&mut later.facts.nodes);
+        self.facts.dirty_object_counts.append(&mut later.facts.dirty_object_counts);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The number of buckets each plan slice copied, on this thread, in order.
+    pub(crate) static PLAN_SLICE_SIZES_FOR_TEST: std::cell::RefCell<Vec<usize>> =
+        std::cell::RefCell::new(Vec::new());
 }
 
 #[cfg(test)]
