@@ -153,22 +153,41 @@ fn a_slab_that_lost_its_last_live_block_is_still_collected() {
     }
     assert!(!runtime.engine().live_block_slab_ids(SHARD).contains(&first_slab));
     assert!(runtime.engine().block_store().slab_ids().unwrap().contains(&first_slab));
-    let inline_trims = crate::memory_trim::trims_on_this_thread();
     let round = collect(&runtime, retain_from);
-    assert_eq!(
-        crate::memory_trim::trims_on_this_thread() - inline_trims,
-        0,
-        "the collecting thread ran the heap trim itself",
-    );
     assert_eq!(round.walks, 1, "a collectable slab was removed without the authoritative walk");
     assert!(
         round.response.block_slabs_removed >= 1,
         "control: a slab with no live block was not collected, so the idle arm proves nothing"
     );
-    // Removing a slab deletes a file and frees no heap, so the round notes nothing for the trimmer.
-    assert_eq!(round.trims, 0, "a round that only removed a slab file noted heap for a trim");
     assert_eq!(round.plans, 0);
     assert!(!runtime.engine().block_store().slab_ids().unwrap().contains(&first_slab));
+}
+
+/// Removing a slab deletes a file and frees no heap, so the round runs no trim and notes nothing
+/// for the trimmer either.
+#[test]
+fn a_round_that_only_removed_a_slab_notes_no_heap_and_runs_no_trim() {
+    let (runtime, first_slab, retain_from) = runtime_with_slabs(3, 40);
+    for key in 0..40 {
+        let response = runtime.engine().execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringSet { key: format!("slab0-key{key:04}"), value: vec![b'w'; 96] },
+        });
+        assert!(response.status.ok);
+    }
+    let inline_trims = crate::memory_trim::trims_on_this_thread();
+    let round = collect(&runtime, retain_from);
+    assert!(
+        round.response.block_slabs_removed >= 1,
+        "control: the dead slab was not collected, so the round removed nothing to judge",
+    );
+    assert!(!runtime.engine().block_store().slab_ids().unwrap().contains(&first_slab));
+    assert_eq!(
+        crate::memory_trim::trims_on_this_thread() - inline_trims,
+        0,
+        "the collecting thread ran the heap trim itself",
+    );
+    assert_eq!(round.trims, 0, "a round that only removed a slab file noted heap for a trim");
 }
 
 /// A round that frees heap -- here the whole shard's cache, dropped by the default invalidation --
