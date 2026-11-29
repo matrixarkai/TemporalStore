@@ -190,16 +190,15 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
     drop(reopened);
 
     // A FRESH STORE INSTALLS THE NEWEST RETAINED DUMP AND READS EVERY KEY: with the older dumps
-    // pruned, it alone has to hold the whole shard. Same blocks, no index, no log.
+    // pruned, it alone has to hold the whole shard. Same blocks, no index, no log. The shard is
+    // loaded empty first, as every install target is: an install writes into a loaded shard.
     let fresh = tempfile::tempdir().unwrap();
     copy_tree(&dir.path().join("blocks"), &fresh.path().join("blocks"));
-    let installer = TemporalEngine::with_local_dirs(
-        16 * 1024 * 1024,
-        fresh.path().join("cache"),
-        fresh.path().join("blocks"),
-        fresh.path().join("indexes"),
-    );
+    let installer = open(fresh.path());
     installer.install_bucket_dump_manifest(&newest).expect("install the newest retained dump on a fresh store");
+    let gone = missing(&installer, &latest);
+    assert!(gone.is_empty(), "{} keys wrong or missing right after the install, first {:?}",
+        gone.len(), &gone[..gone.len().min(5)]);
     drop(installer);
     let installed = open(fresh.path());
     let gone = missing(&installed, &latest);
