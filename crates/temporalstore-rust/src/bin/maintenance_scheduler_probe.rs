@@ -367,10 +367,46 @@ fn main() {
     let eviction_limit = std::env::var("TS_PROBE_EVICTION_LIMIT_BYTES")
         .map(|value| value.parse::<u64>().expect("eviction limit must be an integer"))
         .unwrap_or(0);
+    // The gates for the heavy stages, so a run can actually reach them.
+    //
+    // With the shipped defaults a seeded quiet shard never runs `reclaim_wal`, `reclaim_memory`
+    // or `compact_pages` at all: the first two sit behind undumped-WAL and cache-pressure
+    // floors the fixture never crosses, and the third only has work on a SEALED slab, which
+    // needs `TS_BLOCK_SLAB_TARGET_BYTES` and `TS_STREAM_MAX_BLOB_SIZE` both lowered because the
+    // effective seal target is the MAX of the two. A measurement that silently skips four of
+    // ten stages reports them as absent, which reads like "free".
+    let env_u64 = |name: &str, fallback: u64| -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(fallback)
+    };
+    let defaults = StorageManagerOptions::default();
     let options = StorageManagerOptions {
         eviction_memory_pressure_threshold: eviction_limit,
-        ..StorageManagerOptions::default()
+        min_undumped_wal_records: env_u64(
+            "TS_PROBE_MIN_UNDUMPED_WAL_RECORDS",
+            defaults.min_undumped_wal_records,
+        ),
+        min_undumped_wal_bytes: env_u64(
+            "TS_PROBE_MIN_UNDUMPED_WAL_BYTES",
+            defaults.min_undumped_wal_bytes,
+        ),
+        cache_memory_bytes_pressure: env_u64(
+            "TS_PROBE_CACHE_MEMORY_PRESSURE_BYTES",
+            defaults.cache_memory_bytes_pressure,
+        ),
+        ..defaults
     };
+    println!("PROBE_GATES {}", serde_json::json!({
+        "min_undumped_wal_records": options.min_undumped_wal_records,
+        "min_undumped_wal_bytes": options.min_undumped_wal_bytes,
+        "cache_memory_bytes_pressure": options.cache_memory_bytes_pressure,
+        "eviction_memory_pressure_threshold": options.eviction_memory_pressure_threshold,
+        "max_dump_buckets_per_round": options.max_dump_buckets_per_round,
+        "slab_target_env": std::env::var("TS_BLOCK_SLAB_TARGET_BYTES").unwrap_or_default(),
+        "stream_max_blob_env": std::env::var("TS_STREAM_MAX_BLOB_SIZE").unwrap_or_default(),
+    }));
     let scheduler = runtime.start_storage_manager_scheduler_for_all_shards(
         Duration::from_millis(250), options,
     );
