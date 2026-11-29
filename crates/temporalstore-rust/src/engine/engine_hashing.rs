@@ -424,7 +424,7 @@ mod family_key_routing {
                 let path = entry.unwrap().path();
                 if path.is_dir() { stack.push(path); continue; }
                 if path.extension().and_then(|ext| ext.to_str()) != Some("rs") { continue; }
-                let relative = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\', "/");
+                let relative = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
                 if relative.contains("/tests/") || relative.ends_with("_tests.rs") { continue; }
                 scanned += 1;
                 let text = std::fs::read_to_string(&path).unwrap();
