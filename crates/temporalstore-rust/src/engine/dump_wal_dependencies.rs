@@ -37,6 +37,79 @@ impl Drop for VerifiedDumpWal {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static OUTCOMES_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Outcomes the resident-binding check examined since the last call, on this thread.
+#[cfg(test)]
+pub(super) fn take_outcomes_examined() -> usize {
+    OUTCOMES_EXAMINED.with(|count| count.replace(0))
+}
+
+fn examined() {
+    #[cfg(test)]
+    OUTCOMES_EXAMINED.with(|count| count.set(count.get() + 1));
+}
+
+/// One WAL record's outcomes, indexed once by the block address each resolves to.
+///
+/// The resident-binding check asks, for every resident block a record carries, which outcomes
+/// claim that block's address. Filtering the whole outcome list per block cost blocks x outcomes
+/// for one record, quadratic in a batch. Every outcome is placed here once, and each block reads
+/// only the outcomes at its own address; the exactly-one rule is applied to that same set.
+struct OutcomesByAddress<'a> {
+    items: &'a [crate::wal::WalOutcomeItem],
+    locators: Vec<Option<LiveBlockKey>>,
+    by_locator: HashMap<LiveBlockKey, Vec<usize>>,
+    list_by_name: HashMap<(&'a str, Option<&'a str>), Vec<usize>>,
+}
+
+impl<'a> OutcomesByAddress<'a> {
+    fn of(items: &'a [crate::wal::WalOutcomeItem]) -> Self {
+        let mut locators = Vec::with_capacity(items.len());
+        let mut by_locator = HashMap::<LiveBlockKey, Vec<usize>>::new();
+        let mut list_by_name = HashMap::<(&'a str, Option<&'a str>), Vec<usize>>::new();
+        for (index, item) in items.iter().enumerate() {
+            let locator = item.resolved_address().map(|address| live_block_key(&address));
+            if let Some(locator) = locator {
+                by_locator.entry(locator).or_default().push(index);
+            }
+            if item.kind == "list" {
+                list_by_name
+                    .entry((item.object_key.as_str(), item.element_name.as_deref()))
+                    .or_default()
+                    .push(index);
+            }
+            locators.push(locator);
+        }
+        Self { items, locators, by_locator, list_by_name }
+    }
+
+    /// Every outcome whose address is `locator`, in record order.
+    fn at(&self, locator: &LiveBlockKey) -> impl Iterator<Item = &'a crate::wal::WalOutcomeItem> + '_ {
+        let items = self.items;
+        self.by_locator.get(locator).into_iter().flatten().map(move |index| {
+            examined();
+            &items[*index]
+        })
+    }
+
+    /// Every List outcome naming `name` of `key`, with the address it resolves to.
+    fn list_named<'lookup>(
+        &'lookup self,
+        key: &'lookup str,
+        name: Option<&'lookup str>,
+    ) -> impl Iterator<Item = (&'a crate::wal::WalOutcomeItem, Option<LiveBlockKey>)> + 'lookup {
+        let items = self.items;
+        self.list_by_name.get(&(key, name)).into_iter().flatten().map(move |index| {
+            examined();
+            (&items[*index], self.locators[*index])
+        })
+    }
+}
+
 // Used by the Dump verifier after taking a read lease covering the group.
 pub(super) fn verify_hot_tombstone(
     state: &ShardState,
@@ -465,6 +538,7 @@ impl TemporalEngine {
                     }
                 }
                 let bindings = block_in_wal::outcome_block_bindings(&record.outcomes, &record.staged_blocks);
+                let outcomes = OutcomesByAddress::of(&record.outcomes);
                 let mut packed_hashes = std::collections::BTreeMap::new();
                 let mut feature_points = std::collections::BTreeMap::new();
                 for (sequence, owner, object, kind, key, field, locator, deleted) in wants {
@@ -479,14 +553,12 @@ impl TemporalEngine {
                         // Removal outcomes use the unscoped routing hash. The bucket is already
                         // bound to its encoded tombstone row above.
                         let outcome_bucket = crate::engine::block_routing_bucket(key, 0, u32::MAX);
-                        let matches = record.outcomes.iter().filter(|item| {
+                        let matches = outcomes.at(locator).filter(|item| {
                             item.deleted && item.meta && item.object_id == *object
                                 && item.routing_bucket == outcome_bucket
                                 && item.kind.as_str() == kind.as_str()
                                 && item.object_key == *key
                                 && item.element_name.as_deref() == Some(name)
-                                && item.resolved_address()
-                                    .is_some_and(|address| live_block_key(&address) == *locator)
                         }).count();
                         if matches != 1 || block.element_name.as_deref() != Some(name)
                             || !super::container_blocks::tombstone_block(kind, name)
@@ -534,7 +606,7 @@ impl TemporalEngine {
                     } else {
                         None
                     };
-                    let mut matching_items = record.outcomes.iter().filter(|item| {
+                    let mut matching_items = outcomes.at(locator).filter(|item| {
                         !item.deleted && !item.meta && item.object_id == *object
                             && item.routing_bucket == *owner && item.kind.as_str() == kind.as_str()
                             && item.object_key == *key
@@ -549,8 +621,6 @@ impl TemporalEngine {
                                     None => field.as_deref().is_none_or(|field| field == name),
                                 }
                             })
-                            && item.resolved_address()
-                                .is_some_and(|address| live_block_key(&address) == *locator)
                     });
                     let first = matching_items.next();
                     let (matching, duplicates_identical) = matching_items.fold(
@@ -562,11 +632,11 @@ impl TemporalEngine {
                     // outcome claiming the same address or list position
                     // cannot hide by disagreeing on one filtered attribute.
                     let uniquely_bound = if kind == "list" {
-                        let candidates = record.outcomes.iter().filter(|item| {
-                            item.resolved_address().is_some_and(|address| live_block_key(&address) == *locator)
-                                || (item.kind == "list" && item.object_key == *key
-                                    && item.element_name.as_deref() == field.as_deref())
-                        }).count();
+                        // Every outcome at the address, plus every List outcome naming the same
+                        // position elsewhere: the union, so none is counted twice.
+                        let candidates = outcomes.at(locator).count()
+                            + outcomes.list_named(key, field.as_deref())
+                                .filter(|(_, at)| *at != Some(*locator)).count();
                         candidates == matching && (matching == 1 || (matching == 2 && duplicates_identical))
                     } else {
                         matching == 1
@@ -1001,6 +1071,38 @@ mod tests {
         let entries = collect_live_block_entries(&state);
         mixed.wal_frames.clear();
         assert!(engine.verify_committed_dump_wal(&mixed, &state, &entries).is_err());
+    }
+
+    /// A batch files many resident blocks in ONE record. Binding them used to filter the record's
+    /// whole outcome list once per block, 256 x 256 for a 256-command batch. Each block now
+    /// examines only the outcomes at its own address, so the work is the batch size, not its square.
+    #[test]
+    fn a_batch_record_binds_its_blocks_in_work_linear_in_the_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine_at(root.path());
+        engine.load_shard(1);
+        assert!(engine.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+        }).ok);
+        const N: usize = 256;
+        let result = engine.batch_execute(crate::types::BatchExecuteRequest {
+            shard_id: 1,
+            commands: (0..N).map(|i| Command::StringSet {
+                key: format!("key-{i:04}"), value: vec![i as u8; 64],
+            }).collect(),
+        });
+        assert!(result.status.ok, "{result:?}");
+        let (records, _) = engine.wal_store.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        let widest = records.iter().map(|(_, record)| record.outcomes.len()).max().unwrap();
+        assert!(widest >= N, "the batch must land as one wide record, widest was {widest}");
+
+        take_outcomes_examined();
+        let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+        let examined = take_outcomes_examined();
+        assert!(!manifest.wal_frames.is_empty(), "the values are WAL-resident, so the dump binds them");
+        // At least each block's own outcome; far below the N x N of a per-block scan.
+        assert!(examined >= N, "examined {examined}: some resident block was never bound");
+        assert!(examined <= 2 * N, "examined {examined} outcomes for {N} blocks: not linear");
     }
 
     /// A context event's index entry carries no element name, while its WAL outcome names the event.
