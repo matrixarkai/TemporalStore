@@ -75,7 +75,7 @@ fn the_fold_of_the_index_log_rebuilds_the_series_the_engine_holds_after_every_wr
                         .iter()
                         .map(|record| {
                             format!(
-                                "seq {} upsert {} items {} deleted {} key_states {} features {}",
+                                "seq {} upsert {:?} items {} deleted {} key_states {} features {}",
                                 record.sequence,
                                 record.upsert,
                                 record.items.len(),
@@ -104,7 +104,7 @@ fn the_fold_of_the_index_log_rebuilds_the_series_the_engine_holds_after_every_wr
                     .take(3)
                     .map(|record| {
                         format!(
-                            "seq {} upsert {} items {} (deleted {}) key_states {} with features {}",
+                            "seq {} upsert {:?} items {} (deleted {}) key_states {} with features {}",
                             record.sequence,
                             record.upsert,
                             record.items.len(),
