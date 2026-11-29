@@ -26,6 +26,11 @@ mod execute_on_shard;
 #[path = "engine/engine_context.rs"]
 mod context;
 mod context_embedding_index;
+mod context_series_index;
+#[cfg(test)]
+mod dump_growth_tests;
+#[cfg(test)]
+mod view_rebuild_log_tests;
 mod index_delta_plan;
 use index_delta_plan::{BatchIndexDeltaPlan, fold_planned_index_delta};
 #[cfg(test)]
@@ -1315,6 +1320,8 @@ impl TemporalEngine {
         // change at all). Keeping the millisecond itself is what lets those two be seen. See
         // `delta_key_state_change` below.
         let object_keys = command_object_keys(&command);
+        let context_before = context_series_index::ContextSeriesBefore::capture(shard, &object_keys);
+        let context_outcome_start = context_before.outcome_start();
         let membership_before = key_state_before(shard, &object_keys);
         let feature_trimmed_membership = command_will_trim_feature_membership(
             &command,
@@ -1546,11 +1553,9 @@ impl TemporalEngine {
                     && !object_keys.is_empty()
                     && (matches!(&command, Command::SetAdd { .. } | Command::SetAddMany { .. })
                         || narrow_hash_sync
-                        || object_keys.iter().all(|object_key| {
-                            storage_bucket_internals::sync_context_blocks_for_object(
-                                shard,
-                                request.shard_id,
-                                object_key,
+                        || object_keys.iter().enumerate().all(|(index, object_key)| {
+                            context_before.sync(
+                                shard, request.shard_id, object_key, index, context_outcome_start,
                             )
                         })));
             let rebuilt_bucket_index = !maintained_bucket_index

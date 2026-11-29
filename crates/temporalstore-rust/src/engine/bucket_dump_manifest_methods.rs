@@ -224,7 +224,7 @@ impl TemporalEngine {
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: capture checkpoint (clone under read guard)");
         let index_log_sequence = self.index_log_store.stats(shard_id).last_sequence;
-        let (mut dump_index_state, mut captured_bytes, publication) = if bulk_capture {
+        let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if bulk_capture {
             let publication = self.shards.with_state(shard_id, |state| {
                 state.map(|_| self.checkpoint_publications.capture(shard_id))
             }).ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))?;
@@ -232,13 +232,16 @@ impl TemporalEngine {
                 .map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
             let snapshot = crate::engine::decode_index_bytes(&bytes)
                 .map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
-            (snapshot, Some(bytes), publication)
+            let growth = self.wal_store.capture_dump_fence(shard_id, snapshot.applied_wal_sequence.unwrap_or(0));
+            (snapshot, Some(bytes), publication, growth)
         } else {
-            let (snapshot, publication) = self.capture_bucket_dump_checkpoint(shard_id)
+            let (snapshot, publication, growth) = self.capture_bucket_dump_checkpoint_with_wal_growth(shard_id)
                 .ok_or_else(|| Status::error("checkpoint_unavailable",
                     "shard is unloaded or its WAL application is incomplete"))?;
-            (snapshot, None, publication)
+            (snapshot, None, publication, growth)
         };
+        #[cfg(test)]
+        super::dump_growth_tests::after_capture()?;
         let image_wal_anchor = dump_index_state.applied_wal_sequence;
         if bulk_capture && completion.is_some() {
             let covered = owner.with_read(|state| {
@@ -491,7 +494,9 @@ impl TemporalEngine {
             {
                 return Err(std::io::Error::other("injected empty-owner publication failure after metadata"));
             }
-            self.wal_store.mark_dumped(shard_id);
+            if let Some(growth) = &captured_growth {
+                self.wal_store.mark_dumped_through(growth);
+            }
             let prefix = if can_cover_prefix {
                 metadata.as_ref().and_then(|metadata| {
                     crate::index_log::CatalogIndexGc::published_manifest(
