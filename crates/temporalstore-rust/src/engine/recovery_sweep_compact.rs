@@ -304,6 +304,14 @@ static SLAB_CONFIRM_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 thread_local! {
     /// Per thread, so a guard is not disturbed by tests running beside it.
     static WHOLE_LIVE_SLAB_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Confirmation passes completed on this thread. Per thread for the same reason.
+    static SLAB_CONFIRM_PASSES_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Confirmation passes completed on THIS thread. For the guards that tell a round that confirmed
+/// candidates from one that confirmed nothing.
+pub fn slab_confirm_passes_on_this_thread() -> u64 {
+    SLAB_CONFIRM_PASSES_HERE.with(std::cell::Cell::get)
 }
 
 /// Candidate slabs the tally called dead that a bucket still referenced, since process start.
@@ -1594,6 +1602,7 @@ impl TemporalEngine {
             .filter(|id| !found.referenced.contains(id) && !live_now.contains(id) && !pinned.contains(id))
             .collect();
         SLAB_CONFIRM_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SLAB_CONFIRM_PASSES_HERE.with(|passes| passes.set(passes.get() + 1));
         Some(found)
     }
 

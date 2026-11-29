@@ -10,13 +10,16 @@
 //! the answer is a map read. Three arms, because each guards a different way to be wrong:
 //!
 //!   * IDLE: every slab is live or current. No walk may happen, and nothing may be removed.
-//!   * COLLECTABLE: a slab loses its last live block. The walk MUST happen (the tally only says a
-//!     slab looks dead; the walk confirms it) and the slab MUST be removed. Without this arm, an
-//!     implementation that never collects would pass the first one.
+//!   * COLLECTABLE: a slab loses its last live block. A confirmation MUST happen (the tally only
+//!     says a slab looks dead; looking for it in the buckets confirms it) and the slab MUST be
+//!     removed. Without this arm, an implementation that never collects would pass the first one.
 //!   * WRONG TALLY: the tally is made to forget a slab that still holds live blocks. The slab
-//!     looks collectable, so the walk must run, find it live, and keep it. This is the arm an
-//!     implementation that trusts the tally to destroy would fail, and it is the one that loses
-//!     data when it does.
+//!     looks collectable, so the confirmation must run, find a bucket pointing at it, and keep it.
+//!     This is the arm an implementation that trusts the tally to destroy would fail, and it is the
+//!     one that loses data when it does.
+//!
+//! The confirmation looks for only the candidate slabs, a slice of buckets per hold, so neither
+//! collecting arm takes the whole-shard walk either: `walks` stays 0 and `confirmations` is 1.
 //!
 //! The same idle round also builds no lifecycle plan (a second survey of the whole shard, now
 //! opt-in through the request) and asks the allocator for no trim (a walk of its free lists,
@@ -67,6 +70,7 @@ fn runtime_with_slabs(slabs: usize, keys_per_slab: usize) -> (DataNodeRuntime, u
 /// What one collection round cost on THIS thread, so the counters belong to it.
 struct Round {
     walks: u64,
+    confirmations: u64,
     plans: u64,
     trims: u64,
     response: crate::data_node::GcResponse,
@@ -78,6 +82,7 @@ fn collect(runtime: &DataNodeRuntime, retain_from: u64) -> Round {
 
 fn collect_with(runtime: &DataNodeRuntime, retain_from: u64, include_lifecycle_plan: bool) -> Round {
     let walks = crate::data_node::task_execution::gc_live_set_walks();
+    let confirmations = crate::engine::slab_confirm_passes_on_this_thread();
     let plans = crate::data_node::task_execution::gc_lifecycle_plans();
     let trims = crate::data_node::task_execution::gc_heap_trims();
     let response = crate::data_node::task_execution::run_gc_inner(
@@ -106,6 +111,7 @@ fn collect_with(runtime: &DataNodeRuntime, retain_from: u64, include_lifecycle_p
     assert!(response.status.ok, "{:?}", response.status);
     Round {
         walks: crate::data_node::task_execution::gc_live_set_walks() - walks,
+        confirmations: crate::engine::slab_confirm_passes_on_this_thread() - confirmations,
         plans: crate::data_node::task_execution::gc_lifecycle_plans() - plans,
         trims: crate::data_node::task_execution::gc_heap_trims() - trims,
         response,
@@ -125,6 +131,7 @@ fn an_idle_collection_round_does_not_walk_the_shard() {
     assert_tally_derived(&runtime);
     let round = collect(&runtime, retain_from);
     assert_eq!(round.walks, 0, "a round with nothing collectable walked every shard's index");
+    assert_eq!(round.confirmations, 0, "a round with nothing collectable confirmed candidates");
     assert_eq!(round.plans, 0, "an idle round built a lifecycle plan nobody asked for");
     assert!(round.response.lifecycle_plan.is_none());
     assert_eq!(round.trims, 0, "an idle round asked the allocator for a trim");
@@ -154,7 +161,8 @@ fn a_slab_that_lost_its_last_live_block_is_still_collected() {
     assert!(!runtime.engine().live_block_slab_ids(SHARD).contains(&first_slab));
     assert!(runtime.engine().block_store().slab_ids().unwrap().contains(&first_slab));
     let round = collect(&runtime, retain_from);
-    assert_eq!(round.walks, 1, "a collectable slab was removed without the authoritative walk");
+    assert_eq!(round.confirmations, 1, "a collectable slab was removed without being confirmed");
+    assert_eq!(round.walks, 0, "the confirmation fell back to walking every shard");
     assert!(
         round.response.block_slabs_removed >= 1,
         "control: a slab with no live block was not collected, so the idle arm proves nothing"
@@ -239,8 +247,14 @@ fn a_tally_that_forgot_a_live_slab_costs_a_walk_and_not_the_slab() {
             .contains(&first_slab),
         "the tally still names the first slab, so this arm is not testing a wrong tally"
     );
+    let disagreements = crate::engine::slab_confirm_disagreements();
     let round = collect(&runtime, retain_from);
-    assert_eq!(round.walks, 1, "a slab the tally did not name was not confirmed by the walk");
+    assert_eq!(round.confirmations, 1, "a slab the tally did not name was not confirmed");
+    assert_eq!(round.walks, 0, "the confirmation fell back to walking every shard");
+    assert!(
+        crate::engine::slab_confirm_disagreements() > disagreements,
+        "the bucket that still points at the forgotten slab was not counted as a disagreement"
+    );
     assert_eq!(
         round.response.block_slabs_removed, 0,
         "a live slab was destroyed on the tally's word"
