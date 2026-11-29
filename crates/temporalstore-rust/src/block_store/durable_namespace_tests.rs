@@ -371,9 +371,10 @@ fn failed_owned_materialization_rolls_back_its_reservation_with_the_lazy_binding
     let original = store.catalog().namespace.current[&0].clone();
     let mut retained = BlockStoreReadSnapshot::new(&store);
     slab_operations::ERROR.with(|slot| slot.set(Some("identity_after_rename")));
-    let failed = store.stage_transferred_slab(0, &header, Some(42), &mut retained, false);
+    let failed = store.stage_transferred_slab(0, &header, Some(42), &mut retained, true);
     slab_operations::ERROR.with(|slot| slot.set(None));
-    assert!(failed.is_err());
+    let failure = failed.expect_err("the injected rename failure stops the materialization").to_string();
+    assert!(failure.contains("injected slab identity_after_rename failure"), "{failure}");
     assert!(!retained.covers(0));
     drop(retained);
     drop(store);
@@ -383,7 +384,7 @@ fn failed_owned_materialization_rolls_back_its_reservation_with_the_lazy_binding
     assert_eq!(reopened.read_slab(1).unwrap(), b"current");
     let mut retained = BlockStoreReadSnapshot::new(&reopened);
     reopened
-        .stage_transferred_slab(0, &header, Some(42), &mut retained, false)
+        .stage_transferred_slab(0, &header, Some(42), &mut retained, true)
         .unwrap();
     assert!(retained.covers(0));
     assert_eq!(
