@@ -244,6 +244,11 @@ impl ShardRoundState {
             .min_by_key(|slot| self.next_due[slot.ordinal()])
     }
 
+    /// Whether `slot`'s period has come round, or its last step said `More`.
+    pub(crate) fn is_due(&self, slot: HeavySlot, now: Instant) -> bool {
+        self.next_due[slot.ordinal()] <= now
+    }
+
     /// The slot ran a step and has more to do: it stays due, so the next tick resumes it.
     pub(crate) fn resume_next_tick(&mut self, slot: HeavySlot, now: Instant) {
         self.next_due[slot.ordinal()] = now;
@@ -381,10 +386,13 @@ mod tests {
         }
     }
 
-    /// A tick runs the cheap work and at most ONE heavy stage, and over the five ticks the five
-    /// slots fall due in, each stage runs exactly once and only the stages of its own slot.
+    /// A tick runs every slot that has work, in the stage order (write-ahead log, memory, pages,
+    /// index, compaction), each slot running only its own stages. With every slot overdue, ONE
+    /// tick runs all five, in that order; the next tick, with every period just restarted, runs
+    /// none. Planted fault: running only the most overdue slot per tick (the old driver) leaves
+    /// four of the five for later ticks and turns this red.
     #[test]
-    fn a_tick_runs_one_heavy_slot_and_each_slot_runs_only_its_own_stages() {
+    fn a_tick_runs_every_due_slot_in_stage_order_and_each_runs_only_its_own_stages() {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
         for index in 0..16 {
@@ -410,10 +418,7 @@ mod tests {
         // Every slot already overdue.
         let mut state = ShardRoundState::new(Instant::now() - period * 2, period);
         let mut seen = Vec::new();
-        for _ in 0..HeavySlot::ALL.len() {
-            let (slot, report) = runtime
-                .run_storage_manager_tick(1, &options, &mut state, period)
-                .expect("an overdue slot must run on the tick");
+        for (slot, report) in runtime.run_storage_manager_tick(1, &options, &mut state, period) {
             let allowed: &[&str] = match slot {
                 HeavySlot::WalReclaim => &["reclaim_wal"],
                 HeavySlot::Memory => &["reclaim_memory", "evict", "reap_metrics"],
@@ -428,14 +433,14 @@ mod tests {
                     report.executed_stages
                 );
             }
-            assert!(!seen.contains(&slot), "{slot:?} ran twice in five ticks");
+            assert!(!seen.contains(&slot), "{slot:?} ran twice in one tick");
             seen.push(slot);
         }
-        assert_eq!(seen.len(), HeavySlot::ALL.len());
+        assert_eq!(seen, HeavySlot::ALL.to_vec(), "one tick must run every overdue slot, in stage order");
         assert!(
             runtime
                 .run_storage_manager_tick(1, &options, &mut state, period)
-                .is_none(),
+                .is_empty(),
             "every slot just ran, so the next tick has only the cheap work"
         );
     }

@@ -1967,9 +1967,9 @@ fn a_quiet_tick_cycle_walks_no_live_block_at_any_scale() {
             crate::engine::reset_live_block_scan_sites();
             let mut state = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
             let mut ticks = 0;
-            while runtime
+            while !runtime
                 .run_storage_manager_tick(1, &options, &mut state, period)
-                .is_some()
+                .is_empty()
             {
                 ticks += 1;
                 assert!(ticks <= 20, "a cycle ran more than its five slots");
@@ -2087,7 +2087,7 @@ fn which_sites_hold_the_shard_guard_during_tick_cycles() {
         let started = std::time::Instant::now();
         let mut state = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
         let mut ticks = 0;
-        while runtime.run_storage_manager_tick(1, &options, &mut state, period).is_some() {
+        while !runtime.run_storage_manager_tick(1, &options, &mut state, period).is_empty() {
             ticks += 1;
             if ticks > 40 {
                 break;
