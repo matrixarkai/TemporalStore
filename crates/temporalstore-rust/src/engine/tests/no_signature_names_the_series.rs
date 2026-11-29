@@ -51,6 +51,18 @@ const CONCRETE_SERIES: &str = "BTreeMap<u64, ElementEntry>";
 /// every kind into one uniform form is doing conversion, not leaking a representation.
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
+        "window.rs",
+        "the_walk_this_replaced",
+        "A TEST ORACLE inside a production file. The literal map preserves the independent \
+         window walk used to check the generic sampling implementation.",
+    ),
+    (
+        "window.rs",
+        "series_of",
+        "A TEST FIXTURE inside a production file. It builds a concrete series for the window \
+         oracle and never operates on a live series.",
+    ),
+    (
         "storage_reporting.rs",
         "timestamped_kv_series",
         "A REPORTING PROJECTION. It collects every kind into one uniform shape for a report, and \
@@ -98,6 +110,20 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          a slot. Naming the stored form IS the point, exactly as it is for the entry of the same\
          name on `timestamped_series.rs` below. The omission was an oversight when the slot grew\
          these methods, and the guard was red on main until it was added.",
+    ),
+    (
+        "key_state_wire.rs",
+        "series_to_proto",
+        "THE WIRE'S CONVERSION BOUNDARY. A key-state blob carries the STORED B-tree shape of a series\
+         (see the `to_btree` entries below), and this turns that shape into the protobuf message the\
+         record stores. It names the representation because the blob it converts is defined as that\
+         shape; a series that changes representation changes `to_btree`, not the blob.",
+    ),
+    (
+        "key_state_wire.rs",
+        "series_from_proto",
+        "THE INVERSE OF `series_to_proto`: the protobuf message back to the stored B-tree shape the\
+         fold's `apply_key_state_field` deserializes. Same boundary, same reason.",
     ),
     (
         "object_record.rs",

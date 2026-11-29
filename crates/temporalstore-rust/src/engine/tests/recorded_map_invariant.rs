@@ -839,7 +839,7 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
     );
     // CONTROL: the slice really is that arm.
     assert!(
-        arm.contains("install_element::<super::recorded_map::ListKind>("),
+        arm.contains("install_appended_element::<super::recorded_map::ListKind>("),
         "the slice taken is not the ListPush arm -- it does not install a list element"
     );
     // COMMENT LINES COME OUT FIRST, because the note explaining the fix QUOTES the shape it
@@ -860,7 +860,7 @@ fn reading_a_lists_next_sequence_cannot_create_the_list() {
     let planted = "let list = shard.bucket_index.lists.entry(key.clone()).or_default();";
     assert!(
         planted.contains(".lists.entry(") && planted.contains("or_default()"),
-        "the needles this test asserts the ABSENCE of do not match the shape they were written          for, so their absence from the arm proves nothing"
+        "the needles this test asserts the ABSENCE of do not match the shape they were written for, so their absence from the arm proves nothing"
     );
 
     // CONTROL on the strip: the comment WAS there, so the filter is doing work rather than

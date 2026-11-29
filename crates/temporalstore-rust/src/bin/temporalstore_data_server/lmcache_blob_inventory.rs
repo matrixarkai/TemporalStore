@@ -12,6 +12,7 @@ use temporalstore_rust::types::Status;
 use temporalstore_snapshot::object_store::FileObjectStore;
 
 const PAGE_SIZE: usize = 512;
+pub(super) const MAX_REQUEST_BYTES: usize = 1024;
 
 #[derive(Deserialize)]
 struct InventoryRequest {
@@ -140,7 +141,7 @@ pub(super) fn handle(body: &[u8], store: &FileObjectStore) -> (u16, Vec<u8>) {
             &Status::error("bad_request", "invalid LMCache inventory request"),
         )
     };
-    if body.len() > 1024 {
+    if body.len() > MAX_REQUEST_BYTES {
         return bad_request();
     }
     let Ok(request) = parse_json::<InventoryRequest>(body) else {

@@ -135,15 +135,13 @@ fn mixed_expiry_scale(live_counts: &[usize], cache_bytes: usize) {
                 );
             }
         }
-        let released_blocks;
-        {
-            let mut shards = engine.shards.write().unwrap();
-            let shard = shards.get_mut(&1).unwrap();
+        let released_blocks = engine.shards.with_state_mut(1, |shard| {
+            let shard = shard.unwrap();
             let buckets: Vec<_> = cold_buckets.iter().copied().collect();
             let result = storage_bucket_internals::release_bucket_blocks(shard, &buckets);
             assert_eq!(result.released_buckets, buckets);
-            released_blocks = result.released_blocks;
-        }
+            result.released_blocks
+        });
         let cache_entries = engine
             .cache
             .item_count_for_tier(matrixcache::CacheTier::Memory);
@@ -176,16 +174,15 @@ fn mixed_expiry_scale(live_counts: &[usize], cache_bytes: usize) {
         assert_eq!(blocked.cold_buckets_scanned, 8);
         assert_eq!(blocked.skipped_records, 8);
         assert_eq!(blocked.loaded_for_expire, 0);
-        {
-            let shards = engine.shards.read().unwrap();
-            let shard = &shards[&1];
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
             for key in &cold_keys {
                 assert!(shard.strings().contains_key(key.as_str()));
             }
             for key in &hot_keys {
                 assert!(!shard.strings().contains_key(key.as_str()));
             }
-        }
+        });
         let mut cold_stage_ns = 0;
         for _ in 0..COLD / 8 {
             let cold_started = std::time::Instant::now();
@@ -230,20 +227,18 @@ fn mixed_expiry_scale(live_counts: &[usize], cache_bytes: usize) {
             index_bytes <= baseline + 4096,
             "expiry delta grew with live population: {index_bytes} versus {baseline}"
         );
-        {
-            let shards = engine.shards.read().unwrap();
-            let shard = &shards[&1];
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
             assert_eq!(shard.strings().len(), live);
             assert!(shard.expires_at_ms().is_empty());
-        }
+        });
         eprintln!("EXPIRY_RESIDENCY live={live} expired={} cold={COLD} hot={HOT} index_bytes={index_bytes} wal_file_length_delta={wal_bytes} wal_encoded_bytes={wal_encoded_bytes} file_delta={file_delta} model_visits=0 payload_reads=0 elapsed_us={elapsed_us} hot_stage_ns={hot_stage_ns} cold_stage_ns={cold_stage_ns} barrier_us={barrier_us} rounds=5 cache_capacity={cache_bytes} cache_entries={cache_entries} cache_memory_bytes={cache_memory_bytes} released_blocks={released_blocks}", COLD + HOT);
         eprintln!("EXPIRY_PHASE live={live} hold_us={} select_us={} delete_us={} invalidate_us={} wal_us={} checkpoint_us={} cache_listings={listings} cache_keys_copied={cache_rows}", hold_ns / 1000, select_ns / 1000, delete_ns / 1000, invalidate_ns / 1000, wal_ns / 1000, checkpoint_ns / 1000);
         engine.wal_store.flush(1).unwrap();
         drop(engine);
         let restored = engine_with_cache(dir.path(), "cache-b", cache_bytes);
-        {
-            let shards = restored.shards.read().unwrap();
-            let shard = &shards[&1];
+        restored.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
             assert_eq!(shard.strings().len(), live);
             assert!(shard.expires_at_ms().is_empty());
             for key in &cold_keys {
@@ -252,7 +247,7 @@ fn mixed_expiry_scale(live_counts: &[usize], cache_bytes: usize) {
             for key in &hot_keys {
                 assert!(!shard.strings().contains_key(key.as_str()));
             }
-        }
+        });
         if live > 0 {
             for index in 0..live {
                 if cache_bytes < 128 * 1024 * 1024
@@ -306,6 +301,184 @@ fn mixed_hot_and_cold_expiry_with_a_large_resident_cache() {
 }
 
 #[test]
+fn bounded_due_window_resumes_after_selection_and_wraps_to_new_earlier_deadlines() {
+    use std::cell::Cell;
+
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.unwrap();
+        for index in 0..16 {
+            set_expiry(shard, format!("cold-{index:02}"), 2);
+        }
+        set_expiry(shard, "hot-first".into(), 3);
+        set_expiry(shard, "hot-second".into(), 4);
+        set_expiry(shard, "hot-future".into(), 6);
+
+        let visits = Cell::new(0);
+        let keep = |key: &str| {
+            visits.set(visits.get() + 1);
+            key.starts_with("hot-")
+        };
+
+        let (selected, cursor) = due_window_after(shard, 5, 1, 1, None, keep);
+        assert!(selected.is_empty());
+        assert_eq!(visits.replace(0), 16);
+        assert_eq!(cursor.as_ref().map(|(ttl, key)| (*ttl, key.as_ref())),
+            Some((2, "cold-15")));
+
+        let (selected, cursor) = due_window_after(shard, 5, 1, 1, cursor.as_ref(), keep);
+        assert_eq!(selected, vec![("hot-first".to_owned(), 3)]);
+        assert_eq!(visits.replace(0), 1);
+        assert_eq!(cursor.as_ref().map(|(ttl, key)| (*ttl, key.as_ref())),
+            Some((3, "hot-first")));
+
+        assert!(clear_expiry(shard, "hot-first"));
+        set_expiry(shard, "hot-earlier".into(), 1);
+        let (selected, cursor) = due_window_after(shard, 5, 1, 1, cursor.as_ref(), keep);
+        assert_eq!(selected, vec![("hot-second".to_owned(), 4)]);
+        assert_eq!(visits.replace(0), 1);
+        assert!(cursor.is_none());
+
+        assert!(clear_expiry(shard, "hot-second"));
+        let (selected, _) = due_window_after(shard, 5, 1, 1, cursor.as_ref(), keep);
+        assert_eq!(selected, vec![("hot-earlier".to_owned(), 1)]);
+        assert_eq!(visits.get(), 1);
+    });
+}
+
+#[test]
+fn bounded_expiry_resumes_past_a_released_prefix_when_cold_expiry_is_disabled() {
+    assert_bounded_expiry_crosses_residency_prefix(false);
+}
+
+#[test]
+fn bounded_expiry_resumes_past_a_resident_prefix_when_hot_expiry_is_disabled() {
+    assert_bounded_expiry_crosses_residency_prefix(true);
+}
+
+#[test]
+fn scheduled_cold_expiry_does_not_borrow_the_hot_scan_budget() {
+    assert_bounded_expiry_crosses_residency_prefix_with_hot_limit(true, 100);
+}
+
+fn assert_bounded_expiry_crosses_residency_prefix(cold_target: bool) {
+    assert_bounded_expiry_crosses_residency_prefix_with_hot_limit(
+        cold_target, usize::from(!cold_target),
+    );
+}
+
+fn assert_bounded_expiry_crosses_residency_prefix_with_hot_limit(
+    cold_target: bool,
+    hot_limit: usize,
+) {
+    const PREFIX: usize = 1_025;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), "cache");
+    let hot = "late-due";
+    let hot_bucket = engine.routing_bucket_for_key(1, hot);
+    let cold: Vec<_> = (0..)
+        .map(|index| format!("cold-{index:04}"))
+        .filter(|key| engine.routing_bucket_for_key(1, key) != hot_bucket)
+        .take(PREFIX)
+        .collect();
+    seed(&engine, cold.iter().map(String::as_str).chain([hot]).map(|key| {
+        Command::StringSet { key: key.to_owned(), value: vec![b'v'; 1024] }
+    }).collect());
+    let dump = engine.create_bucket_dump_manifest(1, []).unwrap();
+    engine.clear_dumped_bucket_dirty_state(1, &dump);
+    let mut buckets: Vec<_> = cold.iter().map(|key| engine.routing_bucket_for_key(1, key)).collect();
+    buckets.sort_unstable();
+    buckets.dedup();
+    {
+        engine.shards.with_state_mut(1, |shard| {
+            let shard = shard.unwrap();
+            let to_release = if cold_target { &[hot_bucket][..] } else { &buckets };
+            let released = storage_bucket_internals::release_bucket_blocks(shard, to_release);
+            assert_eq!(released.released_buckets.len(), to_release.len());
+            for key in &cold {
+                set_expiry(shard, key.clone(), 1);
+                assert_eq!(recovery_sweep_compact::expiry_record_is_hot(shard, key), cold_target);
+            }
+            set_expiry(shard, hot.to_owned(), 2);
+            assert_eq!(recovery_sweep_compact::expiry_record_is_hot(shard, hot), !cold_target);
+        });
+    }
+    let request = ShardExpirySweepRequest {
+        shard_id: 1,
+        max_hot_buckets_per_round: hot_limit,
+        max_cold_buckets_per_round: if hot_limit > 1 { 5 } else { 1 },
+        load_cold_buckets: cold_target,
+        ..Default::default()
+    };
+    let before = engine.block_store.stats().bytes_read;
+    if hot_limit > 1 {
+        let wal_before = engine.write_ahead_log_store().cached_last_sequence(1);
+        let disabled = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+            max_hot_buckets_per_round: 0, max_cold_buckets_per_round: 0, ..request.clone()
+        }).unwrap();
+        assert_eq!((disabled.hot_buckets_scanned, disabled.cold_buckets_scanned,
+            disabled.scanned_records, disabled.expired_records_removed), (0, 0, 0, 0));
+        assert_eq!(engine.write_ahead_log_store().cached_last_sequence(1), wal_before);
+    }
+    let first = engine.sweep_expired_records_for_maintenance(request.clone()).unwrap();
+    if hot_limit > 1 {
+        engine.shards.with_state(1, |state| {
+            let shard = state.unwrap();
+            let [hot_cursor, cold_cursor] = &shard.expiry_scan_positions;
+            // The resident pass filled its 100-selection limit. The cold pass
+            // saw no cold keys and stopped at its independent 1,024-entry cap.
+            assert_eq!(hot_cursor.as_ref().map(|(at, key)| (*at, key.as_ref())),
+                Some((1, cold[99].as_str())));
+            assert_eq!(cold_cursor.as_ref().map(|(at, key)| (*at, key.as_ref())),
+                Some((1, cold[1023].as_str())));
+        });
+    }
+    assert_eq!(first.cold_buckets_scanned, usize::from(!cold_target));
+    let first_removed = if cold_target { hot_limit } else { 0 };
+    assert_eq!(first.expired_records_removed, first_removed);
+    // Replace a key from the committed hot prefix through the ordinary TTL writer.
+    let renewed = if hot_limit > 1 {
+        let key = &cold[0];
+        engine.shards.with_state(1, |state| {
+            assert!(!state.unwrap().strings().contains_key(key.as_str()));
+        });
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSetEx {
+                key: key.clone(), value: b"renewed".to_vec(), ttl_ms: 3_600_000,
+            },
+        }).status.ok);
+        Some(engine.shards.with_state(1, |state| {
+            state.unwrap().expires_at_ms()[key.as_str()]
+        }))
+    } else {
+        None
+    };
+    let second = engine.sweep_expired_records_for_maintenance(request).unwrap();
+    assert_eq!(second.cold_buckets_scanned, 1);
+    let second_hot_removed = if cold_target { hot_limit } else { 0 };
+    assert_eq!(second.expired_records_removed, second_hot_removed + 1);
+    assert_eq!(engine.block_store.stats().bytes_read, before);
+    let retained = PREFIX - first_removed - second_hot_removed + usize::from(renewed.is_some());
+    let assert_survivors = |engine: &TemporalEngine| engine.shards.with_state(1, |shard| {
+        let shard = shard.unwrap();
+        assert!(!shard.strings().contains_key(hot));
+        if let Some(deadline) = renewed {
+            assert_eq!(shard.expires_at_ms()[cold[0].as_str()], deadline);
+        }
+        assert_eq!(cold.iter().filter(|key| shard.strings().contains_key(key.as_str())).count(), retained);
+    });
+    assert_survivors(&engine);
+    if hot_limit > 1 {
+        engine.write_ahead_log_store().flush(1).unwrap();
+        drop(engine);
+        let reopened = engine_at(dir.path(), "cache-reopened");
+        assert_survivors(&reopened);
+    }
+}
+
+#[test]
 fn released_objects_use_the_cold_expiry_policy_without_payload_reload() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_at(dir.path(), "cache-a");
@@ -337,13 +510,12 @@ fn released_objects_use_the_cold_expiry_policy_without_payload_reload() {
     let dump = engine.create_bucket_dump_manifest(1, []).unwrap();
     engine.clear_dumped_bucket_dirty_state(1, &dump);
     let bucket = engine.routing_bucket_for_key(1, "cold-due");
-    {
-        let mut shards = engine.shards.write().unwrap();
-        let shard = shards.get_mut(&1).unwrap();
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.unwrap();
         let released = storage_bucket_internals::release_bucket_blocks(shard, &[bucket]);
         assert_eq!(released.released_buckets, vec![bucket]);
         assert!(shard.strings().contains_key("cold-due"));
-    }
+    });
     std::thread::sleep(std::time::Duration::from_millis(5));
     let request = reports::StorageManagerCycleRequest {
         shard_id: 1,
@@ -368,12 +540,11 @@ fn released_objects_use_the_cold_expiry_policy_without_payload_reload() {
     assert_eq!(blocked.hot_buckets_scanned, 0);
     assert_eq!(blocked.cold_buckets_scanned, 1);
     assert_eq!(blocked.skipped_records, 1);
-    {
-        let shards = engine.shards.read().unwrap();
-        let shard = &shards[&1];
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.unwrap();
         assert!(shard.strings().contains_key("cold-due"));
         assert!(shard.bucket_index.released_buckets.contains(&bucket));
-    }
+    });
     let bytes_read = engine.block_store.stats().bytes_read;
     let allowed_cycle = engine.run_storage_manager_cycle(request);
     assert!(allowed_cycle.completed, "{:?}", allowed_cycle.errors);
@@ -386,18 +557,19 @@ fn released_objects_use_the_cold_expiry_policy_without_payload_reload() {
         "retained locators allow a metadata-only delete"
     );
     assert_eq!(engine.block_store.stats().bytes_read, bytes_read);
-    {
-        let shards = engine.shards.read().unwrap();
-        let shard = &shards[&1];
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.unwrap();
         assert!(!shard.strings().contains_key("cold-due"));
         assert!(!shard.expires_at_ms().contains_key("cold-due"));
-    }
+    });
     engine.create_bucket_dump_manifest(1, []).unwrap();
     drop(engine);
     let restored = engine_at(dir.path(), "cache-b");
-    assert!(!restored.shards.read().unwrap()[&1]
-        .strings()
-        .contains_key("cold-due"));
+    assert!(!restored.shards.with_state(1, |shard| {
+        shard.unwrap()
+            .strings()
+            .contains_key("cold-due")
+    }));
     let response = restored.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringGet {
@@ -435,13 +607,13 @@ fn mixed_budget_fixture(root: &std::path::Path) -> TemporalEngine {
     let hot = engine.routing_bucket_for_key(1, "hot-budget-due");
     let cold = engine.routing_bucket_for_key(1, "cold-budget-due");
     assert_ne!(hot, cold);
-    {
-        let mut shards = engine.shards.write().unwrap();
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.unwrap();
         let released = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(
-            shards.get_mut(&1).unwrap(), &[cold],
+            shard, &[cold],
         );
         assert_eq!(released.released_buckets, vec![cold]);
-    }
+    });
     engine.write_ahead_log_store().flush(1).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(10));
     engine
@@ -460,28 +632,29 @@ fn expiry_residency_uses_only_exact_records_without_family_key_builds() {
         let base_bucket = engine.routing_bucket_for_key(1, base);
         let family_bucket = engine.routing_bucket_for_key(1, &family);
         assert_ne!(base_bucket, family_bucket);
-        let mut shards = engine.shards.write().unwrap();
-        let shard = shards.get_mut(&1).unwrap();
-        for (cold, bucket) in [(cold_base, base_bucket), (cold_family, family_bucket)] {
-            if cold {
-                let released = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[bucket]);
-                assert_eq!(released.released_buckets, vec![bucket]);
+        engine.shards.with_state_mut(1, |shard| {
+            let shard = shard.unwrap();
+            for (cold, bucket) in [(cold_base, base_bucket), (cold_family, family_bucket)] {
+                if cold {
+                    let released = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[bucket]);
+                    assert_eq!(released.released_buckets, vec![bucket]);
+                }
             }
-        }
-        let before = ASSOCIATED_KEY_BUILDS_FOR_TEST.with(|count| count.get());
-        assert_eq!(associated_record_keys(base).len(), 4);
-        assert_eq!(ASSOCIATED_KEY_BUILDS_FOR_TEST.with(|count| count.get()), before + 1);
-        let before = ASSOCIATED_KEY_BUILDS_FOR_TEST.with(|count| count.get());
-        for _ in 0..1024 {
-            assert_eq!(recovery_sweep_compact::expiry_record_is_hot(shard, base), !cold_base);
-            assert_eq!(recovery_sweep_compact::expiry_record_is_hot(shard, &family), !cold_family);
-        }
-        assert_eq!(ASSOCIATED_KEY_BUILDS_FOR_TEST.with(|count| count.get()), before,
-            "residency classification must not construct associated names");
-        assert!(delete_record_exact(shard, base));
-        assert!(record_exists_exact(shard, &family));
-        assert!(!recovery_sweep_compact::expiry_record_is_hot(shard, base),
-            "an absent record cannot inherit a related record's residency");
+            let before = ASSOCIATED_KEY_BUILDS_FOR_TEST.with(|count| count.get());
+            assert_eq!(associated_record_keys(base).len(), 4);
+            assert_eq!(ASSOCIATED_KEY_BUILDS_FOR_TEST.with(|count| count.get()), before + 1);
+            let before = ASSOCIATED_KEY_BUILDS_FOR_TEST.with(|count| count.get());
+            for _ in 0..1024 {
+                assert_eq!(recovery_sweep_compact::expiry_record_is_hot(shard, base), !cold_base);
+                assert_eq!(recovery_sweep_compact::expiry_record_is_hot(shard, &family), !cold_family);
+            }
+            assert_eq!(ASSOCIATED_KEY_BUILDS_FOR_TEST.with(|count| count.get()), before,
+                "residency classification must not construct associated names");
+            assert!(delete_record_exact(shard, base));
+            assert!(record_exists_exact(shard, &family));
+            assert!(!recovery_sweep_compact::expiry_record_is_hot(shard, base),
+                "an absent record cannot inherit a related record's residency");
+        });
     }
 }
 
@@ -507,15 +680,14 @@ fn hot_expiry_proceeds_while_an_independently_live_related_record_is_cold() {
         let due_bucket = engine.routing_bucket_for_key(1, due);
         let live_bucket = engine.routing_bucket_for_key(1, live);
         assert_ne!(due_bucket, live_bucket);
-        {
-            let mut shards = engine.shards.write().unwrap();
-            let shard = shards.get_mut(&1).unwrap();
+        engine.shards.with_state_mut(1, |shard| {
+            let shard = shard.unwrap();
             assert!(shard.strings().contains_key(due.as_str()));
             assert!(shard.strings().contains_key(live.as_str()));
             let released = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[live_bucket]);
             assert_eq!(released.released_buckets, vec![live_bucket]);
             assert!(!shard.bucket_index.released_buckets.contains(&due_bucket));
-        }
+        });
         engine.write_ahead_log_store().flush(1).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
         let before = engine.write_ahead_log_store().cached_last_sequence(1);
@@ -527,12 +699,12 @@ fn hot_expiry_proceeds_while_an_independently_live_related_record_is_cold() {
         assert_eq!(report.hot_buckets_scanned, 1);
         assert_eq!(report.cold_buckets_scanned, 0);
         assert_eq!(report.loaded_for_expire, 0);
-        {
-            let shards = engine.shards.read().unwrap();
-            assert!(!shards[&1].strings().contains_key(due.as_str()));
-            assert!(shards[&1].strings().contains_key(live.as_str()));
-            assert!(shards[&1].bucket_index.released_buckets.contains(&live_bucket));
-        }
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
+            assert!(!shard.strings().contains_key(due.as_str()));
+            assert!(shard.strings().contains_key(live.as_str()));
+            assert!(shard.bucket_index.released_buckets.contains(&live_bucket));
+        });
         let wal = engine.write_ahead_log_store();
         let (records, truncated) = wal.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
         assert!(!truncated);
@@ -569,10 +741,11 @@ fn maintenance_zero_expiry_budgets_leave_both_residency_classes_untouched() {
     assert_eq!(report.loaded_for_expire, 0);
     assert_eq!(engine.write_ahead_log_store().stats(1).writes, wal.writes);
     assert_eq!(engine.cache().stats().invalidations, invalidations);
-    let shards = engine.shards.read().unwrap();
-    assert_eq!(shards[&1].expires_at_ms().len(), 2);
-    assert_eq!(shards[&1].strings().len(), 2);
-    drop(shards);
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.unwrap();
+        assert_eq!(shard.expires_at_ms().len(), 2);
+        assert_eq!(shard.strings().len(), 2);
+    });
     assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 2,
                "the explicit manual sweep must still find both due records");
 }
@@ -593,11 +766,12 @@ fn maintenance_zero_expiry_budget_disables_only_the_requested_residency_class() 
         assert_eq!(report.hot_buckets_scanned, hot_limit);
         assert_eq!(report.cold_buckets_scanned, cold_limit);
         assert_eq!(report.loaded_for_expire, 0);
-        let shards = engine.shards.read().unwrap();
-        assert!(!shards[&1].strings().contains_key(removed));
-        assert!(shards[&1].strings().contains_key(retained));
-        assert!(shards[&1].expires_at_ms().contains_key(retained));
-        drop(shards);
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
+            assert!(!shard.strings().contains_key(removed));
+            assert!(shard.strings().contains_key(retained));
+            assert!(shard.expires_at_ms().contains_key(retained));
+        });
         assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 1);
     }
 }

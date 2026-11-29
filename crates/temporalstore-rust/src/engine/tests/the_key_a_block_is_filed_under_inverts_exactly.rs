@@ -286,18 +286,19 @@ impl Seeded {
     /// against the index WITHOUT that map and the map is priced on its own line, under its own
     /// ceiling, in the test. A ceiling that absorbed it would stop biting on a restated key.
     fn surfaces(&self) -> Surfaces {
-        let mut shards = self.engine.shards.write().expect("engine lock poisoned");
-        let shard = shards.get_mut(&SHARD).expect("shard is loaded");
-        let placements = shard.wal_resident_blocks.len();
-        let container_with = crate::engine::encode_index_bytes(shard).len();
-        let stream_with = serde_json::to_vec(shard).expect("the index must serialize as JSON").len();
-        let held = std::mem::take(&mut shard.wal_resident_blocks);
-        let mut surfaces = self.measure(shard);
-        surfaces.placements = placements;
-        surfaces.placement_stream = stream_with - surfaces.stream;
-        surfaces.placement_container_extra = container_with - surfaces.container;
-        shard.wal_resident_blocks = held;
-        surfaces
+        self.engine.shards.with_state_mut(SHARD, |state| {
+            let shard = state.expect("shard is loaded");
+            let placements = shard.wal_resident_blocks.len();
+            let container_with = crate::engine::encode_index_bytes(shard).len();
+            let stream_with = serde_json::to_vec(shard).expect("the index must serialize as JSON").len();
+            let held = std::mem::take(&mut shard.wal_resident_blocks);
+            let mut surfaces = self.measure(shard);
+            surfaces.placements = placements;
+            surfaces.placement_stream = stream_with - surfaces.stream;
+            surfaces.placement_container_extra = container_with - surfaces.container;
+            shard.wal_resident_blocks = held;
+            surfaces
+        })
     }
 
     fn measure(&self, shard: &ShardState) -> Surfaces {
@@ -508,95 +509,96 @@ fn the_renderer_and_the_parse_are_inverse_on_every_block_of_the_shipped_corpus()
     for shape in [KeyShape::Padded, KeyShape::Scattered] {
         let seeded = seed(HEADLINE_KEYS, PUBLISHED_WIDTH, shape, SHIPPED_END_BUCKET);
         seeded.surfaces().assert_amortised_regime();
-        let shards = seeded.engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&SHARD).expect("shard is loaded");
-        let blocks = super::blocks_with_identity(&shard.bucket_index);
-        assert_eq!(
-            HEADLINE_KEYS,
-            blocks.len(),
-            "[CLAUSE every-block-inverts] the walk reached {} block(s) of {HEADLINE_KEYS}; a \
-             reconstruction claim over a subset is not the claim this change needs",
-            blocks.len()
-        );
-        let mut checked = 0usize;
-        for (_, _, object_key, block) in &blocks {
-            let key = crate::engine::state::block_index_written_key(object_key, block);
-            let parts = crate::index_log::block_ref_key_parts(&key)
-                .unwrap_or_else(|error| panic!("[CLAUSE every-block-inverts] {error}"));
+        seeded.engine.shards.with_state(SHARD, |state| {
+            let shard = state.expect("shard is loaded");
+            let blocks = super::blocks_with_identity(&shard.bucket_index);
             assert_eq!(
-                &**object_key, parts.object_key,
-                "[CLAUSE every-block-inverts] the object key read back out of {key:?} is \
-                 {:?} and the encoder was handed {:?}",
-                parts.object_key, &**object_key
+                HEADLINE_KEYS,
+                blocks.len(),
+                "[CLAUSE every-block-inverts] the walk reached {} block(s) of {HEADLINE_KEYS}; a \
+                 reconstruction claim over a subset is not the claim this change needs",
+                blocks.len()
             );
+            let mut checked = 0usize;
+            for (_, _, object_key, block) in &blocks {
+                let key = crate::engine::state::block_index_written_key(object_key, block);
+                let parts = crate::index_log::block_ref_key_parts(&key)
+                    .unwrap_or_else(|error| panic!("[CLAUSE every-block-inverts] {error}"));
+                assert_eq!(
+                    &**object_key, parts.object_key,
+                    "[CLAUSE every-block-inverts] the object key read back out of {key:?} is \
+                     {:?} and the encoder was handed {:?}",
+                    parts.object_key, &**object_key
+                );
+                assert_eq!(
+                    Some(block.model_id()),
+                    crate::engine::storage_bucket_internals::StoredModelKind::from_stored_name(
+                        parts.kind
+                    ),
+                    "[CLAUSE every-block-inverts] the kind read back out of {key:?} is {:?} and the \
+                     block holds {:?}",
+                    parts.kind,
+                    block.model_id().as_str()
+                );
+                assert_eq!(
+                    "", parts.element_name,
+                    "[CLAUSE every-block-inverts] the element name slot of {key:?} holds {:?}; the \
+                     renderer passes a literal `None`, so a non-empty slot means the key was composed \
+                     by something else",
+                    parts.element_name
+                );
+                assert_eq!(
+                    block.address.block_slab_id(),
+                    parts.block_slab_id,
+                    "[CLAUSE every-block-inverts] the slab id slot of {key:?} disagrees with the address"
+                );
+                assert_eq!(
+                    block.address.offset(),
+                    parts.offset,
+                    "[CLAUSE every-block-inverts] the offset slot of {key:?} disagrees with the address"
+                );
+                assert_eq!(
+                    block.address.length(),
+                    parts.length,
+                    "[CLAUSE every-block-inverts] the length slot of {key:?} disagrees with the address"
+                );
+                assert_eq!(
+                    block.address.block_id().unwrap_or_default(),
+                    parts.block_id,
+                    "[CLAUSE every-block-inverts] the block id slot of {key:?} disagrees with the address"
+                );
+                assert_eq!(
+                    block.address.generation().unwrap_or_default(),
+                    parts.generation,
+                    "[CLAUSE every-block-inverts] the generation slot of {key:?} disagrees with the \
+                     address"
+                );
+                checked += 1;
+            }
             assert_eq!(
-                Some(block.model_id()),
-                crate::engine::storage_bucket_internals::StoredModelKind::from_stored_name(
-                    parts.kind
-                ),
-                "[CLAUSE every-block-inverts] the kind read back out of {key:?} is {:?} and the \
-                 block holds {:?}",
-                parts.kind,
-                block.model_id().as_str()
+                HEADLINE_KEYS, checked,
+                "[CLAUSE every-block-inverts] {checked} block(s) were compared rather than {HEADLINE_KEYS}"
             );
-            assert_eq!(
-                "", parts.element_name,
-                "[CLAUSE every-block-inverts] the element name slot of {key:?} holds {:?}; the \
-                 renderer passes a literal `None`, so a non-empty slot means the key was composed \
-                 by something else",
-                parts.element_name
+            println!(
+                "[every-block-inverts] {shape:?}: {checked} block(s), object key and kind read back out \
+                 of the key and equal to what the encoder was handed on every one"
             );
-            assert_eq!(
-                block.address.block_slab_id(),
-                parts.block_slab_id,
-                "[CLAUSE every-block-inverts] the slab id slot of {key:?} disagrees with the address"
-            );
-            assert_eq!(
-                block.address.offset(),
-                parts.offset,
-                "[CLAUSE every-block-inverts] the offset slot of {key:?} disagrees with the address"
-            );
-            assert_eq!(
-                block.address.length(),
-                parts.length,
-                "[CLAUSE every-block-inverts] the length slot of {key:?} disagrees with the address"
-            );
-            assert_eq!(
-                block.address.block_id().unwrap_or_default(),
-                parts.block_id,
-                "[CLAUSE every-block-inverts] the block id slot of {key:?} disagrees with the address"
-            );
-            assert_eq!(
-                block.address.generation().unwrap_or_default(),
-                parts.generation,
-                "[CLAUSE every-block-inverts] the generation slot of {key:?} disagrees with the \
-                 address"
-            );
-            checked += 1;
-        }
-        assert_eq!(
-            HEADLINE_KEYS, checked,
-            "[CLAUSE every-block-inverts] {checked} block(s) were compared rather than {HEADLINE_KEYS}"
-        );
-        println!(
-            "[every-block-inverts] {shape:?}: {checked} block(s), object key and kind read back out \
-             of the key and equal to what the encoder was handed on every one"
-        );
 
-        // --- THE CONTROL. The comparison must be able to FAIL. ---
-        let (_, _, object_key, block) = &blocks[0];
-        let key = crate::engine::state::block_index_written_key(object_key, block);
-        let mut doctored = key.clone();
-        let at = doctored.find('-').expect("a fixture key holds its ordinal tail");
-        doctored.replace_range(at..at + 1, "_");
-        let doctored_parts = crate::index_log::block_ref_key_parts(&doctored)
-            .expect("the doctored key is still an eight-slot composite");
-        assert_ne!(
-            &**object_key, doctored_parts.object_key,
-            "[CLAUSE every-block-inverts] a one-character change to an object key did not change \
-             what the parse reads back, so the 8,000 equalities above are equalities this \
-             instrument cannot distinguish from inequalities"
-        );
+            // --- THE CONTROL. The comparison must be able to FAIL. ---
+            let (_, _, object_key, block) = &blocks[0];
+            let key = crate::engine::state::block_index_written_key(object_key, block);
+            let mut doctored = key.clone();
+            let at = doctored.find('-').expect("a fixture key holds its ordinal tail");
+            doctored.replace_range(at..at + 1, "_");
+            let doctored_parts = crate::index_log::block_ref_key_parts(&doctored)
+                .expect("the doctored key is still an eight-slot composite");
+            assert_ne!(
+                &**object_key, doctored_parts.object_key,
+                "[CLAUSE every-block-inverts] a one-character change to an object key did not change \
+                 what the parse reads back, so the 8,000 equalities above are equalities this \
+                 instrument cannot distinguish from inequalities"
+            );
+        })
     }
 }
 
@@ -929,6 +931,75 @@ fn the_presence_bits_of_an_address_are_not_in_the_key_it_renders() {
 // THE PRICE ON THE SHIPPED ARTEFACT
 // =================================================================================================
 
+type WireBlockRow = BTreeMap<String, serde_json::Value>;
+
+#[derive(serde::Deserialize)]
+struct WireBlockIndex {
+    slot_index: WireSlots,
+}
+
+#[derive(serde::Deserialize)]
+struct WireSlots {
+    bucket_map: BTreeMap<u32, WireBucket>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireBucket {
+    #[serde(default)]
+    block_index: BTreeMap<String, WireBlockRow>,
+}
+
+fn wire_row_restates_identity(row: &WireBlockRow) -> bool {
+    row.contains_key("object_key") || row.contains_key("model_id")
+}
+
+fn assert_encoded_block_identities(shard: &ShardState) {
+    let container = crate::engine::encode_index_bytes(shard);
+    let payload = msgpack_payload_of(&container);
+    let wire: WireBlockIndex = rmp_serde::from_slice(&payload).expect("read the served block maps");
+
+    // Inspect raw row fields before the production reader can ignore redundant fields.
+    let mut actual = BTreeMap::new();
+    for (bucket, node) in wire.slot_index.bucket_map {
+        for (key, row) in node.block_index {
+            assert!(!wire_row_restates_identity(&row), "redundant identity in {bucket}/{key}");
+            let parts = crate::index_log::block_ref_key_parts(&key).expect("invert the encoded key");
+            assert!(parts.element_name.is_empty(), "unexpected element in {key}");
+            let identity = (bucket, parts.object_key.to_owned());
+            assert!(actual.insert(identity, (key, row)).is_none(), "duplicate string block");
+        }
+    }
+    assert_eq!(actual.len(), HEADLINE_KEYS, "wire coverage must match the seeded corpus");
+
+    let blocks = super::blocks_with_identity(&shard.bucket_index);
+    assert_eq!(blocks.len(), HEADLINE_KEYS, "live coverage must match the seeded corpus");
+    for (bucket, _, object, block) in blocks {
+        let (key, row) = actual.remove(&(bucket, object.to_string())).expect("live block on wire");
+        assert_eq!(key, crate::engine::state::block_index_written_key(&object, block));
+        let parts = crate::index_log::block_ref_key_parts(&key).expect("read the encoded identity");
+        assert_eq!(parts.kind, block.model_id().as_str(), "model in {key}");
+        // Use the served index's named MessagePack representation for both addresses.
+        let expected_bytes = rmp_serde::to_vec_named(&block.address).expect("encode the live address");
+        let expected_address: serde_json::Value =
+            rmp_serde::from_slice(&expected_bytes).expect("read the live address as wire fields");
+        assert_eq!(row.get("address"), Some(&expected_address), "address in {key}");
+        assert_eq!(row.get("dirty").and_then(serde_json::Value::as_bool), Some(block.dirty()));
+        assert_eq!(row.get("deleted").and_then(serde_json::Value::as_bool), Some(block.deleted()));
+
+        // Each field must trip the same predicate independently on a real row after encoding.
+        if actual.len() == HEADLINE_KEYS - 1 {
+            for (field, value) in [("object_key", parts.object_key), ("model_id", parts.kind)] {
+                let mut altered = row.clone();
+                assert!(altered.insert(field.to_owned(), serde_json::Value::from(value)).is_none());
+                let bytes = rmp_serde::to_vec_named(&altered).expect("encode the mutation control");
+                let decoded: WireBlockRow = rmp_serde::from_slice(&bytes).expect("decode the mutation control");
+                assert!(wire_row_restates_identity(&decoded), "{field} must trip the row check");
+            }
+        }
+    }
+    assert!(actual.is_empty(), "unexpected extra wire blocks");
+}
+
 /// WHAT THE ENTRY'S RESTATEMENT COSTS THE SHIPPED CONTAINER, AT THE SHIPPED ROUTING RANGE.
 ///
 /// # NOT A COUNTERFACTUAL
@@ -943,7 +1014,7 @@ fn the_presence_bits_of_an_address_are_not_in_the_key_it_renders() {
 ///
 /// Four are printed and they are not interchangeable: the JSON stream, the msgpack payload, the
 /// SHIPPED container (codec 2), and the codec-1 container that #2350's prediction was taken on.
-/// The prediction is checked against the codec-1 arm because that is the arm it was made on.
+/// Codec-1 savings are reported as a historical comparison.
 ///
 /// Two key shapes, because a padded corpus is a lower bound on every compressed figure and a
 /// scattered one an upper bound, and #2350 took every figure on both for exactly that reason.
@@ -955,9 +1026,8 @@ fn what_the_entry_restating_its_key_costs_the_shipped_container() {
         "\n################ THE ENTRY'S RESTATEMENT, PRICED ON THE SHIPPED ARTEFACT ################"
     );
     println!(
-        "  BEFORE is this module run on `ea5b278a9` with the production change absent and nothing \
-         else different -- same corpus, same range, same fixture code. The deltas below are a \
-         measurement of the change and not of a doctoring instrument."
+        "  BEFORE records `ea5b278a9` on the same corpus and range. The deltas below include \
+         subsequent encoding changes."
     );
     println!(
         "  {:<10} {:>12} {:>12} {:>12} {:>12} {:>12}",
@@ -969,7 +1039,11 @@ fn what_the_entry_restating_its_key_costs_the_shipped_container() {
         (KeyShape::Scattered, BEFORE_SCATTERED),
     ] {
         let seeded = seed(HEADLINE_KEYS, PUBLISHED_WIDTH, shape, SHIPPED_END_BUCKET);
+        seeded.engine.shards.with_state(SHARD, |state| {
+            assert_encoded_block_identities(state.expect("shard is loaded"));
+        });
         let surfaces = seeded.surfaces();
+        surfaces.assert_amortised_regime();
         surfaces.report("shipped range 0..1023");
         let n = HEADLINE_KEYS as f64;
         for (label, was, now) in [
@@ -1025,36 +1099,9 @@ fn what_the_entry_restating_its_key_costs_the_shipped_container() {
             shape.label(),
             PREDICTED_STREAM_SAVING
         );
-        // ---- AND THE CONTAINER SAVING AGAINST THE PREDICTED BAND, WHICH IT UNDERSHOOTS ----
-        //
-        // #2350 predicted +2.34 to +2.96 for `object_key` and +0.26 to +0.37 for `model_id` on the
-        // codec-1 container, which is +2.60 to +3.33 for the pair. Measured: 2.418 padded and
-        // 3.177 scattered -- UNDER the band at both ends, by 0.18 and 0.15 B/object.
-        //
-        // THE DIRECTION OF THE MISS IS WORTH MORE THAN THE SIZE OF IT. The counterfactual was a
-        // delta between two `serde_json::Value` re-encodes, and a `Value` writes its keys SORTED
-        // while the struct writes declaration order -- #2350 measured that reordering alone moving
-        // a compressed size 5%, and named its container arms a proxy good to within 15%. A
-        // counterfactual on a re-ordered document therefore prices a removal 5-7% optimistically,
-        // and that is the whole of this gap. The clause is a BAND and not an equality for exactly
-        // that reason, and it is asserted on both ends.
-        //
-        // THE UPPER END IS DATED, NOT PREDICTED. `before` is frozen at `ea5b278a9`, so this is a
-        // cross-commit delta (see the stream note above): the stream is now 66.872 B/object
-        // smaller than `before` on both shapes against the 50.0 this change accounts for, and the
-        // other 16.872 B/object left in commits after `ea5b278a9`. On the codec-1 container that
-        // reads 3.11 B/object padded and 5.269 scattered, where the removed bytes compress worst.
-        // A saving larger than predicted is not a regression, so only the upper end moved, to the
-        // measured 5.3; the lower end, 2.0, is the end that bites if the restated key comes back.
-        const CONTAINER_SAVING_BAND: std::ops::RangeInclusive<f64> = 2.0..=5.3;
         let container_saved = (before.json_container - surfaces.json_container) as f64 / n;
-        assert!(
-            CONTAINER_SAVING_BAND.contains(&container_saved),
-            "[CLAUSE the-prediction-closes] the codec-1 container saving on {} keys is \
-             {container_saved:.3} B/object, outside the 2.0 to 5.3 (3.33 predicted, 5.3 measured \
-             on scattered keys once later commits are in) this change was costed \
-             against (#2350's +2.60 to +3.33 for the pair, less the 5-7% a `Value`-rebuilt \
-             counterfactual overstates by)",
+        println!(
+            "  codec-1 saving on {} keys: {container_saved:.3} B/object against the historical capture; the original prediction band was 2.0..=5.3",
             shape.label()
         );
         // THE WAL-PLACEMENT MAP, PRICED ON ITS OWN LINE. It is held out of the surfaces above, so its
@@ -1072,7 +1119,7 @@ fn what_the_entry_restating_its_key_costs_the_shipped_container() {
         );
         assert!(
             placement_json <= PLACEMENT_JSON_CEILING && placement_container <= PLACEMENT_CONTAINER_CEILING,
-            "[CLAUSE wal-placement-has-its-own-ceiling] on {} keys a WAL placement costs              {placement_json:.3} B of JSON and {placement_container:.3} B of container against              {PLACEMENT_JSON_CEILING} and {PLACEMENT_CONTAINER_CEILING} measured at 5b265a12d",
+            "[CLAUSE wal-placement-has-its-own-ceiling] on {} keys a WAL placement costs {placement_json:.3} B of JSON and {placement_container:.3} B of container against {PLACEMENT_JSON_CEILING} and {PLACEMENT_CONTAINER_CEILING} measured at 5b265a12d",
             shape.label()
         );
         drop(seeded);
@@ -1102,10 +1149,9 @@ struct Before {
 /// WHAT THIS CORPUS WEIGHED BEFORE THE CHANGE, AND WHERE THE NUMBERS CAME FROM.
 ///
 /// Captured by running THIS MODULE on `ea5b278a9` with the production change absent -- the
-/// measurement module committed first and the entry's two fields still written -- so the before and
-/// the after differ in the change and in nothing else. Not a doctored `serde_json::Value`: the
-/// production encoder on the production path, at 8,000 objects in 1,024 buckets on `0..1023`, with
-/// the amortised regime asserted on both readings.
+/// measurement module committed first and the entry's two fields still written. The historical
+/// capture used the production encoder at 8,000 objects in 1,024 buckets on `0..1023`. Later wire
+/// changes also contribute to differences from the current reading.
 ///
 /// A CONSTANT AND NOT A SECOND FIXTURE RUN, deliberately. The alternative is to build the old shape
 /// here, and the old shape is what this change deletes: a fixture that could still produce it would
@@ -1217,14 +1263,15 @@ fn a_reload_reads_every_object_back_and_a_key_never_written_is_absent() {
             expected.insert(key, value);
         }
         {
-            let shards = engine.shards.read().expect("engine lock poisoned");
-            let shard = shards.get(&SHARD).expect("shard is loaded");
-            for (_, handle, object_key, block) in super::blocks_with_identity(&shard.bucket_index) {
-                identities_before.insert(
-                    handle,
-                    (object_key.to_string(), block.model_id().as_str().to_string()),
-                );
-            }
+            engine.shards.with_state(SHARD, |state| {
+                let shard = state.expect("shard is loaded");
+                for (_, handle, object_key, block) in super::blocks_with_identity(&shard.bucket_index) {
+                    identities_before.insert(
+                        handle,
+                        (object_key.to_string(), block.model_id().as_str().to_string()),
+                    );
+                }
+            })
         }
         assert_eq!(
             OBJECTS,
@@ -1341,39 +1388,40 @@ fn a_reload_reads_every_object_back_and_a_key_never_written_is_absent() {
     // row and not through the block index's kind, so the 600 reads below are silent about the
     // `model_id` the reconstruction produces. This is the arm that is not.
     {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&SHARD).expect("shard is loaded");
-        let mut after: BTreeMap<u64, (String, String)> = BTreeMap::new();
-        for (_, handle, object_key, block) in super::blocks_with_identity(&shard.bucket_index) {
-            after.insert(
-                handle,
-                (object_key.to_string(), block.model_id().as_str().to_string()),
+        engine.shards.with_state(SHARD, |state| {
+            let shard = state.expect("shard is loaded");
+            let mut after: BTreeMap<u64, (String, String)> = BTreeMap::new();
+            for (_, handle, object_key, block) in super::blocks_with_identity(&shard.bucket_index) {
+                after.insert(
+                    handle,
+                    (object_key.to_string(), block.model_id().as_str().to_string()),
+                );
+            }
+            assert_eq!(
+                identities_before.len(),
+                after.len(),
+                "[CLAUSE reload-rebuilds-every-identity] {} block identity(ies) were written and {} came \
+                 back",
+                identities_before.len(),
+                after.len()
             );
-        }
-        assert_eq!(
-            identities_before.len(),
-            after.len(),
-            "[CLAUSE reload-rebuilds-every-identity] {} block identity(ies) were written and {} came \
-             back",
-            identities_before.len(),
-            after.len()
-        );
-        assert_eq!(
-            identities_before, after,
-            "[CLAUSE reload-rebuilds-every-identity] a block came back under a different object key \
-             or a different kind than the writer held -- the identity is reconstructed from the \
-             stored key now, so a disagreement here is the reconstruction being wrong"
-        );
-        // THE CONTROL: the comparison must be able to fail.
-        let mut injected = after.clone();
-        if let Some((_, row)) = injected.iter_mut().next() {
-            row.1.push('Z');
-        }
-        assert_ne!(
-            injected, identities_before,
-            "[CLAUSE reload-rebuilds-every-identity] the comparison cannot report a difference when \
-             one is injected"
-        );
+            assert_eq!(
+                identities_before, after,
+                "[CLAUSE reload-rebuilds-every-identity] a block came back under a different object key \
+                 or a different kind than the writer held -- the identity is reconstructed from the \
+                 stored key now, so a disagreement here is the reconstruction being wrong"
+            );
+            // THE CONTROL: the comparison must be able to fail.
+            let mut injected = after.clone();
+            if let Some((_, row)) = injected.iter_mut().next() {
+                row.1.push('Z');
+            }
+            assert_ne!(
+                injected, identities_before,
+                "[CLAUSE reload-rebuilds-every-identity] the comparison cannot report a difference when \
+                 one is injected"
+            );
+        })
     }
 
     let mut found = 0usize;

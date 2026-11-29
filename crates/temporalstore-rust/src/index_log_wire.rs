@@ -200,7 +200,7 @@ pub struct ProtoIndexLog {
     /// shared key is a real answer and is not the same as no hoist.
     #[prost(string, optional, tag = "22")]
     pub shared_object_key: Option<String>,
-    /// Opaque per-key state, one JSON document each.
+    /// Per-key state, one protobuf `KeyState` message each (see `engine::key_state_wire`).
     #[prost(bytes = "vec", repeated, tag = "23")]
     pub key_states: Vec<Vec<u8>>,
     /// A relocation record's OLD placements, one per item, in item order. Empty for every other
@@ -409,10 +409,12 @@ impl ProtoMetaItem {
 }
 
 impl ProtoIndexLog {
-    pub fn from_record<K: serde::Serialize>(record: &IndexDeltaRecord<K>) -> Result<Self, String> {
+    pub fn from_record<K: crate::engine::key_state_wire::KeyStateBlob>(record: &IndexDeltaRecord<K>) -> Result<Self, String> {
+        let upsert = record.upsert.legacy_upsert()
+            .ok_or("legacy protobuf index codec cannot encode keyed snapshots")?;
         let mut key_states = Vec::with_capacity(record.key_states.len());
         for state in &record.key_states {
-            key_states.push(serde_json::to_vec(state).map_err(|error| error.to_string())?);
+            key_states.push(state.to_blob()?);
         }
         Ok(ProtoIndexLog {
             version: INDEX_LOG_WIRE_VERSION,
@@ -421,7 +423,7 @@ impl ProtoIndexLog {
             sequence: record.sequence,
             wal_sequence: record.applied_wal_sequence,
             shard_id: record.shard_id,
-            upsert: record.upsert,
+            upsert,
             shared_object_key: record.shared_object_key.clone(),
             key_states,
             relocated_from: record.relocated_from.iter().map(ProtoIndexItem::from_item).collect(),
@@ -437,7 +439,7 @@ impl ProtoIndexLog {
         }
         let mut key_states = Vec::with_capacity(self.key_states.len());
         for state in &self.key_states {
-            key_states.push(serde_json::from_slice(state).map_err(|error| error.to_string())?);
+            key_states.push(crate::engine::key_state_wire::decode_blob(state)?);
         }
         let mut relocated_from = Vec::with_capacity(self.relocated_from.len());
         for item in self.relocated_from {
@@ -450,7 +452,7 @@ impl ProtoIndexLog {
             meta: self.meta_item.map(ProtoMetaItem::into_meta).transpose()?,
             applied_wal_sequence: self.wal_sequence,
             key_states,
-            upsert: self.upsert,
+            upsert: self.upsert.into(),
             shared_object_key: self.shared_object_key,
             relocated_from,
             relocated_elements: self.relocated_elements,
@@ -459,7 +461,7 @@ impl ProtoIndexLog {
 }
 
 /// The record as protobuf bytes.
-pub fn encode_delta_record<K: serde::Serialize>(record: &IndexDeltaRecord<K>) -> Result<Vec<u8>, String> {
+pub fn encode_delta_record<K: crate::engine::key_state_wire::KeyStateBlob>(record: &IndexDeltaRecord<K>) -> Result<Vec<u8>, String> {
     Ok(ProtoIndexLog::from_record(record)?.encode_to_vec())
 }
 
