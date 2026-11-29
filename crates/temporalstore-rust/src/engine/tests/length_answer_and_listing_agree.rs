@@ -786,7 +786,7 @@ fn the_two_sources_of_a_hash_length_part_on_the_pre_carry_route_and_a_reload_res
     {
         engine.shards.with_state_mut(1, |state| {
             let shard = state.expect("shard is loaded");
-            let fields = shard
+            let mut fields = shard
                 .bucket_index.hashes
                 .elements_mut_for_test(KEY)
                 .expect("the fixture's hash is in the container");

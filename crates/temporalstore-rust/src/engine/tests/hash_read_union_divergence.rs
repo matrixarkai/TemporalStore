@@ -397,7 +397,7 @@ fn under_the_gate_a_hash_entry_names_no_field_so_the_divergence_is_unreachable()
     const PLANTED_FIELD: &str = "beta";
     engine.shards.with_state_mut(1, |shard| {
         let shard = shard.expect("shard is loaded");
-        let fields_of = shard
+        let mut fields_of = shard
             .bucket_index.hashes
             .elements_mut_for_test(PLANTED_KEY)
             .expect("the container holds the seeded object");
