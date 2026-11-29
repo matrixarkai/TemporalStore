@@ -1974,7 +1974,7 @@ impl<'a> BlockKeysByPosition<'a> {
     pub(super) fn from_parts_for_keys_by_position<'k>(
         objects: &'a BTreeMap<
             super::storage_bucket_internals::StoredModelKind,
-            HashMap<ModelKey, super::object_record::ObjectSlot>,
+            ObjectRows,
         >,
         lookup: &'a ObjectBlockLookup,
         keys: impl IntoIterator<Item = &'k str>,
@@ -1987,7 +1987,7 @@ impl<'a> BlockKeysByPosition<'a> {
     fn from_parts_for_keys_impl<'k, const WITH_HANDLES: bool>(
         objects: &'a BTreeMap<
             super::storage_bucket_internals::StoredModelKind,
-            HashMap<ModelKey, super::object_record::ObjectSlot>,
+            ObjectRows,
         >,
         lookup: &'a ObjectBlockLookup,
         keys: impl IntoIterator<Item = &'k str>,

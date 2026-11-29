@@ -220,6 +220,10 @@ fn a_ttl_that_collects_an_expired_key_maintains_the_block_index() {
          live.",
     );
     assert!(collected_bucket_after, "the empty owner still holds the uncompleted deletion");
+    // The pending-state snapshot the later assertions compare against: an unrelated live
+    // deadline, and a publish without the completion contract, must both leave this owner's
+    // deletion authority exactly as it stands here.
+    let pending = ttl_owner_authority(&engine, collected_bucket);
     engine.shards.with_state(1, |state| {
         let node = state.unwrap().bucket_index.bucket_map.get(&collected_bucket).unwrap();
         assert!(node.dirty() && node.deleted());
