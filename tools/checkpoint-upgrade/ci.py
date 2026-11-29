@@ -46,10 +46,11 @@ def declared_format(body, role):
 
 
 def render_manifest(template, library):
-    if template.count("PRODUCT_PATH_JSON") != 1 or not library.is_absolute():
+    slot = '"PRODUCT_PATH_JSON"'
+    if template.count("PRODUCT_PATH_JSON") != 1 or template.count(slot) != 1 or not library.is_absolute():
         raise ValueError("expected one absolute product path slot")
     str(library).encode("utf-8")
-    return template.replace("PRODUCT_PATH_JSON", json.dumps(str(library), ensure_ascii=False))
+    return template.replace(slot, json.dumps(str(library), ensure_ascii=False))
 
 
 def product_package(metadata, library_manifest, bridge_manifest):
