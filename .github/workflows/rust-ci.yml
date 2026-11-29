@@ -266,6 +266,40 @@ jobs:
           path: /tmp/streamed-summaries/*.log
           if-no-files-found: error
 
+      - name: cargo test (physical and WAL-backed image lifecycle, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/image-lifecycle
+          passed_tests=0
+          for name in \
+            installing_a_durable_image_cleans_its_prefix_before_replaying_current_tail \
+            installing_a_wal_backed_image_cleans_its_prefix_before_replaying_current_tail
+          do
+            t="engine::tests::reclaim_dump::$name"
+            log="/tmp/image-lifecycle/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 2 ]
+
+      - name: Retain image lifecycle execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-lifecycle-execution
+          path: /tmp/image-lifecycle/*.log
+          if-no-files-found: error
+
       - name: cargo test (slab lifecycle admission and recovery, hard gate)
         timeout-minutes: 30
         run: |

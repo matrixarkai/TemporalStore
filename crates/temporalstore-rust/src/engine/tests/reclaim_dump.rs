@@ -2229,6 +2229,16 @@ fn durable_manifest_clean_prefix_case(with_tail: bool) {
 
 #[test]
 fn installing_a_durable_image_cleans_its_prefix_before_replaying_current_tail() {
+    installing_image_cleans_prefix_before_current_tail(false);
+}
+
+#[test]
+fn installing_a_wal_backed_image_cleans_its_prefix_before_replaying_current_tail() {
+    installing_image_cleans_prefix_before_current_tail(true);
+}
+
+fn installing_image_cleans_prefix_before_current_tail(wal_backed: bool) {
+    let _placement = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
@@ -2244,10 +2254,27 @@ fn installing_a_durable_image_cleans_its_prefix_before_replaying_current_tail() 
         Command::SetAdd { key: "install-prefix".into(), member: b"kept".to_vec() },
         Command::SetAdd { key: "install-removed".into(), member: b"gone".to_vec() },
         Command::SetRemove { key: "install-removed".into(), member: b"gone".to_vec() },
-        Command::StringSet { key: "install-inline".into(), value: b"kept-inline".to_vec() },
     ] {
         assert!(engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD, command }).status.ok);
     }
+    if wal_backed {
+        assert!(engine.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
+            config: Config { version: 3, async_storage: true, ..Config::default() },
+        }).ok);
+    }
+    let request = ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD,
+        command: Command::StringSet { key: "install-inline".into(), value: b"kept-inline".to_vec() },
+    };
+    let stored = if wal_backed { engine.execute(request) } else { engine.execute_durable(request) };
+    assert!(stored.status.ok, "{:?}", stored.status);
+    if wal_backed {
+        engine.write_ahead_log_store().flush(RECLAIM_DUMP_SHARD).unwrap();
+    }
+    engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        let address = state.unwrap().strings().get("install-inline").unwrap().address();
+        assert_eq!(crate::wal_record::is_wal_resident(address.block_slab_id()), wal_backed,
+            "each cohort must establish its actual physical or WAL-backed placement");
+    });
     let inline_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "install-inline");
     engine.shards.with_state_mut(RECLAIM_DUMP_SHARD, |state| {
         let shard = state.unwrap();
@@ -2259,25 +2286,26 @@ fn installing_a_durable_image_cleans_its_prefix_before_replaying_current_tail() 
     assert_eq!(decode_index_bytes(installable_image(&manifest).unwrap()).unwrap()
         .strings().get("install-inline").unwrap().record.retained_page_state(), (true, false));
     engine.validate_bucket_dump_manifest(&manifest).unwrap();
-    assert_eq!(manifest.object_lifecycle.live_object_ids, 2);
-    assert_eq!(manifest.object_lifecycle.live_block_refs, 2);
+    let expected_lifecycle = if wal_backed { 2 } else { 3 };
+    assert_eq!(manifest.version, if wal_backed { 4 } else { 3 });
+    assert_eq!(manifest.wal_frames.is_empty(), !wal_backed);
+    if !wal_backed {
+        assert!(manifest.block_slab_ids.iter().all(|slab| !crate::wal_record::is_wal_resident(*slab)));
+    }
+    assert_eq!(manifest.object_lifecycle.live_object_ids, expected_lifecycle);
+    assert_eq!(manifest.object_lifecycle.live_block_refs, expected_lifecycle);
     let restored = decode_index_bytes(installable_image(&manifest).unwrap()).unwrap();
     assert!(restored.bucket_index.bucket_map.values()
         .any(|bucket| !bucket.tombstone_elements.is_empty()));
-    let mut legacy = manifest.clone();
-    legacy.version = 3;
-    legacy.object_lifecycle.live_object_ids += 1;
-    legacy.object_lifecycle.live_block_refs += 1;
-    legacy.dump_generation_id = bucket_dump_generation_id(&legacy);
-    legacy.checksum = bucket_dump_manifest_checksum(&legacy).unwrap();
-    engine.validate_bucket_dump_manifest(&legacy).unwrap();
-    legacy.object_lifecycle.live_block_refs += 1;
-    legacy.dump_generation_id = bucket_dump_generation_id(&legacy);
-    legacy.checksum = bucket_dump_manifest_checksum(&legacy).unwrap();
-    assert_eq!(engine.validate_bucket_dump_manifest(&legacy).unwrap_err().code,
+    let mut tampered = manifest.clone();
+    tampered.object_lifecycle.live_object_ids += 1;
+    tampered.object_lifecycle.live_block_refs += 1;
+    tampered.dump_generation_id = bucket_dump_generation_id(&tampered);
+    tampered.checksum = bucket_dump_manifest_checksum(&tampered).unwrap();
+    assert_eq!(engine.validate_bucket_dump_manifest(&tampered).unwrap_err().code,
         "slot_dump_object_lifecycle_mismatch");
     assert!(engine.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
-        config: Config { version: 3, async_storage: true, ..Config::default() },
+        config: Config { version: 4, async_storage: true, ..Config::default() },
     }).ok);
     assert!(engine.execute(ExecuteRequest {
         shard_id: RECLAIM_DUMP_SHARD,
