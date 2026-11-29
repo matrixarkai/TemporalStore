@@ -77,6 +77,7 @@ impl DataNodeRuntime {
             storage_dump_failures: self.inner.engine.storage_dump_failures(),
             storage_manager_failed_rounds: stats.storage_manager_failed_rounds,
             storage_manager_stage_skips: stats.storage_manager_stage_skips,
+            storage_manager_stage_skip_reasons: stats.storage_manager_stage_skip_reasons.clone(),
             storage_manager_overrun_rounds: stats.storage_manager_overrun_rounds,
             storage_manager_retention_owners_configured: stats
                 .storage_manager_retention_owners_configured,

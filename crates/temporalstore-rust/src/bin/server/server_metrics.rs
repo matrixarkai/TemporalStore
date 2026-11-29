@@ -105,6 +105,16 @@ fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
             timing.max_us as f64 / 1e6
         ));
     }
+    out.push_str("# HELP temporalstore_storage_manager_stage_skips_total Stages a round declined to run, by the reason it gave.
+");
+    out.push_str("# TYPE temporalstore_storage_manager_stage_skips_total counter
+");
+    for (reason, count) in &stats.storage_manager_stage_skip_reasons {
+        out.push_str(&format!(
+            "temporalstore_storage_manager_stage_skips_total{{reason=\"{reason}\"}} {count}
+"
+        ));
+    }
     out.push_str("# HELP temporalstore_block_gc_slab_confirm_passes_total Sliced confirmations of the slabs the live tally calls dead.
 ");
     out.push_str("# TYPE temporalstore_block_gc_slab_confirm_passes_total counter

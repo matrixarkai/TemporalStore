@@ -92,7 +92,6 @@ mod portable_checkpoint;
 pub(crate) use portable_checkpoint::{translate_portable_checkpoint_index, PortableCheckpointImage};
 pub(crate) use packed_blocks::decode_feature_block as decode_shared_wal_packed_block;
 mod storage_lifecycle_methods;
-pub(crate) use storage_lifecycle_methods::dump_gate_delays;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::calling_thread_wal_reclaim_plan_builds;
 pub use storage_lifecycle_methods::{
