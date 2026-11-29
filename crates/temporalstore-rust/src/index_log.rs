@@ -12573,6 +12573,8 @@ flag exists to say",
             upsert: true,
             key_states: Vec::new(),
             shared_object_key: None,
+            relocated_from: Vec::new(),
+            relocated_elements: Vec::new(),
         };
         let mut wire = crate::index_log_wire::ProtoIndexLog::from_record(&record).unwrap();
         wire.key_states =

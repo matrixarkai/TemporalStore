@@ -686,3 +686,5 @@ mod a_list_write_records_its_block_once;
 mod a_feature_aggregate_takes_a_typed_reducer;
 #[path = "tests/the_distinct_bound_is_the_keys_not_one_buckets.rs"]
 mod the_distinct_bound_is_the_keys_not_one_buckets;
+#[path = "tests/the_object_table_is_an_ordered_tree.rs"]
+mod the_object_table_is_an_ordered_tree;

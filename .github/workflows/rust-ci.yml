@@ -149,6 +149,46 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/storage-tick-isolation.log
           grep -q 'test result: ok\. 6 passed; 0 failed;' /tmp/storage-tick-isolation.log
 
+      - name: cargo test (typed key-state records, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/key-state-records
+          passed_tests=0
+          for name in \
+            every_field_survives_the_wire_value_for_value \
+            a_present_but_empty_map_and_an_absent_one_stay_different_answers \
+            the_schema_numbers_do_not_move \
+            a_document_or_a_malformed_message_is_refused_and_counted \
+            a_blob_cut_anywhere_never_invents_a_field \
+            a_row_written_before_this_change_is_refused_and_a_current_one_is_read \
+            the_blobs_the_engine_writes_round_trip_and_the_fold_restores_every_model \
+            what_a_blob_costs_on_disk_as_a_document_and_as_a_message
+          do
+            t="engine::tests::the_key_state_blob_is_protobuf::$name"
+            log="/tmp/key-state-records/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 8 ]
+
+      - name: Retain typed key-state execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: typed-key-state-execution
+          path: /tmp/key-state-records/*.log
+          if-no-files-found: error
+
       - name: cargo test (slab lifecycle admission and recovery, hard gate)
         timeout-minutes: 30
         run: |
@@ -1619,12 +1659,6 @@ jobs:
             engine::tests::the_served_index_encoder_has_no_json_fallback::the_served_index_encoder_does_not_fall_through_to_json_or_read_a_setting \
             engine::tests::the_served_index_encoder_has_no_json_fallback::a_shard_that_was_never_stamped_is_written_as_msgpack_and_reads_back_current \
             engine::tests::the_served_index_encoder_has_no_json_fallback::the_stamp_a_reader_sees_is_the_header_and_not_the_field_inside_the_payload \
-            engine::tests::the_key_state_blob_is_protobuf::every_field_survives_the_wire_value_for_value \
-            engine::tests::the_key_state_blob_is_protobuf::a_present_but_empty_map_and_an_absent_one_stay_different_answers \
-            engine::tests::the_key_state_blob_is_protobuf::the_schema_numbers_do_not_move \
-            engine::tests::the_key_state_blob_is_protobuf::a_blob_cut_anywhere_never_invents_a_field \
-            engine::tests::the_key_state_blob_is_protobuf::what_a_blob_costs_on_disk_as_a_document_and_as_a_message \
-            engine::tests::the_key_state_blob_is_protobuf::the_blobs_the_engine_writes_round_trip_and_the_fold_restores_every_model \
             engine::tests::the_dump_door_reads_the_index_stamp::the_dump_manifest_install_refuses_a_stale_stamped_image \
             engine::tests::the_dump_door_reads_the_index_stamp::the_refused_install_writes_no_index_and_installs_no_shard \
             engine::tests::the_dump_door_reads_the_index_stamp::the_same_manifest_at_the_current_stamp_installs_and_round_trips_its_series \

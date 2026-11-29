@@ -232,6 +232,7 @@ fn a_ttl_that_collects_an_expired_key_maintains_the_block_index() {
         assert_eq!(node.first_dirty_wal_sequence, wal);
         assert_eq!(node.first_dirty_index_log_sequence, index);
     });
+    let pending = ttl_owner_authority(&engine, collected_bucket);
 
     // ---- CONTROL: the live key's block is untouched -------------------------------------
     // Without this, an index that had simply been emptied would satisfy the claim above.
