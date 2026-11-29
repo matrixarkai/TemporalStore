@@ -2647,7 +2647,7 @@ pub fn reset_bucket_node_scan_visits() {
 ///
 /// NOT SERIALIZED, and not a field of anything that is: it is derived from the flags, which are.
 /// A `OnceLock` so a read through `&self` can fill it and a `&mut self` operation can drop it.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct BucketMap {
     nodes: BTreeMap<u32, BucketNode>,
     dirty: std::sync::OnceLock<BTreeSet<u32>>,
@@ -2658,22 +2658,38 @@ pub(super) struct BucketMap {
     /// instead of by visiting every dirty bucket. Kept exactly as `dirty` is kept: the map
     /// maintains it where a node's flag or claim changes, and an operation that cannot say what
     /// it did throws it away to be derived again on the next read.
-    dirty_by_claim: std::sync::OnceLock<BTreeSet<(u64, u32)>>,
+    dirty_by_claim: DirtyOrderCache,
     // Process-local accounting follows guarded mutations; bulk mutable access invalidates it.
     resident_block_heap: std::sync::OnceLock<u64>,
 }
 
-/// The fields a derived `Debug` printed before the dirty orders existed, in the same shape. The
-/// orders are a cache derived from the flags -- a capture rebuilds them lazily while a clone carries
-/// them filled -- so printing them would make two equal maps print differently.
-impl std::fmt::Debug for BucketMap {
+/// A dirty order: a cache DERIVED from the nodes' dirty flags and claims, which `BucketMap` keeps
+/// beside them.
+///
+/// ITS `Debug` PRINTS A CONSTANT, AND ONLY ITS. A checkpoint capture rebuilds the order lazily while
+/// a clone carries it filled, so two equal maps would print it differently. Every other field of
+/// the map keeps its derived `Debug`, so a field added later is still compared wherever a printed
+/// map is. The order cannot disagree with the nodes it is derived from without the dirty-set door
+/// guard seeing it: that guard compares it with a walk of the flags after every door.
+#[derive(Default, Clone)]
+pub(super) struct DirtyOrderCache(std::sync::OnceLock<BTreeSet<(u64, u32)>>);
+
+impl std::ops::Deref for DirtyOrderCache {
+    type Target = std::sync::OnceLock<BTreeSet<(u64, u32)>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for DirtyOrderCache {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::fmt::Debug for DirtyOrderCache {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("BucketMap")
-            .field("nodes", &self.nodes)
-            .field("dirty", &self.dirty)
-            .field("resident_block_heap", &self.resident_block_heap)
-            .finish()
+        formatter.write_str("<derived from the nodes>")
     }
 }
 
@@ -2846,7 +2862,7 @@ impl BucketMap {
     pub(super) fn clear(&mut self) {
         self.nodes.clear();
         self.dirty = std::sync::OnceLock::new();
-        self.dirty_by_claim = std::sync::OnceLock::new();
+        self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::from(0);
     }
 
@@ -2856,7 +2872,7 @@ impl BucketMap {
         &mut self,
     ) -> std::collections::btree_map::ValuesMut<'_, u32, BucketNode> {
         self.dirty = std::sync::OnceLock::new();
-        self.dirty_by_claim = std::sync::OnceLock::new();
+        self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
         self.nodes.values_mut()
     }
@@ -2866,7 +2882,7 @@ impl BucketMap {
         &mut self,
     ) -> std::collections::btree_map::IterMut<'_, u32, BucketNode> {
         self.dirty = std::sync::OnceLock::new();
-        self.dirty_by_claim = std::sync::OnceLock::new();
+        self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
         self.nodes.iter_mut()
     }
@@ -2879,7 +2895,7 @@ impl BucketMap {
 
     pub(super) fn retain(&mut self, keep: impl FnMut(&u32, &mut BucketNode) -> bool) {
         self.dirty = std::sync::OnceLock::new();
-        self.dirty_by_claim = std::sync::OnceLock::new();
+        self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
         self.nodes.retain(keep);
     }
