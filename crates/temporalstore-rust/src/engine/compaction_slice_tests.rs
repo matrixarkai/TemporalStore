@@ -693,6 +693,19 @@ fn zero_slab_files(blocks: &std::path::Path, slab_ids: &BTreeSet<u64>) -> usize 
 /// A pass whose finish takes the record-only route; `fail_tail` makes the final relocation append fail,
 /// which must send the finish back to publishing the image. Both cases then destroy the old slabs'
 /// bytes and reopen: every key must read back from where the pass moved it.
+/// A durable base that names every key, AND no block registration left in the log: the state a
+/// record-only finish needs. `flush_shard_index` writes the base but leaves the written blocks
+/// registered in the log, and while any registration is live the finish publishes the image
+/// (`finish_can_publish_off_guard`) -- so a fixture that only flushes never reaches the record-only
+/// finish it means to test, and its drained slabs are still named by the registrations.
+fn durable_base_with_no_registrations(engine: &TemporalEngine) {
+    engine.flush_shard_index(1);
+    engine.dump_and_reclaim_index_logs_with_min_reclaimable(1, 0)
+        .expect("the dump that retires the registrations ran");
+    assert_eq!(engine.registration_count_for_test(1), 0,
+        "the fixture must retire its block registrations, or the finish takes the image path");
+}
+
 fn finish_without_image_case(keys: usize, fail_tail: bool) -> String {
     use super::compaction_slices::{FAIL_FINAL_RELOCATION_APPEND, FINISH_WITHOUT_IMAGE, PASS_SUMMARY};
     struct Reset;
@@ -714,7 +727,7 @@ fn finish_without_image_case(keys: usize, fail_tail: bool) -> String {
         .collect();
     assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
     // A durable base that names every key at its old address.
-    engine.flush_shard_index(1);
+    durable_base_with_no_registrations(&engine);
     let base_before = std::fs::read(engine.index_path(1)).expect("a base index was written");
     let drain: BTreeSet<u64> = engine.block_store.slab_ids().unwrap().into_iter().collect();
     engine.block_store.roll_slab_for_shard(1).unwrap();
@@ -817,7 +830,7 @@ fn finish_crash_case(before_pin_release: bool) {
         .map(|(key, value)| Command::StringSet { key: key.clone(), value: value.clone() })
         .collect();
     assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
-    engine.flush_shard_index(1);
+    durable_base_with_no_registrations(&engine);
     let drain: BTreeSet<u64> = engine.block_store.slab_ids().unwrap().into_iter().collect();
     engine.block_store.roll_slab_for_shard(1).unwrap();
 
@@ -887,7 +900,7 @@ fn what_the_finish_holds_with_and_without_the_image() {
         let dir = tempfile::tempdir().unwrap();
         let engine = open(dir.path());
         let (_expected, drain) = seed(&engine, keys);
-        engine.flush_shard_index(1);
+        durable_base_with_no_registrations(&engine);
         PASS_SUMMARY.with(|receipt| receipt.take());
         let mut steps = Vec::new();
         let pass_started = std::time::Instant::now();
