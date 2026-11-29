@@ -3090,6 +3090,27 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-leadership.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (shard lifecycle checked on write without a lock, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A write outside a shard transition reads a count instead of the node-wide lifecycle lock,
+          # the count follows every transition and restore, a load in progress refuses writes, and a
+          # checked write past the count read finishes before a reload begins. Pinned by exact name.
+          for t in \
+            data_node::tests::a_write_checks_the_shard_lifecycle_without_a_lock::a_write_outside_a_shard_transition_does_not_wait_for_the_lifecycle_lock \
+            data_node::tests::a_write_checks_the_shard_lifecycle_without_a_lock::the_blocking_count_follows_every_lifecycle_transition             data_node::tests::a_write_checks_the_shard_lifecycle_without_a_lock::a_write_during_a_load_in_progress_is_refused             data_node::tests::a_write_checks_the_shard_lifecycle_without_a_lock::a_checked_write_past_the_count_read_finishes_before_a_reload_begins
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-lifecycle.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-lifecycle.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-lifecycle.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (compaction hold and drain guards, hard gate)
         timeout-minutes: 20
         run: |

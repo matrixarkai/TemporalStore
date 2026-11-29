@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 #[cfg(test)]
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -92,6 +92,8 @@ use lifecycle::{
     restore_lifecycle_snapshot_inner, shard_has_queued_or_running_work,
     validate_foreground_write_allowed_inner, validate_lifecycle_token_inner,
 };
+#[cfg(test)]
+use lifecycle::{count_read_pause, lifecycle_state_blocks_writes};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DataNodeRuntimeOptions {
@@ -2301,6 +2303,11 @@ struct DataNodeRuntimeInner {
     stats: Mutex<MutableRuntimeStats>,
     meta_heartbeat: Mutex<DataNodeMetaHeartbeatReport>,
     lifecycle: Mutex<HashMap<ShardId, DataNodeShardLifecycleState>>,
+    /// How many shards in `lifecycle` are in a state that refuses foreground writes (loading,
+    /// reloading, unloading). Changed only while the `lifecycle` lock is held, so it always agrees
+    /// with the map once that lock is released. A write reads it without a lock: zero means no
+    /// shard is in such a state and the write goes ahead without taking the `lifecycle` lock.
+    lifecycle_blocking_writes: AtomicUsize,
     shard_generation_locks: [RwLock<()>; SHARD_GENERATION_LOCKS],
     /// What the loop's WAL-reclaim stage saw the last time it found nothing to reclaim, per shard.
     ///
@@ -2678,6 +2685,7 @@ impl DataNodeRuntime {
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
             lifecycle: Mutex::default(),
+            lifecycle_blocking_writes: AtomicUsize::new(0),
             shard_generation_locks: std::array::from_fn(|_| RwLock::new(())),
             quiet_wal_reclaim: Mutex::default(),
             reap_cursors: Mutex::default(),
@@ -2835,6 +2843,7 @@ impl DataNodeRuntime {
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
             lifecycle: Mutex::default(),
+            lifecycle_blocking_writes: AtomicUsize::new(0),
             shard_generation_locks: std::array::from_fn(|_| RwLock::new(())),
             quiet_wal_reclaim: Mutex::default(),
             reap_cursors: Mutex::default(),
