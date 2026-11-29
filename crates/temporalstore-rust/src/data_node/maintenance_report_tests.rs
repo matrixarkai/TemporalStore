@@ -238,7 +238,7 @@ fn a_compaction_step_returns_when_its_budget_is_spent_and_the_pass_resumes() {
     };
     let context = StageContext { options: &options, plan: None };
     let mut stage = CompactionStage::new(&runtime);
-    stage.keys_per_slice = 2;
+    stage.round_size = 2;
     let mut cursor = CompactionCursor::default();
 
     // Room for one slice: one slice is moved and the pass is left in flight.

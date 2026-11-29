@@ -10,7 +10,7 @@
 //!   * SETUP (one guard hold): validate ownership, name the keys that own a block on a drain slab,
 //!     roll the slab the pass fills, pin the slabs the durable index still names, make the bucket
 //!     index complete.
-//!   * EACH SLICE (one guard hold): move the blocks of the next `keys_per_slice` keys and update the
+//!   * EACH SLICE (one guard hold): move the blocks of the next `round_size` routing buckets (keys, for a keyed pass) and update the
 //!     bucket index for the blocks moved.
 //!   * FINISH: capture the complete physical-only image under one guard hold, then sync and publish
 //!     outside that guard. Registration retirement keeps the guarded finish.
@@ -140,11 +140,6 @@ thread_local! {
 /// Routing buckets one compaction round scans: the compactor's per-round slot cap. A round takes
 /// whole buckets from the pass's persistent cursor, so a bucket is never split across rounds.
 pub(crate) const COMPACTION_ROUND_BUCKETS: usize = 200;
-
-/// Moved blocks a pass lets pile up before it makes their records durable: one block fsync and one
-/// fsynced index-log record per this many blocks instead of per slice. A crash in between loses only
-/// records, never data: the base still names the old addresses and the old slabs stay pinned.
-const RELOCATION_FLUSH_BLOCKS: usize = 1024;
 
 /// The two index items a relocation record carries for one moved block, and its element name: the
 /// block named at its old address and at its new one. Built from the block's own parts, the same
@@ -343,8 +338,20 @@ fn install_copied_moves(
             }
         }
     });
+    let object_was_intact = |block: &super::compaction::MovedBlock| {
+        intact
+            .get(&(block.model_id.clone(), block.object_key.clone()))
+            .copied()
+            .unwrap_or(false)
+    };
     for (at, block) in moved.into_iter().enumerate() {
         if applied[at] {
+            debug_assert!(
+                !check || !per_object || object_was_intact(&block),
+                "a move of an object with a changed block was installed: {} {}",
+                block.model_id,
+                block.object_key
+            );
             stats.moved.push(block);
         } else {
             #[cfg(test)]
@@ -431,16 +438,16 @@ impl TemporalEngine {
         active
     }
 
-    /// Drain the named slabs in slices of `keys_per_slice` keys, releasing the shard write guard
+    /// Drain the named slabs in rounds of `round_size` routing buckets (keys, for a keyed pass), releasing the shard write guard
     /// between slices. Returns when the pass has published, or on the first failure.
     pub(crate) fn compact_shard_blocks_draining_sliced(
         &self,
         shard_id: ShardId,
         drain_block_slab_ids: BTreeSet<u64>,
-        keys_per_slice: usize,
+        round_size: usize,
     ) -> Result<(), Status> {
         loop {
-            match self.compact_shard_blocks_slice(shard_id, &drain_block_slab_ids, keys_per_slice)? {
+            match self.compact_shard_blocks_slice(shard_id, &drain_block_slab_ids, round_size)? {
                 SliceProgress::Done => return Ok(()),
                 SliceProgress::More => {
                     #[cfg(test)]
@@ -465,7 +472,7 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         drain_block_slab_ids: &BTreeSet<u64>,
-        keys_per_slice: usize,
+        round_size: usize,
     ) -> Result<SliceProgress, Status> {
         let slot = self.pass_slot(shard_id);
         let mut slot = slot.lock().expect("compaction pass lock poisoned");
@@ -476,13 +483,6 @@ impl TemporalEngine {
             .get(&shard_id)
             .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
             .unwrap_or((0, u32::MAX));
-        // THE RECORDS OF THE SLICES BEFORE THIS ONE, made durable here: no shard guard is held yet, so
-        // the block fsync they need (blocks first, then the record that names them) stalls no writer.
-        if let Some(pass) = slot.as_mut() {
-            if pass.pending_relocations.len() >= RELOCATION_FLUSH_BLOCKS {
-                self.flush_relocation_records(shard_id, pass, true);
-            }
-        }
         // A SLICE IS THREE STEPS, and only the first and the last hold the shard guard.
         //
         // 1. Under the guard: begin the pass if none is in flight, choose the slice's keys, and copy
@@ -530,7 +530,7 @@ impl TemporalEngine {
             let scan_started = std::time::Instant::now();
             let pass = slot.as_mut().expect("a pass was just begun");
             let keys = Self::slice_keys(
-                shard_id, shard, start_routing_bucket, end_routing_bucket, pass, keys_per_slice,
+                shard_id, shard, start_routing_bucket, end_routing_bucket, pass, round_size,
             );
             if let Ok(keys) = &keys {
                 for key in keys {
@@ -960,22 +960,23 @@ impl TemporalEngine {
 
     /// Move the selected owners across every model, without a whole-shard first slice.
     #[allow(clippy::too_many_arguments)]
-    /// The keys of the next slice: the next owners in bucket order, or the next of the pass's
-    /// remaining keys.
+    /// The keys of the next round. `round_size` counts ROUTING BUCKETS for a pass that walks the
+    /// bucket cursor (the ordinary case: up to 200 whole buckets), and KEYS for a pass that carries an
+    /// explicit key list, which takes the next `round_size` of its remaining keys.
     fn slice_keys(
         shard_id: ShardId,
         shard: &ShardState,
         start_routing_bucket: u32,
         end_routing_bucket: u32,
         pass: &mut SlicedPass,
-        keys_per_slice: usize,
+        round_size: usize,
     ) -> Result<HashSet<crate::engine::state::ModelKey>, Status> {
         if pass.by_bucket {
             Self::next_bucket_keys(
-                shard_id, shard, start_routing_bucket, end_routing_bucket, pass, keys_per_slice,
+                shard_id, shard, start_routing_bucket, end_routing_bucket, pass, round_size,
             )
         } else {
-            let take = pass.remaining_keys.len().min(keys_per_slice.max(1));
+            let take = pass.remaining_keys.len().min(round_size.max(1));
             Ok(pass.remaining_keys
                 .split_off(pass.remaining_keys.len() - take)
                 .into_iter()
