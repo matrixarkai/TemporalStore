@@ -58,12 +58,21 @@ impl BucketSummarySnapshot {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many whole-shard summary listings this thread took. A listing holds the shard's read for
+    /// every ref holder it has, so a path that must not list the shard asserts this did not move.
+    pub(super) static SUMMARY_LISTINGS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TemporalEngine {
     pub(super) fn capture_bucket_storage_summaries(
         &self,
         shard_id: ShardId,
         with_digests: bool,
     ) -> Option<BucketSummarySnapshot> {
+        #[cfg(test)]
+        SUMMARY_LISTINGS_FOR_TEST.with(|count| count.set(count.get() + 1));
         let (start, end, entries, metadata) = self.shards.with_state(shard_id, |state| {
         let shard = state?;
         let info = self

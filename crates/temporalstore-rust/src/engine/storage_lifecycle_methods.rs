@@ -546,7 +546,7 @@ impl TemporalEngine {
         let mut dirty_capture = None;
         #[cfg(test)]
         let mut dirty_capture_index = None;
-        let (shard_has_dirty_objects, dirty_claims, durable_items, live_items, claims_are_summarized) = self.shards.with_state(request.shard_id, |shard| {
+        let (shard_has_dirty_objects, dirty_claims, durable_items, live_items, _claims_are_summarized) = self.shards.with_state(request.shard_id, |shard| {
             shard
             .map(|shard| {
                 let (claims, all_marked_dirty) =
@@ -606,10 +606,19 @@ impl TemporalEngine {
             > 0
             && live_items > 0
             && item_amplification_ppm >= request.item_amplification_full_dump_ppm;
-        // Checked dirty nodes always appear in detailed summaries, so internal execution
-        // can rank their claims without reconstructing every live block's report.
+        // THE SELECTION NEEDS THE DIRTY BUCKETS' CLAIMS, NOT A LISTING OF THE SHARD.
+        //
+        // The whole-shard summaries never decided which buckets a dump selects: the ranking keeps
+        // only buckets that hold a dirty claim (`rank_dirty_buckets` looks each candidate up in
+        // `dirty_claims`), and orders them by the oldest undumped write, then by whether the newest
+        // dump covers them. `oldest_dirty_bucket_claims` asks exactly that of the claims and the
+        // newest manifest's bucket list, so execution ranks from what the one read above already
+        // holds. The listing was a read of every ref holder in the shard under one hold, 82 ms at
+        // 100k keys and 184 ms at 300k in the quiet round, to compute a tiebreak.
+        //
+        // A detailed report still lists the shard, because the report carries the summaries.
         let mut bucket_summaries: Option<Vec<BucketStorageSummary>> = (shard_has_dirty_objects
-            && (detailed_report || !claims_are_summarized))
+            && detailed_report)
             .then(|| self.bucket_storage_summaries(request.shard_id));
         // Select the least-recently-dumped (most overdue) dirty buckets first, matching the
         // WAL-reclaim routine's oldest-first-dirty ordering (dirty buckets are consumed
