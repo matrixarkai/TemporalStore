@@ -2647,7 +2647,7 @@ pub fn reset_bucket_node_scan_visits() {
 ///
 /// NOT SERIALIZED, and not a field of anything that is: it is derived from the flags, which are.
 /// A `OnceLock` so a read through `&self` can fill it and a `&mut self` operation can drop it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct BucketMap {
     nodes: BTreeMap<u32, BucketNode>,
     dirty: std::sync::OnceLock<BTreeSet<u32>>,
@@ -2661,6 +2661,20 @@ pub(super) struct BucketMap {
     dirty_by_claim: std::sync::OnceLock<BTreeSet<(u64, u32)>>,
     // Process-local accounting follows guarded mutations; bulk mutable access invalidates it.
     resident_block_heap: std::sync::OnceLock<u64>,
+}
+
+/// The fields a derived `Debug` printed before the dirty orders existed, in the same shape. The
+/// orders are a cache derived from the flags -- a capture rebuilds them lazily while a clone carries
+/// them filled -- so printing them would make two equal maps print differently.
+impl std::fmt::Debug for BucketMap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BucketMap")
+            .field("nodes", &self.nodes)
+            .field("dirty", &self.dirty)
+            .field("resident_block_heap", &self.resident_block_heap)
+            .finish()
+    }
 }
 
 impl Clone for BucketMap {
