@@ -2298,7 +2298,14 @@ fn rebuild_bucket_block_ownership_from_entries(
     // method that would borrow the whole index. Built ONCE above a whole-shard pass, which is the
     // order that pass already pays; built per bucket it would be that order per bucket.
     let index = &mut shard.bucket_index;
-    let keys = crate::engine::state::BlockKeysByPosition::from_parts(&index.objects, &index.object_block_lookup);
+    let keys = crate::engine::state::BlockKeysByPosition::from_homes(
+        &index.objects,
+        &index.object_block_lookup,
+        &index.hashes,
+        &index.sets,
+        &index.zsets,
+        &index.lists,
+    );
     for bucket in index.bucket_map.values_mut() {
         bucket.set_meta_loaded(true);
         bucket.set_loading(false);
@@ -3030,8 +3037,12 @@ fn visit_bucket_nodes_live_block_entries_inner<'a>(
     let mut from_index = 0usize;
     // THE IDENTITY COMES FROM BESIDE THE BLOCK, once for the walk. `shard` is immutable here.
     let identities = match scoped_bucket {
-        Some(bucket) => crate::engine::state::BlockKeysByPosition::from_owned_buckets(
+        Some(bucket) => crate::engine::state::BlockKeysByPosition::from_homes_for_owned_buckets(
             &shard.bucket_index.objects, &shard.bucket_index.object_block_lookup,
+            &shard.bucket_index.hashes,
+            &shard.bucket_index.sets,
+            &shard.bucket_index.zsets,
+            &shard.bucket_index.lists,
             shard.bucket_index.bucket_owners.get(), &[bucket],
         ),
         None => shard.bucket_index.block_identities(),
@@ -3624,9 +3635,13 @@ fn release_bucket_blocks_inner(
         let names = names_by_bucket.get_or_insert_with(|| {
             // ONE INVERSION FOR THE BATCH, from the owners of every wanted bucket.
             let wanted_buckets: Vec<u32> = wanted.iter().copied().collect();
-            let keys = crate::engine::state::BlockKeysByPosition::from_owned_buckets(
+            let keys = crate::engine::state::BlockKeysByPosition::from_homes_for_owned_buckets(
                 &shard.bucket_index.objects,
                 &shard.bucket_index.object_block_lookup,
+            &shard.bucket_index.hashes,
+            &shard.bucket_index.sets,
+            &shard.bucket_index.zsets,
+            &shard.bucket_index.lists,
                 shard.bucket_index.bucket_owners.get(),
                 &wanted_buckets,
             );
@@ -3684,11 +3699,7 @@ fn release_bucket_blocks_inner(
         let lookup_is_local = !lookup_established
             || bucket.block_index.iter().all(|(handle, block)| {
                 names.get(handle).is_some_and(|beside| {
-                    shard
-                        .bucket_index
-                        // `None`: the lookup files every block of an object under one nameless
-                        // slot, which is the slot an entry has always been filed in here.
-                        .block_refs_for(block.model_id().as_str(), beside, None)
+                    shard.bucket_index.block_refs_for(block.model_id().as_str(), beside, None)
                         .map(|refs| {
                             refs.iter().all(|block_ref| block_ref.routing_bucket == routing_bucket)
                         })
@@ -5390,9 +5401,13 @@ pub(super) fn verify_release_matches_model_maps(
 ) -> bool {
     let wanted: BTreeSet<u32> = buckets.iter().copied().collect();
     let wanted_list: Vec<u32> = wanted.iter().copied().collect();
-    let keys = crate::engine::state::BlockKeysByPosition::from_owned_buckets(
+    let keys = crate::engine::state::BlockKeysByPosition::from_homes_for_owned_buckets(
         &shard.bucket_index.objects,
         &shard.bucket_index.object_block_lookup,
+            &shard.bucket_index.hashes,
+            &shard.bucket_index.sets,
+            &shard.bucket_index.zsets,
+            &shard.bucket_index.lists,
         shard.bucket_index.bucket_owners.get(),
         &wanted_list,
     );
@@ -5846,9 +5861,7 @@ pub(super) fn drop_live_object_entries(shard: &mut ShardState, kind: &str, objec
     // against the key. The old predicate retained a deleted block of the object and removed the
     // live ones, and the lookup names exactly the live ones -- so the set it hands back IS the set
     // that predicate removed.
-    let targets: Vec<(u32, u64)> = shard
-        .bucket_index
-        .object_block_refs(model_id.as_str(), object_key)
+    let targets: Vec<(u32, u64)> = shard.bucket_index.object_block_refs(model_id.as_str(), object_key)
         .map(|refs| {
             refs.iter()
                 .map(|block_ref| (block_ref.routing_bucket, block_ref.block_ref_key))
@@ -6557,8 +6570,7 @@ fn upsert_bucket_index_block_inner(
         match mine {
             Some(mine) => {
                 for block_ref in &mine {
-                    shard.bucket_index.remove_object_block_lookup_ref(
-                        entry.kind.as_str(),
+                    shard.bucket_index.remove_object_block_lookup_ref(entry.kind.as_str(),
                         &entry.object_key,
                         None,
                         block_ref,
@@ -6567,8 +6579,7 @@ fn upsert_bucket_index_block_inner(
                 Some(mine)
             }
             None => {
-                shard.bucket_index.remove_object_block_lookup_entry(
-                    entry.kind.as_str(),
+                shard.bucket_index.remove_object_block_lookup_entry(entry.kind.as_str(),
                     &entry.object_key,
                     None,
                 );
@@ -6588,8 +6599,7 @@ fn upsert_bucket_index_block_inner(
         } else {
             None
         };
-        shard.bucket_index.remove_object_block_lookup_entry(
-            entry.kind.as_str(),
+        shard.bucket_index.remove_object_block_lookup_entry(entry.kind.as_str(),
             &entry.object_key,
             None,
         );
@@ -7260,9 +7270,13 @@ fn sync_bucket_index_object_blocks_with_generation(
         // 2,000 context nodes one event write allocated about 606 KB for it.
         let names = crate::engine::state::block_identities_in(
             &bucket,
-            &crate::engine::state::BlockKeysByPosition::from_parts_for_bucket(
+            &crate::engine::state::BlockKeysByPosition::from_homes_for_bucket(
                 &shard.bucket_index.objects,
                 &shard.bucket_index.object_block_lookup,
+            &shard.bucket_index.hashes,
+            &shard.bucket_index.sets,
+            &shard.bucket_index.zsets,
+            &shard.bucket_index.lists,
                 routing_bucket,
             ),
         );
@@ -8244,14 +8258,22 @@ fn refresh_all_bucket_runtime_flags(
     )
     .unwrap_or(&EMPTY_EXPIRY);
     let keys = if rebuild_object_index {
-        Some(crate::engine::state::BlockKeysByPosition::from_parts_by_position(
+        Some(crate::engine::state::BlockKeysByPosition::from_homes_by_position(
             &index.objects,
             &index.object_block_lookup,
+            &index.hashes,
+            &index.sets,
+            &index.zsets,
+            &index.lists,
         ))
     } else if matches!(ttl_rollup, BucketTtlRollup::Recompute) && !expiry.is_empty() {
-        Some(crate::engine::state::BlockKeysByPosition::from_parts_for_keys_by_position(
+        Some(crate::engine::state::BlockKeysByPosition::from_homes_for_keys_by_position(
             &index.objects,
             &index.object_block_lookup,
+            &index.hashes,
+            &index.sets,
+            &index.zsets,
+            &index.lists,
             expiry.keys().map(|key| &**key),
         ))
     } else {
@@ -8472,7 +8494,14 @@ pub(super) fn clear_published_object_dirty_state(shard: &mut ShardState, object_
     // method that would borrow the whole index. Built ONCE above a whole-shard pass, which is the
     // order that pass already pays; built per bucket it would be that order per bucket.
     let index = &mut shard.bucket_index;
-    let keys = crate::engine::state::BlockKeysByPosition::from_parts(&index.objects, &index.object_block_lookup);
+    let keys = crate::engine::state::BlockKeysByPosition::from_homes(
+        &index.objects,
+        &index.object_block_lookup,
+        &index.hashes,
+        &index.sets,
+        &index.zsets,
+        &index.lists,
+    );
     for routing_bucket in touched_buckets {
         let Some(mut bucket) = index.bucket_map.get_mut(&routing_bucket) else {
             continue;
@@ -8783,7 +8812,10 @@ fn rebuild_bucket_first_index_from_prepared<const BATCHED: bool>(
     // struct now, so a wholesale assignment discards every object in the shard -- measured as a
     // `SET` then `EXPIRE` leaving `strings` empty. The installer carries the rows across and
     // re-homes this reconstruct's own filings into them.
-    shard.bucket_index.install_reconstructed(bucket_index);
+    // THROUGH THE SHARD-LEVEL DOOR, because the install's own two sweeps cannot reach a
+    // `RecordedMap` row and a reconstruct would otherwise leave row refs naming blocks the new
+    // index does not hold. See `state::install_reconstructed_into_shard`.
+    let _ = crate::engine::state::install_reconstructed_into_shard(shard, bucket_index);
     // The local index charged every block it filed, and it arrived empty, so the tally travelled
     // here with it and is already right. Same reason as `rebuild_bucket_block_ownership`: a walk to
     // confirm it is the walk being removed.
@@ -9532,7 +9564,14 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
     // method that would borrow the whole index. Built ONCE above a whole-shard pass, which is the
     // order that pass already pays; built per bucket it would be that order per bucket.
     let index = &mut shard.bucket_index;
-    let keys = crate::engine::state::BlockKeysByPosition::from_parts(&index.objects, &index.object_block_lookup);
+    let keys = crate::engine::state::BlockKeysByPosition::from_homes(
+        &index.objects,
+        &index.object_block_lookup,
+        &index.hashes,
+        &index.sets,
+        &index.zsets,
+        &index.lists,
+    );
     for bucket in index.bucket_map.values_mut() {
         match shard_id {
             Some(shard_id) => update_bucket_layout(shard_id, bucket, &keys),

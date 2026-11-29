@@ -64,9 +64,13 @@ impl DeletionIdentityBatch {
         let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) else {
             return;
         };
-        let keys = state::BlockKeysByPosition::from_owned_buckets(
+        let keys = state::BlockKeysByPosition::from_homes_for_owned_buckets(
             &shard.bucket_index.objects,
             &shard.bucket_index.object_block_lookup,
+            &shard.bucket_index.hashes,
+            &shard.bucket_index.sets,
+            &shard.bucket_index.zsets,
+            &shard.bucket_index.lists,
             shard.bucket_index.bucket_owners.get(),
             &[routing_bucket],
         );
