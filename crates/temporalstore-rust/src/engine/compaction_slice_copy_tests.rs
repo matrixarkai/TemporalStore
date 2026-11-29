@@ -597,6 +597,18 @@ fn a_series_point_rewritten_while_its_round_copies_keeps_the_new_value() {
     }
     assert!(rejected > 0, "no move was rejected, so no series changed under its copy");
     assert_tally_agrees(&engine, "after the pass");
+    // ACROSS A RESTART: the relocation records name only installed moves, so a reopen reads the
+    // point the writer left, not the copy of the one it replaced.
+    let (engine, dir) = (engine, _dir);
+    drop(engine);
+    let restarted = open(dir.path());
+    for i in 0..SERIES_KEYS {
+        assert_eq!(
+            series_points(&restarted, &format!("series-{i}")),
+            vec![(at, value_of(i, 7))],
+            "series-{i}: the point written during the copy was lost across a restart"
+        );
+    }
 }
 
 #[test]
