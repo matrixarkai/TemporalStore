@@ -71,7 +71,7 @@ impl BlockStore {
         let inner = self.inner.lock().expect("block store lock poisoned");
         let published = inner.live_block_bytes.as_deref();
         let mut out = Vec::new();
-        for block_slab_id in slab_ids_at(&inner.root)? {
+        for block_slab_id in slab_ids_at(&inner.root)?.into_iter().filter(|id| inner.namespace.binds_root(*id)) {
             let physical_bytes = slab_path(&inner.root, block_slab_id)
                 .metadata()
                 .map(|metadata| metadata.len())
@@ -370,7 +370,10 @@ impl BlockStore {
         inner.check_owned_recovery()?;
         let published_live = inner.live_block_bytes.clone();
         let live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
-        let slab_ids = slab_ids_at(&inner.root)?;
+        let slab_ids = slab_ids_at(&inner.root)?
+            .into_iter()
+            .filter(|id| inner.namespace.binds_root(*id))
+            .collect::<Vec<_>>();
         let mut slab_total_bytes = BTreeMap::<u64, u64>::new();
         let mut slab_used_bytes = BTreeMap::<u64, u64>::new();
         // The sizes gathered here feed only the no-tally branch below. With a published tally
@@ -564,7 +567,7 @@ impl BlockStore {
         let mut retained_live_physical_bytes = 0;
         let mut retained_current_physical_bytes = 0;
         let mut retained_live_bytes_physical_bytes = 0;
-        for block_slab_id in slab_ids_at(&root)? {
+        for block_slab_id in self.bound_slab_ids_at(&root)? {
             let slab_physical_bytes = slab_path(&root, block_slab_id)
                 .metadata()
                 .map(|metadata| metadata.len())

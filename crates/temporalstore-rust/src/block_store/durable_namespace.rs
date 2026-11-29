@@ -111,6 +111,17 @@ pub(super) struct Catalog {
     pub pending: BTreeMap<u64, Intent>,
 }
 
+impl Catalog {
+    /// Whether a file under this slab's root name is one of this store's incarnations.
+    ///
+    /// A file at a slab name with no root binding is not the store's: it is never read, moved or
+    /// deleted, and its id is fenced from allocation at open. Every per-slab walk over the store
+    /// root filters through this.
+    pub(super) fn binds_root(&self, id: u64) -> bool {
+        matches!(self.current.get(&id), Some(Binding::Root { .. }))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Slot {
@@ -866,13 +877,8 @@ fn ensure_committed_alias(
 fn verify_committed(root: &Path, catalog: &Catalog) -> Result<(bool, bool), BlockStoreError> {
     let mut root_changed = false;
     let mut trash_changed = false;
-    for id in slab_ids_at(root)? {
-        if !matches!(catalog.current.get(&id), Some(Binding::Root { .. })) {
-            return Err(invalid(
-                "unbound physical root in an identity-enabled store",
-            ));
-        }
-    }
+    // A root file with no binding is not this store's and is left as it is; see
+    // `Catalog::binds_root`.
     for (&id, binding) in &catalog.current {
         if let Binding::Root { token } = binding {
             root_changed |= ensure_committed_alias(root, id, token, &slab_path(root, id))?;
@@ -887,6 +893,96 @@ fn verify_committed(root: &Path, catalog: &Catalog) -> Result<(bool, bool), Bloc
         )?;
     }
     Ok((root_changed, trash_changed))
+}
+
+/// Rebuild the namespace catalog and the slab descriptors of an identity-enabled store whose
+/// manifest is missing or unreadable, from anchor-proven files only.
+///
+/// A root or quarantine file is bound only when it is the same inode as an anchor for its id, so
+/// its identity is proven rather than assumed. A root file with no anchor at all is not the
+/// store's and stays unbound (`Catalog::binds_root`). A root file whose id HAS anchors, none of
+/// which it matches, is refused: the anchor may be the only copy of that slab, and the open's
+/// cleanup would otherwise remove it. An anchor with no file is not bound either, since it can be
+/// the remainder of a purge that crashed before removing it. Quarantine arrivals restart their
+/// grace window.
+fn rebuild_from_anchors(
+    root: &Path,
+    tally: &mut BlockStoreReadTally,
+) -> Result<(BTreeMap<u64, BlockStoreSlabDescriptor>, Catalog), BlockStoreError> {
+    let mut anchors = BTreeMap::<u64, Vec<String>>::new();
+    if objects(root).is_dir() {
+        for (id, token) in orphan_objects(root)? {
+            anchors.entry(id).or_default().push(token);
+        }
+    }
+    let proven = |id: u64, path: &Path| -> Result<Option<String>, BlockStoreError> {
+        for token in anchors.get(&id).into_iter().flatten() {
+            if same_file(&object(root, id, token), path)? {
+                return Ok(Some(token.clone()));
+            }
+        }
+        Ok(None)
+    };
+    let mut catalog = Catalog::default();
+    let roots = slab_ids_at(root)?;
+    for &id in &roots {
+        match proven(id, &slab_path(root, id))? {
+            Some(token) => {
+                catalog.current.insert(id, Binding::Root { token });
+            }
+            None if anchors.contains_key(&id) => {
+                return Err(invalid(
+                    "a slab file does not match any anchor recorded for its id",
+                ));
+            }
+            None => {}
+        }
+    }
+    let mut trash = BTreeMap::<u64, Vec<History>>::new();
+    let entries = match fs::read_dir(delayed_destroy_dir(root)) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries.into_iter().flatten() {
+        let entry = entry?;
+        let Some(id) = delayed_destroy_slab_id_from_name(&entry.file_name()) else { continue };
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("non-UTF8 quarantine locator"))?;
+        valid_name(id, &name).map_err(invalid)?;
+        let Some(token) = proven(id, &entry.path())? else { continue };
+        let history = History { id, token, name: name.clone(), arrived_ms: now_unix_ms() };
+        trash.entry(id).or_default().push(history.clone());
+        catalog.history.insert(name, history);
+    }
+    for (&id, entries) in &trash {
+        if catalog.current.contains_key(&id) {
+            continue;
+        }
+        let binding = match entries.as_slice() {
+            [entry] => Binding::Quarantine {
+                token: entry.token.clone(),
+                name: entry.name.clone(),
+                arrived_ms: entry.arrived_ms,
+            },
+            _ => Binding::LegacyAmbiguous,
+        };
+        catalog.current.insert(id, binding);
+    }
+    // Every id seen on disk is fenced from allocation, bound or not.
+    catalog.highwater = roots
+        .iter()
+        .copied()
+        .chain(trash.keys().copied())
+        .chain(anchors.keys().copied())
+        .max();
+    let bound = roots.into_iter().filter(|id| catalog.binds_root(*id)).collect::<Vec<_>>();
+    let mut slabs = slab_manifest::rebuild_slab_manifest_of(root, bound, tally)?.snapshot();
+    slabs.retain(|id, _| catalog.current.contains_key(id));
+    catalog.validate().map_err(invalid)?;
+    Ok((slabs, catalog))
 }
 
 fn cleanup_objects(
@@ -972,7 +1068,7 @@ pub(super) fn open(
     let enabled = marker_enabled(root, tally)?;
     let raw = match read_block_store_file(&slab_manifest_path(root), tally) {
         Ok(bytes) => Some(bytes.into_bytes_charged_to_the_process_only()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !enabled => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
     let decoded = raw
@@ -1001,6 +1097,13 @@ pub(super) fn open(
         Ok(None) | Err(_) if !enabled => {
             let slabs = slab_manifest::rebuild_slab_manifest_at(root, tally)?.snapshot();
             let catalog = migrate(root, &slabs, None, false)?;
+            (slabs, catalog, true)
+        }
+        // The manifest of an identity-enabled store is gone or unreadable. Losing that one file
+        // must not lose the store: every incarnation it bound is still provable from its anchor.
+        // A manifest that decodes but carries no identity catalog is still refused below.
+        Ok(None) | Err(_) => {
+            let (slabs, catalog) = rebuild_from_anchors(root, tally)?;
             (slabs, catalog, true)
         }
         _ => {
