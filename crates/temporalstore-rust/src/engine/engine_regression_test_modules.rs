@@ -692,3 +692,5 @@ mod the_distinct_bound_is_the_keys_not_one_buckets;
 mod the_object_table_is_an_ordered_tree;
 #[path = "tests/the_maintenance_mirror_is_read_without_a_lock.rs"]
 mod the_maintenance_mirror_is_read_without_a_lock;
+#[path = "tests/a_dump_chain_resolves_exactly_its_links.rs"]
+mod a_dump_chain_resolves_exactly_its_links;
