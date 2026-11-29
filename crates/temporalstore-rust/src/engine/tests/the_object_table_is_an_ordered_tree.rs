@@ -1,27 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! The per-kind object table is an ordered tree, so no insert pays for the size of the table.
-//!
-//! # WHY THIS EXISTS
-//!
-//! The table of one kind's objects (`bucket_index.objects[kind]`, one row per key) was a hash table.
-//! A hash table doubles when it fills and a doubling rehashes every row at once, and the insert that
-//! triggers it runs under the engine's write guard, so every writer waits for it. Measured on a
-//! shard filled with 1M string keys: guard holds of 402 ms and 454 ms at exactly the lengths where
-//! the table crosses 458,752 and 917,504 rows (7/8 of 2^19 and 2^20, the growth thresholds), none of
-//! them explained by a log write, a lock wait or a sync; and the same table type, alone, costs
-//! 182-824 ms and 343-2,152 ms for the inserts at those counts. The cost doubles with the table, so
-//! it is invisible at 100k keys and large at millions. An ordered tree grows one node per insert:
-//! 2-9 ms for the worst insert of the same 1.1M, whatever the size.
-//!
-//! So the table's type is a statement about latency, and nothing else in the suite would notice it
-//! changing back: every row would still be found. This guard says so out loud.
+//! Non-String canonical tables use ordered trees to avoid whole-table rehashes under the owner
+//! guard. These representation controls are not runtime latency measurements. String owner filing
+//! retains its independent representation and codec.
 //!
 //! # WHAT IT PINS
 //!
-//!   1. no hashed spelling of the table type is left in the source (and the matcher is shown able to
-//!      fail, so a green result is not an empty search);
+//!   1. the canonical table alias stays ordered; incoming staging maps are independent;
 //!   2. an image's bytes do not depend on the order the rows were inserted in. They used to, because
 //!      a hash table iterates in an order the process picked, so two encodes of one content could
 //!      differ; an ordered table encodes in key order;
@@ -33,7 +19,7 @@
 //!      slices that release the guard between them.
 
 use crate::block_store::ElementEntry;
-use crate::engine::object_record::ObjectSlot;
+use crate::engine::object_record::{ObjectRecord, ObjectSlot};
 use crate::engine::state::{ModelKey, ShardState};
 use std::collections::HashMap;
 use std::ops::Bound;
@@ -49,8 +35,8 @@ fn hashed_object_table_spellings(source: &str) -> Vec<(usize, String)> {
         .enumerate()
         .filter(|(_, line)| !line.trim_start().starts_with("//"))
         .filter(|(_, line)| {
-            line.contains("HashMap<ModelKey, super::object_record::ObjectSlot>")
-                || line.contains("HashMap<ModelKey, ObjectSlot>")
+            (line.contains("type ObjectTable =") || line.trim_start().starts_with("Flat("))
+                && line.contains("HashMap")
         })
         .map(|(index, line)| (index + 1, line.trim().to_string()))
         .collect()
@@ -64,12 +50,14 @@ fn key_of(i: usize) -> String {
     format!("k{i:06}")
 }
 
-/// A shard holding string rows `order` names, inserted in that order.
+/// Control-state canonical rows exercise the flat table, not String owner filing.
 fn shard_with(order: impl Iterator<Item = usize>) -> ShardState {
     let mut shard = ShardState::default();
     shard.index_format_version = crate::engine::SHARD_INDEX_FORMAT_VERSION;
     for i in order {
-        shard.set_string_address(Arc::from(key_of(i).as_str()), &address(i));
+        let mut record = ObjectRecord::default();
+        record.set_address(&address(i));
+        shard.insert_control_state_block(Arc::from(key_of(i).as_str()), ObjectSlot::from_record(record));
     }
     shard
 }
@@ -80,9 +68,7 @@ fn no_object_table_is_a_hash_map() {
     let found = hashed_object_table_spellings(SOURCE);
     assert!(
         found.is_empty(),
-        "the per-kind object table must stay an ordered tree: a hash table doubles under the engine \
-         write guard and stalls every writer for as long as the rehash takes (0.4 s at 0.5M-1M rows, \
-         growing with the table). Hashed spellings found: {found:?}"
+        "canonical tables must remain ordered under their owner guard: {found:?}"
     );
     assert!(
         SOURCE.lines().any(|line| line
@@ -98,9 +84,9 @@ fn no_object_table_is_a_hash_map() {
 /// rust-internal: exercises the guard's matcher, no product behaviour
 #[test]
 fn the_guard_against_a_hashed_table_can_fail() {
-    let planted = "    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {\n";
+    let planted = "pub(super) type ObjectTable = HashMap<ModelKey, super::object_record::ObjectSlot>;\n";
     assert_eq!(1, hashed_object_table_spellings(planted).len());
-    let short = "    table: HashMap<ModelKey, ObjectSlot>,\n";
+    let short = "    Flat(HashMap<ModelKey, ObjectSlot>),\n";
     assert_eq!(1, hashed_object_table_spellings(short).len());
     let comment = "    // was HashMap<ModelKey, ObjectSlot> before\n";
     assert!(hashed_object_table_spellings(comment).is_empty());
@@ -114,8 +100,8 @@ fn an_images_bytes_do_not_depend_on_the_order_the_rows_were_inserted_in() {
     const N: usize = 2_000;
     let ascending = shard_with(0..N);
     let descending = shard_with((0..N).rev());
-    assert_eq!(N, ascending.strings().len());
-    assert_eq!(ascending.strings(), descending.strings(), "denominator: same rows");
+    assert_eq!(N, ascending.control_state_blocks().len());
+    assert_eq!(ascending.control_state_blocks(), descending.control_state_blocks(), "denominator: same rows");
     let a = crate::engine::encode_index_bytes(&ascending);
     let b = crate::engine::encode_index_bytes(&descending);
     assert_eq!(
@@ -135,9 +121,9 @@ fn an_image_round_trips_row_for_row_in_key_order() {
     let shard = shard_with((0..N).map(|i| (i * 7919) % N));
     let bytes = crate::engine::encode_index_bytes(&shard);
     let decoded = crate::engine::decode_index_bytes(&bytes).expect("the image decodes");
-    assert_eq!(N, decoded.strings().len());
-    assert_eq!(shard.strings(), decoded.strings(), "every row must come back unchanged");
-    let keys: Vec<String> = decoded.strings().keys().map(|key| key.to_string()).collect();
+    assert_eq!(N, decoded.control_state_blocks().len());
+    assert_eq!(shard.control_state_blocks(), decoded.control_state_blocks(), "every row must come back unchanged");
+    let keys: Vec<String> = decoded.control_state_blocks().keys().map(|key| key.to_string()).collect();
     let mut sorted = keys.clone();
     sorted.sort();
     assert_eq!(sorted, keys, "the table iterates in key order");
@@ -156,7 +142,7 @@ fn an_image_round_trips_row_for_row_in_key_order() {
 fn the_tables_serialized_form_is_a_map_that_a_hash_table_reads_and_writes() {
     const N: usize = 300;
     let shard = shard_with(0..N);
-    let tree = shard.strings().clone();
+    let tree = shard.control_state_blocks().clone();
     let hashed: HashMap<ModelKey, ObjectSlot> = tree
         .iter()
         .map(|(key, slot)| (Arc::clone(key), slot.clone()))
@@ -203,7 +189,7 @@ fn a_walk_resumes_from_the_key_it_stopped_at() {
             None => Bound::Unbounded,
         };
         let slice: Vec<String> = shard
-            .strings()
+            .control_state_blocks()
             .range::<str, _>((lower, Bound::Unbounded))
             .take(100)
             .map(|(key, _)| key.to_string())
@@ -215,11 +201,13 @@ fn a_walk_resumes_from_the_key_it_stopped_at() {
         seen.extend(slice);
         // a write between slices, BEHIND the cursor: it must not be revisited
         if seen.len() == 300 {
-            shard.set_string_address(Arc::from("k000001"), &address(1));
+            let mut record = ObjectRecord::default();
+            record.set_address(&address(1));
+            shard.insert_control_state_block(Arc::from("k000001"), ObjectSlot::from_record(record));
         }
     }
     let mut expected: Vec<String> = (0..N).map(|i| key_of(i * 2)).collect();
     expected.sort();
     assert_eq!(expected, seen, "every original row exactly once, in order");
-    assert_eq!(N + 1, shard.strings().len(), "the row written between slices is in the table");
+    assert_eq!(N + 1, shard.control_state_blocks().len(), "the row written between slices is in the table");
 }

@@ -18,6 +18,31 @@ pub(super) fn note_checkpoint_decode() {
 #[path = "dump_checkpoint_capture_tests.rs"]
 mod capture_tests;
 
+#[cfg(test)]
+#[path = "dump_prune_failure_tests.rs"]
+mod prune_failure_tests;
+
+#[cfg(test)]
+#[path = "dump_completion_identity_tests.rs"]
+mod completion_identity_tests;
+
+#[cfg(test)]
+#[path = "qualified_empty_owner_tests.rs"]
+mod qualified_empty_owner_tests;
+
+#[cfg(test)]
+#[path = "qualified_reload_source_tests.rs"]
+mod qualified_reload_source_tests;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_DUMP_DIRTY_COMPLETION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_DUMP_CHECKPOINT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static FAIL_EMPTY_OWNER_AFTER_METADATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Fault seam: stop `apply_bucket_dump_manifest_prune_with_retention_refs` dead between its two
 /// phases, as a crash there would.
 ///
@@ -135,27 +160,28 @@ impl TemporalEngine {
         mut retirements: Vec<block_in_wal::RegistrationRetirement>,
     ) {
         if !retirements.is_empty() {
-            let mut shards = self.shards.write().expect("engine lock poisoned");
-            if let Some(shard) = shards.get_mut(&shard_id) {
-                // A changed shard may need a newer frame, or belong to a different load.
-                // Leave its bookkeeping alone; a later dump can retry the retirement.
-                if self.checkpoint_publications.is_current_after_publish(publication)
-                    && self.wal_store.stats_without_rescan(shard_id).last_sequence
-                        == anchor
-                {
-                    retirements.retain(|retirement| {
-                        shard.wal_resident_blocks.get(&retirement.folded_key)
-                            .is_some_and(|placement| placement.log_id == retirement.log_id
-                                && placement.sequence == retirement.sequence)
-                    });
-                    for retirement in &retirements {
-                        shard.wal_resident_blocks.remove(&retirement.folded_key);
+            self.shards.with_state_mut(shard_id, |state| {
+                if let Some(shard) = state {
+                    // A changed shard may need a newer frame, or belong to a different load.
+                    // Leave its bookkeeping alone; a later dump can retry the retirement.
+                    if self.checkpoint_publications.is_current_after_publish(publication)
+                        && self.wal_store.stats_without_rescan(shard_id).last_sequence
+                            == anchor
+                    {
+                        retirements.retain(|retirement| {
+                            shard.wal_resident_blocks.get(&retirement.folded_key)
+                                .is_some_and(|placement| placement.log_id == retirement.log_id
+                                    && placement.sequence == retirement.sequence)
+                        });
+                        for retirement in &retirements {
+                            shard.wal_resident_blocks.remove(&retirement.folded_key);
+                        }
+                        block_in_wal::retire_unchanged_registrations(
+                            &self.block_store, shard_id, &retirements,
+                        );
                     }
-                    block_in_wal::retire_unchanged_registrations(
-                        &self.block_store, shard_id, &retirements,
-                    );
                 }
-            }
+            });
         }
     }
 
@@ -164,47 +190,83 @@ impl TemporalEngine {
         shard_id: ShardId,
         selected_buckets: impl IntoIterator<Item = u32>,
     ) -> Result<BucketDumpManifest, Status> {
+        self.create_bucket_dump_manifest_with_completion(shard_id, selected_buckets, None)
+    }
+
+    pub(super) fn create_bucket_dump_manifest_and_clear(
+        &self,
+        shard_id: ShardId,
+        selected_buckets: impl IntoIterator<Item = u32>,
+        mark_items_dumped: bool,
+    ) -> Result<BucketDumpManifest, Status> {
+        self.create_bucket_dump_manifest_with_completion(
+            shard_id, selected_buckets, Some(mark_items_dumped),
+        )
+    }
+
+    fn create_bucket_dump_manifest_with_completion(
+        &self,
+        shard_id: ShardId,
+        selected_buckets: impl IntoIterator<Item = u32>,
+        completion: Option<bool>,
+    ) -> Result<BucketDumpManifest, Status> {
         let selected_buckets = selected_buckets.into_iter().collect::<BTreeSet<_>>();
-        if !self
-            .shards
-            .read()
-            .expect("engine lock poisoned")
-            .contains_key(&shard_id)
-        {
-            return Err(Status::error("shard_not_loaded", "shard is not loaded"));
-        }
-        // Bulk ingest dumps an exported image whose summaries are volatile, so only that path asks
-        // the live shard for them. Every other dump summarises the CAPTURED state off the one
-        // listing taken of it below, instead of listing the live shard first and the capture again.
-        let live_summaries = bulk_ingest_mode().then(|| self.bucket_storage_summaries(shard_id));
+        let owner = self.shards.handle(shard_id)
+            .ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))?;
+        #[cfg(test)]
+        BEFORE_DUMP_CHECKPOINT_CAPTURE.with(|cell| {
+            let hook = cell.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
+        // Summaries and physical coverage must describe the same captured image, including
+        // when bulk export reads an older base instead of the live owner.
+        let bulk_capture = bulk_ingest_mode();
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: capture checkpoint (clone under read guard)");
         let index_log_sequence = self.index_log_store.stats(shard_id).last_sequence;
-        let (mut dump_index_state, mut captured_bytes, publication) = if bulk_ingest_mode() {
-            let publication = {
-                let shards = self.shards.read().expect("engine lock poisoned");
-                if !shards.contains_key(&shard_id) {
-                    return Err(Status::error("shard_not_loaded", "shard is not loaded"));
-                }
-                self.checkpoint_publications.capture(shard_id)
-            };
+        let (mut dump_index_state, mut captured_bytes, publication) = if bulk_capture {
+            let publication = self.shards.with_state(shard_id, |state| {
+                state.map(|_| self.checkpoint_publications.capture(shard_id))
+            }).ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))?;
             let bytes = self.export_index_bytes(shard_id)
                 .map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
             let snapshot = crate::engine::decode_index_bytes(&bytes)
                 .map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
             (snapshot, Some(bytes), publication)
         } else {
-            let (snapshot, publication) = self.capture_shard_checkpoint(shard_id)
+            let (snapshot, publication) = self.capture_bucket_dump_checkpoint(shard_id)
                 .ok_or_else(|| Status::error("checkpoint_unavailable",
                     "shard is unloaded or its WAL application is incomplete"))?;
             (snapshot, None, publication)
         };
+        let image_wal_anchor = dump_index_state.applied_wal_sequence;
+        if bulk_capture && completion.is_some() {
+            let covered = owner.with_read(|state| {
+                let Some(shard) = state else { return false; };
+                let Some(anchor) = image_wal_anchor else { return false; };
+                shard.checkpoint_wal_sequence() == Some(anchor)
+                    && self.wal_store.stats_without_rescan(shard_id).last_sequence == anchor
+            });
+            if !covered {
+                return Err(Status::error("bulk_dump_uncovered_image",
+                    "bulk dump image does not cover the current owner and WAL tail"));
+            }
+        }
+        let empty_owners = if completion.is_some() && !bulk_capture {
+            qualified_empty_owners::normalize_selected(&mut dump_index_state, &selected_buckets)
+        } else {
+            qualified_empty_owners::Prepared::default()
+        };
+        if !empty_owners.ids.is_empty() {
+            captured_bytes = None;
+        }
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: summaries walk of the captured copy");
         let mut retained_objects = std::collections::HashSet::new();
         let mut block_slab_ids = BTreeSet::new();
         let mut described_wal_blocks = 0usize;
         let mut lifecycle = ObjectLifecycleAccumulator::default();
+        let mut legacy_deleted = ObjectLifecycleAccumulator::default();
         let mut coverage_digests = crate::engine::storage_reporting::BucketDigestBuilder::default();
         // Consume block facts once without retaining a temporary row per field in the shard.
         let mut observe_entry = |entry: &LiveBlockEntry| {
@@ -218,55 +280,54 @@ impl TemporalEngine {
             }
             let bucket = entry.filed_bucket().unwrap_or_else(|| self.routing_bucket_for_key(shard_id, &entry.object_key));
             if selected_buckets.is_empty() || selected_buckets.contains(&bucket) {
-                lifecycle.observe(shard_id, entry);
+                if entry.deleted {
+                    legacy_deleted.observe(shard_id, entry);
+                } else {
+                    lifecycle.observe(shard_id, entry);
+                }
                 coverage_digests.observe(shard_id, entry);
             }
         };
-        let summaries = match live_summaries {
-            Some(live) => {
-                visit_live_block_entries(&dump_index_state, |entry| observe_entry(&entry));
-                live
-            }
-            None => {
-                let (start, end) = self
-                    .infos
-                    .read()
-                    .expect("info lock poisoned")
-                    .get(&shard_id)
-                    .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
-                    .unwrap_or((0, u32::MAX));
-                bucket_storage_summaries_from_visit(&dump_index_state, start, end, |consume| {
-                    visit_live_block_entries(&dump_index_state, |entry| {
-                        consume(&entry);
-                        observe_entry(&entry);
-                    });
-                })
-            }
-        };
+        let (start, end) = self
+            .infos
+            .read()
+            .expect("info lock poisoned")
+            .get(&shard_id)
+            .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
+            .unwrap_or((0, u32::MAX));
+        let summaries = super::storage_reporting::selected_bucket_storage_summaries_from_visit(
+            &dump_index_state, start, end, &selected_buckets, |consume| {
+            visit_live_block_entries(&dump_index_state, |entry| {
+                consume(&entry);
+                observe_entry(&entry);
+            });
+        });
         let mut bucket_summaries = summaries
             .into_iter()
             .filter(|summary| {
                 selected_buckets.is_empty() || selected_buckets.contains(&summary.routing_bucket)
             })
             .collect::<Vec<_>>();
+        empty_owners.append_empty_coverage(&mut bucket_summaries);
         bucket_summaries.sort_by_key(|summary| summary.routing_bucket);
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: WAL-resident retirements");
         let retirements = self.prepare_checkpoint_wal_retirements(
             shard_id, &mut dump_index_state, retained_objects, described_wal_blocks,
         );
-        let captured_wal_floor = super::storage_lifecycle_methods::wal_floor_of_index_image(&dump_index_state);
         if !retirements.is_empty() {
             captured_bytes = None;
         }
-        // Keep the owned capture until its final form is ready. Encoding and then
-        // decoding it here used to duplicate every model map and repack its trees.
-        #[cfg(test)]
-        super::writer_stall_probe::set_phase("dump: serialize_index");
-        let index_bytes = captured_bytes.unwrap_or_else(|| serialize_index(&dump_index_state));
-        #[cfg(test)]
-        super::writer_stall_probe::set_phase("dump: sha256 of the image");
-        let index_sha256 = sha256_hex_bytes(&index_bytes);
+        // Dirty-object bookkeeping is process-local and was absent from the decoded
+        // checkpoint previously used for this durable report.
+        dump_index_state.dirty_objects.clear();
+        let completed_released_rows =
+            captured_bytes.is_none() && !dump_index_state.bucket_index.released_buckets.is_empty();
+        if completed_released_rows {
+            super::storage_bucket_internals::restore_released_buckets_in_checkpoint(
+                &mut dump_index_state, shard_id,
+            );
+        }
         // Capture first, then sync, then publish. A writer can advance the served index
         // while the barrier runs; capturing afterwards could publish data it did not cover.
         #[cfg(test)]
@@ -290,7 +351,7 @@ impl TemporalEngine {
         // replay cursor always equals the state the index captured. Derive the watermark from the
         // embedded index's own anchor so reload replays exactly the WAL suffix it lacks.
         // An unanchored frozen image claims no records, never the live tail after capture.
-        let wal_sequence = dump_index_state.applied_wal_sequence.unwrap_or(0);
+        let wal_sequence = image_wal_anchor.unwrap_or(0);
         let parent = latest_bucket_dump_manifest_at(&self.index_dir, shard_id);
         // Distinct captures must not replace one another within the clock's resolution.
         let created_unix_ms = publication.allocate_dump_time_ms(
@@ -321,17 +382,59 @@ impl TemporalEngine {
         // this against -- under bulk ingest the exported index and the volatile summaries are not
         // the same state. The index walk above is shared with the object-lifecycle report.
         // Retirement additionally checks the model maps when unused registrations need proof.
+        if completed_released_rows {
+            block_slab_ids.clear();
+            visit_live_block_entries(&dump_index_state, |entry| {
+                block_slab_ids.insert(entry.address.block_slab_id());
+            });
+        }
         let block_slab_ids = block_slab_ids.into_iter().collect::<Vec<_>>();
-        // Dirty-object bookkeeping is process-local and was absent from the decoded
-        // checkpoint previously used for this durable report.
-        dump_index_state.dirty_objects.clear();
+
+        let mut wal_proof = if block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident) {
+            // A reused bulk image was decoded before capture. A new image
+            // was encoded from this completed owned state.
+            let entries = collect_live_block_entries(&dump_index_state);
+            let proof = self.read_local_dump_wal_dependencies(
+                shard_id,
+                wal_sequence,
+                &dump_index_state,
+                &entries,
+                super::dump_wal_dependencies::DumpWalSource::RecoveryCapture,
+            )?.ok_or_else(|| Status::error("slot_dump_invalid_wal_binding",
+                "captured resident dump has no verified WAL dependencies"))?;
+            Some(proof)
+        } else {
+            None
+        };
+        if let Some(proof) = &wal_proof {
+            if proof.prune_capture_placements(&mut dump_index_state) {
+                captured_bytes = None;
+            }
+        }
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: serialize_index");
+        let index_bytes = captured_bytes.unwrap_or_else(|| serialize_index(&dump_index_state));
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: sha256 of the image");
+        let index_sha256 = sha256_hex_bytes(&index_bytes);
+        let captured_wal_floor =
+            super::storage_lifecycle_methods::wal_floor_of_index_image(&dump_index_state);
+        let captured_wal_floor = wal_proof.as_ref()
+            .and_then(|proof| proof.floor()).into_iter().chain(captured_wal_floor).min();
+        // The v4 report describes live objects. Keep the legacy v3 report
+        // shape for physical images and existing readers.
+        if wal_proof.is_none() {
+            lifecycle.merge(legacy_deleted);
+        }
         let object_lifecycle = lifecycle.finish(
             &dump_index_state,
             &selected_buckets,
             |key| self.routing_bucket_for_key(shard_id, key),
         );
+
         let mut manifest = BucketDumpManifest {
-            version: 3,
+            version: if wal_proof.is_some() { 4 } else { 3 },
+            wal_frames: wal_proof.as_ref().map(|proof| proof.commitments.clone()).unwrap_or_default(),
             shard_id,
             manifest_id,
             manifest_kind: "slot_dump".to_string(),
@@ -372,10 +475,35 @@ impl TemporalEngine {
         manifest.checksum = manifest_checksum;
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: persist manifest + mark_dumped");
-        let published = self.checkpoint_publications.publish(&publication, || {
+        // A successful physical manifest can carry forward validated scan progress.
+        // Its own periodic planner must still authorize a cut before adoption.
+        let can_cover_prefix = completion.is_some() && !bulk_capture && wal_single_barrier()
+            && captured_wal_floor.is_none()
+            && manifest.block_slab_ids.iter().all(|slab| !crate::wal_record::is_wal_resident(*slab));
+        let published = self.checkpoint_publications.publish_with_catalog_prefix(&publication, || {
+            if let Some(proof) = &mut wal_proof {
+                proof.arm_adoption();
+            }
             let metadata = self.persist_bucket_dump_manifest_metadata(&manifest, true)?;
+            #[cfg(test)]
+            if !empty_owners.ids.is_empty()
+                && FAIL_EMPTY_OWNER_AFTER_METADATA.with(|fail| fail.replace(false))
+            {
+                return Err(std::io::Error::other("injected empty-owner publication failure after metadata"));
+            }
             self.wal_store.mark_dumped(shard_id);
-            Ok(metadata)
+            let prefix = if can_cover_prefix {
+                metadata.as_ref().and_then(|metadata| {
+                    crate::index_log::CatalogIndexGc::published_manifest(
+                        &self.index_log_store, shard_id,
+                        bucket_dump_manifest_path(&self.index_dir, shard_id, &manifest.manifest_id),
+                        metadata, manifest.wal_sequence, manifest.index_log_sequence,
+                    )
+                })
+            } else {
+                None
+            };
+            Ok((metadata, prefix))
         }).map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
         let Some(metadata) = published else {
             return Err(Status::error("checkpoint_superseded", "a newer checkpoint was published during capture"));
@@ -403,6 +531,87 @@ impl TemporalEngine {
         // anchor on reload, so fold(base + retained deltas) stays complete.
         #[cfg(test)]
         super::writer_stall_probe::set_phase("after the dump (rest of the round)");
+        if let Some(mark_items_dumped) = completion {
+            #[cfg(test)]
+            BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
+                let hook = cell.borrow_mut().take();
+                if let Some(hook) = hook { hook(); }
+            });
+            let retired_owners = owner.with_write(|state| {
+                let Some(shard) = state else { return Vec::new(); };
+                if !publication.is_completed_for_captured_owner() {
+                    return Vec::new();
+                }
+                // The exported bulk image can trail the owner's current pending work.
+                // Its generation match cannot authorize clearing work outside that image.
+                let bulk_tail = if bulk_capture {
+                    let Some(anchor) = image_wal_anchor else { return Vec::new(); };
+                    if shard.checkpoint_wal_sequence() != Some(anchor) {
+                        return Vec::new();
+                    }
+                    let tail = self.wal_store.stats_without_rescan(shard_id).last_sequence;
+                    if tail != anchor { return Vec::new(); }
+                    Some(tail)
+                } else { None };
+                let retired = empty_owners.retire_matching(shard);
+                // A refused empty-owner proposal retains all its claims and deletion IDs.
+                self.clear_dumped_bucket_dirty_state_for_owner_except(shard, &manifest, &empty_owners.ids);
+                if mark_items_dumped
+                    && bulk_tail.unwrap_or_else(|| {
+                        self.wal_store.stats_without_rescan(shard_id).last_sequence
+                    }) == wal_sequence
+                {
+                    shard.mark_items_dumped();
+                }
+                retired
+            });
+            drop(retired_owners);
+        }
+        Ok(manifest)
+    }
+
+    /// Derive a transfer image from a committed local dump. The sender must keep
+    /// the source dump and its storage dependencies available during the transfer.
+    /// Live WAL-backed blocks still require their original frames. Only deleted
+    /// element rows can be transferred without their WAL payloads.
+    pub fn portable_bucket_dump_manifest(
+        &self,
+        mut manifest: BucketDumpManifest,
+    ) -> Result<BucketDumpManifest, Status> {
+        if manifest.manifest_kind != "slot_dump" {
+            return Err(Status::error(
+                "slot_dump_invalid",
+                "portable export requires a full slot dump",
+            ));
+        }
+        self.validate_bucket_dump_manifest(&manifest)?;
+        if manifest.wal_frames.is_empty() {
+            return Ok(manifest);
+        }
+
+        let image = installable_image(&manifest)
+            .map_err(|err| Status::error("slot_dump_delta_unreadable", err.to_string()))?;
+        let mut snapshot = decode_index_bytes(image)
+            .map_err(|err| Status::error("slot_dump_invalid_index", err.to_string()))?;
+        rebuild_unserialized_model_maps_from_bucket_index(&mut snapshot);
+        let entries = collect_live_block_entries(&snapshot);
+        let proof = self.read_local_dump_wal_dependencies(
+            manifest.shard_id,
+            manifest.wal_sequence,
+            &snapshot,
+            &entries,
+            super::dump_wal_dependencies::DumpWalSource::PortableCapture,
+        )?.ok_or_else(|| Status::error(
+            "slot_dump_invalid_wal_binding",
+            "portable export has no verified WAL dependencies",
+        ))?;
+        if proof.prune_capture_placements(&mut snapshot) {
+            manifest.manifest_id.push_str("-portable");
+            bucket_dump_codec::replace_bucket_dump_index(&mut manifest, serialize_index(&snapshot));
+            manifest.wal_frames = proof.commitments.clone();
+            manifest.dump_generation_id = bucket_dump_generation_id(&manifest);
+            manifest.checksum = bucket_dump_manifest_checksum_in_place(&mut manifest)?;
+        }
         Ok(manifest)
     }
 
@@ -504,7 +713,7 @@ impl TemporalEngine {
             ));
         }
         debug_assert!(source_manifest_count >= 1);
-        self.persist_bucket_dump_manifest(&manifest)
+        self.store_bucket_dump_manifest(&manifest)
             .map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
         Ok(manifest)
     }
@@ -533,7 +742,22 @@ impl TemporalEngine {
         &self,
         manifest: &BucketDumpManifest,
     ) -> Result<(), std::io::Error> {
-        self.persist_bucket_dump_manifest(manifest)
+        let mut wal_proof = None;
+        if manifest.version >= 4 || !manifest.wal_frames.is_empty() {
+            let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData,
+                "cannot verify local WAL dependencies for stored manifest");
+            self.validate_bucket_dump_manifest(manifest).map_err(|_| invalid())?;
+            let state = decode_index_bytes(installable_image(manifest).map_err(|_| invalid())?)
+                .map_err(|_| invalid())?;
+            let mut proof = self.verify_committed_dump_wal(
+                manifest, &state, &collect_live_block_entries(&state),
+            ).map_err(|_| invalid())?.ok_or_else(invalid)?;
+            proof.arm_adoption();
+            wal_proof = Some(proof);
+        }
+        let result = self.persist_bucket_dump_manifest(manifest);
+        drop(wal_proof);
+        result
     }
 
     pub fn interrupted_bucket_dump_installs(&self, shard_id: ShardId) -> Vec<BucketDumpInstallMarker> {
@@ -591,6 +815,8 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
     ) -> Vec<BucketDumpInstallRollForwardReport> {
+        let slot = self.pass_slot(shard_id);
+        let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
         self.interrupted_bucket_dump_installs(shard_id)
             .into_iter()
             .map(|marker| {
@@ -605,7 +831,7 @@ impl TemporalEngine {
                     .flatten()
                     .map(|manifest| {
                         if manifest.manifest_kind == "merged_slot_dump" {
-                            let merged_report = self.install_merged_bucket_dump_manifest(&manifest);
+                            let merged_report = self.install_merged_bucket_dump_manifest_reserved(&manifest);
                             if merged_report.installed {
                                 Ok(())
                             } else {
@@ -615,7 +841,7 @@ impl TemporalEngine {
                                 ))
                             }
                         } else {
-                            self.install_bucket_dump_manifest(&manifest)
+                            self.install_bucket_dump_manifest_reserved(&manifest)
                         }
                     }) {
                         Some(Ok(())) => {
@@ -691,11 +917,27 @@ impl TemporalEngine {
         follower_cursors: impl IntoIterator<Item = BucketDumpFollowerReplayCursor>,
         raft_snapshot_refs: impl IntoIterator<Item = BucketDumpRaftSnapshotRef>,
     ) -> BucketDumpManifestPruneReport {
-        let plan = self.bucket_dump_manifest_prune_plan_with_retention_refs(
+        // Serialize manifest namespace changes with Index prefix adoption and install.
+        let slot = self.pass_slot(shard_id);
+        let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
+        let mut plan = match bucket_dump_manifest_prune_plan_at(
+            &self.index_dir,
             shard_id,
-            follower_cursors,
-            raft_snapshot_refs,
-        );
+            &follower_cursors.into_iter().collect::<Vec<_>>(),
+            &raft_snapshot_refs.into_iter().collect::<Vec<_>>(),
+        ) {
+            Ok(plan) => plan,
+            Err(err) => return BucketDumpManifestPruneReport {
+                shard_id,
+                plan: BucketDumpManifestPrunePlan {
+                    shard_id,
+                    reasons: vec![format!("slot_dump_prune_plan_failed:{err}")],
+                    ..BucketDumpManifestPrunePlan::default()
+                },
+                error: Some(Status::error("slot_dump_prune_plan_failed", err.to_string())),
+                ..BucketDumpManifestPruneReport::default()
+            },
+        };
         // DETACH FIRST, THEN UNLINK. Pruning an ancestor leaves whatever survives pointing at a
         // manifest that is no longer there, which `bucket_dump_manifest_chain_issues` reports as
         // `missing_parent_manifest` -- indistinguishable from real corruption, and a
@@ -725,7 +967,10 @@ impl TemporalEngine {
             .cloned()
             .collect::<BTreeSet<_>>();
         if !pruned_manifest_ids.is_empty() {
-            if let Ok(surviving) = list_bucket_dump_manifests_at(&self.index_dir, shard_id) {
+            let detached = (|| -> Result<(), std::io::Error> {
+                #[cfg(test)]
+                prune_failure_tests::before_scan();
+                let surviving = list_bucket_dump_manifests_at(&self.index_dir, shard_id)?;
                 for mut manifest in surviving {
                     let parent_pruned = manifest
                         .parent_manifest_id
@@ -737,12 +982,27 @@ impl TemporalEngine {
                     manifest.parent_manifest_id = None;
                     // Detached from its pruned parent, so the checksum is re-derived.
                     manifest.dump_generation_id = bucket_dump_generation_id(&manifest);
-                    let detached_checksum = bucket_dump_manifest_checksum_in_place(&mut manifest);
-                    if let Ok(checksum) = detached_checksum {
-                        manifest.checksum = checksum;
-                        let _ = self.persist_bucket_dump_manifest(&manifest);
-                    }
+                    manifest.checksum = bucket_dump_manifest_checksum_in_place(&mut manifest)
+                        .map_err(|status| std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("manifest checksum failed: {status:?}"),
+                        ))?;
+                    #[cfg(test)]
+                    prune_failure_tests::before_write(&manifest);
+                    self.store_bucket_dump_manifest(&manifest)?;
                 }
+                Ok(())
+            })();
+            if let Err(err) = detached {
+                // A partial detach is safe to retry; deleting any parents is not.
+                plan.reasons.push(format!("slot_dump_prune_detach_failed:{err}"));
+                return BucketDumpManifestPruneReport {
+                    shard_id,
+                    plan,
+                    removed_manifest_ids: Vec::new(),
+                    removed_marker_files: 0,
+                    error: Some(Status::error("slot_dump_prune_detach_failed", err.to_string())),
+                };
             }
         }
         // The crash window itself. See `stop_bucket_dump_prune_after_first_phase_for_test`.
@@ -754,6 +1014,7 @@ impl TemporalEngine {
                     plan,
                     removed_manifest_ids: Vec::new(),
                     removed_marker_files: 0,
+                    error: None,
                 };
             }
         }
@@ -784,6 +1045,7 @@ impl TemporalEngine {
             plan,
             removed_manifest_ids,
             removed_marker_files,
+            error: None,
         }
     }
 
@@ -869,24 +1131,6 @@ impl TemporalEngine {
                 "slot dump manifest index checksum mismatch",
             ));
         }
-        let existing_slabs = self
-            .block_store
-            .slab_ids()
-            .map_err(|err| Status::error("slot_dump_invalid", err.to_string()))?
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-        let missing = manifest
-            .block_slab_ids
-            .iter()
-            .copied()
-            .filter(|id| !existing_slabs.contains(id))
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            return Err(Status::error(
-                "slot_dump_missing_block_segments",
-                format!("slot dump references missing block segments: {missing:?}"),
-            ));
-        }
         let mut restored = crate::engine::decode_index_bytes(image)
             .map_err(|err| Status::error("slot_dump_invalid_index", err.to_string()))?;
         // THE STAMP, ON THIS DOOR TOO, AND IT IS THE DECODE'S. Every install calls this function
@@ -940,6 +1184,26 @@ impl TemporalEngine {
             ));
         }
         let all_live_block_entries = collect_live_block_entries(&restored);
+        let wal_proof = self.verify_committed_dump_wal(manifest, &restored, &all_live_block_entries)?;
+        let existing_slabs = self
+            .block_store
+            .slab_ids()
+            .map_err(|err| Status::error("slot_dump_invalid", err.to_string()))?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let missing = manifest
+            .block_slab_ids
+            .iter()
+            .copied()
+            .filter(|id| !existing_slabs.contains(id) && !(wal_proof.is_some() && crate::wal_record::is_wal_resident(*id)))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(Status::error(
+                "slot_dump_missing_block_segments",
+                format!("slot dump references missing block segments: {missing:?}"),
+            ));
+        }
+
         // The slabs the WHOLE embedded index needs, which is what `block_slab_ids` now carries and
         // what the collector holds back. Taken off the same walk the per-bucket entries below come
         // from, so this costs no extra pass over the index.
@@ -1010,12 +1274,14 @@ impl TemporalEngine {
             ));
         }
         if manifest.version >= 3 {
-            let expected_object_lifecycle = storage_object_lifecycle_report_for_buckets(
-                manifest.shard_id,
-                &restored,
-                &manifest_buckets,
-                |key| self.routing_bucket_for_key(manifest.shard_id, key),
-            );
+            let expected_object_lifecycle = {
+                let mut lifecycle = ObjectLifecycleAccumulator::default();
+                for entry in live_block_entries.iter().filter(|entry| !entry.deleted) {
+                    lifecycle.observe(manifest.shard_id, entry);
+                }
+                lifecycle.finish(&restored, &manifest_buckets,
+                    |key| self.routing_bucket_for_key(manifest.shard_id, key))
+            };
             // Also derive the lifecycle from the serialized model maps. For a
             // consistent index the two agree; a manifest whose model maps disagree
             // with its bucket index (e.g. a tampered object_id that the bucket-index
@@ -1026,8 +1292,23 @@ impl TemporalEngine {
                 &manifest_buckets,
                 |key| self.routing_bucket_for_key(manifest.shard_id, key),
             );
-            if manifest.object_lifecycle != expected_object_lifecycle
-                || manifest.object_lifecycle != model_object_lifecycle
+            let matches_legacy_lifecycle = manifest.version == 3
+                && expected_object_lifecycle == model_object_lifecycle
+                && manifest.object_lifecycle != expected_object_lifecycle
+                && live_block_entries.iter().any(|entry| entry.deleted)
+                && {
+                    // Older manifests included retained tombstone blocks in the live totals.
+                    // Their exact report is accepted only when the live index and model maps agree.
+                    let mut legacy = ObjectLifecycleAccumulator::default();
+                    for entry in &live_block_entries {
+                        legacy.observe_including_tombstones(manifest.shard_id, entry);
+                    }
+                    legacy.finish(&restored, &manifest_buckets,
+                        |key| self.routing_bucket_for_key(manifest.shard_id, key))
+                        == manifest.object_lifecycle
+                };
+            if expected_object_lifecycle != model_object_lifecycle
+                || (manifest.object_lifecycle != expected_object_lifecycle && !matches_legacy_lifecycle)
             {
                 // Say WHICH of the two derivations disagrees, and how. There are two comparisons
                 // here and the message named neither, so a refusal said only that a dump would
@@ -1086,6 +1367,9 @@ impl TemporalEngine {
         let mut unreadable_block_refs = 0usize;
         let mut unreadable_block_bytes = 0u64;
         for entry in live_block_entries {
+            if wal_proof.is_some() && crate::wal_record::is_wal_resident(entry.address.block_slab_id()) {
+                continue;
+            }
             if self.block_store.read(&entry.address).is_err() {
                 unreadable_block_refs = unreadable_block_refs.saturating_add(1);
                 unreadable_block_bytes = unreadable_block_bytes.saturating_add(entry.address.length());
@@ -1124,6 +1408,16 @@ impl TemporalEngine {
         manifest: &BucketDumpManifest,
         readable_probe_limit: usize,
     ) -> BucketDumpInstallPreflightReport {
+        let wal_proof = if manifest.version >= 4 || !manifest.wal_frames.is_empty() {
+            (|| {
+                let image = installable_image(manifest).ok()?;
+                let restored = crate::engine::decode_index_bytes(image).ok()?;
+                let entries = collect_live_block_entries(&restored);
+                self.verify_committed_dump_wal(manifest, &restored, &entries).ok().flatten()
+            })()
+        } else {
+            None
+        };
         let current_wal_sequence = self.wal_store.stats(manifest.shard_id).last_sequence;
         let current_index_log_sequence =
             self.index_log_store.stats(manifest.shard_id).last_sequence;
@@ -1137,7 +1431,7 @@ impl TemporalEngine {
             .block_slab_ids
             .iter()
             .copied()
-            .filter(|id| !existing_slabs.contains(id))
+            .filter(|id| !existing_slabs.contains(id) && !(wal_proof.is_some() && crate::wal_record::is_wal_resident(*id)))
             .collect::<Vec<_>>();
         let corrupt_block_slab_ids = self
             .block_store
@@ -1148,6 +1442,9 @@ impl TemporalEngine {
             .collect::<Vec<_>>();
         let stale_manifest = current_index_log_sequence > manifest.index_log_sequence;
         let mut blockers = Vec::new();
+        if (manifest.version >= 4 || !manifest.wal_frames.is_empty()) && wal_proof.is_none() {
+            blockers.push("invalid_wal_binding".to_string());
+        }
         if stale_manifest {
             blockers.push("stale_manifest_sequence".to_string());
         }
@@ -1182,6 +1479,9 @@ impl TemporalEngine {
                             continue;
                         }
                         probed_block_refs += 1;
+                        if wal_proof.is_some() && crate::wal_record::is_wal_resident(entry.address.block_slab_id()) {
+                            continue;
+                        }
                         if self.block_store.read(&entry.address).is_err() {
                             unreadable_block_ref_count = unreadable_block_ref_count.saturating_add(1);
                             unreadable_block_bytes =
@@ -1358,15 +1658,12 @@ impl TemporalEngine {
             bucket_dump_entries_by_key(manifest.shard_id, restored, &manifest_buckets, |key| {
                 self.routing_bucket_for_key(manifest.shard_id, key)
             });
-        let current_entries = {
-            let shards = self.shards.read().expect("engine lock poisoned");
-            let Some(current) = shards.get(&manifest.shard_id) else {
-                return (Vec::new(), Vec::new());
-            };
-            bucket_dump_entries_by_key(manifest.shard_id, current, &manifest_buckets, |key| {
+        let Some(current_entries) = self.shards.with_state(manifest.shard_id, |state| {
+            let current = state?;
+            Some(bucket_dump_entries_by_key(manifest.shard_id, current, &manifest_buckets, |key| {
                 self.routing_bucket_for_key(manifest.shard_id, key)
-            })
-        };
+            }))
+        }) else { return (Vec::new(), Vec::new()); };
         // bucket_dump_entries_by_key keys blocks by "kind:object_key:element name:page_id",
         // so a value update (which allocates a new page_id) shows up as a removed block
         // plus a new block for the same object. Classify at the object level (strip the
@@ -1638,6 +1935,15 @@ impl TemporalEngine {
     }
 
     pub fn install_bucket_dump_manifest(&self, manifest: &BucketDumpManifest) -> Result<(), Status> {
+        let slot = self.pass_slot(manifest.shard_id);
+        let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
+        self.install_bucket_dump_manifest_reserved(manifest)
+    }
+
+    pub(super) fn install_bucket_dump_manifest_reserved(
+        &self,
+        manifest: &BucketDumpManifest,
+    ) -> Result<(), Status> {
         self.validate_bucket_dump_manifest(manifest)?;
         let preflight = self.bucket_dump_install_preflight_report(manifest);
         if !preflight.install_safe {
@@ -1683,6 +1989,7 @@ impl TemporalEngine {
                 .map_err(|err| Status::error("slot_dump_delta_unreadable", err.to_string()))?,
         )
         .map_err(|err| Status::error("slot_dump_invalid_index", err.to_string()))?;
+        persistence::clear_durable_image_dirty_flags(&mut restored);
         // Rebuild the unserialized model maps from the durable bucket index BEFORE rebuilding
         // ownership. `rebuild_bucket_block_ownership` clears the bucket map and repopulates it
         // from the model maps, so running it against a state whose `hashes` map never survived
@@ -1707,8 +2014,23 @@ impl TemporalEngine {
         // The unrouted blocks this leaves filed outside the target's range are the known residual,
         // and they are recoverable: the addresses stay unrouted, so a later rebuild over the live
         // model maps re-derives their placement from the shard's own range.
+        qualified_empty_owners::reconcile_covered_image(&mut restored);
         rebuild_bucket_block_ownership(manifest.shard_id, &mut restored, 0, u32::MAX);
+        let mut wal_proof = if manifest.version == 4 {
+            let source = crate::engine::decode_index_bytes(installable_image(manifest)
+                .map_err(|_| Status::error("slot_dump_invalid_index", "cannot decode resident manifest"))?)
+                .map_err(|_| Status::error("slot_dump_invalid_index", "cannot decode resident manifest"))?;
+            self.verify_committed_dump_wal(manifest, &source, &collect_live_block_entries(&source))?
+        } else { None };
+        if restored.source_owner_range != Some((0, u32::MAX)) {
+            // This existing reconstruction uses the whole range. Do not certify mixed filing.
+            restored.source_owner_range = None;
+        }
         let restored_index_bytes = serialize_index(&restored);
+        if let Some(proof) = &mut wal_proof {
+            proof.arm_adoption();
+            self.persist_bucket_dump_manifest(manifest).map_err(|err| Status::error("slot_dump_install_failed", err.to_string()))?;
+        }
         self.persist_bucket_dump_install_marker(manifest, "prepare")
             .map_err(|err| Status::error("slot_dump_install_failed", err.to_string()))?;
         // THE INSTALL IS WHAT PUTS THE STATE ON DISK, SO THE INSTALL IS WHAT RECORDS ITS
@@ -1744,15 +2066,21 @@ impl TemporalEngine {
         // persist_index_bytes is a no-op, which would leave the stale pre-manifest index on
         // disk while the advanced replay watermark suppresses replay of the records this
         // manifest embeds -- silently losing them. Recovery install must always materialize.
-        self.persist_index_bytes_durable(manifest.shard_id, &restored_index_bytes)
-            .map_err(|err| Status::error("slot_dump_install_failed", err.to_string()))?;
-        self.persist_bucket_dump_install_marker(manifest, "install")
-            .map_err(|err| Status::error("slot_dump_install_failed", err.to_string()))?;
-        let shard_was_loaded = self
-            .shards
-            .read()
-            .expect("engine lock poisoned")
-            .contains_key(&manifest.shard_id);
+        let closing = self.shards.with_state_mut(manifest.shard_id, |state| {
+            state.map(|_| self.checkpoint_publications.begin_close(manifest.shard_id))
+        }).map(|closing| closing.drain());
+        let install = if let Some(drained) = closing.as_ref() {
+            self.persist_index_bytes_during_close(&restored_index_bytes, drained)
+        } else {
+            self.persist_index_bytes_durable(manifest.shard_id, &restored_index_bytes)
+        }.and_then(|_| self.persist_bucket_dump_install_marker(manifest, "install"));
+        if let Err(err) = install {
+            if let Some(drained) = closing {
+                assert!(self.checkpoint_publications.finish_close(drained));
+            }
+            return Err(Status::error("slot_dump_install_failed", err.to_string()));
+        }
+        let shard_was_loaded = closing.is_some();
         if shard_was_loaded {
             // Gate serving off BEFORE the swap, the way load_shard_with does. Between the swap
             // and the replay below the shard describes itself as it was AT THE DUMP, which is
@@ -1774,14 +2102,18 @@ impl TemporalEngine {
             // residual is meant to come back into range under the shard's own range. Nothing that
             // is already filed moves: this places, it does not filter.
             self.install_shard_state(manifest.shard_id, restored);
+            let drained = closing.expect("loaded manifest install did not reserve close");
+            assert!(self.checkpoint_publications.finish_close(drained));
         }
         // Persist the manifest BEFORE the replay. If the replay below fails, the durable state
         // is the embedded index anchored at the dump plus this manifest -- behind the log, never
         // ahead of it -- so a later load finds the manifest, installs it, and re-derives the
         // suffix from the WAL. Persisting it after the replay would leave a failed install with
         // no lineage to recover from.
-        self.persist_bucket_dump_manifest(manifest)
-            .map_err(|err| Status::error("slot_dump_install_failed", err.to_string()))?;
+        if wal_proof.is_none() {
+            self.persist_bucket_dump_manifest(manifest)
+                .map_err(|err| Status::error("slot_dump_install_failed", err.to_string()))?;
+        }
         if shard_was_loaded {
             // A RESTORE IS THE INSTALL PLUS THE REPLAY. The manifest's watermark is the anchor
             // carried INSIDE its embedded index, so every record written after the dump lives
@@ -1822,6 +2154,15 @@ impl TemporalEngine {
         &self,
         manifest: &BucketDumpManifest,
     ) -> BucketDumpMergedInstallReport {
+        let slot = self.pass_slot(manifest.shard_id);
+        let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
+        self.install_merged_bucket_dump_manifest_reserved(manifest)
+    }
+
+    fn install_merged_bucket_dump_manifest_reserved(
+        &self,
+        manifest: &BucketDumpManifest,
+    ) -> BucketDumpMergedInstallReport {
         let preflight = self.bucket_dump_install_preflight_report(manifest);
         let rollback_marker_written = self
             .persist_bucket_dump_install_marker(manifest, "rollback")
@@ -1849,7 +2190,7 @@ impl TemporalEngine {
                 status_code: "slot_dump_install_preflight_failed".to_string(),
             };
         }
-        match self.install_bucket_dump_manifest(manifest) {
+        match self.install_bucket_dump_manifest_reserved(manifest) {
             Ok(()) => {
                 let mut load_version_handoff = manifest.load_version_handoff.clone();
                 if let Some(handoff) = load_version_handoff.as_mut() {

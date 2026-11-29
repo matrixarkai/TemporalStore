@@ -48,6 +48,10 @@ use crate::wal::{decode_wal_line, LocalWriteAheadLogStore, StagedBlock};
 #[path = "wal_physical_blocks.rs"]
 mod physical;
 
+pub(super) fn wal_resident_address_key(object: u64, address: super::LiveBlockKey) -> u64 {
+    physical::folded((object, address))
+}
+
 #[path = "wal_read_snapshot.rs"]
 mod read_snapshot;
 pub(super) use read_snapshot::ReadSnapshotGuard;
@@ -245,6 +249,36 @@ fn inspect_registration_outcomes(
         super::HOT_BLOCK_OFFSET.fetch_max(maximum.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
     }
     packed
+}
+
+/// Apply the same element naming rules as rehydration without making a registration.
+pub(super) fn block_has_exact_manifest_element(
+    record: &crate::wal::WriteAheadLogRecord,
+    block: &StagedBlock,
+    kind: &str,
+    expected: Option<&str>,
+) -> bool {
+    use super::container_blocks::{
+        decode_container_block, element_name_from_element_key, ContainerBlockDecode, ElementKeySpelling,
+    };
+    let packed = record.outcomes.iter()
+        .filter(|item| item.kind == "hash" && !item.deleted)
+        .map(|item| item.object_id)
+        .collect();
+    let names = registration_names(block, &packed, &mut std::collections::HashSet::new());
+    if names.iter().filter(|name| name.as_deref() == expected).count() != 1 {
+        return false;
+    }
+    if let Some(spelling) = ElementKeySpelling::for_kind(kind) {
+        let Some(expected) = expected else { return false; };
+        let ContainerBlockDecode::Framed { spelling: actual, items, .. } =
+            decode_container_block(&block.bytes)
+        else { return false; };
+        return spelling == actual && items.iter().filter(|item| {
+            !item.deleted && element_name_from_element_key(spelling, &item.key).as_deref() == Some(expected)
+        }).count() == 1;
+    }
+    true
 }
 
 fn registration_names(
@@ -1162,28 +1196,29 @@ mod shared_registration_tests {
         let owner = engine.block_store.store_id();
         assert_eq!(registry().lock().unwrap().entries(owner, 1).count(), 0);
         assert_eq!(physical::count(&engine.block_store, 1), 8);
-        let shards = engine.shards.read().unwrap();
-        let shard = shards.get(&1).unwrap();
-        assert_eq!(shard.wal_resident_blocks.len(), 8);
-        let mut allocations = HashSet::new();
-        for row in 0..8u8 {
-            let key = format!("row-{row}");
-            let object = crate::engine::stable_block_object_id(1, "hash", &key);
-            let fields = shard.bucket_index.hashes.get(&key).unwrap();
-            for name in fields.keys() { allocations.insert(Arc::as_ptr(name) as *const () as usize); }
-            for field in 0..3u8 {
-                let name = format!("field-{field}");
-                let address = fields.get(&name).unwrap();
-                let location = physical::lookup(&engine.block_store, 1, object,
-                    crate::engine::live_block_key(address)).unwrap().unwrap();
-                assert_eq!(location.4, Some(row as usize));
-                let frame = read_block_at(&engine.block_store, 1, object, Some(&name), address).unwrap();
-                let ContainerElementRead::Found(value) = select_container_element(&frame, &name)
-                    else { panic!("registered field must select a value") };
-                assert_eq!(value, vec![row * 3 + field; 48]);
+        engine.shards.with_state(1, |state| {
+            let shard = state.unwrap();
+            assert_eq!(shard.wal_resident_blocks.len(), 8);
+            let mut allocations = HashSet::new();
+            for row in 0..8u8 {
+                let key = format!("row-{row}");
+                let object = crate::engine::stable_block_object_id(1, "hash", &key);
+                let fields = shard.bucket_index.hashes.get(&key).unwrap();
+                for name in fields.keys() { allocations.insert(Arc::as_ptr(name) as *const () as usize); }
+                for field in 0..3u8 {
+                    let name = format!("field-{field}");
+                    let address = fields.get(&name).unwrap();
+                    let location = physical::lookup(&engine.block_store, 1, object,
+                        crate::engine::live_block_key(address)).unwrap().unwrap();
+                    assert_eq!(location.4, Some(row as usize));
+                    let frame = read_block_at(&engine.block_store, 1, object, Some(&name), address).unwrap();
+                    let ContainerElementRead::Found(value) = select_container_element(&frame, &name)
+                        else { panic!("registered field must select a value") };
+                    assert_eq!(value, vec![row * 3 + field; 48]);
+                }
             }
-        }
-        assert_eq!(allocations.len(), 3, "one field-name allocation per column, not per row");
+            assert_eq!(allocations.len(), 3, "one field-name allocation per column, not per row");
+        });
     }
 
     #[test]

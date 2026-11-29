@@ -21,25 +21,26 @@ const RECLAIM_DUMP_SHARD: ShardId = 1;
 /// they count in different sequences, so a state where one half is whole and the other is zero is
 /// exactly the failure a combined count would report as "half full".
 fn claims_by_bucket(engine: &TemporalEngine, shard_id: ShardId) -> Vec<(u32, u64, u64)> {
-    let shards = engine.shards.read().expect("engine lock poisoned");
-    let Some(shard) = shards.get(&shard_id) else {
-        return Vec::new();
-    };
-    let mut out = shard
-        .bucket_index
-        .bucket_map
-        .iter()
-        .filter(|(_, bucket)| bucket.dirty())
-        .map(|(routing_bucket, bucket)| {
-            (
-                *routing_bucket,
-                bucket.first_dirty_wal_sequence,
-                bucket.first_dirty_index_log_sequence,
-            )
-        })
-        .collect::<Vec<_>>();
-    out.sort();
-    out
+    engine.shards.with_state(shard_id, |shard_view| {
+        let Some(shard) = shard_view else {
+            return Vec::new();
+        };
+        let mut out = shard
+            .bucket_index
+            .bucket_map
+            .iter()
+            .filter(|(_, bucket)| bucket.dirty())
+            .map(|(routing_bucket, bucket)| {
+                (
+                    *routing_bucket,
+                    bucket.first_dirty_wal_sequence,
+                    bucket.first_dirty_index_log_sequence,
+                )
+            })
+            .collect::<Vec<_>>();
+        out.sort();
+        out
+    })
 }
 
 fn reclaim_dump_engine(dir: &std::path::Path, name: &str) -> TemporalEngine {
@@ -364,7 +365,7 @@ fn a_failed_flush_keeps_the_live_checkpoint_anchor() {
         },
     }).ok);
     write_one_at_a_time(&engine, &reclaim_dump_keys(1));
-    let before = engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD].applied_wal_sequence;
+    let before = engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| state.unwrap().applied_wal_sequence);
     let index_path = engine.index_path(RECLAIM_DUMP_SHARD);
     if index_path.is_file() {
         std::fs::remove_file(&index_path).unwrap();
@@ -372,7 +373,7 @@ fn a_failed_flush_keeps_the_live_checkpoint_anchor() {
     std::fs::create_dir_all(&index_path).unwrap();
     engine.flush_shard_index(RECLAIM_DUMP_SHARD);
     assert!(index_path.is_dir());
-    assert_eq!(engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD].applied_wal_sequence, before);
+    assert_eq!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| state.unwrap().applied_wal_sequence), before);
 }
 
 #[test]
@@ -401,8 +402,7 @@ fn checkpoint_capture_precedes_the_storage_barrier() {
         };
         write(&engine, "early");
         let captured_sequence = engine.write_ahead_log_store().stats(RECLAIM_DUMP_SHARD).last_sequence;
-        assert_eq!(engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD]
-            .applied_wal_sequence, Some(captured_sequence));
+        assert_eq!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| state.unwrap().applied_wal_sequence), Some(captured_sequence));
         let writer = std::sync::Arc::clone(&engine);
         let injected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let did_inject = std::sync::Arc::clone(&injected);
@@ -432,8 +432,8 @@ fn checkpoint_capture_precedes_the_storage_barrier() {
         assert_eq!(captured.applied_wal_sequence, Some(captured_sequence), "{kind}");
         assert!(captured.string_address("early").is_some());
         assert!(captured.string_address("late").is_none(), "{kind} captured a write after its data sync");
-        assert!(engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD].string_address("late").is_some());
-        assert_eq!(engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD].applied_wal_sequence,
+        assert!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| state.unwrap().string_address("late").is_some()));
+        assert_eq!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| state.unwrap().applied_wal_sequence),
             Some(live_sequence), "{kind} must not roll back a concurrent writer's anchor");
         drop(engine);
         let restored = reclaim_dump_engine(dir.path(), kind);
@@ -452,6 +452,76 @@ fn checkpoint_capture_precedes_the_storage_barrier() {
 #[test]
 fn resident_materialization_does_not_replace_a_newer_write() {
     resident_materialization_race(false);
+}
+
+#[test]
+fn bounded_materialization_owns_only_the_selected_resident_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = reclaim_dump_engine(dir.path(), "selected-capture");
+    engine.load_shard(RECLAIM_DUMP_SHARD);
+    assert!(engine.set_config(SetConfigRequest {
+        shard_id: RECLAIM_DUMP_SHARD,
+        config: Config { version: 2, async_storage: true, ..Default::default() },
+    }).ok);
+    let keys = (0..128).map(|index| format!("selected-{index:04}-{}", "k".repeat(256)))
+        .collect::<Vec<_>>();
+    write_one_at_a_time(&engine, &keys);
+    assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), keys.len());
+    let selected = keys.iter().take(3).map(|key| stable_block_object_id(
+        RECLAIM_DUMP_SHARD, "string", key,
+    )).collect::<std::collections::HashSet<_>>();
+    let calls = std::cell::Cell::new(0);
+    let owner = engine.shards.handle(RECLAIM_DUMP_SHARD).unwrap();
+    let capture = engine.capture_resident_string_blocks(
+        RECLAIM_DUMP_SHARD, |object_id| {
+            assert_eq!(
+                owner.try_write_loaded_for_test().ok(),
+                Some(true),
+                "key selection must run outside the shard read guard",
+            );
+            calls.set(calls.get() + 1);
+            selected.contains(&object_id)
+        },
+    ).unwrap();
+    let captured = &capture.addresses;
+    assert_eq!(calls.get(), keys.len(), "selection still inspects every resident candidate");
+    assert_eq!(captured.len(), selected.len(), "unselected keys must not become owned rows");
+    let captured_keys = captured.iter().map(|(key, address, object_id)| {
+        assert!(crate::wal_record::is_wal_resident(address.block_slab_id()));
+        assert_eq!(*object_id, stable_block_object_id(RECLAIM_DUMP_SHARD, "string", key));
+        assert!(selected.contains(object_id));
+        key.to_string()
+    }).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(captured_keys, keys.iter().take(3).cloned().collect());
+    {
+        engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+            let shard = state.expect("capture owner is loaded");
+            assert_eq!((capture.start, capture.end), shard.routing_range());
+            for (key, address, _) in captured {
+                assert_eq!(shard.string_address(key).as_ref(), Some(address));
+                let (original_key, _) = shard.strings().get_key_value(key.as_ref()).unwrap();
+                assert!(std::sync::Arc::ptr_eq(original_key, key), "capture must share the original key");
+            }
+        });
+    }
+    assert!(engine.capture_resident_string_blocks(RECLAIM_DUMP_SHARD, |_| false)
+        .unwrap().addresses.is_empty());
+    assert!(engine.capture_resident_string_blocks(u64::MAX, |_| true).is_none());
+    assert_eq!(engine.materialize_resident_blocks_with_before_publish(
+        RECLAIM_DUMP_SHARD, |object_id| selected.contains(&object_id), |_| {},
+    ), selected.len());
+    let remaining = engine.capture_resident_string_blocks(RECLAIM_DUMP_SHARD, |_| true).unwrap().addresses;
+    assert_eq!(remaining.len(), keys.len() - selected.len());
+    assert!(remaining.iter().all(|(key, _, _)| !captured_keys.contains(key.as_ref())));
+    assert_eq!(engine.materialize_synthetic_blocks(RECLAIM_DUMP_SHARD), remaining.len());
+    assert!(engine.capture_resident_string_blocks(RECLAIM_DUMP_SHARD, |_| true).unwrap().addresses.is_empty());
+    for key in &keys {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: RECLAIM_DUMP_SHARD, command: Command::StringGet { key: key.clone() },
+        });
+        assert!(response.status.ok);
+        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![118u8; 64]) });
+    }
 }
 
 #[test]
@@ -744,17 +814,17 @@ fn dump_registration_retirement_keeps_frames_in_released_buckets() {
     let first = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
     engine.clear_dumped_bucket_dirty_state(RECLAIM_DUMP_SHARD, &first);
     let bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "released-live");
-    {
-        let mut shards = engine.shards.write().unwrap();
-        let shard = shards.get_mut(&RECLAIM_DUMP_SHARD).unwrap();
+    engine.shards.with_state_mut(RECLAIM_DUMP_SHARD, |shard_view| {
+        let shard = shard_view.unwrap();
         let released = storage_bucket_internals::release_bucket_blocks(shard, &[bucket]);
         assert_eq!(released.released_buckets, vec![bucket]);
-    }
+    });
     assert!(engine.execute(ExecuteRequest {
         shard_id: RECLAIM_DUMP_SHARD, command: Command::StringDelete { key: "gone".into() },
     }).status.ok);
-    assert!(engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD]
-        .bucket_index.released_buckets.contains(&bucket));
+    assert!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().bucket_index.released_buckets.contains(&bucket)
+    }));
     engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
     assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), 1);
     assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), 1);
@@ -811,21 +881,22 @@ fn a_partial_dump_keeps_released_bucket_slabs_and_restores_without_the_source_lo
     let released_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "released-live");
     let resident_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "still-resident");
     assert_ne!(released_bucket, resident_bucket);
-    let released_slab = engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD]
-        .string_address("released-live").unwrap().block_slab_id();
-    let resident_slab = engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD]
-        .string_address("still-resident").unwrap().block_slab_id();
+    let released_slab = engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().string_address("released-live").unwrap().block_slab_id()
+    });
+    let resident_slab = engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().string_address("still-resident").unwrap().block_slab_id()
+    });
     assert_ne!(released_slab, resident_slab);
     let first = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
     engine.clear_dumped_bucket_dirty_state(RECLAIM_DUMP_SHARD, &first);
-    {
-        let mut shards = engine.shards.write().unwrap();
+    engine.shards.with_state_mut(RECLAIM_DUMP_SHARD, |shard_view| {
         let released = storage_bucket_internals::release_bucket_blocks(
-            shards.get_mut(&RECLAIM_DUMP_SHARD).unwrap(), &[released_bucket],
+            shard_view.unwrap(), &[released_bucket],
         );
         assert_eq!(released.released_blocks, 1);
         assert_eq!(released.released_buckets, vec![released_bucket]);
-    }
+    });
     std::thread::sleep(std::time::Duration::from_millis(2));
     let exported = decode_index_bytes(&engine.export_index_bytes(RECLAIM_DUMP_SHARD).unwrap()).unwrap();
     assert_eq!(collect_live_block_entries(&exported).len(), 2,
@@ -836,8 +907,9 @@ fn a_partial_dump_keeps_released_bucket_slabs_and_restores_without_the_source_lo
         "the complete dump image must retain the released bucket's slab");
     assert!(manifest.block_slab_ids.contains(&resident_slab));
     engine.validate_bucket_dump_manifest(&manifest).unwrap();
-    assert!(engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD]
-        .bucket_index.released_buckets.contains(&released_bucket),
+    assert!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().bucket_index.released_buckets.contains(&released_bucket)
+    }),
         "checkpoint capture must not reload the live shard");
     drop(engine);
 
@@ -881,14 +953,13 @@ fn checkpoint_released_bucket_scan_case(count: usize) {
     write_as_batches(&engine, &keys, 500);
     let manifest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
     engine.clear_dumped_bucket_dirty_state(RECLAIM_DUMP_SHARD, &manifest);
-    {
-        let mut shards = engine.shards.write().unwrap();
-        let shard = shards.get_mut(&RECLAIM_DUMP_SHARD).unwrap();
+    engine.shards.with_state_mut(RECLAIM_DUMP_SHARD, |shard_view| {
+        let shard = shard_view.unwrap();
         let buckets = shard.bucket_index.bucket_map.keys().copied().take(64).collect::<Vec<_>>();
         assert_eq!(buckets.len(), 64);
         let outcome = storage_bucket_internals::release_bucket_blocks(shard, &buckets);
         assert_eq!(outcome.released_buckets.len(), 64, "{outcome:?}");
-    }
+    });
     storage_bucket_internals::reset_model_map_addresses_visited();
     let (snapshot, _) = engine.capture_shard_checkpoint(RECLAIM_DUMP_SHARD).unwrap();
     let visited = storage_bucket_internals::model_map_addresses_visited();
@@ -896,8 +967,9 @@ fn checkpoint_released_bucket_scan_case(count: usize) {
     assert!(snapshot.bucket_index.released_buckets.is_empty());
     let decoded = decode_index_bytes(&serialize_index(&snapshot)).unwrap();
     assert_eq!(collect_live_block_entries(&decoded).len(), count);
-    assert_eq!(engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD]
-        .bucket_index.released_buckets.len(), 64);
+    assert_eq!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().bucket_index.released_buckets.len()
+    }), 64);
     eprintln!("checkpoint objects={count} released_buckets=64 model_addresses_visited={visited}");
 }
 
@@ -916,13 +988,15 @@ fn slab_backed_dumps_do_not_pin_obsolete_wal_placements() {
         .allocate_dump_time_ms(reserved_time, 0).unwrap();
     let first = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
     assert!(first.created_unix_ms > reserved_time, "the writer must honor earlier timestamp reservations");
-    let placement = engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD]
-        .wal_resident_blocks.iter().map(|(key, placement)| (*key, placement.clone())).next().unwrap();
+    let placement = engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().wal_resident_blocks.iter().map(|(key, placement)| (*key, placement.clone())).next().unwrap()
+    });
     assert_eq!(engine.materialize_synthetic_blocks(RECLAIM_DUMP_SHARD), 1);
     assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), 0);
     // Older complete images can carry placement metadata after all frames moved to slabs.
-    engine.shards.write().unwrap().get_mut(&RECLAIM_DUMP_SHARD).unwrap()
-        .wal_resident_blocks.insert(placement.0, placement.1);
+    engine.shards.with_state_mut(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().wal_resident_blocks.insert(placement.0, placement.1);
+    });
     let latest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
     assert_ne!(first.manifest_id, latest.manifest_id, "distinct dumps must not overwrite their retention evidence");
     assert!(latest.created_unix_ms > first.created_unix_ms);
@@ -1053,8 +1127,9 @@ fn manifest_install_keeps_index_only_state_without_the_source_wal() {
         }
         other => panic!("unexpected quota response: {other:?}"),
     }
-    let expected_deadline = source.shards.read().unwrap()[&RECLAIM_DUMP_SHARD]
-        .expires_at_ms().get("seen-only").copied().expect("the seen set has a deadline");
+    let expected_deadline = source.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().expires_at_ms().get("seen-only").copied().expect("the seen set has a deadline")
+    });
     source.flush_shard_index(RECLAIM_DUMP_SHARD);
     let selected = source.bucket_storage_summaries(RECLAIM_DUMP_SHARD)[0].routing_bucket;
     let manifest = source.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, [selected]).unwrap();
@@ -1080,8 +1155,9 @@ fn manifest_install_keeps_index_only_state_without_the_source_wal() {
         });
         assert!(quota.status.ok);
         assert_eq!(quota.response, expected_quota.response);
-        assert_eq!(engine.shards.read().unwrap()[&RECLAIM_DUMP_SHARD]
-            .expires_at_ms().get("seen-only").copied(), Some(expected_deadline));
+        assert_eq!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+            state.unwrap().expires_at_ms().get("seen-only").copied()
+        }), Some(expected_deadline));
         assert_eq!(engine.write_ahead_log_store().stats(RECLAIM_DUMP_SHARD).last_sequence, 0);
     };
     check(&target);
@@ -1100,15 +1176,16 @@ fn object_runtime_report_builds_one_identity_map_for_all_buckets() {
         let engine = reclaim_dump_engine(dir.path(), &format!("identity-{count}"));
         engine.load_shard(RECLAIM_DUMP_SHARD);
         write_one_at_a_time(&engine, &reclaim_dump_keys(count));
-        let shards = engine.shards.read().unwrap();
-        let shard = &shards[&RECLAIM_DUMP_SHARD];
-        assert!(shard.bucket_index.bucket_map.len() > 16);
-        let (report, builds) = crate::engine::state::measure_block_identity_builds_for_test(|| {
-            crate::engine::object_manager::runtime_report(shard)
-        });
-        assert_eq!(report.live_object_count, count);
-        assert_eq!(report.live_block_ref_count, count);
-        assert_eq!(builds, 1, "{count} objects must share one identity map");
+        engine.shards.with_state(RECLAIM_DUMP_SHARD, |shard_view| {
+            let shard = shard_view.unwrap();
+            assert!(shard.bucket_index.bucket_map.len() > 16);
+            let (report, builds) = crate::engine::state::measure_block_identity_builds_for_test(|| {
+                crate::engine::object_manager::runtime_report(shard)
+            });
+            assert_eq!(report.live_object_count, count);
+            assert_eq!(report.live_block_ref_count, count);
+            assert_eq!(builds, 1, "{count} objects must share one identity map");
+        })
     }
 }
 
@@ -1119,18 +1196,19 @@ fn physical_index_report_identity_builds_do_not_scale_with_buckets() {
         let engine = reclaim_dump_engine(dir.path(), &format!("physical-{count}"));
         engine.load_shard(RECLAIM_DUMP_SHARD);
         write_one_at_a_time(&engine, &reclaim_dump_keys(count));
-        let shards = engine.shards.read().unwrap();
-        let shard = &shards[&RECLAIM_DUMP_SHARD];
-        assert!(shard.bucket_index.bucket_map.len() > 16);
-        let (report, builds) = crate::engine::state::measure_block_identity_builds_for_test(|| {
-            crate::engine::storage_reporting::storage_physical_index_report(
-                RECLAIM_DUMP_SHARD, shard, Vec::new(),
-            )
-        });
-        assert_eq!(report.block_index_count, count);
-        assert_eq!(report.bucket_count, shard.bucket_index.bucket_map.len());
-        assert_eq!(report.missing_object_id_count, 0);
-        assert!(builds <= 2, "{count} objects required {builds} identity builds");
+        engine.shards.with_state(RECLAIM_DUMP_SHARD, |shard_view| {
+            let shard = shard_view.unwrap();
+            assert!(shard.bucket_index.bucket_map.len() > 16);
+            let (report, builds) = crate::engine::state::measure_block_identity_builds_for_test(|| {
+                crate::engine::storage_reporting::storage_physical_index_report(
+                    RECLAIM_DUMP_SHARD, shard, Vec::new(),
+                )
+            });
+            assert_eq!(report.block_index_count, count);
+            assert_eq!(report.bucket_count, shard.bucket_index.bucket_map.len());
+            assert_eq!(report.missing_object_id_count, 0);
+            assert!(builds <= 2, "{count} objects required {builds} identity builds");
+        })
     }
 }
 
@@ -1772,6 +1850,130 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
         });
         assert!(response.status.ok, "write failed: {:?}", response.status);
     }
+    for (key, member) in [("live-set", b"survivor-a".as_slice()), ("other-set", b"survivor-b".as_slice())] {
+        assert!(engine.execute(ExecuteRequest {
+            shard_id: RECLAIM_DUMP_SHARD,
+            command: Command::SetAdd { key: key.into(), member: member.to_vec() },
+        }).status.ok);
+    }
+    let object_id = stable_block_object_id(RECLAIM_DUMP_SHARD, "set", "removed-set");
+    let element_name = crate::engine::execute_on_shard::set_element_name(b"former-member");
+    let folded = block_in_wal::wal_resident_key(object_id, Some(&element_name));
+    let tombstone_address = |engine: &TemporalEngine| {
+        engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+            let entries = collect_live_block_entries(state.unwrap());
+            let matching: Vec<_> = entries.iter().filter(|entry| {
+                entry.kind.as_str() == "set" && entry.object_key.as_ref() == "removed-set" && entry.deleted
+            }).collect();
+            assert_eq!(matching.len(), 1, "the actual removed member must retain one indexed tombstone");
+            matching[0].address.clone()
+        })
+    };
+    let address = tombstone_address(&engine);
+    assert!(crate::wal_record::is_wal_resident(address.block_slab_id()));
+    let placement = engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        *state.unwrap().wal_resident_blocks.get(&folded).expect("tombstone WAL locator")
+    });
+    assert_eq!(placement.sequence, 2);
+    let assert_wal_tombstone = |engine: &TemporalEngine| {
+        assert_eq!(tombstone_address(engine), address);
+        assert_eq!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+            state.unwrap().wal_resident_blocks.get(&folded).copied()
+        }), Some(placement));
+        assert_eq!(block_in_wal::min_registered_sequence(
+            &engine.block_store, RECLAIM_DUMP_SHARD, &engine.wal_store,
+        ), Some(2));
+        let frame = engine.wal_store().read_frame_at_log_id(RECLAIM_DUMP_SHARD, placement.log_id)
+            .expect("read exact tombstone record").expect("WAL2 must remain physically readable");
+        let record = crate::wal::decode_wal_line(&frame).expect("decode exact tombstone record");
+        assert_eq!(record.sequence, 2);
+        assert!(record.outcomes.iter().any(|item| {
+            item.kind == "set" && item.object_id == object_id && item.deleted
+                && item.resolved_address().as_ref() == Some(&address)
+        }), "WAL2 must attest the indexed tombstone's identity and address");
+        let blocks: Vec<_> = record.staged_blocks.iter().filter(|block| {
+            block.object_id == object_id && block.element_name.as_deref() == Some(element_name.as_str())
+        }).collect();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(container_blocks::select_container_element(&blocks[0].bytes, &element_name),
+            container_blocks::ContainerElementRead::Removed);
+        match container_blocks::decode_container_block(&blocks[0].bytes) {
+            container_blocks::ContainerBlockDecode::Framed { items, .. } => {
+                assert_eq!(items.len(), 1);
+                assert!(items[0].deleted);
+            }
+            other => panic!("tombstone must be a framed removal: {other:?}"),
+        }
+        assert_eq!(block_in_wal::read_block_at(&engine.block_store, RECLAIM_DUMP_SHARD,
+            object_id, Some(&element_name), &address), Some(blocks[0].bytes.clone()));
+    };
+    let assert_contents = |engine: &TemporalEngine| {
+        for (key, members) in [
+            ("removed-set", Vec::new()),
+            ("live-set", vec![b"survivor-a".to_vec()]),
+            ("other-set", vec![b"survivor-b".to_vec()]),
+        ] {
+            let result = engine.execute(ExecuteRequest {
+                shard_id: RECLAIM_DUMP_SHARD, command: Command::SetMembers { key: key.into() },
+            });
+            assert!(result.status.ok, "read {key}: {:?}", result.status);
+            assert_eq!(result.response, CommandResponse::Members { members }, "{key}");
+        }
+    };
+    assert_wal_tombstone(&engine);
+    assert_contents(&engine);
+    // The installed GC floor is not the registration query. With no durable predecessor,
+    // normal reclaim must refuse rather than invent a frontier for the fixture.
+    assert_eq!(engine.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD), None);
+    let before_coverage = engine.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
+    assert!(!before_coverage.safe_to_reclaim, "{before_coverage:?}");
+    let refused = engine.apply_storage_wal_reclaim(before_coverage);
+    assert!(!refused.applied);
+    assert_wal_tombstone(&engine);
+    assert_eq!(engine.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD), None);
+
+    // This is a local WAL-backed recovery checkpoint, not a portable slab-only image.
+    // Direct capture does not run the String-only materializer.
+    let manifest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
+    let persisted = bucket_dump_io::list_bucket_dump_manifests_shared_at(&engine.index_dir, RECLAIM_DUMP_SHARD)
+        .unwrap().into_iter().find(|held| held.manifest_id == manifest.manifest_id)
+        .expect("published checkpoint must be readable from its real durable path");
+    assert!(!persisted.checksum.is_empty());
+    assert_eq!(bucket_dump_io::bucket_dump_manifest_checksum(&persisted).unwrap(), persisted.checksum);
+    let image = installable_image(&persisted).unwrap();
+    assert_eq!(sha256_hex_bytes(image), persisted.index_sha256);
+    let snapshot = decode_index_bytes(image).unwrap();
+    assert_eq!(snapshot.wal_resident_blocks.get(&folded), Some(&placement));
+    assert!(collect_live_block_entries(&snapshot).iter().any(|entry| {
+        entry.kind.as_str() == "set" && entry.object_key.as_ref() == "removed-set"
+            && entry.deleted && entry.address == address
+    }));
+    assert_eq!(storage_lifecycle_methods::wal_floor_of_index_image(&snapshot), Some(2));
+    assert_eq!(snapshot.applied_wal_sequence, Some(manifest.wal_sequence));
+    assert_eq!(manifest.wal_sequence, 4);
+    engine.clear_dumped_bucket_dirty_state(RECLAIM_DUMP_SHARD, &manifest);
+    assert_wal_tombstone(&engine);
+    drop(engine);
+
+    let restarted = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join("cache-b"), &blocks, &indexes,
+    );
+    let load = restarted.load_shard_with(LoadShardRequest {
+        shard_id: RECLAIM_DUMP_SHARD, load_version: 0, local_node_id: None,
+        shard_uri: String::new(), start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+        readonly: false, table_name: String::new(),
+    });
+    assert!(load.status.ok, "checkpoint reopen: {:?}", load.status);
+    assert_wal_tombstone(&restarted);
+    assert_contents(&restarted);
+    let plan = restarted.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
+    assert!(plan.safe_to_reclaim, "{plan:?}");
+    let reclaimed = restarted.apply_storage_wal_reclaim(plan);
+    assert!(reclaimed.applied, "{reclaimed:?}");
+    assert!(reclaimed.wal_records_removed > 0, "the superseded SetAdd must actually be reclaimed: {reclaimed:?}");
+    assert_eq!(restarted.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD), Some(2));
+    assert_wal_tombstone(&restarted);
+    assert_contents(&restarted);
     let request = StorageManagerCycleRequest {
         shard_id: RECLAIM_DUMP_SHARD,
         min_undumped_wal_records: 0,
@@ -1785,30 +1987,346 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
         enable_index_gc: false,
         ..StorageManagerCycleRequest::default()
     };
-    engine.run_storage_manager_cycle(request.clone());
-    drop(engine);
-
-    let restarted = TemporalEngine::with_local_dirs(
-        64 * 1024 * 1024,
-        dir.path().join("cache-b"),
-        &blocks,
-        &indexes,
-    );
-    restarted.load_shard(RECLAIM_DUMP_SHARD);
-    assert_eq!(restarted.registration_count_for_test(RECLAIM_DUMP_SHARD), 1);
-    restarted.run_storage_manager_cycle(request);
+    let cycle = restarted.run_storage_manager_cycle(request);
+    let cycle_reclaim = cycle.wal_reclaim_report.as_ref().expect("normal cycle must report its reclaim outcome");
+    assert!(cycle_reclaim.applied, "{cycle_reclaim:?}");
     assert_eq!(restarted.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD), Some(2));
-    assert_eq!(
-        restarted
-            .execute(ExecuteRequest {
-                shard_id: RECLAIM_DUMP_SHARD,
-                command: Command::SetMembers {
-                    key: "removed-set".to_string(),
-                },
-            })
-            .response,
-        CommandResponse::Members { members: Vec::new() }
+    assert_wal_tombstone(&restarted);
+    assert_contents(&restarted);
+    drop(restarted);
+    let reopened = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join("cache-c"), &blocks, &indexes,
     );
+    let load = reopened.load_shard_with(LoadShardRequest {
+        shard_id: RECLAIM_DUMP_SHARD, load_version: 0, local_node_id: None,
+        shard_uri: String::new(), start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+        readonly: false, table_name: String::new(),
+    });
+    assert!(load.status.ok, "post-reclaim reopen: {:?}", load.status);
+    assert_wal_tombstone(&reopened);
+    assert_contents(&reopened);
+}
+
+#[test]
+fn a_durable_manifest_reopens_clean_without_losing_models_deletions_or_ttl() {
+    durable_manifest_clean_prefix_case(false);
+}
+
+#[test]
+fn a_durable_manifest_is_cleaned_before_its_real_wal_suffix_is_replayed() {
+    durable_manifest_clean_prefix_case(true);
+}
+
+fn durable_manifest_clean_prefix_case(with_tail: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = dir.path().join("blocks");
+    let indexes = dir.path().join("indexes");
+    let open = |cache: &str| TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join(cache), &blocks, &indexes,
+    );
+    let load = |engine: &TemporalEngine| {
+        let result = engine.load_shard_with(LoadShardRequest {
+            shard_id: RECLAIM_DUMP_SHARD, load_version: 0, local_node_id: None,
+            shard_uri: String::new(), start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+            readonly: false, table_name: String::new(),
+        });
+        assert!(result.status.ok, "{:?}", result.status);
+    };
+    let write = |engine: &TemporalEngine, commands: Vec<Command>| {
+        for command in commands {
+            let result = engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD, command });
+            assert!(result.status.ok, "{:?}", result.status);
+        }
+    };
+    let read = |engine: &TemporalEngine| {
+        [
+            Command::StringGet { key: "image-string".into() },
+            Command::StringGet { key: "image-deleted".into() },
+            Command::HashGet { key: "image-hash".into(), field: "field".into() },
+            Command::HashGet { key: "image-hash".into(), field: "tail".into() },
+            Command::SetMembers { key: "image-set".into() },
+            Command::SetMembers { key: "image-removed".into() },
+            Command::ListRange { key: "image-list".into(), start: 0, stop: -1 },
+            Command::ZSetScore { key: "image-zset".into(), member: b"member".to_vec() },
+            Command::FeatureQuery { key: "image-feature".into(), start_ms: 0, end_ms: 10, count: Some(16) },
+            Command::ControlStateFamilyQuery { family: crate::types::ControlStateFamily::Counter,
+                key: "image-control".into(), start_ms: 0, end_ms: 10, aggregator: "sum".into() },
+        ].into_iter().map(|command| {
+            let result = engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD, command });
+            assert!(result.status.ok, "{:?}", result.status);
+            result.response
+        }).collect::<Vec<_>>()
+    };
+    let engine = open("prefix-cache");
+    load(&engine);
+    assert!(engine.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
+        config: Config { version: 2, async_storage: true, ..Config::default() },
+    }).ok);
+    write(&engine, vec![
+        Command::StringSet { key: "image-string".into(), value: b"prefix".to_vec() },
+        Command::CommonExpire { key: "image-string".into(), ttl_ms: 3_600_000 },
+        Command::StringSet { key: "image-deleted".into(), value: b"gone".to_vec() },
+        Command::CommonDelete { key: "image-deleted".into() },
+        Command::HashSet { key: "image-hash".into(), field: "field".into(), value: b"value".to_vec() },
+        Command::SetAdd { key: "image-set".into(), member: b"member".to_vec() },
+        Command::SetAdd { key: "image-removed".into(), member: b"gone".to_vec() },
+        Command::SetRemove { key: "image-removed".into(), member: b"gone".to_vec() },
+        Command::ListPush { key: "image-list".into(), member: b"item".to_vec(), left: false },
+        Command::ZSetAdd { key: "image-zset".into(), member: b"member".to_vec(), score: 7.0 },
+        Command::FeatureAppend { key: "image-feature".into(),
+            points: vec![crate::types::FeaturePoint { timestamp_ms: 1, value: b"point".to_vec() }] },
+        Command::ControlStateSet { family: crate::types::ControlStateFamily::Counter,
+            key: "image-control".into(), timestamp_ms: 1, amount: 9 },
+    ]);
+    let prefix = read(&engine);
+    assert_eq!(prefix[0], CommandResponse::Bytes { value: Some(b"prefix".to_vec()) });
+    assert_eq!(prefix[1], CommandResponse::Bytes { value: None });
+    assert_eq!(prefix[5], CommandResponse::Members { members: Vec::new() });
+    let string_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "image-string");
+    engine.shards.with_state_mut(RECLAIM_DUMP_SHARD, |state| {
+        let shard = state.unwrap();
+        let release = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[string_bucket]);
+        assert_eq!(release.released_buckets, vec![string_bucket]);
+        assert!(release.released_blocks > 0);
+        assert_eq!(shard.strings().get("image-string").unwrap().record.retained_page_state(), (true, false));
+    });
+    let manifest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
+    let snapshot = decode_index_bytes(installable_image(&manifest).unwrap()).unwrap();
+    assert_eq!(snapshot.strings().get("image-string").unwrap().record.retained_page_state(), (true, false),
+        "the actual encoded image must carry the released String's dirty bit");
+    assert!(snapshot.bucket_index.bucket_map.values().any(|bucket| bucket.dirty()),
+        "the real captured image must exercise dirty-flag normalization");
+    let image_locations = snapshot.wal_resident_blocks.clone();
+    assert!(!image_locations.is_empty());
+    assert!(snapshot.bucket_index.bucket_map.values().any(|bucket| !bucket.tombstone_elements.is_empty()));
+    if with_tail {
+        write(&engine, vec![
+            Command::StringSet { key: "image-string".into(), value: b"tail".to_vec() },
+            Command::CommonExpire { key: "image-string".into(), ttl_ms: 7_200_000 },
+            Command::HashSet { key: "image-hash".into(), field: "tail".into(), value: b"later".to_vec() },
+            Command::SetRemove { key: "image-set".into(), member: b"member".to_vec() },
+            Command::CommonDelete { key: "image-list".into() },
+            Command::FeatureAppend { key: "image-feature".into(),
+                points: vec![crate::types::FeaturePoint { timestamp_ms: 2, value: b"later-point".to_vec() }] },
+            Command::ControlStateSet { family: crate::types::ControlStateFamily::Counter,
+                key: "image-control".into(), timestamp_ms: 2, amount: 4 },
+        ]);
+    }
+    let expected = read(&engine);
+    let deadlines = engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().expires_at_ms().clone()
+    });
+    assert!(!deadlines.is_empty());
+    let last_sequence = engine.wal_store().stats_without_rescan(RECLAIM_DUMP_SHARD).last_sequence;
+    assert_eq!(last_sequence > manifest.wal_sequence, with_tail);
+    let (records, truncated) = engine.wal_store().scan_decoded(RECLAIM_DUMP_SHARD, 0, u64::MAX, 1 << 20).unwrap();
+    assert!(!truncated);
+    let mut tail_claims = std::collections::BTreeMap::<u32, u64>::new();
+    for (_, record) in records.iter().filter(|(_, record)| record.sequence > manifest.wal_sequence) {
+        assert!(!record.outcomes.is_empty(), "this actual producer must exercise recorded-outcome replay");
+        for item in &record.outcomes {
+            let id = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, &item.object_key);
+            tail_claims.entry(id).or_insert(record.sequence);
+        }
+    }
+    assert_eq!(tail_claims.is_empty(), !with_tail);
+    if with_tail {
+        let control_key = control_state_family_key(crate::types::ControlStateFamily::Counter, "image-control");
+        for key in ["image-string", "image-hash", "image-set", "image-list", "image-feature", control_key.as_str()] {
+            let sequence = tail_claims.get(&engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, key))
+                .expect("every actual tail writer must have a recorded claim");
+            assert!(*sequence > manifest.wal_sequence && *sequence <= last_sequence);
+        }
+        let string_records: Vec<u64> = records.iter().map(|(_, record)| record)
+            .filter(|record| record.sequence > manifest.wal_sequence
+                && record.outcomes.iter().any(|item| item.object_key == "image-string"))
+            .map(|record| record.sequence).collect();
+        assert!(string_records.len() >= 2, "the real String write and TTL update must both be present");
+        assert_eq!(tail_claims[&string_bucket], string_records[0]);
+        assert!(string_records[0] < *string_records.last().unwrap());
+    }
+    assert!(!engine.index_path(RECLAIM_DUMP_SHARD).exists(),
+        "this fresh async case must reopen from its real manifest, not an equal-anchor base");
+    drop(engine);
+    let restored = open("restore-cache");
+    load(&restored);
+    assert_eq!(read(&restored), expected);
+    let image_string_bucket = restored.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "image-string");
+    restored.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        let shard = state.unwrap();
+        assert_eq!(shard.expires_at_ms(), &deadlines);
+        assert_eq!(shard.applied_wal_sequence, Some(last_sequence));
+        if with_tail {
+            assert!(shard.bucket_index.bucket_map.get(&image_string_bucket).unwrap().dirty(),
+                "post-image dirt must not be cleared after replay");
+            for (id, sequence) in &tail_claims {
+                let node = shard.bucket_index.bucket_map.get(id).unwrap();
+                assert!(node.dirty());
+                assert!(shard.dirty_objects.has_bucket(*id));
+                assert_eq!(node.first_dirty_wal_sequence, *sequence,
+                    "replay must preserve the earliest actual tail record, including repeated TTL writes");
+                assert_eq!(node.first_dirty_index_log_sequence, 0,
+                    "these async records never produced an IndexLog receipt");
+            }
+        } else {
+            assert_eq!(shard.strings().get("image-string").unwrap().record.retained_page_state(), (false, false));
+            assert!(shard.dirty_objects.is_empty());
+            assert!(shard.bucket_index.bucket_map.values().all(|bucket| {
+                !bucket.dirty() && bucket.first_dirty_wal_sequence == 0
+                    && bucket.first_dirty_index_log_sequence == 0
+                    && bucket.block_index.values().all(|block| !block.dirty())
+            }));
+            assert_eq!(shard.wal_resident_blocks, image_locations,
+                "cleaning image flags must not retire WAL-backed frames");
+            assert!(shard.bucket_index.bucket_map.values().any(|bucket| !bucket.tombstone_elements.is_empty()));
+        }
+    });
+    if !with_tail {
+        let plan = restored.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
+        assert!(plan.safe_to_reclaim, "{plan:?}");
+        let report = restored.apply_storage_wal_reclaim(plan);
+        assert!(report.applied, "{report:?}");
+        assert_eq!(read(&restored), expected);
+    } else {
+        restored.shards.with_state_mut(RECLAIM_DUMP_SHARD, |state| {
+            let shard = state.unwrap();
+            let release = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[image_string_bucket]);
+            assert_eq!(release.released_buckets, vec![image_string_bucket]);
+            assert!(release.released_blocks > 0);
+            assert_eq!(shard.strings().get("image-string").unwrap().record.retained_page_state(), (true, false),
+                "real replay dirt must survive; image normalization must not run after replay");
+        });
+        let cycle = restored.run_storage_manager_cycle(StorageManagerCycleRequest {
+            shard_id: RECLAIM_DUMP_SHARD,
+            min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
+            max_dump_buckets_per_round: 0,
+            enable_prepare: false, enable_evict: false, enable_expire: false,
+            enable_block_reclaim: true, enable_block_compaction: false, enable_index_gc: false,
+            ..StorageManagerCycleRequest::default()
+        });
+        let published = cycle.lifecycle_report.as_ref().and_then(|stage| stage.dump_manifest.as_ref())
+            .expect("replayed pending work must publish actual durable coverage");
+        assert_eq!(published.wal_sequence, last_sequence);
+        assert!(cycle.wal_reclaim_report.as_ref().expect("reclaim report").applied, "{cycle:?}");
+        assert_eq!(read(&restored), expected);
+        restored.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+            assert_eq!(state.unwrap().expires_at_ms(), &deadlines);
+        });
+    }
+    // A new live write must earn its claims from its own actual WAL/index append.
+    assert!(restored.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
+        config: Config { version: 3, async_storage: false, ..Config::default() },
+    }).ok);
+    write(&restored, vec![Command::SetAdd { key: "post-reopen-write".into(), member: b"new".to_vec() }]);
+    let post_reopen_bucket = restored.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "post-reopen-write");
+    restored.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        let node = state.unwrap().bucket_index.bucket_map.get(&post_reopen_bucket).unwrap();
+        assert!(node.dirty());
+        assert!(node.first_dirty_wal_sequence > manifest.wal_sequence);
+        assert!(node.first_dirty_index_log_sequence > 0);
+    });
+}
+
+#[test]
+fn installing_a_durable_image_cleans_its_prefix_before_replaying_current_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = dir.path().join("blocks");
+    let indexes = dir.path().join("indexes");
+    let open = |cache: &str| TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join(cache), &blocks, &indexes,
+    );
+    let engine = open("install-cache");
+    engine.load_shard(RECLAIM_DUMP_SHARD);
+    assert!(engine.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
+        config: Config { version: 2, async_storage: false, ..Config::default() },
+    }).ok);
+    for command in [
+        Command::SetAdd { key: "install-prefix".into(), member: b"kept".to_vec() },
+        Command::SetAdd { key: "install-removed".into(), member: b"gone".to_vec() },
+        Command::SetRemove { key: "install-removed".into(), member: b"gone".to_vec() },
+        Command::StringSet { key: "install-inline".into(), value: b"kept-inline".to_vec() },
+    ] {
+        assert!(engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD, command }).status.ok);
+    }
+    let inline_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "install-inline");
+    engine.shards.with_state_mut(RECLAIM_DUMP_SHARD, |state| {
+        let shard = state.unwrap();
+        let release = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[inline_bucket]);
+        assert_eq!(release.released_buckets, vec![inline_bucket]);
+        assert_eq!(shard.strings().get("install-inline").unwrap().record.retained_page_state(), (true, false));
+    });
+    let manifest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
+    assert_eq!(decode_index_bytes(installable_image(&manifest).unwrap()).unwrap()
+        .strings().get("install-inline").unwrap().record.retained_page_state(), (true, false));
+    engine.validate_bucket_dump_manifest(&manifest).unwrap();
+    assert_eq!(manifest.object_lifecycle.live_object_ids, 2);
+    assert_eq!(manifest.object_lifecycle.live_block_refs, 2);
+    let restored = decode_index_bytes(installable_image(&manifest).unwrap()).unwrap();
+    assert!(restored.bucket_index.bucket_map.values()
+        .any(|bucket| !bucket.tombstone_elements.is_empty()));
+    let mut legacy = manifest.clone();
+    legacy.version = 3;
+    legacy.object_lifecycle.live_object_ids += 1;
+    legacy.object_lifecycle.live_block_refs += 1;
+    legacy.dump_generation_id = bucket_dump_generation_id(&legacy);
+    legacy.checksum = bucket_dump_manifest_checksum(&legacy).unwrap();
+    engine.validate_bucket_dump_manifest(&legacy).unwrap();
+    legacy.object_lifecycle.live_block_refs += 1;
+    legacy.dump_generation_id = bucket_dump_generation_id(&legacy);
+    legacy.checksum = bucket_dump_manifest_checksum(&legacy).unwrap();
+    assert_eq!(engine.validate_bucket_dump_manifest(&legacy).unwrap_err().code,
+        "slot_dump_object_lifecycle_mismatch");
+    assert!(engine.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
+        config: Config { version: 3, async_storage: true, ..Config::default() },
+    }).ok);
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: RECLAIM_DUMP_SHARD,
+        command: Command::SetAdd { key: "install-tail".into(), member: b"later".to_vec() },
+    }).status.ok);
+    let tail_sequence = engine.wal_store().stats_without_rescan(RECLAIM_DUMP_SHARD).last_sequence;
+    assert!(tail_sequence > manifest.wal_sequence);
+    let prefix_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "install-prefix");
+    let tail_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "install-tail");
+    assert_ne!(prefix_bucket, tail_bucket);
+    engine.install_bucket_dump_manifest(&manifest).unwrap();
+    engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        let shard = state.unwrap();
+        assert_eq!(shard.strings().get("install-inline").unwrap().record.retained_page_state(), (false, false));
+        assert!(!shard.bucket_index.bucket_map.get(&prefix_bucket).unwrap().dirty());
+        assert!(shard.bucket_index.bucket_map.get(&tail_bucket).unwrap().dirty(),
+            "installation must not clear the actual suffix after replay");
+        assert_eq!(shard.bucket_index.bucket_map.get(&tail_bucket).unwrap().first_dirty_wal_sequence, tail_sequence);
+        assert_eq!(shard.bucket_index.bucket_map.get(&tail_bucket).unwrap().first_dirty_index_log_sequence, 0);
+        assert!(shard.dirty_objects.has_bucket(tail_bucket));
+        assert!(shard.bucket_index.bucket_map.values().any(|bucket| !bucket.tombstone_elements.is_empty()));
+    });
+    let check = |engine: &TemporalEngine| {
+        let inline = engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD,
+            command: Command::StringGet { key: "install-inline".into() } });
+        assert!(inline.status.ok);
+        assert_eq!(inline.response, CommandResponse::Bytes { value: Some(b"kept-inline".to_vec()) });
+        for (key, members) in [
+            ("install-prefix", vec![b"kept".to_vec()]),
+            ("install-removed", Vec::new()),
+            ("install-tail", vec![b"later".to_vec()]),
+        ] {
+            let result = engine.execute(ExecuteRequest { shard_id: RECLAIM_DUMP_SHARD,
+                command: Command::SetMembers { key: key.into() },
+            });
+            assert!(result.status.ok);
+            assert_eq!(result.response, CommandResponse::Members { members });
+        }
+    };
+    check(&engine);
+    drop(engine);
+    let reopened = open("install-reopen-cache");
+    let load = reopened.load_shard_with(LoadShardRequest {
+        shard_id: RECLAIM_DUMP_SHARD, load_version: 0, local_node_id: None,
+        shard_uri: String::new(), start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+        readonly: false, table_name: String::new(),
+    });
+    assert!(load.status.ok, "{:?}", load.status);
+    check(&reopened);
 }
 
 #[test]

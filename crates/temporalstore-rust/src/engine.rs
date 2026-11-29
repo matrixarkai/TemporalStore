@@ -72,6 +72,7 @@ mod zset_index_serde;
 mod seen_index_serde;
 mod bucket_dump_chain;
 use bucket_dump_chain::{chain_to_retain, installable_image, ChainLink};
+mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
 #[path = "engine/wal_application.rs"]
 mod wal_application;
@@ -79,8 +80,12 @@ mod wal_application;
 mod maintenance_log;
 #[path = "engine/portable_checkpoint.rs"]
 mod portable_checkpoint;
+pub(crate) use portable_checkpoint::{translate_portable_checkpoint_index, PortableCheckpointImage};
+pub(crate) use packed_blocks::decode_feature_block as decode_shared_wal_packed_block;
 mod storage_lifecycle_methods;
 pub(crate) use storage_lifecycle_methods::dump_gate_delays;
+#[cfg(test)]
+pub(crate) use storage_lifecycle_methods::calling_thread_wal_reclaim_plan_builds;
 pub use storage_lifecycle_methods::{
     eviction_sampler_buckets_scanned, reset_eviction_sampler_buckets_scanned,
     reset_storage_plan_build_counts, storage_plan_build_counts,
@@ -109,6 +114,12 @@ pub use self::bucket_dump_io::{
 };
 mod command_validation;
 pub mod resource_blobs;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_FAST_READ_OWNER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 #[path = "engine/engine_quota.rs"]
 pub mod quota;
 pub(crate) mod eviction_sampler;
@@ -162,6 +173,7 @@ pub use shard_write_guard::{
 };
 #[path = "engine/shard_guard.rs"]
 pub mod shard_guard;
+mod shard_state_registry;
 #[path = "engine/engine_compaction.rs"]
 mod compaction;
 // The maintenance round in `data_node` asks this before compacting; see the function's doc.
@@ -170,6 +182,8 @@ pub use compaction::{
     reset_container_batch_counts, CONTAINER_BATCH_ELEMENT_CAP,
 };
 mod storage_reporting;
+mod selected_owner_absence;
+mod qualified_empty_owners;
 #[path = "engine/engine_hashing.rs"]
 pub(crate) mod hashing;
 mod bucket_store;
@@ -202,6 +216,8 @@ pub(crate) use container_blocks::{
 pub(crate) use hashing::{reset_routing_bucket_derivations, routing_bucket_derivations};
 mod recorded_map;
 mod object_record;
+mod filed_string_rows;
+mod object_rows;
 // `pub(crate)`: a replication payload names the range it carries, and those payloads live
 // outside this module.
 pub(crate) mod routing_range_stamp;
@@ -275,7 +291,6 @@ use crate::engine::timestamped_series::TimestampedSeries as _;
 #[derive(Debug, Clone)]
 pub struct TemporalEngine {
     shards: Arc<shard_guard::ShardsLock>,
-    serving_admission: Arc<parking_lot::FairMutex<()>>,
     cache: MultiLayerCache,
     block_store: BlockStore,
     wal_store: LocalWriteAheadLogStore,
@@ -288,15 +303,6 @@ pub struct TemporalEngine {
     index_scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
     configs: Arc<RwLock<HashMap<ShardId, Config>>>,
     infos: Arc<RwLock<HashMap<ShardId, ShardInfo>>>,
-    /// When a read served under the SHARED shard lock last touched each routing bucket.
-    ///
-    /// The ordinary read path stamps `ShardState::bucket_recency` after it executes, which needs
-    /// the shard WRITE lock; the read-only fast path holds only the shared lock and cannot. A read
-    /// that left no stamp would make a bucket read all day look idle to eviction, so the fast path
-    /// leaves it here instead and an eviction round folds it into each shard's `bucket_recency`
-    /// (`fold_fast_read_recency`) before it ranks buckets. Bounded by shards x buckets, the same
-    /// bound as the map it feeds. Not durable, like `bucket_recency`.
-    fast_read_recency: Arc<std::sync::Mutex<HashMap<(ShardId, u32), u64>>>,
     admissions: Arc<RwLock<HashMap<AdmissionScope, AdmissionState>>>,
     context_embedding_indexes: Arc<RwLock<crate::llm_context::EmbeddingIndexRegistry>>,
     /// Per-shard read and write rate limits. Empty and inert unless something sets a limit, or the
@@ -324,6 +330,12 @@ pub struct TemporalEngine {
     /// The sliced compaction pass each shard has in flight, if any. One slot per shard so a slice
     /// holds only its own shard's lock; see `compaction_slices.rs`.
     compaction_passes: Arc<std::sync::Mutex<HashMap<ShardId, recovery_sweep_compact::PassSlot>>>,
+    /// Metrics-only directory of incarnation-bound summary caches. Each entry
+    /// coalesces its own refresh; no listing runs under this directory mutex.
+    /// Lifecycle retirement detaches the matching entry without waiting for refresh.
+    scrape_bucket_summaries: Arc<
+        std::sync::Mutex<BTreeMap<ShardId, Arc<prometheus_metrics::ScrapeBucketEntry>>>,
+    >,
     /// Slabs a compaction round vacated in MEMORY but whose new index never reached disk.
     ///
     /// Compaction advances no applied sequence and emits no record, so the durable index is the
@@ -574,10 +586,8 @@ impl TemporalEngine {
             .get(&shard_id)
             .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
             .unwrap_or((0, u32::MAX));
-        let mut shards = self.shards.write().expect("engine lock poisoned");
-        let Some(shard) = shards.get_mut(&shard_id) else {
-            return;
-        };
+        self.shards.with_state_mut(shard_id, |state| {
+        let Some(shard) = state else { return; };
         storage_bucket_internals::rebuild_bucket_first_index(
             shard_id,
             shard,
@@ -589,24 +599,9 @@ impl TemporalEngine {
         // source, with nothing in between that could change the answer -- so the flags refresh,
         // and the duplicate scan does not.
         storage_bucket_internals::refresh_bucket_runtime_flags_after_reconstruct(shard);
+        });
     }
 
-    /// Take the shard table's write lock, marking the region for the lock-hold measurement.
-    ///
-    /// Identical to `self.shards.write()` in every observable way except that the served-index
-    /// encode can tell whether it is running inside the region. Maintenance paths take this one
-    /// so a guard can state what they do while holding it.
-    fn shards_write_marked(&self) -> MarkedShardWriteGuard<'_> {
-        MarkedShardWriteGuard::new(self.shards.write().expect("engine lock poisoned"))
-    }
-
-    /// Take the shard table's read lock, marking the region for the lock-hold measurement.
-    ///
-    /// Identical to `self.shards.read()` in every observable way except that the block-read
-    /// counter can tell whether it is running inside the region.
-    fn shards_read_marked(&self) -> MarkedShardReadGuard<'_> {
-        MarkedShardReadGuard::new(self.shards.read().expect("engine lock poisoned"))
-    }
 
     /// Read one live block off the block store, counted against the shard-table guard.
     ///
@@ -789,7 +784,7 @@ impl TemporalEngine {
     }
 
     pub fn execute(&self, request: ExecuteRequest) -> ExecuteResponse {
-        self.execute_with_storage_override(request, None, Vec::new())
+        self.execute_with_storage_override(request, None, Vec::new(), false)
     }
 
     /// Apply `request`, attaching `blocks` to its log record instead of whatever this node
@@ -807,11 +802,30 @@ impl TemporalEngine {
         request: ExecuteRequest,
         blocks: Vec<crate::wal::StagedBlock>,
     ) -> ExecuteResponse {
-        self.execute_with_storage_override(request, None, blocks)
+        self.execute_with_storage_override(request, None, blocks, false)
+    }
+
+    pub(crate) fn execute_shared_wal_command(
+        &self,
+        request: ExecuteRequest,
+        blocks: Vec<crate::wal::StagedBlock>,
+    ) -> ExecuteResponse {
+        self.execute_with_storage_override(request, None, blocks, true)
+    }
+
+    pub(crate) fn stage_shared_wal_command_for_file_restore(
+        &self,
+        request: ExecuteRequest,
+        blocks: Vec<crate::wal::StagedBlock>,
+    ) -> ExecuteResponse {
+        let _restoring = WalReplayGuard::enter();
+        // The remote WAL remains the recovery source until the entire tail has
+        // been installed and one complete local image has been committed.
+        self.execute_with_storage_override(request, Some(false), blocks, true)
     }
 
     pub fn execute_durable(&self, request: ExecuteRequest) -> ExecuteResponse {
-        self.execute_with_storage_override(request, Some(false), Vec::new())
+        self.execute_with_storage_override(request, Some(false), Vec::new(), false)
     }
 
     /// Apply a committed raft entry to the state machine, durably (fsync'd WAL) but with a
@@ -839,7 +853,7 @@ impl TemporalEngine {
     ) -> ExecuteResponse {
         let _guard = RaftApplyGuard::enter();
         let _clock = ReplayClockGuard::enter(leader_time_ms);
-        self.execute_with_storage_override(request, Some(false), Vec::new())
+        self.execute_with_storage_override(request, Some(false), Vec::new(), false)
     }
 
     /// Apply a batch of committed raft entries to the state machine. Under
@@ -884,7 +898,7 @@ impl TemporalEngine {
         let mut responses = Vec::with_capacity(requests.len());
         for (request, leader_time_ms) in requests {
             let _clock = ReplayClockGuard::enter(leader_time_ms);
-            responses.push(self.execute_with_storage_override(request, Some(false), Vec::new()));
+            responses.push(self.execute_with_storage_override(request, Some(false), Vec::new(), false));
         }
         let barrier = batch_guard.take_barrier();
         drop(batch_guard);
@@ -956,10 +970,10 @@ impl TemporalEngine {
         };
         match replication_mode {
             EventReplicationMode::SyncStorage => {
-                self.execute_with_storage_override(request, Some(false), Vec::new())
+                self.execute_with_storage_override(request, Some(false), Vec::new(), false)
             }
             EventReplicationMode::AsyncStorage => {
-                self.execute_with_storage_override(request, Some(true), Vec::new())
+                self.execute_with_storage_override(request, Some(true), Vec::new(), false)
             }
             EventReplicationMode::Raft | EventReplicationMode::Inherit => self.execute(request),
         }
@@ -1011,18 +1025,6 @@ impl TemporalEngine {
             .unwrap_or(false)
     }
 
-    /// Record that a read served under the shared shard lock touched `routing_bucket`.
-    ///
-    /// One short mutex hold and one map insert; see `fast_read_recency` for why the stamp cannot go
-    /// into the shard directly.
-    fn note_fast_read_recency(&self, shard_id: ShardId, routing_bucket: u32) {
-        let now = now_ms();
-        self.fast_read_recency
-            .lock()
-            .expect("fast read recency lock poisoned")
-            .insert((shard_id, routing_bucket), now);
-    }
-
     /// Move the stamps the read fast path left into each shard's `bucket_recency`, keeping the
     /// later of the two for a bucket both have touched.
     ///
@@ -1030,25 +1032,28 @@ impl TemporalEngine {
     /// shard write lock only when a stamp is waiting, and eviction rounds are periodic, not on the
     /// serving path.
     pub(crate) fn fold_fast_read_recency(&self) {
-        let pending = {
-            let mut stamps = self
-                .fast_read_recency
-                .lock()
-                .expect("fast read recency lock poisoned");
-            if stamps.is_empty() {
-                return;
-            }
-            std::mem::take(&mut *stamps)
-        };
-        let mut shards = self.shards.write().expect("engine lock poisoned");
-        for ((shard_id, routing_bucket), stamped_ms) in pending {
-            if let Some(shard) = shards.get_mut(&shard_id) {
-                let slot = shard.bucket_recency.entry(routing_bucket).or_insert(0);
-                if *slot < stamped_ms {
-                    *slot = stamped_ms;
+        for shard_id in self.shards.shard_ids() {
+            self.fold_fast_read_recency_for_shard(shard_id);
+        }
+    }
+
+    pub(crate) fn fold_fast_read_recency_for_shard(&self, shard_id: ShardId) {
+        let Some(owner) = self.shards.handle(shard_id) else { return; };
+        // Detach only this incarnation's ordered map, then release its stamp
+        // mutex before waiting for its shard guard. No peer payload is scanned.
+        let pending = owner.take_fast_read_recency();
+        if pending.is_empty() { return; }
+        // A delayed fold must not look up the ID again and mutate a replacement.
+        self.shards.with_handle_state_mut(&owner, |state| {
+            if let Some(shard) = state {
+                for (&bucket, &stamp) in &pending {
+                    let slot = shard.bucket_recency.entry(bucket).or_insert(0);
+                    *slot = (*slot).max(stamp);
                 }
             }
-        }
+        });
+        // Map nodes are destroyed after the owner guard, never under registry metadata.
+        drop(pending);
     }
 
     fn execute_with_storage_override(
@@ -1056,6 +1061,7 @@ impl TemporalEngine {
         request: ExecuteRequest,
         async_storage_override: Option<bool>,
         mut carried_blocks: Vec<crate::wal::StagedBlock>,
+        shared_wal_replay: bool,
     ) -> ExecuteResponse {
         // The flags every write asks about are read from the environment once for this operation:
         // see `env_flag::OperationEnv`.
@@ -1104,12 +1110,13 @@ impl TemporalEngine {
                 return response;
             }
         }
-        let mut shards = self.shards.write().expect("engine lock poisoned");
-        let Some(shard) = shards.get_mut(&request.shard_id) else {
-            return ExecuteResponse {
+        let shard_id = request.shard_id;
+        let mutation = self.shards.with_state_mut(shard_id, |state| {
+        let Some(shard) = state else {
+            return Err(ExecuteResponse {
                 status: Status::error("shard_not_loaded", "shard is not loaded on this server"),
                 response: CommandResponse::Empty,
-            };
+            });
         };
         let command = request.command;
         let write_command = is_write_command(&command);
@@ -1131,16 +1138,25 @@ impl TemporalEngine {
         if let Some(async_storage) = async_storage_override {
             config.async_storage = async_storage;
         }
-        // A synchronous string write stores its value once, in the record it acks on. From here
-        // on it takes the same storage placement an asynchronous write does (value in the log,
-        // no block-store copy, no per-write index delta) while `sync` below stays true, so the ack
-        // still waits for the WAL barrier. Not under replay or a replicated apply, whose
-        // placement is decided elsewhere.
+        // Synchronous writes still wait on the engine WAL. A replicated cache
+        // insert can keep its bytes there until normal storage maintenance
+        // materializes them, just like a standalone synchronous string write.
+        let raft_insert_uses_wal_placement = || {
+            matches!(
+                &command,
+                Command::StringSetConditional {
+                    condition: crate::types::StringSetCondition::IfNotExists,
+                    return_old: false,
+                    keep_ttl: false,
+                    ..
+                }
+            ) && crate::wal::wal_data_only_enabled()
+        };
         let value_once = writes_string_block
             && !config.async_storage
             && !bulk_ingest_mode()
             && !replaying_wal()
-            && !raft_applying()
+            && (!raft_applying() || raft_insert_uses_wal_placement())
             && sync_value_once_enabled();
         let defer_storage = config.async_storage || value_once;
         let table_admission_enabled = (if write_command {
@@ -1158,20 +1174,20 @@ impl TemporalEngine {
         // a retryable status so a concurrent write cannot interleave with replay -- which
         // would regress the WAL anchor and double-apply on the next restart. The replay
         // thread re-drives records under replaying_wal(), which bypasses this gate.
-        if !replaying_wal() && info.recovering {
-            return ExecuteResponse {
+        if !replaying_wal() && !shared_wal_replay && info.recovering {
+            return Err(ExecuteResponse {
                 status: Status::error(
                     "shard_not_loaded",
                     "shard is recovering (WAL replay in progress)",
                 ),
                 response: CommandResponse::Empty,
-            };
+            });
         }
         if info.readonly && write_command {
-            return ExecuteResponse {
+            return Err(ExecuteResponse {
                 status: Status::error("readonly_shard", "readonly shard rejects write command"),
                 response: CommandResponse::Empty,
-            };
+            });
         }
         let start_routing_bucket = info.start_routing_bucket;
         let end_routing_bucket = info.end_routing_bucket;
@@ -1225,10 +1241,10 @@ impl TemporalEngine {
                 info.table_name.as_deref(),
             )
             {
-                return ExecuteResponse {
+                return Err(ExecuteResponse {
                     status,
                     response: CommandResponse::Empty,
-                };
+                });
             }
         }
         // Exempt under raft apply and under replay, with the admission limits just above. The
@@ -1250,13 +1266,13 @@ impl TemporalEngine {
                 .map(|limit| self.block_store.slab_summary().total_known_physical_bytes >= limit)
                 .unwrap_or(false)
         {
-            return ExecuteResponse {
+            return Err(ExecuteResponse {
                 status: Status::error(
                     "storage_quota_exceeded",
                     "shard maxmemory_bytes limit has been reached",
                 ),
                 response: CommandResponse::Empty,
-            };
+            });
         }
         // Command preconditions are a LEADER-time gate: a command only reaches the WAL after
         // passing them on the leader. WAL replay re-applies already-committed effects (like
@@ -1273,10 +1289,10 @@ impl TemporalEngine {
                 shard,
                 &command,
             ) {
-                return ExecuteResponse {
+                return Err(ExecuteResponse {
                     status,
                     response: CommandResponse::Empty,
-                };
+                });
             }
         }
         // Start this write with nothing staged, so a block put aside by a command that never
@@ -1296,6 +1312,16 @@ impl TemporalEngine {
             &command,
             shard,
             config.feature_max_size,
+        );
+        // A WRITE THAT REPLACES A RANGE OF A SERIES takes points out and puts others in, so the size
+        // after it can equal or exceed the size before while the MEMBERSHIP is not the one the blocks
+        // give back: `delta_key_state_change` compares sizes and misses it. These commands state the
+        // series they leave.
+        let feature_range_replaced = matches!(
+            &command,
+            Command::FeatureReplace { .. }
+                | Command::WindowReduceRollup { .. }
+                | Command::WindowReduceRemove { .. }
         );
         let context_embedding_command =
             Self::command_updates_context_embedding(&command).then(|| command.clone());
@@ -1401,7 +1427,9 @@ impl TemporalEngine {
             // post-apply.
             let touched_container_elements =
                 command_touched_container_elements(&command, shard);
-            if object_keys.is_empty() {
+            // A mutating TTL has already filed its lazy-expiry deletions.
+            let expiry_maintained_index = matches!(&command, Command::CommonTtl { .. });
+            if object_keys.is_empty() && !expiry_maintained_index {
                 rebuild_bucket_block_ownership(
                     request.shard_id,
                     shard,
@@ -1501,7 +1529,7 @@ impl TemporalEngine {
                     Command::HashDelete { .. } => storage_bucket_internals::hash_delete_maintained(),
                     _ => false,
                 };
-            let maintained_bucket_index = hash_index_filed.is_some()
+            let maintained_bucket_index = expiry_maintained_index || hash_index_filed.is_some()
                 || (!shard.bucket_index.bucket_map.is_empty()
                     && !object_keys.is_empty()
                     && (matches!(&command, Command::SetAdd { .. } | Command::SetAddMany { .. })
@@ -1729,13 +1757,13 @@ impl TemporalEngine {
                         // a fire-and-forget commit, so its append errors stay best-effort and do
                         // not fail the command.) We also skip the index anchor + persist below, so
                         // durable state never advances past a write the WAL did not accept.
-                        return ExecuteResponse {
+                        return Err(ExecuteResponse {
                             status: Status::error(
                                 "wal_commit_failed",
                                 format!("durable WAL commit failed: {err}"),
                             ),
                             response: CommandResponse::Empty,
-                        };
+                        });
                     } else {
                         // Async / bulk mode is a fire-and-forget commit, so an append error does
                         // NOT fail the command (the ack path is intentionally best-effort here).
@@ -1806,6 +1834,7 @@ impl TemporalEngine {
                 // the 8,838 allocations a message write cost, and the reason filling a node cost
                 // the square of its length.
                 let key_state_changed = feature_trimmed_membership
+                    || feature_range_replaced
                     || delta_key_state_change(
                         shard,
                         &delta_command_keys,
@@ -1875,7 +1904,15 @@ impl TemporalEngine {
                 }
             }
         }
-        // Release the `shards` write lock BEFORE the durable barrier. A concurrent same-shard
+        Ok((pending_barrier_seq,
+            writes_string_block, context_embedding_command, outcome.response))
+        });
+        let (pending_barrier_seq,
+            writes_string_block, context_embedding_command, response) = match mutation {
+            Ok(deferred) => deferred,
+            Err(response) => return response,
+        };
+        // Release the shard owner before the durable barrier. A concurrent same-shard
         // writer can now acquire it, mutate + reserve its own WAL sequence, and enter the
         // group-commit queue WHILE this writer's fdatasync is in flight -- the coalescing window
         // that makes group commit engage (fewer fsyncs than writes). The in-memory mutation and
@@ -1883,7 +1920,6 @@ impl TemporalEngine {
         // order holds regardless of how the (order-independent) barriers interleave. When the
         // concurrent-commit gate is OFF, `pending_barrier_seq` is None and the barrier below is a
         // no-op, so this is byte-identical to the prior in-lock append_with_sync path.
-        drop(shards);
         if let Some(barrier_seq) = pending_barrier_seq {
             if coalesced_apply_batch_active() {
                 // Defer to the single coalesced barrier issued for the whole batch by
@@ -1925,7 +1961,7 @@ impl TemporalEngine {
         }
         ExecuteResponse {
             status: Status::ok(),
-            response: outcome.response,
+            response,
         }
     }
 
@@ -1986,25 +2022,11 @@ impl TemporalEngine {
                 | Command::ControlStateQuery { .. }
                 | Command::ControlStateSelectionQuery { .. }
                 | Command::SeenCard { .. }
+                | Command::ZSetRange { .. }
+                | Command::SetMembers { .. }
+                | Command::ListRange { .. }
         );
         if !read_command {
-            return None;
-        }
-        // A shard replaying its WAL on load is present but not yet serving (keeps it in
-        // PartitionLoadStage::LOADING). The durable / replicated read routes reach this fast
-        // path BEFORE execute_with_storage_override's recovering gate, so without this a read
-        // would be served from half-reconstructed state (and skip admission). Decline the fast
-        // path while recovering so the slow path rejects uniformly with a retryable
-        // shard_not_loaded. The replay thread reads under replaying_wal(), which bypasses this.
-        if !replaying_wal()
-            && self
-                .infos
-                .read()
-                .expect("info lock poisoned")
-                .get(&request.shard_id)
-                .map(|info| info.recovering)
-                .unwrap_or(false)
-        {
             return None;
         }
         // The addresses come from the shard index and the BYTES come from the block store, so
@@ -2013,16 +2035,36 @@ impl TemporalEngine {
         // stopped all writes on the shard for as many reads as the value had fields. See
         // `FastPathRead` for why releasing first is safe and what the one scope still buys.
         let hold_guard_across_reads = shard_write_guard::serving_holds_guard_across_reads();
-        let (plan, _held_across_reads, _wal_snapshot, _slab_snapshot) = {
-            let shards = self.shards_read_marked();
-            let Some(shard) = shards.get(&request.shard_id) else {
-                return Some(ExecuteResponse {
+        // The error arm is a final fast-path outcome, including a diagnostic read
+        // served with the owner held or a command that must fall back.
+        #[cfg(test)]
+        if let Some(before_owner) = BEFORE_FAST_READ_OWNER.with(|slot| slot.borrow_mut().take()) {
+            before_owner();
+        }
+        let Some(owner) = self.shards.handle(request.shard_id) else {
+            return Some(ExecuteResponse {
+                status: Status::error("shard_not_loaded", "shard is not loaded on this server"),
+                response: CommandResponse::Empty,
+            });
+        };
+        let captured = self.shards.with_handle_state(&owner, |shard| {
+            let Some(shard) = shard else {
+                return Err(Some(ExecuteResponse {
                     status: Status::error("shard_not_loaded", "shard is not loaded on this server"),
                     response: CommandResponse::Empty,
-                });
+                }));
             };
+            // Check readiness while holding the owner. Unload publishes recovering
+            // under that owner before dropping it to drain publication. Replay keeps
+            // its bypass, while other recovering reads fall through to the slow gate.
+            if !replaying_wal()
+                && self.infos.read().expect("info lock poisoned")
+                    .get(&request.shard_id).is_some_and(|info| info.recovering)
+            {
+                return Err(None);
+            }
             if shard.bucket_index.bucket_map.is_empty() && shard_has_model_entries(shard) {
-                return None;
+                return Err(None);
             }
             let plan = match &request.command {
                 Command::StringGet { key } => {
@@ -2032,7 +2074,7 @@ impl TemporalEngine {
                         .map(|expires_at| *expires_at <= resolve_now_ms())
                         .unwrap_or(false)
                     {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::String {
@@ -2052,7 +2094,7 @@ impl TemporalEngine {
                         .map(|expires_at| *expires_at <= resolve_now_ms())
                         .unwrap_or(false)
                     {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::Hash {
@@ -2081,7 +2123,7 @@ impl TemporalEngine {
                         .map(|expires_at| *expires_at <= resolve_now_ms())
                         .unwrap_or(false)
                     {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::StringShared {
@@ -2105,7 +2147,7 @@ impl TemporalEngine {
                         .map(|expires_at| *expires_at <= resolve_now_ms())
                         .unwrap_or(false)
                     {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::HashField {
@@ -2131,7 +2173,7 @@ impl TemporalEngine {
                         .map(|expires_at| *expires_at <= resolve_now_ms())
                         .unwrap_or(false)
                     {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     let bound = self.feature_read_bound(request.shard_id);
@@ -2164,7 +2206,7 @@ impl TemporalEngine {
                         .map(|expires_at| *expires_at <= resolve_now_ms())
                         .unwrap_or(false)
                     {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     let bound = self.feature_read_bound(request.shard_id);
@@ -2197,7 +2239,7 @@ impl TemporalEngine {
                         .map(|expires_at| *expires_at <= resolve_now_ms())
                         .unwrap_or(false)
                     {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::FeatureRange {
@@ -2229,12 +2271,12 @@ impl TemporalEngine {
                         .map(|expires_at| *expires_at <= resolve_now_ms())
                         .unwrap_or(false)
                     {
-                        return None;
+                        return Err(None);
                     }
                     // A spec admission would refuse is answered by the ordinary path, with its
                     // status; this one only serves what the ordinary path would have served.
                     if crate::engine::window_reduce_rank::validate_spec(spec).is_err() {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     let now_ms = resolve_now_ms();
@@ -2263,11 +2305,11 @@ impl TemporalEngine {
                             .map(|expires_at| *expires_at <= now_ms)
                             .unwrap_or(false)
                     }) {
-                        return None;
+                        return Err(None);
                     }
                     // A batch admission would refuse is answered by the ordinary path, with its status.
                     if window_reduce_fan_in::validate_batch(queries).is_err() {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::WindowReduceRankBatch {
@@ -2296,12 +2338,12 @@ impl TemporalEngine {
                             .map(|expires_at| *expires_at <= now_ms)
                             .unwrap_or(false)
                     }) {
-                        return None;
+                        return Err(None);
                     }
                     if window_reduce_fan_in::validate_keys(keys).is_err()
                         || crate::engine::window_reduce_rank::validate_spec(spec).is_err()
                     {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::WindowReduceFanIn {
@@ -2320,7 +2362,7 @@ impl TemporalEngine {
                         .map(|expires_at| *expires_at <= resolve_now_ms())
                         .unwrap_or(false)
                     {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     let fields = shard.bucket_index.hashes.get(key);
@@ -2347,21 +2389,23 @@ impl TemporalEngine {
                 | Command::ListLen { key }
                 | Command::SetScan { key, .. }
                 | Command::SetCard { key }
-                | Command::SetIsMember { key, .. } => {
+                | Command::SetIsMember { key, .. }
+                | Command::ZSetRange { key, .. }
+                | Command::SetMembers { key } => {
                     if shard
                         .expires_at_ms()
                         .get(key.as_str())
                         .map(|expires_at| *expires_at <= resolve_now_ms())
                         .unwrap_or(false)
                     {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     // ANSWERED UNDER THE GUARD: each of these is a lookup or a bounded walk of a
                     // resident map, with no block to read afterwards, so there is nothing to pin.
                     // A key the map does not name, or a set read the map is not allowed to serve,
                     // is left to the ordinary path, which knows the fallbacks.
-                    let response = index_only_read(shard, &request.command)?;
+                    let response = index_only_read(shard, &request.command).ok_or(None)?;
                     FastPathRead::Response {
                         response,
                         routing_bucket: block_routing_bucket(
@@ -2379,7 +2423,7 @@ impl TemporalEngine {
                 Command::ControlStateCount { key, start_ms, end_ms }
                 | Command::ControlStateQuery { key, start_ms, end_ms, .. } => {
                     if control_key_lapsed(shard, key) || self.control_rollup_on(request.shard_id) {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     let value = match &request.command {
@@ -2414,7 +2458,7 @@ impl TemporalEngine {
                 }
                 Command::SeenCard { key } => {
                     if control_key_lapsed(shard, key) {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::Answer {
@@ -2431,7 +2475,7 @@ impl TemporalEngine {
                 }
                 Command::ControlStateSelectionQuery { key } => {
                     if control_key_lapsed(shard, key) {
-                        return None;
+                        return Err(None);
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::Value {
@@ -2446,21 +2490,57 @@ impl TemporalEngine {
                         ),
                     }
                 }
-                _ => return None,
+                Command::ListRange { key, start, stop } => {
+                    if shard
+                        .expires_at_ms()
+                        .get(key.as_str())
+                        .map(|expires_at| *expires_at <= resolve_now_ms())
+                        .unwrap_or(false)
+                    {
+                        return Err(None);
+                    }
+                    let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
+                    // THE ADDRESSES ARE TAKEN UNDER THE GUARD AND THE BLOCKS ARE READ AFTER IT DROPS,
+                    // as a hash read does: the window is copied, and pinned if any of it is still in
+                    // the log.
+                    FastPathRead::List {
+                        key: key.as_str(),
+                        window: execute_on_shard::list_range_window(shard, key, *start, *stop),
+                        routing_bucket: block_routing_bucket(
+                            key,
+                            start_routing_bucket,
+                            end_routing_bucket,
+                        ),
+                    }
+                }
+                _ => return Err(None),
             };
             let wal_snapshot = plan.pin_log_locations(&self.block_store, request.shard_id);
-            let slab_snapshot = plan.pin_feature_slabs(&self.block_store);
-            // The measurement's control arm carries the guard out of this block so the reads
-            // below still happen inside the region. `None` in every shipped build, which is what
-            // makes the guard drop here.
-            let held = if hold_guard_across_reads {
-                Some(shards)
-            } else {
-                None
+            let slab_snapshot = match plan.pin_feature_slabs(&self.block_store) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return Err(Some(ExecuteResponse {
+                    status: Status::error("slab_read_unavailable", error.to_string()),
+                    response: CommandResponse::Empty,
+                })),
             };
-            (plan, held, wal_snapshot, slab_snapshot)
+            if hold_guard_across_reads {
+                return Err(self.serve_fast_path_read(request, plan, &owner));
+            }
+            Ok((plan, wal_snapshot, slab_snapshot))
+        });
+        let (plan, _wal_snapshot, _slab_snapshot) = match captured {
+            Ok(capture) => capture,
+            Err(response) => return response,
         };
+        self.serve_fast_path_read(request, plan, &owner)
+    }
 
+    fn serve_fast_path_read(
+        &self,
+        request: &ExecuteRequest,
+        plan: FastPathRead<'_>,
+        owner: &shard_guard::ShardHandle,
+    ) -> Option<ExecuteResponse> {
         #[cfg(test)]
         if let Some(after) = AFTER_FAST_READ_PLAN.with(|slot| slot.borrow_mut().take()) {
             after();
@@ -2475,7 +2555,7 @@ impl TemporalEngine {
                 // The ordinary read path stamps the bucket's recency; this one cannot reach the
                 // shard's map under the shared lock, so it leaves the stamp for eviction to fold.
                 // Stamped before the absent-key answer below, as the ordinary path does.
-                self.note_fast_read_recency(request.shard_id, routing_bucket);
+                owner.note_fast_read_recency(routing_bucket, now_ms());
                 // THE SHARD HAS ALREADY SAID NO, SO NOTHING BELOW IT IS ASKED.
                 //
                 // `address` comes from the string row or its named primary bucket locator,
@@ -2549,7 +2629,7 @@ impl TemporalEngine {
                 filters,
                 rows,
             } => {
-                self.note_fast_read_recency(request.shard_id, routing_bucket);
+                owner.note_fast_read_recency(routing_bucket, now_ms());
                 if rows {
                     // A SEQUENCE READ: each row is decoded where it sits in the block, and the rows
                     // every filter holds for are answered. The window is capped before the filters,
@@ -2636,9 +2716,9 @@ impl TemporalEngine {
                 end_routing_bucket,
                 now_ms,
             } => {
-                self.note_fast_read_recency(
-                    request.shard_id,
+                owner.note_fast_read_recency(
                     block_routing_bucket(key, start_routing_bucket, end_routing_bucket),
+                    crate::engine::now_ms(),
                 );
                 let ranked = window_reduce_rank_read::serve_snapshot(
                     &self.cache,
@@ -2656,11 +2736,34 @@ impl TemporalEngine {
                     response: CommandResponse::WindowReduceRanking { ranked },
                 })
             }
+            FastPathRead::List {
+                key,
+                window,
+                routing_bucket,
+            } => {
+                owner.note_fast_read_recency(routing_bucket, now_ms());
+                // A block that cannot be read declines the fast path, so the ordinary path answers
+                // instead of this one answering short.
+                let members = execute_on_shard::read_list_window(
+                    &self.cache,
+                    &self.block_store,
+                    request.shard_id,
+                    key,
+                    &window,
+                    routing_bucket,
+                )
+                .into_iter()
+                .collect::<Option<Vec<_>>>()?;
+                Some(ExecuteResponse {
+                    status: Status::ok(),
+                    response: CommandResponse::Members { members },
+                })
+            }
             FastPathRead::Response {
                 response,
                 routing_bucket,
             } => {
-                self.note_fast_read_recency(request.shard_id, routing_bucket);
+                owner.note_fast_read_recency(routing_bucket, now_ms());
                 Some(ExecuteResponse {
                     status: Status::ok(),
                     response,
@@ -2675,9 +2778,9 @@ impl TemporalEngine {
             } => {
                 let mut rankings = Vec::with_capacity(queries.len());
                 for (query, taken) in queries.iter().zip(held) {
-                    self.note_fast_read_recency(
-                        request.shard_id,
+                    owner.note_fast_read_recency(
                         block_routing_bucket(&query.key, start_routing_bucket, end_routing_bucket),
+                        crate::engine::now_ms(),
                     );
                     rankings.push(window_reduce_rank_read::serve_snapshot(
                         &self.cache,
@@ -2705,9 +2808,9 @@ impl TemporalEngine {
                 now_ms,
             } => {
                 for key in keys {
-                    self.note_fast_read_recency(
-                        request.shard_id,
+                    owner.note_fast_read_recency(
                         block_routing_bucket(key, start_routing_bucket, end_routing_bucket),
+                        crate::engine::now_ms(),
                     );
                 }
                 let ranked = window_reduce_rank_read::serve_many_snapshots(
@@ -2730,7 +2833,7 @@ impl TemporalEngine {
                 value,
                 routing_bucket,
             } => {
-                self.note_fast_read_recency(request.shard_id, routing_bucket);
+                owner.note_fast_read_recency(routing_bucket, now_ms());
                 Some(ExecuteResponse {
                     status: Status::ok(),
                     response: CommandResponse::Integer { value },
@@ -2740,7 +2843,7 @@ impl TemporalEngine {
                 value,
                 routing_bucket,
             } => {
-                self.note_fast_read_recency(request.shard_id, routing_bucket);
+                owner.note_fast_read_recency(routing_bucket, now_ms());
                 Some(ExecuteResponse {
                     status: Status::ok(),
                     response: CommandResponse::Bytes { value },
@@ -2752,29 +2855,39 @@ impl TemporalEngine {
                 routing_bucket,
                 range,
             } => {
-                self.note_fast_read_recency(request.shard_id, routing_bucket);
-                // The shard has already said whether the key is there; an absent key reads nothing.
-                let bytes = match address {
-                    Some(address) => Some(read_block_shared(
-                        &self.cache,
-                        &self.block_store,
-                        request.shard_id,
-                        &address,
-                        BlockIdentity::of(request.shard_id, "string", key, None),
-                        Some(routing_bucket),
-                    )?),
-                    None => None,
-                };
+                owner.note_fast_read_recency(routing_bucket, now_ms());
                 let response = match range {
                     None => CommandResponse::Integer {
-                        value: bytes.map_or(0, |bytes| bytes.len() as i64),
+                        value: match address {
+                            Some(address) => read_string_length(
+                                &self.cache,
+                                &self.block_store,
+                                request.shard_id,
+                                &address,
+                                key,
+                                routing_bucket,
+                            )?,
+                            None => 0,
+                        },
                     },
-                    Some((start, end)) => CommandResponse::Bytes {
-                        value: bytes.map(|bytes| {
-                            let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                            bytes[from..to].to_vec()
-                        }),
-                    },
+                    Some((start, end)) => {
+                        let value = match address {
+                            Some(address) => {
+                                let bytes = read_block_shared(
+                                    &self.cache,
+                                    &self.block_store,
+                                    request.shard_id,
+                                    &address,
+                                    BlockIdentity::of(request.shard_id, "string", key, None),
+                                    Some(routing_bucket),
+                                )?;
+                                let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
+                                Some(bytes[from..to].to_vec())
+                            }
+                            None => None,
+                        };
+                        CommandResponse::Bytes { value }
+                    }
                 };
                 Some(ExecuteResponse {
                     status: Status::ok(),
@@ -2787,7 +2900,7 @@ impl TemporalEngine {
                 address,
                 routing_bucket,
             } => {
-                self.note_fast_read_recency(request.shard_id, routing_bucket);
+                owner.note_fast_read_recency(routing_bucket, now_ms());
                 let value = match address {
                     Some(address) => Some(read_block_bytes(
                         &self.cache,
@@ -2809,7 +2922,7 @@ impl TemporalEngine {
                 fields,
                 routing_bucket,
             } => {
-                self.note_fast_read_recency(request.shard_id, routing_bucket);
+                owner.note_fast_read_recency(routing_bucket, now_ms());
                 // THE FIELDS OF ONE HASH SIT IN FEW SLABS, so the block keys of a whole-hash read
                 // share their record key: building each from scratch spent three allocations a
                 // field, two of them spelling the same slab name again.
@@ -3109,9 +3222,9 @@ impl TemporalEngine {
 
     #[doc(hidden)]
     pub fn string_block_cache_key_for_test(&self, shard_id: ShardId, key: &str) -> Option<CacheKey> {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&shard_id)?;
-        let address = shard.strings().get(key)?;
+        self.shards.with_state(shard_id, |state| {
+        let shard = state?;
+        let address = shard.string_address(key)?;
         let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
         Some(CacheKey::page_with_slot(
             shard_id,
@@ -3119,34 +3232,32 @@ impl TemporalEngine {
             address.offset(),
             address.length(),
             Some(block_routing_bucket(key, start_routing_bucket, end_routing_bucket))))
+        })
     }
 
     #[doc(hidden)]
     pub fn clear_string_model_view_for_test(&self, shard_id: ShardId, key: &str) -> bool {
-        let mut shards = self.shards.write().expect("engine lock poisoned");
-        shards
-            .get_mut(&shard_id)
+        self.shards.with_state_mut(shard_id, |state| state
             .and_then(|shard| shard.remove_string_row(key))
-            .is_some()
+            .is_some())
     }
 
+    /// Reuses one complete store-wide stats sample across this returned batch.
+    /// Append tuples are owner-coherent; per-row shard, slab and WAL observations
+    /// remain separate. Neither the sample nor the batch is one global instant.
     pub fn loaded_shard_stats(&self) -> Vec<ShardStats> {
-        self.loaded_shard_ids()
+        let shard_ids = self.loaded_shard_ids();
+        if shard_ids.is_empty() { return Vec::new(); }
+        // Share the whole BlockStoreStats Copy, including read/manifest counters.
+        let block_store = self.block_store.stats();
+        shard_ids
             .into_iter()
-            .filter_map(|shard_id| self.shard_stats(shard_id))
+            .filter_map(|shard_id| self.shard_stats_with_block_store(shard_id, Some(block_store)))
             .collect()
     }
 
     pub fn loaded_shard_ids(&self) -> Vec<ShardId> {
-        let mut shard_ids = self
-            .shards
-            .read()
-            .expect("engine lock poisoned")
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        shard_ids.sort_unstable();
-        shard_ids
+        self.shards.shard_ids()
     }
 
     pub fn bucket_storage_summaries(&self, shard_id: ShardId) -> Vec<BucketStorageSummary> {
@@ -3164,30 +3275,31 @@ impl TemporalEngine {
         Vec<BucketStorageSummary>,
         BTreeMap<u32, BucketFingerprintDigest>,
     ) {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let Some(shard) = shards.get(&shard_id) else {
+        let Some((listing, start, end)) = self.shards.with_state(shard_id, |shard| {
+            let shard = shard?;
+            let info = self
+                .infos
+                .read()
+                .expect("info lock poisoned")
+                .get(&shard_id)
+                .cloned();
+            let start = info
+                .as_ref()
+                .map(|info| info.start_routing_bucket)
+                .unwrap_or_default();
+            let end = info
+                .as_ref()
+                .map(|info| info.end_routing_bucket)
+                .unwrap_or(u32::MAX);
+            // ONLY THE COPY OUT OF THE SHARD RUNS UNDER ITS READ GUARD. Every writer takes the write
+            // guard for its whole command, so for as long as this guard is held no write is
+            // acknowledged. Building the summaries and the digests reads nothing of the shard, so it
+            // runs after the guard is released, and so does reading the latest manifest off disk.
+            let listing = capture_live_listing(shard);
+            Some((listing, start, end))
+        }) else {
             return (Vec::new(), BTreeMap::new());
         };
-        let info = self
-            .infos
-            .read()
-            .expect("info lock poisoned")
-            .get(&shard_id)
-            .cloned();
-        let start = info
-            .as_ref()
-            .map(|info| info.start_routing_bucket)
-            .unwrap_or_default();
-        let end = info
-            .as_ref()
-            .map(|info| info.end_routing_bucket)
-            .unwrap_or(u32::MAX);
-        // ONLY THE COPY OUT OF THE SHARD RUNS UNDER ITS READ GUARD. Every writer takes the write
-        // guard for its whole command, so for as long as this guard is held no write is
-        // acknowledged. Building the summaries and the digests reads nothing of the shard, so it
-        // runs after the guard is released, and so does reading the latest manifest off disk.
-        let listing = capture_live_listing(shard);
-        drop(shards);
         #[cfg(test)]
         storage_reporting::run_listing_released_hook();
         let (summaries, digests) =
@@ -3206,18 +3318,19 @@ impl TemporalEngine {
     /// the shard has. The copy under the guard is O(dirty buckets); the rest of the shard is not
     /// listed.
     pub(crate) fn dirty_bucket_plan_inputs(&self, shard_id: ShardId) -> DirtyBucketPlanInputs {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let Some(shard) = shards.get(&shard_id) else {
+        let Some((claims, listing, start, end, bucket_node_count)) = self.shards.with_state(shard_id, |shard| {
+            let shard = shard?;
+            let info = self.infos.read().expect("info lock poisoned").get(&shard_id).cloned();
+            let start = info.as_ref().map(|info| info.start_routing_bucket).unwrap_or_default();
+            let end = info.as_ref().map(|info| info.end_routing_bucket).unwrap_or(u32::MAX);
+            let claims = storage_reporting::dirty_bucket_claims(shard);
+            let dirty: BTreeSet<u32> = claims.keys().copied().collect();
+            let listing = storage_reporting::capture_live_listing_for(shard, &dirty);
+            let bucket_node_count = shard.bucket_index.bucket_map.len();
+            Some((claims, listing, start, end, bucket_node_count))
+        }) else {
             return DirtyBucketPlanInputs::default();
         };
-        let info = self.infos.read().expect("info lock poisoned").get(&shard_id).cloned();
-        let start = info.as_ref().map(|info| info.start_routing_bucket).unwrap_or_default();
-        let end = info.as_ref().map(|info| info.end_routing_bucket).unwrap_or(u32::MAX);
-        let claims = storage_reporting::dirty_bucket_claims(shard);
-        let dirty: BTreeSet<u32> = claims.keys().copied().collect();
-        let listing = storage_reporting::capture_live_listing_for(shard, &dirty);
-        let bucket_node_count = shard.bucket_index.bucket_map.len();
-        drop(shards);
         let (summaries, digests) = storage_reporting::build_summaries_and_digests(shard_id, listing, start, end, true);
         let summaries =
             if let Some(manifest) = latest_bucket_dump_manifest_shared_at(&self.index_dir, shard_id) {
@@ -3229,92 +3342,96 @@ impl TemporalEngine {
     }
 
     pub fn storage_physical_index_report(&self, shard_id: ShardId) -> StoragePhysicalIndexReport {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let Some(shard) = shards.get(&shard_id) else {
-            return StoragePhysicalIndexReport {
-                shard_id,
-                bucket_first: true,
-                ..StoragePhysicalIndexReport::default()
-            };
+        let empty = || StoragePhysicalIndexReport {
+            shard_id,
+            bucket_first: true,
+            ..StoragePhysicalIndexReport::default()
         };
-        let info = self
-            .infos
-            .read()
-            .expect("info lock poisoned")
-            .get(&shard_id)
-            .cloned();
-        let start = info
-            .as_ref()
-            .map(|info| info.start_routing_bucket)
-            .unwrap_or_default();
-        let end = info
-            .as_ref()
-            .map(|info| info.end_routing_bucket)
-            .unwrap_or(u32::MAX);
-        let summaries = bucket_storage_summaries(shard, start, end);
-        let summaries =
-            if let Some(manifest) = latest_bucket_dump_manifest_shared_at(&self.index_dir, shard_id) {
-                merge_last_dump_sequence(summaries, &manifest)
-            } else {
-                summaries
-            };
-        storage_physical_index_report(shard_id, shard, summaries)
+        let Some(owner) = self.shards.handle(shard_id) else { return empty() };
+        let manifest = latest_bucket_dump_manifest_shared_at(&self.index_dir, shard_id);
+        self.shards.with_handle_state(&owner, |shard| {
+            let Some(shard) = shard else { return empty() };
+            let info = self
+                .infos
+                .read()
+                .expect("info lock poisoned")
+                .get(&shard_id)
+                .cloned();
+            let start = info
+                .as_ref()
+                .map(|info| info.start_routing_bucket)
+                .unwrap_or_default();
+            let end = info
+                .as_ref()
+                .map(|info| info.end_routing_bucket)
+                .unwrap_or(u32::MAX);
+            let summaries = bucket_storage_summaries(shard, start, end);
+            let summaries =
+                if let Some(manifest) = manifest {
+                    merge_last_dump_sequence(summaries, &manifest)
+                } else {
+                    summaries
+                };
+            storage_physical_index_report(shard_id, shard, summaries)
+        })
     }
 
     pub fn bucket_object_block_ownership_report(
         &self,
         shard_id: ShardId,
     ) -> BucketObjectBlockOwnershipReport {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let Some(shard) = shards.get(&shard_id) else {
-            return BucketObjectBlockOwnershipReport {
-                shard_id,
-                ..BucketObjectBlockOwnershipReport::default()
+        self.shards.with_state(shard_id, |shard| {
+            let Some(shard) = shard else {
+                return BucketObjectBlockOwnershipReport {
+                    shard_id,
+                    ..BucketObjectBlockOwnershipReport::default()
+                };
             };
-        };
-        let info = self
-            .infos
-            .read()
-            .expect("info lock poisoned")
-            .get(&shard_id)
-            .cloned();
-        bucket_object_block_ownership_report(
-            shard_id,
-            shard,
-            info.as_ref()
-                .map(|info| info.start_routing_bucket)
-                .unwrap_or_default(),
-            info.as_ref()
-                .map(|info| info.end_routing_bucket)
-                .unwrap_or(u32::MAX),
-        )
+            let info = self
+                .infos
+                .read()
+                .expect("info lock poisoned")
+                .get(&shard_id)
+                .cloned();
+            bucket_object_block_ownership_report(
+                shard_id,
+                shard,
+                info.as_ref()
+                    .map(|info| info.start_routing_bucket)
+                    .unwrap_or_default(),
+                info.as_ref()
+                    .map(|info| info.end_routing_bucket)
+                    .unwrap_or(u32::MAX),
+            )
+        })
     }
 
     pub fn object_manager_runtime_report(&self, shard_id: ShardId) -> ObjectManagerRuntimeReport {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        let Some(shard) = shards.get(&shard_id) else {
-            return ObjectManagerRuntimeReport {
-                shard_id,
-                blockers: vec!["shard is not loaded".to_string()],
-                ..ObjectManagerRuntimeReport::default()
+        self.shards.with_state(shard_id, |shard| {
+            let Some(shard) = shard else {
+                return ObjectManagerRuntimeReport {
+                    shard_id,
+                    blockers: vec!["shard is not loaded".to_string()],
+                    ..ObjectManagerRuntimeReport::default()
+                };
             };
-        };
-        let info = self
-            .infos
-            .read()
-            .expect("info lock poisoned")
-            .get(&shard_id)
-            .cloned();
-        object_manager_runtime_report(
-            shard_id,
-            shard,
-            info.as_ref()
-                .map(|info| info.start_routing_bucket)
-                .unwrap_or_default(),
-            info.as_ref()
-                .map(|info| info.end_routing_bucket)
-                .unwrap_or(u32::MAX),
-        )
+            let info = self
+                .infos
+                .read()
+                .expect("info lock poisoned")
+                .get(&shard_id)
+                .cloned();
+            object_manager_runtime_report(
+                shard_id,
+                shard,
+                info.as_ref()
+                    .map(|info| info.start_routing_bucket)
+                    .unwrap_or_default(),
+                info.as_ref()
+                    .map(|info| info.end_routing_bucket)
+                    .unwrap_or(u32::MAX),
+            )
+        })
     }
 
     pub fn storage_data_structure_api_parity_report(
@@ -3567,10 +3684,12 @@ impl TemporalEngine {
         // state is still private to this thread here, so the same pass excludes nobody.
         // `ensure_expiry_order` stays at its call sites as the repair for an emptied mirror.
         ensure_expiry_order(&mut state);
-        self.shards
-            .write()
-            .expect("engine lock poisoned")
-            .insert(shard_id, state);
+        state.expiry_scan_positions = [None, None];
+        let previous_owner = self.shards.handle(shard_id);
+        let retired = self.shards.install(shard_id, state);
+        let scrape_cache = previous_owner.as_ref()
+            .and_then(|owner| self.detach_scrape_bucket_summaries(owner));
+        drop((retired, scrape_cache));
     }
 
     /// What the resident bucket index costs on this shard: one node per bucket, plus one entry
@@ -3605,11 +3724,14 @@ impl TemporalEngine {
         shard_id: ShardId,
         buckets: Vec<u32>,
     ) -> (usize, usize, usize) {
-        let mut shards = self.shards.write().expect("engine lock poisoned");
-        let Some(shard) = shards.get_mut(&shard_id) else {
-            return (0, 0, 0);
-        };
-        let outcome = crate::engine::storage_bucket_internals::release_bucket_blocks(shard, &buckets);
+        let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(buckets.len());
+        let outcome = self.shards.with_state_mut(shard_id, |shard| {
+            shard.map(|shard| storage_bucket_internals::detach_bucket_blocks(
+                shard, &buckets, false, &mut retired,
+            ))
+        });
+        drop(retired);
+        let Some(outcome) = outcome else { return (0, 0, 0) };
         (
             outcome.released_buckets.len(),
             outcome.released_blocks,
@@ -3622,13 +3744,10 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
     ) -> (usize, usize, usize) {
-        let candidates = {
-            let shards = self.shards.read().expect("engine lock poisoned");
-            shards
-                .get(&shard_id)
-                .map(|shard| shard.bucket_index.bucket_map.keys().copied().collect::<Vec<_>>())
+        let candidates = self.shards.with_state(shard_id, |shard| {
+            shard.map(|shard| shard.bucket_index.bucket_map.keys().copied().collect::<Vec<_>>())
                 .unwrap_or_default()
-        };
+        });
         self.release_bucket_index_blocks(shard_id, candidates)
     }
 
@@ -3638,31 +3757,27 @@ impl TemporalEngine {
         shard_id: ShardId,
         routing_bucket: u32,
     ) -> bool {
-        let mut shards = self.shards.write().expect("engine lock poisoned");
-        let Some(shard) = shards.get_mut(&shard_id) else {
-            return false;
-        };
-        crate::engine::storage_bucket_internals::reload_released_bucket(
-            shard,
-            shard_id,
-            routing_bucket,
-        )
+        self.shards.with_state_mut(shard_id, |shard| {
+            shard.is_some_and(|shard| {
+                storage_bucket_internals::reload_released_bucket(shard, shard_id, routing_bucket)
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn match_eviction_test_recency(&self, shard_id: ShardId) {
+        self.fold_fast_read_recency_for_shard(shard_id);
+        self.shards.with_state_mut(shard_id, |state| {
+            state.expect("fixture shard").bucket_recency.clear();
+        });
     }
 
     /// The buckets currently released on this shard, in routing order.
     pub fn released_bucket_index_buckets(&self, shard_id: ShardId) -> Vec<u32> {
-        let shards = self.shards.read().expect("engine lock poisoned");
-        shards
-            .get(&shard_id)
-            .map(|shard| {
-                shard
-                    .bucket_index
-                    .released_buckets
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
+        self.shards.with_state(shard_id, |shard| {
+            shard.map(|shard| shard.bucket_index.released_buckets.iter().copied().collect())
+                .unwrap_or_default()
+        })
     }
 
 }
@@ -4130,7 +4245,7 @@ pub(crate) fn visibility_publish_index_flush_interval_from_env() -> u64 {
 /// the cost of the step is one replay for each existing store, spent deliberately.
 ///
 /// `SHARD_INDEX_FORMAT_VERSION` 26 and below is what every paragraph below describes.
-pub(super) const SHARD_INDEX_FORMAT_VERSION: u32 = 32;
+pub(super) const SHARD_INDEX_FORMAT_VERSION: u32 = 35;
 
 /// Whether `key`, or one of the control-state family keys the ordinary read would also drop with
 /// it, has a deadline that lapsed. The same three families `remove_if_expired_with` examines, asked
@@ -4217,6 +4332,12 @@ enum FastPathRead<'a> {
     },
     /// An integer answered from the index alone, with nothing to read afterwards.
     Answer { value: i64, routing_bucket: u32 },
+    /// The addresses of a list window, taken under the guard; the elements are read after it drops.
+    List {
+        key: &'a str,
+        window: Vec<(i64, ElementEntry)>,
+        routing_bucket: u32,
+    },
     /// A whole response answered from a resident map under the guard, with nothing to read
     /// afterwards.
     Response {
@@ -4288,6 +4409,10 @@ fn index_only_read(shard: &ShardState, command: &Command) -> Option<CommandRespo
         Command::SetIsMember { key, member } => {
             execute_on_shard::set_is_member_answer(shard, key, member)
         }
+        Command::ZSetRange { key, start, stop, rev } => {
+            Some(execute_on_shard::zset_range_answer(shard, key, *start, *stop, *rev))
+        }
+        Command::SetMembers { key } => execute_on_shard::set_members_from_map(shard, key),
         _ => None,
     }
 }
@@ -4311,27 +4436,31 @@ impl FastPathRead<'_> {
         }
     }
 
-    fn pin_feature_slabs(&self, blocks: &BlockStore) -> Option<crate::block_store::BlockStoreReadSnapshot> {
+    fn pin_feature_slabs(&self, blocks: &BlockStore) -> Result<Option<crate::block_store::BlockStoreReadSnapshot>, BlockStoreError> {
         let ranked = self.rank_entries();
         if !ranked.is_empty() {
             let mut snapshot = None;
             for (_, address) in ranked {
                 if !crate::wal_record::is_wal_resident(address.block_slab_id()) {
-                    snapshot.get_or_insert_with(|| crate::block_store::BlockStoreReadSnapshot::new(blocks))
-                        .pin(address.block_slab_id());
+                    let retained = snapshot.get_or_insert_with(|| crate::block_store::BlockStoreReadSnapshot::new(blocks));
+                    if !retained.covers(address.block_slab_id()) {
+                        retained.pin(blocks.capture_slab_read(address.block_slab_id())?)?;
+                    }
                 }
             }
-            return snapshot;
+            return Ok(snapshot);
         }
-        let Self::FeatureRange { window, .. } = self else { return None; };
+        let Self::FeatureRange { window, .. } = self else { return Ok(None); };
         let mut snapshot = None;
         for (_, address) in window {
             if !crate::wal_record::is_wal_resident(address.block_slab_id()) {
-                snapshot.get_or_insert_with(|| crate::block_store::BlockStoreReadSnapshot::new(blocks))
-                    .pin(address.block_slab_id());
+                let retained = snapshot.get_or_insert_with(|| crate::block_store::BlockStoreReadSnapshot::new(blocks));
+                if !retained.covers(address.block_slab_id()) {
+                    retained.pin(blocks.capture_slab_read(address.block_slab_id())?)?;
+                }
             }
         }
-        snapshot
+        Ok(snapshot)
     }
 
     fn pin_log_locations(
@@ -4392,6 +4521,22 @@ impl FastPathRead<'_> {
                 }
                 snapshot
             }
+            Self::List { key, window, .. }
+                if window.iter().any(|(_, address)| {
+                    crate::wal_record::is_wal_resident(address.block_slab_id())
+                }) =>
+            {
+                let mut guard = block_in_wal::ReadSnapshotGuard::new(blocks, shard);
+                let object = stable_block_object_id(shard, "list", key);
+                for (seq, address) in window {
+                    if crate::wal_record::is_wal_resident(address.block_slab_id()) {
+                        let mut name = [0_u8; 16];
+                        let element_name = execute_on_shard::list_element_name(*seq, &mut name);
+                        guard.pin(blocks, object, Some(element_name), address);
+                    }
+                }
+                Some(guard)
+            }
             // A READ THAT FETCHES NO BLOCKS HAS NO LOCATION TO PIN. `Answer` is an integer taken
             // from the index and `Value` is a byte string copied out of a resident map, both under
             // the guard; nothing is read after it drops, so there is no WAL-resident address a
@@ -4400,7 +4545,8 @@ impl FastPathRead<'_> {
             Self::Hash { .. }
             | Self::Answer { .. }
             | Self::Response { .. }
-            | Self::Value { .. } => None,
+            | Self::Value { .. }
+            | Self::List { .. } => None,
         }
     }
 }
@@ -4609,75 +4755,6 @@ pub mod shard_write_guard {
     }
 }
 
-/// The shard table's write guard, with the region it covers marked for measurement.
-///
-/// Marking at the ACQUISITION rather than around each expensive call is what makes the counter
-/// hard to blind: a call that moves into the region starts being counted because it is in the
-/// region, not because someone remembered to wrap it, and a call that moves out stops for the
-/// same reason. The mark is released by the same `Drop` that releases the lock, so an early
-/// `drop(guard)` shortens the measured region exactly as much as it shortens the real one.
-struct MarkedShardWriteGuard<'a> {
-    guard: shard_guard::ShardsWriteGuard<'a>,
-}
-
-impl<'a> MarkedShardWriteGuard<'a> {
-    fn new(guard: shard_guard::ShardsWriteGuard<'a>) -> Self {
-        shard_write_guard::entered();
-        Self { guard }
-    }
-}
-
-impl std::ops::Deref for MarkedShardWriteGuard<'_> {
-    type Target = HashMap<ShardId, ShardState>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-impl std::ops::DerefMut for MarkedShardWriteGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
-    }
-}
-
-impl Drop for MarkedShardWriteGuard<'_> {
-    fn drop(&mut self) {
-        shard_write_guard::left();
-    }
-}
-
-/// The shard table's READ guard, with the region it covers marked the same way.
-///
-/// A read guard looks harmless and is not: it admits other readers but excludes every writer, so
-/// a maintenance stage holding one across per-block I/O stops all writes on the shard for as long
-/// as the I/O takes. Marked at the acquisition for the same reason the write guard is -- work
-/// moving out of the region stops being counted because of WHERE IT IS, not because a wrapper
-/// was remembered.
-struct MarkedShardReadGuard<'a> {
-    guard: shard_guard::ShardsReadGuard<'a>,
-}
-
-impl<'a> MarkedShardReadGuard<'a> {
-    fn new(guard: shard_guard::ShardsReadGuard<'a>) -> Self {
-        shard_write_guard::entered_read();
-        Self { guard }
-    }
-}
-
-impl std::ops::Deref for MarkedShardReadGuard<'_> {
-    type Target = HashMap<ShardId, ShardState>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-impl Drop for MarkedShardReadGuard<'_> {
-    fn drop(&mut self) {
-        shard_write_guard::left_read();
-    }
-}
 
 /// Stamp the shard with the current format version and serialize it.
 ///
@@ -4920,8 +4997,6 @@ pub(super) fn encode_index_bytes_as_plain_json(shard: &ShardState) -> Vec<u8> {
 /// every leaf. It rides the load rather than a timer or a flag, because the load is the moment the
 /// whole structure is in hand and already paid for.
 pub(super) fn decode_index_bytes(bytes: &[u8]) -> Result<ShardState, String> {
-    #[cfg(test)]
-    bucket_dump_manifest_methods::note_checkpoint_decode();
     // WRAPPED RATHER THAN EDITED PER ARM, so that a second payload added later is packed without
     // anyone having to remember to.
     let mut state = decode_index_bytes_inner(bytes)?;
@@ -4929,9 +5004,10 @@ pub(super) fn decode_index_bytes(bytes: &[u8]) -> Result<ShardState, String> {
     Ok(state)
 }
 
-/// The codec arms themselves. Reached only through `decode_index_bytes` above, which packs what
-/// this fills -- so a second arm added here is covered without being told to be.
+/// Validate and decode the complete image. Recovery can defer packing until it selects an image.
 fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
+    #[cfg(test)]
+    bucket_dump_manifest_methods::note_checkpoint_decode();
     if !bytes.starts_with(INDEX_CONTAINER_MAGIC) {
         return Err("served index is not a container: it does not start with the container magic"
             .to_string());
@@ -4951,11 +5027,9 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
                     .try_into()
                     .map_err(|_| "served index version stamp is malformed".to_string())?,
             );
-            // Checked BEFORE decoding, deliberately. This payload is addressed by field order, so
-            // decoding it against a different struct shape does not error, it produces a plausible
-            // and wrong `ShardState`. Refusing is treated like an absent index: the caller replays
-            // the WAL and the index-log deltas, which is slower and correct.
-            if version != SHARD_INDEX_FORMAT_VERSION {
+            // Versions 32 and 34 use flat String maps. Version 33 uses the
+            // same ordered String rows as version 35, without source-range authority.
+            if !matches!(version, 32 | 33 | 34 | SHARD_INDEX_FORMAT_VERSION) {
                 return Err(format!(
                     "served index was written from struct version {version}, this binary is {}",
                     SHARD_INDEX_FORMAT_VERSION
@@ -4965,17 +5039,192 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
                 .map_err(|error| format!("served index payload did not decompress: {error}"))?;
             let mut state = rmp_serde::from_slice::<ShardState>(&decoded)
                 .map_err(|error| error.to_string())?;
-            // THE HEADER IS THE STAMP. The field inside the payload is whatever the writing shard
-            // happened to carry -- 0 for one that was never stamped -- and the header is what was
-            // checked against `SHARD_INDEX_FORMAT_VERSION` above, so it is the one value here that
-            // is both known and meaningful. Without this a fresh shard's image decodes back as
-            // stale and every door that reads the stamp refuses it.
-            state.index_format_version = version;
+            if matches!(version, 32 | 33) {
+                // Neither format can certify the source range for the full image.
+                state.source_owner_range = None;
+            }
+            // Keep the covered WAL cut and physical image intact.
+            state.index_format_version = SHARD_INDEX_FORMAT_VERSION;
             Ok(state)
         }
         other => Err(format!(
             "served index uses payload codec {other}, which this binary cannot read"
         )),
+    }
+}
+
+#[cfg(test)]
+mod owner_rows_checkpoint_tests {
+    use super::*;
+
+    fn legacy_map_checkpoint(version: u32) -> Vec<u8> {
+        use super::object_record::ObjectSlot;
+        use super::object_rows::ObjectRows;
+        use super::storage_bucket_internals::StoredModelKind;
+        let mut shard = ShardState::default();
+        shard.index_format_version = version;
+        shard.source_owner_range = Some((10, 20));
+        shard.applied_wal_sequence = Some(77);
+        let mut slot = ObjectSlot::default();
+        // The packed size class stores 91 bytes as 92.
+        slot.set_logical_size(91);
+        let key: state::ModelKey = std::sync::Arc::from("legacy-checkpoint-row");
+        shard.bucket_index.objects.insert(StoredModelKind::String,
+            ObjectRows::Flat(std::collections::BTreeMap::from([(key, slot)])));
+        // Encode the legacy map schema, not a restamped owner-row tuple.
+        let payload = rmp_serde::to_vec_named(&shard).unwrap();
+        let mut bytes = INDEX_CONTAINER_MAGIC.to_vec();
+        bytes.push(INDEX_CODEC_ZSTD_MSGPACK);
+        bytes.extend_from_slice(&version.to_be_bytes());
+        bytes.extend(zstd::stream::encode_all(payload.as_slice(), INDEX_ZSTD_LEVEL).unwrap());
+        bytes
+    }
+
+    #[test]
+    fn legacy_map_checkpoint_preserves_its_cut_and_unresolved_filing() {
+        let bytes = legacy_map_checkpoint(32);
+        let decoded = decode_index_bytes_inner(&bytes).unwrap();
+        assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
+        assert_eq!(decoded.applied_wal_sequence, Some(77));
+        assert_eq!(decoded.string_row("legacy-checkpoint-row").unwrap().logical_size(), Some(92));
+        assert!(decoded.strings().selected_strings(0).is_none());
+        let current = encode_index_bytes(&decoded);
+        let offset = INDEX_CONTAINER_MAGIC.len() + 1;
+        assert_eq!(&current[offset..offset + 4], &SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
+        assert_eq!(decode_index_bytes_inner(&current).unwrap().applied_wal_sequence, Some(77));
+    }
+
+    #[test]
+    fn legacy_string_upgrade_preserves_only_authenticated_owner_range() {
+        let converted_v32 = decode_index_bytes_inner(&legacy_map_checkpoint(32)).unwrap();
+        assert_eq!(converted_v32.source_owner_range, None);
+        let mut converted_v34 = decode_index_bytes_inner(&legacy_map_checkpoint(34)).unwrap();
+        assert_eq!(converted_v34.applied_wal_sequence, Some(77));
+        assert_eq!(converted_v34.source_owner_range, Some((10, 20)));
+        converted_v34.set_routing_range(10, 20);
+        assert_eq!(converted_v34.source_owner_range, Some((10, 20)));
+        converted_v34.set_routing_range(11, 20);
+        assert_eq!(converted_v34.source_owner_range, None);
+    }
+
+    // The named map written by the released v33 ShardState encoder. This fixture
+    // writes predecessor fields directly, using the shared v1 String row codec
+    // and the predecessor's compact WAL coordinates.
+    fn released_v33_checkpoint(
+        shard: &ShardState,
+        unexpected_source_range: Option<(u32, u32)>,
+    ) -> Vec<u8> {
+        #[derive(serde::Serialize)]
+        struct ServedIndexV33<'a> {
+            index_format_version: u32,
+            wal_resident_blocks: BTreeMap<u64, (u64, u64)>,
+            #[serde(serialize_with = "state::side_table_serde::serialize")]
+            side_tables: &'a HashMap<SideTable, SideTableData>,
+            #[serde(serialize_with = "seen_index_serde::serialize")]
+            seen: &'a HashMap<ModelKey, SeenSet>,
+            buckets: &'a HashMap<ModelKey, (f64, u64)>,
+            object_block_layouts: &'a object_record::BlockLayoutStore,
+            control_state_changes: &'a HashMap<ModelKey, BTreeMap<u64, hll::DistinctBucket>>,
+            control_state_selection: &'a HashMap<ModelKey, ControlStateSelectionValue>,
+            context_event_timeline: &'a HashMap<ModelKey, BTreeMap<u64, u64>>,
+            slot_index: &'a CoreIndex,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            applied_wal_sequence: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            file_restore_frontier: Option<(String, u64)>,
+            captured_relocation_sequence: u64,
+            // Populated only by the hostile-field control. The v33 writer omitted it.
+            #[serde(rename = "source_owner_range", skip_serializing_if = "Option::is_none")]
+            unexpected_source_range: Option<(u32, u32)>,
+        }
+
+        let predecessor = ServedIndexV33 {
+            index_format_version: 33,
+            wal_resident_blocks: shard
+                .wal_resident_blocks
+                .iter()
+                .map(|(&id, block)| (id, (block.log_id, block.sequence)))
+                .collect(),
+            side_tables: &shard.side_tables,
+            seen: &shard.seen,
+            buckets: &shard.buckets,
+            object_block_layouts: &shard.object_block_layouts,
+            control_state_changes: &shard.control_state_changes,
+            control_state_selection: &shard.control_state_selection,
+            context_event_timeline: &shard.context_event_timeline,
+            slot_index: &shard.bucket_index,
+            applied_wal_sequence: shard.applied_wal_sequence,
+            file_restore_frontier: shard.file_restore_frontier.clone(),
+            captured_relocation_sequence: shard.captured_relocation_sequence,
+            unexpected_source_range,
+        };
+        let payload = rmp_serde::to_vec_named(&predecessor).unwrap();
+        let mut bytes = INDEX_CONTAINER_MAGIC.to_vec();
+        bytes.push(INDEX_CODEC_ZSTD_MSGPACK);
+        bytes.extend_from_slice(&33_u32.to_be_bytes());
+        bytes.extend(zstd::stream::encode_all(payload.as_slice(), INDEX_ZSTD_LEVEL).unwrap());
+        bytes
+    }
+
+    #[test]
+    fn released_v33_checkpoint_preserves_filing_and_coordinates_without_source_authority() {
+        let mut shard = ShardState::default();
+        shard.set_routing_range(10, 20);
+        let key: ModelKey = Arc::from("filed-v33-string");
+        let address = ElementEntry::from_parts(3, 128, 64, Some(11), None);
+        let mut slot = object_record::ObjectSlot::default();
+        slot.set_address(&address);
+        slot.set_logical_size(91);
+        let address = slot.address();
+        shard.strings_mut().insert(Arc::clone(&key), slot);
+        assert!(shard.strings_mut().file_string(&key, 17));
+        shard.expires_at_ms_mut().insert(Arc::clone(&key), 9_000);
+        shard.wal_resident_blocks.insert(11, WalResidentBlock {
+            log_id: 2_481,
+            sequence: 76,
+        });
+        shard.applied_wal_sequence = Some(77);
+        shard.file_restore_frontier = Some(("wal-0003".to_owned(), 73));
+        shard.captured_relocation_sequence = 102;
+
+        // File the String at 17 regardless of hash routing. A later target stamp
+        // cannot turn this per-row filing into full-image source authority.
+        for source_field in [None, Some((10, 20))] {
+            let bytes = released_v33_checkpoint(&shard, source_field);
+            let mut decoded = decode_index_bytes_inner(&bytes).unwrap();
+            assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
+            assert_eq!(decoded.source_owner_range, None);
+            assert_eq!(decoded.applied_wal_sequence, Some(77));
+            assert_eq!(decoded.file_restore_frontier, shard.file_restore_frontier);
+            assert_eq!(decoded.captured_relocation_sequence, 102);
+            assert_eq!(decoded.wal_resident_blocks, shard.wal_resident_blocks);
+            assert_eq!(decoded.expires_at_ms().get(&key), Some(&9_000));
+            let mut selected = decoded.strings().selected_strings(17).unwrap();
+            let (filed_key, slot) = selected.next().expect("the filed String survived");
+            assert_eq!(filed_key, &key);
+            assert_eq!(slot.address(), address);
+            assert_eq!(slot.logical_size(), Some(92));
+            assert!(selected.next().is_none());
+            drop(selected);
+
+            decoded.set_routing_range(10, 20);
+            assert_eq!(decoded.source_owner_range, None);
+            let current = encode_index_bytes(&decoded);
+            let decoded = decode_index_bytes_inner(&current).unwrap();
+            assert_eq!(decoded.source_owner_range, None);
+            assert_eq!(decoded.applied_wal_sequence, Some(77));
+            assert_eq!(decoded.strings().selected_strings(17).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn owner_checkpoint_reader_still_refuses_unsupported_versions() {
+        for version in [0_u32, 31, u32::MAX] {
+            let mut bytes = legacy_map_checkpoint(32);
+            let offset = INDEX_CONTAINER_MAGIC.len() + 1;
+            bytes[offset..offset + 4].copy_from_slice(&version.to_be_bytes());
+            assert!(decode_index_bytes_inner(&bytes).unwrap_err().contains("struct version"));
+        }
     }
 }
 
@@ -5999,6 +6248,31 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
 /// pinning the authoritative membership a write produced. Used on reload after WAL replay
 /// to correct the exact touched keys, so reconstruction from physical blocks honors the
 /// evicted/tombstoned membership instead of resurrecting it.
+/// Applies a key-state edit -- `{"removed": [instants], "added": {"<instant>": <address>}}` -- to the
+/// series the fold holds for `key`: the removed instants go, the added points are set, and a series
+/// left empty takes its key with it. An edit that names nothing it can read changes nothing.
+fn apply_features_edit(shard: &mut ShardState, key: &str, edit: &serde_json::Value) {
+    let removed: Vec<u64> = edit
+        .get("removed")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
+    let added: std::collections::BTreeMap<u64, ElementEntry> = edit
+        .get("added")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
+    let features = shard.features_mut();
+    let series = features.entry(std::sync::Arc::from(key)).or_default();
+    for at in removed {
+        crate::engine::timestamped_series::TimestampedSeriesWrite::clear(series, at);
+    }
+    for (at, address) in added {
+        crate::engine::timestamped_series::TimestampedSeriesWrite::set(series, at, address);
+    }
+    if crate::engine::timestamped_series::TimestampedSeries::is_empty(series) {
+        features.remove(key);
+    }
+}
+
 fn apply_key_states(shard: &mut ShardState, key_states: &[serde_json::Value]) {
     for blob in key_states {
         let Some(key) = blob.get("key").and_then(|value| value.as_str()) else {
@@ -6026,11 +6300,18 @@ fn apply_key_states(shard: &mut ShardState, key_states: &[serde_json::Value]) {
         // The type parameter is named because this map implements `KeyedState` for two value
         // types, exactly as the event map does: the blob carries the B-tree shape and the map
         // holds the array.
-        apply_key_state_field::<std::collections::BTreeMap<u64, ElementEntry>, _>(
-            shard.features_mut(),
-            key,
-            blob.get("features"),
-        );
+        // A key-state EDIT names only what left the series and what joined it, and is applied to
+        // the series the fold already holds. It must not go through the whole-series field below,
+        // which reads an absent `features` as "this key had none" and removes the series.
+        if let Some(edit) = blob.get("features_edit") {
+            apply_features_edit(shard, key, edit);
+        } else {
+            apply_key_state_field::<std::collections::BTreeMap<u64, ElementEntry>, _>(
+                shard.features_mut(),
+                key,
+                blob.get("features"),
+            );
+        }
         // DIRECT WRITE TO `expires_at_ms` -- the deadline-ordered mirror is invalidated at the
         // end of this function. See the note there.
         apply_key_state_field(shard.expires_at_ms_mut(), key, blob.get("expires_at_ms"));
@@ -6089,6 +6370,8 @@ fn apply_key_states(shard: &mut ShardState, key_states: &[serde_json::Value]) {
             key,
             blob.get("context_entities"),
         );
+        let (start, end) = shard.routing_range();
+        storage_bucket_internals::refresh_live_blockless_owner(shard, key, start, end);
         // THE FOUR CONTAINER MAPS ARE NOT APPLIED HERE, and the reason is the whole shape of
         // `fold_carried_container_elements`: an element may only be restored once the fold has
         // FINISHED, because a later record in the same fold can take its block away again. See
@@ -6114,6 +6397,7 @@ fn apply_key_states(shard: &mut ShardState, key_states: &[serde_json::Value]) {
         // that folds a delta onto a shard already in service would land exactly on the
         // never-repaired case.
         shard.expiry_by_deadline.clear();
+        shard.expiry_scan_positions = [None, None];
     }
 }
 
@@ -6466,10 +6750,16 @@ impl KeyedState<std::collections::BTreeMap<u64, ElementEntry>>
     for std::collections::BTreeMap<state::ModelKey, object_record::ObjectSlot>
 {
     fn insert_entry(&mut self, key: &str, value: std::collections::BTreeMap<u64, ElementEntry>) {
+        // THE SLOT CARRIES THE BLOCKS OF THE OBJECT'S DATA as well as its points, and this states the
+        // POINTS. Building a new slot and inserting it dropped the refs of every block the fold had
+        // already filed under this key, leaving those blocks in the index with no identity beside
+        // them; a captured series replaces the series and nothing else.
+        let kept_refs = self.get_mut(key).and_then(|old| old.take_refs());
         let mut slot = object_record::ObjectSlot::default();
         for (at, address) in value {
             timestamped_series::TimestampedSeriesWrite::set(&mut slot, at, address);
         }
+        slot.replace_refs(kept_refs);
         self.insert(key.into(), slot);
     }
 
@@ -6651,7 +6941,7 @@ fn repoint_model_element(
     };
     let key: &str = &from.object_key;
     match from.model_id.as_str() {
-        "string" => match shard.strings_mut().get_mut(key) {
+        "string" => match shard.string_row_mut(key) {
             Some(slot) if slot.address() == *old => {
                 slot.set_address(new);
                 true
@@ -7232,6 +7522,11 @@ fn atomic_write_bytes_synced(path: &Path, bytes: &[u8], sync: bool) -> Result<()
     atomic_write_bytes_synced_metadata(path, bytes, sync, false).map(|_| ())
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_METADATA_RENAME_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn atomic_write_bytes_synced_metadata(
     path: &Path,
     bytes: &[u8],
@@ -7269,7 +7564,17 @@ fn atomic_write_bytes_synced_metadata(
             // manifest directory entry while the reclaimed WAL is already gone = permanent
             // acked-write loss. Every other durable writer (wal.rs, index_log.rs,
             // block_store) already syncs the parent dir here.
-            sync_parent_dir(path)?;
+            if capture_metadata && cfg!(unix) {
+                // A returned identity can authorize recovery-prefix retirement.
+                // Use the existing barrier and propagate directory-open errors.
+                #[cfg(all(test, unix))]
+                if FAIL_METADATA_RENAME_PARENT_SYNC.with(|fail| fail.replace(false)) {
+                    return Err(std::io::Error::other("injected metadata rename parent sync failure"));
+                }
+                File::open(parent)?.sync_all()?;
+            } else {
+                sync_parent_dir(path)?;
+            }
         }
         Ok(metadata)
     })();
@@ -7979,35 +8284,39 @@ pub(in crate::engine) fn due_window<F>(
 where
     F: Fn(&str) -> bool,
 {
+    due_window_after(shard, now, limit, scan_budget, None, keep).0
+}
+
+pub(in crate::engine) fn due_window_after(
+    shard: &ShardState,
+    now: u64,
+    limit: usize,
+    scan_budget: usize,
+    after: Option<&(u64, std::sync::Arc<str>)>,
+    keep: impl Fn(&str) -> bool,
+) -> (Vec<(String, u64)>, Option<(u64, std::sync::Arc<str>)>) {
+    use std::ops::Bound::{Excluded, Unbounded};
+
     let mut selected = Vec::new();
+    let mut last_inspected: Option<&(u64, std::sync::Arc<str>)> = None;
     let mut walked = 0usize;
-    // A long run of due keys that `keep` rejects -- the other residency class, which a sweep that
-    // does not load cold buckets never removes -- sits at the FRONT of the view round after round.
-    // A walk capped at `scan_budget` ended inside that run and never reached an accepted key
-    // behind it, so one class could starve the other for as long as the run lasted. The walk gets
-    // a multiple of the budget instead: still bounded, and wide enough to step over a run the
-    // size of the budget many times over.
     let walk_cap = scan_budget.saturating_mul(16);
-    for ((expires_at, key), ()) in shard.expiry_by_deadline.iter() {
+    let lower = after.map_or(Unbounded, Excluded);
+    for (entry @ (expires_at, key), ()) in shard.expiry_by_deadline.range((lower, Unbounded)) {
         if *expires_at > now {
             break;
         }
-        if limit > 0 && selected.len() >= limit {
-            break;
+        if (limit > 0 && selected.len() >= limit) || (walk_cap > 0 && walked >= walk_cap) {
+            return (selected, last_inspected.cloned());
         }
-        if scan_budget > 0 && walked >= walk_cap {
-            break;
-        }
-        walked = walked.saturating_add(1);
-        // TRANSIENT, NOT RESIDENT. The returned `String`s leave this function and are dropped by
-        // the sweep that consumes them; the signature is left alone so no caller moves. This is
-        // one allocation per DUE key on a bounded round -- the same cost as the `String` clone it
-        // replaces -- and it is not one of the copies the footprint counts.
-        if keep(&**key) {
+        walked += 1;
+        last_inspected = Some(entry);
+        if keep(key) {
             selected.push((key.to_string(), *expires_at));
         }
     }
-    selected
+    // Reaching the end of the due range lets the next round begin at the front.
+    (selected, None)
 }
 
 fn remove_if_expired(shard: &mut ShardState, key: &str) -> bool {
@@ -8139,12 +8448,15 @@ fn delete_record_exact_with_identity_batch(
     removed |= shard.control_state_selection.remove(key).is_some();
     removed |= shard.context_nodes_mut().remove(key).is_some();
     removed |= shard.context_events_mut().remove(key).is_some();
+    removed |= shard.context_event_timeline.remove(key).is_some();
     removed |= shard.context_indexes_mut().remove(key).is_some();
     removed |= shard.context_audits_mut().remove(key).is_some();
     removed |= shard.context_entities_mut().remove(key).is_some();
     removed |= shard.context_children_mut().remove(key).is_some();
     removed |= shard.context_summaries_mut().remove(key).is_some();
     removed |= shard.context_compressions_mut().remove(key).is_some();
+    let (start, end) = shard.routing_range();
+    storage_bucket_internals::refresh_live_blockless_owner(shard, key, start, end);
     removed
 }
 
@@ -8154,7 +8466,9 @@ const MAX_DELETE_IDENTITY_PROJECTION_REFS: usize = 256;
 ///
 /// An empty bucket retains the deleted id as a tombstone. A mixed bucket must drop it before any
 /// reconciliation, or a normal delete is reported as divergence.
-fn note_object_left_bucket(bucket: &mut BucketNode, deleted_object_ids: &BTreeSet<u64>) {
+fn note_object_left_bucket(
+    bucket: &mut BucketNode, deleted_object_ids: &BTreeSet<u64>, has_live_blockless_owner: bool,
+) {
     if bucket.block_index.is_empty() {
         bucket.object_index.extend(deleted_object_ids.iter().copied());
     } else {
@@ -8163,7 +8477,7 @@ fn note_object_left_bucket(bucket: &mut BucketNode, deleted_object_ids: &BTreeSe
         }
     }
     bucket.set_dirty(true);
-    let next_flag = bucket.block_index.is_empty();
+    let next_flag = bucket.block_index.is_empty() && !has_live_blockless_owner;
     bucket.set_deleted(next_flag);
     bucket.dirty_generation = bucket.dirty_generation.saturating_add(1);
     bucket.set_meta_loaded(true);
@@ -8275,7 +8589,9 @@ fn mark_bucket_index_object_deleted_with_identity_batch(
                 );
             }
             if !deleted_object_ids.is_empty() {
-                note_object_left_bucket(&mut bucket, &deleted_object_ids);
+                note_object_left_bucket(
+                    &mut bucket, &deleted_object_ids, shard.blockless_owners.contains_key(&routing_bucket),
+                );
                 bucket.deleted_object_index.extend(deleted_object_ids);
                 if let Some(owners) = shard.bucket_index.bucket_owners.get_mut() {
                     owners.forget_key(routing_bucket, key);
@@ -8339,7 +8655,9 @@ fn mark_bucket_index_object_deleted_with_identity_batch(
             }
         });
         if !deleted_object_ids.is_empty() {
-            note_object_left_bucket(&mut bucket, &deleted_object_ids);
+            note_object_left_bucket(
+                    &mut bucket, &deleted_object_ids, shard.blockless_owners.contains_key(&routing_bucket),
+                );
             // THE REPAIR AT THE REMOVAL SITE, over this bucket's own blocks. A delta over the
             // ids this delete dropped stood here and was wrong -- it left drift that the reconcile
             // it replaced had been repairing silently. All three arms of that reconcile are kept,
@@ -8695,7 +9013,7 @@ fn mark_bucket_index_block_deleted_recording(
             });
             bucket.deleted_object_index.extend(deleted_object_ids);
             bucket.set_dirty(true);
-            let next_flag = bucket.block_index.is_empty();
+            let next_flag = bucket.block_index.is_empty() && !shard.blockless_owners.contains_key(&routing_bucket);
             bucket.set_deleted(next_flag);
             bucket.dirty_generation = bucket.dirty_generation.saturating_add(1);
             bucket.set_meta_loaded(true);
@@ -9153,7 +9471,8 @@ fn append_owned_value_of_object(
         });
     }
     let address = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::SlabAppend, || {
-        block_store.append_block_of_object(
+        block_store.append_block_of_object_for_shard(
+            shard_id,
             &bytes,
             Some(object_id),
             Some(routing_bucket),
@@ -9226,7 +9545,8 @@ fn append_value_inner(
         if let Some(object_id) = object_id {
             block_in_wal::stage(object_id, element_name, bytes);
         }
-        return block_store.append_block_of_object(
+        return block_store.append_block_of_object_for_shard(
+            shard_id,
             bytes,
             object_id,
             routing_bucket,
@@ -9509,7 +9829,7 @@ fn record_exists_exact(shard: &ShardState, key: &str) -> bool {
             .unwrap_or(false)
     });
     bucket_index_exists
-        || shard.strings().contains_key(key)
+        || shard.string_address(key).is_some()
         || shard.bucket_index.hashes.contains_key(key)
         || shard.bucket_index.sets.contains_key(key)
         || shard.bucket_index.lists.contains_key(key)
@@ -10139,15 +10459,22 @@ fn read_block_frame_shared(
     if let Ok(Some(bytes)) = cached {
         return Some(bytes);
     }
-    read_block_frame_bytes_after_cache_miss(
-        cache,
-        block_store,
-        shard_id,
-        address,
-        identity,
-        cache_key,
-    )
-    .map(std::sync::Arc::from)
+    read_block_frame_shared_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key)
+}
+
+fn read_block_frame_shared_after_cache_miss(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    cache_key: CacheKey,
+) -> Option<std::sync::Arc<[u8]>> {
+    let bytes: std::sync::Arc<[u8]> =
+        read_block_frame_from_storage(block_store, shard_id, address, identity)?.into();
+    // Cache promotion and the reader retain the same frame allocation.
+    let _ = cache.put_shared(cache_key, std::sync::Arc::clone(&bytes));
+    Some(bytes)
 }
 
 /// Read a frame from durable storage after its cache key has already missed.
@@ -10161,6 +10488,17 @@ fn read_block_frame_bytes_after_cache_miss(
     address: &ElementEntry,
     identity: BlockIdentity<'_>,
     cache_key: CacheKey,
+) -> Option<Vec<u8>> {
+    let bytes = read_block_frame_from_storage(block_store, shard_id, address, identity)?;
+    let _ = cache.put(cache_key, bytes.clone());
+    Some(bytes)
+}
+
+fn read_block_frame_from_storage(
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
 ) -> Option<Vec<u8>> {
     // Past the cache, so this call goes to storage. Counted here rather than at each of the
     // three fallbacks below because every one of them is a trip to the store and they must not
@@ -10176,12 +10514,10 @@ fn read_block_frame_bytes_after_cache_miss(
             identity.element_name(),
             address,
         ) {
-            let _ = cache.put(cache_key, bytes.clone());
             return Some(bytes);
         }
     }
     if let Ok(bytes) = block_store.read(address) {
-        let _ = cache.put(cache_key, bytes.clone());
         return Some(bytes);
     }
     // The block store could not answer, so try the record that carries this block.
@@ -10206,7 +10542,6 @@ fn read_block_frame_bytes_after_cache_miss(
         identity.element_name(),
         address,
     ) {
-        let _ = cache.put(cache_key, bytes.clone());
         return Some(bytes);
     }
     None
@@ -10349,7 +10684,6 @@ impl BlockKeys {
                 record_key
             }
         };
-        use std::fmt::Write as _;
         // Sized exactly: a miss stores this key, and a string grown by appends can sit on up to
         // twice the bytes it holds for as long as the entry does.
         let width = |n: u64| n.checked_ilog10().map_or(1, |digits| digits as usize + 1);
@@ -10358,10 +10692,19 @@ impl BlockKeys {
             + width(address.length())
             + routing_bucket.map_or(0, |bucket| "slot-".len() + width(u64::from(bucket)) + 1);
         let mut selector = String::with_capacity(capacity);
+        // THE DIGITS ARE WRITTEN DIRECTLY, NOT THROUGH THE FORMATTER. Three integers per key, on
+        // every block a read touches, went through `core::fmt` -- over a quarter of the
+        // instructions of a whole-series feature read. The spelling is the formatter's, byte for
+        // byte (`a_block_key_spells_its_numbers_without_the_formatter`): a changed byte is a silent
+        // cache miss.
         if let Some(bucket) = routing_bucket {
-            let _ = write!(selector, "slot-{bucket}:");
+            selector.push_str("slot-");
+            push_decimal(&mut selector, u64::from(bucket));
+            selector.push(':');
         }
-        let _ = write!(selector, "{}:{}", address.offset(), address.length());
+        push_decimal(&mut selector, address.offset());
+        selector.push(':');
+        push_decimal(&mut selector, address.length());
         CacheKey {
             shard_id,
             record_key,
@@ -10369,6 +10712,21 @@ impl BlockKeys {
             selector: std::borrow::Cow::Owned(selector),
         }
     }
+}
+
+/// Append the decimal digits of `n` to `out`, as `{n}` spells them.
+fn push_decimal(out: &mut String, mut n: u64) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("digits are ascii"));
 }
 
 thread_local! {
@@ -10444,6 +10802,44 @@ pub fn reset_corrupt_container_block_count() {
 /// blocks and picks one out of itself by identity; handed only the object id it answers with the
 /// FIRST block of that object, which is another element's bytes rather than a miss.
 #[allow(clippy::too_many_arguments)]
+fn read_string_length(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    key: &str,
+    routing_bucket: u32,
+) -> Option<i64> {
+    // The live write path assigns this sentinel only to logical bytes carried
+    // in the WAL. Its length excludes all WAL framing and compression.
+    if address.block_slab_id() == HOT_BLOCK_SLAB_ID {
+        return Some(address.length() as i64);
+    }
+
+    let cache_key = read_block_key(shard_id, address, Some(routing_bucket));
+    if let Some(bytes) = cache.get_memory_shared(&cache_key) {
+        return Some(bytes.len() as i64);
+    }
+    if !crate::wal_record::is_wal_resident(address.block_slab_id()) {
+        shard_write_guard::note_block_read();
+        if let Some(length) = block_store.local_block_payload_length(address) {
+            return Some(length as i64);
+        }
+    }
+
+    // Older unframed records, remote slabs and alternate WAL locators use
+    // the existing read path.
+    read_block_shared_keyed(
+        cache,
+        block_store,
+        shard_id,
+        address,
+        BlockIdentity::of(shard_id, "string", key, None),
+        cache_key,
+    )
+    .map(|bytes| bytes.len() as i64)
+}
+
 fn read_block_shared(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
@@ -10472,11 +10868,10 @@ fn read_block_shared_keyed(
     if let Ok(Some(bytes)) = cached {
         return select_shared_block_value(bytes, identity);
     }
-    // Every path below writes to the cache and hands back what it wrote. Continue after the miss
-    // already observed above so the storage fallbacks stay in one place without probing this key
-    // again.
-    read_block_bytes_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key)
-        .map(std::sync::Arc::from)
+    let frame = read_block_frame_shared_after_cache_miss(
+        cache, block_store, shard_id, address, identity, cache_key,
+    )?;
+    select_shared_block_value(frame, identity)
 }
 
 struct SharedBlockRead<'a> {
@@ -10524,15 +10919,15 @@ fn read_blocks_shared(
             if let Some(bytes) = bytes {
                 return select_shared_block_value(bytes, read.identity);
             }
-            read_block_bytes_after_cache_miss(
+            let frame = read_block_frame_shared_after_cache_miss(
                 cache,
                 block_store,
                 shard_id,
                 read.address,
                 read.identity,
                 cache_key,
-            )
-            .map(std::sync::Arc::from)
+            )?;
+            select_shared_block_value(frame, read.identity)
         })
         .collect()
 }
@@ -10911,6 +11306,10 @@ fn object_manager_stats(
 #[path = "engine/engine_regression_tests.rs"]
 mod tests;
 
+#[cfg(all(test, unix))]
+#[path = "engine/restore_batch_caller_tests.rs"]
+mod restore_batch_caller_tests;
+
 #[cfg(test)]
 mod hash_execute_filed_tests;
 
@@ -11080,4 +11479,77 @@ pub(crate) struct DirtyBucketPlanInputs {
     pub(crate) summaries: Vec<BucketStorageSummary>,
     pub(crate) digests: BTreeMap<u32, BucketFingerprintDigest>,
     pub(crate) bucket_node_count: usize,
+}
+
+#[cfg(test)]
+#[test]
+fn a_durable_direct_write_does_not_wait_for_another_shards_state_owner() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        16 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    engine.load_shard(2);
+    let held_engine = engine.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        held_engine.shards.with_state_mut(1, |state| {
+            assert!(state.is_some());
+            ready_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let writer_engine = engine.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let response = writer_engine.execute_durable(ExecuteRequest {
+            shard_id: 2,
+            command: Command::StringSet { key: "independent-owner".into(), value: vec![2, 4, 8] },
+        });
+        done_tx.send(response).unwrap();
+    });
+    let response = done_rx.recv_timeout(Duration::from_secs(5));
+    // Release even on failure, so a global-lock regression does not strand a worker.
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    writer.join().unwrap();
+    assert!(response.expect("peer write waited for the held owner").status.ok);
+    assert!(matches!(engine.execute(ExecuteRequest {
+        shard_id: 2, command: Command::StringGet { key: "independent-owner".into() },
+    }).response, CommandResponse::Bytes { value: Some(bytes) } if bytes == [2, 4, 8]));
+}
+
+#[cfg(test)]
+#[test]
+fn loaded_shard_stats_samples_append_accounting_once_for_the_actual_batch() {
+    let engine = TemporalEngine::default();
+    for owner in 1..=8 {
+        engine.load_shard(owner);
+        engine.block_store.append_block_of_object_for_shard(owner, b"counted", None, None, 0).unwrap();
+    }
+    let before = engine.block_store.accounting_entry_visits_for_test();
+    let rows = engine.loaded_shard_stats();
+    let after = engine.block_store.accounting_entry_visits_for_test();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(after - before, 8, "one visit per known owner, not eight visits per shard");
+    assert!(rows.iter().all(|row| row.block_store_compat.writes == 8));
+    let before_one = engine.block_store.accounting_entry_visits_for_test();
+    assert!(engine.get_stats(1).status.ok);
+    assert_eq!(engine.block_store.accounting_entry_visits_for_test() - before_one, 8);
+}
+
+#[cfg(test)]
+#[test]
+fn loaded_shard_stats_skips_append_sampling_when_no_shards_are_loaded() {
+    let engine = TemporalEngine::default();
+    engine.block_store.append_block_of_object_for_shard(99, b"known history", None, None, 0).unwrap();
+    let before = engine.block_store.accounting_entry_visits_for_test();
+    assert!(engine.loaded_shard_stats().is_empty());
+    assert_eq!(engine.block_store.accounting_entry_visits_for_test(), before);
+    assert_eq!(engine.block_store.stats().writes, 1);
 }

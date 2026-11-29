@@ -46,7 +46,7 @@ pub(super) const COMPACTION_ROUND_BLOCK_REFS: usize = 2_048;
 ///
 /// The relocation itself was never the problem -- it has a 256 MiB budget and resumes. This is
 /// the survey around it.
-fn slab_block_counts_by_slab(block_store: &BlockStore) -> BTreeMap<u64, u64> {
+pub(super) fn slab_block_counts_by_slab(block_store: &BlockStore) -> BTreeMap<u64, u64> {
     block_store
         .slab_block_counts()
         .unwrap_or_default()
@@ -72,6 +72,15 @@ pub(super) fn compaction_utility_report_from_entries(
     shard: &ShardState,
     entries: &[LiveBlockEntry],
 ) -> ShardCompactionUtilityReport {
+    let counts = slab_block_counts_by_slab(block_store);
+    compaction_utility_report_from_counts(shard, entries, &counts)
+}
+
+pub(super) fn compaction_utility_report_from_counts(
+    shard: &ShardState,
+    entries: &[LiveBlockEntry],
+    slab_block_counts: &BTreeMap<u64, u64>,
+) -> ShardCompactionUtilityReport {
     let addresses = entries
         .iter()
         .filter(|entry| !entry.deleted)
@@ -81,7 +90,6 @@ pub(super) fn compaction_utility_report_from_entries(
         .iter()
         .map(|address| address.block_slab_id())
         .collect::<BTreeSet<_>>();
-    let slab_block_counts = slab_block_counts_by_slab(block_store);
     let total_block_count = live_block_slab_ids
         .iter()
         .map(|block_slab_id| {
@@ -104,7 +112,7 @@ pub(super) fn compaction_utility_report_from_entries(
         live_block_refs,
         stale_block_estimate,
         live_ref_density_basis_points,
-        model_policies: model_compaction_policy_reports(shard, &entries, &slab_block_counts),
+        model_policies: model_compaction_policy_reports(shard, entries, slab_block_counts),
     }
 }
 
@@ -735,6 +743,7 @@ impl CompactionLayoutIndexRefs for ShardCompactionModelLayoutReport {
 thread_local! {
     static FAIL_BLOCK_READ_AFTER: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    static FEATURE_ADDRESS_REMAP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Fault seam: make exactly ONE block read inside a compaction round fail, the `n`th (0-based),
@@ -1174,7 +1183,7 @@ fn flush_container_batch(
     // that stays true when the elements inside them move between blocks.
     let ordinal = u32::try_from(batch_ordinal).unwrap_or(u32::MAX);
     let new_address = block_store
-        .append_block_of_object(&bytes, object_id, Some(routing_bucket), ordinal)
+        .append_block_of_object_for_shard(shard_id, &bytes, object_id, Some(routing_bucket), ordinal)
         .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
     let _ = cache.put(
         CacheKey::page_with_slot_generation(
@@ -1288,7 +1297,8 @@ pub(super) fn compact_block_addresses<'a>(
         // give every block of a multi-block object the same index, and the index entries would
         // collide -- which reads back as a reload losing rows.
         let new_address = block_store
-            .append_block_of_object(
+            .append_block_of_object_for_shard(
+                shard_id,
                 &bytes,
                 Some(stable_block_object_id(shard_id, model_id, &object_key)),
                 Some(routing_bucket),
@@ -1354,7 +1364,8 @@ pub(super) fn compact_feature_block_addresses(
             continue;
         };
         let new_address = block_store
-            .append_block_of_object(
+            .append_block_of_object_for_shard(
+                shard_id,
                 &bytes,
                 Some(stable_block_object_id(shard_id, model_id, object_key)),
                 Some(routing_bucket),
@@ -1382,7 +1393,12 @@ pub(super) fn compact_feature_block_addresses(
         rewritten.insert(old_address, new_address);
         rewrite_stats.record(model_id, cold_block);
     }
+    if rewritten.is_empty() {
+        return Ok(());
+    }
     for (_, address) in series.points_mut() {
+        #[cfg(test)]
+        FEATURE_ADDRESS_REMAP_VISITS.with(|visits| visits.set(visits.get() + 1));
         if let Some(new_address) = rewritten.get(address) {
             *address = new_address.clone();
         }
@@ -1583,6 +1599,47 @@ pub fn compaction_relocatable_block_refs(reclaim_candidates: &[StorageReclaimCan
 #[cfg(test)]
 mod compaction_selection_tests {
     use super::*;
+
+    #[test]
+    fn unchanged_feature_pages_skip_the_mutable_timestamp_remap() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"),
+            root.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAppend {
+                key: "series".into(),
+                points: (0..1024).map(|timestamp_ms| FeaturePoint {
+                    timestamp_ms, value: b"value".to_vec(),
+                }).collect(),
+            },
+        }).status.ok);
+        let writes = engine.block_store.stats().writes;
+        FEATURE_ADDRESS_REMAP_VISITS.with(|visits| visits.set(0));
+        engine.shards.with_state_mut(1, |state| {
+            let state = state.unwrap();
+            let before = serialize_index(state);
+            let (start, end) = state.routing_range();
+            let route = super::super::hashing::block_routing_bucket("series", start, end);
+            let mut stats = CompactionRewriteStats::for_drain_round(
+                u64::MAX, u64::MAX, usize::MAX, BTreeSet::new(),
+            );
+            let series = state.features_mut().get_mut("series").unwrap();
+            assert_eq!(series.len(), 1024);
+            compact_feature_block_addresses(
+                &engine.block_store, &engine.cache, 1, "feature", "series", series, &mut stats, route,
+            ).unwrap();
+            assert!(stats.decisions > 0, "the fixture must contain actual filed pages");
+            assert_eq!(stats.rewritten_block_refs, 0);
+            assert!(stats.moved.is_empty());
+            assert_eq!(serialize_index(state), before);
+        });
+        FEATURE_ADDRESS_REMAP_VISITS.with(|visits| assert_eq!(visits.get(), 0));
+        assert_eq!(engine.block_store.stats().writes, writes);
+    }
 
     fn address_on(block_slab_id: u64, length: u64) -> ElementEntry {
         ElementEntry::from_parts(block_slab_id, 0, length, Some(0), Some(1))
