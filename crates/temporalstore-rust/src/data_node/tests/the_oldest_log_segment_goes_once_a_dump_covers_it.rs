@@ -195,12 +195,7 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
     // admission; copying a namespace journal does not transfer its source file identities.
     // No source index or log is installed on the destination.
     let fresh = tempfile::tempdir().unwrap();
-    let installer = TemporalEngine::with_local_dirs(
-        16 * 1024 * 1024,
-        fresh.path().join("cache"),
-        fresh.path().join("blocks"),
-        fresh.path().join("indexes"),
-    );
+    let installer = open(fresh.path());
     let source = reopened.block_store();
     let destination = installer.block_store();
     for slab_id in &newest.block_slab_ids {

@@ -606,15 +606,22 @@ jobs:
           )
           test "${#tests[@]}" = 30
           index=0
+          failures=0
           for selector in "${tests[@]}"; do
             index=$((index + 1))
             log="$RUNNER_TEMP/maintenance-owner-controls/$index.log"
-            cargo test --locked -p temporalstore-rust --lib --features alloc-probe "$selector" \
-              -- --exact --test-threads=1 2>&1 | tee "$log"
-            test "$(grep -c '^test .* \.\.\. ok$' "$log")" = 1
-            test "$(grep -Fxc "test $selector ... ok" "$log")" = 1
-            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "$log")" = 1
+            if ! cargo test --locked -p temporalstore-rust --lib --features alloc-probe "$selector" \
+                -- --exact --test-threads=1 2>&1 | tee "$log"; then
+              failures=$((failures + 1))
+              continue
+            fi
+            if [[ "$(grep -c '^test .* \.\.\. ok$' "$log")" != 1 ||
+                  "$(grep -Fxc "test $selector ... ok" "$log")" != 1 ||
+                  "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "$log")" != 1 ]]; then
+              failures=$((failures + 1))
+            fi
           done
+          test "$failures" = 0
 
       - name: Retain owner-scoped maintenance evidence
         if: always()
