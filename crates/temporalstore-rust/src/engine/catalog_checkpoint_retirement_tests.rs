@@ -150,6 +150,46 @@ fn a_write_during_the_catalog_barrier_keeps_its_fallback() {
 }
 
 
+/// The old and new index items of a real relocation of `key`'s block: the block is copied to a new
+/// address and synced, as a compaction slice does, and the record pair names both placements. A
+/// relocation onto the block's own address is not one a compaction writes, and the reclaim treats it
+/// as such, so these tests must not use one.
+fn moved_block(engine: &TemporalEngine, key: &str) -> (crate::index_log::IndexItem, crate::index_log::IndexItem) {
+    let from = engine.shards.with_state(1, |shard| {
+        let shard = shard.unwrap();
+        let mut items = crate::engine::collect_upsert_index_items(
+            shard, 1, &[("string", key.to_string(), None)], 0, u32::MAX,
+        );
+        assert_eq!(items.len(), 1);
+        items.remove(0)
+    });
+    let old = from.entry.clone().expect("the item names a block");
+    let bytes = engine.block_store.read(&old).expect("the old block reads");
+    let new = engine
+        .block_store
+        .append_block_of_object(
+            &bytes,
+            Some(from.object_id),
+            Some(from.routing_bucket),
+            old.block_id().unwrap_or_default() as u32,
+        )
+        .expect("the copy is written");
+    engine.block_store.sync_durable().expect("the copy is synced before its record");
+    let mut to = from.clone();
+    to.entry = Some(new);
+    to.block_ref_key = crate::index_log::block_ref_key_from_parts(
+        "string",
+        key,
+        None,
+        to.entry.as_ref().unwrap().block_slab_id(),
+        to.entry.as_ref().unwrap().offset(),
+        to.entry.as_ref().unwrap().length(),
+        to.entry.as_ref().unwrap().block_id().unwrap_or_default(),
+        to.entry.as_ref().unwrap().generation().unwrap_or_default(),
+    );
+    (from, to)
+}
+
 /// A DURABLE RELOCATION RECORD DOES NOT STOP THE INDEX LOG FROM BEING RECLAIMED, AND IS ITSELF
 /// RECLAIMED BY THE NEXT DUMP. The bounded prefix step refuses a prefix holding a relocation record
 /// (it needs the captured-piece proof only the relocation-aware sweep has) and reports it Blocked.
@@ -172,19 +212,10 @@ fn a_relocation_record_is_unlinked_by_the_next_dump_and_does_not_stop_reclaim() 
     // Every append seals its piece, so the relocation record sits in a sealed piece the dump's
     // relocation capture can name.
     crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
-    let item = engine.shards.with_state(1, |shard| {
-        let shard = shard.unwrap();
-        let mut items = crate::engine::collect_upsert_index_items(
-            shard, 1, &[("string", "key-0".to_string(), None)], 0, u32::MAX,
-        );
-        assert_eq!(items.len(), 1);
-        items.remove(0)
-    });
-    // A relocation onto the block's own address: the fold applies it as a no-op, so only its life in
-    // the log is under test.
+    let (from, to) = moved_block(&engine, "key-0");
     let sequence = engine
         .index_log_store
-        .append_relocation(1, vec![item.clone()], vec![item], vec![String::new()])
+        .append_relocation(1, vec![from], vec![to], vec![String::new()])
         .unwrap();
     assert!(sequence > 0, "the relocation record was not written");
     put(&engine, "after-the-relocation", "value");
@@ -230,16 +261,10 @@ fn the_index_log_stays_bounded_while_relocation_records_keep_arriving() {
     crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
     let mut pieces_after_round = Vec::new();
     for round in 0..6 {
-        let item = engine.shards.with_state(1, |shard| {
-            let shard = shard.unwrap();
-            let mut items = crate::engine::collect_upsert_index_items(
-                shard, 1, &[("string", "key-0".to_string(), None)], 0, u32::MAX,
-            );
-            items.remove(0)
-        });
+        let (from, to) = moved_block(&engine, "key-0");
         engine
             .index_log_store
-            .append_relocation(1, vec![item.clone()], vec![item], vec![String::new()])
+            .append_relocation(1, vec![from], vec![to], vec![String::new()])
             .unwrap();
         put(&engine, &format!("round-{round}"), "value");
         let report = engine.dump_and_reclaim_catalog_inner(1, 0, true).expect("the dump ran");
