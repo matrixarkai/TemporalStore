@@ -84,6 +84,43 @@ jobs:
       - name: cargo check (all targets)
         run: cargo check -p temporalstore-rust --all-targets
 
+      - name: WAL tail sequence checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/wal-sequence-reads
+          passed_tests=0
+          for name in \
+            wal_sequence_reads_accept_every_payload_shape_and_control_field \
+            wal_sequence_reads_keep_command_errors_and_full_protobuf_validation \
+            wal_sequence_reads_keep_frame_integrity_and_encoding_errors \
+            wal_sequence_tail_scan_keeps_reservations_and_record_offsets \
+            wal_sequence_reads_validate_packed_records_and_piece_boundaries \
+            wal_sequence_reads_do_not_allocate_replay_outcomes
+          do
+            t="wal::sequence_read_tests::$name"
+            log="/tmp/wal-sequence-reads/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 6 ]
+
+      - name: Retain WAL sequence execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wal-sequence-reads
+          path: /tmp/wal-sequence-reads/
+
   build-and-test:
     name: cargo check / build / test (required)
     # Runs on pull requests, the nightly schedule, and manual dispatch -- NOT on
