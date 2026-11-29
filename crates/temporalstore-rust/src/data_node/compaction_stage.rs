@@ -53,7 +53,7 @@ impl<'a> CompactionStage<'a> {
     pub(crate) fn new(runtime: &'a DataNodeRuntime) -> Self {
         Self {
             runtime,
-            keys_per_slice: crate::engine::COMPACTION_SLICE_KEYS,
+            keys_per_slice: crate::engine::COMPACTION_ROUND_BUCKETS,
         }
     }
 

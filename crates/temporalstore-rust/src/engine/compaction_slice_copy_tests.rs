@@ -15,7 +15,11 @@
 //!   report rejected moves, and the live tally must agree with the index (a rejected copy is dead
 //!   bytes, never counted live);
 //! * the control switches the install check off on the slicing thread. The same writes must then be
-//!   lost, which proves the second test is able to see a lost write.
+//!   lost, which proves the second test is able to see a lost write;
+//! * a hash whose fields are separate blocks has ONE field rewritten while the slice is parked. The
+//!   round installs an object's moves all or nothing, so none of that hash's other fields may move:
+//!   the hash is never left half on its old blocks and half on its new ones. Its control turns the
+//!   per-object rule off and must see the hash left half moved.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -162,11 +166,22 @@ fn pass_with_a_parked_slice(
     install_check: bool,
     while_parked: impl FnOnce(),
 ) -> (Result<(), Status>, usize) {
+    pass_with_a_parked_slice_installing(engine, drain, install_check, true, while_parked)
+}
+
+fn pass_with_a_parked_slice_installing(
+    engine: &TemporalEngine,
+    drain: BTreeSet<u64>,
+    install_check: bool,
+    per_object: bool,
+    while_parked: impl FnOnce(),
+) -> (Result<(), Status>, usize) {
     let (parked_tx, parked_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let slicer = engine.clone();
     let handle = std::thread::spawn(move || {
         super::compaction_slices::INSTALL_CHECK.with(|check| check.set(install_check));
+        super::compaction_slices::INSTALL_PER_OBJECT.with(|rule| rule.set(per_object));
         super::compaction_slices::REJECTED_MOVES.with(|count| count.set(0));
         let mut first = true;
         super::compaction_slices::set_slice_copy_for_test(Some(Box::new(move |_engine| {
@@ -180,6 +195,7 @@ fn pass_with_a_parked_slice(
             .map(|_| ());
         super::compaction_slices::set_slice_copy_for_test(None);
         super::compaction_slices::INSTALL_CHECK.with(|check| check.set(true));
+        super::compaction_slices::INSTALL_PER_OBJECT.with(|rule| rule.set(true));
         (
             result,
             super::compaction_slices::REJECTED_MOVES.with(|count| count.get()),
@@ -284,4 +300,147 @@ fn without_the_install_check_a_write_made_during_the_copy_is_lost() {
         !wrong_keys(&engine, &expected).is_empty(),
         "with the install check off no write was lost, so the overwrite test proves nothing"
     );
+}
+
+const FIELDS: usize = 12;
+
+/// One hash whose fields are written one command each, so each field is its own block, on a slab
+/// that is then rolled. Returns the drain slabs.
+fn seed_hash(engine: &TemporalEngine) -> BTreeSet<u64> {
+    for i in 0..FIELDS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashSet {
+                key: "catalog".into(),
+                field: format!("f-{i}"),
+                value: vec![i as u8; 64],
+            },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    engine.block_store.roll_slab_for_shard(1).unwrap();
+    let newest = *engine.block_store.slab_ids().unwrap().iter().max().unwrap();
+    engine
+        .block_store
+        .slab_ids()
+        .unwrap()
+        .into_iter()
+        .filter(|slab| *slab != newest)
+        .collect()
+}
+
+fn hash_field(engine: &TemporalEngine, field: &str) -> Option<Vec<u8>> {
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::HashGet {
+            key: "catalog".into(),
+            field: field.to_string(),
+        },
+    });
+    assert!(response.status.ok);
+    match response.response {
+        CommandResponse::Bytes { value } => value,
+        other => panic!("unexpected response {other:?}"),
+    }
+}
+
+/// The fields of the hash other than `except` whose block is no longer on a drain slab.
+fn moved_fields(engine: &TemporalEngine, drain: &BTreeSet<u64>, except: &str) -> Vec<String> {
+    let keys: std::collections::HashSet<crate::engine::state::ModelKey> =
+        [std::sync::Arc::<str>::from("catalog")]
+            .into_iter()
+            .collect();
+    engine.shards.with_state_mut(1, |owner_state| {
+        let shard = owner_state.unwrap();
+        let mut moved = Vec::new();
+        let _ =
+            shard
+                .bucket_index
+                .hashes
+                .try_visit_element_values_mut(Some(&keys), |_, mut fields| {
+                    for (field, address) in fields.iter_mut() {
+                        let field = field.to_string();
+                        if field != except && !drain.contains(&address.block_slab_id()) {
+                            moved.push(field);
+                        }
+                    }
+                    Ok::<(), Status>(())
+                });
+        moved
+    })
+}
+
+fn rewrite_one_field_while_parked(
+    per_object: bool,
+) -> (TemporalEngine, tempfile::TempDir, BTreeSet<u64>, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let drain = seed_hash(&engine);
+    let mut finished_in_time = false;
+    let (result, rejected) =
+        pass_with_a_parked_slice_installing(&engine, drain.clone(), true, per_object, || {
+            let (done, finished) = mpsc::channel();
+            let writer = engine.clone();
+            let handle = std::thread::spawn(move || {
+                let response = writer.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::HashSet {
+                        key: "catalog".into(),
+                        field: "f-3".into(),
+                        value: vec![99u8; 64],
+                    },
+                });
+                assert!(response.status.ok, "{:?}", response.status);
+                let _ = done.send(());
+            });
+            finished_in_time = finished.recv_timeout(Duration::from_secs(60)).is_ok();
+            if finished_in_time {
+                handle.join().expect("the writer thread panicked");
+            }
+        });
+    assert!(
+        finished_in_time,
+        "a field write waited for a slice that was copying its blocks"
+    );
+    result.expect("the pass failed");
+    (engine, dir, drain, rejected)
+}
+
+#[test]
+fn a_container_with_one_element_rewritten_during_the_copy_is_not_half_moved() {
+    let (engine, _dir, drain, rejected) = rewrite_one_field_while_parked(true);
+    assert_eq!(
+        hash_field(&engine, "f-3"),
+        Some(vec![99u8; 64]),
+        "the rewrite was lost"
+    );
+    for i in (0..FIELDS).filter(|i| *i != 3) {
+        assert_eq!(
+            hash_field(&engine, &format!("f-{i}")),
+            Some(vec![i as u8; 64]),
+            "field f-{i}"
+        );
+    }
+    assert_eq!(
+        moved_fields(&engine, &drain, "f-3"),
+        Vec::<String>::new(),
+        "the hash was left half moved: a round installed some of its moves after one of its blocks changed"
+    );
+    assert!(
+        rejected >= FIELDS - 1,
+        "only {rejected} moves were rejected"
+    );
+    assert_tally_agrees(&engine, "after the pass");
+}
+
+#[test]
+fn without_the_per_object_rule_a_container_is_left_half_moved() {
+    let (engine, _dir, drain, _) = rewrite_one_field_while_parked(false);
+    // CONTROL: installing per block moves the fields that did not change and leaves the rewritten
+    // one where the writer put it. If nothing moved here, the test above could not see a half move.
+    assert!(
+        !moved_fields(&engine, &drain, "f-3").is_empty(),
+        "with the per-object rule off no field moved, so the per-object test proves nothing"
+    );
+    assert_eq!(hash_field(&engine, "f-3"), Some(vec![99u8; 64]));
 }
