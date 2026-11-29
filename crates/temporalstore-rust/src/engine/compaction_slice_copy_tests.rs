@@ -20,6 +20,10 @@
 //!   round installs an object's moves all or nothing, so none of that hash's other fields may move:
 //!   the hash is never left half on its old blocks and half on its new ones. Its control turns the
 //!   per-object rule off and must see the hash left half moved.
+//! * series, control-state and context objects are copied in the same step as every other object: a
+//!   round must read and append no block at all while it holds the shard guard, and a series point
+//!   rewritten while its round is parked keeps its new value. Its control turns the install check off
+//!   and must see the series lose that point.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -443,4 +447,177 @@ fn without_the_per_object_rule_a_container_is_left_half_moved() {
         "with the per-object rule off no field moved, so the per-object test proves nothing"
     );
     assert_eq!(hash_field(&engine, "f-3"), Some(vec![99u8; 64]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// SERIES, CONTROL-STATE AND CONTEXT OBJECTS ARE COPIED WITH THE GUARD RELEASED TOO.
+// ---------------------------------------------------------------------------------------------
+
+const SERIES_KEYS: usize = 40;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn append_point(engine: &TemporalEngine, key: &str, timestamp_ms: u64, value: Vec<u8>) {
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureAppend {
+            key: key.to_string(),
+            points: vec![crate::types::FeaturePoint { timestamp_ms, value }],
+        },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+}
+
+fn series_points(engine: &TemporalEngine, key: &str) -> Vec<(u64, Vec<u8>)> {
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureQuery { key: key.to_string(), start_ms: 0, end_ms: u64::MAX, count: None },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+    match response.response {
+        CommandResponse::FeaturePoints { points } => {
+            points.into_iter().map(|point| (point.timestamp_ms, point.value)).collect()
+        }
+        other => panic!("unexpected response {other:?}"),
+    }
+}
+
+/// Strings, feature series and control-state counters on a slab that is then rolled. Returns the
+/// drain slabs and the timestamp every series point was written at.
+fn seed_every_arm(engine: &TemporalEngine) -> (BTreeSet<u64>, u64) {
+    let at = now_ms();
+    for i in 0..SERIES_KEYS {
+        append_point(engine, &format!("series-{i}"), at, value_of(i, 0));
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::ControlStateSet {
+                family: crate::types::ControlStateFamily::Counter,
+                key: format!("counter-{i}"),
+                timestamp_ms: at,
+                amount: i as i64 + 1,
+            },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("key-{i}"), value: value_of(i, 0) },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    engine.block_store.roll_slab_for_shard(1).unwrap();
+    let newest = *engine.block_store.slab_ids().unwrap().iter().max().unwrap();
+    let drain = engine
+        .block_store
+        .slab_ids()
+        .unwrap()
+        .into_iter()
+        .filter(|slab| *slab != newest)
+        .collect();
+    (drain, at)
+}
+
+/// How many series points and control-state blocks still sit on a drain slab.
+fn unkeyed_left_on(engine: &TemporalEngine, drain: &BTreeSet<u64>) -> (usize, usize) {
+    use crate::engine::timestamped_series::TimestampedSeries as _;
+    engine.shards.with_state_mut(1, |owner_state| {
+        let shard = owner_state.unwrap();
+        let points = shard
+            .features_mut()
+            .values_mut()
+            .map(|series| {
+                series.points_mut().filter(|(_, address)| drain.contains(&address.block_slab_id())).count()
+            })
+            .sum();
+        let counters = shard
+            .control_state_blocks()
+            .iter()
+            .filter(|(_, record)| drain.contains(&record.address().block_slab_id()))
+            .count();
+        (points, counters)
+    })
+}
+
+#[test]
+fn a_round_reads_and_appends_no_block_while_it_holds_the_shard_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (drain, at) = seed_every_arm(&engine);
+    assert_eq!(unkeyed_left_on(&engine, &drain), (SERIES_KEYS, SERIES_KEYS), "the seed is not on the drain slabs");
+    super::compaction::BLOCK_COPIES_UNDER_SHARD_GUARD.with(|count| count.set(0));
+    engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).expect("the pass failed");
+    let under_guard = super::compaction::BLOCK_COPIES_UNDER_SHARD_GUARD.with(|count| count.get());
+    assert_eq!(under_guard, 0, "a round copied {under_guard} blocks while it held the shard guard");
+    // The pass did move them: nothing of any arm is left on a drain slab.
+    assert_eq!(unkeyed_left_on(&engine, &drain), (0, 0), "series or control-state blocks were not moved");
+    for i in 0..SERIES_KEYS {
+        assert_eq!(series_points(&engine, &format!("series-{i}")), vec![(at, value_of(i, 0))], "series-{i}");
+        assert_eq!(read(&engine, &format!("key-{i}")), Some(value_of(i, 0)), "key-{i}");
+    }
+    assert_tally_agrees(&engine, "after the pass");
+}
+
+fn rewrite_series_while_parked(install_check: bool) -> (TemporalEngine, tempfile::TempDir, u64, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (drain, at) = seed_every_arm(&engine);
+    let mut finished_in_time = false;
+    let (result, rejected) = pass_with_a_parked_slice(&engine, drain, install_check, || {
+        let (done, finished) = mpsc::channel();
+        let writer = engine.clone();
+        let handle = std::thread::spawn(move || {
+            for i in 0..SERIES_KEYS {
+                append_point(&writer, &format!("series-{i}"), at, value_of(i, 7));
+            }
+            let _ = done.send(());
+        });
+        finished_in_time = finished.recv_timeout(Duration::from_secs(60)).is_ok();
+        if finished_in_time {
+            handle.join().expect("the writer thread panicked");
+        }
+    });
+    assert!(finished_in_time, "a series write waited for a round that was copying its blocks");
+    result.expect("the pass failed");
+    (engine, dir, at, rejected)
+}
+
+#[test]
+fn a_series_point_rewritten_while_its_round_copies_keeps_the_new_value() {
+    let (engine, _dir, at, rejected) = rewrite_series_while_parked(true);
+    for i in 0..SERIES_KEYS {
+        assert_eq!(
+            series_points(&engine, &format!("series-{i}")),
+            vec![(at, value_of(i, 7))],
+            "series-{i}: the point written during the copy was lost"
+        );
+    }
+    assert!(rejected > 0, "no move was rejected, so no series changed under its copy");
+    assert_tally_agrees(&engine, "after the pass");
+    // ACROSS A RESTART: the relocation records name only installed moves, so a reopen reads the
+    // point the writer left, not the copy of the one it replaced.
+    let (engine, dir) = (engine, _dir);
+    drop(engine);
+    let restarted = open(dir.path());
+    for i in 0..SERIES_KEYS {
+        assert_eq!(
+            series_points(&restarted, &format!("series-{i}")),
+            vec![(at, value_of(i, 7))],
+            "series-{i}: the point written during the copy was lost across a restart"
+        );
+    }
+}
+
+#[test]
+fn without_the_install_check_a_series_point_written_during_the_copy_is_lost() {
+    let (engine, _dir, at, _) = rewrite_series_while_parked(false);
+    // CONTROL: with the check off the round installs its copies of the OLD points over the new
+    // ones. If every series still read its new value here, the test above could not see a loss.
+    let lost = (0..SERIES_KEYS)
+        .filter(|i| series_points(&engine, &format!("series-{i}")) != vec![(at, value_of(*i, 7))])
+        .count();
+    assert!(lost > 0, "with the install check off no series point was lost, so the check proves nothing");
 }
