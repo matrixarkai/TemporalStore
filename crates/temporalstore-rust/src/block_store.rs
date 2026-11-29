@@ -4767,6 +4767,7 @@ mod open_read_scale;
 #[cfg(test)]
 #[path = "block_store/restore_only_tests.rs"]
 mod restore_only_tests;
+#[cfg(test)]
 #[path = "block_store/an_empty_quarantine_waits_tests.rs"]
 mod an_empty_quarantine_waits_tests;
 
