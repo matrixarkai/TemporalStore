@@ -174,10 +174,28 @@ pub(super) fn fold_chain(
             .map_err(|err| format!("manifest {} image does not decode: {err}", member.manifest_id))
     };
     let mut state = checked(base)?;
+    let mut previous = *base;
     for delta in deltas {
-        if delta.base_manifest_id.is_none() {
+        let Some(named_base) = delta.base_manifest_id.as_deref() else {
             return Err(format!("manifest {} in the middle of a chain is whole", delta.manifest_id));
+        };
+        // EACH DELTA ON THE ONE IT NAMES. A delta replaces only its own buckets, so folding it onto
+        // anything but the manifest it was cut against keeps that manifest's predecessors' contents
+        // for every bucket the skipped link changed -- a shard that installs, reads, and is wrong.
+        // `resolve_chain` orders a chain this way; this holds any caller to it.
+        if named_base != previous.manifest_id {
+            return Err(format!(
+                "manifest {} builds on {named_base}, but the chain puts it after {}",
+                delta.manifest_id, previous.manifest_id
+            ));
         }
+        if delta.shard_id != base.shard_id {
+            return Err(format!(
+                "manifest {} belongs to shard {}, the chain to shard {}",
+                delta.manifest_id, delta.shard_id, base.shard_id
+            ));
+        }
+        previous = *delta;
         let slice = checked(delta)?;
         let buckets: BTreeSet<u32> = delta.bucket_ids.iter().copied().collect();
         if slice_routes_into(&slice, &buckets, &route) != Some(true) {

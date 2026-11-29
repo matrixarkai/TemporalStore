@@ -702,5 +702,7 @@ mod the_object_table_is_an_ordered_tree;
 mod the_maintenance_mirror_is_read_without_a_lock;
 #[path = "tests/a_delta_slice_folds_back_to_the_whole_image.rs"]
 mod a_delta_slice_folds_back_to_the_whole_image;
+#[path = "tests/a_folded_chain_is_the_newest_whole_image.rs"]
+mod a_folded_chain_is_the_newest_whole_image;
 #[path = "tests/a_capped_dump_writes_a_delta.rs"]
 mod a_capped_dump_writes_a_delta;
