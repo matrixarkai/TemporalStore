@@ -147,6 +147,21 @@ jobs:
           name: checkpoint-growth-checks
           path: /tmp/checkpoint-growth-checks/
 
+      - name: Mem0 model-free launcher checks
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          bash scripts/tests/mem0_scale_heuristic_test.sh | tee /tmp/mem0-heuristic-launcher.log
+          [ "$(grep -Ec '^ok: ' /tmp/mem0-heuristic-launcher.log || true)" = 6 ]
+          [ "$(grep -Fxc 'heuristic launcher: 6 checks passed' /tmp/mem0-heuristic-launcher.log || true)" = 1 ]
+
+      - name: Retain model-free launcher checks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mem0-heuristic-launcher
+          path: /tmp/mem0-heuristic-launcher.log
+
       - name: Sparse journal and serving buffer checks
         timeout-minutes: 60
         env:
@@ -1139,7 +1154,7 @@ jobs:
           set -o pipefail
           cargo test -p temporalstore-rust --bin mem0_scale_harness crud::tests \
             -- --test-threads=1 2>&1 | tee /tmp/memory-crud-gate.log
-          grep -q 'test result: ok\. 5 passed; 0 failed;' /tmp/memory-crud-gate.log
+          grep -q 'test result: ok\. 6 passed; 0 failed;' /tmp/memory-crud-gate.log
 
       - name: Batch deletion acknowledgment checks
         timeout-minutes: 30
