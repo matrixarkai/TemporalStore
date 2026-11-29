@@ -1882,6 +1882,38 @@ impl<K: RecordedKind> RecordedMap<K> {
         }
         Ok(())
     }
+
+    /// A READ: the objects `owned` selects, copied into a map of their own.
+    ///
+    /// Built through `from_decoded`, because a bucket slice is a stored image of those objects and
+    /// not a mutation of anything. The source map is untouched.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn slice_where(&self, mut owned: impl FnMut(&str) -> bool) -> Self
+    where
+        K::Elements: Clone,
+    {
+        Self::from_decoded(
+            self.entries
+                .iter()
+                .filter(|(key, _)| owned(key))
+                .map(|(key, elements)| (ModelKey::clone(key), elements.clone()))
+                .collect(),
+        )
+    }
+
+    /// SHARED EXCEPTION 6 -- A BUCKET SLICE FOLDED BACK, where the slice IS the record.
+    ///
+    /// Every object `owned` selects is replaced by what the slice holds for it, and an object the
+    /// slice does not hold is gone: the slice is a newer stored image of exactly those objects, the
+    /// same footing as the decode. Membership of every other object is untouched. The derived caches
+    /// are dropped for the objects that moved.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn fold_bucket_slice(&mut self, owned: impl Fn(&str) -> bool, slice: Self) {
+        self.ordinals.clear();
+        self.timestamp_hints.retain(|key, _| !owned(key));
+        self.entries.retain(|key, _| !owned(key));
+        self.entries.extend(slice.entries);
+    }
 }
 
 /// PER-KIND EXCEPTION, hash only.

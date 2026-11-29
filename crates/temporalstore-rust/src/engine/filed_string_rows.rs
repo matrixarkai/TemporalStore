@@ -7,7 +7,7 @@
 //! must stay stable between insertion and explicit `remap`. Route changes update
 //! the exceptional locators before the caller publishes its new routing bounds.
 
-use std::collections::{btree_map, BTreeMap};
+use std::collections::{btree_map, BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use super::object_record::{ObjectRecord, ObjectSlot};
@@ -355,6 +355,45 @@ impl FiledStringRows {
             },
         }
         self.len += 1;
+    }
+
+    /// Every row whose key `route`s into `buckets`, with the owner it is filed under.
+    ///
+    /// Costs the selected owners plus the misfiled rows, not the table: a row whose filed owner
+    /// equals its route is found under that owner, and a row filed anywhere else is in
+    /// `exceptions`. A row filed inside `buckets` whose key routes outside them is left out, so
+    /// the answer partitions by route and not by filing.
+    ///
+    /// Exact when `route` agrees with the route the rows were installed under. A row filed under
+    /// its own install route, outside `buckets`, while `route` sends its key inside, is not found.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn routed_into<'a>(
+        &'a self,
+        buckets: &BTreeSet<u32>,
+        route: &dyn Fn(&str) -> u32,
+    ) -> Vec<(u32, &'a ModelKey, &'a ObjectSlot)> {
+        let mut found = Vec::new();
+        for &filed in buckets {
+            for (key, slot) in self.capture(filed) {
+                if buckets.contains(&route(key)) {
+                    found.push((filed, key, slot));
+                }
+            }
+        }
+        for (key, &filed) in &self.exceptions {
+            if buckets.contains(&filed) || !buckets.contains(&route(key)) {
+                continue;
+            }
+            let row = match self.owners.get(&filed) {
+                Some(FiledStringOwner::One(stored, slot)) if stored == key => Some((stored, slot)),
+                Some(FiledStringOwner::Many(rows)) => rows.get_key_value(key.as_ref()),
+                _ => None,
+            };
+            if let Some((stored, slot)) = row {
+                found.push((filed, stored, slot));
+            }
+        }
+        found
     }
 
     pub(super) fn capture(&self, filed: u32) -> impl Iterator<Item = (&ModelKey, &ObjectSlot)> {

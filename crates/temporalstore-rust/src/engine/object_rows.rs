@@ -337,6 +337,92 @@ impl ObjectRows {
         self.iter_mut().map(|(_, slot)| slot)
     }
 
+    /// The rows whose keys `route` into `buckets`, as a table of the same shape.
+    ///
+    /// The String table keeps its bounds, each row's filed owner and its verification, so the
+    /// copy writes exactly the bytes those rows wrote in the source. It reaches the rows through
+    /// the selected owners and costs them; the flat table can only be filtered, so it costs the
+    /// table.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn slice_routed(&self, buckets: &BTreeSet<u32>, route: &dyn Fn(&str) -> u32) -> Self {
+        match self {
+            Self::Flat(rows) => Self::Flat(
+                rows.iter()
+                    .filter(|(key, _)| buckets.contains(&route(key)))
+                    .map(|(key, slot)| (key.clone(), slot.clone()))
+                    .collect(),
+            ),
+            Self::String { bounds, rows, unverified } => {
+                let mut copied = FiledStringRows::default();
+                let mut copied_unverified = BTreeSet::new();
+                for (filed, key, slot) in rows.routed_into(buckets, route) {
+                    if unverified.contains(key) {
+                        copied_unverified.insert(key.clone());
+                    }
+                    let routed = block_routing_bucket(key, bounds.0, bounds.1);
+                    copied.insert(key.clone(), routed, filed, slot.clone());
+                }
+                Self::String { bounds: *bounds, rows: copied, unverified: copied_unverified }
+            }
+        }
+    }
+
+    /// Drop every row whose key `route`s into `buckets`. Same cost split as `slice_routed`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn drop_routed(&mut self, buckets: &BTreeSet<u32>, route: &dyn Fn(&str) -> u32) {
+        let doomed: Vec<ModelKey> = match self {
+            Self::Flat(rows) => rows
+                .keys()
+                .filter(|key| buckets.contains(&route(key)))
+                .cloned()
+                .collect(),
+            Self::String { rows, .. } => rows
+                .routed_into(buckets, route)
+                .into_iter()
+                .map(|(_, key, _)| key.clone())
+                .collect(),
+        };
+        for key in doomed {
+            self.remove(&key);
+        }
+    }
+
+    /// Take in the rows of a slice, each at the filing and verification it carries.
+    ///
+    /// A String slice under other bounds moves this table to those bounds first, through the one
+    /// door that changes them, so a row keeps its filed owner across the move.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn absorb(&mut self, slice: ObjectRows) {
+        match slice {
+            Self::Flat(rows) => {
+                for (key, slot) in rows {
+                    self.insert(key, slot);
+                }
+            }
+            Self::String { bounds: slice_bounds, rows: slice_rows, unverified: slice_unverified } => {
+                let needs_bounds = match self {
+                    Self::String { bounds, .. } => *bounds != slice_bounds,
+                    Self::Flat(_) => true,
+                };
+                if needs_bounds {
+                    self.enable_string_owners(slice_bounds);
+                }
+                let Self::String { bounds, rows, unverified } = self else {
+                    unreachable!("the table was moved to String rows above");
+                };
+                for (filed, key, slot) in slice_rows.into_rows() {
+                    let routed = block_routing_bucket(&key, bounds.0, bounds.1);
+                    if slice_unverified.contains(&key) {
+                        unverified.insert(key.clone());
+                    } else {
+                        unverified.remove(&key);
+                    }
+                    rows.insert(key, routed, filed, slot);
+                }
+            }
+        }
+    }
+
     pub(super) fn entry(&mut self, key: ModelKey) -> ObjectRowsEntry<'_> {
         match self {
             Self::Flat(rows) => ObjectRowsEntry::Flat(rows.entry(key)),

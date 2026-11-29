@@ -377,6 +377,13 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "element_values_mut",
         // Selected compaction has the same value-only lend and cannot change membership.
         "try_visit_element_values_mut",
+        // A READ: copies the selected objects into a new map through `from_decoded`, the source
+        // untouched.
+        "slice_where",
+        // SHARED EXCEPTION 6. A bucket slice is a stored image of the objects it selects, so
+        // folding one back replaces exactly those objects, on the same footing as the decode.
+        // It hands out no borrow and cannot touch an object the predicate does not select.
+        "fold_bucket_slice",
         // The two PER-KIND exceptions, each gated by its marker trait.
         "replay_install_element",
         "repack_decoded",
