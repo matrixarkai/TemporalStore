@@ -222,7 +222,18 @@ fn a_failed_directory_sync_does_not_publish_manifest_before_reopen() {
     drop(store);
     let reopened = BlockStore::new(&root);
     assert_eq!(reopened.read(&peer).unwrap(), b"peer-exact");
+    // A purge whose barrier failed was never committed, so reopening rolls it back: the slab is
+    // in quarantine again rather than gone. Rolled back is not leaked -- the next round that may
+    // destroy it does, and the quarantine ends empty.
+    assert_eq!(reopened.delayed_destroy_slab_ids().unwrap(), vec![victim.block_slab_id()]);
+    assert_eq!(
+        reopened.backdate_delayed_destroy_stamps_for_test(DELAYED_DESTROY_MIN_AGE_MS + 10_000).unwrap(),
+        1
+    );
+    let purged = reopened.purge_delayed_destroy_slabs_with_report().unwrap();
+    assert_eq!(purged.purged_block_slab_ids, vec![victim.block_slab_id()]);
     assert!(reopened.delayed_destroy_slab_ids().unwrap().is_empty());
+    assert_eq!(reopened.read(&peer).unwrap(), b"peer-exact");
 }
 
 #[test]
