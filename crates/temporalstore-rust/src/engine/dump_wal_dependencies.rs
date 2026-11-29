@@ -543,7 +543,10 @@ impl TemporalEngine {
                             && item.element_name.as_deref().is_none_or(|name| {
                                 match packed {
                                     Some((first, _)) => first == name,
-                                    None => field.as_deref() == Some(name),
+                                    // An index entry filed without an element name (every context
+                                    // series kind) has no name to compare. Its binding is the exact
+                                    // address checked below, still required to be unique.
+                                    None => field.as_deref().is_none_or(|field| field == name),
                                 }
                             })
                             && item.resolved_address()
@@ -998,6 +1001,95 @@ mod tests {
         let entries = collect_live_block_entries(&state);
         mixed.wal_frames.clear();
         assert!(engine.verify_committed_dump_wal(&mixed, &state, &entries).is_err());
+    }
+
+    /// A context event's index entry carries no element name, while its WAL outcome names the event.
+    /// The dump binds it by exact address and still requires exactly one outcome there: a second
+    /// outcome at the same address, or none at it, is refused.
+    #[test]
+    fn a_nameless_context_entry_binds_by_exact_address_and_only_once() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine_at(root.path());
+        engine.load_shard(1);
+        assert!(engine.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+        }).ok);
+        let result = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::ContextWriteEvent {
+                tenant_hash: 7, node_hash: 42, first_write_only: true, cold_storage: false,
+                event: Box::new(crate::types::ContextEvent {
+                    event_id_hash: 1, event_time_ms: 1001, ingestion_time_ms: 1001, kind: 1,
+                    event_type: 1, actor_hash: 42, status: 1, valid_until_ms: 0, confidence: 1.0,
+                    importance: 1.0, text: "event-1".into(), source_ref: "source-1".into(),
+                    related_node_hashes: vec![], compact_attrs: vec![], vector: vec![],
+                    embedding_model_hash: 0,
+                }),
+            },
+        });
+        assert!(result.status.ok, "{result:?}");
+        let (records, truncated) = engine.wal_store.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        let (old_id, old) = records.iter()
+            .find(|(_, record)| record.outcomes.iter().any(|item| item.kind == "context_event"))
+            .expect("the event write filed a context_event outcome");
+        let event = old.outcomes.iter().find(|item| item.kind == "context_event").unwrap().clone();
+        assert!(event.element_name.is_some(), "the outcome names the event");
+
+        // The fixed binding: the nameless entry binds to the named outcome at its address.
+        let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+        let mut snapshot = super::super::decode_index_bytes(
+            crate::engine::installable_image(&manifest).unwrap(),
+        ).unwrap();
+        let entries = super::super::storage_bucket_internals::collect_live_block_entries(&snapshot);
+        assert!(entries.iter().any(|entry| entry.kind.as_str() == "context_event"
+            && entry.element_name.is_none()), "the index files the event without a name");
+
+        let mut rebind = |outcomes: Vec<crate::wal::WalOutcomeItem>| {
+            let (record, id) = engine.wal_store.append_batch_as_one_record_at(
+                1, outcomes, old.staged_blocks.clone(), true,
+            ).unwrap();
+            for placement in snapshot.wal_resident_blocks.values_mut() {
+                if placement.log_id == *old_id {
+                    placement.log_id = id;
+                    placement.sequence = record.sequence;
+                }
+            }
+            let result = engine.read_local_dump_wal_dependencies(
+                1, record.sequence, &snapshot, &entries, DumpWalSource::PortableCapture,
+            );
+            for placement in snapshot.wal_resident_blocks.values_mut() {
+                if placement.log_id == id {
+                    placement.log_id = *old_id;
+                    placement.sequence = old.sequence;
+                }
+            }
+            result
+        };
+        // Control: the same outcomes re-filed still bind, so a refusal below is the planted fault.
+        assert!(rebind(old.outcomes.clone()).unwrap().is_some());
+        // Two outcomes at the one address: ambiguous, refused.
+        let mut doubled = old.outcomes.clone();
+        doubled.push(event.clone());
+        let refused = rebind(doubled).err().expect("invalid WAL outcome must be refused");
+        assert_eq!(refused.code, "slot_dump_invalid_wal_binding");
+        // A second outcome at the address under ANOTHER name is just as ambiguous.
+        let mut renamed = event.clone();
+        renamed.element_name = Some(format!("{:032x}", 2));
+        let mut doubled = old.outcomes.clone();
+        doubled.push(renamed);
+        assert_eq!(rebind(doubled).err().expect("invalid WAL outcome must be refused").code, "slot_dump_invalid_wal_binding");
+        // No outcome at the address: refused.
+        let moved: Vec<_> = old.outcomes.iter().cloned().map(|mut item| {
+            if item.kind == "context_event" {
+                let address = item.resolved_address().unwrap();
+                item.address = Some(crate::block_store::ElementEntry::try_from_parts(
+                    address.block_slab_id(), address.offset() + 1, address.length(), None, None,
+                ).unwrap());
+            }
+            item
+        }).collect();
+        assert_eq!(rebind(moved).err().expect("invalid WAL outcome must be refused").code, "slot_dump_invalid_wal_binding");
     }
 
     #[test]
