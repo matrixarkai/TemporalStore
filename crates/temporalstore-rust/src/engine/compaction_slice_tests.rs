@@ -492,6 +492,40 @@ fn a_round_names_the_log_placements_of_the_blocks_it_moved() {
     );
 }
 
+/// MEASUREMENT (ignored): what one slice holds the shard write guard for, and what a whole pass costs,
+/// at 32 and at 128 keys per slice over the same fixture. Every `compact_shard_blocks_slice` call but
+/// the last is one slice under one hold; the last one also runs the finish and is reported apart.
+/// `SLICE_FIXTURE_KEYS` sets the fixture size (default 20,000).
+#[test]
+#[ignore]
+fn what_one_slice_holds_and_what_a_pass_costs_at_thirty_two_and_one_hundred_twenty_eight_keys() {
+    let keys: usize = std::env::var("SLICE_FIXTURE_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    for per_slice in [32usize, 128] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let (_, drain) = seed(&engine, keys);
+        let mut holds = Vec::new();
+        let pass_started = std::time::Instant::now();
+        let finish = loop {
+            let started = std::time::Instant::now();
+            let progress = engine.compact_shard_blocks_slice(1, &drain, per_slice).unwrap();
+            let took = started.elapsed();
+            if progress == super::super::SliceProgress::Done {
+                break took;
+            }
+            holds.push(took);
+        };
+        let pass = pass_started.elapsed();
+        holds.sort();
+        let at = |q: f64| holds.get(((holds.len() as f64 - 1.0) * q) as usize).map(|d| d.as_micros()).unwrap_or(0);
+        let busy: u128 = holds.iter().map(|d| d.as_micros()).sum();
+        eprintln!(
+            "SLICE_HOLD keys={keys} per_slice={per_slice} slices={} p50_us={} p99_us={} max_us={} slices_total_us={busy} finish_us={} pass_us={}",
+            holds.len(), at(0.5), at(0.99), at(1.0), finish.as_micros(), pass.as_micros()
+        );
+    }
+}
+
 /// A second pass over slabs nothing is left on does no work: no roll, no publish.
 #[test]
 fn a_pass_with_nothing_on_the_drain_slabs_does_nothing() {
