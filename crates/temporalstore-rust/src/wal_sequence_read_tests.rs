@@ -178,6 +178,39 @@ fn wal_sequence_tail_scan_keeps_reservations_and_record_offsets() {
 }
 
 #[test]
+fn wal_sequence_reads_validate_packed_records_and_piece_boundaries() {
+    let mut message = message(128);
+    message.sequence = 19;
+    let framed = crate::log_framing::encode_record(&payloads(&message)[0]);
+    let offset = WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES
+        - packed_frames::HEADER_BYTES as u64 - 512;
+    assert!(framed.len() > 512);
+    let packed = packed_frames::pack(&framed, offset, 0, message.sequence);
+    assert_eq!(packed.first(), Some(&packed_frames::MAGIC));
+    assert_same(&packed);
+    assert_eq!(decode_wal_sequence(&packed).unwrap(), 19);
+    for end in 0..packed.len() {
+        assert_same(&packed[..end]);
+    }
+    let mut damaged = packed.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0x80;
+    assert_same(&damaged);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("piece.bin");
+    std::fs::write(&path, &framed).unwrap();
+    assert_eq!(first_wal_sequence_in(&path).unwrap(), Some(19));
+    let mut invalid = message;
+    invalid.command = Some(v1::WalCommand {
+        kind: Some(v1::wal_command::Kind::SdkCommand(vec![0xff])),
+    });
+    let bytes = crate::log_framing::encode_record(&payloads(&invalid)[0]);
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(first_wal_sequence_in(&path).unwrap(), None);
+}
+
+#[test]
 #[cfg(feature = "alloc-probe")]
 fn wal_sequence_reads_do_not_allocate_replay_outcomes() {
     let key = "context/memory/catalog/".repeat(16);
