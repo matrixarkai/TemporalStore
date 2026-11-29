@@ -205,6 +205,28 @@ fn no_image_hook(
 /// whole buckets from the pass's persistent cursor, so a bucket is never split across rounds.
 pub(crate) const COMPACTION_ROUND_BUCKETS: usize = 200;
 
+/// The blocks one round may scan before it stops taking buckets. A round's scan and its install
+/// each hold the shard guard for time proportional to the blocks of the buckets it took, and 200
+/// buckets of a small shard is most of the shard: measured at 100k keys, one install held writers
+/// for 1.3 s. So a round also stops once the buckets it has taken hold this many blocks. A bucket is
+/// still taken whole -- the first bucket of a round is taken whatever its size -- so this bounds
+/// the hold without splitting an object's blocks across rounds.
+pub(crate) const COMPACTION_ROUND_BLOCKS: usize = 2048;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller block cap for a test, so a fixture of a few thousand keys takes several rounds.
+    pub(crate) static ROUND_BLOCKS_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn round_block_cap() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = ROUND_BLOCKS_FOR_TEST.with(|cap| cap.get()) {
+        return cap.max(1);
+    }
+    COMPACTION_ROUND_BLOCKS
+}
+
 /// The two index items a relocation record carries for one moved block, and its element name: the
 /// block named at its old address and at its new one. Built from the block's own parts, the same
 /// way the write path builds an item, so the record names it exactly as the index does.
@@ -1333,8 +1355,10 @@ impl TemporalEngine {
     }
 
     /// The owners holding a block on a drain slab in the next `buckets_per_round` routing buckets
-    /// after the pass's cursor. A bucket is taken whole, never split across rounds, and each is
-    /// validated before any of its blocks moves. The scan reads the index only; no block is read.
+    /// after the pass's cursor, stopping early once the buckets taken hold
+    /// [`COMPACTION_ROUND_BLOCKS`] blocks. A bucket is taken whole, never split across rounds, and
+    /// each is validated before any of its blocks moves. The scan reads the index only; no block is
+    /// read.
     fn next_bucket_keys(
         shard_id: ShardId,
         shard: &ShardState,
@@ -1344,9 +1368,11 @@ impl TemporalEngine {
         buckets_per_round: usize,
     ) -> Result<HashSet<crate::engine::state::ModelKey>, Status> {
         let budget = buckets_per_round.max(1);
+        let block_cap = round_block_cap();
         let mut scanned = 0usize;
+        let mut blocks = 0usize;
         let mut keys = HashSet::new();
-        while scanned < budget {
+        while scanned < budget && blocks < block_cap {
             let Some((routing_bucket, bucket)) = shard
                 .bucket_index
                 .bucket_map
@@ -1369,6 +1395,7 @@ impl TemporalEngine {
             if !ownership.mismatches.is_empty() {
                 return Err(Self::owner_mismatch_failure(ownership.mismatches.len()));
             }
+            blocks = blocks.saturating_add(entries.len());
             for entry in entries {
                 if pass.drain_block_slab_ids.contains(&entry.address.block_slab_id()) {
                     keys.insert(entry.object_key);
