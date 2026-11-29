@@ -1959,6 +1959,7 @@ impl TemporalEngine {
                 durable_index_log_frontier = durable_index_log_frontier.min(index_log_claim.saturating_sub(1));
             } else {
                 missing_bucket_generations.push(*routing_bucket);
+                crate::engine::PLAN_LATE_UNCLAIMED_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         let mut blocker_reasons = Vec::new();

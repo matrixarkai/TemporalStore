@@ -11639,6 +11639,10 @@ pub(crate) static PLAN_LISTING_MAX_ENTRIES_PER_HOLD: std::sync::atomic::AtomicU6
     std::sync::atomic::AtomicU64::new(0);
 pub(crate) static PLAN_LISTING_MAX_HOLD_NANOS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Buckets that became dirty while the reclaim plan listed and carried no claim, each of which
+/// refused that plan's round. A path that re-dirties a bucket without a claim shows up here.
+pub(crate) static PLAN_LATE_UNCLAIMED_REFUSALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 #[test]
