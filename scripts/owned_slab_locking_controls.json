@@ -155,7 +155,7 @@
       "kind": "existing"
     },
     {
-      "selector": "block_store::slab_manifest::quarantine_restart_tests::restart_gives_an_interrupted_quarantine_a_full_grace_window",
+      "selector": "block_store::slab_manifest::quarantine_restart_tests::restart_rolls_back_an_interrupted_quarantine_before_a_new_admission",
       "group": "affected_existing",
       "kind": "existing"
     },
@@ -465,7 +465,7 @@
       "kind": "existing"
     },
     {
-      "selector": "block_store::tests::reopen_marks_manifest_slab_without_stream_file_as_purged",
+      "selector": "block_store::tests::reopen_restores_missing_bound_alias_from_its_exact_anchor",
       "group": "affected_existing",
       "kind": "existing"
     },
@@ -480,7 +480,7 @@
       "kind": "existing"
     },
     {
-      "selector": "block_store::tests::missing_slab_manifest_rebuilds_from_existing_slabs",
+      "selector": "block_store::tests::legacy_missing_slab_manifest_rebuilds_from_existing_slabs",
       "group": "affected_existing",
       "kind": "existing"
     },
@@ -505,7 +505,7 @@
       "kind": "existing"
     },
     {
-      "selector": "block_store::tests::installing_slabs_does_not_write_a_manifest_each_time",
+      "selector": "block_store::tests::installing_slabs_durably_binds_each_new_incarnation",
       "group": "affected_existing",
       "kind": "existing"
     },

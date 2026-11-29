@@ -15,7 +15,7 @@ GROUP_COUNTS = dict(prepare=8, record=9, active=7, api_open_io=2, retirement=1,
                     accounting=8, accounting_math=2, accounting_batch=2, ppm_precision=5)
 EXISTING_COUNT = 73
 NEW_COUNT = 44
-ROWS_SHA256 = '4eb0bb57e5a7a8912db019c76beac81a44136f1cb4e8ddfff8f957c50a31934e'
+ROWS_SHA256 = '7cf962459f5299e37c0c4efb49af1ec16ea3e3d0320e13e3e23197dffd0ff40a'
 REPLACEMENT = {
     'from': 'block_store::owned_writer::tests::parked_accounting_blocks_both_owners_but_not_catalog_or_record_access',
     'to': 'block_store::owned_writer::tests::legacy_accounting_pause_does_not_block_owned_appends_or_catalog_records',
