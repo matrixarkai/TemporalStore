@@ -797,6 +797,16 @@ impl BlockStore {
                     offset: 0,
                     block_id: None,
                 })?;
+            // A SLAB ID IS NEVER HANDED OUT TWICE. Collection leaves a removed slab's cache
+            // entries to age out instead of searching for them, which is sound only because no
+            // later slab can carry the same id: the new id is above every id this store has
+            // issued, including the durable highwater that outlives the removed slab's file.
+            assert!(
+                id > inner.owned_highest_id
+                    && id > inner.block_slab_id
+                    && inner.namespace.highwater.map_or(true, |high| id > high),
+                "slab id {id} would reuse an id already issued"
+            );
             inner.owned_highest_id = id;
             set_slab_state(&mut inner.slabs, id, BlockStoreSlabState::Active);
             inner.slabs.get_mut(&id).expect("reserved owned record").owner_shard_id = Some(shard_id);

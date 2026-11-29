@@ -519,15 +519,25 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
             record_gc_phase(inner, "store_gc", phase_started);
             match gc_result {
                 Ok(report) => {
+                    // A REMOVED SLAB'S CACHE ENTRIES ARE LEFT TO AGE OUT. A slab is removed only
+                    // once no index entry addresses it, and a block's cache key is its address
+                    // (slab, offset, length), so nothing can read those entries again; slab ids
+                    // only grow, so no later slab can share their key. Finding them meant scanning
+                    // every key of every cache shard under that shard's write lock, once per
+                    // removed slab: 10.7 s of an 11.0 s collection round at 300k keys, to drop
+                    // entries no reader could reach. Eviction reclaims them like any cold entry.
+                    //
+                    // The one exception is a WAL-resident sentinel id: a block at such an address
+                    // has no slab file, so its cache entry can be the only home of an acked write,
+                    // and dropping it must go through the eviction spill. Collection never names
+                    // one (only files are collected), so this is a guard, not a path.
                     if request.block_gc_invalidate_removed_slabs_only {
-                        // The entries that went stale are the ones whose slab went away, and
-                        // nothing else in the shard did.
-                        //
-                        // `removed_block_slab_ids` alone, NOT chained with the delayed-destroy
-                        // list: a quarantined slab is pushed onto BOTH, so chaining them -- as the
-                        // cycle does -- visits it twice. Harmless for the invalidation itself,
-                        // which is idempotent, but it would double-count the totals reported here.
-                        for block_slab_id in report.removed_block_slab_ids.iter() {
+                        for block_slab_id in report
+                            .removed_block_slab_ids
+                            .iter()
+                            .filter(|id| crate::wal_record::is_wal_resident(**id))
+                        {
+                            debug_assert!(!crate::wal_record::is_wal_resident(*block_slab_id), "collection removed WAL-resident slab {block_slab_id}");
                             match inner
                                 .engine
                                 .cache()
@@ -540,8 +550,7 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
                                         .saturating_add(cache_report.disk_bytes_removed);
                                 }
                                 Err(err) => {
-                                    status =
-                                        Status::error("cache_gc_failed", &err.to_string());
+                                    status = Status::error("cache_gc_failed", &err.to_string());
                                 }
                             }
                         }

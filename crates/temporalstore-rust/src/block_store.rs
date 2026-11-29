@@ -3933,6 +3933,13 @@ fn roll_slab_inner(
         .max(next_from_disk)
         .max(inner.namespace.highwater.map_or(0, |high| high.saturating_add(1)))
         .max(inner.owned_highest_id.saturating_add(1));
+    // Never an id already issued: see the same assert in `roll_owned_writer`.
+    assert!(
+        next > previous_block_slab_id
+            && next > inner.owned_highest_id
+            && inner.namespace.highwater.map_or(true, |high| next > high),
+        "slab id {next} would reuse an id already issued"
+    );
     let previous_owned_highest = inner.owned_highest_id;
     inner.owned_highest_id = next;
     set_slab_state(&mut inner.slabs, next, BlockStoreSlabState::Active);

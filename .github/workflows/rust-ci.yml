@@ -723,6 +723,20 @@ jobs:
           [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
           [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
 
+      - name: cargo test (removed slab collected without a cache scan, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/image-lifecycle
+          t="data_node::tests::an_idle_collection_round_does_not_walk_the_shard::a_removed_slab_is_collected_without_scanning_the_cache_for_its_entries"
+          log="/tmp/image-lifecycle/removed_slab_no_cache_scan.log"
+          cargo test --locked --release -p temporalstore-rust --lib "$t" -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+
       - name: Retain image lifecycle execution evidence
         if: always()
         uses: actions/upload-artifact@v4
