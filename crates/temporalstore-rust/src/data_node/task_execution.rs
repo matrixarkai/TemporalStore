@@ -179,7 +179,10 @@ fn live_block_slab_ids_for_collection(
             }
             // Something is collectable on the tally's word: confirm just those slabs in bucket
             // slices instead of walking every map of every shard under one guard.
-            let confirmed = inner.engine.live_block_slab_ids_confirming_candidates(|tally| {
+            let confirmed = inner.engine.live_block_slab_ids_confirming_within(
+                crate::engine::ConfirmPurpose::Collect,
+                crate::engine::SLAB_CONFIRM_BUCKETS_PER_ROUND,
+                |tally| {
                 on_disk
                     .iter()
                     .copied()
@@ -191,8 +194,10 @@ fn live_block_slab_ids_for_collection(
                     })
                     .collect()
             });
-            if let Some(live) = confirmed {
-                return live;
+            // A pass still in flight keeps every candidate live: nothing is collected on a
+            // confirmation that has not visited every bucket.
+            if let Some(confirmed) = confirmed {
+                return confirmed.live;
             }
         }
     }

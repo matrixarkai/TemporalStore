@@ -156,8 +156,12 @@ pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_SLICE_KEYS};
 #[cfg(test)]
 pub(crate) use recovery_sweep_compact::set_slice_boundary_for_test;
 pub use recovery_sweep_compact::{
-    slab_confirm_disagreements, slab_confirm_passes, whole_live_slab_walks, SlabDeathConfirmation,
+    slab_confirm_disagreements, slab_confirm_passes, slab_confirm_pending_rounds, whole_live_slab_walks,
+    SlabDeathConfirmation,
 };
+pub(crate) use recovery_sweep_compact::{ConfirmPurpose, ConfirmStep, SLAB_CONFIRM_BUCKETS_PER_ROUND};
+#[cfg(test)]
+pub(crate) use recovery_sweep_compact::set_confirm_round_budget_for_test;
 #[cfg(test)]
 pub(crate) use storage_bucket_internals::uncovered_maintenance;
 mod storage_bucket_internals;
@@ -346,6 +350,10 @@ pub struct TemporalEngine {
     /// The sliced compaction pass each shard has in flight, if any. One slot per shard so a slice
     /// holds only its own shard's lock; see `compaction_slices.rs`.
     compaction_passes: Arc<std::sync::Mutex<HashMap<ShardId, recovery_sweep_compact::PassSlot>>>,
+    /// The resumable dead-slab confirmation pass each purpose has in flight, if any.
+    slab_confirm_passes: Arc<
+        std::sync::Mutex<HashMap<recovery_sweep_compact::ConfirmPurpose, recovery_sweep_compact::SlabConfirmPass>>,
+    >,
     /// Metrics-only directory of incarnation-bound summary caches. Each entry
     /// coalesces its own refresh; no listing runs under this directory mutex.
     /// Lifecycle retirement detaches the matching entry without waiting for refresh.
