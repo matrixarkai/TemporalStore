@@ -101,3 +101,59 @@ fn the_reclaim_plan_listing_holds_the_shard_for_a_bounded_slice_and_adds_up_to_o
     }
     assert!(holds[1] > holds[0], "the number of reads did not grow with the store: {holds:?}");
 }
+
+/// The longest a writer waited while `read` ran on another thread, with the write load running
+/// throughout, in ms; and how many writes landed.
+fn writer_wait_during(engine: &TemporalEngine, read: impl FnOnce()) -> (f64, usize) {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut longest = 0f64;
+            let mut writes = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let started = std::time::Instant::now();
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: SHARD,
+                    command: Command::StringSet { key: format!("wait-{writes:08}"), value: vec![b'w'; 128] },
+                });
+                assert!(response.status.ok, "{:?}", response.status);
+                longest = longest.max(started.elapsed().as_secs_f64() * 1e3);
+                writes += 1;
+            }
+            (longest, writes)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        read();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer thread")
+    })
+}
+
+/// PROBE, not a guard: what a writer waits while the plan lists, before (one read of every dirty
+/// bucket) and after (bounded reads). Timing on a shared box, so it prints rather than asserts.
+#[test]
+#[ignore = "probe: prints the longest writer wait during one listing, one read against bounded reads"]
+fn a_writer_waits_for_one_bounded_slice_not_for_the_whole_listing() {
+    let sizes: Vec<usize> = std::env::var("TS_PROBE_KEYS")
+        .unwrap_or_else(|_| "20000,100000,300000".to_string())
+        .split(',')
+        .filter_map(|size| size.trim().parse().ok())
+        .collect();
+    for keys in sizes {
+        let root = tempfile::tempdir().expect("tempdir");
+        let engine = seeded(root.path(), keys);
+        let (before, before_writes) = writer_wait_during(&engine, || {
+            let _ = one_read(&engine);
+        });
+        crate::engine::PLAN_LISTING_MAX_HOLD_NANOS.store(0, Ordering::Relaxed);
+        let (after, after_writes) = writer_wait_during(&engine, || {
+            let _ = engine.dirty_bucket_plan_inputs(SHARD);
+        });
+        let longest_hold = crate::engine::PLAN_LISTING_MAX_HOLD_NANOS.load(Ordering::Relaxed) as f64 / 1e6;
+        println!(
+            "  {keys} keys: longest writer wait, one read {before:.2} ms ({before_writes} writes); \
+             bounded reads {after:.2} ms ({after_writes} writes), longest bounded hold {longest_hold:.2} ms"
+        );
+    }
+}
