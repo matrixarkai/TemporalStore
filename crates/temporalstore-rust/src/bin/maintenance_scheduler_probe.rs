@@ -414,6 +414,14 @@ fn main() {
             "TS_PROBE_CACHE_MEMORY_PRESSURE_BYTES",
             defaults.cache_memory_bytes_pressure,
         ),
+        // Exposed so the cap can be A/B'd in ONE binary. Comparing two builds confounds the
+        // cap with everything else that differs between the runs -- which is exactly how a
+        // 378% whole-round "regression" turned out to be `reclaim_page` running in one run and
+        // not the other, and nothing to do with the cap at all.
+        index_gc_max_dump_buckets_per_round: env_u64(
+            "TS_PROBE_INDEX_GC_MAX_DUMP_BUCKETS",
+            defaults.index_gc_max_dump_buckets_per_round as u64,
+        ) as usize,
         ..defaults
     };
     println!("PROBE_GATES {}", serde_json::json!({
@@ -422,6 +430,7 @@ fn main() {
         "cache_memory_bytes_pressure": options.cache_memory_bytes_pressure,
         "eviction_memory_pressure_threshold": options.eviction_memory_pressure_threshold,
         "max_dump_buckets_per_round": options.max_dump_buckets_per_round,
+        "index_gc_max_dump_buckets_per_round": options.index_gc_max_dump_buckets_per_round,
         "slab_target_env": std::env::var("TS_BLOCK_SLAB_TARGET_BYTES").unwrap_or_default(),
         "stream_max_blob_env": std::env::var("TS_STREAM_MAX_BLOB_SIZE").unwrap_or_default(),
     }));

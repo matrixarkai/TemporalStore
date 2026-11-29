@@ -1402,10 +1402,42 @@ fn record_pressure_phases(
             .any(|reason| reason == "slot_dump_refresh_after_relocation")
         {
             // Publish relocated addresses before deciding which old segments can be retired.
+            let relocation_dump_started = std::time::Instant::now();
             let response = self.apply_storage_lifecycle_with_report_details(
                 StorageLifecycleRequest {
                     shard_id,
                     selected_dump_buckets: lifecycle_plan.selected_dump_buckets.clone(),
+                    // DELIBERATELY UNBOUNDED, and it is NOT the struct default showing through.
+                    //
+                    // This dump is 92.7% of a `reclaim_page` round -- 39,202 ms of 42,312 ms at
+                    // 100,000 keys with a 4 MiB seal target -- so capping it to the 200 buckets
+                    // `reclaim_wal`'s dump uses is the obvious move, and it works: the stage drops
+                    // to 3,259 ms and the round from 42,551 ms to 8,289 ms, a 92% cut.
+                    //
+                    // IT IS LEFT UNCAPPED BECAUSE THE CHANGE CANNOT BE VALIDATED, which is a
+                    // weaker claim than "it loses blocks" and is the one the evidence supports.
+                    //
+                    // The concern is real but reasoned, not measured: this pass publishes
+                    // relocated addresses BEFORE the segments holding them retire, and
+                    // retirement does not wait for a later round, so a round that publishes only
+                    // a slice could strand the rest. The cap's usual safety argument -- a bucket
+                    // keeps the sequences of its own oldest undumped write, so the next round
+                    // takes the remainder -- is what makes it safe in `reclaim_wal` and does not
+                    // transfer here for that reason.
+                    //
+                    // The guards that would settle it are RED ON main, so they discriminate
+                    // nothing: `a_direct_round_relocates_every_live_block_not_only_the_blocks_on_holed_slabs`,
+                    // `operator_cycles_relocate_only_live_blocks_on_drain_slabs`,
+                    // `bucket_dump_manifest_validation_rejects_checksum_and_missing_slabs`,
+                    // `unchanged_range_and_rejected_reload_do_not_wait_for_owner_or_revoke_authority`
+                    // and `set_shared_frames_survive_removal_and_same_ordinal_relocation` all
+                    // fail on a detached clean origin/main with none of this present. They were
+                    // first assumed to be evidence against the cap; running the same five with
+                    // the cap reverted, and then on clean main, showed they fail either way.
+                    //
+                    // So: fix those guards, then re-run the cap. Bounding this probably also
+                    // wants retirement gated on the relocation being COMPLETE rather than on a
+                    // bucket budget. Until the guards work, the stall is the safe trade.
                     prune_bucket_dump_manifests: true,
                     roll_forward_bucket_dump_installs: true,
                     follower_replay_cursors: options.follower_replay_cursors.clone(),
@@ -1422,6 +1454,9 @@ fn record_pressure_phases(
             lifecycle_report = Some(response.report);
             self.inner.quiet_wal_reclaim.lock().expect("quiet wal reclaim lock poisoned")
                 .remove(&shard_id);
+            super::task_execution::record_gc_phase(
+                &self.inner, "relocation_dump", relocation_dump_started,
+            );
         }
         let page_log_reclaim = if options.enable_block_gc {
             // TIMED AS ITS OWN ROW. A round that only reclaims the log runs no collection and

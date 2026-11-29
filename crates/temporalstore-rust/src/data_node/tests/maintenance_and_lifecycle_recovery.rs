@@ -7367,6 +7367,10 @@ fn a_capped_index_dump_still_reclaims() {
 
     let (written, unbounded) = run(0);
     let (_, capped) = run(64);
+    // AND 200, the cap an A/B was run at. The shipped default is 0 because arming it makes
+    // `reclaim_page` eligible and the round three to five times worse -- see the option's own
+    // comment -- but the cap still has to RECLAIM, or the reason it is off would be wrong.
+    let (_, shipped) = run(200);
 
     // The denominator: the unbounded arm has to reclaim, or "the capped arm matches it" is a
     // statement about two broken runs.
@@ -7379,6 +7383,12 @@ fn a_capped_index_dump_still_reclaims() {
         capped < written / 2,
         "a capped dump stopped index-log reclaim: {capped} of {written} records left, against \
          {unbounded} with no cap -- the reclaim floor is not advancing on the bounded path"
+    );
+    assert!(
+        shipped < written / 2,
+        "a 200-bucket cap stopped index-log reclaim: {shipped} of {written} records left, \
+         against {unbounded} with no cap -- so the recorded reason this cap is off (it moves \
+         work to reclaim_page, not that it breaks reclaim) is wrong"
     );
 }
 

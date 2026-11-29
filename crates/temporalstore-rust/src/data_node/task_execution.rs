@@ -625,6 +625,8 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
                     )
             });
             record_gc_phase(inner, "store_gc", phase_started);
+            let invalidate_started = std::time::Instant::now();
+            let mut invalidated_slabs = 0usize;
             match gc_result {
                 Ok(report) => {
                     // A REMOVED SLAB'S CACHE ENTRIES ARE LEFT TO AGE OUT. A slab is removed only
@@ -646,6 +648,7 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
                             .filter(|id| crate::wal_record::is_wal_resident(**id))
                         {
                             debug_assert!(!crate::wal_record::is_wal_resident(*block_slab_id), "collection removed WAL-resident slab {block_slab_id}");
+                            invalidated_slabs += 1;
                             match inner
                                 .engine
                                 .cache()
@@ -677,8 +680,16 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
                     status = Status::error("block_store_gc_failed", &err.to_string());
                 }
             }
+            if invalidated_slabs > 0 {
+                record_gc_phase(inner, "cache_invalidate_removed", invalidate_started);
+            }
         }
     }
+    // THE ONLY UNMARKED WORK LEFT IN THIS STAGE, and the stage's own sub-phases account for
+    // about 105 ms of a round measured at 51,225 ms -- so whatever is missing is here. This is a
+    // SECOND whole lifecycle plan for the round: `pressure_snapshot` already built one, and this
+    // one is built with every budget at zero, so nothing bounds it.
+    let plan_started = std::time::Instant::now();
     let lifecycle_plan = request.include_lifecycle_plan.then(|| {
         GC_LIFECYCLE_PLANS.with(|plans| plans.set(plans.get() + 1));
         inner
@@ -716,6 +727,9 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
     // ONLY WHEN THE ROUND RELEASED SOMETHING. A trim walks the allocator's free lists, and a round
     // that removed nothing has nothing new to hand back: it used to trim after every run, idle
     // ones included, which is a cost paid on the loop thread for no memory.
+    if request.include_lifecycle_plan {
+        record_gc_phase(inner, "lifecycle_plan", plan_started);
+    }
     if block_slabs_removed > 0
         || cache_entries_removed > 0
         || cache_disk_bytes_removed > 0

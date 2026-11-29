@@ -1557,10 +1557,34 @@ impl<K: RecordedKind> RecordedMap<K> {
         element: <K::Elements as ElementMap>::Element,
         value: <K::Elements as ElementMap>::Value,
     ) {
+        // THE UNSHARED FAST PATH HAS TO BE FORGOTTEN WHEN A BLOCK'S OCCUPANCY CAN CHANGE.
+        //
+        // `another_element_shares` answers "no" from `OrdinalCache::is_unshared` without a pass,
+        // and its own contract is that "every event that can change which block an element is on
+        // forgets it". An install is exactly that event, and this was the one that did not: it
+        // maintained the ordinal map and left the unshared set alone, so an element moved OFF a
+        // block and then back ONTO it kept an answer taken while it was away.
+        //
+        // What that costs is not a stale statistic. `block_an_element_removal_vacates` returns an
+        // address only when nothing else holds the block, and a vacated block is reclaimable --
+        // so a wrong "unshared" reports a block as free while another element's data is still on
+        // it. `set_shared_frames_survive_removal_and_same_ordinal_relocation` fails on exactly
+        // that sequence, at the re-install that moves the element back.
+        //
+        // An IN-PLACE rewrite keeps the answer: the element was on this block and still is, so no
+        // block gained or lost an occupant. Everything else forgets -- a move to another block,
+        // and a brand-new element, which may land on a block that is already occupied.
+        let installed_address = super::CarriedValue::carried_address(&value);
+        let previous_address = self.entries.get(object_key)
+            .and_then(|row| row.elements.element_address(&element));
+        let stays_on_its_block = previous_address.as_ref().is_some_and(|previous| {
+            super::live_block_key(previous) == super::live_block_key(&installed_address)
+        });
+        if !stays_on_its_block {
+            self.ordinals.forget_unshared(object_key);
+        }
         if self.ordinals.contains(object_key) {
-            let previous = self.entries.get(object_key)
-                .and_then(|row| row.elements.element_address(&element));
-            self.ordinals.replace(object_key, previous, Some(super::CarriedValue::carried_address(&value)));
+            self.ordinals.replace(object_key, previous_address, Some(installed_address));
         }
         if let Some(row) = self.entries.get_mut(object_key) {
             let was_live = !row.is_vacant();
