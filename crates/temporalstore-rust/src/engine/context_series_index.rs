@@ -14,6 +14,43 @@ const KINDS: [&str; 6] = [
 ];
 type Counts = [usize; 6];
 
+struct ContextOutcome {
+    kind: usize,
+    point: Option<u64>,
+    address: Option<ElementEntry>,
+    deleted: bool,
+    meta: bool,
+}
+
+fn point_name(kind: usize, name: Option<&str>) -> Option<u64> {
+    let name = name?;
+    if kind == 0 {
+        if name.len() != 32 || !name.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+            return None;
+        }
+        u64::from_str_radix(&name[..16], 16).ok()?;
+        u64::from_str_radix(&name[16..], 16).ok()
+    } else {
+        if name.is_empty() || (name.len() > 1 && name.starts_with('0'))
+            || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        name.parse().ok()
+    }
+}
+
+fn address_at<'a>(shard: &'a ShardState, kind: usize, key: &str, point: u64) -> Option<&'a ElementEntry> {
+    match kind {
+        0 => shard.context_events().get(key)?.get(point),
+        1 => shard.context_indexes().get(key)?.get(point),
+        2 => shard.context_audits().get(key)?.get(point),
+        3 => shard.context_children().get(key)?.get(point),
+        4 => shard.context_summaries().get(key)?.get(point),
+        5 => shard.context_compressions().get(key)?.get(point),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -71,6 +108,13 @@ pub(super) enum ContextSeriesBefore {
 }
 
 impl ContextSeriesBefore {
+    pub(super) fn outcome_start(&self) -> usize {
+        match self {
+            Self::None => 0,
+            _ => block_in_wal::staged_outcome_count(),
+        }
+    }
+
     pub(super) fn capture(shard: &ShardState, keys: &[String]) -> Self {
         if !keys
             .iter()
@@ -102,7 +146,18 @@ impl ContextSeriesBefore {
             Self::Many(counts) => &counts[index],
         };
         let after = lengths(shard, key);
-        let outcomes = block_in_wal::outcomes_for_key_since(outcome_start, key);
+        let mut outcomes = Vec::new();
+        block_in_wal::visit_outcomes_for_key_since(outcome_start, key, |item| {
+            if let Some(kind) = KINDS.iter().position(|kind| item.kind == *kind) {
+                outcomes.push(ContextOutcome {
+                    kind,
+                    point: point_name(kind, item.element_name.as_deref()),
+                    address: item.resolved_address(),
+                    deleted: item.deleted,
+                    meta: item.meta,
+                });
+            }
+        });
         let mut handled = false;
         for (slot, kind) in KINDS.iter().enumerate() {
             if before[slot] == 0 && after[slot] == 0 {
@@ -111,36 +166,33 @@ impl ContextSeriesBefore {
             handled = true;
             let items: Vec<_> = outcomes
                 .iter()
-                .filter(|item| item.kind == *kind && !item.meta)
+                .filter(|item| item.kind == slot && !item.meta)
                 .collect();
-            let mut point_keys = Vec::with_capacity(items.len());
-            let mut additive = !items.is_empty();
+            let mut points = Vec::with_capacity(items.len());
+            let mut additive = !items.is_empty()
+                && !outcomes.iter().any(|item| item.kind == slot && item.meta);
             for item in &items {
                 if item.deleted || item.address.is_none() {
                     additive = false;
                     continue;
                 }
-                let name = item.element_name.as_deref();
-                let point = if *kind == "context_event" {
-                    name.filter(|name| name.len() == 32)
-                        .and_then(|name| name.get(16..))
+                if let (Some(point), Some(address)) = (item.point, item.address.as_ref()) {
+                    additive &= address_at(shard, slot, key, point) == Some(address);
+                    points.push((point, address));
                 } else {
-                    name
-                };
-                match point {
-                    Some(point) => point_keys.push(point),
-                    None => additive = false,
+                    additive = false;
                 }
             }
-            point_keys.sort_unstable();
-            point_keys.dedup();
+            points.sort_unstable_by_key(|(point, _)| *point);
+            additive &= !points.windows(2).any(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1);
+            points.dedup_by_key(|(point, _)| *point);
             // Equal growth proves every distinct outcome added a point: replacements or
             // removals cannot take this path. Packed frames may serve several new points.
-            additive &= before[slot].checked_add(point_keys.len()) == Some(after[slot]);
+            additive &= before[slot].checked_add(points.len()) == Some(after[slot]);
             let live = if additive {
-                items
+                points
                     .into_iter()
-                    .filter_map(|item| item.resolved_address())
+                    .map(|(_, address)| address.clone())
                     .collect()
             } else {
                 addresses(shard, kind, key)
@@ -263,5 +315,39 @@ mod tests {
         assert!(before.sync(&mut shard, 1, key, 0, 0));
         assert!(held(&shard).is_empty());
         block_in_wal::begin_write();
+    }
+
+    #[test]
+    fn conflicting_stale_and_missing_effects_use_exact_membership_reconciliation() {
+        let key = "ctx:event:7:42";
+        for case in ["conflict", "stale", "missing", "invalid_name", "same_address"] {
+            let mut shard = ShardState::default();
+            shard.set_routing_range(0, 1023);
+            shard.set_shard_id(1);
+            let before = ContextSeriesBefore::capture(&shard, &[key.to_string()]);
+            let current = ElementEntry::from_parts(1, 64, 16, Some(1), None);
+            let stale = ElementEntry::from_parts(1, 128, 16, Some(2), None);
+            let mut series = crate::engine::object_record::ObjectSlot::default();
+            series.set(1, current.clone());
+            shard.context_events_mut().insert(key.into(), series);
+            block_in_wal::begin_write();
+            match case {
+                "conflict" => { outcome(key, 1, Some(stale)); outcome(key, 1, Some(current.clone())); }
+                "stale" => outcome(key, 1, Some(stale)),
+                "same_address" => { outcome(key, 1, Some(current.clone())); outcome(key, 1, Some(current.clone())); }
+                "invalid_name" => block_in_wal::stage_outcome(crate::wal::WalOutcomeItem {
+                    kind: "context_event".into(), object_key: key.into(), element_name: Some("1".into()),
+                    object_id: stable_block_object_id(1, "context_event", key), routing_bucket: 0,
+                    deleted: false, address: Some(current.clone()), value: None, ttl: None, meta: false,
+                }),
+                "missing" => (),
+                _ => unreachable!(),
+            }
+            take_work();
+            assert!(before.sync(&mut shard, 1, key, 0, 0));
+            assert_eq!(held(&shard), [live_block_key(&current)].into(), "{case}");
+            assert_eq!(take_work(), (1, usize::from(case != "same_address")), "{case}");
+            block_in_wal::begin_write();
+        }
     }
 }

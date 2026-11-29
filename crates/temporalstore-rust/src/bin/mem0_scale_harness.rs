@@ -13,6 +13,15 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use temporalstore_rust::http::{get_json_with_options, post_json_with_options, HttpRequestOptions};
 
+#[path = "mem0_scale/crud.rs"]
+mod crud;
+
+#[path = "mem0_scale/growth.rs"]
+mod growth;
+
+#[path = "mem0_scale/read_receipts.rs"]
+mod read_receipts;
+
 #[derive(Debug)]
 struct Options {
     infer: bool,
@@ -22,7 +31,9 @@ struct Options {
     tenant_shards: usize,
     users: usize,
     searches: usize,
+    checkpoints: Vec<usize>,
     metadata_updates: usize,
+    crud_rounds: usize,
     payload_bytes: usize,
     out: PathBuf,
     data_root: Option<PathBuf>,
@@ -57,8 +68,11 @@ struct Report {
     tenant_id: String,
     requested_records: usize,
     ingested_records: usize,
+    acknowledged_source_records: usize,
     metadata_update_rounds: usize,
+    crud_rounds: usize,
     tenant_shards: usize,
+    crud_fixture_counts: Vec<crud::FixtureCounts>,
     payload_bytes: u64,
     elapsed_ms: u128,
     ingest_records_per_sec: f64,
@@ -68,6 +82,9 @@ struct Report {
     stored_bytes_after_metadata_updates: Option<u64>,
     storage_amplification: Option<f64>,
     api: BTreeMap<String, ApiMetric>,
+    search_validation: &'static str,
+    pre_mutation_read_state: &'static str,
+    checkpoints: Vec<growth::Checkpoint>,
     harness_process: ProcessMetric,
     service_processes: Vec<ProcessMetric>,
     provider: String,
@@ -157,10 +174,22 @@ fn main() {
     let mut timings = Timings::default();
     let mut failures = Vec::new();
     let mut sampled_ids = Vec::new();
+    let mut read_probes = Vec::new();
     let mut ingested_records = 0usize;
+    let mut acknowledged_source_records = 0usize;
     let mut payload_bytes = 0u64;
+    let mut checkpoints = Vec::new();
+    let mut next_checkpoint = 0;
+    let mut checkpoint_elapsed = Duration::ZERO;
 
-    let reset = post(&options.addr, "/memories/reset", &scope_body(&tenant_id));
+    let reset = post(&options.addr, "/memories/reset", &scope_body(&tenant_id)).and_then(|response| {
+        if read_receipts::valid_reset_receipt(&response) {
+            Ok(())
+        } else {
+            Err("initial reset acknowledgment is missing".to_string())
+        }
+    });
+    let reset_acknowledged = reset.is_ok();
     if let Err(error) = reset {
         failures.push(format!("initial reset: {error}"));
     }
@@ -193,55 +222,71 @@ fn main() {
             body["provider"] = provider.clone();
         }
         let call_started = Instant::now();
-        let result = post(&options.addr, "/memories", &body);
+        let result = post(&options.addr, "/memories", &body).and_then(|response| {
+            let ids = memory_add_ids(&response, batch_end - batch_start, options.infer)?;
+            read_receipts::remember(&mut read_probes, &response);
+            Ok(ids)
+        });
         timings.observe("add", call_started, &result);
         match result {
-            Ok(value) => {
-                let ids = value["results"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|row| row["id"].as_str().map(str::to_owned))
-                    .collect::<Vec<_>>();
+            Ok(ids) => {
+                acknowledged_source_records += batch_end - batch_start;
                 ingested_records += ids.len();
                 let remaining = 256usize.saturating_sub(sampled_ids.len());
                 sampled_ids.extend(ids.into_iter().take(remaining));
             }
             Err(error) => failures.push(format!("add batch {batch_start}: {error}")),
         }
+        if options.checkpoints.get(next_checkpoint).is_some_and(|target| *target <= batch_end) {
+            let checkpoint_started = Instant::now();
+            let mut checkpoint_timings = Timings::default();
+            growth::search(
+                &options, &tenant_id, batch_end, ingested_records,
+                acknowledged_source_records, &mut checkpoint_timings, &mut failures,
+            );
+            let read_state = read_receipts::baseline_state(
+                reset_acknowledged && acknowledged_source_records == batch_end, &read_probes,
+            );
+            let read_probe_count = growth::read_baseline(
+                &options.addr, read_state, &read_probes, &mut checkpoint_timings, &mut failures,
+            );
+            checkpoints.push(growth::Checkpoint {
+                attempted_sources: batch_end,
+                acknowledged_sources: acknowledged_source_records,
+                memory_records: ingested_records,
+                elapsed_ms: started.elapsed().as_millis(),
+                pre_mutation_read_state: read_state,
+                read_probe_count,
+                api: checkpoint_timings.finish(),
+                cumulative_service_processes: service_samplers.iter().map(ProcessSampler::snapshot).collect(),
+            });
+            while options.checkpoints.get(next_checkpoint).is_some_and(|target| *target <= batch_end) {
+                next_checkpoint += 1;
+            }
+            checkpoint_elapsed += checkpoint_started.elapsed();
+        }
         if progress_at.elapsed() >= Duration::from_secs(30) || batch_end == options.records {
             eprintln!("mem0-scale phase=ingest infer={} acknowledged={} requested={} failed_batches={}",
-                options.infer, ingested_records, options.records, failures.len());
+                options.infer, acknowledged_source_records, options.records, failures.len());
             progress_at = Instant::now();
         }
     }
-    let ingest_elapsed = ingest_started.elapsed();
+    let ingest_elapsed = ingest_started.elapsed().saturating_sub(checkpoint_elapsed);
+    if options.infer && acknowledged_source_records > 0 && ingested_records == 0 {
+        failures.push("inferred fixture produced no fact memories; serving benchmark is incomplete".into());
+    }
     let stored_bytes_after_ingest = options.data_root.as_deref().map(directory_bytes);
     let mut stored_bytes_before_metadata_updates = None;
     let mut stored_bytes_after_metadata_updates = None;
 
-    for query_index in 0..options.searches {
-        let record_index = query_record_index(options.records, options.batch_size, query_index);
-        let query_tenant = corpus_tenant(
-            &tenant_id,
-            (record_index / options.batch_size) % options.tenant_shards,
-        );
-        let mut body = scope_body(&query_tenant);
-        body["query"] = json!(format!("topic {:08} retrieval marker", record_index));
-        body["limit"] = json!(10);
-        if let Some(provider) = &options.provider {
-            body["provider"] = provider.clone();
-        }
-        measure_post_checked(
-            &mut timings,
-            &mut failures,
-            "search",
-            &options.addr,
-            "/memories/search",
-            &body,
-            |response| require_search_candidates(response, 10),
-        );
-    }
+    growth::search(&options, &tenant_id, options.records, ingested_records,
+        acknowledged_source_records, &mut timings, &mut failures);
+    let pre_mutation_read_state = read_receipts::baseline_state(
+        reset_acknowledged && acknowledged_source_records == options.records, &read_probes,
+    );
+    growth::read_baseline(
+        &options.addr, pre_mutation_read_state, &read_probes, &mut timings, &mut failures,
+    );
 
     let mut list = scope_body(&tenant_id);
     list["limit"] = json!(100);
@@ -305,6 +350,8 @@ fn main() {
             failures.push("metadata workload requires an acknowledged memory".into());
         }
     }
+
+    let crud_fixture_counts = crud::run(&options, &tenant_id, &mut timings, &mut failures);
 
     if let Some(id) = sampled_ids.first() {
         measure_get(
@@ -409,8 +456,11 @@ fn main() {
         tenant_id,
         requested_records: options.records,
         ingested_records,
+        acknowledged_source_records,
         metadata_update_rounds: options.metadata_updates,
+        crud_rounds: options.crud_rounds,
         tenant_shards: options.tenant_shards,
+        crud_fixture_counts,
         payload_bytes,
         elapsed_ms: started.elapsed().as_millis(),
         ingest_records_per_sec: ingested_records as f64
@@ -421,6 +471,9 @@ fn main() {
         stored_bytes_after_metadata_updates,
         storage_amplification: stored_bytes.map(|bytes| bytes as f64 / payload_bytes.max(1) as f64),
         api: timings.finish(),
+        search_validation: if options.infer { "candidate_structure_only" } else { "exact_source_marker" },
+        pre_mutation_read_state,
+        checkpoints,
         harness_process: harness_sampler.finish(),
         service_processes: service_samplers
             .into_iter()
@@ -445,7 +498,9 @@ fn main() {
     }
     fs::write(&options.out, &encoded).expect("write report");
     println!("{}", String::from_utf8_lossy(&encoded));
-    if !report.failures.is_empty() || report.ingested_records != report.requested_records {
+    if !report.failures.is_empty() || !growth::complete_corpus(
+        report.infer, report.requested_records, report.acknowledged_source_records, report.ingested_records,
+    ) {
         std::process::exit(1);
     }
 }
@@ -511,6 +566,27 @@ fn request_options() -> HttpRequestOptions {
         max_retries: 0,
     }
 }
+
+fn memory_add_ids(response: &Value, requested: usize, infer: bool) -> Result<Vec<String>, String> {
+    let rows = response["results"].as_array().ok_or("add response has no results array")?;
+    if (!infer && rows.len() != requested) || (infer && rows.len() > requested.saturating_mul(8)) {
+        return Err("add response has an invalid memory count".into());
+    }
+    let mut seen = HashSet::with_capacity(rows.len());
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = row["id"].as_str().filter(|id| !id.is_empty()).ok_or("add result has no id")?;
+        if !seen.insert(id) || row["memory"].as_str().is_none_or(str::is_empty) {
+            return Err("add response contains duplicate ids or empty memories".into());
+        }
+        ids.push(id.to_owned());
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+#[path = "mem0_scale/add_tests.rs"]
+mod memory_add_tests;
 
 fn validate_response(response: Value) -> Result<Value, String> {
     if response
@@ -654,7 +730,7 @@ struct ProcessSampler {
     start_cpu_ticks: u64,
     peak_rss_bytes: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
-    thread: thread::JoinHandle<()>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl ProcessSampler {
@@ -677,13 +753,19 @@ impl ProcessSampler {
             start_cpu_ticks,
             peak_rss_bytes,
             stop,
-            thread,
+            thread: Some(thread),
         }
     }
 
-    fn finish(self) -> ProcessMetric {
+    fn finish(mut self) -> ProcessMetric {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.thread.join();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> ProcessMetric {
         let end_rss_bytes = process_rss_bytes(self.pid);
         ProcessMetric {
             pid: self.pid,
@@ -760,7 +842,10 @@ fn parse_options() -> Options {
         tenant_shards: number("--tenant-shards", 1).max(1),
         users: number("--users", 1_000).max(1),
         searches: number("--searches", 100).max(1),
+        checkpoints: growth::parse_checkpoints(value("--checkpoints").as_deref(), number("--records", 100_000).max(1))
+            .expect("--checkpoints must contain at most 32 unique positive corpus sizes no larger than --records"),
         metadata_updates: number("--metadata-updates", 0).min(100_000),
+        crud_rounds: number("--crud-rounds", 0).min(10_000),
         payload_bytes: number("--payload-bytes", 512).max(64),
         out: value("--out")
             .map(PathBuf::from)

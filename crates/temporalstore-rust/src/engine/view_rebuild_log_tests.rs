@@ -46,16 +46,15 @@ fn view_rebuild_log_control_state_keeps_its_slot_owned_refs() {
         aggregator: "sum".into(),
     };
     let expected = execute(&source, query());
-    {
-        let shards = source.shards.read().unwrap();
-        let shard = shards.get(&1).unwrap();
+    source.shards.with_state(1, |state| {
+        let shard = state.expect("shard 1");
         let slot = &shard.bucket_index.objects
             [&storage_bucket_internals::StoredModelKind::ControlState]["counter"];
         assert!(
             slot.refs().is_some_and(|refs| refs.len() > 0),
             "fixture must write and file a real counter block"
         );
-    }
+    });
     source.flush_shard_index(1);
     source.wal_store.flush(1).unwrap();
     drop(source);
@@ -67,16 +66,15 @@ fn view_rebuild_log_control_state_keeps_its_slot_owned_refs() {
             storage_bucket_internals::view_rebuild_block_failure_counts(),
             (0, 0)
         );
-        {
-            let shards = restored.shards.read().unwrap();
-            let shard = shards.get(&1).unwrap();
+        restored.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
             let slot = &shard.bucket_index.objects
                 [&storage_bucket_internals::StoredModelKind::ControlState]["counter"];
             assert!(
                 slot.refs().is_some_and(|refs| refs.len() > 0),
                 "reconstruction must preserve filed ownership"
             );
-        }
+        });
         restored.cache().invalidate_shard(1).unwrap();
         assert_eq!(execute(&restored, query()), expected);
         restored.flush_shard_index(1);
@@ -115,24 +113,22 @@ fn view_rebuild_log_feature_delete_retires_blocks_before_dropping_the_owner() {
                 points: points.clone(),
             },
         );
-        {
-            let shards = source.shards.read().unwrap();
-            let shard = shards.get(&1).unwrap();
+        source.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
             assert!(shard.features().contains_key("series"));
             assert!(shard.bucket_index.bucket_map.values().any(|bucket| bucket
                 .block_index
                 .values()
                 .any(|block| block.model_id().as_str() == "feature" && !block.deleted())));
-        }
+        });
         execute(
             &source,
             Command::FeatureDelete {
                 key: "series".into(),
             },
         );
-        {
-            let shards = source.shards.read().unwrap();
-            let shard = shards.get(&1).unwrap();
+        source.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
             assert!(!shard.features().contains_key("series"));
             assert!(
                 shard.bucket_index.bucket_map.values().all(|bucket| bucket
@@ -141,7 +137,7 @@ fn view_rebuild_log_feature_delete_retires_blocks_before_dropping_the_owner() {
                     .all(|block| block.model_id().as_str() != "feature" || block.deleted())),
                 "deletion must not leave live blocks with no owning series"
             );
-        }
+        });
         source.flush_shard_index(1);
         source.wal_store.flush(1).unwrap();
         drop(source);
@@ -176,6 +172,7 @@ fn view_rebuild_log_locator_size_attribution() {
     let dir = tempfile::tempdir().unwrap();
     let source = engine(dir.path(), "cache-size");
     load(&source);
+    async_writes(&source);
     for i in 0..8000 {
         execute(
             &source,
@@ -185,8 +182,8 @@ fn view_rebuild_log_locator_size_attribution() {
             },
         );
     }
-    let shards = source.shards.read().unwrap();
-    let state = shards.get(&1).unwrap();
+    source.shards.with_state(1, |state| {
+    let state = state.expect("shard 1");
     let count = state.wal_resident_blocks.len();
     assert_eq!(count, 8000);
     let json = serde_json::to_vec(state).unwrap().len();
@@ -203,6 +200,7 @@ fn view_rebuild_log_locator_size_attribution() {
     assert!(json > without_json);
     assert!(packed > without_packed);
     assert_eq!(state.wal_resident_blocks.len(), count);
+    });
 }
 
 fn engine(root: &std::path::Path, cache: &str) -> TemporalEngine {
@@ -460,9 +458,9 @@ fn context_series_index_append_publication_is_bounded_at_longer_histories() {
             (1, 0),
             "history={history}"
         );
-        let shards = source.shards.read().unwrap();
-        let entries =
-            storage_bucket_internals::collect_bucket_index_live_block_entries(&shards[&1]);
+        let entries = source.shards.with_state(1, |state| {
+            storage_bucket_internals::collect_bucket_index_live_block_entries(state.expect("shard 1"))
+        });
         assert_eq!(
             entries
                 .iter()
@@ -548,16 +546,11 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
 }
 
 #[test]
-fn view_rebuild_log_deferred_loader_refuses_unsafe_delta_folding() {
+fn view_rebuild_log_empty_base_and_checked_loaders_return_no_state() {
     let dir = tempfile::tempdir().unwrap();
     let source = engine(dir.path(), "cache-source");
-    assert!(source.load_index_for_recovery(1, false).unwrap().is_none());
-    let result = source.load_index_for_recovery(1, true);
-    if wal_single_barrier() {
-        assert_eq!(result.unwrap_err().code, "index_delta_not_durable");
-    } else {
-        assert!(result.unwrap().is_none());
-    }
+    assert!(source.load_index_base_only(1, false).is_none());
+    assert!(source.load_index_checked(1, false).unwrap().is_none());
 }
 
 #[test]

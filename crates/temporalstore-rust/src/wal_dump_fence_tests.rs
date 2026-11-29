@@ -126,6 +126,77 @@ fn dump_fence_does_not_scan_history_or_store_one_row_per_record() {
         );
         assert_eq!(store.stats_without_rescan(1).stats_full_scans, scans);
         assert_eq!(store.undumped_len_since_dump(1), tail.size);
-        assert_eq!(store.inner.lock().unwrap().dumped_growth_by_shard.len(), 1);
+        let writer = store.existing_shard_writer(1).unwrap();
+        assert_eq!(writer.lock_inner_raw().dumped_growth.objects, u128::from(count));
     }
+}
+
+#[test]
+fn a_seed_increase_invalidates_an_earlier_growth_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(dir.path());
+    append(&store, 1, 1);
+    store.mark_dumped(1);
+    let later = append(&store, 1, 2);
+    let fence = store.capture_dump_fence(1, later.current_sequence).unwrap();
+    let before = store.undumped_len_since_dump(1);
+    store.seed_undumped_from_sequence(1, 0);
+    let seeded = store.undumped_len_since_dump(1);
+    assert!(seeded > before, "the real disk seed must increase the pending counter");
+    assert!(!store.mark_dumped_through(&fence));
+    assert_eq!(store.undumped_len_since_dump(1), seeded);
+    let fresh = store.capture_dump_fence(1, later.current_sequence).unwrap();
+    assert!(store.mark_dumped_through(&fresh));
+    assert_eq!(store.undumped_len_since_dump(1), 0);
+}
+
+#[test]
+fn delayed_growth_completion_keeps_byte_marks_sorted_at_the_captured_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(dir.path());
+    let first = append(&store, 1, 1);
+    let fence = store.capture_dump_fence(1, first.current_sequence).unwrap();
+    let mut seed = 0x1234_5678_9abc_def0_u64;
+    let value = (0..BYTE_MARK_STRIDE as usize + 4096).map(|_| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as u8
+    }).collect();
+    let record = store.append_with_sync(1, Command::StringSet {
+        key: "large-tail".into(), value,
+    }, false).unwrap();
+    let writer = store.existing_shard_writer(1).unwrap();
+    {
+        let inner = writer.lock_inner_raw();
+        assert!(inner.byte_marks_by_shard[&1].back().unwrap().0 > fence.sequence);
+    }
+    assert!(store.mark_dumped_through(&fence));
+    let inner = writer.lock_inner_raw();
+    let marks = &inner.byte_marks_by_shard[&1];
+    assert!(marks.iter().zip(marks.iter().skip(1)).all(|(a, b)| a.0 < b.0 && a.1 <= b.1));
+    assert!(marks.contains(&(fence.sequence, fence.appended_bytes)));
+    assert_eq!(marks.back().unwrap().0, record.sequence);
+    let owed = inner.undumped_bytes_by_shard[&1];
+    drop(inner);
+    assert_eq!(store.appended_len_since_sequence(1, fence.sequence), Some(owed));
+    assert!(owed > 0);
+}
+
+#[test]
+fn an_unknown_tail_gets_no_fence_and_explicit_reset_keeps_old_fences_harmless() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(dir.path());
+    assert!(store.capture_dump_fence(1, u64::MAX).is_none());
+    assert!(store.existing_shard_writer(1).is_none());
+    let first = append(&store, 1, 1);
+    let old = store.capture_dump_fence(1, first.current_sequence).unwrap();
+    let writer = store.existing_shard_writer(1).unwrap();
+    writer.lock_inner_raw().last_sequence_by_shard.remove(&1);
+    assert!(store.capture_dump_fence(1, u64::MAX).is_none());
+    store.mark_dumped(1);
+    assert_eq!(store.undumped_len_since_dump(1), 0);
+    let tail = append(&store, 1, 2);
+    assert!(store.mark_dumped_through(&old));
+    assert_eq!(store.undumped_len_since_dump(1), tail.size);
 }

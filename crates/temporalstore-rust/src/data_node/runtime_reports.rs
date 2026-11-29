@@ -29,11 +29,7 @@ impl DataNodeRuntime {
             .queue
             .lock()
             .expect("runtime queue lock poisoned");
-        let dirty = self
-            .inner
-            .dirty
-            .lock()
-            .expect("dirty tracker lock poisoned");
+        let (dirty_object_count, dirty_shard_count) = self.inner.dirty.counts();
         let stats = self
             .inner
             .stats
@@ -42,12 +38,6 @@ impl DataNodeRuntime {
         let queue_depth = queue.queued_total;
         let queued_shard_count = queue.by_shard.len();
         let running_shard_count = queue.running_shards.len();
-        let dirty_shard_count = dirty
-            .by_key
-            .keys()
-            .map(|(shard_id, _)| *shard_id)
-            .collect::<BTreeSet<_>>()
-            .len();
         DataNodeRuntimeStats {
             worker_threads: self.inner.options.worker_threads,
             max_queue_depth: self.inner.options.max_queue_depth,
@@ -62,7 +52,7 @@ impl DataNodeRuntime {
             background_queue_depth: queue.background_queued_total,
             queued_shard_count,
             running_shard_count,
-            dirty_object_count: dirty.by_key.len(),
+            dirty_object_count,
             dirty_shard_count,
             expiry_sweeps: stats.expiry_sweeps,
             expired_records_removed: stats.expired_records_removed,
@@ -81,6 +71,25 @@ impl DataNodeRuntime {
             storage_manager_compact_runs: stats.storage_manager_compact_runs,
             storage_manager_index_gc_runs: stats.storage_manager_index_gc_runs,
             storage_manager_evict_runs: stats.storage_manager_evict_runs,
+            storage_dump_failures: self.inner.engine.storage_dump_failures(),
+            storage_manager_failed_rounds: stats.storage_manager_failed_rounds,
+            storage_manager_stage_skips: stats.storage_manager_stage_skips,
+            storage_manager_overrun_rounds: stats.storage_manager_overrun_rounds,
+            storage_manager_retention_owners_configured: stats
+                .storage_manager_retention_owners_configured,
+            storage_manager_round_us_total: stats.storage_manager_round_us_total,
+            storage_manager_round_us_max: stats.storage_manager_round_us_max,
+            storage_manager_stage_timing: stats.storage_manager_stage_timing.clone(),
+            expiry_sweep_failures: self.inner.engine.expiry_sweep_failures(),
+            storage_manager_dump_buckets: stats.storage_manager_dump_buckets,
+            storage_manager_dump_logical_bytes: stats.storage_manager_dump_logical_bytes,
+            storage_manager_dump_us_total: stats.storage_manager_dump_us_total,
+            storage_manager_dump_us_max: stats.storage_manager_dump_us_max,
+            storage_manager_loop_wal_bytes: stats.storage_manager_loop_wal_bytes,
+            storage_manager_loop_undumped_wal_records: stats
+                .storage_manager_loop_undumped_wal_records,
+            storage_manager_loop_dirty_buckets: stats.storage_manager_loop_dirty_buckets,
+            storage_manager_loop_index_log_bytes: stats.storage_manager_loop_index_log_bytes,
         }
     }
 
@@ -412,8 +421,10 @@ impl DataNodeRuntime {
         report.last_server_state = response.server_state.clone();
         report.forbid_auto_register = response.forbid_auto_register;
         report.consecutive_failures = if response.status.ok {
+            report.cache_budgets.clone_from(&response.cache_budgets);
             0
         } else {
+            report.cache_budgets.clear();
             report.consecutive_failures.saturating_add(1)
         };
     }
@@ -444,11 +455,7 @@ impl DataNodeRuntime {
     }
 
     pub fn shard_serving_states(&self) -> Vec<ServerShardServingState> {
-        let dirty_objects = self.dirty_objects();
-        let mut dirty_by_shard = HashMap::<ShardId, usize>::new();
-        for dirty in dirty_objects {
-            *dirty_by_shard.entry(dirty.shard_id).or_default() += 1;
-        }
+        let dirty_by_shard = self.inner.dirty.counts_by_shard();
         let queue = self
             .inner
             .queue
@@ -490,6 +497,7 @@ impl DataNodeRuntime {
                 };
                 let worker = self.shard_worker_info(stats.shard_id);
                 ServerShardServingState {
+                    raft_role: None,
                     shard_id: stats.shard_id,
                     serving_state: serving_state.to_string(),
                     worker_index: worker.worker_index,

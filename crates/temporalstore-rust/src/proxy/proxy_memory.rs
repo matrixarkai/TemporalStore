@@ -10,12 +10,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::sdk::v1::{LlmMemoryHistoryRecord, LlmMemoryRecord};
+use crate::sdk::v1::{llm_metadata_value::Kind as MetadataKind, LlmMemoryHistoryRecord, LlmMemoryRecord,
+    LlmMetadataList, LlmMetadataMap, LlmMetadataValue};
 use crate::types::CommandResponse;
 
 #[path = "memory_node_lookup.rs"]
 mod node_lookup;
 use node_lookup::*;
+
+#[path = "memory_inferred.rs"]
+mod inferred;
+use inferred::*;
+
+#[path = "memory_scoped_delete.rs"]
+mod scoped_delete;
 
 const MEMORY_BATCH_LIMIT: usize = 1_000;
 const MEMORY_CATALOG_PAGE_SIZE: usize = 512;
@@ -170,6 +178,64 @@ impl MemoryScope {
     }
 }
 
+/// The one shape of a memory or history record this build writes and reads. An absent field reads
+/// as 0, which is what a record written with the retired MessagePack bytes decodes to.
+const MEMORY_RECORD_FORMAT_VERSION: u32 = 1;
+
+/// A metadata document as a typed value tree. Integers keep their sign and width class and floats
+/// stay floats, so the document comes back as the one that was stored.
+fn metadata_to_proto(value: &Value) -> LlmMetadataValue {
+    let kind = match value {
+        Value::Null => MetadataKind::NullValue(true),
+        Value::Bool(flag) => MetadataKind::BoolValue(*flag),
+        Value::Number(number) => {
+            if let Some(int) = number.as_i64() {
+                MetadataKind::IntValue(int)
+            } else if let Some(uint) = number.as_u64() {
+                MetadataKind::UintValue(uint)
+            } else {
+                MetadataKind::DoubleValue(number.as_f64().unwrap_or_default())
+            }
+        }
+        Value::String(text) => MetadataKind::StringValue(text.clone()),
+        Value::Array(items) => MetadataKind::ListValue(LlmMetadataList {
+            items: items.iter().map(metadata_to_proto).collect(),
+        }),
+        Value::Object(entries) => MetadataKind::MapValue(LlmMetadataMap {
+            entries: entries
+                .iter()
+                .map(|(key, item)| (key.clone(), metadata_to_proto(item)))
+                .collect(),
+        }),
+    };
+    LlmMetadataValue { kind: Some(kind) }
+}
+
+/// A metadata document from its value tree; `None` when a node carries no kind or a float that is
+/// not a JSON number, which no writer produces.
+fn metadata_from_proto(message: LlmMetadataValue) -> Option<Value> {
+    Some(match message.kind? {
+        MetadataKind::NullValue(_) => Value::Null,
+        MetadataKind::BoolValue(flag) => Value::Bool(flag),
+        MetadataKind::IntValue(int) => Value::Number(int.into()),
+        MetadataKind::UintValue(uint) => Value::Number(uint.into()),
+        MetadataKind::DoubleValue(float) => Value::Number(serde_json::Number::from_f64(float)?),
+        MetadataKind::StringValue(text) => Value::String(text),
+        MetadataKind::ListValue(list) => Value::Array(
+            list.items
+                .into_iter()
+                .map(metadata_from_proto)
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        MetadataKind::MapValue(map) => Value::Object(
+            map.entries
+                .into_iter()
+                .map(|(key, item)| Some((key, metadata_from_proto(item)?)))
+                .collect::<Option<serde_json::Map<_, _>>>()?,
+        ),
+    })
+}
+
 impl MemoryRecord {
     fn matches(&self, identity: &MemoryIdentity) -> bool {
         matches_dimension(&identity.user_id, &self.user_id)
@@ -182,7 +248,8 @@ impl MemoryRecord {
             id: self.id.clone(),
             context_ref: self.context_ref.clone(),
             memory: self.memory.clone(),
-            metadata_msgpack: rmp_serde::to_vec_named(&self.metadata).unwrap_or_default(),
+            metadata: Some(metadata_to_proto(&self.metadata)),
+            format_version: MEMORY_RECORD_FORMAT_VERSION,
             tenant_id: self.tenant_id.clone(),
             account_id: self.account_id.clone(),
             user_id: self.user_id.clone(),
@@ -196,10 +263,12 @@ impl MemoryRecord {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let record = LlmMemoryRecord::decode(bytes).ok()?;
-        let metadata = if record.metadata_msgpack.is_empty() {
-            Value::Null
-        } else {
-            rmp_serde::from_slice(&record.metadata_msgpack).ok()?
+        if record.format_version != MEMORY_RECORD_FORMAT_VERSION {
+            return None;
+        }
+        let metadata = match record.metadata {
+            Some(value) => metadata_from_proto(value)?,
+            None => Value::Null,
         };
         Some(Self {
             id: record.id,
@@ -224,11 +293,8 @@ impl MemoryHistoryEntry {
             event: self.event.clone(),
             at_ms: self.at_ms,
             memory: self.memory.clone(),
-            metadata_msgpack: self
-                .metadata
-                .as_ref()
-                .and_then(|value| rmp_serde::to_vec_named(value).ok())
-                .unwrap_or_default(),
+            metadata: self.metadata.as_ref().map(metadata_to_proto),
+            format_version: MEMORY_RECORD_FORMAT_VERSION,
             feedback: self.feedback.clone(),
             feedback_reason: self.feedback_reason.clone(),
         }
@@ -237,10 +303,12 @@ impl MemoryHistoryEntry {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let record = LlmMemoryHistoryRecord::decode(bytes).ok()?;
-        let metadata = if record.metadata_msgpack.is_empty() {
-            None
-        } else {
-            Some(rmp_serde::from_slice(&record.metadata_msgpack).ok()?)
+        if record.format_version != MEMORY_RECORD_FORMAT_VERSION {
+            return None;
+        }
+        let metadata = match record.metadata {
+            Some(value) => Some(metadata_from_proto(value)?),
+            None => None,
         };
         Some(Self {
             id: record.id,
@@ -315,6 +383,37 @@ fn memory_catalog_write<'a>(
     }
 }
 
+#[cfg(test)]
+fn memory_delete_ack(memory_id: &str, status: u16, body: &[u8]) -> Result<(), (u16, String)> {
+    #[derive(Deserialize)]
+    struct Acknowledgment {
+        id: Option<String>,
+        deleted: Option<bool>,
+        code: Option<String>,
+    }
+    let acknowledgment = serde_json::from_slice::<Acknowledgment>(body).ok();
+    if status != 200 {
+        let code = acknowledgment
+            .and_then(|value| value.code)
+            .filter(|code| !code.is_empty())
+            .unwrap_or_else(|| match status {
+                404 => "memory_not_found".into(),
+                _ => "memory_delete_failed".into(),
+            });
+        return Err((status, code));
+    }
+    if let Some(value) = acknowledgment {
+        if value.id.as_deref() == Some(memory_id) {
+            match value.deleted {
+                Some(true) => return Ok(()),
+                Some(false) => return Err((409, "memory_delete_not_applied".into())),
+                None => {}
+            }
+        }
+    }
+    Err((502, "invalid_memory_delete_response".into()))
+}
+
 fn memory_write_ack(response: &BatchExecuteResponse, expected: usize) -> Result<(), Status> {
     if !response.status.ok {
         return Err(response.status.clone());
@@ -329,6 +428,36 @@ fn memory_write_ack(response: &BatchExecuteResponse, expected: usize) -> Result<
         return Err(failed.status.clone());
     }
     Ok(())
+}
+
+fn memory_delete_cleanup_commands(tenant: u64, records: &[MemoryRecord], now: u64) -> Vec<Command> {
+    let mut commands = Vec::with_capacity(records.len() * 3);
+    let mut decrements = BTreeMap::<Vec<u8>, i64>::new();
+    for record in records {
+        commands.extend([
+            memory_node_lookup_remove(tenant, memory_record_lookup_hash(tenant, record)),
+            Command::HashSet {
+                key: memory_history_key(tenant, &record.id), field: history_field(now, 0),
+                value: MemoryHistoryEntry {
+                    id: record.id.clone(), event: "DELETE".into(), at_ms: now,
+                    memory: None, metadata: None, feedback: None, feedback_reason: None,
+                }.encode(),
+            },
+            Command::SetRemove {
+                key: memory_order_key(tenant), member: memory_order_member(record.updated_at_ms, &record.id),
+            },
+        ]);
+        *decrements.entry(MEMORY_TOTAL_MEMBER.to_vec()).or_default() -= 1;
+        for member in memory_identity_members(record) {
+            *decrements.entry(member).or_default() -= 1;
+        }
+    }
+    // Counts are observed after the shard batch, not between its record removals.
+    let key = memory_identity_key(tenant);
+    commands.extend(decrements.into_iter().map(|(member, increment)| Command::ZSetCountAdjust {
+        key: key.clone(), member, increment,
+    }));
+    commands
 }
 
 fn memory_tombstone_write<'a>(
@@ -515,7 +644,7 @@ fn normalized_messages(
 ) -> Result<Vec<(String, String, Option<String>)>, String> {
     match messages {
         MemoryMessages::Text(text) => {
-            let text = if infer { text.trim().to_string() } else { text };
+            let text = memory_normalize_text(text, infer);
             if text.trim().is_empty() {
                 Err("messages must contain non-empty text".to_string())
             } else {
@@ -527,24 +656,28 @@ fn normalized_messages(
             for value in values {
                 match value {
                     Value::String(text) if !text.trim().is_empty() => {
-                        let text = if infer { text.trim().to_string() } else { text };
+                        let text = memory_normalize_text(text, infer);
                         out.push(("user".to_string(), text, None));
                     }
-                    Value::Object(map) => {
+                    Value::Object(mut map) => {
                         let role = map.get("role").and_then(Value::as_str).unwrap_or("user");
                         if !infer && (role == "system" || map.get("role").and_then(Value::as_str).is_none()) {
                             continue;
                         }
-                        let content = map
-                            .get("content")
-                            .or_else(|| map.get("text"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let content = match map.remove("content").or_else(|| map.remove("text")) {
+                            Some(Value::String(content)) => content,
+                            _ => continue,
+                        };
                         if !content.trim().is_empty() {
-                            let content = if infer { content.trim() } else { content };
-                            let actor_id = map.get("name").and_then(Value::as_str)
-                                .filter(|name| !name.is_empty()).map(str::to_owned);
-                            out.push((role.to_string(), content.to_string(), actor_id));
+                            let role = match map.remove("role") {
+                                Some(Value::String(role)) => role,
+                                _ => "user".to_string(),
+                            };
+                            let actor_id = match map.remove("name") {
+                                Some(Value::String(name)) if !name.is_empty() => Some(name),
+                                _ => None,
+                            };
+                            out.push((role, memory_normalize_text(content, infer), actor_id));
                         }
                     }
                     _ => {}
@@ -712,6 +845,9 @@ impl ProxyService {
         if messages.len() > MEMORY_BATCH_LIMIT {
             return self.memory_bad_request(format!("add accepts at most {MEMORY_BATCH_LIMIT} messages"));
         }
+        if !memory_metadata_fits(&request.metadata, messages.len(), infer) {
+            return self.memory_bad_request("aggregate projected metadata exceeds 16 MiB".into());
+        }
         let identity = request.scope.identity(&request.identity);
         let scope = request.scope.context_scope(&identity);
         let tenant_hash = context::context_tenant_hash(&scope);
@@ -725,27 +861,14 @@ impl ProxyService {
             .context_ingest_sequence
             .fetch_add(messages.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut records = Vec::with_capacity(messages.len());
-        let mut sources = if infer {
-            Vec::with_capacity(messages.len())
-        } else {
-            Vec::new()
-        };
+        let mut source_roles = if infer { Vec::with_capacity(messages.len()) } else { Vec::new() };
         let mut actor_ids = Vec::new();
         for (index, (role, text, actor_id)) in messages.into_iter().enumerate() {
             let id = memory_id(tenant_hash, now, base_sequence + index as u64, &text);
-            if infer {
-                sources.push(json!({
-                    "body": text,
-                    "shard_id": shard_id,
-                    "source_id": id,
-                    "source_kind": "chat",
-                    "tenant_hash": tenant_hash,
-                    "timestamp_ms": now + index as u64,
-                    "title": role,
-                }));
-            }
             let mut metadata = request.metadata.clone();
-            if !infer {
+            if infer {
+                source_roles.push(role);
+            } else {
                 if metadata.is_null() {
                     metadata = json!({});
                 }
@@ -771,80 +894,75 @@ impl ProxyService {
             });
         }
         if infer {
-            let extract = context::ProxyContextIngestRequest {
-                scope,
-                messages: Vec::new(),
-                sources,
-                records: Vec::new(),
-                query: String::new(),
-                start_time_ms: 0,
-                end_time_ms: 0,
-                max_events: Some(records.len().max(1)),
-                provider: request.provider,
+            let body = match self.memory_extract_records(&scope, tenant_hash, &mut records, source_roles, request.provider) {
+                Ok(body) => body,
+                Err(response) => return response,
             };
-            let (status, body) = self.context_extract(extract);
-            if status != 200 || !json_status_ok(&body) {
-                return (status, body);
-            }
+            records = match memory_inferred_records(tenant_hash, records, &body) {
+                Ok(records) => records,
+                Err(status) => return crate::http::json_response(502, &status),
+            };
         } else {
             if let Err(response) = self.memory_store_explicit_records(scope, tenant_hash, records.iter(), request.provider) {
                 return response;
             }
         }
-        let mut commands = Vec::with_capacity(records.len() * 3 + 3);
-        commands.push(memory_catalog_write(tenant_hash, records.iter()));
-        commands.push(memory_node_lookup_write(tenant_hash, records.iter()));
-        for (index, record) in records.iter().enumerate() {
-            commands.push(Command::HashSet {
-                key: memory_history_key(tenant_hash, &record.id),
-                field: history_field(now, base_sequence + index as u64),
-                value: MemoryHistoryEntry {
-                    id: record.id.clone(),
-                    event: "ADD".to_string(),
-                    at_ms: now,
-                    memory: Some(record.memory.clone()),
-                    metadata: Some(record.metadata.clone()),
-                    feedback: None,
-                    feedback_reason: None,
-                }
-                .encode(),
-            });
-            commands.push(Command::SetAdd {
-                key: memory_order_key(tenant_hash),
-                member: memory_order_member(record.updated_at_ms, &record.id),
-            });
-        }
-        if let Some(record) = records.first() {
-            let increment = records.len().min(i64::MAX as usize) as i64;
-            let posting_field = record.id.clone();
-            commands.push(Command::HashSet {
-                key: memory_identity_postings_key(tenant_hash),
-                field: posting_field.clone(),
-                value: memory_identity_posting(&records),
-            });
-            commands.extend(memory_identity_members(record).into_iter().map(|member| {
-                Command::SetAdd {
-                    key: memory_identity_records_key(tenant_hash, &member),
-                    member: posting_field.as_bytes().to_vec(),
-                }
-            }));
-            commands.push(Command::ZSetCountAdjust {
-                key: memory_identity_key(tenant_hash),
-                member: MEMORY_TOTAL_MEMBER.to_vec(),
-                increment,
-            });
-            commands.extend(memory_identity_members(record).into_iter().map(|member| {
-                Command::ZSetCountAdjust {
+        for page in records.chunks(MEMORY_UPDATE_PAGE_SIZE) {
+            let mut commands = Vec::with_capacity(page.len() * 3 + 3);
+            commands.push(memory_catalog_write(tenant_hash, page.iter()));
+            commands.push(memory_node_lookup_write(tenant_hash, page.iter()));
+            for (index, record) in page.iter().enumerate() {
+                commands.push(Command::HashSet {
+                    key: memory_history_key(tenant_hash, &record.id),
+                    field: history_field(now, base_sequence + index as u64),
+                    value: MemoryHistoryEntry {
+                        id: record.id.clone(),
+                        event: "ADD".to_string(),
+                        at_ms: now,
+                        memory: Some(record.memory.clone()),
+                        metadata: Some(record.metadata.clone()),
+                        feedback: None,
+                        feedback_reason: None,
+                    }
+                    .encode(),
+                });
+                commands.push(Command::SetAdd {
+                    key: memory_order_key(tenant_hash),
+                    member: memory_order_member(record.updated_at_ms, &record.id),
+                });
+            }
+            if let Some(record) = page.first() {
+                let increment = page.len().min(i64::MAX as usize) as i64;
+                let posting_field = record.id.clone();
+                commands.push(Command::HashSet {
+                    key: memory_identity_postings_key(tenant_hash),
+                    field: posting_field.clone(),
+                    value: memory_identity_posting(page),
+                });
+                commands.extend(memory_identity_members(record).into_iter().map(|member| {
+                    Command::SetAdd {
+                        key: memory_identity_records_key(tenant_hash, &member),
+                        member: posting_field.as_bytes().to_vec(),
+                    }
+                }));
+                commands.push(Command::ZSetCountAdjust {
                     key: memory_identity_key(tenant_hash),
-                    member,
+                    member: MEMORY_TOTAL_MEMBER.to_vec(),
                     increment,
-                }
-            }));
-        }
-        let expected_commands = commands.len();
-        let stored = self.batch_execute(BatchExecuteRequest { shard_id, commands });
-        if let Err(status) = memory_write_ack(&stored, expected_commands) {
-            return crate::http::json_response(502, &status);
+                });
+                commands.extend(memory_identity_members(record).into_iter().map(|member| {
+                    Command::ZSetCountAdjust {
+                        key: memory_identity_key(tenant_hash),
+                        member,
+                        increment,
+                    }
+                }));
+            }
+            let expected_commands = commands.len();
+            let stored = self.batch_execute(BatchExecuteRequest { shard_id, commands });
+            if let Err(status) = memory_write_ack(&stored, expected_commands) {
+                return crate::http::json_response(502, &status);
+            }
         }
         crate::http::json_response(
             200,
@@ -883,26 +1001,19 @@ impl ProxyService {
                 MEMORY_IDENTITY_CANDIDATE_LIMIT,
             )
         };
+        let mut seen_nodes = HashSet::new();
         let node_hashes: Vec<u64> = scoped_records
             .as_ref()
             .map(|records| {
                 records
                     .iter()
                     .map(|record| memory_record_node_hash(tenant_hash, record))
+                    .filter(|node| seen_nodes.insert(*node))
                     .collect()
             })
             .unwrap_or_default();
         let node_sources = scoped_records.as_ref().map(|records| {
-            node_hashes
-                .iter()
-                .copied()
-                .zip(records.iter().map(|record| {
-                    if record.context_ref.is_empty() {
-                        record.id.as_str()
-                    } else {
-                        record.context_ref.as_str()
-                    }
-                }))
+            records.iter().map(|record| (memory_record_lookup_hash(tenant_hash, record), record.id.as_str()))
                 .collect::<HashMap<_, _>>()
         });
         let retrieval = context::ProxyContextRetrieveRequest {
@@ -936,7 +1047,8 @@ impl ProxyService {
         let mut blocks = report.blocks;
         if let Some(sources) = &node_sources {
             blocks.retain_mut(|block| {
-                let Some(source) = sources.get(&block.node_hash) else {
+                let key = memory_block_lookup_hash(tenant_hash, block).unwrap_or(block.node_hash);
+                let Some(source) = sources.get(&key).or_else(|| sources.get(&block.node_hash)) else {
                     return false;
                 };
                 block.source_ref.clear();
@@ -949,7 +1061,8 @@ impl ProxyService {
                 Err(status) => return crate::http::json_response(502, &status),
             };
             for block in &mut blocks {
-                if let Some(id) = aliases.get(&block.node_hash) {
+                let key = memory_block_lookup_hash(tenant_hash, block).unwrap_or(block.node_hash);
+                if let Some(id) = aliases.get(&key).or_else(|| aliases.get(&block.node_hash)) {
                     block.source_ref.clone_from(id);
                 }
             }
@@ -1212,7 +1325,7 @@ impl ProxyService {
             return crate::http::json_response(404, &json!({"updated": false, "id": memory_id}));
         };
         let old_order_member = memory_order_member(record.updated_at_ms, &record.id);
-        let old_node_hash = memory_record_node_hash(tenant_hash, &record);
+        let old_node_hash = memory_record_lookup_hash(tenant_hash, &record);
         if request.data.trim().is_empty() && request.metadata.is_none() {
             return self.memory_bad_request("update requires data or metadata".to_string());
         }
@@ -1311,55 +1424,10 @@ impl ProxyService {
         ) {
             return crate::http::json_response(200, &json!({"deleted": false, "id": memory_id}));
         }
-        let mut commands = vec![
-            memory_node_lookup_remove(tenant_hash, memory_record_node_hash(tenant_hash, &record)),
-            Command::HashSet {
-                key: memory_history_key(tenant_hash, memory_id),
-                field: history_field(now, 0),
-                value: MemoryHistoryEntry {
-                    id: memory_id.to_string(),
-                    event: "DELETE".to_string(),
-                    at_ms: now,
-                    memory: None,
-                    metadata: None,
-                    feedback: None,
-                    feedback_reason: None,
-                }
-                .encode(),
-            },
-            Command::SetRemove {
-                key: memory_order_key(tenant_hash),
-                member: memory_order_member(record.updated_at_ms, memory_id),
-            },
-            Command::ZSetCountAdjust {
-                key: memory_identity_key(tenant_hash),
-                member: MEMORY_TOTAL_MEMBER.to_vec(),
-                increment: -1,
-            },
-        ];
-        commands.extend(memory_identity_members(&record).into_iter().map(|member| {
-            Command::ZSetCountAdjust {
-                key: memory_identity_key(tenant_hash),
-                member,
-                increment: -1,
-            }
-        }));
+        let commands = memory_delete_cleanup_commands(tenant_hash, std::slice::from_ref(&record), now);
         let expected = commands.len();
         let response = self.batch_execute(BatchExecuteRequest { shard_id, commands });
-        if !response.status.ok {
-            let _ = self.batch_execute(BatchExecuteRequest {
-                shard_id,
-                commands: vec![
-                    Command::HashSet {
-                        key: memory_catalog_key(tenant_hash),
-                        field: memory_id.to_string(),
-                        value: record.encode(),
-                    },
-                    memory_node_lookup_write(tenant_hash, std::iter::once(&record)),
-                ],
-            });
-            return crate::http::json_response(502, &response.status);
-        }
+        // The catalog removal was acknowledged; a cleanup failure must not recreate it.
         if let Err(status) = memory_write_ack(&response, expected) {
             return crate::http::json_response(502, &status);
         }
@@ -1476,6 +1544,9 @@ impl ProxyService {
         let scope = request.scope.context_scope(&identity);
         let tenant_hash = context::context_tenant_hash(&scope);
         let shard_id = self.context_shard_id(tenant_hash);
+        if let Err(status) = self.memory_prepare_indexes(tenant_hash) {
+            return crate::http::json_response(502, &status);
+        }
         let identity_members = [
             memory_identity_member(b'u', &identity.user_id),
             memory_identity_member(b'a', &identity.agent_id),
@@ -1502,33 +1573,16 @@ impl ProxyService {
             shard_id,
             commands: count_commands,
         });
-        if !counts.status.ok {
-            return crate::http::json_response(502, &counts.status);
-        }
-        let score = |response: &CommandResponse| match response {
-            CommandResponse::Bytes { value: Some(value) } => std::str::from_utf8(value)
-                .ok()
-                .and_then(|value| value.parse::<f64>().ok()),
-            _ => None,
+        let counts = match scoped_delete::checked_counts(&counts, identity_members.len() + 1) {
+            Ok(counts) => counts,
+            Err(status) => return crate::http::json_response(502, &status),
         };
-        let total = counts
-            .responses
-            .first()
-            .and_then(|response| score(&response.response))
-            .map(|value| value.max(0.0) as usize);
-        let identity_counts = counts
-            .responses
-            .iter()
-            .skip(1)
-            .map(|response| score(&response.response))
-            .collect::<Vec<_>>();
-        let identity_covers_scope = total.is_some()
-            && identity_counts
-                .iter()
-                .all(|count| count.map(|value| value as usize) == total);
-        let delete_whole_scope = identity_members.is_empty() || identity_covers_scope;
-        if delete_whole_scope {
-            let deleted = total.unwrap_or_default();
+        let total = counts[0];
+        let identity_counts = &counts[1..];
+        // A previous count cannot authorize a tenant-wide clear for an identity filter:
+        // another identity can commit between this read and the deletion batches.
+        if identity_members.is_empty() {
+            let deleted = total;
             let withdrawn = self.batch_execute(BatchExecuteRequest {
                 shard_id,
                 commands: vec![
@@ -1624,32 +1678,25 @@ impl ProxyService {
             self.memory_remember_indexes_ready(tenant_hash);
             return crate::http::json_response(200, &json!({"deleted": deleted}));
         }
-        if let Err(status) = self.memory_prepare_indexes(tenant_hash) {
-            return crate::http::json_response(502, &status);
-        }
         let selected_identity = identity_members
             .iter()
             .zip(identity_counts.iter())
-            .min_by(|(_, left), (_, right)| {
-                left.unwrap_or(f64::MAX)
-                    .total_cmp(&right.unwrap_or(f64::MAX))
-            })
+            .min_by_key(|(_, count)| **count)
             .map(|(member, _)| member.clone())
             .unwrap_or_else(|| identity_members[0].clone());
         let mut deleted = 0usize;
         let mut after = Vec::new();
         loop {
-            let (next_after, page) = self.memory_identity_page(
-                tenant_hash,
-                &selected_identity,
-                &after,
-                MEMORY_CATALOG_PAGE_SIZE,
-            );
-            if next_after.is_empty() {
+            let page = match self.memory_scoped_delete_page(tenant_hash, &selected_identity, &after) {
+                Ok(page) => page,
+                Err(status) => return crate::http::json_response(502, &status),
+            };
+            if page.after.is_empty() {
                 break;
             }
-            after = next_after;
+            after = page.after;
             let candidates = page
+                .rows
                 .into_iter()
                 .filter(|(_, record)| record.matches(&identity))
                 .collect::<Vec<_>>();
@@ -1681,7 +1728,7 @@ impl ProxyService {
             }
             let mut commands = Vec::new();
             commands.extend(removed_records.iter().map(|record| {
-                memory_node_lookup_remove(tenant_hash, memory_record_node_hash(tenant_hash, record))
+                memory_node_lookup_remove(tenant_hash, memory_record_lookup_hash(tenant_hash, record))
             }));
             for (posting, record) in &removed_postings {
                 commands.extend(memory_identity_members(record).into_iter().map(|member| {
@@ -1712,23 +1759,7 @@ impl ProxyService {
             if !commands.is_empty() {
                 let expected = commands.len();
                 let response = self.batch_execute(BatchExecuteRequest { shard_id, commands });
-                if !response.status.ok {
-                    let mut rollback = vec![memory_node_lookup_write(
-                        tenant_hash,
-                        removed_records.iter(),
-                    )];
-                    rollback.extend(removed_records.into_iter().map(|record| {
-                        Command::HashDelete {
-                            key: memory_tombstone_key(tenant_hash),
-                            field: record.id,
-                        }
-                    }));
-                    let _ = self.batch_execute(BatchExecuteRequest {
-                        shard_id,
-                        commands: rollback,
-                    });
-                    return crate::http::json_response(502, &response.status);
-                }
+                // Keep accepted tombstones even when cleanup's outcome is unknown.
                 if let Err(status) = memory_write_ack(&response, expected) {
                     return crate::http::json_response(502, &status);
                 }
@@ -1820,7 +1851,7 @@ impl ProxyService {
                     continue;
                 }
                 let old_order_member = memory_order_member(record.updated_at_ms, &record.id);
-                let old_node_hash = memory_record_node_hash(tenant_hash, &record);
+                let old_node_hash = memory_record_lookup_hash(tenant_hash, &record);
                 let now = now_ms().max(record.updated_at_ms.saturating_add(1));
                 if !update.data.trim().is_empty() {
                     record.memory = update.data;
@@ -1926,6 +1957,8 @@ impl ProxyService {
         }
         let mut results = Vec::with_capacity(request.memories.len());
         let mut failed = Vec::new();
+        let mut grouped: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let mut seen = HashSet::new();
         for value in request.memories {
             let id = value
                 .as_str()
@@ -1940,11 +1973,92 @@ impl ProxyService {
                 failed.push(json!({"error": "memory_id is required"}));
                 continue;
             }
-            let (status, body) = self.memory_delete(id);
-            if status == 200 {
-                results.push(json!({"memory_id": id}));
-            } else {
-                failed.push(json!({"memory_id": id, "status": status, "body": String::from_utf8_lossy(&body)}));
+            let Some(tenant) = tenant_hash_from_memory_id(id) else {
+                failed.push(json!({"memory_id":id,"status":400,"code":"invalid_memory_id"}));
+                continue;
+            };
+            if !seen.insert(id.to_owned()) {
+                failed.push(json!({"memory_id":id,"status":409,"code":"duplicate_memory_id"}));
+                continue;
+            }
+            grouped.entry(tenant).or_default().push(id.to_owned());
+        }
+        for (tenant, ids) in grouped {
+            if let Err(error) = self.memory_prepare_indexes(tenant) {
+                failed.extend(ids.iter().map(|id| json!({
+                    "memory_id":id,"status":502,"code":error.code,"body":error.message
+                })));
+                continue;
+            }
+            let shard_id = self.context_shard_id(tenant);
+            for page in ids.chunks(MEMORY_UPDATE_PAGE_SIZE) {
+                let records = match self.memory_read_many_checked(tenant, page) {
+                    Ok(records) => records,
+                    Err(error) => {
+                        failed.extend(page.iter().map(|id| json!({
+                            "memory_id":id,"status":502,"code":error.code,"body":error.message
+                        })));
+                        continue;
+                    }
+                };
+                let mut present = Vec::with_capacity(page.len());
+                for (id, record) in page.iter().zip(records) {
+                    if let Some(record) = record {
+                        present.push(record);
+                    } else {
+                        failed.push(json!({"memory_id":id,"status":404,"code":"memory_not_found"}));
+                    }
+                }
+                if present.is_empty() {
+                    continue;
+                }
+                let removed = self.batch_execute(BatchExecuteRequest {
+                    shard_id,
+                    commands: present.iter().map(|record| Command::HashDelete {
+                        key: memory_catalog_key(tenant), field: record.id.clone(),
+                    }).collect(),
+                });
+                // Top-level uncertainty cannot establish any child outcome.
+                if !removed.status.ok || removed.responses.len() != present.len() {
+                    let error = if !removed.status.ok { removed.status } else {
+                        Status::error("invalid_memory_delete_response", "incomplete removal acknowledgments")
+                    };
+                    failed.extend(present.iter().map(|record| json!({
+                        "memory_id":record.id,"status":502,"code":error.code,"body":error.message
+                    })));
+                    continue;
+                }
+                let mut confirmed = Vec::with_capacity(present.len());
+                for (record, ack) in present.into_iter().zip(removed.responses) {
+                    if !ack.status.ok {
+                        failed.push(json!({"memory_id":record.id,"status":502,
+                            "code":ack.status.code,"body":ack.status.message}));
+                    } else if matches!(ack.response, CommandResponse::Integer { value: 1 }) {
+                        confirmed.push(record);
+                    } else {
+                        let (status, code) = if matches!(ack.response, CommandResponse::Integer { value: 0 }) {
+                            (409, "memory_delete_not_applied")
+                        } else {
+                            (502, "invalid_memory_delete_response")
+                        };
+                        failed.push(json!({"memory_id":record.id,"status":status,"code":code}));
+                    }
+                }
+                if confirmed.is_empty() {
+                    continue;
+                }
+                let now = now_ms().max(1);
+                let commands = memory_delete_cleanup_commands(tenant, &confirmed, now);
+                let expected = commands.len();
+                let cleanup = self.batch_execute(BatchExecuteRequest { shard_id, commands });
+                // Never compensate an acknowledged removal, even if cleanup was uncertain.
+                if let Err(error) = memory_write_ack(&cleanup, expected) {
+                    failed.extend(confirmed.iter().map(|record| json!({
+                        "memory_id":record.id,"status":502,"code":error.code,"body":error.message
+                    })));
+                } else {
+                    results.extend(confirmed.iter().map(|record| json!({"memory_id":record.id})));
+                }
             }
         }
         let deleted = results.len();
@@ -2720,5 +2834,136 @@ mod tests {
             memory_context_ref("0123456789abcdef-fedcba9876543210", 42),
             "0123456789abcdef-fedcba9876543210~000000000000002a"
         );
+    }
+}
+
+#[cfg(test)]
+mod memory_metadata_tests {
+    use super::*;
+
+    fn a_document() -> Value {
+        json!({
+            "null": null,
+            "flag": true,
+            "off": false,
+            "small": 7,
+            "negative": -9_000_000_000_i64,
+            "min": i64::MIN,
+            "past_i64": u64::MAX,
+            "ratio": 0.25,
+            "tiny": -1.5e-300,
+            "text": "caf\u{e9} \u{1f980}",
+            "empty_text": "",
+            "empty_list": [],
+            "empty_map": {},
+            "mixed": [1, "two", null, [3, 4], {"five": 5.5}],
+            "nested": {"a": {"b": {"c": [true, false]}}},
+        })
+    }
+
+    /// A document comes back as written: the integer classes stay integers, a float stays a float,
+    /// and an empty list, an empty map and a null stay three different things.
+    #[test]
+    fn a_metadata_document_round_trips_exactly() {
+        let document = a_document();
+        let back = metadata_from_proto(metadata_to_proto(&document)).expect("decodes");
+        assert_eq!(back, document);
+        // DENOMINATORS: the fixture really holds each class, so the equality covers what it says.
+        let object = document.as_object().unwrap();
+        assert!(object["past_i64"].as_u64().is_some() && object["past_i64"].as_i64().is_none());
+        assert!(object["min"].as_i64() == Some(i64::MIN));
+        assert!(object["ratio"].is_f64() && object["small"].is_i64());
+        assert_ne!(object["empty_list"], object["empty_map"]);
+        assert_ne!(object["empty_list"], Value::Null);
+        // an integer and a float that are numerically equal stay distinct
+        let int = metadata_from_proto(metadata_to_proto(&json!(1))).unwrap();
+        let float = metadata_from_proto(metadata_to_proto(&json!(1.0))).unwrap();
+        assert!(int.is_i64() && float.is_f64());
+    }
+
+    fn a_record(metadata: Value) -> MemoryRecord {
+        MemoryRecord {
+            id: "m1".into(),
+            context_ref: "c1".into(),
+            memory: "remembered".into(),
+            metadata,
+            tenant_id: "t".into(),
+            account_id: "a".into(),
+            user_id: "u".into(),
+            agent_id: "g".into(),
+            run_id: "r".into(),
+            created_at_ms: 11,
+            updated_at_ms: 12,
+        }
+    }
+
+    /// The record through its bytes, with the document intact.
+    #[test]
+    fn a_memory_record_round_trips_with_its_metadata() {
+        let record = a_record(a_document());
+        let decoded = MemoryRecord::decode(&record.encode()).expect("decodes");
+        assert_eq!(decoded.metadata, record.metadata);
+        assert_eq!(decoded.memory, record.memory);
+        assert_eq!((decoded.created_at_ms, decoded.updated_at_ms), (11, 12));
+        // null metadata and no metadata both read as null, as they always did
+        assert_eq!(MemoryRecord::decode(&a_record(Value::Null).encode()).unwrap().metadata, Value::Null);
+    }
+
+    /// A history entry keeps the difference between no metadata and a present null.
+    #[test]
+    fn a_history_entry_keeps_absent_metadata_apart_from_null() {
+        let entry = |metadata| MemoryHistoryEntry {
+            id: "h1".into(),
+            event: "ADD".into(),
+            at_ms: 5,
+            memory: Some("m".into()),
+            metadata,
+            feedback: None,
+            feedback_reason: None,
+        };
+        let absent = MemoryHistoryEntry::decode(&entry(None).encode()).expect("decodes");
+        let null = MemoryHistoryEntry::decode(&entry(Some(Value::Null)).encode()).expect("decodes");
+        let full = MemoryHistoryEntry::decode(&entry(Some(a_document())).encode()).expect("decodes");
+        assert_eq!(absent.metadata, None);
+        assert_eq!(null.metadata, Some(Value::Null));
+        assert_eq!(full.metadata, Some(a_document()));
+    }
+
+    /// A record in the retired shape -- the MessagePack bytes in tag 3, no format version -- is
+    /// refused, not read as a record with no metadata.
+    #[test]
+    fn a_record_without_the_current_format_is_refused() {
+        let current = a_record(a_document()).encode();
+        assert!(MemoryRecord::decode(&current).is_some(), "the untouched bytes are the control");
+        let mut message = LlmMemoryRecord::decode(current.as_slice()).unwrap();
+        for version in [0u32, 2] {
+            message.format_version = version;
+            assert!(MemoryRecord::decode(&message.encode_to_vec()).is_none(), "format {version} was read");
+        }
+        // what an old record looks like: its fields, tag 3 holding bytes, and no version at all
+        let mut old = Vec::new();
+        prost::encoding::string::encode(1, &"m1".to_string(), &mut old);
+        prost::encoding::bytes::encode(3, &vec![0x80u8], &mut old);
+        assert!(MemoryRecord::decode(&old).is_none());
+    }
+
+    /// The MessagePack the metadata used to be stored as is gone from this file.
+    #[test]
+    fn the_memory_records_hold_no_messagepack() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/proxy/proxy_memory.rs"),
+        )
+        .expect("this guard reads proxy_memory.rs");
+        let production = text.split("\n#[cfg(test)]\nmod memory_metadata_tests").next().unwrap();
+        assert!(production.len() > 10_000, "the scan found almost nothing");
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(code.contains("metadata_to_proto"), "the metadata codec is gone from the file");
+        assert!(!code.contains("rmp_serde"), "proxy_memory.rs reaches for MessagePack");
+        assert!(!code.contains("metadata_msgpack"), "the retired field is back");
+        assert!("rmp_serde::to_vec".contains("rmp_serde"), "the control must see what it looks for");
     }
 }
