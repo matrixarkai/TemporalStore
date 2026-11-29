@@ -428,8 +428,14 @@ impl TemporalEngine {
                 "cannot publish compacted state with an unapplied WAL prefix",
             )));
         };
+        // ONLY THE BUCKETS SOMETHING CHANGED, and no TTL recompute. The slices file every bucket they
+        // touch as pending, and writes file theirs; the pending refresh covers exactly those (or
+        // sweeps when they are half the shard). The whole-shard refresh this replaces also rebuilt the
+        // TTL rollup of every bucket, which needs an inversion of the shard's object tables -- the
+        // term that grew with the shard, not with the pass. Compaction moves blocks without changing
+        // any expiry, and the regular dump publishes the same rollup this image now carries.
         let flags_started = std::time::Instant::now();
-        storage_bucket_internals::refresh_bucket_runtime_flags_after_reconstruct(shard);
+        storage_bucket_internals::refresh_pending_bucket_runtime_flags(shard);
         phase_timing("finish_flags", shard_id, flags_started);
         let publication = self.checkpoint_publications.capture(shard_id);
         let capture = shard.capture_for_checkpoint();
