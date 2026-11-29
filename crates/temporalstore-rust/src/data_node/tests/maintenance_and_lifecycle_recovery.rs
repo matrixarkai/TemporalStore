@@ -1824,6 +1824,68 @@ fn the_index_stage_counts_a_dump_under_the_reason_that_issued_it() {
                "control: nothing is left dirty for the index stage, so it writes no dump");
     assert_eq!(uncapped.storage_manager_index_dumps_forced_by_index_log, 0);
 }
+
+/// A dirty set the WAL gate releases is dumped by the capped stages, a bounded number of buckets a
+/// round, and never by the reclaim_index stage. That stage dumps only when its own index log is
+/// over max(1 MiB, last image), which 32 small keys never reach. Its WAL-gated dump used to share
+/// the WAL-bytes gate with reclaim_wal, and being uncapped it took the whole dirty set first: a
+/// long run showed reclaim_wal at zero rounds while every dump came from the index stage.
+///
+/// The gate is opened at one byte and one record so the dirty set is released at all; the shipped
+/// 128 MiB would hold every stage back and the assertions would pass with nothing dumped. The
+/// rounds run until nothing is dirty, so the test also proves the capped stages finish the work
+/// the index stage no longer does.
+#[test]
+fn a_wal_gated_dirty_set_dumps_from_the_capped_stages_and_never_from_reclaim_index() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
+    for i in 0..32 {
+        let response = runtime.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("reason-{i:02}"), value: vec![7; 16] },
+        });
+        assert!(response.status.ok, "{response:?}");
+    }
+    let options = || StorageManagerOptions {
+        max_dump_buckets_per_round: 1,
+        min_undumped_wal_records: 1,
+        min_undumped_wal_bytes: 1,
+        dirty_bucket_pressure: 1,
+        ..StorageManagerOptions::default()
+    };
+    let mut report = runtime.run_storage_manager_once(1, options());
+    let start = report.pressure.dirty_bucket_count;
+    assert!(start >= 4, "the first round must start with several dirty buckets: {start}");
+    // `pressure` is read at the START of a round, so round N's report shows what round N-1 left.
+    let mut dirty = vec![start];
+    for round in 0..(start * 2 + 8) {
+        assert!(report.status.ok, "round {round}: {report:?}");
+        let stats = runtime.stats();
+        assert_eq!(stats.storage_manager_index_dumps_by_wal_gate, 0,
+                   "round {round}: the reclaim_index stage dumped under the WAL gate; dirty so far {dirty:?}");
+        assert_eq!(stats.storage_manager_index_dumps_forced_by_index_log, 0,
+                   "round {round}: a log far below max(1 MiB, last image) never forces the dump");
+        report = runtime.run_storage_manager_once(1, options());
+        dirty.push(report.pressure.dirty_bucket_count);
+        if report.pressure.dirty_bucket_count == 0 {
+            break;
+        }
+    }
+    assert_eq!(dirty.last().copied(), Some(0), "the capped stages must drain the dirty set: {dirty:?}");
+    // Bounded: no new writes, so the set only shrinks, and by at most one capped bucket from each
+    // of the two capped stages (reclaim_wal and reclaim_memory) per round.
+    for pair in dirty.windows(2) {
+        assert!(pair[1] <= pair[0] && pair[0] - pair[1] <= 2,
+                "a round dumped more than the two capped stages allow: {dirty:?}");
+    }
+    let stats = runtime.stats();
+    assert!(stats.storage_manager_reclaim_wal_runs >= 1, "reclaim_wal must have run: {dirty:?}");
+    assert_eq!(stats.storage_manager_index_dumps_by_wal_gate, 0);
+    let metrics = crate::data_node::data_node_storage_lifecycle_metrics(&stats);
+    assert_eq!(metrics.get("storage_manager_index_dump_wal_gate_count").copied(), Some(0));
+    assert_eq!(metrics.get("storage_manager_index_dump_forced_index_log_count").copied(), Some(0));
+}
 #[test]
 // shared-corpus: storage_manager_pressure_scale_evidence;
 fn runtime_storage_manager_scale_repeats_style_pressure_stages() {
