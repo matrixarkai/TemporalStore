@@ -274,6 +274,14 @@ pub struct StorageManagerStageTiming {
     pub rounds_executed: u64,
     pub total_us: u64,
     pub max_us: u64,
+    /// Summed over the rounds that ran this stage. Read these only when
+    /// `allocations_were_counted` is true -- see the note on the span's own fields.
+    #[serde(default)]
+    pub alloc_calls: u64,
+    #[serde(default)]
+    pub alloc_bytes: u64,
+    #[serde(default)]
+    pub allocations_were_counted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1879,6 +1887,18 @@ pub struct StorageManagerLoopStageSpan {
     pub duration_us: u64,
     #[serde(default)]
     pub walk: crate::engine::reports::StageWalkCharges,
+    /// Allocation calls and requested bytes charged to this stage.
+    ///
+    /// Zero here means one of two different things, and `allocations_were_counted` is what
+    /// tells them apart: the stage allocated nothing, or this build was not counting. Without
+    /// that flag an uninstrumented build reports a table of zeros that reads exactly like a
+    /// stage which allocates nothing -- the failure mode `counted_now` exists to prevent.
+    #[serde(default)]
+    pub alloc_calls: u64,
+    #[serde(default)]
+    pub alloc_bytes: u64,
+    #[serde(default)]
+    pub allocations_were_counted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

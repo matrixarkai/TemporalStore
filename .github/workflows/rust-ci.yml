@@ -232,6 +232,52 @@ jobs:
           name: mixed-zset-count-checks
           path: /tmp/mixed-zset-count-checks/
 
+      - name: Maintenance cost accounting controls
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_COST_SCHEDULER_IO
+          mkdir -p /tmp/maintenance-cost-checks
+          passed_tests=0
+          for spec in \
+            bin:tests::round_samples_exclude_early_cumulative_subphases \
+            bin:tests::coalesced_rounds_are_not_invented_as_single_samples \
+            bin:tests::skipped_stages_do_not_supply_zero_latency_samples \
+            bin:tests::multiple_stage_executions_cannot_be_one_round_sample \
+            bin:tests::distributions_publish_sample_count_and_nearest_rank \
+            bin:tests::a_probe_binary_does_not_report_an_uninstalled_library_allocator \
+            lib:data_node::tests::part3::pressure_phase_counts_are_published_only_with_completed_rounds \
+            lib:data_node::tests::part3::pressure_capture_releases_queue_before_completed_phase_accounting \
+            lib:data_node::stage_io_probe::tests::parses_all_counters_without_subtracting_cancelled_writes \
+            lib:data_node::stage_io_probe::tests::incomplete_duplicate_or_invalid_counters_are_unmeasured \
+            lib:data_node::runtime_storage::loop_span_boundary_tests::stage_rows_tile_one_clock_even_with_fractional_boundaries \
+            lib:alloc_probe::counted_presence_tests::installed_test_allocator_reports_real_requested_allocations
+          do
+            kind=${spec%%:*}
+            t=${spec#*:}
+            target=(--lib)
+            if [ "$kind" = bin ]; then target=(--bin maintenance_scheduler_probe); fi
+            log="/tmp/maintenance-cost-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --features alloc-probe "${target[@]}" "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 12 ]
+
+      - name: Retain maintenance cost execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-cost-checks
+          path: /tmp/maintenance-cost-checks/
+
       - name: Sparse journal and serving buffer checks
         timeout-minutes: 60
         env:

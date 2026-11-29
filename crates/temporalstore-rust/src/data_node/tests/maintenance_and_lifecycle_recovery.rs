@@ -12819,12 +12819,21 @@ fn the_runtime_counts_skipped_stages_round_time_and_overruns_across_rounds() {
         .get("prepare")
         .expect("the default options run prepare every round");
     assert_eq!(prepare.rounds_executed, 3);
+    // TOP-LEVEL ROWS ONLY. A row whose name carries a `.` -- `pressure_snapshot.plan`,
+    // `reclaim_page.store_gc` -- is a BREAKDOWN of the stage before the dot, not time spent
+    // beside it. Summing both counts those microseconds twice and can exceed the round, which
+    // says nothing about the loop and everything about adding the two kinds of row together.
     let staged_us: u64 = stats
         .storage_manager_stage_timing
-        .values()
-        .map(|timing| timing.total_us)
+        .iter()
+        .filter(|(stage, _)| !stage.contains('.'))
+        .map(|(_, timing)| timing.total_us)
         .sum();
-    assert!(staged_us <= stats.storage_manager_round_us_total);
+    assert!(
+        staged_us <= stats.storage_manager_round_us_total,
+        "the top-level stages sum to {staged_us} us against {} us of round time",
+        stats.storage_manager_round_us_total
+    );
 
     // A round that fits in its interval is not an overrun; one that outlasts it is.
     let interval = std::time::Duration::from_millis(30);
@@ -13125,4 +13134,170 @@ fn a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round
         own.expired_records_removed, 1,
         "the shard's own round after recovery did not remove its due key"
     );
+}
+
+#[test]
+fn pressure_phase_counts_are_published_only_with_completed_rounds() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
+        },
+    );
+    let options = StorageManagerOptions::default();
+    let phases = ["plan", "cache", "resident_bytes", "log_pressure", "queue_lock"];
+    runtime.storage_manager_pressure_snapshot(1, &options);
+    let before = runtime.stats();
+    assert_eq!(before.storage_manager_loops, 0);
+    assert!(!before.storage_manager_stage_timing.keys().any(|key| key.starts_with("pressure_snapshot.")));
+    for expected in 1..=2 {
+        runtime.run_storage_manager_once(1, options.clone());
+        let completed = runtime.stats();
+        assert_eq!(completed.storage_manager_loops, expected);
+        for phase in phases {
+            assert_eq!(completed.storage_manager_stage_timing[&format!("pressure_snapshot.{phase}")].rounds_executed, expected);
+        }
+        runtime.storage_manager_pressure_snapshot(1, &options);
+        let after_snapshot = runtime.stats();
+        assert_eq!(after_snapshot.storage_manager_loops, expected);
+        for phase in phases {
+            let name = format!("pressure_snapshot.{phase}");
+            assert_eq!(after_snapshot.storage_manager_stage_timing[&name], completed.storage_manager_stage_timing[&name]);
+        }
+    }
+}
+
+#[test]
+fn pressure_capture_releases_queue_before_completed_phase_accounting() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
+        },
+    );
+    let captured = runtime.clone();
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mark = entered.clone();
+    crate::data_node::runtime_storage::with_pressure_capture_hook_for_test(
+        move || {
+            assert!(captured.inner.queue.try_lock().is_ok(), "pressure capture retained the queue");
+            let stats = captured.inner.stats.try_lock().expect("pressure capture retained stats");
+            assert_eq!(stats.storage_manager_loops, 0);
+            assert!(!stats.storage_manager_stage_timing.keys().any(|key| key.starts_with("pressure_snapshot.")));
+            mark.store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+        || { runtime.run_storage_manager_once(1, StorageManagerOptions::default()); },
+    );
+    assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+    let stats = runtime.stats();
+    assert_eq!(stats.storage_manager_loops, 1);
+    assert_eq!(stats.storage_manager_stage_timing["pressure_snapshot.plan"].rounds_executed, 1);
+}
+
+/// What each maintenance stage ALLOCATES, per round, at three shard sizes.
+///
+/// Why this is a test and not a bin: the counting allocator is installed under
+/// `#[cfg(all(test, feature = "alloc-probe"))]`, so no binary can carry it. A probe binary
+/// reading these numbers reports zeros that mean "nothing was counting", which is
+/// indistinguishable from "allocated nothing" unless the flag beside them is read -- which is
+/// why `allocations_were_counted` is asserted below BEFORE any figure is.
+///
+/// Run it deliberately, as the feature's note in Cargo.toml describes:
+///
+///   cargo test -p temporalstore-rust --features alloc-probe --lib \
+///       what_each_maintenance_stage_allocates -- --ignored --nocapture
+///
+/// `run_storage_manager_once` and a runtime with NO worker threads are both load-bearing. The
+/// allocation counters are process-global, so a stage measured while another thread allocates is
+/// charged that thread's work; one thread and a synchronous round is what makes the attribution
+/// mean anything. The first round is discarded for the same reason it dominates the latency
+/// table: it builds state every later round reuses, so counting it would report a cold cost as
+/// the steady one.
+#[cfg(feature = "alloc-probe")]
+#[test]
+#[ignore = "measurement, not a gate: needs --features alloc-probe and is read with --nocapture"]
+fn what_each_maintenance_stage_allocates() {
+    const ROUNDS: u64 = 8;
+
+    for keys in [100usize, 1_000, 4_000] {
+        let engine = TemporalEngine::default();
+        for index in 0..keys {
+            let accepted = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("alloc-{index:06}"),
+                    value: vec![b'v'; 64],
+                },
+            });
+            assert!(accepted.status.ok, "seed write {index}: {:?}", accepted.status);
+        }
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions {
+                worker_threads: 0,
+                max_queue_depth: 4,
+                max_background_queue_depth: 2,
+            },
+        );
+
+        // Discard the cold round, then measure from a snapshot so the figures are the steady
+        // state and not the warm-up.
+        let cold = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        assert!(cold.status.ok, "cold round: {:?}", cold.status);
+        let before = runtime.stats().storage_manager_stage_timing;
+        for _ in 0..ROUNDS {
+            let round = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            assert!(round.status.ok, "measurement round: {:?}", round.status);
+        }
+        let after = runtime.stats().storage_manager_stage_timing;
+
+        assert!(
+            after.values().any(|timing| timing.allocations_were_counted),
+            "no stage reports allocations_were_counted, so every number below would be a zero \
+             meaning NOTHING COUNTED rather than nothing allocated. The counting allocator is \
+             installed only under `--features alloc-probe`; run this test with it."
+        );
+
+        println!("=== keys={keys} rounds={ROUNDS} ===");
+        // THE FLAG IS A COLUMN, not a footnote. Sub-phase rows (`pressure_snapshot.plan`,
+        // `reclaim_page.store_gc`, ...) are filed by `record_pressure_phases` and
+        // `record_gc_phase`, which carry TIMING ONLY -- they never sample the allocator. Their
+        // allocation columns are therefore structurally zero, not measured zero, and without
+        // this column a reader would take "pressure_snapshot.plan: 0 allocs" as a measurement
+        // of the stage that dominates the round.
+        println!("{:<34} {:>8} {:>12} {:>14} {:>12}  {}",
+                 "stage", "rounds", "allocs", "bytes", "allocs/round", "counted?");
+        let mut rows: Vec<_> = after
+            .iter()
+            .map(|(stage, timing)| {
+                let base = before.get(stage);
+                let rounds = timing.rounds_executed - base.map(|b| b.rounds_executed).unwrap_or(0);
+                let calls = timing.alloc_calls - base.map(|b| b.alloc_calls).unwrap_or(0);
+                let bytes = timing.alloc_bytes - base.map(|b| b.alloc_bytes).unwrap_or(0);
+                (stage.clone(), rounds, calls, bytes, timing.allocations_were_counted)
+            })
+            .filter(|(_, rounds, _, _, _)| *rounds > 0)
+            .collect();
+        rows.sort_by_key(|(_, _, calls, _, _)| std::cmp::Reverse(*calls));
+        for (stage, rounds, calls, bytes, counted) in &rows {
+            println!(
+                "{:<34} {:>8} {:>12} {:>14} {:>12.1}  {}",
+                stage, rounds, calls, bytes, *calls as f64 / *rounds as f64,
+                if *counted { "yes" } else { "NOT COUNTED (timing-only row)" }
+            );
+        }
+        let total_calls: u64 = rows.iter().filter(|r| r.4).map(|r| r.2).sum();
+        let total_bytes: u64 = rows.iter().filter(|r| r.4).map(|r| r.3).sum();
+        println!(
+            "{:<34} {:>8} {:>12} {:>14} {:>12.1}  {}",
+            "ALL COUNTED STAGES", ROUNDS, total_calls, total_bytes,
+            total_calls as f64 / ROUNDS as f64,
+            "sums the counted rows only"
+        );
+        println!();
+    }
 }

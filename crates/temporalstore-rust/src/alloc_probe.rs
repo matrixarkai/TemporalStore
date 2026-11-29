@@ -720,19 +720,33 @@ impl AllocCounts {
 /// able to tell "this span allocated nothing" from "nothing was counting", and reading the
 /// statics directly cannot -- both answer zero. This says which, so the caller can record it
 /// alongside its numbers and a reader is never shown a zero that means the opposite.
+/// A feature-enabled binary still has no library test allocator and returns `None`.
 ///
 /// `restore_phase_probe` in `engine/engine_lifecycle.rs` is the caller this exists for.
 pub fn counted_now() -> Option<(u64, u64)> {
-    #[cfg(feature = "alloc-probe")]
+    #[cfg(all(test, feature = "alloc-probe"))]
     {
         Some((
             ALLOC_CALLS.load(Ordering::Relaxed),
             ALLOC_BYTES.load(Ordering::Relaxed),
         ))
     }
-    #[cfg(not(feature = "alloc-probe"))]
+    #[cfg(not(all(test, feature = "alloc-probe")))]
     {
         None
+    }
+}
+
+#[cfg(all(test, feature = "alloc-probe"))]
+mod counted_presence_tests {
+    #[test]
+    fn installed_test_allocator_reports_real_requested_allocations() {
+        let before = super::counted_now().expect("the library test allocator is installed");
+        let mut bytes = vec![7u8; 8193];
+        std::hint::black_box(&mut bytes);
+        let after = super::counted_now().unwrap();
+        assert!(after.0 > before.0);
+        assert!(after.1 >= before.1 + 8193);
     }
 }
 
