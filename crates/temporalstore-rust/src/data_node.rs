@@ -157,7 +157,7 @@ pub struct DataNodeTaskStatus {
     pub finished_at_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DataNodeRuntimeStats {
     pub worker_threads: usize,
     pub max_queue_depth: usize,
@@ -274,6 +274,14 @@ pub struct StorageManagerStageTiming {
     pub rounds_executed: u64,
     pub total_us: u64,
     pub max_us: u64,
+    /// Summed over the rounds that ran this stage. Read these only when
+    /// `allocations_were_counted` is true -- see the note on the span's own fields.
+    #[serde(default)]
+    pub alloc_calls: u64,
+    #[serde(default)]
+    pub alloc_bytes: u64,
+    #[serde(default)]
+    pub allocations_were_counted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1230,6 +1238,13 @@ pub struct StorageManagerOptions {
     /// The cold half of the same bound. 0 means no limit.
     #[serde(default)]
     pub max_expire_cold_buckets_per_round: usize,
+    /// Soft time budget in microseconds for expiry in the whole-round maintenance API.
+    /// Each slice retains the hot/cold bounds above, with zero disabling that class.
+    /// Zero takes one slice; positive budgets repeat productive slices until elapsed.
+    /// A running slice is not interrupted, so one slice may exceed the time budget.
+    /// The tick scheduler and direct bounded sweep remain single-slice operations.
+    #[serde(default = "default_expire_round_budget_micros")]
+    pub expire_round_budget_micros: u64,
     /// How many index-log records one round may reclaim.
     ///
     /// `apply_periodic_index_gc` built the cycle's request internally, so this loop could not
@@ -1417,6 +1432,10 @@ impl StorageManagerOptions {
     }
 }
 
+fn default_expire_round_budget_micros() -> u64 {
+    crate::engine::reports::DEFAULT_EXPIRE_ROUND_BUDGET_MICROS
+}
+
 impl Default for StorageManagerOptions {
     fn default() -> Self {
         Self {
@@ -1503,6 +1522,7 @@ impl Default for StorageManagerOptions {
                 crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND,
             max_expire_cold_buckets_per_round:
                 crate::engine::reports::DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND,
+            expire_round_budget_micros: crate::engine::reports::DEFAULT_EXPIRE_ROUND_BUDGET_MICROS,
             index_gc_max_entries_per_round:
                 crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
             index_gc_max_dump_buckets_per_round: 0,
@@ -1879,6 +1899,18 @@ pub struct StorageManagerLoopStageSpan {
     pub duration_us: u64,
     #[serde(default)]
     pub walk: crate::engine::reports::StageWalkCharges,
+    /// Allocation calls and requested bytes charged to this stage.
+    ///
+    /// Zero here means one of two different things, and `allocations_were_counted` is what
+    /// tells them apart: the stage allocated nothing, or this build was not counting. Without
+    /// that flag an uninstrumented build reports a table of zeros that reads exactly like a
+    /// stage which allocates nothing -- the failure mode `counted_now` exists to prevent.
+    #[serde(default)]
+    pub alloc_calls: u64,
+    #[serde(default)]
+    pub alloc_bytes: u64,
+    #[serde(default)]
+    pub allocations_were_counted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

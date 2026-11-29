@@ -704,9 +704,13 @@ impl TemporalEngine {
 
     fn refresh_relocated_layouts(&self, shard_id: ShardId, shard: &mut ShardState) {
         let index = &mut shard.bucket_index;
-        let keys = crate::engine::state::BlockKeysByPosition::from_parts(
+        let keys = crate::engine::state::BlockKeysByPosition::from_homes(
             &index.objects,
             &index.object_block_lookup,
+            &index.hashes,
+            &index.sets,
+            &index.zsets,
+            &index.lists,
         );
         for bucket in index.bucket_map.values_mut() {
             update_bucket_layout(shard_id, bucket, &keys);
@@ -885,15 +889,33 @@ impl TemporalEngine {
             // one index -- so the split has to be written where the places are named, rather than inside a
             // method that would borrow the whole index. Built ONCE above a whole-shard pass, which is the
             // order that pass already pays; built per bucket it would be that order per bucket.
-            let index = &mut shard.bucket_index;
-            let keys =
-                crate::engine::state::BlockKeysByPosition::from_parts(&index.objects, &index.object_block_lookup);
-            for bucket in index.bucket_map.values_mut() {
-                update_bucket_layout(shard_id, bucket, &keys);
-            }
             // AFTER the block index has settled, because this asks of every carried element whether
             // the fold left a block at its address -- a question only the finished index can answer.
             fold_carried_container_elements(shard, &carried_container_elements);
+            // THE ROW HOME, WHICH THE FOLD ITSELF COULD NOT REACH.
+            //
+            // `fold_delta_block_items` un-files refs through `CoreIndex` alone, and the carried
+            // container elements just applied may have CREATED rows for objects whose refs the
+            // fold filed into the lookup. A `RecordedMap` is a sibling of `bucket_index`, so
+            // neither step can touch a row.
+            //
+            // ONE SWEEP AFTER THE WHOLE FOLD, NOT ONE PER RECORD. A fold replays a suffix of the
+            // log, so only the final state is meaningful -- the same argument
+            // `fold_carried_container_elements` makes for collecting blobs and applying them once
+            // -- and a per-record sweep would cost O(rows) per record.
+            //
+            // Adopt before prune, which is the order the index's own install uses: the prune is
+            // the step that knows which blocks survived.
+            let _ = crate::engine::recorded_map::adopt_every_lookup_ref_into_its_row(shard);
+            let _ = crate::engine::recorded_map::prune_row_refs_to_the_blocks_the_index_holds(shard);
+            let index = &mut shard.bucket_index;
+            let keys = crate::engine::state::BlockKeysByPosition::from_homes(
+                &index.objects, &index.object_block_lookup,
+                &index.hashes, &index.sets, &index.zsets, &index.lists,
+            );
+            for bucket in index.bucket_map.values_mut() {
+                update_bucket_layout(shard_id, bucket, &keys);
+            }
             shard.applied_wal_sequence = Some(max_anchor);
         }
         Ok(catalog)
@@ -1342,21 +1364,11 @@ impl TemporalEngine {
                 None => Ok(CatalogPrefixStep::Stale),
             }
         });
-        // A BLOCKED PREFIX FALLS BACK TO THE SWEEP THAT KNOWS RELOCATIONS. The bounded prefix step
-        // refuses a prefix that holds a durable relocation record ("a relocation needs its separate
-        // exact captured-piece proof", catalog_prefix_gc.rs), and compaction now writes such records
-        // on every pass. Treating that refusal as "skip this round" meant no sweep ran at all: the
-        // relocation records were never unlinked and the whole index log stopped being reclaimed.
-        // The relocation-aware sweep below is the one that carries that proof, and it only unlinks
-        // pieces the dumped base reflects or the relocation capture covers.
-        let legacy_sweep = matches!(
-            &bounded,
-            None | Some(Ok(CatalogPrefixStep::Ineligible | CatalogPrefixStep::Blocked))
-        );
+        let legacy_sweep = matches!(&bounded, None | Some(Ok(CatalogPrefixStep::Ineligible)));
         let index_gc = match bounded {
             Some(Ok(CatalogPrefixStep::Removed(report))) => Some(report),
             Some(Ok(CatalogPrefixStep::Pending | CatalogPrefixStep::Stale
-                | CatalogPrefixStep::Pinned)) => {
+                | CatalogPrefixStep::Blocked | CatalogPrefixStep::Pinned)) => {
                 let bytes = self.index_log_store.log_len_bytes(shard_id);
                 Some(crate::index_log::IndexLogGcReport {
                     shard_id, bytes_before: bytes, bytes_after: bytes, rewrite_skipped: true,
@@ -1364,7 +1376,7 @@ impl TemporalEngine {
                 })
             }
             Some(Err(_)) => None,
-            None | Some(Ok(CatalogPrefixStep::Ineligible | CatalogPrefixStep::Blocked)) => {
+            None | Some(Ok(CatalogPrefixStep::Ineligible)) => {
                 // Keep the existing certificate for relocation and active-piece work.
                 self.index_log_store.gc_reflected_after_relocations(
                     shard_id, wal_anchor, meta_sequence, min_reclaimable_bytes, &relocations,

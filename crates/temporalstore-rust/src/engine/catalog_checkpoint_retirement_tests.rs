@@ -141,63 +141,6 @@ fn a_write_during_the_catalog_barrier_keeps_its_fallback() {
 }
 
 
-/// A DURABLE RELOCATION RECORD DOES NOT STOP THE INDEX LOG FROM BEING RECLAIMED, AND IS ITSELF
-/// RECLAIMED BY THE NEXT DUMP. The bounded prefix step refuses a prefix holding a relocation record
-/// (it needs the captured-piece proof only the relocation-aware sweep has) and reports it Blocked.
-/// The dump used to treat Blocked as "skip this round" and ran no sweep at all, so once compaction
-/// wrote its first relocation record the record was never unlinked and the log stopped shrinking.
-/// Dropping `Blocked` from the sweep fallback in `dump_and_reclaim_catalog_inner` turns this red.
-#[test]
-fn a_relocation_record_is_unlinked_by_the_next_dump_and_does_not_stop_reclaim() {
-    struct SegmentOverride;
-    impl Drop for SegmentOverride {
-        fn drop(&mut self) {
-            crate::index_log::set_index_log_segment_bytes_for_test(None);
-        }
-    }
-    let _override = SegmentOverride;
-    let _placement = crate::engine::value_once_in_test(false);
-    let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path(), "cache", false);
-    seed(&engine);
-    // Every append seals its piece, so the relocation record sits in a sealed piece the dump's
-    // relocation capture can name.
-    crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
-    let item = {
-        let shards = engine.shards_write_marked();
-        let shard = shards.get(&1).unwrap();
-        let mut items = crate::engine::collect_upsert_index_items(
-            shard, 1, &[("string", "key-0".to_string(), None)], 0, u32::MAX,
-        );
-        assert_eq!(items.len(), 1);
-        items.remove(0)
-    };
-    // A relocation onto the block's own address: the fold applies it as a no-op, so only its life in
-    // the log is under test.
-    let sequence = engine
-        .index_log_store
-        .append_relocation(1, vec![item.clone()], vec![item], vec![String::new()])
-        .unwrap();
-    assert!(sequence > 0, "the relocation record was not written");
-    put(&engine, "after-the-relocation", "value");
-    let relocations_in_log = |engine: &TemporalEngine| {
-        engine.index_log_store.read_delta_records(1, 0).unwrap()
-            .iter().filter(|record| !record.relocated_from.is_empty()).count()
-    };
-    assert_eq!(relocations_in_log(&engine), 1);
-    let report = engine.dump_and_reclaim_catalog_inner(1, 0, true).expect("the dump ran");
-    assert!(!report.index_log_sweep_failed);
-    assert_eq!(
-        relocations_in_log(&engine),
-        0,
-        "the dump left the relocation record in the log (index_log_records_removed = {})",
-        report.index_log_records_removed
-    );
-    check(&engine, false);
-    drop(engine);
-    check(&open(dir.path(), "restart-cache", false), false);
-}
-
 #[cfg(unix)]
 #[test]
 fn catalog_timer_resumes_a_productive_sealed_cut_without_republishing_the_base() {

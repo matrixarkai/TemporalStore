@@ -147,6 +147,213 @@ jobs:
           name: checkpoint-growth-checks
           path: /tmp/checkpoint-growth-checks/
 
+      - name: Mem0 model-free launcher checks
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          bash scripts/tests/mem0_scale_heuristic_test.sh | tee /tmp/mem0-heuristic-launcher.log
+          [ "$(grep -Ec '^ok: ' /tmp/mem0-heuristic-launcher.log || true)" = 6 ]
+          [ "$(grep -Fxc 'heuristic launcher: 6 checks passed' /tmp/mem0-heuristic-launcher.log || true)" = 1 ]
+
+      - name: Retain model-free launcher checks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mem0-heuristic-launcher
+          path: /tmp/mem0-heuristic-launcher.log
+
+      - name: Recorded container ordinal checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/recorded-ordinal-checks
+          passed_tests=0
+          for t in \
+            engine::recorded_map::recorded_ordinal_tests::cache_does_not_change_clone_equality_or_wire_bytes \
+            engine::recorded_map::recorded_ordinal_tests::replacing_the_highest_member_does_not_repeat_the_resident_scan \
+            engine::recorded_map::recorded_ordinal_tests::mutations_replay_and_compaction_cannot_keep_stale_maxima \
+            engine::recorded_map::recorded_ordinal_tests::durable_fold_and_reconcile_invalidate_prior_summaries
+          do
+            log="/tmp/recorded-ordinal-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 4 ]
+
+      - name: Retain recorded ordinal execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recorded-ordinal-checks
+          path: /tmp/recorded-ordinal-checks/
+
+      - name: Existing sorted-set count controls
+        timeout-minutes: 30
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/mixed-zset-count-checks
+          passed_tests=0
+          for t in \
+            engine::tests::zset_count_adjust::zset_count_adjust_removes_zero_and_keeps_absent_decrements_at_zero \
+            engine::tests::zset_count_adjust::zset_scan_pages_in_member_order_without_sorting_by_count \
+            engine::tests::zset_count_adjust::zset_scan_rejects_unbounded_pages \
+            engine::tests::zset_count_adjust::zset_count_adjust_mixed_batch_logs_only_changed_blocks \
+            engine::tests::zset_count_adjust::zset_count_adjust_recovers_mixed_updates_and_zero_removals_without_unload
+          do
+            log="/tmp/mixed-zset-count-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 5 ]
+
+      - name: Retain sorted-set count execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mixed-zset-count-checks
+          path: /tmp/mixed-zset-count-checks/
+
+      - name: Maintenance cost accounting controls
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_COST_SCHEDULER_IO
+          mkdir -p /tmp/maintenance-cost-checks
+          passed_tests=0
+          for spec in \
+            bin:tests::round_samples_exclude_early_cumulative_subphases \
+            bin:tests::coalesced_rounds_are_not_invented_as_single_samples \
+            bin:tests::skipped_stages_do_not_supply_zero_latency_samples \
+            bin:tests::multiple_stage_executions_cannot_be_one_round_sample \
+            bin:tests::distributions_publish_sample_count_and_nearest_rank \
+            bin:tests::a_probe_binary_does_not_report_an_uninstalled_library_allocator \
+            lib:data_node::tests::part3::pressure_phase_counts_are_published_only_with_completed_rounds \
+            lib:data_node::tests::part3::pressure_capture_releases_queue_before_completed_phase_accounting \
+            lib:data_node::stage_io_probe::tests::parses_all_counters_without_subtracting_cancelled_writes \
+            lib:data_node::stage_io_probe::tests::incomplete_duplicate_or_invalid_counters_are_unmeasured \
+            lib:data_node::runtime_storage::loop_span_boundary_tests::stage_rows_tile_one_clock_even_with_fractional_boundaries \
+            lib:alloc_probe::counted_presence_tests::installed_test_allocator_reports_real_requested_allocations
+          do
+            kind=${spec%%:*}
+            t=${spec#*:}
+            target=(--lib)
+            if [ "$kind" = bin ]; then target=(--bin maintenance_scheduler_probe); fi
+            log="/tmp/maintenance-cost-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --features alloc-probe "${target[@]}" "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 12 ]
+
+      - name: Retain maintenance cost execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-cost-checks
+          path: /tmp/maintenance-cost-checks/
+
+      - name: Expiry round budget controls
+        timeout-minutes: 30
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/expiry-round-budget-checks
+          passed_tests=0
+          for t in \
+            data_node::tests::loop_report::a_round_drains_what_is_due_within_its_time_budget_and_no_further \
+            data_node::tests::loop_report::the_overdue_count_is_what_a_bounded_round_leaves_due \
+            data_node::tests::part3::the_periodic_expire_stage_takes_a_bounded_window_each_round \
+            data_node::runtime_storage::maintenance_expiry_budget_routes::full_maintenance_round_preserves_due_records_at_zero_expiry_budgets \
+            data_node::runtime_storage::maintenance_expiry_budget_routes::cheap_maintenance_tick_preserves_due_records_at_zero_expiry_budgets
+          do
+            log="/tmp/expiry-round-budget-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 5 ]
+
+      - name: Retain expiry round budget controls evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: expiry-round-budget-checks
+          path: /tmp/expiry-round-budget-checks/
+
+      - name: Off-guard compaction publication controls
+        timeout-minutes: 30
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/off-guard-compaction-checks
+          passed_tests=0
+          for t in \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::productive_finish_publishes_physical_capture_off_guard \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::newer_checkpoint_wins_while_finish_is_parked \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::failed_detached_barrier_keeps_sources_and_previous_base \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::wal_registration_finish_keeps_guarded_fallback \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::history_anchor_stays_inside_the_same_publication_gate \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::detached_finish_preserves_the_changed_deadline_and_refreshes_its_rollup \
+            engine::recovery_sweep_compact::compaction_slices::relocation_barrier_tests::delta_flush_validates_destination_owner_before_publishing
+          do
+            log="/tmp/off-guard-compaction-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 7 ]
+
+      - name: Retain off-guard compaction publication controls evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: off-guard-compaction-checks
+          path: /tmp/off-guard-compaction-checks/
+
       - name: Sparse journal and serving buffer checks
         timeout-minutes: 60
         env:
@@ -1139,7 +1346,7 @@ jobs:
           set -o pipefail
           cargo test -p temporalstore-rust --bin mem0_scale_harness crud::tests \
             -- --test-threads=1 2>&1 | tee /tmp/memory-crud-gate.log
-          grep -q 'test result: ok\. 5 passed; 0 failed;' /tmp/memory-crud-gate.log
+          grep -q 'test result: ok\. 6 passed; 0 failed;' /tmp/memory-crud-gate.log
 
       - name: Batch deletion acknowledgment checks
         timeout-minutes: 30
@@ -1163,7 +1370,7 @@ jobs:
           set -o pipefail
           cargo test -p temporalstore-rust --lib --features alloc-probe affected_bucket_survivors \
             -- --test-threads=1 --nocapture 2>&1 | tee /tmp/affected-bucket-gate.log
-          grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/affected-bucket-gate.log
+          grep -q 'test result: ok\. 5 passed; 0 failed;' /tmp/affected-bucket-gate.log
 
       - name: Retention and block ownership checks
         timeout-minutes: 30
@@ -3476,6 +3683,48 @@ jobs:
         with:
           name: blob-inventory-checks
           path: /tmp/blob-inventory-checks/
+
+      - name: Container row ownership and live-count checks
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/container-row-checks
+          passed_tests=0
+          for t in \
+            engine::recorded_map::live_row_count_tests::live_count_tracks_ref_only_insert_remove_clone_and_reconstruction \
+            engine::recorded_map::live_row_count_tests::live_count_queries_do_not_visit_ref_only_rows \
+            engine::recorded_map::live_row_count_tests::packed_hash_first_install_adopts_refs_and_counts_one_live_row \
+            engine::recorded_map::live_row_count_tests::replacing_packed_elements_preserves_ref_only_row_and_shared_key \
+            engine::tests::recorded_map_invariant::the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record \
+            engine::tests::recorded_map_invariant::every_kind_records_exactly_once_through_the_one_operation \
+            engine::tests::recorded_map_invariant::every_kind_round_trip_uses_the_codec_its_field_always_used \
+            engine::tests::recorded_map_invariant::the_four_kind_encodings_are_byte_for_byte_what_they_were \
+            engine::tests::where_an_objects_refs_could_live::where_each_kinds_refs_end_up \
+            engine::tests::container_tombstone_entry::a_keys_last_element_still_files_its_object_id \
+            engine::tests::container_tombstone_entry::a_re_add_clears_the_tombstone_entry_so_churn_on_one_element_does_not_accumulate \
+            engine::tests::container_tombstone_entry::row_owned_container_refs_survive_checkpoint_and_cold_reopen
+          do
+            log="/tmp/container-row-checks/test-$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 12 ]
+
+      - name: Retain container row execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-row-checks
+          path: /tmp/container-row-checks/
 
       - name: cargo test (matrixark_rust_proxy bin, single-threaded, release)
         timeout-minutes: 20
