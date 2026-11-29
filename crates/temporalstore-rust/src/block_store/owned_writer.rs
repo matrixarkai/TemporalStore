@@ -1584,18 +1584,21 @@ mod tests {
             let store_ref = &store;
             let worker = scope.spawn(move || tx.send(store_ref.append_block_of_object_for_shard(
                 7, b"retry after cursor directory sync", None, None, 1)).unwrap());
-            let result = rx.recv_timeout(Duration::from_secs(5));
+            // The failed roll already retired the outgoing slab; the catalog shows it while held.
             let retired = !held.slabs.protected(first.block_slab_id());
             let state = held.slabs.get(&first.block_slab_id()).unwrap().state;
-            let delta = store.inner.lock_attempts.load(Ordering::Relaxed) - attempts;
+            // Before acknowledging the uncertain cursor, the retry reads the catalog once to check
+            // that it still owns the active incarnation, so it finishes after the catalog is free.
             drop(held);
+            let result = rx.recv_timeout(Duration::from_secs(5));
             worker.join().unwrap();
+            let delta = store.inner.lock_attempts.load(Ordering::Relaxed) - attempts;
             (result, retired, state, delta)
         });
         let second = outcome.0.unwrap().unwrap();
         assert!(outcome.1);
         assert_eq!(outcome.2, BlockStoreSlabState::Sealed);
-        assert_eq!(outcome.3, 0);
+        assert_eq!(outcome.3, 1, "one ownership check, no catalog hold for the retirement itself");
         assert_ne!(first.block_slab_id(), second.block_slab_id());
         store.sync_durable().unwrap();
         drop(store);
