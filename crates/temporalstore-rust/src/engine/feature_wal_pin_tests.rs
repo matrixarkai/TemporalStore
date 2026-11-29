@@ -47,13 +47,12 @@ fn feature_window_pins_the_old_wal_locator_across_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     append(&engine, 1);
-    let window = engine.shards.read().unwrap()[&1]
-        .features()
-        .get("series")
-        .unwrap()
-        .range(..)
-        .map(|(instant, address)| (instant, address.clone()))
-        .collect::<Vec<_>>();
+    let window = engine.shards.with_state(1, |state| {
+        state.expect("shard 1").features().get("series").unwrap()
+            .range(..)
+            .map(|(instant, address)| (instant, address.clone()))
+            .collect::<Vec<_>>()
+    });
     assert_eq!(window.len(), 1);
     let old = window[0].1.clone();
     assert!(crate::wal_record::is_wal_resident(old.block_slab_id()));
@@ -64,6 +63,7 @@ fn feature_window_pins_the_old_wal_locator_across_overwrite() {
         window,
         routing_bucket: 0,
         filters: None,
+        rows: false,
     };
     let guard = plan
         .pin_log_locations(&engine.block_store, 1)
@@ -101,7 +101,7 @@ fn feature_query_keeps_its_captured_window_during_checkpoint_retirement() {
     AFTER_FAST_READ_PLAN.with(|slot| {
         assert!(slot.borrow().is_none());
         *slot.borrow_mut() = Some(Box::new(move || {
-            assert!(writer.shards.try_write().is_ok());
+            assert!(writer.shards.handle(1).unwrap().try_write_loaded_for_test().unwrap());
             std::thread::spawn(move || {
                 append(&writer, 9);
                 writer.create_bucket_dump_manifest(1, []).unwrap();
@@ -151,6 +151,7 @@ fn feature_windows_pin_only_wal_backed_addresses() {
             window,
             routing_bucket: 0,
             filters: None,
+            rows: false,
         };
         assert!(plan.pin_log_locations(&engine.block_store, 1).is_none());
     }
@@ -165,6 +166,7 @@ fn feature_windows_pin_only_wal_backed_addresses() {
         ],
         routing_bucket: 0,
         filters: None,
+        rows: false,
     };
     assert!(plan.pin_log_locations(&engine.block_store, 1).is_some());
 }

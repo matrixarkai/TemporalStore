@@ -15,8 +15,9 @@ use std::fs;
 /// never learned about is what a process that died between the renames and the manifest persist
 /// leaves behind. `quarantine_fixture_the_collector_shape` is the other one, and a round can
 /// decline to walk only the second.
-fn quarantine_fixture(root: &std::path::Path, slabs: u64) {
-    quarantine_files_from(root, 0, slabs);
+fn quarantine_fixture(store: &BlockStore, slabs: u64) {
+    quarantine_files_from(&store.read_view.root, 0, slabs);
+    super::super::durable_namespace::adopt_legacy_fixture(store);
 }
 
 /// `slabs` quarantined files starting at `first_id`.
@@ -120,7 +121,7 @@ fn what_a_purge_round_examines_at_two_quarantine_sizes() {
         // HALF ONE: the shipped age, on a quarantine that has just been filled.
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        quarantine_fixture(dir.path(), slabs);
+        quarantine_fixture(&store, slabs);
         assert_eq!(
             store.delayed_destroy_slab_ids().unwrap().len() as u64,
             slabs,
@@ -157,7 +158,7 @@ fn what_a_purge_round_examines_at_two_quarantine_sizes() {
         // Ordered second so a mutant that kills the first half does not prevent this one running.
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        quarantine_fixture(dir.path(), slabs);
+        quarantine_fixture(&store, slabs);
         assert_eq!(
             store.delayed_destroy_slab_ids().unwrap().len() as u64,
             slabs,
@@ -248,7 +249,7 @@ fn a_purge_round_inside_the_quarantine_window_is_not_bounded_by_its_budget() {
     // HALF ONE: in the window. Nothing is actionable, so the cap cannot engage.
     let dir = tempfile::tempdir().unwrap();
     let store = BlockStore::new(dir.path());
-    quarantine_fixture(dir.path(), slabs);
+    quarantine_fixture(&store, slabs);
     assert_eq!(
         store.delayed_destroy_slab_ids().unwrap().len() as u64,
         slabs,
@@ -279,7 +280,7 @@ fn a_purge_round_inside_the_quarantine_window_is_not_bounded_by_its_budget() {
     // HALF TWO: actionable. Same directory size, same budget, and now the cap does bound it.
     let dir = tempfile::tempdir().unwrap();
     let store = BlockStore::new(dir.path());
-    quarantine_fixture(dir.path(), slabs);
+    quarantine_fixture(&store, slabs);
     assert_eq!(
         store.delayed_destroy_slab_ids().unwrap().len() as u64,
         slabs,
@@ -376,7 +377,7 @@ fn probe_one_in_window_purge_round() {
     let slabs = probe_slabs();
     let dir = tempfile::tempdir().unwrap();
     let store = BlockStore::new(dir.path());
-    quarantine_fixture(dir.path(), slabs);
+    quarantine_fixture(&store, slabs);
     println!("PROBE-MARK fixture-done {slabs}");
     let started = std::time::Instant::now();
     let report = store
@@ -406,7 +407,7 @@ fn probe_one_actionable_purge_round() {
     let slabs = probe_slabs();
     let dir = tempfile::tempdir().unwrap();
     let store = BlockStore::new(dir.path());
-    quarantine_fixture(dir.path(), slabs);
+    quarantine_fixture(&store, slabs);
     println!("PROBE-MARK fixture-done {slabs}");
     let started = std::time::Instant::now();
     let report = store
@@ -464,7 +465,7 @@ fn the_store_lock_is_held_across_the_whole_in_window_walk() {
     // AND NOW THE SAME PROBE AGAINST A ROUND THAT IS WALKING EIGHTY THOUSAND ENTRIES.
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(BlockStore::new(dir.path()));
-    quarantine_fixture(dir.path(), slabs);
+    quarantine_fixture(&store, slabs);
     assert_eq!(
         store.delayed_destroy_slab_ids().unwrap().len() as u64,
         slabs,
@@ -795,7 +796,7 @@ fn a_quarantined_file_with_no_descriptor_keeps_every_round_walking() {
     // The store is opened FIRST and the files are written behind its back, so nothing reconciles
     // them and they stay undescribed.
     let store = BlockStore::new(dir.path());
-    quarantine_fixture(dir.path(), slabs);
+    quarantine_files_from(dir.path(), 0, slabs);
     assert_eq!(
         store.delayed_destroy_slab_ids().unwrap().len() as u64,
         slabs,
@@ -857,7 +858,7 @@ fn a_round_that_stops_on_its_budget_examines_the_budget_and_not_the_directory() 
 
     let dir = tempfile::tempdir().unwrap();
     let store = BlockStore::new(dir.path());
-    quarantine_fixture(dir.path(), slabs);
+    quarantine_fixture(&store, slabs);
     assert_eq!(
         store.delayed_destroy_slab_ids().unwrap().len() as u64,
         slabs,
@@ -1119,7 +1120,7 @@ fn what_the_decline_removes_from_an_in_window_round_at_two_quarantine_sizes() {
         // last so a mutant that kills either reading above does not prevent it running.
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        quarantine_fixture(dir.path(), slabs);
+        quarantine_fixture(&store, slabs);
         assert_eq!(
             store.delayed_destroy_slab_ids().unwrap().len() as u64,
             slabs,
@@ -1639,7 +1640,7 @@ fn what_a_round_may_publish_about_the_earliest_arrival() {
     // mutant that kills either arm above does not prevent it running.
     let dir = tempfile::tempdir().unwrap();
     let store = BlockStore::new(dir.path());
-    quarantine_fixture(dir.path(), fresh);
+    quarantine_fixture(&store, fresh);
     assert_eq!(
         store.delayed_destroy_slab_ids().unwrap().len() as u64,
         fresh,

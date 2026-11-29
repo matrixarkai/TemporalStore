@@ -13,6 +13,13 @@ use crate::types::{CommandResponse, ControlStateSelectionType, FeaturePoint, Sha
 use super::control_rollup::RollupEntry;
 use super::hll::Hll;
 use super::hash_field_map::HashFieldMap;
+use super::object_rows::ObjectRows;
+
+/// Canonical non-String rows grow without rebuilding a hash table under the owner guard.
+pub(super) type ObjectTable = BTreeMap<ModelKey, super::object_record::ObjectSlot>;
+
+#[path = "checkpoint_capture.rs"]
+pub(in crate::engine) mod checkpoint_capture;
 
 /// WHICH FLAVOUR OF DIRTINESS A MARK IS, as a field rather than as a key prefix.
 ///
@@ -87,11 +94,25 @@ pub(super) struct ContextDirtyEntry {
 
 /// Where a WAL-resident block's bytes are: the log id of the record carrying it, and that
 /// record's sequence (which is what log reclaim reasons about).
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq)]
 pub(super) struct WalResidentBlock {
     pub(super) log_id: u64,
     pub(super) sequence: u64,
 }
+
+impl Serialize for WalResidentBlock {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        // The existing derived reader accepts both named fields and this ordered pair.
+        (self.log_id, self.sequence).serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+#[path = "wal_resident_wire_tests.rs"]
+mod wal_resident_wire_tests;
 
 /// Two log coordinates. One per block whose only durable copy is a log record.
 const _: () = assert!(std::mem::size_of::<WalResidentBlock>() == 16);
@@ -198,6 +219,11 @@ pub(super) static CONTEXT_EVENT_ADOPT_MOVED: std::sync::atomic::AtomicU64 =
 const _: () = assert!(std::mem::size_of::<ModelKey>() == 16);
 const _: () = assert!(std::mem::size_of::<ModelKey>() + 8 == std::mem::size_of::<String>());
 
+pub(super) struct ReconstructedStringRow {
+    pub(super) filed_bucket: Option<u32>,
+    pub(super) address: ElementEntry,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct ShardState {
     /// On-disk shape of this index. 0 means "written before the stamp existed".
@@ -302,12 +328,14 @@ pub(super) struct ShardState {
     /// `expires_at_ms` above: the ordering here is the whole point of this map and is untouched,
     /// but the characters it orders are the ones that map already holds.
     pub(super) expiry_by_deadline: BTreeMap<(u64, Arc<str>), ()>,
+    /// Last inspected deadlines for the bounded hot and cold maintenance scans.
+    #[serde(skip)]
+    pub(super) expiry_scan_positions: [Option<(u64, Arc<str>)>; 2],
     // ONE FIELD FOR BOTH ADDRESS MAPS NOW, keyed by `AddressMap`, behind `strings()` /
     // `_mut()` and `context_nodes()` / `_mut()`. `default`, because an index written before
     // this merge carries `strings` and no `address_maps` and must still DECODE -- the stamp
-    // is what refuses it, and a decode error would hide that, which is the defect
-    // `an_ungated_store_is_refused_before_it_is_served` caught when `counter_series` shipped
-    // without one.
+    // is what refuses it, and a decode error would hide that, as it did when `counter_series`
+    // shipped without one.
     // ONE FIELD FOR EVERY DOMAIN-KEYED SIDE TABLE, keyed by `SideTable`, behind the same four
     // doors as before. THE VARIANT WRAPS THE TABLE, NOT THE ENTRY, so no key pays a byte: the tag
     // is paid once per domain, four times in total, and every inner map keeps its exact type.
@@ -439,6 +467,11 @@ pub(super) struct ShardState {
     // execute.
     #[serde(skip)]
     pub(super) set_listing_from_map: bool,
+    // Transient per-execute hint: the age cut for feature series, from
+    // Config::feature_max_age_ms(). Serde-skipped and set on EVERY execute, which is what makes it
+    // replay-correct, as for the retained-points cap above. 0 means no age cut.
+    #[serde(skip)]
+    pub(super) feature_max_age_ms: u64,
     // THE LEGACY COMPATIBILITY FIELD IS GONE, and the condition its own doc set is what
     // retired it: no door can deliver a top-level `context_events` key any more. Pre-stamp
     // images are refused on every one of `decode_index_bytes`'s callers, and images at stamp
@@ -591,8 +624,14 @@ pub(super) struct ShardState {
     /// replay); a missing index file replays the whole retained WAL onto empty state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) applied_wal_sequence: Option<u64>,
-    /// An applied record skipped an unapplied log prefix. Only replay can establish
-    /// a complete state boundary again; do not publish this in-memory image.
+    /// The file-backed source and remote sequence already installed in this local image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) file_restore_frontier: Option<(String, u64)>,
+    /// Relocation prefix folded into this image; not a WAL or load replay cursor.
+    #[serde(default)]
+    pub(super) captured_relocation_sequence: u64,
+    /// Replay must restore a publishable checkpoint boundary. An unapplied WAL
+    /// prefix or a required expiry delta that failed admission can invalidate it.
     #[serde(skip)]
     pub(super) wal_apply_discontinuous: bool,
     /// Per-bucket LRU recency: wall-clock ms of the last read/write that touched the
@@ -604,6 +643,8 @@ pub(super) struct ShardState {
     pub(super) bucket_recency: HashMap<u32, u64>,
     #[serde(skip)]
     pub(super) dirty_objects: DirtyObjectIndex,
+    #[serde(skip)]
+    pub(super) blockless_owners: BTreeMap<u32, BTreeSet<ModelKey>>,
     /// Deleted keys still owed before this shard's next whole-index served checkpoint, counted
     /// DOWN: zero means the next logged-deletion round is DUE.
     ///
@@ -747,14 +788,75 @@ pub(super) struct ShardState {
     shard_id: u64,
     #[serde(skip)]
     shard_id_known: bool,
+    /// Qualified source filing for this complete image, not its consumer's target range.
+    /// Named image field: v32/v33 images lack this authority and cannot authorize cleanup.
+    #[serde(default)]
+    pub(super) source_owner_range: Option<(u32, u32)>,
 }
 
 impl ShardState {
+    /// Copy the state needed to publish a bucket dump under the shard guard.
+    /// The expiry scheduler's deadline tree is rebuilt from the persisted TTL ledger.
+    /// Bucket reconstruction, dump reports and encoding use that ledger.
+    pub(super) fn clone_for_bucket_dump(&self) -> Self {
+        Self {
+            index_format_version: self.index_format_version,
+            wal_resident_blocks: self.wal_resident_blocks.clone(),
+            buckets_pending_flag_refresh: self.buckets_pending_flag_refresh.clone(),
+            live_user_bytes: self.live_user_bytes,
+            live_objects_with_logical_size: self.live_objects_with_logical_size,
+            durable_items: self.durable_items,
+            expiry_by_deadline: BTreeMap::new(),
+            expiry_scan_positions: [None, None],
+            side_tables: self.side_tables.clone(),
+            seen: self.seen.clone(),
+            buckets: self.buckets.clone(),
+            object_block_layouts: self.object_block_layouts.clone(),
+            control_state_changes: self.control_state_changes.clone(),
+            control_state_selection: self.control_state_selection.clone(),
+            rollups: self.rollups.clone(),
+            control_coalesce_persist: self.control_coalesce_persist,
+            control_state_max_size: self.control_state_max_size,
+            control_distinct_sketch: self.control_distinct_sketch,
+            set_listing_from_map: self.set_listing_from_map,
+            feature_max_age_ms: self.feature_max_age_ms,
+            context_event_timeline: self.context_event_timeline.clone(),
+            context_dirty_index: self.context_dirty_index.clone(),
+            bucket_index: self.bucket_index.clone(),
+            applied_wal_sequence: self.applied_wal_sequence,
+            file_restore_frontier: self.file_restore_frontier.clone(),
+            captured_relocation_sequence: self.captured_relocation_sequence,
+            wal_apply_discontinuous: self.wal_apply_discontinuous,
+            bucket_recency: self.bucket_recency.clone(),
+            dirty_objects: self.dirty_objects.clone(),
+            blockless_owners: self.blockless_owners.clone(),
+            index_flush_countdown: self.index_flush_countdown,
+            publish_index_flush_countdown: self.publish_index_flush_countdown,
+            promote_scan_done: self.promote_scan_done,
+            evict_sampler: self.evict_sampler.clone(),
+            routing_range_start: self.routing_range_start,
+            routing_range_end: self.routing_range_end,
+            routing_range_known: self.routing_range_known,
+            shard_id: self.shard_id,
+            shard_id_known: self.shard_id_known,
+            source_owner_range: self.source_owner_range,
+        }
+    }
+
     /// Record the range this shard is loaded on. Called once, by `install_shard_state`.
     pub(super) fn set_routing_range(&mut self, start_routing_bucket: u32, end_routing_bucket: u32) {
+        if self.source_owner_range.is_some_and(|source| source != (start_routing_bucket, end_routing_bucket)) {
+            self.source_owner_range = None;
+        }
+        if let Some(strings) = self.bucket_index.objects.get_mut(
+            &super::storage_bucket_internals::StoredModelKind::String,
+        ) {
+            strings.enable_string_owners((start_routing_bucket, end_routing_bucket));
+        }
         self.routing_range_start = start_routing_bucket;
         self.routing_range_end = end_routing_bucket;
         self.routing_range_known = true;
+        super::storage_bucket_internals::rebuild_live_blockless_owners(self);
     }
 
     /// The range to file an unrouted block under.
@@ -888,7 +990,7 @@ pub(super) struct CoreIndex {
     /// carries the reasoning and the condition for deleting it.
     pub(super) objects: BTreeMap<
         super::storage_bucket_internals::StoredModelKind,
-        HashMap<ModelKey, super::object_record::ObjectSlot>,
+        ObjectRows,
     >,
     /// Per-slab live block refs and live bytes, maintained by every mutation of the map above.
     ///
@@ -978,6 +1080,12 @@ pub(super) struct CoreIndex {
     ///
     /// Not serialized in either direction; the decoder below names no arm for it.
     pub(super) released_buckets: BTreeSet<u32>,
+    /// Per bucket, the objects that hold a block ref in it. See `bucket_owners`.
+    ///
+    /// Derived and not persisted, built when a shard is installed, kept current by the one door that
+    /// files a ref, and OPTIONAL: while absent every caller names a bucket's blocks by walking the
+    /// shard. It is what makes naming one bucket's blocks cost the bucket and not the shard.
+    pub(super) bucket_owners: super::bucket_owners::OwnersCell,
     // ---- THE FOUR CONTAINER MODEL MAPS, MOVED IN FROM `ShardState`'s TOP LEVEL. ----
     //
     // WHY THEY ARE HERE AND NOT THERE, which is the same reason `objects` moved in: the
@@ -1106,6 +1214,7 @@ impl Default for CoreIndex {
             kind_pool: std::collections::HashSet::default(),
             object_element_name_block_refs: Some(0),
             released_buckets: BTreeSet::default(),
+            bucket_owners: super::bucket_owners::OwnersCell::default(),
         }
     }
 }
@@ -1214,7 +1323,7 @@ impl<'de> Deserialize<'de> for CoreIndex {
                 let mut stored_objects: Option<
                     BTreeMap<
                         super::storage_bucket_internals::StoredModelKind,
-                        HashMap<ModelKey, super::object_record::ObjectSlot>,
+                        ObjectRows,
                     >,
                 > = None;
                 while let Some(key) = map.next_key::<CoreIndexField>()? {
@@ -1304,6 +1413,13 @@ impl<'de> Deserialize<'de> for CoreIndex {
                 // `impl Default for CoreIndex` carries the argument for why a site list cannot be
                 // relied on to.
                 index.object_element_name_block_refs = Some(0);
+                for (kind, rows) in &index.objects {
+                    if *kind != super::storage_bucket_internals::StoredModelKind::String
+                        && rows.flat().is_none()
+                    {
+                        return Err(M::Error::custom("owner row encoding requires String model"));
+                    }
+                }
                 for (routing_bucket, decoded) in buckets.unwrap_or_default() {
                     for (handle, object_key) in &decoded.block_keys {
                         // THE BLOCK IS LOOKED UP BY THE HANDLE IT WAS FILED UNDER rather than
@@ -1320,6 +1436,13 @@ impl<'de> Deserialize<'de> for CoreIndex {
                         }
                     }
                     index.bucket_map.insert(routing_bucket, decoded.node);
+                }
+                if let Some(strings) = index.objects.get_mut(
+                    &super::storage_bucket_internals::StoredModelKind::String,
+                ) {
+                    if strings.flat().is_some() {
+                        strings.enable_string_owners((0, u32::MAX));
+                    }
                 }
                 Ok(index)
             }
@@ -1421,6 +1544,17 @@ mod bucket_projection_tests {
     use super::*;
 
     #[test]
+    fn bucket_dump_clone_retains_blockless_owner_inventory() {
+        let mut state = ShardState::default();
+        state.blockless_owners.entry(3).or_default().insert(Arc::from("deleted"));
+        let captured = state.clone_for_bucket_dump();
+        assert_eq!(captured.blockless_owners, state.blockless_owners);
+        state.blockless_owners.get_mut(&3).unwrap().clear();
+        assert_eq!(captured.blockless_owners[&3].len(), 1);
+        assert!(captured.blockless_owners[&3].contains("deleted"));
+    }
+
+    #[test]
     fn bucket_projection_matches_full_identity_without_unrelated_allocations() {
         let objects = BTreeMap::new();
         let mut lookup = ObjectBlockLookup::default();
@@ -1446,6 +1580,150 @@ mod bucket_projection_tests {
     }
 }
 
+#[cfg(test)]
+mod checkpoint_identity_tests {
+    use super::*;
+    use crate::engine::object_record::ObjectSlot;
+    use crate::engine::storage_bucket_internals::StoredModelKind;
+
+    #[test]
+    fn encoding_names_both_ref_homes_without_building_the_handle_index() {
+        let mut index = CoreIndex::default();
+        let mut handle = 0;
+        for &kind in StoredModelKind::ALL {
+            let model = Arc::<str>::from(kind.as_str());
+            for object in 0..32 {
+                let key = Arc::<str>::from(format!("{model}-{object}"));
+                let slot = index.objects.entry(kind).or_default().entry(key.clone()).or_default();
+                for block in 0..8 {
+                    let position = BlockLookupRef {
+                        routing_bucket: block,
+                        block_ref_key: handle,
+                    };
+                    // Include dual-home objects, not only the normal single-home layout.
+                    if block % 2 == 0 {
+                        slot.file_ref(position);
+                    } else {
+                        index.object_block_lookup.file(&model, &key, position);
+                    }
+                    handle += 1;
+                }
+            }
+        }
+        index.object_block_lookup.file(
+            &Arc::from("unknown-stored-model"), &Arc::from("legacy-object"),
+            BlockLookupRef { routing_bucket: 99, block_ref_key: handle },
+        );
+        let full = index.block_identities();
+        let (encoded, visits) = measure_block_identity_visits_for_test(|| {
+            BlockKeysByPosition::for_encoding(&index)
+        });
+        assert_eq!(encoded.by_position.len(), handle as usize + 1);
+        assert_eq!(encoded.by_position, full.by_position);
+        assert!(!encoded.restricted);
+        assert!(encoded.by_handle.is_empty());
+        assert_eq!(full.by_handle.len(), encoded.by_position.len());
+        assert_eq!(visits, 2 * StoredModelKind::ALL.len() * 32 + 1);
+    }
+
+    fn index_with_live_and_deleted_blocks() -> CoreIndex {
+        let mut index = CoreIndex::default();
+        for (number, &kind) in StoredModelKind::ALL.iter().enumerate() {
+            let key = Arc::<str>::from(format!("key-{number}"));
+            let bucket = (number % 3) as u32;
+            let mut node = index.bucket_map.entry(bucket).or_insert_with(|| BucketNode {
+                routing_bucket: bucket,
+                ..BucketNode::default()
+            });
+            for deleted in [false, true] {
+                let block = BlockIndex::new(
+                    kind,
+                    ElementEntry::from_parts(number as u64, u64::from(deleted) * 128, 64, Some(0), Some(1)),
+                    true, deleted,
+                );
+                let handle = block_index_handle(&key, &block);
+                node.block_index.insert_with_handle(handle, block.clone(), &mut index.block_slab_live);
+                if deleted {
+                    node.record_tombstone_element(&key, kind, "removed-field", &block.address);
+                } else if number % 2 == 0 {
+                    let mut slot = ObjectSlot::default();
+                    slot.file_ref(BlockLookupRef { routing_bucket: bucket, block_ref_key: handle });
+                    index.objects.entry(kind).or_default().insert(key.clone(), slot);
+                } else {
+                    index.object_block_lookup.file(
+                        &Arc::from(kind.as_str()), &key,
+                        BlockLookupRef { routing_bucket: bucket, block_ref_key: handle },
+                    );
+                }
+            }
+        }
+        index.released_buckets.insert(99);
+        index
+    }
+
+    #[test]
+    fn encoding_keeps_bucket_bytes_for_every_stored_model_and_tombstones() {
+        let index = index_with_live_and_deleted_blocks();
+        let full = index.block_identities();
+        let encoding = BlockKeysByPosition::for_encoding(&index);
+        assert_eq!(full.by_position, encoding.by_position);
+        assert!(!full.by_handle.is_empty());
+        assert_eq!(encoding.by_handle.capacity(), 0);
+        let old = BucketMapAt { buckets: &index.bucket_map, keys: &full };
+        let new = BucketMapAt { buckets: &index.bucket_map, keys: &encoding };
+        assert_eq!(serde_json::to_vec(&new).unwrap(), serde_json::to_vec(&old).unwrap());
+        assert_eq!(rmp_serde::to_vec_named(&new).unwrap(), rmp_serde::to_vec_named(&old).unwrap());
+    }
+
+    #[test]
+    fn ttl_identity_selection_keeps_positions_and_deleted_bucket_rows() {
+        let index = index_with_live_and_deleted_blocks();
+        let full = index.block_identities();
+        let names = ["key-0", "key-1"];
+        let selected = BlockKeysByPosition::from_homes_for_keys_by_position(
+            &index.objects,
+            &index.object_block_lookup,
+            &index.hashes,
+            &index.sets,
+            &index.zsets,
+            &index.lists,
+            names,
+        );
+        assert_eq!(selected.by_position.len(), names.len());
+        assert_eq!(selected.by_handle.capacity(), 0);
+        for bucket in index.bucket_map.values() {
+            for (handle, block) in bucket.block_index.iter() {
+                let expected = full.identity_of(bucket, *handle, block)
+                    .map(|row| &**row.object_key)
+                    .filter(|key| block.deleted() || names.contains(key));
+                let actual = selected.identity_of(bucket, *handle, block)
+                    .map(|row| &**row.object_key);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn encoding_still_refuses_missing_live_and_deleted_identities() {
+        for missing_live in [false, true] {
+            let mut index = index_with_live_and_deleted_blocks();
+            if missing_live {
+                index.objects.clear();
+                index.object_block_lookup = ObjectBlockLookup::default();
+            } else {
+                for node in index.bucket_map.values_mut() {
+                    node.tombstone_elements = TombstoneElements::default();
+                }
+            }
+            assert!(rmp_serde::to_vec_named(&index).is_err());
+            let keys = index.block_identities();
+            assert!(rmp_serde::to_vec_named(&BucketMapAt {
+                buckets: &index.bucket_map, keys: &keys,
+            }).is_err());
+        }
+    }
+}
+
 thread_local! {
     /// Times THIS THREAD built a block-identity inversion restricted to named keys. Per thread, so
     /// a probe counts its own writes and not a neighbouring test's.
@@ -1460,6 +1738,26 @@ pub fn keyed_block_inversions() -> u64 {
 #[cfg(test)]
 thread_local! {
     static BLOCK_IDENTITY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Objects this thread visited while naming a bucket's blocks, by the owner path or the walk.
+    static BLOCK_IDENTITY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test switch: behave as if the owners were absent, so the walk runs.
+    static BUCKET_OWNERS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The most owner entries the test-only owner check will derive and compare at once.
+#[cfg(test)]
+const OWNER_CHECK_MAX_ENTRIES: usize = 2_000;
+
+#[cfg(test)]
+pub(super) fn measure_block_identity_visits_for_test<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    BLOCK_IDENTITY_VISITS.with(|count| count.set(0));
+    let result = work();
+    (result, BLOCK_IDENTITY_VISITS.with(|count| count.get()))
+}
+
+#[cfg(test)]
+pub(super) fn disable_bucket_owners_for_test(disabled: bool) {
+    BUCKET_OWNERS_DISABLED.with(|flag| flag.set(disabled));
 }
 
 #[cfg(test)]
@@ -1486,31 +1784,377 @@ impl<'a> BlockKeysByPosition<'a> {
     /// rebuild in `storage_bucket_internals` holds `bucket_map` mutably while this inversion is
     /// alive, and only a caller naming the fields can split those borrows apart. Both fields here
     /// are disjoint from `bucket_map`, so that still works.
+    /// THE INVERSION OVER ALL THREE HOMES, FROM DISJOINT FIELD BORROWS.
+    ///
+    /// `CoreIndex::block_identities` is the convenient form and borrows the WHOLE index, which
+    /// several maintenance paths cannot afford: they destructure it so `bucket_map` can be read
+    /// while a container map is borrowed mutably, and `&self` would hold all of it. Taking one
+    /// parameter per home lets those callers keep the borrows disjoint, which is the only reason
+    /// this exists beside the method.
+    ///
+    /// All six homes are fields of `CoreIndex`. While the four container maps were siblings of
+    /// `bucket_index` on `ShardState` this doc named a free `block_identities_of(shard)` that took
+    /// the whole shard to reach them; that function is gone with its reason.
+    pub(super) fn from_homes<H, S, Z, L>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        hashes: &'a super::recorded_map::RecordedMap<H>,
+        sets: &'a super::recorded_map::RecordedMap<S>,
+        zsets: &'a super::recorded_map::RecordedMap<Z>,
+        lists: &'a super::recorded_map::RecordedMap<L>,
+    ) -> Self
+    where
+        H: super::recorded_map::RecordedKind,
+        S: super::recorded_map::RecordedKind,
+        Z: super::recorded_map::RecordedKind,
+        L: super::recorded_map::RecordedKind,
+    {
+        let mut keys = Self::from_parts(objects, lookup);
+        for (object_key, refs) in hashes.rows_holding_refs() {
+            keys.file_identity(H::KIND, object_key, refs);
+        }
+        for (object_key, refs) in sets.rows_holding_refs() {
+            keys.file_identity(S::KIND, object_key, refs);
+        }
+        for (object_key, refs) in zsets.rows_holding_refs() {
+            keys.file_identity(Z::KIND, object_key, refs);
+        }
+        for (object_key, refs) in lists.rows_holding_refs() {
+            keys.file_identity(L::KIND, object_key, refs);
+        }
+        keys
+    }
+
+    /// THE RESTRICTED INVERSION OVER ALL THREE HOMES: [`Self::from_parts_for_keys`] plus the rows of
+    /// the four container maps, for the same named objects and nothing else.
+    ///
+    /// The restriction is what makes it cheap and the row home is what makes it right: a caller that
+    /// asks only about a hash's blocks and is handed an inversion without the row home reads "no
+    /// block of this object" for an object whose every ref sits on its row.
+    pub(super) fn from_homes_for_keys<'k, H, S, Z, L>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        hashes: &'a super::recorded_map::RecordedMap<H>,
+        sets: &'a super::recorded_map::RecordedMap<S>,
+        zsets: &'a super::recorded_map::RecordedMap<Z>,
+        lists: &'a super::recorded_map::RecordedMap<L>,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self
+    where
+        H: super::recorded_map::RecordedKind,
+        S: super::recorded_map::RecordedKind,
+        Z: super::recorded_map::RecordedKind,
+        L: super::recorded_map::RecordedKind,
+    {
+        // Walked twice -- once by the keyed whole-index inversion, once for the rows -- so the keys
+        // are held; there are as many as the command touched and no more.
+        let keys: Vec<&'k str> = keys.into_iter().collect();
+        let mut inversion = Self::from_parts_for_keys(objects, lookup, keys.iter().copied());
+        for key in keys {
+            if let Some((object_key, refs)) = hashes.refs_with_key(key) {
+                inversion.file_identity(H::KIND, object_key, refs);
+            }
+            if let Some((object_key, refs)) = sets.refs_with_key(key) {
+                inversion.file_identity(S::KIND, object_key, refs);
+            }
+            if let Some((object_key, refs)) = zsets.refs_with_key(key) {
+                inversion.file_identity(Z::KIND, object_key, refs);
+            }
+            if let Some((object_key, refs)) = lists.refs_with_key(key) {
+                inversion.file_identity(L::KIND, object_key, refs);
+            }
+        }
+        inversion
+    }
+
+    /// FILE ONE OBJECT'S REFS INTO THE INVERSION, so a home outside `CoreIndex` can be walked in.
+    ///
+    /// `from_parts` walks the two homes it can see. This is how the third — a `RecordedMap` row,
+    /// which is a sibling of `bucket_index` — gets filed, from a caller that holds the whole
+    /// `ShardState`. Same insert the builder's own closure does, so the three homes cannot disagree
+    /// about what filing means.
+    pub(super) fn from_homes_by_position<H, S, Z, L>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        hashes: &'a super::recorded_map::RecordedMap<H>,
+        sets: &'a super::recorded_map::RecordedMap<S>,
+        zsets: &'a super::recorded_map::RecordedMap<Z>,
+        lists: &'a super::recorded_map::RecordedMap<L>,
+    ) -> Self
+    where
+        H: super::recorded_map::RecordedKind,
+        S: super::recorded_map::RecordedKind,
+        Z: super::recorded_map::RecordedKind,
+        L: super::recorded_map::RecordedKind,
+    {
+        let mut keys = Self::from_parts_by_position(objects, lookup);
+        for (object_key, refs) in hashes.rows_holding_refs() {
+            keys.file_identity_by_position(H::KIND, object_key, refs);
+        }
+        for (object_key, refs) in sets.rows_holding_refs() {
+            keys.file_identity_by_position(S::KIND, object_key, refs);
+        }
+        for (object_key, refs) in zsets.rows_holding_refs() {
+            keys.file_identity_by_position(Z::KIND, object_key, refs);
+        }
+        for (object_key, refs) in lists.rows_holding_refs() {
+            keys.file_identity_by_position(L::KIND, object_key, refs);
+        }
+        keys
+    }
+
+    pub(super) fn from_homes_for_keys_by_position<'k, H, S, Z, L>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        hashes: &'a super::recorded_map::RecordedMap<H>,
+        sets: &'a super::recorded_map::RecordedMap<S>,
+        zsets: &'a super::recorded_map::RecordedMap<Z>,
+        lists: &'a super::recorded_map::RecordedMap<L>,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self
+    where
+        H: super::recorded_map::RecordedKind,
+        S: super::recorded_map::RecordedKind,
+        Z: super::recorded_map::RecordedKind,
+        L: super::recorded_map::RecordedKind,
+    {
+        // Walked twice -- once by the keyed whole-index inversion, once for the rows -- so the keys
+        // are held; there are as many as the command touched and no more.
+        let keys: Vec<&'k str> = keys.into_iter().collect();
+        let mut inversion = Self::from_parts_for_keys_by_position(objects, lookup, keys.iter().copied());
+        for key in keys {
+            if let Some((object_key, refs)) = hashes.refs_with_key(key) {
+                inversion.file_identity_by_position(H::KIND, object_key, refs);
+            }
+            if let Some((object_key, refs)) = sets.refs_with_key(key) {
+                inversion.file_identity_by_position(S::KIND, object_key, refs);
+            }
+            if let Some((object_key, refs)) = zsets.refs_with_key(key) {
+                inversion.file_identity_by_position(Z::KIND, object_key, refs);
+            }
+            if let Some((object_key, refs)) = lists.refs_with_key(key) {
+                inversion.file_identity_by_position(L::KIND, object_key, refs);
+            }
+        }
+        inversion
+    }
+
+    pub(super) fn from_homes_for_owned_buckets<H, S, Z, L>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        hashes: &'a super::recorded_map::RecordedMap<H>,
+        sets: &'a super::recorded_map::RecordedMap<S>,
+        zsets: &'a super::recorded_map::RecordedMap<Z>,
+        lists: &'a super::recorded_map::RecordedMap<L>,
+        owners: Option<&super::bucket_owners::BucketOwners>,
+        buckets: &[u32],
+    ) -> Self
+    where
+        H: super::recorded_map::RecordedKind,
+        S: super::recorded_map::RecordedKind,
+        Z: super::recorded_map::RecordedKind,
+        L: super::recorded_map::RecordedKind,
+    {
+        #[cfg(test)]
+        let owners = if BUCKET_OWNERS_DISABLED.with(std::cell::Cell::get) {
+            None
+        } else {
+            owners
+        };
+        let Some(owners) = owners else {
+            return match buckets {
+                [only] => Self::from_homes_for_bucket(objects, lookup, hashes, sets, zsets, lists, *only),
+                _ => Self::from_homes(objects, lookup, hashes, sets, zsets, lists),
+            };
+        };
+        #[cfg(test)]
+        BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
+        let mut by_position = std::collections::HashMap::new();
+        let mut file = |model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
+            for block_ref in refs.iter() {
+                if !buckets.contains(&block_ref.routing_bucket) {
+                    continue;
+                }
+                by_position.insert(
+                    (block_ref.routing_bucket, block_ref.block_ref_key),
+                    (model_id, object_key),
+                );
+            }
+        };
+        for &routing_bucket in buckets {
+            let Some(recorded) = owners.owners_of(routing_bucket) else {
+                continue;
+            };
+            for (kind, key) in recorded.iter() {
+                #[cfg(test)]
+                BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
+                // THE SLOT HOME FIRST, then the lookup, as in the whole-shard walk.
+                if let Some((object_key, slot)) = objects
+                    .get(&kind)
+                    .and_then(|table| table.get_key_value(&**key))
+                {
+                    if let Some(refs) = slot.refs() {
+                        file(kind.as_str(), object_key, refs);
+                    }
+                }
+                if let Some((object_key, refs)) = lookup
+                    .by_model
+                    .get(kind.as_str())
+                    .and_then(|table| table.get_key_value(&**key))
+                {
+                    file(kind.as_str(), object_key, refs);
+                }
+                let row = if kind.as_str() == H::KIND {
+                    hashes.refs_with_key(key)
+                } else if kind.as_str() == S::KIND {
+                    sets.refs_with_key(key)
+                } else if kind.as_str() == Z::KIND {
+                    zsets.refs_with_key(key)
+                } else if kind.as_str() == L::KIND {
+                    lists.refs_with_key(key)
+                } else {
+                    None
+                };
+                if let Some((object_key, refs)) = row {
+                    file(kind.as_str(), object_key, refs);
+                }
+            }
+        }
+        Self {
+            by_position,
+            by_handle: std::collections::HashMap::new(),
+            restricted: true,
+        }
+    }
+
+    pub(super) fn file_identity(
+        &mut self,
+        model_id: &'a str,
+        object_key: &'a Arc<str>,
+        refs: &'a BlockRefs,
+    ) {
+        for block_ref in refs.iter() {
+            self.by_position.insert(
+                (block_ref.routing_bucket, block_ref.block_ref_key),
+                (model_id, object_key),
+            );
+            self.by_handle
+                .insert(block_ref.block_ref_key, (model_id, object_key));
+        }
+    }
+
+    pub(super) fn file_identity_by_position(
+        &mut self,
+        model_id: &'a str,
+        object_key: &'a Arc<str>,
+        refs: &'a BlockRefs,
+    ) {
+        for block_ref in refs.iter() {
+            self.by_position.insert(
+                (block_ref.routing_bucket, block_ref.block_ref_key),
+                (model_id, object_key),
+            );
+        }
+    }
+
     pub(super) fn from_parts(
         objects: &'a BTreeMap<
             super::storage_bucket_internals::StoredModelKind,
-            HashMap<ModelKey, super::object_record::ObjectSlot>,
+            ObjectRows,
         >,
         lookup: &'a ObjectBlockLookup,
     ) -> Self {
-        Self::from_parts_filtered(objects, lookup, None)
+        Self::from_parts_filtered::<true>(objects, lookup, None)
+    }
+
+    // Encoding names blocks at their filed positions. Only ownership validation needs
+    // the second index that can name a block independently of its routing bucket.
+    fn for_encoding(index: &'a CoreIndex) -> Self {
+        Self::from_homes_by_position(&index.objects, &index.object_block_lookup,
+            &index.hashes, &index.sets, &index.zsets, &index.lists)
+    }
+
+    /// Encoding and runtime flag refresh only resolve identities by filed position.
+    pub(super) fn from_parts_by_position(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+    ) -> Self {
+        Self::from_parts_filtered::<false>(objects, lookup, None)
+    }
+
+    /// THE PER-BUCKET INVERSION OVER ALL THREE HOMES: [`Self::from_parts_for_bucket`] plus the rows of
+    /// the four container maps, restricted to the same bucket.
+    pub(super) fn from_homes_for_bucket<H, S, Z, L>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        hashes: &'a super::recorded_map::RecordedMap<H>,
+        sets: &'a super::recorded_map::RecordedMap<S>,
+        zsets: &'a super::recorded_map::RecordedMap<Z>,
+        lists: &'a super::recorded_map::RecordedMap<L>,
+        routing_bucket: u32,
+    ) -> Self
+    where
+        H: super::recorded_map::RecordedKind,
+        S: super::recorded_map::RecordedKind,
+        Z: super::recorded_map::RecordedKind,
+        L: super::recorded_map::RecordedKind,
+    {
+        let mut inversion = Self::from_parts_for_bucket(objects, lookup, routing_bucket);
+        let mut file_rows = |kind: &'a str, rows: &mut dyn Iterator<Item = (&'a ModelKey, &'a BlockRefs)>| {
+            for (object_key, refs) in rows {
+                for block_ref in refs.iter() {
+                    if block_ref.routing_bucket == routing_bucket {
+                        inversion.by_position.insert(
+                            (block_ref.routing_bucket, block_ref.block_ref_key),
+                            (kind, object_key),
+                        );
+                    }
+                }
+            }
+        };
+        file_rows(H::KIND, &mut hashes.rows_holding_refs());
+        file_rows(S::KIND, &mut sets.rows_holding_refs());
+        file_rows(Z::KIND, &mut zsets.rows_holding_refs());
+        file_rows(L::KIND, &mut lists.rows_holding_refs());
+        inversion
     }
 
     pub(super) fn from_parts_for_bucket(
         objects: &'a BTreeMap<
             super::storage_bucket_internals::StoredModelKind,
-            HashMap<ModelKey, super::object_record::ObjectSlot>,
+            ObjectRows,
         >,
         lookup: &'a ObjectBlockLookup,
         routing_bucket: u32,
     ) -> Self {
-        Self::from_parts_filtered(objects, lookup, Some(routing_bucket))
+        Self::from_parts_filtered::<false>(objects, lookup, Some(routing_bucket))
     }
 
-    fn from_parts_filtered(
+    fn from_parts_filtered<const WITH_HANDLES: bool>(
         objects: &'a BTreeMap<
             super::storage_bucket_internals::StoredModelKind,
-            HashMap<ModelKey, super::object_record::ObjectSlot>,
+            ObjectRows,
         >,
         lookup: &'a ObjectBlockLookup,
         routing_bucket: Option<u32>,
@@ -1528,7 +2172,7 @@ impl<'a> BlockKeysByPosition<'a> {
                     (block_ref.routing_bucket, block_ref.block_ref_key),
                     (model_id, object_key),
                 );
-                if routing_bucket.is_none() {
+                if WITH_HANDLES {
                     by_handle.insert(block_ref.block_ref_key, (model_id, object_key));
                 }
             }
@@ -1536,6 +2180,8 @@ impl<'a> BlockKeysByPosition<'a> {
         // THE SLOT HOME FIRST. `as_str` on the kind is `&'static str`, which outlives `'a`.
         for (kind, table) in objects {
             for (object_key, slot) in table {
+                #[cfg(test)]
+                BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
                 if let Some(refs) = slot.refs() {
                     file(kind.as_str(), object_key, refs);
                 }
@@ -1543,12 +2189,89 @@ impl<'a> BlockKeysByPosition<'a> {
         }
         // THEN THE LOOKUP, for the kinds whose objects hold no slot row.
         for (model_id, object_key, refs) in lookup.iter() {
+            #[cfg(test)]
+            BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
             file(model_id.as_ref(), object_key, refs);
         }
         Self {
             by_position,
             by_handle,
             restricted: routing_bucket.is_some(),
+        }
+    }
+
+    /// THE SAME INVERSION AS [`Self::from_parts_for_bucket`], FROM THE BUCKETS' OWN OBJECTS.
+    ///
+    /// `from_parts_for_bucket` visits every object of every kind and keeps the refs that sit in the
+    /// bucket, so naming one bucket's blocks costs the shard. With the per-bucket owners this asks
+    /// each recorded owner of each named bucket for its refs and keeps the ones in those buckets:
+    /// the cost is the buckets' objects, and it is ONE inversion however many buckets are named.
+    /// The answer is the same, and when the owners are absent it IS the walk, so a caller without
+    /// them is still right.
+    pub(super) fn from_owned_buckets(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        owners: Option<&super::bucket_owners::BucketOwners>,
+        buckets: &[u32],
+    ) -> Self {
+        #[cfg(test)]
+        let owners = if BUCKET_OWNERS_DISABLED.with(std::cell::Cell::get) {
+            None
+        } else {
+            owners
+        };
+        let Some(owners) = owners else {
+            return match buckets {
+                [only] => Self::from_parts_for_bucket(objects, lookup, *only),
+                _ => Self::from_parts(objects, lookup),
+            };
+        };
+        #[cfg(test)]
+        BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
+        let mut by_position = std::collections::HashMap::new();
+        let mut file = |model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
+            for block_ref in refs.iter() {
+                if !buckets.contains(&block_ref.routing_bucket) {
+                    continue;
+                }
+                by_position.insert(
+                    (block_ref.routing_bucket, block_ref.block_ref_key),
+                    (model_id, object_key),
+                );
+            }
+        };
+        for &routing_bucket in buckets {
+            let Some(recorded) = owners.owners_of(routing_bucket) else {
+                continue;
+            };
+            for (kind, key) in recorded.iter() {
+                #[cfg(test)]
+                BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
+                // THE SLOT HOME FIRST, then the lookup, as in the whole-shard walk.
+                if let Some((object_key, slot)) = objects
+                    .get(&kind)
+                    .and_then(|table| table.get_key_value(&**key))
+                {
+                    if let Some(refs) = slot.refs() {
+                        file(kind.as_str(), object_key, refs);
+                    }
+                }
+                if let Some((object_key, refs)) = lookup
+                    .by_model
+                    .get(kind.as_str())
+                    .and_then(|table| table.get_key_value(&**key))
+                {
+                    file(kind.as_str(), object_key, refs);
+                }
+            }
+        }
+        Self {
+            by_position,
+            by_handle: std::collections::HashMap::new(),
+            restricted: true,
         }
     }
 
@@ -1577,21 +2300,52 @@ impl<'a> BlockKeysByPosition<'a> {
     pub(super) fn from_parts_for_keys<'k>(
         objects: &'a BTreeMap<
             super::storage_bucket_internals::StoredModelKind,
-            HashMap<ModelKey, super::object_record::ObjectSlot>,
+            ObjectRows,
         >,
         lookup: &'a ObjectBlockLookup,
         keys: impl IntoIterator<Item = &'k str>,
     ) -> Self {
         KEYED_INVERSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
+        Self::from_parts_for_keys_impl::<true>(objects, lookup, keys)
+    }
+
+    /// TTL recomputation only needs identities for expiring keys and uses filed positions.
+    pub(super) fn from_parts_for_keys_by_position<'k>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self {
+        #[cfg(test)]
+        BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
+        Self::from_parts_for_keys_impl::<false>(objects, lookup, keys)
+    }
+
+    fn from_parts_for_keys_impl<'k, const WITH_HANDLES: bool>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Self {
         let mut by_position = std::collections::HashMap::new();
         let mut by_handle = std::collections::HashMap::new();
         let mut file = |model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
+            #[cfg(test)]
+            if !WITH_HANDLES {
+                BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
+            }
             for block_ref in refs.iter() {
                 by_position.insert(
                     (block_ref.routing_bucket, block_ref.block_ref_key),
                     (model_id, object_key),
                 );
-                by_handle.insert(block_ref.block_ref_key, (model_id, object_key));
+                if WITH_HANDLES {
+                    by_handle.insert(block_ref.block_ref_key, (model_id, object_key));
+                }
             }
         };
         for key in keys {
@@ -1614,6 +2368,11 @@ impl<'a> BlockKeysByPosition<'a> {
             by_handle,
             restricted: true,
         }
+    }
+
+    /// Filed live identities in this projection. Check that the block still occupies the position.
+    pub(super) fn filed_positions(&self) -> impl Iterator<Item = (u32, u64, &'a str)> + '_ {
+        self.by_position.iter().map(|(&(bucket, handle), &(_, key))| (bucket, handle, key.as_ref()))
     }
 
     /// THE IDENTITY OF A LIVE BLOCK AT A POSITION, AND ONLY OF A LIVE ONE.
@@ -1748,13 +2507,7 @@ impl Serialize for CoreIndex {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        // BUILT IN EVERY BUILD, BECAUSE IT IS THE SOURCE AND NOT A CHECK.
-        //
-        // It was `#[cfg(debug_assertions)]` here while the written key was composed from the
-        // entry's own copy of the identity and this inversion only CONFIRMED it. The key is
-        // composed from the inversion now, so a release build without one would write no key at
-        // all. The type's own doc prices the pass.
-        let keys = self.block_identities();
+        let keys = BlockKeysByPosition::for_encoding(self);
         let mut index = serializer.serialize_struct("CoreIndex", 6)?;
         index.serialize_field(
             "bucket_map",
@@ -3307,7 +4060,7 @@ fn note_stored_slots_repeated_an_id(count: u64) {
     STORED_SLOTS_REPEATED_AN_ID.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
     tracing::warn!(
         repeated = count,
-        "a stored object list named the same object in more than one slot; the first slot wins and          the rest are left as placeholders so nothing above them renumbers"
+        "a stored object list named the same object in more than one slot; the first slot wins and the rest are left as placeholders so nothing above them renumbers"
     );
 }
 
@@ -3851,6 +4604,10 @@ pub(super) struct BlockSlabLiveIndex {
     /// zero, and the fallback is the walk -- so a load path that forgets to seed it costs the old
     /// cost rather than reporting a store made entirely of garbage.
     ready: bool,
+    /// The sum of `bytes` over every slab in `by_slab`, kept as it goes so the block-GC gate can
+    /// read the shard's live bytes without walking the map. Charged and discharged in the same
+    /// two functions that move `by_slab`, and rebuilt by the two that replace it.
+    total_live_bytes: u64,
 }
 
 /// Every charge and discharge this process has made against a live tally.
@@ -3907,6 +4664,7 @@ impl BlockSlabLiveIndex {
         let tally = self.by_slab.entry(address.block_slab_id()).or_default();
         tally.block_refs = tally.block_refs.saturating_add(1);
         tally.bytes = tally.bytes.saturating_add(address.length());
+        self.total_live_bytes = self.total_live_bytes.saturating_add(address.length());
     }
 
     /// Discharge a block from the live tally AND record the range it retired.
@@ -3944,8 +4702,11 @@ impl BlockSlabLiveIndex {
         let Some(tally) = self.by_slab.get_mut(&address.block_slab_id()) else {
             return;
         };
+        // The tally gives up at most what it holds, and the total must give up the same.
+        let discharged = tally.bytes.min(address.length());
         tally.block_refs = tally.block_refs.saturating_sub(1);
         tally.bytes = tally.bytes.saturating_sub(address.length());
+        self.total_live_bytes = self.total_live_bytes.saturating_sub(discharged);
         if tally.block_refs == 0 && tally.bytes == 0 {
             // A slab nothing points at any more is ABSENT, not zero. Keeping the entry would grow
             // this map with every slab the store ever rolled, and the caller that wants a zero for
@@ -4137,6 +4898,11 @@ impl BlockSlabLiveIndex {
         self.by_slab.len()
     }
 
+    /// Live bytes summed over every slab, in O(1). Meaningful only while [`Self::is_ready`].
+    pub(super) fn total_live_bytes(&self) -> u64 {
+        self.total_live_bytes
+    }
+
     pub(super) fn total_block_refs(&self) -> u64 {
         self.by_slab
             .values()
@@ -4168,6 +4934,7 @@ impl BlockSlabLiveIndex {
     /// would recommend discarding bytes that are live.
     pub(super) fn clear(&mut self) {
         self.by_slab.clear();
+        self.total_live_bytes = 0;
         self.stale.clear();
         self.stale_bytes_by_cause = [0; 3];
         self.stale_slabs_pruned = 0;
@@ -4186,6 +4953,9 @@ impl BlockSlabLiveIndex {
     /// to it would delete true records every time the drift check ran. `clear` is how the retired
     /// set is emptied, and it is called where the index is actually replaced.
     pub(super) fn reset_from(&mut self, tallies: BTreeMap<u64, SlabLiveTally>) {
+        self.total_live_bytes = tallies
+            .values()
+            .fold(0_u64, |sum, tally| sum.saturating_add(tally.bytes));
         self.by_slab = tallies;
         self.ready = true;
     }
@@ -4804,7 +5574,7 @@ impl Serialize for BlockIndexAt<'_> {
 /// THE KEY SET IS OBSERVED, NOT READ OFF THE ATTRIBUTES.
 /// `block_entry_names::capture_the_stored_spelling_of_a_block_entry` prints a real encode of an
 /// entry and of a whole index, and
-/// `block_entry_names::the_stored_spelling_of_a_block_entry_moved_in_exactly_one_slot` pins the three
+/// `block_entry_names::the_stored_spelling_of_a_block_entry_is_pinned_over_three_shapes` pins the three
 /// written forms byte for byte.
 pub(super) struct BlockEntryAt<'a> {
     pub(super) block: &'a BlockIndex,
@@ -4827,8 +5597,6 @@ pub(super) struct BlockEntryAt<'a> {
 /// AND THE TWO THAT LEFT ARE DELIBERATELY NOT `#[serde(default)]` DECOYS: the derive drops a key it
 /// has no field for, so an index written before this change arrives with its `object_key` and
 /// `model_id` dropped and the reconstruction reads the SAME values out of the key beside them.
-/// `block_entry_names::an_index_written_before_this_change_loads_block_for_block` drives that against
-/// committed bytes, field by field.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct StoredBlockEntry {
     pub(super) address: ElementEntry,
@@ -5027,10 +5795,8 @@ where
         // would inherit the stronger claim from the prose.
         //
         // WHERE THE CLAIM LIVES NOW, and it is a golden rather than a tie:
-        // `block_entry_names::the_stored_spelling_of_a_block_entry_moved_in_exactly_one_slot` pins
-        // the four written forms byte for byte, and
-        // `an_index_written_before_this_change_loads_block_for_block` pins that a row written by a
-        // binary that still had the field decodes.
+        // `block_entry_names::the_stored_spelling_of_a_block_entry_is_pinned_over_three_shapes` pins
+        // the three written forms byte for byte.
         entries.push((
             block_index_written_key(beside.object_key, block),
             BlockEntryAt { block },
@@ -5094,7 +5860,7 @@ impl BlockIndexNamedBy<'_> {
                     .position(|object| block_index_handle(object, block) == *handle)
                     .unwrap_or_else(|| {
                         panic!(
-                            "no object named by this fixture is filed at handle {handle}; the                              named objects are {:?}",
+                            "no object named by this fixture is filed at handle {handle}; the named objects are {:?}",
                             self.1
                         )
                     });
@@ -5104,7 +5870,7 @@ impl BlockIndexNamedBy<'_> {
             .collect();
         if let Some(at) = used.iter().position(|hit| !hit) {
             panic!(
-                "this fixture names the object {:?}, which accounts for none of the {} block(s)                  in the map; a name left behind by a fixture that stopped writing it would go on                  passing",
+                "this fixture names the object {:?}, which accounts for none of the {} block(s) in the map; a name left behind by a fixture that stopped writing it would go on passing",
                 self.1[at],
                 paired.len()
             );
@@ -5211,7 +5977,7 @@ pub(super) fn block_index_written_key(object_key: &str, block: &BlockIndex) -> S
     crate::index_log::block_ref_key_from_parts(
         block.model_id().as_str(),
         object_key,
-        // `None`, WHICH IS WHAT THIS ALREADY PASSED. The STORED spelling of a page's key is built
+        // `None`, WHICH IS WHAT THIS ALREADY PASSED. The STORED spelling of a block's key is built
         // here, so the value must not move: every entry's element name was `None` before the field was
         // removed, and passing the constant keeps every written key character-for-character what it
         // was. That is why removing the field costs no `SHARD_INDEX_FORMAT_VERSION` step -- the
@@ -5380,7 +6146,7 @@ pub(super) struct ObjectBlockLookup {
 ///
 ///      `insert_object_block_lookup` files into the slot when the object has a row and here when
 ///      it does not. That alone would have saved NOTHING on the corpus the published figure uses:
-///      `where_an_objects_refs_could_live::whether_a_slot_row_exists_when_its_page_is_filed`
+///      `where_an_objects_refs_could_live::whether_a_slot_row_exists_when_its_block_is_filed`
 ///      measures that a first write has no row yet -- the row holds the object's ADDRESS and the
 ///      address IS where the block landed, so a first write cannot install the row before filing
 ///      the block. Every single-block object would have stayed here while every test passed. The
@@ -5928,6 +6694,11 @@ impl DirtyObjectIndex {
 
     pub(super) fn contains(&self, object_key: &str) -> bool {
         self.by_key.contains_key(object_key)
+    }
+
+    /// Whether `object_key` is already marked dirty under exactly `routing_bucket`.
+    pub(super) fn is_marked_at(&self, object_key: &str, routing_bucket: u32) -> bool {
+        self.by_key.get(object_key) == Some(&routing_bucket)
     }
 
     /// Every dirty object key, in key order -- what iterating the flat set gave.
@@ -6906,8 +7677,7 @@ mod tombstone_reconcile_cost_tests;
 ///     of the break and is why it is stated here rather than discovered;
 ///   * each field has ONE accepted spelling. `object_ids`, `deleted_object_ids`, `page_index` and
 ///     `page_refs` are not read: a key nothing declares falls to `Ignore`, so a document that
-///     spells one loads with that field empty, which `the_bucket_node_reader_takes_the_block_spelling_and_refuses_the_retired_ones`
-///     asserts;
+///     spells one loads with that field empty;
 ///   * the fields that had `#[serde(default)]` still default when the key is absent, and the ones
 ///     that did not still REFUSE a node that omits them. Presence comes from the wire.
 ///
@@ -7441,11 +8211,7 @@ const _: () = assert!(
 /// decode still cross-checks an old `g` against `block_id.or(object_id)` through it.
 ///
 /// So the stored form moved, `SHARD_INDEX_FORMAT_VERSION` goes to 6 to pay for it, and the guards
-/// are `the_stored_spelling_of_a_block_entry_moved_in_exactly_one_slot` (the four goldens),
-/// `an_index_written_before_this_change_loads_block_for_block` (that an old row still decodes),
-/// `an_index_written_before_this_change_is_written_back_without_the_key_the_entry_shed` (what this
-/// binary writes back in its place) and `core_index_loads_legacy_bucket_page_field_names` (that
-/// the old names still read).
+/// are `the_stored_spelling_of_a_block_entry_is_pinned_over_three_shapes` (the three goldens).
 // FORTY, AND THE NEIGHBOUR BRACKET THAT STOOD HERE IS GONE.
 //
 // IT COULD DISTINGUISH NO CASE. The `!= 39` and `!= 41` lines sat in the SAME const context as
@@ -7951,6 +8717,20 @@ pub(super) static FILING_ROW_CENSUS: std::sync::Mutex<
 > = std::sync::Mutex::new(None);
 
 impl CoreIndex {
+    fn file_string_from_live_refs(&mut self, key: &str) -> bool {
+        use super::storage_bucket_internals::StoredModelKind;
+        let Some(rows) = self.objects.get_mut(&StoredModelKind::String) else { return false; };
+        let owner = rows.get(key).and_then(|slot| slot.refs()).and_then(|refs| {
+            let mut refs = refs.iter();
+            let filed = refs.next()?.routing_bucket;
+            refs.all(|reference| reference.routing_bucket == filed).then_some(filed)
+        });
+        match owner {
+            Some(filed) => rows.file_string(key, filed),
+            None => { rows.unverify_string(key); false }
+        }
+    }
+
     /// THE LOOKUP ALREADY DESCRIBES THE BLOCKS, CHECKED WITHOUT REBUILDING IT.
     ///
     /// This is what replaces a `rebuild_object_block_lookup()` at a site whose filing now files
@@ -8046,7 +8826,7 @@ impl CoreIndex {
         // which kinds that puts where.
         //
         // AND THE FIRST BLOCK OF AN OBJECT ARRIVES BEFORE ITS ROW DOES, measured by
-        // `whether_a_slot_row_exists_when_its_page_is_filed`: a first `StringSet` files its page
+        // `whether_a_slot_row_exists_when_its_block_is_filed`: a first `StringSet` files its block
         // and only then installs the address, because the address IS where the block landed. So
         // this route alone would leave every single-block object in the lookup -- which is why the
         // door that creates a row ADOPTS what the lookup holds for it. See
@@ -8063,6 +8843,29 @@ impl CoreIndex {
             self.slot_refs_mut(block.model_id().as_str(), object_key.as_ref())
                 .map(|slot| slot.file_ref(value))
                 .unwrap_or(false)
+        } else if let Some(added) = {
+            // STAGED REFS MOVE ONTO THE ROW BEFORE A NEW ONE IS FILED THERE. A path that installs a
+            // row without going through the install that adopts (a bulk write that creates the row
+            // itself) leaves the object's first refs in the lookup; filing the next one onto the
+            // row would then leave refs in two homes, and a first-found reader would see only the
+            // lookup's. Doing it here makes the single home hold for every install path.
+            let kind = block.model_id();
+            if let Some(staged) = self.object_block_lookup.remove(kind.as_str(), object_key.as_ref()) {
+                self.merge_row_refs(kind.as_str(), object_key.as_ref(), staged.clone());
+                if !self.row_exists(kind.as_str(), object_key.as_ref()) {
+                    // No row after all: put them back where they were.
+                    for staged_ref in staged.iter() {
+                        let model: Arc<str> = Arc::from(kind.as_str());
+                        self.object_block_lookup.file(&model, object_key, staged_ref.clone());
+                    }
+                }
+            }
+            self.file_row_ref(kind.as_str(), object_key.as_ref(), value.clone())
+        } {
+            // A CONTAINER OBJECT WITH A ROW FILES ON THE ROW, so it never has refs in two homes. A
+            // second home would be read first-found and hide the other's refs -- the object would
+            // name one block of eight.
+            added
         } else {
             // The lookup is keyed by the kind's SHARED name, and the block no longer carries one --
             // it carries the one-byte spelling. `kind_pool` is where that shared name already
@@ -8088,6 +8891,23 @@ impl CoreIndex {
             // the removers still comes from callers and is still sometimes `Some`.
             self.object_block_lookup.file(&kind, object_key, value)
         };
+        // THE OWNER IS RECORDED WHEN THE REF IS, whichever home took it, and whether or not it was new:
+        // adding is idempotent and a missing owner would leave a block unnamed.
+        if added && self.bucket_owners.get().is_some() {
+            let first_in_bucket = self
+                .refs_of_object(block.model_id(), object_key.as_ref())
+                .is_some_and(|refs| {
+                    refs.iter()
+                        .filter(|block_ref| block_ref.routing_bucket == routing_bucket)
+                        .count()
+                        == 1
+                });
+            if first_in_bucket {
+                if let Some(owners) = self.bucket_owners.get_mut() {
+                    owners.add(routing_bucket, block.model_id(), object_key);
+                }
+            }
+        }
         if added {
             if let Some(total) = self.object_element_name_block_refs.as_mut() {
                 *total = total.saturating_add(1);
@@ -8107,6 +8927,57 @@ impl CoreIndex {
     /// object has is served from whichever home holds them, and [`Self::object_block_refs`] is the
     /// door that tries both. Keeping the distinction inside this file is what stops every reader
     /// having to know which kinds have rows.
+    /// THE INDEX'S OWN TWO HOMES ONLY -- THE SLOT AND THE LOOKUP, NOT A `RecordedMap` ROW.
+    ///
+    /// PREFER THE FREE `state::object_block_refs(shard, ..)` IN PRODUCTION. There is a third home
+    /// now: the four container kinds keep their refs on a `RecordedMap` row, and a `RecordedMap`
+    /// is a SIBLING of `bucket_index` on `ShardState`, so this method cannot reach it and never
+    /// will. A caller that uses this one for `hash`, `set`, `zset` or `list` silently misses every
+    /// ref that has been adopted onto a row.
+    ///
+    /// It stays because the index's own behaviour is worth testing on its own, and because
+    /// `contains_object_block_address` and the removal doors are index-internal.
+    /// `the_refs_readers_that_see_every_home_are_the_ones_production_uses` pins that no production
+    /// site calls it directly.
+    /// Whether this index holds the block a ref names.
+    ///
+    /// Pulled out of `prune_refs_to_the_pages_the_index_holds`'s own closure so the ROW prune can
+    /// ask the same question. Both pruners must agree about what "the index holds it" means, and
+    /// the way to guarantee that is one predicate rather than two that look alike.
+    /// WHETHER THE BLOCK INDEX STILL HOLDS THIS REF, FROM THE BUCKET MAP ALONE.
+    ///
+    /// THE ONE IMPLEMENTATION, AND IT TAKES THE FIELD RATHER THAN `&self` ON PURPOSE.
+    /// `holds_block_ref` below delegates here, and so does
+    /// `recorded_map::prune_row_refs_to_the_blocks_the_index_holds`, which CANNOT call the method:
+    /// it destructures `CoreIndex` so `bucket_map` can be borrowed immutably while the four
+    /// container maps are borrowed mutably, and once the struct is taken apart there is no `self`
+    /// left to call. Taking `&BucketMap` keeps that caller on this implementation instead of
+    /// copying two lines into a second home, where a change to what "holds" means would reach one
+    /// and not the other.
+    ///
+    /// An associated fn rather than a module-level one because a module-level item placed near a
+    /// declaration inherits whatever attributes sit above it: the first attempt landed between
+    /// `#[derive(..)]` and `struct CoreIndex` and the derive applied to the function, which cost
+    /// the struct its `Debug` and `Clone`. Inside the impl there is no attribute to orphan.
+    pub(super) fn bucket_map_holds_block_ref(
+        bucket_map: &BucketMap,
+        block_ref: &BlockLookupRef,
+    ) -> bool {
+        bucket_map
+            .get(&block_ref.routing_bucket)
+            .is_some_and(|bucket| bucket.block_index.get(&block_ref.block_ref_key).is_some())
+    }
+
+    pub(super) fn holds_block_ref(&self, block_ref: &BlockLookupRef) -> bool {
+        Self::bucket_map_holds_block_ref(&self.bucket_map, block_ref)
+    }
+
+    fn index_object_block_refs_inner(&self, model_id: &str, object_key: &str) -> Option<&BlockRefs> {
+        self.slot_refs(model_id, object_key)
+            .or_else(|| self.object_block_lookup.get(model_id, object_key))
+            .or_else(|| self.row_refs(model_id, object_key))
+    }
+
     fn slot_refs(&self, model_id: &str, object_key: &str) -> Option<&BlockRefs> {
         let kind =
             super::storage_bucket_internals::StoredModelKind::from_stored_name(model_id)?;
@@ -8130,7 +9001,7 @@ impl CoreIndex {
     /// # WHY THE FOLD DOES NOT WORK WITHOUT THIS
     ///
     /// `insert_object_block_lookup` files into the slot when the object HAS a row and into the
-    /// lookup when it does not -- and `whether_a_slot_row_exists_when_its_page_is_filed` measures
+    /// lookup when it does not -- and `whether_a_slot_row_exists_when_its_block_is_filed` measures
     /// that a first write has no row yet: 8 of 16 string filings found none, and every
     /// control-state filing found none. That is not an ordering to swap. The row holds the
     /// object's ADDRESS, and the address IS where the block landed, so a first write cannot install
@@ -8213,6 +9084,10 @@ impl CoreIndex {
     /// names a block -- the decode-then-rebuild window -- and there is nothing there to walk fast.
     pub(super) fn names_no_object_blocks(&self) -> bool {
         self.object_block_lookup.is_empty()
+            && !(self.hashes.any_row_holds_refs()
+                || self.sets.any_row_holds_refs()
+                || self.zsets.any_row_holds_refs()
+                || self.lists.any_row_holds_refs())
             && self
                 .objects
                 .values()
@@ -8227,6 +9102,7 @@ impl CoreIndex {
     /// with no block is a real state here.
     pub(super) fn objects_naming_blocks(&self) -> usize {
         self.object_block_lookup.len()
+            + self.row_ref_objects()
             + self
                 .objects
                 .values()
@@ -8243,9 +9119,122 @@ impl CoreIndex {
     /// and its new one, and `BlockKeysByPosition` would carry both.
     pub(super) fn clear_object_blocks(&mut self) {
         self.object_block_lookup.clear();
+        self.hashes.take_every_refs();
+        self.sets.take_every_refs();
+        self.zsets.take_every_refs();
+        self.lists.take_every_refs();
         for table in self.objects.values_mut() {
             for slot in table.values_mut() {
                 slot.take_refs();
+            }
+        }
+        // The refs are about to be re-filed, and each filing records its owner.
+        if self.bucket_owners.get().is_some() {
+            self.bucket_owners.set(super::bucket_owners::BucketOwners::default());
+        }
+    }
+
+    /// THE PER-BUCKET OWNERS, DERIVED FROM THE OBJECTS' REFS in both homes.
+    pub(super) fn derive_bucket_owners(&self) -> super::bucket_owners::BucketOwners {
+        // ONE OWNER PER (OBJECT, BUCKET): an object with several blocks in a bucket has several
+        // refs naming it, and is recorded once.
+        fn add_once(
+            owners: &mut super::bucket_owners::BucketOwners,
+            seen: &mut Vec<u32>,
+            kind: super::storage_bucket_internals::StoredModelKind,
+            object_key: &Arc<str>,
+            refs: &BlockRefs,
+        ) {
+            seen.clear();
+            for block_ref in refs.iter() {
+                if !seen.contains(&block_ref.routing_bucket) {
+                    seen.push(block_ref.routing_bucket);
+                    owners.add(block_ref.routing_bucket, kind, object_key);
+                }
+            }
+        }
+        let mut owners = super::bucket_owners::BucketOwners::default();
+        let mut seen: Vec<u32> = Vec::new();
+        for (kind, table) in &self.objects {
+            for (object_key, slot) in table {
+                if let Some(refs) = slot.refs() {
+                    add_once(&mut owners, &mut seen, *kind, object_key, refs);
+                }
+            }
+        }
+        for (model_id, object_key, refs) in self.object_block_lookup.iter() {
+            if let Some(kind) =
+                super::storage_bucket_internals::StoredModelKind::from_stored_name(model_id)
+            {
+                add_once(&mut owners, &mut seen, kind, object_key, refs);
+            }
+        }
+        for (key, refs) in self.hashes.rows_holding_refs() {
+            let kind = super::storage_bucket_internals::StoredModelKind::from_stored_name(
+                <super::recorded_map::HashKind as super::recorded_map::RecordedKind>::KIND,
+            ).expect("container kind is stored");
+            add_once(&mut owners, &mut seen, kind, key, refs);
+        }
+        for (key, refs) in self.sets.rows_holding_refs() {
+            let kind = super::storage_bucket_internals::StoredModelKind::from_stored_name(
+                <super::recorded_map::SetKind as super::recorded_map::RecordedKind>::KIND,
+            ).expect("container kind is stored");
+            add_once(&mut owners, &mut seen, kind, key, refs);
+        }
+        for (key, refs) in self.zsets.rows_holding_refs() {
+            let kind = super::storage_bucket_internals::StoredModelKind::from_stored_name(
+                <super::recorded_map::ZSetKind as super::recorded_map::RecordedKind>::KIND,
+            ).expect("container kind is stored");
+            add_once(&mut owners, &mut seen, kind, key, refs);
+        }
+        for (key, refs) in self.lists.rows_holding_refs() {
+            let kind = super::storage_bucket_internals::StoredModelKind::from_stored_name(
+                <super::recorded_map::ListKind as super::recorded_map::RecordedKind>::KIND,
+            ).expect("container kind is stored");
+            add_once(&mut owners, &mut seen, kind, key, refs);
+        }
+        owners.shrink();
+        owners
+    }
+
+    /// The refs an object holds, from whichever home has them.
+    fn refs_of_object(
+        &self,
+        kind: super::storage_bucket_internals::StoredModelKind,
+        object_key: &str,
+    ) -> Option<&BlockRefs> {
+        self.object_block_refs(kind.as_str(), object_key)
+    }
+
+    /// Build the owners if they are absent. O(objects) once; a no-op after.
+    pub(super) fn ensure_bucket_owners(&mut self) {
+        if self.bucket_owners.get().is_none() {
+            let owners = self.derive_bucket_owners();
+            self.bucket_owners.set(owners);
+        }
+    }
+
+    /// TEST ONLY: every ref's owner is recorded. The recorded set may hold EXTRA entries (stale ones
+    /// are harmless) but never fewer than the refs say, which is the property naming relies on.
+    #[cfg(test)]
+    pub(super) fn assert_bucket_owners_cover_every_ref(&self) {
+        let Some(recorded) = self.bucket_owners.get() else {
+            return;
+        };
+        // THE CHECK DERIVES EVERY OWNER FROM EVERY REF, so it is linear in the shard, and the delete
+        // path runs it. On a large fixture that made each delete cost the shard again, which hid
+        // what the owners save from every timing test. It runs on small shards only.
+        if recorded.entries() > OWNER_CHECK_MAX_ENTRIES {
+            return;
+        }
+        let truth = self.derive_bucket_owners();
+        for (bucket, expected) in truth.iter() {
+            let have = recorded.owners_of(*bucket);
+            for (kind, key) in expected.iter() {
+                assert!(
+                    have.is_some_and(|list| list.contains(kind, key)),
+                    "bucket {bucket}: object {key:?} of kind {kind:?} holds a ref there and is not recorded as an owner",
+                );
             }
         }
     }
@@ -8272,6 +9261,18 @@ impl CoreIndex {
                 return Some(Arc::clone(stored));
             }
         }
+        // THE CONTAINER ROWS, which hold the key of a hash, set, sorted set or list now that their
+        // refs live there and the lookup has no entry for them. Without this every dirty mark of a
+        // container object allocated a second copy of a key its own row already holds.
+        if let Some(shared) = self
+            .hashes
+            .shared_key(object_key)
+            .or_else(|| self.sets.shared_key(object_key))
+            .or_else(|| self.zsets.shared_key(object_key))
+            .or_else(|| self.lists.shared_key(object_key))
+        {
+            return Some(shared);
+        }
         // THE LOOKUP'S OWN DOOR, AND IT MUST STAY SPELLED OUT HERE. This is the fallback, so
         // calling the spanning door would be infinite recursion -- which is exactly what a blanket
         // rewrite of `.object_block_lookup.any_shared_object_key(` into `.any_shared_object_key(`
@@ -8294,6 +9295,23 @@ impl CoreIndex {
                 .and_then(|table| table.get_key_value(object_key))
             {
                 return Some(Arc::clone(stored));
+            }
+        }
+        {
+            use super::recorded_map::{HashKind, ListKind, RecordedKind, SetKind, ZSetKind};
+            let row_key = if model_id == HashKind::KIND {
+                self.hashes.shared_key(object_key)
+            } else if model_id == SetKind::KIND {
+                self.sets.shared_key(object_key)
+            } else if model_id == ZSetKind::KIND {
+                self.zsets.shared_key(object_key)
+            } else if model_id == ListKind::KIND {
+                self.lists.shared_key(object_key)
+            } else {
+                None
+            };
+            if row_key.is_some() {
+                return row_key;
             }
         }
         // The lookup's own door, spelled out for the reason given on the sibling above.
@@ -8340,6 +9358,8 @@ impl CoreIndex {
             kind_pool,
             object_element_name_block_refs,
             released_buckets,
+            // Derived from the refs, which this rebuild re-homes: dropped here and rebuilt on demand.
+            bucket_owners: _,
             // ---- CARRIED: durable, and the reconstruct has no way to derive it. ----
             // CARRIED TOO, AND FOR THE SAME REASON `objects` IS: these four are the DURABLE
             // authority for which container objects exist and what elements they hold. A
@@ -8353,7 +9373,7 @@ impl CoreIndex {
         } = rebuilt;
         debug_assert!(
             rebuilt_objects.is_empty(),
-            "a reconstruct built {} object kind(s) of its own. It cannot: the object map is the              durable record of which objects exist and is carried from the index being replaced,              so anything built here is a second, younger copy that would win silently",
+            "a reconstruct built {} object kind(s) of its own. It cannot: the object map is the durable record of which objects exist and is carried from the index being replaced, so anything built here is a second, younger copy that would win silently",
             rebuilt_objects.len()
         );
         // THE CARRIED REFS ARE MERGED AND THEN PRUNED, WHICH IS THE ONLY RULE THAT HOLDS FOR
@@ -8382,6 +9402,7 @@ impl CoreIndex {
         self.kind_pool = kind_pool;
         self.object_element_name_block_refs = object_element_name_block_refs;
         self.released_buckets = released_buckets;
+        self.bucket_owners = super::bucket_owners::OwnersCell::default();
         // THE RECONSTRUCT'S OWN FILINGS MOVE INTO THE ROWS THEY BELONG TO. Without this the fold
         // is undone by every rebuild: the rows would be back but every ref would sit in the
         // lookup, so the figure would regress on any shard that has ever been reconstructed and
@@ -8391,7 +9412,7 @@ impl CoreIndex {
         // dropped, which is what makes merging safe: a block that moved leaves a carried ref behind
         // at its old position, and a stale position could otherwise be served as another object's
         // identity by `BlockKeysByPosition`.
-        self.prune_refs_to_the_pages_the_index_holds();
+        self.prune_refs_to_the_blocks_the_index_holds();
     }
 
     /// DROP EVERY REF THAT NAMES A BLOCK THIS INDEX DOES NOT HOLD.
@@ -8405,7 +9426,7 @@ impl CoreIndex {
     /// reason `ObjectSlot::refs` gives: `block_refs_for` answering `Some(&[])` where a caller
     /// distinguishes "names nothing" by `None` sends the re-add after a removal down the wrong
     /// branch.
-    fn prune_refs_to_the_pages_the_index_holds(&mut self) {
+    fn prune_refs_to_the_blocks_the_index_holds(&mut self) {
         let holds = |block_ref: &BlockLookupRef| -> bool {
             self.bucket_map
                 .get(&block_ref.routing_bucket)
@@ -8532,8 +9553,32 @@ impl CoreIndex {
         Some(stored.as_ptr())
     }
 
+    /// EVERY HOME A BLOCK'S IDENTITY CAN BE IN, COMPOSED FROM THE INDEX ALONE.
+    ///
+    /// `impl Serialize for CoreIndex` composes each live block's written key from this and refuses
+    /// a block it cannot name, so a ref whose home this does not walk is a block the encoder
+    /// cannot write.
+    ///
+    /// THREE HOMES NOW: an object's `ObjectSlot`, the container kinds' per-object rows, and the
+    /// lookup. The row home is reachable from here only because the four container maps are FIELDS
+    /// of `CoreIndex` as of `SHARD_INDEX_FORMAT_VERSION` 31 -- while they were siblings of
+    /// `bucket_index` on `ShardState`, a method on this struct could not see them, which is why
+    /// this was briefly a two-home method with a free function beside it for the other four. That
+    /// reason is gone and so is the free function.
+    ///
+    /// `from_homes` takes a parameter per home rather than `&self` BY DESIGN: several maintenance
+    /// paths destructure the index so `bucket_map` can be borrowed while a container map is
+    /// borrowed mutably, and they call it directly. This method is the convenient form for the
+    /// callers that hold the whole index.
     pub(super) fn block_identities(&self) -> BlockKeysByPosition<'_> {
-        BlockKeysByPosition::from_parts(&self.objects, &self.object_block_lookup)
+        BlockKeysByPosition::from_homes(
+            &self.objects,
+            &self.object_block_lookup,
+            &self.hashes,
+            &self.sets,
+            &self.zsets,
+            &self.lists,
+        )
     }
 
     /// EVERY OBJECT THAT HOLDS BLOCK REFS, WHICHEVER HOME HOLDS THEM.
@@ -8567,6 +9612,7 @@ impl CoreIndex {
     pub(super) fn every_object_with_refs(
         &self,
     ) -> impl Iterator<Item = (&str, &str, &BlockRefs)> + '_ {
+        use super::recorded_map::RecordedKind;
         self.objects
             .iter()
             .flat_map(|(kind, table)| {
@@ -8580,6 +9626,27 @@ impl CoreIndex {
                     .map(|(model_id, object_key, refs)| {
                         (model_id.as_ref(), object_key.as_ref(), refs)
                     }),
+            )
+            // THE THIRD HOME: the rows of the four container maps.
+            .chain(
+                self.hashes
+                    .rows_holding_refs()
+                    .map(|(key, refs)| (super::recorded_map::HashKind::KIND, &**key, refs)),
+            )
+            .chain(
+                self.sets
+                    .rows_holding_refs()
+                    .map(|(key, refs)| (super::recorded_map::SetKind::KIND, &**key, refs)),
+            )
+            .chain(
+                self.zsets
+                    .rows_holding_refs()
+                    .map(|(key, refs)| (super::recorded_map::ZSetKind::KIND, &**key, refs)),
+            )
+            .chain(
+                self.lists
+                    .rows_holding_refs()
+                    .map(|(key, refs)| (super::recorded_map::ListKind::KIND, &**key, refs)),
             )
     }
 
@@ -8598,6 +9665,113 @@ impl CoreIndex {
         self.object_block_refs(model_id, object_key)
     }
 
+    /// HOW MANY OBJECTS HOLD REFS ON A CONTAINER ROW, across the four kinds.
+    pub(super) fn row_ref_objects(&self) -> usize {
+        self.hashes.rows_with_refs()
+            + self.sets.rows_with_refs()
+            + self.zsets.rows_with_refs()
+            + self.lists.rows_with_refs()
+    }
+
+    /// HOW MANY BLOCK REFS THE CONTAINER ROWS HOLD IN ALL.
+    pub(super) fn row_ref_total(&self) -> usize {
+        let sum = |rows: &mut dyn Iterator<Item = (&ModelKey, &BlockRefs)>| rows.map(|(_, refs)| refs.len()).sum::<usize>();
+        sum(&mut self.hashes.rows_holding_refs())
+            + sum(&mut self.sets.rows_holding_refs())
+            + sum(&mut self.zsets.rows_holding_refs())
+            + sum(&mut self.lists.rows_holding_refs())
+    }
+
+    /// The refs a container kind keeps on its row, if it is one of the four and the row has any.
+    pub(super) fn row_refs(&self, kind: &str, object_key: &str) -> Option<&BlockRefs> {
+        row_refs_of(&self.hashes, &self.sets, &self.zsets, &self.lists, kind, object_key)
+    }
+
+    /// Whether the object has a row in the map of its kind (vacant or not), for the four kinds.
+    fn row_exists(&self, kind: &str, object_key: &str) -> bool {
+        use super::recorded_map::{HashKind, ListKind, RecordedKind, SetKind, ZSetKind};
+        if kind == HashKind::KIND {
+            self.hashes.has_row(object_key)
+        } else if kind == SetKind::KIND {
+            self.sets.has_row(object_key)
+        } else if kind == ZSetKind::KIND {
+            self.zsets.has_row(object_key)
+        } else if kind == ListKind::KIND {
+            self.lists.has_row(object_key)
+        } else {
+            false
+        }
+    }
+
+    /// Merge refs onto the object's row, whichever of the four kinds it is; answers whether there
+    /// was a row to merge onto.
+    fn merge_row_refs(&mut self, kind: &str, object_key: &str, refs: BlockRefs) -> bool {
+        use super::recorded_map::{HashKind, ListKind, RecordedKind, SetKind, ZSetKind};
+        if kind == HashKind::KIND {
+            self.hashes.merge_refs(object_key, refs)
+        } else if kind == SetKind::KIND {
+            self.sets.merge_refs(object_key, refs)
+        } else if kind == ZSetKind::KIND {
+            self.zsets.merge_refs(object_key, refs)
+        } else if kind == ListKind::KIND {
+            self.lists.merge_refs(object_key, refs)
+        } else {
+            false
+        }
+    }
+
+    /// File one ref on the object's row, whichever of the four kinds it is; `None` when the kind
+    /// is not one of them or the object has no row yet.
+    fn file_row_ref(&mut self, kind: &str, object_key: &str, value: BlockLookupRef) -> Option<bool> {
+        use super::recorded_map::{HashKind, ListKind, RecordedKind, SetKind, ZSetKind};
+        if kind == HashKind::KIND {
+            self.hashes.file_ref(object_key, value)
+        } else if kind == SetKind::KIND {
+            self.sets.file_ref(object_key, value)
+        } else if kind == ZSetKind::KIND {
+            self.zsets.file_ref(object_key, value)
+        } else if kind == ListKind::KIND {
+            self.lists.file_ref(object_key, value)
+        } else {
+            None
+        }
+    }
+
+    /// Drop one ref from the object's row, whichever of the four kinds it is.
+    fn remove_row_ref(&mut self, kind: &str, object_key: &str, block_ref: &BlockLookupRef) -> bool {
+        use super::recorded_map::{HashKind, ListKind, RecordedKind, SetKind, ZSetKind};
+        if kind == HashKind::KIND {
+            self.hashes.remove_ref(object_key, block_ref)
+        } else if kind == SetKind::KIND {
+            self.sets.remove_ref(object_key, block_ref)
+        } else if kind == ZSetKind::KIND {
+            self.zsets.remove_ref(object_key, block_ref)
+        } else if kind == ListKind::KIND {
+            self.lists.remove_ref(object_key, block_ref)
+        } else {
+            false
+        }
+    }
+
+    /// Drop the object's whole ref set from its row; the row's refs go to `None`, not to empty.
+    ///
+    /// Answers HOW MANY refs went, because the maintained ref total is advanced from that answer.
+    fn clear_row_refs(&mut self, kind: &str, object_key: &str) -> usize {
+        use super::recorded_map::{HashKind, ListKind, RecordedKind, SetKind, ZSetKind};
+        let taken = if kind == HashKind::KIND {
+            self.hashes.take_refs(object_key)
+        } else if kind == SetKind::KIND {
+            self.sets.take_refs(object_key)
+        } else if kind == ZSetKind::KIND {
+            self.zsets.take_refs(object_key)
+        } else if kind == ListKind::KIND {
+            self.lists.take_refs(object_key)
+        } else {
+            None
+        };
+        taken.map_or(0, |refs| refs.len())
+    }
+
     /// Every block ref of this object, whatever its element name.
     pub(super) fn object_block_refs(
         &self,
@@ -8608,8 +9782,12 @@ impl CoreIndex {
         // picks by whether the row exists and the adoption moves a set when a row arrives -- so
         // the order is for determinism rather than to resolve a disagreement. A reader must not
         // have to know which home a kind uses.
-        self.slot_refs(model_id, object_key)
-            .or_else(|| self.object_block_lookup.get(model_id, object_key))
+        //
+        // THERE IS A THIRD HOME THIS CANNOT SEE, and the sentence above is exactly why that
+        // matters: a reader must not have to know which home a kind uses, so the complete reader
+        // is the free `state::object_block_refs(shard, ..)` below and not this. See
+        // `index_object_block_refs_inner`.
+        self.index_object_block_refs_inner(model_id, object_key)
     }
 
     pub(super) fn remove_object_block_lookup_entry(
@@ -8645,7 +9823,9 @@ impl CoreIndex {
             .remove(model_id, object_key)
             // By value, so the closure form: `remove` hands back an owned `BlockRefs`.
             .map_or(0, |refs| refs.len());
-        let removed = from_slot + from_lookup;
+        // The row home too: a deleter must span the homes the reader does.
+        let from_row = self.clear_row_refs(model_id, object_key);
+        let removed = from_slot + from_lookup + from_row;
         if removed > 0 {
             if let Some(total) = self.object_element_name_block_refs.as_mut() {
                 *total = total.saturating_sub(removed);
@@ -8731,7 +9911,14 @@ impl CoreIndex {
                 *total = total.saturating_sub(1);
             }
         }
-        removed
+        // Asked too, not short-circuited: a double-homed ref is cleaned here, not hidden.
+        let from_row = self.remove_row_ref(model_id, object_key, block_ref);
+        if from_row && !removed {
+            if let Some(total) = self.object_element_name_block_refs.as_mut() {
+                *total = total.saturating_sub(1);
+            }
+        }
+        removed || from_row
     }
 
     /// Drop every ref an object holds under one kind.
@@ -8759,7 +9946,8 @@ impl CoreIndex {
             .object_block_lookup
             .remove(model_id, object_key)
             .map_or(0, |refs| refs.len());
-        let removed = from_slot + from_lookup;
+        let from_row = self.clear_row_refs(model_id, object_key);
+        let removed = from_slot + from_lookup + from_row;
         if removed > 0 {
             if let Some(total) = self.object_element_name_block_refs.as_mut() {
                 *total = total.saturating_sub(removed);
@@ -8851,16 +10039,67 @@ pub(super) fn object_element_name_lookup_key(model_id: &str, object_key: &str) -
     key
 }
 
-/// The next block index this object may use, which is one past the highest it holds.
+/// THE BLOCK-TO-OBJECT INVERSION OVER ALL THREE REF HOMES.
 ///
-/// A block id is an index INSIDE its object, which is what keeps it small. It must never be
-/// REUSED, and that is a different requirement from being small: this store keeps a rewritten
-/// block's predecessor live -- still referenced by the points it holds that were not rewritten --
-/// so an object numbering its new blocks from zero again would have two live blocks claiming the
-/// same position, and a reload would serve whichever it reached first.
+/// # WHY THIS IS THE FOURTH CONSUMER CLASS AND THE EASIEST ONE TO MISS
 ///
-/// Read from the blocks the object already has rather than from a counter, so it survives a
-/// restart without anything having to be persisted for it.
+/// A ref has three homes, and each needs a writer, a reader, a deleter AND an inversion. The
+/// inversion is the one that hides, because by its nature it reads the HOMES THEMSELVES rather than
+/// calling the reader — `from_parts` takes `&objects` and `&object_block_lookup` directly. So every
+/// search for "who reads refs" that looks for the reader's name misses it, and adding a home breaks
+/// it without breaking the build.
+///
+
+/// INSTALL A RECONSTRUCTED INDEX AND BRING THE ROW HOME INTO LINE WITH IT.
+///
+/// `CoreIndex::install_reconstructed` runs two sweeps of its own -- adopt every lookup ref into its
+/// slot, then prune every ref to the blocks the new index holds -- and NEITHER CAN REACH A
+/// `RecordedMap` ROW, because the maps are siblings of `bucket_index` on `ShardState`. So the row
+/// home needs the same two sweeps run for it, from a level that can see both sides, and this is
+/// the only door through which a reconstruct reaches a live shard.
+///
+/// ORDER MATTERS AND IT IS THE INDEX'S OWN ORDER: adopt first, prune second. Adopting after a prune
+/// would move refs the prune had already judged, and the prune is the one that knows what the new
+/// index holds.
+///
+/// Answers `(adopted, pruned)` so a guard can assert the sweeps did something rather than merely
+/// ran -- an empty population is the failure mode a sweep like this always has.
+pub(super) fn install_reconstructed_into_shard(
+    shard: &mut ShardState,
+    rebuilt: CoreIndex,
+) -> (usize, usize) {
+    shard.bucket_index.install_reconstructed(rebuilt);
+    let adopted = super::recorded_map::adopt_every_lookup_ref_into_its_row(shard);
+    let pruned = super::recorded_map::prune_row_refs_to_the_blocks_the_index_holds(shard);
+    (adopted, pruned)
+}
+
+/// THE ROW HOME OF AN OBJECT'S REFS, TAKEN FROM THE FOUR MAPS RATHER THAN FROM THE INDEX.
+///
+/// A caller holding the bucket map mutably cannot ask `CoreIndex::row_refs`, which borrows the
+/// whole index however disjoint the fields really are; it names the four maps instead.
+pub(super) fn row_refs_of<'a>(
+    hashes: &'a super::recorded_map::RecordedMap<super::recorded_map::HashKind>,
+    sets: &'a super::recorded_map::RecordedMap<super::recorded_map::SetKind>,
+    zsets: &'a super::recorded_map::RecordedMap<super::recorded_map::ZSetKind>,
+    lists: &'a super::recorded_map::RecordedMap<super::recorded_map::ListKind>,
+    kind: &str,
+    object_key: &str,
+) -> Option<&'a BlockRefs> {
+    use super::recorded_map::{HashKind, ListKind, RecordedKind, SetKind, ZSetKind};
+    if kind == HashKind::KIND {
+        hashes.refs(object_key)
+    } else if kind == SetKind::KIND {
+        sets.refs(object_key)
+    } else if kind == ZSetKind::KIND {
+        zsets.refs(object_key)
+    } else if kind == ListKind::KIND {
+        lists.refs(object_key)
+    } else {
+        None
+    }
+}
+
 pub(super) fn next_block_index_for_object(
     bucket_index: &CoreIndex,
     routing_bucket: u32,
@@ -9467,7 +10706,7 @@ mod element_name_lookup_tests {
         let held = refs.iter().collect::<Vec<_>>();
         assert!(
             held.windows(2).all(|pair| pair[0] < pair[1]),
-            "the refs in the slot are not strictly ascending, so `BlockRefs::remove`'s binary              search can miss a ref that is present: {held:?}"
+            "the refs in the slot are not strictly ascending, so `BlockRefs::remove`'s binary search can miss a ref that is present: {held:?}"
         );
 
         // THE REF INSERTED LAST IS AT THE FRONT, which an append cannot achieve.
@@ -9478,7 +10717,7 @@ mod element_name_lookup_tests {
         assert_eq!(
             Some(&lowest),
             held.first().copied(),
-            "the lowest ref went in last and is not at the front, so the insert is not placing by              order: {held:?}"
+            "the lowest ref went in last and is not at the front, so the insert is not placing by order: {held:?}"
         );
 
         // AND `remove` FINDS IT. This is the failure an append-style insert actually produces: the
@@ -9861,6 +11100,27 @@ fn adopt_canonical_key_allocations_in_hashed<V>(
     adopted
 }
 
+fn adopt_canonical_key_allocations_in_object_rows(
+    rows: &mut ObjectRows,
+    lookup: &ObjectBlockLookup,
+) -> usize {
+    // Collect only changed key handles before editing the row table.
+    let canonical_keys: Vec<_> = rows
+        .keys()
+        .filter_map(|held| {
+            lookup.any_shared_object_key(held)
+                .filter(|canonical| !Arc::ptr_eq(held, canonical))
+        })
+        .collect();
+    let mut adopted = 0;
+    for canonical in canonical_keys {
+        if rows.adopt_key(canonical.as_ref(), &canonical) {
+            adopted += 1;
+        }
+    }
+    adopted
+}
+
 fn adopt_canonical_key_allocations(
     expires_at_ms: &mut BTreeMap<Arc<str>, u64>,
     // THE WHOLE INDEX AND NOT THE LOOKUP, because the canonical holder moved. A string key lives
@@ -9912,7 +11172,19 @@ pub(super) static REPACK_ADOPTED_FIELDS: std::sync::atomic::AtomicUsize =
 pub(super) static REPACK_ADOPTED_HASHED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
+pub(super) fn thread_repack_calls() -> usize {
+    THREAD_REPACK_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static THREAD_REPACK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
+    #[cfg(test)]
+    THREAD_REPACK_CALLS.with(|calls| calls.set(calls.get() + 1));
     let ShardState {
         // ----- Packed here. Deserialized, and filled one entry at a time. -----
         wal_resident_blocks,
@@ -9952,12 +11224,15 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         // refill happens in the expiry path rather than here, and is left to it.
         buckets_pending_flag_refresh: _,
         expiry_by_deadline: _,
+        expiry_scan_positions: _,
         rollups: _,
         control_coalesce_persist: _,
         control_state_max_size: _,
         control_distinct_sketch: _,
         set_listing_from_map: _,
+        feature_max_age_ms: _,
         dirty_objects: _,
+        blockless_owners: _,
         // A plain `u64` the decode leaves at 0 because it is `#[serde(skip)]`, and 0 is the value
         // this pass would want anyway: it means the first logged-deletion round after a load is
         // DUE, so a decoded image carries no claim to have checkpointed anything.
@@ -9980,9 +11255,12 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         routing_range_start: _,
         routing_range_end: _,
         routing_range_known: _,
+        source_owner_range: _,
         shard_id: _,
         shard_id_known: _,
         applied_wal_sequence: _,
+        file_restore_frontier: _,
+        captured_relocation_sequence: _,
         wal_apply_discontinuous: _,
         index_format_version: _,
         // The bucket index's own containers are owned elsewhere and are deliberately left alone
@@ -10026,7 +11304,7 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         .get_mut(&super::storage_bucket_internals::StoredModelKind::String)
     {
         _adopted_hashed +=
-            adopt_canonical_key_allocations_in_hashed(table, &bucket_index.object_block_lookup);
+            adopt_canonical_key_allocations_in_object_rows(table, &bucket_index.object_block_lookup);
     }
     // THE FEATURE SERIES ARE IN `objects` NOW, so the pass reaches them through the kind's
     // inner table rather than through a field. Dropping this term instead would have cost
@@ -10042,7 +11320,11 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         .get_mut(&super::storage_bucket_internals::StoredModelKind::Feature)
     {
         _adopted_hashed +=
-            adopt_canonical_key_allocations_in_hashed(table, &bucket_index.object_block_lookup);
+            adopt_canonical_key_allocations_in_object_rows(table, &bucket_index.object_block_lookup);
+    }
+    // Pack existing flat tables without creating absent kinds or changing String filing.
+    for table in bucket_index.objects.values_mut().filter_map(ObjectRows::flat_mut) {
+        repack_btree_map(table);
     }
     // THE CONTROL-STATE COUNTERS ARE IN `counter_series` NOW, so this pass reaches them
     // through the domain's table rather than through a field. Dropping the term would
@@ -10663,7 +11945,7 @@ static NO_ROLLUPS_IN_THIS_DOMAIN: std::sync::OnceLock<
     HashMap<String, super::control_rollup::RollupEntry>,
 > = std::sync::OnceLock::new();
 
-static NO_OBJECTS_OF_THIS_KIND: std::sync::OnceLock<HashMap<ModelKey, super::object_record::ObjectSlot>> =
+static NO_OBJECTS_OF_THIS_KIND: std::sync::OnceLock<ObjectTable> =
     std::sync::OnceLock::new();
 
 impl ShardState {
@@ -10674,8 +11956,11 @@ impl ShardState {
     /// not a distinction any of them should have to carry.
     /// The control-state counter series.
     /// Redis-style string values, one address per key.
-    pub(super) fn strings(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::String)
+    pub(super) fn strings(&self) -> &ObjectRows {
+        static EMPTY: std::sync::OnceLock<ObjectRows> = std::sync::OnceLock::new();
+        self.bucket_index.objects
+            .get(&super::storage_bucket_internals::StoredModelKind::String)
+            .unwrap_or_else(|| EMPTY.get_or_init(ObjectRows::default))
     }
 
     /// The string rows, for writing. Creates the kind's table on first use.
@@ -10686,8 +11971,56 @@ impl ShardState {
     /// row has somewhere to put a deadline and a dirty bit, which a bare address does not.
     pub(super) fn strings_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::String)
+    ) -> &mut ObjectRows {
+        let bounds = self.routing_range();
+        let rows = self.bucket_index.objects
+            .entry(super::storage_bucket_internals::StoredModelKind::String)
+            .or_insert_with(|| ObjectRows::string(bounds));
+        rows.enable_string_owners(bounds);
+        rows
+    }
+
+    pub(super) fn string_row(&self, key: &str) -> Option<&super::object_record::ObjectSlot> {
+        self.strings().get(key)
+    }
+
+    pub(super) fn string_row_mut(&mut self, key: &str)
+        -> Option<&mut super::object_record::ObjectSlot>
+    {
+        self.strings_mut().get_mut(key)
+    }
+
+    /// Reconstructed addresses replace membership, not surviving slot metadata.
+    /// Missing filing evidence keeps that row ineligible for selected capture.
+    pub(super) fn install_reconstructed_string_addresses(
+        &mut self,
+        addresses: HashMap<ModelKey, ReconstructedStringRow>,
+    ) -> usize {
+        use super::storage_bucket_internals::StoredModelKind;
+        self.strings_mut().retain(|key, _| addresses.contains_key(key));
+        let mut unresolved = 0;
+        for (key, row) in addresses {
+            {
+                let rows = self.strings_mut();
+                match rows.get_mut(&key) {
+                    Some(slot) => slot.set_address(&row.address),
+                    None => {
+                        let mut slot = super::object_record::ObjectSlot::default();
+                        slot.set_address(&row.address);
+                        rows.insert(key.clone(), slot);
+                    }
+                }
+            }
+            self.bucket_index.adopt_refs_into_slot(StoredModelKind::String, &key);
+            match row.filed_bucket {
+                Some(filed) => { self.strings_mut().file_string(&key, filed); }
+                None => {
+                    self.strings_mut().unverify_string(&key);
+                    unresolved += 1;
+                }
+            }
+        }
+        unresolved
     }
 
     /// One string key's address, or `None` when the key has no row.
@@ -10715,10 +12048,11 @@ impl ShardState {
         const KIND: super::storage_bucket_internals::StoredModelKind =
             super::storage_bucket_internals::StoredModelKind::String;
         // BISECT CONTROL: the original shape, holding the table across the match.
-        let table = self.objects_of_kind_mut(KIND);
+        let table = self.strings_mut();
         if let Some(slot) = table.get_mut(&*key) {
             let previous = slot.address();
             slot.set_address(address);
+            self.bucket_index.file_string_from_live_refs(&key);
             return Some(previous);
         }
         let mut slot = super::object_record::ObjectSlot::default();
@@ -10726,12 +12060,13 @@ impl ShardState {
         // THE KEY IS KEPT FOR THE ADOPTION BELOW, which needs it after the insert has taken
         // ownership. A pointer clone, not a copy of the characters.
         let object_key = std::sync::Arc::clone(&key);
-        self.objects_of_kind_mut(KIND).insert(key, slot);
+        self.strings_mut().insert(key, slot);
         // THE ROW HAS JUST COME INTO BEING, SO ITS BLOCKS MOVE IN. The block was filed before this
         // -- the address being installed here is WHERE it was filed -- so without this the refs
         // of every first write would stay in the lookup and the fold would save nothing on a
         // single-block object. See `CoreIndex::adopt_refs_into_slot`.
         self.bucket_index.adopt_refs_into_slot(KIND, object_key.as_ref());
+        self.bucket_index.file_string_from_live_refs(object_key.as_ref());
         None
     }
 
@@ -11042,18 +12377,24 @@ impl ShardState {
     pub(super) fn objects_of_kind_mut(
         &mut self,
         kind: super::storage_bucket_internals::StoredModelKind,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.bucket_index.objects.entry(kind).or_default()
+    ) -> &mut ObjectTable {
+        assert_ne!(kind, super::storage_bucket_internals::StoredModelKind::String,
+            "String mutation requires its owner-aware door");
+        self.bucket_index.objects.entry(kind).or_default().flat_mut()
+            .expect("non-String model rows")
     }
 
     pub(super) fn objects_of_kind(
         &self,
         kind: super::storage_bucket_internals::StoredModelKind,
-    ) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &ObjectTable {
+        assert_ne!(kind, super::storage_bucket_internals::StoredModelKind::String,
+            "String reads require its owner-aware door");
         self.bucket_index
             .objects
             .get(&kind)
-            .unwrap_or_else(|| NO_OBJECTS_OF_THIS_KIND.get_or_init(HashMap::new))
+            .and_then(ObjectRows::flat)
+            .unwrap_or_else(|| NO_OBJECTS_OF_THIS_KIND.get_or_init(ObjectTable::new))
     }
 
     /// The context pack audits, read from the consolidated map.
@@ -11071,32 +12412,26 @@ impl ShardState {
     /// `repack_decoded_btrees`, which reaches this kind's table through `bucket_index.objects` --
     /// the map left `ShardState`'s destructure when it became a field of `CoreIndex`, so the pass
     /// no longer has a binding for it at all.
-    pub(super) fn features(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn features(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::Feature)
     }
 
     /// The feature series, for writing. Creates the kind's inner table on first use.
     pub(super) fn features_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.bucket_index
-            .objects
-            .entry(super::storage_bucket_internals::StoredModelKind::Feature)
-            .or_default()
+    ) -> &mut ObjectTable {
+        self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::Feature)
     }
 
-    pub(super) fn context_audits(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_audits(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextAudit)
     }
 
     /// The context pack audits, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_audits_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.bucket_index
-            .objects
-            .entry(super::storage_bucket_internals::StoredModelKind::ContextAudit)
-            .or_default()
+    ) -> &mut ObjectTable {
+        self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextAudit)
     }
 
     /// The context summaries, read from the consolidated map.
@@ -11108,18 +12443,15 @@ impl ShardState {
     /// The value is an `ObjectSlot` rather than an `OwnedTimestampedSeries`, and both implement
     /// `TimestampedSeries` -- so every site reaching this map through a helper generic over
     /// `S: TimestampedSeries` is untouched by the move.
-    pub(super) fn context_summaries(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_summaries(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextSummary)
     }
 
     /// The context summaries, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_summaries_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.bucket_index
-            .objects
-            .entry(super::storage_bucket_internals::StoredModelKind::ContextSummary)
-            .or_default()
+    ) -> &mut ObjectTable {
+        self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextSummary)
     }
 
     /// The context compression events, read from the consolidated map.
@@ -11131,18 +12463,15 @@ impl ShardState {
     /// The value is an `ObjectSlot` rather than an `OwnedTimestampedSeries`, and both implement
     /// `TimestampedSeries` -- so every site reaching this map through a helper generic over
     /// `S: TimestampedSeries` is untouched by the move.
-    pub(super) fn context_compressions(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_compressions(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextCompression)
     }
 
     /// The context compression events, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_compressions_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.bucket_index
-            .objects
-            .entry(super::storage_bucket_internals::StoredModelKind::ContextCompression)
-            .or_default()
+    ) -> &mut ObjectTable {
+        self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextCompression)
     }
 
     /// The context child refs, read from the consolidated map.
@@ -11162,18 +12491,15 @@ impl ShardState {
     /// had to move to the slot's.
     pub(super) fn context_children(
         &self,
-    ) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextChild)
     }
 
     /// The context child refs, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_children_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.bucket_index
-            .objects
-            .entry(super::storage_bucket_internals::StoredModelKind::ContextChild)
-            .or_default()
+    ) -> &mut ObjectTable {
+        self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextChild)
     }
 
     /// The control-state blocks, read from the consolidated map.
@@ -11189,7 +12515,7 @@ impl ShardState {
     /// kind once.
     pub(super) fn control_state_blocks(
         &self,
-    ) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    ) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ControlState)
     }
 
@@ -11309,20 +12635,20 @@ impl ShardState {
     /// than merging into it.
     pub(super) fn set_all_control_state_blocks(
         &mut self,
-        blocks: HashMap<ModelKey, super::object_record::ObjectSlot>,
+        blocks: ObjectTable,
     ) {
         // MERGED INTO THE TABLE, NOT ASSIGNED OVER IT: the row carries this key's block refs, and a
         // fresh table of address-only rows left every control-state block named by nothing after a
         // reload. The incoming map stays the authority on WHICH keys exist (an absent key is
         // dropped); for a key it carries, only the address is written onto the row already there.
-        let mut incoming = blocks;
+        let incoming = blocks;
         let table = self
             .bucket_index
             .objects
             .entry(super::storage_bucket_internals::StoredModelKind::ControlState)
             .or_default();
         table.retain(|key, _| incoming.contains_key(key));
-        for (key, fresh) in incoming.drain() {
+        for (key, fresh) in incoming {
             match table.get_mut(&key) {
                 Some(row) => row.set_address(&fresh.address()),
                 None => {
@@ -11416,18 +12742,15 @@ impl ShardState {
     /// write going through the read accessor in this very change. A name grep does not find a
     /// four-line delegating helper; the compiler does.
     /// The per-object index series.
-    pub(super) fn context_indexes(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_indexes(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextIndex)
     }
 
     /// The index series, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_indexes_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.bucket_index
-            .objects
-            .entry(super::storage_bucket_internals::StoredModelKind::ContextIndex)
-            .or_default()
+    ) -> &mut ObjectTable {
+        self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextIndex)
     }
 
     /// The entities of every owning node.
@@ -11438,21 +12761,18 @@ impl ShardState {
     /// `(u64, ElementEntry)` is the same shape a slot already stores, so nothing about the
     /// representation strains; what differs is what the `u64` MEANS, and a reader who takes the
     /// `TimestampedSeries` vocabulary literally for this kind will read it wrong.
-    pub(super) fn context_entities(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_entities(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextEntity)
     }
 
     /// A node's entities, for writing. Creates the kind's inner table on first use.
     pub(super) fn context_entities_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.bucket_index
-            .objects
-            .entry(super::storage_bucket_internals::StoredModelKind::ContextEntity)
-            .or_default()
+    ) -> &mut ObjectTable {
+        self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextEntity)
     }
 
-    pub(super) fn context_events(&self) -> &HashMap<ModelKey, super::object_record::ObjectSlot> {
+    pub(super) fn context_events(&self) -> &ObjectTable {
         self.objects_of_kind(super::storage_bucket_internals::StoredModelKind::ContextEvent)
     }
 
@@ -11466,11 +12786,8 @@ impl ShardState {
     /// helpers over `TimestampedSeriesWrite` can be handed this map directly.
     pub(super) fn context_events_mut(
         &mut self,
-    ) -> &mut HashMap<ModelKey, super::object_record::ObjectSlot> {
-        self.bucket_index
-            .objects
-            .entry(super::storage_bucket_internals::StoredModelKind::ContextEvent)
-            .or_default()
+    ) -> &mut ObjectTable {
+        self.objects_of_kind_mut(super::storage_bucket_internals::StoredModelKind::ContextEvent)
     }
 
     /// Install a whole series for one key.
@@ -11510,14 +12827,14 @@ impl ShardState {
         let mut moved = false;
         // The event pair moves together or not at all: they are keyed by one handle by
         // construction, so moving one and not the other restores the second allocation.
-        moved |= adopt_key_in(self.context_events_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_events_mut(), object_key, &canonical);
         moved |= adopt_key_in(&mut self.context_event_timeline, object_key, &canonical);
-        moved |= adopt_key_in(self.context_indexes_mut(), object_key, &canonical);
-        moved |= adopt_key_in(self.context_audits_mut(), object_key, &canonical);
-        moved |= adopt_key_in(self.context_children_mut(), object_key, &canonical);
-        moved |= adopt_key_in(self.context_summaries_mut(), object_key, &canonical);
-        moved |= adopt_key_in(self.context_compressions_mut(), object_key, &canonical);
-        moved |= adopt_key_in(self.context_entities_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_indexes_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_audits_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_children_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_summaries_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_compressions_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.context_entities_mut(), object_key, &canonical);
         // `context_nodes` was ALREADY `ModelKey`-keyed before this change and was still
         // missing from this list, which is the failure the note above describes: a map that
         // CAN share and is not listed here keeps its own equal copy and nothing fails.
@@ -11538,7 +12855,7 @@ impl ShardState {
         // handle at its own write site, which runs BEFORE the block index holds one -- so it
         // minted, while the maps adopted here later converged on the block index's
         // allocation. Three holders, two allocations, and no byte probe would have said so.
-        moved |= adopt_key_in(&mut self.strings_mut(), object_key, &canonical);
+        moved |= self.strings_mut().adopt_key(object_key, &canonical);
         // `control_state` TOO, for its RAW-keyed half. The counter commands file the raw object
         // key, so it is a fourth holder of characters `strings`, `features` and
         // `control_state_selection` already agreed on -- measured at 8 of 8 keys, four holders
@@ -11560,7 +12877,7 @@ impl ShardState {
         // THREE allocations before these two joined -- each was holding its own copy.
         moved |= adopt_key_in(&mut self.seen, object_key, &canonical);
         moved |= adopt_key_in(&mut self.buckets, object_key, &canonical);
-        moved |= adopt_key_in(self.features_mut(), object_key, &canonical);
+        moved |= adopt_key_in_ordered(self.features_mut(), object_key, &canonical);
         moved |= adopt_key_in(&mut self.control_state_selection, object_key, &canonical);
         // `control_state_changes` TOO. Seven holders of one raw key text reported TWO
         // allocations before this line, at 8 of 8 keys, with this map owning the second --
@@ -11742,7 +13059,7 @@ mod a_records_blocks_can_live_on_the_shard_beside_the_record {
             ObjectRecord::from_object_rows_with_layout(&address, 9, Some(1_700), true, reserved)
                 .expect("the layout arm refused an entry it is documented to hold");
         assert!(
-            matches!(record.page_address(), BlockAddress::Many(_)),
+            matches!(record.block_address(), BlockAddress::Many(_)),
             "the record should carry a handle rather than an inline address"
         );
 
@@ -11792,7 +13109,7 @@ mod a_records_blocks_can_live_on_the_shard_beside_the_record {
         let b = serde_json::to_vec(&with).expect("encoding a shard failed");
         assert_ne!(
             a, b,
-            "a filed layout did NOT change the stored bytes, so the field is skipped again and a              reload would drop where a multi-block record's blocks are"
+            "a filed layout did NOT change the stored bytes, so the field is skipped again and a reload would drop where a multi-block record's blocks are"
         );
 
         let back: ShardState =
@@ -11800,7 +13117,7 @@ mod a_records_blocks_can_live_on_the_shard_beside_the_record {
         assert_eq!(
             1,
             back.object_block_layouts.len(),
-            "the layout did not survive the round trip, so the field is written but not readable              back -- which is the same loss as not writing it"
+            "the layout did not survive the round trip, so the field is written but not readable back -- which is the same loss as not writing it"
         );
     }
 }

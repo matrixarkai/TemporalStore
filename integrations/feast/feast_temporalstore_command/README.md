@@ -51,6 +51,7 @@ online_store:
   port: 17102
   shard_id: 1
   max_batch_commands: 512
+  max_async_read_batches: 1
   max_write_batch_commands: 4096
   max_batch_request_bytes: 4194304
   skip_dedup: false          # see "Writes" below
@@ -170,6 +171,19 @@ and MessagePack decoding above 1 MiB, run in workers so large replies do not
 monopolize the event loop. Duplicate output positions count toward that budget.
 The configured socket timeout remains a connection/read-inactivity timeout,
 not a new total-duration limit on a progressing large response.
+
+Large async reads can overlap up to `max_async_read_batches` HTTP batches (range
+1 to 32). The default 1 preserves serial dispatch; increase it only when workload
+measurements show a benefit, since parallel requests can contend at a busy node.
+Single-batch reads use a direct path without child tasks or an extra result-list
+copy. Results retain input order, including repeated keys.
+An unknown route is probed with one batch before overlap;
+any successfully decoded batch prevents a later 404 from replaying the request
+through an older route. Pending tasks are cancelled and drained on failure or
+cancellation. In-flight encoded bodies per call stay within
+`max_batch_request_bytes`, with at most one additional encoded batch awaiting
+admission. Replies can still occupy memory for each pending batch; these limits
+are not a response-size or process-memory cap. Writes remain unchanged.
 
 Each event loop owns its connection pool, with at most 32 acquired connections.
 Admission across a client is bounded to 256 outstanding native async reads and
@@ -587,3 +601,17 @@ exact, and teardown returned both stores from 4,096 records to zero. The
 repeat-gated entity-scale sweep with a fixed 512-row hot set served 21,070 rows/s
 at 5,000 resident rows and about 10,400 rows/s at both 20,000 and 50,000 rows;
 repeat drift stayed below 2.9% and every value matched.
+
+## Routing Feast through a TemporalStore table
+
+Install temporalstore-sdk from the same checkout as the Feast integration.
+In the Feast online store configuration, set `meta_url` to the metaserver's
+`grpc://host:port` endpoint, `namespace` to the TemporalStore namespace, and
+`table_name` to an existing online-store table. Use `grpcs://host:port` for TLS. Provision the table and its shard ranges before
+materializing features. Provide TS_META_ADMIN_TOKEN in the Feast process
+environment if the metaserver requires authentication.
+
+The shared SDK sends reads and writes directly to the gRPC endpoints
+advertised in the table topology. Use datanodes with checked gRPC requests
+and binary field presence support. The existing host and port settings
+continue to select the HTTP command client when meta_url is omitted.

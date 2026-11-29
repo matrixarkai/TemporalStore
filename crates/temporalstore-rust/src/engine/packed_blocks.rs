@@ -12,7 +12,7 @@ use super::state::PackedFeatureBlockDecode;
 use super::hashing::BlockIdentity;
 use super::{
     append_value, read_block_bytes, read_block_bytes_cold, read_block_shared_keyed,
-    stable_block_object_id, PageKeys,
+    stable_block_object_id, BlockKeys,
 };
 use crate::storage_config::context_block_target_bytes;
 pub(super) fn sorted_feature_points(mut points: Vec<FeaturePoint>) -> Vec<FeaturePoint> {
@@ -270,6 +270,7 @@ pub(super) fn trim_timestamped_series(
         routing_bucket,
         series,
         max_size,
+        0,
         boundary_record,
         None,
     )
@@ -288,12 +289,23 @@ pub(super) fn trim_timestamped_series_naming_what_left(
     routing_bucket: u32,
     series: &mut impl super::timestamped_series::TimestampedSeriesWrite,
     max_size: usize,
+    max_age_ms: u64,
     boundary_record: bool,
     mut vacated: Option<&mut Vec<ElementEntry>>,
 ) -> bool {
     let mut newest_dropped = None;
     let mut object_id = None;
-    while series.len() > max_size {
+    // THE AGE CUT, when one is configured: points older than `max_age_ms` before the newest the
+    // series holds. Measured from the series itself so a replay needs no clock, and read once,
+    // because dropping the oldest never moves the newest.
+    let age_floor = if max_age_ms == 0 {
+        None
+    } else {
+        series.range(..).next_back().map(|(newest, _)| newest.saturating_sub(max_age_ms))
+    };
+    while series.len() > max_size
+        || age_floor.is_some_and(|floor| series.points().next().is_some_and(|(oldest, _)| oldest < floor))
+    {
         // THE OLDEST POINT IS THE FIRST, because `points` promises ascending order. A
         // representation that could not promise it is not a timestamped series.
         let Some((oldest, address)) = series
@@ -480,7 +492,7 @@ fn append_timestamped_kv_blocks_inner(
         for packed in &encoded_blocks {
             super::block_in_wal::stage(object_id, None, packed.as_slice());
         }
-        let addresses = block_store.append_batch_with_block_metadata(writes)?;
+        let addresses = block_store.append_batch_with_block_metadata_for_shard(shard_id, writes)?;
         if addresses.len() != chunk_points.len() {
             return Err(BlockStoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -541,7 +553,7 @@ pub(super) fn chunk_timestamped_kv_points(points: Vec<FeaturePoint>) -> Vec<Vec<
     // computed and never read -- and computing it is a FULL `serde_json` serialisation of the
     // point, the same work `encode_feature_block` is about to do again on the way to the block.
     //
-    // A page carries its value as a `Vec<u8>`, which serde_json writes as an array of decimal
+    // A block carries its value as a `Vec<u8>`, which serde_json writes as an array of decimal
     // numbers, so that measurement costs several times the value it measures. Every context write
     // path -- summary, event, index, audit, child, compression -- passes exactly one point.
     if points.len() == 1 {
@@ -575,8 +587,7 @@ pub(super) fn chunk_timestamped_kv_points(points: Vec<FeaturePoint>) -> Vec<Vec<
     chunks
 }
 
-#[cfg(test)]
-pub(super) fn decode_feature_block(bytes: &[u8]) -> Option<Vec<FeaturePoint>> {
+pub(crate) fn decode_feature_block(bytes: &[u8]) -> Option<Vec<FeaturePoint>> {
     match decode_feature_block_strict(bytes) {
         PackedFeatureBlockDecode::Packed(points) => Some(points),
         PackedFeatureBlockDecode::Legacy | PackedFeatureBlockDecode::Corrupt(_) => None,
@@ -866,7 +877,7 @@ pub(super) fn feature_point_in_place<R>(
 }
 
 /// The value of one feature point, read in place: the shared cache bytes are inspected, not copied,
-/// and the page key reuses the record key of the slab it shares with the previous point.
+/// and the block key reuses the record key of the slab it shares with the previous point.
 ///
 /// Same answer as [`read_feature_point`], see [`with_feature_point_value`].
 #[allow(clippy::too_many_arguments)]
@@ -878,7 +889,7 @@ pub(super) fn read_feature_value_with<R>(
     address: &ElementEntry,
     identity: BlockIdentity<'_>,
     routing_bucket: Option<u32>,
-    keys: &mut PageKeys,
+    keys: &mut BlockKeys,
     with: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
     let cache_key = keys.key(shard_id, address, routing_bucket);
@@ -989,14 +1000,14 @@ struct HeldFeatureBlock {
 ///
 /// The last block read is held, so the points of one block read it from the cache once.
 pub(super) struct FeatureRangeReader {
-    keys: PageKeys,
+    keys: BlockKeys,
     held: Option<HeldFeatureBlock>,
 }
 
 impl FeatureRangeReader {
     pub(super) fn new() -> Self {
         Self {
-            keys: PageKeys::new(),
+            keys: BlockKeys::new(),
             held: None,
         }
     }
