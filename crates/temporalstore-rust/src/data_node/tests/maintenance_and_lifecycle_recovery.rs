@@ -1767,6 +1767,49 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
     assert_eq!(stats.storage_manager_index_gc_runs, 1);
 }
 
+/// The reclaim_index stage counts each dump it writes under the reason that issued it. With the
+/// reclaim_wal stage capped at one bucket a round, the dirty buckets it leaves are dumped by the
+/// index stage under the WAL gate (its index log is far below the forced floor). The control
+/// lets the reclaim_wal stage dump everything, which leaves the index stage nothing to write.
+#[test]
+fn the_index_stage_counts_a_dump_under_the_reason_that_issued_it() {
+    let run = |wal_stage_cap: usize| {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
+        for i in 0..32 {
+            let response = runtime.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("reason-{i:02}"), value: vec![7; 16] },
+            });
+            assert!(response.status.ok, "{response:?}");
+        }
+        let report = runtime.run_storage_manager_once(1, StorageManagerOptions {
+            max_dump_buckets_per_round: wal_stage_cap,
+            min_undumped_wal_records: 1,
+            dirty_bucket_pressure: 1,
+            ..StorageManagerOptions::default()
+        });
+        assert!(report.status.ok, "{report:?}");
+        assert!(report.pressure.dirty_bucket_count >= 2, "the round must start with several dirty buckets");
+        assert!(report.executed_stages.iter().any(|stage| stage == "reclaim_index"), "{report:?}");
+        runtime.stats()
+    };
+
+    let capped = run(1);
+    assert_eq!(capped.storage_manager_index_dumps_by_wal_gate, 1,
+               "the index stage dumps what the capped reclaim_wal stage left, under the WAL gate");
+    assert_eq!(capped.storage_manager_index_dumps_forced_by_index_log, 0,
+               "a log far below max(1 MiB, last image) never forces the dump");
+    let metrics = crate::data_node::data_node_storage_lifecycle_metrics(&capped);
+    assert_eq!(metrics.get("storage_manager_index_dump_wal_gate_count").copied(), Some(1));
+    assert_eq!(metrics.get("storage_manager_index_dump_forced_index_log_count").copied(), Some(0));
+
+    let uncapped = run(4096);
+    assert_eq!(uncapped.storage_manager_index_dumps_by_wal_gate, 0,
+               "control: nothing is left dirty for the index stage, so it writes no dump");
+    assert_eq!(uncapped.storage_manager_index_dumps_forced_by_index_log, 0);
+}
 #[test]
 // shared-corpus: storage_manager_pressure_scale_evidence;
 fn runtime_storage_manager_scale_repeats_style_pressure_stages() {

@@ -1835,6 +1835,18 @@ fn record_pressure_phases(
             let response = self.apply_storage_lifecycle_with_report_details(
                 index_gc_request.clone(), detailed_report,
             );
+            // WHY THIS STAGE DUMPED, counted only when it wrote a manifest. Two paths reach the
+            // dump above: the index log over max(1 MiB, last image) forces it, or the WAL gate
+            // passes and this stage's uncapped dump takes the dirty buckets the reclaim_wal
+            // stage's per-round cap left. A long run cannot otherwise tell them apart.
+            if response.report.dump_manifest.is_some() {
+                let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+                if index_log_over_floor {
+                    stats.storage_manager_index_dumps_forced_by_index_log += 1;
+                } else {
+                    stats.storage_manager_index_dumps_by_wal_gate += 1;
+                }
+            }
             // Pruning manifests and rolling forward installs make the index log RECLAIMABLE.
             // Neither frees a byte of it: `storage_index_gc_report` is what truncates, and until
             // now nothing on this loop reached it -- so a server started as shipped grew its index
