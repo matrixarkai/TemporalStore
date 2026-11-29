@@ -603,6 +603,8 @@ mod a_real_slab_block_lost_after_the_ack_is_read_from_its_log_record;
 mod the_dirty_only_reclaim_plan_equals_the_whole_plan;
 #[path = "tests/the_reclaim_plan_listing_holds_the_shard_for_a_bounded_slice.rs"]
 mod the_reclaim_plan_listing_holds_the_shard_for_a_bounded_slice;
+#[path = "tests/the_reclaim_plan_listing_in_reads_matches_one_read.rs"]
+mod the_reclaim_plan_listing_in_reads_matches_one_read;
 #[path = "tests/the_figure_after_a_dump_is_the_bytes_appended_since_it.rs"]
 mod the_figure_after_a_dump_is_the_bytes_appended_since_it;
 #[path = "tests/a_hash_field_presence_is_read_from_its_row.rs"]

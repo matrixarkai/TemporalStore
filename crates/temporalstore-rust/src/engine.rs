@@ -3367,6 +3367,7 @@ impl TemporalEngine {
         buckets: &[u32],
     ) -> storage_reporting::LiveListing {
         let mut listing = storage_reporting::LiveListing::empty();
+        let cap = plan_listing_entries_per_hold();
         let mut next = 0usize;
         while next < buckets.len() {
             let taken = self.shards.with_state(shard_id, |shard| {
@@ -3381,7 +3382,7 @@ impl TemporalEngine {
                         .bucket_map
                         .get(&buckets[cursor])
                         .map_or(0, |node| node.block_index.len());
-                    if !chunk.is_empty() && entries.saturating_add(blocks) > PLAN_LISTING_ENTRIES_PER_HOLD {
+                    if !chunk.is_empty() && entries.saturating_add(blocks) > cap {
                         break;
                     }
                     entries = entries.saturating_add(blocks);
@@ -3398,6 +3399,10 @@ impl TemporalEngine {
             let Some((piece, cursor)) = taken else { break };
             listing.extend(piece);
             next = cursor;
+            #[cfg(test)]
+            if next < buckets.len() {
+                run_between_plan_listing_holds();
+            }
         }
         listing
     }
@@ -11631,6 +11636,40 @@ pub(crate) struct DirtyBucketPlanInputs {
 /// The most blocks one read of the shard lists for the reclaim plan. A read hold blocks every
 /// writer on the shard, so this bounds how long the plan holds them up per hold.
 pub(crate) const PLAN_LISTING_ENTRIES_PER_HOLD: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller bound for a test, so a fixture of a few thousand keys is listed in several reads.
+    pub(crate) static PLAN_LISTING_ENTRIES_PER_HOLD_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    /// Run on this thread between two reads of the listing, with no guard held: a test changes the
+    /// shard here to see what the listing does when the shard moves under it.
+    pub(crate) static BETWEEN_PLAN_LISTING_HOLDS: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn plan_listing_entries_per_hold() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = PLAN_LISTING_ENTRIES_PER_HOLD_FOR_TEST.with(|cap| cap.get()) {
+        return cap;
+    }
+    PLAN_LISTING_ENTRIES_PER_HOLD
+}
+
+#[cfg(test)]
+fn run_between_plan_listing_holds() {
+    // Taken out while it runs, so a hook that builds a plan of its own does not run itself.
+    let hook = BETWEEN_PLAN_LISTING_HOLDS.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook();
+        BETWEEN_PLAN_LISTING_HOLDS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        });
+    }
+}
 
 /// Reads of the shard the reclaim plan's listing took, and the most blocks one of them listed.
 /// Process-wide; a test resets them around one plan.
