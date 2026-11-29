@@ -3587,6 +3587,9 @@ jobs:
             engine::tests::the_tally_names_the_walks_slabs_in_every_model::a_tally_that_kept_a_dead_slab_is_seen \
             data_node::tests::an_idle_collection_round_does_not_walk_the_shard::confirming_a_slab_walks_only_the_shard_that_owns_it \
             data_node::tests::an_idle_collection_round_does_not_walk_the_shard::confirming_a_slab_of_the_second_shard_walks_only_the_second_shard \
+            data_node::tests::an_idle_collection_round_does_not_walk_the_shard::an_idle_collection_round_does_not_walk_the_shard \
+            data_node::tests::an_idle_collection_round_does_not_walk_the_shard::a_slab_that_lost_its_last_live_block_is_still_collected \
+            data_node::tests::an_idle_collection_round_does_not_walk_the_shard::a_tally_that_forgot_a_live_slab_costs_a_walk_and_not_the_slab \
             wal::tests::the_commit_window_is_honoured_by_an_uncovered_barrier \
             wal::group_write_tests::group_write_one_barrier_writes_every_buffered_record_in_one_call \
             wal::group_write_tests::group_write_a_record_that_was_never_acknowledged_is_not_on_disk \
