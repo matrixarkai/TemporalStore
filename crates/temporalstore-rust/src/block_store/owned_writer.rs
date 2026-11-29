@@ -1793,7 +1793,12 @@ mod tests {
         assert_eq!(rolled.previous_block_slab_id, first.block_slab_id());
         assert_ne!(rolled.new_block_slab_id, first.block_slab_id());
         assert_ne!(rolled.new_block_slab_id, other.block_slab_id());
-        assert_eq!((completed.1, completed.2), (2, 1), "only allocator and completion take catalog");
+        // The roll stages its durable namespace work (recover, plan, prepare, commit, confirm,
+        // cleanup) in short catalog holds, none of them across file I/O, so it takes the catalog
+        // more often than the allocator and the completion alone. What this pins is that every one
+        // of those holds finished while the peer writer stayed parked, and that the count does not
+        // drift without someone looking.
+        assert_eq!((completed.1, completed.2), (14, 1), "short catalog holds of one roll, owner lookups");
         assert!(completed.3);
         assert_eq!(fs::read(cursor_path(root.path(), 42)).unwrap(), peer_cursor);
         let next = append_deferred(&store, 7, b"target owner after roll");
