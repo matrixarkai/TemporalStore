@@ -90,7 +90,12 @@ impl TemporalEngine {
             .object_block_lookup
             .iter()
             .map(|(_, key, refs)| (Arc::clone(key), refs.clone()));
-        let entries = CapturedEntries::capture(shard, slot_refs.chain(lookup_refs));
+        let row_refs = shard.bucket_index.hashes.rows_holding_refs()
+            .chain(shard.bucket_index.sets.rows_holding_refs())
+            .chain(shard.bucket_index.zsets.rows_holding_refs())
+            .chain(shard.bucket_index.lists.rows_holding_refs())
+            .map(|(key, refs)| (Arc::clone(key), refs.clone()));
+        let entries = CapturedEntries::capture(shard, slot_refs.chain(lookup_refs).chain(row_refs));
         let metadata = BucketSummaryMetadata::capture(shard);
         Some((start, end, entries, metadata))
         })?;

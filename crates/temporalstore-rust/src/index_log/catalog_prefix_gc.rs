@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::{
-    decode_index_payload, delta_record_is_reflected_by, index_log_path, open_index_log_read,
+    decode_index_payload, delta_record_is_reflected_by, index_log_path, is_relocation_record, open_index_log_read,
     payload_says_it_is_not_a_delta, sealed_index_log_span, sync_index_gc_parent,
     CapturedPieceIdentity, IndexDeltaRecord, IndexLogError, IndexLogGcReport, IndexLogInner,
     IndexItemKind, IndexLogReadTally, IndexRecordHead, IndexSegmentSpan, IndexStreams, LocalIndexLogStore,
@@ -237,6 +237,7 @@ pub(crate) struct CatalogPrefixRound {
 pub(crate) enum PreparedCatalogPrefix {
     Ineligible,
     Blocked,
+    NeedsRelocationProof,
     Pinned,
     Scan(CatalogPrefixRound),
 }
@@ -244,6 +245,7 @@ pub(crate) enum PreparedCatalogPrefix {
 pub(crate) enum CatalogPrefixStep {
     Ineligible,
     Blocked,
+    NeedsRelocationProof,
     Pinned,
     Stale,
     Pending,
@@ -459,28 +461,29 @@ impl LocalIndexLogStore {
             if payload.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let sequence = if payload_says_it_is_not_a_delta(&payload) {
+            let (sequence, needs_relocation_proof) = if payload_says_it_is_not_a_delta(&payload) {
                 let head: IndexRecordHead = decode_index_payload(&payload)?;
                 if head.shard_id != shard_id {
                     return Ok(PreparedCatalogPrefix::Blocked);
                 }
-                head.sequence
+                (head.sequence, false)
             } else {
                 let record: IndexDeltaRecord = decode_index_payload(&payload)?;
+                let relocation = is_relocation_record(&record);
                 // The base reflects all anchored model and key-state effects at
                 // this cut. A later committed catalog replaces old catalog rows.
                 // A relocation needs its separate exact captured-piece proof.
                 if record.shard_id != shard_id
-                    || !record.relocated_from.is_empty()
-                    || !delta_record_is_reflected_by(&record, authority.wal_anchor)
-                    || (authority.is_manifest() && !covered_manifest_record(&record))
+                    || (!relocation && (!record.relocated_from.is_empty()
+                        || !delta_record_is_reflected_by(&record, authority.wal_anchor)
+                        || (authority.is_manifest() && !covered_manifest_record(&record))))
                 {
                     return Ok(PreparedCatalogPrefix::Blocked);
                 }
-                if !delta_record_is_reflected_by(&record, cut.wal_through) {
+                if !relocation && !delta_record_is_reflected_by(&record, cut.wal_through) {
                     return Ok(PreparedCatalogPrefix::Pinned);
                 }
-                record.sequence
+                (record.sequence, relocation)
             };
             let first_valid = scanned.records != 0 || sequence == scanned.span.start;
             if !first_valid || sequence <= scanned.last_sequence || sequence >= scanned.span.end {
@@ -490,6 +493,17 @@ impl LocalIndexLogStore {
             }
             scanned.last_sequence = sequence;
             scanned.records += 1;
+            if needs_relocation_proof {
+                if scanned.offset == scanned.identity.len
+                    && sequence.checked_add(1) != Some(scanned.span.end)
+                {
+                    return Err(IndexLogError::Corruption(
+                        "sealed Index extent has no verified endpoint".into(),
+                    ));
+                }
+                // A reason to request the captured-piece proof, never authority by itself.
+                return Ok(PreparedCatalogPrefix::NeedsRelocationProof);
+            }
         }
         if scanned.offset == scanned.identity.len
             && scanned.last_sequence.checked_add(1) != Some(scanned.span.end)

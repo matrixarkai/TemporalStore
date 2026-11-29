@@ -37,6 +37,15 @@ fn seed(engine: &TemporalEngine) {
     assert_eq!(engine.registration_count_for_test(1), 8);
 }
 
+fn check_extra(engine: &TemporalEngine, key: &str, expected: &[u8]) {
+    engine.cache().invalidate_shard(1).unwrap();
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1, command: Command::StringGet { key: key.into() },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+    assert_eq!(response.response, CommandResponse::Bytes { value: Some(expected.to_vec()) });
+}
+
 fn check(engine: &TemporalEngine, updated: bool) {
     engine.cache().invalidate_shard(1).unwrap();
     for index in 0..8 {
@@ -144,9 +153,9 @@ fn a_write_during_the_catalog_barrier_keeps_its_fallback() {
 /// A DURABLE RELOCATION RECORD DOES NOT STOP THE INDEX LOG FROM BEING RECLAIMED, AND IS ITSELF
 /// RECLAIMED BY THE NEXT DUMP. The bounded prefix step refuses a prefix holding a relocation record
 /// (it needs the captured-piece proof only the relocation-aware sweep has) and reports it Blocked.
-/// The dump used to treat Blocked as "skip this round" and ran no sweep at all, so once compaction
+/// The dump used to treat this relocation-specific refusal as "skip this round", so once compaction
 /// wrote its first relocation record the record was never unlinked and the log stopped shrinking.
-/// Dropping `Blocked` from the sweep fallback in `dump_and_reclaim_catalog_inner` turns this red.
+/// Removing NeedsRelocationProof from the captured sweep dispatch turns this red.
 #[test]
 fn a_relocation_record_is_unlinked_by_the_next_dump_and_does_not_stop_reclaim() {
     struct SegmentOverride;
@@ -163,15 +172,14 @@ fn a_relocation_record_is_unlinked_by_the_next_dump_and_does_not_stop_reclaim() 
     // Every append seals its piece, so the relocation record sits in a sealed piece the dump's
     // relocation capture can name.
     crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
-    let item = {
-        let shards = engine.shards_write_marked();
-        let shard = shards.get(&1).unwrap();
+    let item = engine.shards.with_state(1, |shard| {
+        let shard = shard.unwrap();
         let mut items = crate::engine::collect_upsert_index_items(
             shard, 1, &[("string", "key-0".to_string(), None)], 0, u32::MAX,
         );
         assert_eq!(items.len(), 1);
         items.remove(0)
-    };
+    });
     // A relocation onto the block's own address: the fold applies it as a no-op, so only its life in
     // the log is under test.
     let sequence = engine
@@ -194,8 +202,11 @@ fn a_relocation_record_is_unlinked_by_the_next_dump_and_does_not_stop_reclaim() 
         report.index_log_records_removed
     );
     check(&engine, false);
+    check_extra(&engine, "after-the-relocation", b"value");
     drop(engine);
-    check(&open(dir.path(), "restart-cache", false), false);
+    let recovered = open(dir.path(), "restart-cache", false);
+    check(&recovered, false);
+    check_extra(&recovered, "after-the-relocation", b"value");
 }
 
 /// THE INDEX LOG STAYS BOUNDED WHILE COMPACTION KEEPS WRITING RELOCATION RECORDS. Each round appends
@@ -219,14 +230,13 @@ fn the_index_log_stays_bounded_while_relocation_records_keep_arriving() {
     crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
     let mut pieces_after_round = Vec::new();
     for round in 0..6 {
-        let item = {
-            let shards = engine.shards_write_marked();
-            let shard = shards.get(&1).unwrap();
+        let item = engine.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
             let mut items = crate::engine::collect_upsert_index_items(
                 shard, 1, &[("string", "key-0".to_string(), None)], 0, u32::MAX,
             );
             items.remove(0)
-        };
+        });
         engine
             .index_log_store
             .append_relocation(1, vec![item.clone()], vec![item], vec![String::new()])
@@ -243,8 +253,53 @@ fn the_index_log_stays_bounded_while_relocation_records_keep_arriving() {
         "sealed index-log pieces grew with the rounds: {pieces_after_round:?}"
     );
     check(&engine, false);
+    for round in 0..6 {
+        check_extra(&engine, &format!("round-{round}"), b"value");
+    }
     drop(engine);
-    check(&open(dir.path(), "restart-cache", false), false);
+    let recovered = open(dir.path(), "restart-cache", false);
+    check(&recovered, false);
+    for round in 0..6 {
+        check_extra(&recovered, &format!("round-{round}"), b"value");
+    }
+}
+
+#[test]
+fn a_zero_prefix_budget_does_not_escalate_to_the_reflected_sweep() {
+    struct ResetBudget(Option<usize>);
+    impl Drop for ResetBudget {
+        fn drop(&mut self) { CATALOG_PREFIX_BUDGET_FOR_TEST.with(|budget| budget.set(self.0)); }
+    }
+    struct ResetSegment;
+    impl Drop for ResetSegment {
+        fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }
+    }
+    let _placement = crate::engine::value_once_in_test(false);
+    let _segment = ResetSegment;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), "cache", false);
+    seed(&engine);
+    crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
+    put(&engine, "zero-budget-late", "kept");
+    let original: std::collections::BTreeSet<_> = engine.index_log_store
+        .read_delta_records(1, 0).unwrap().into_iter().map(|record| record.sequence).collect();
+    assert!(original.len() > 1);
+    assert!(engine.shards.with_state(1, |state| state.unwrap().checkpoint_wal_sequence().unwrap() > 0));
+    let _budget = ResetBudget(CATALOG_PREFIX_BUDGET_FOR_TEST.with(|budget| budget.replace(Some(0))));
+    let sweeps = crate::index_log::probe::sweep_entries_post_dump();
+    let report = engine.dump_and_reclaim_catalog_inner(1, 0, true).unwrap();
+    assert_eq!(crate::index_log::probe::sweep_entries_post_dump(), sweeps);
+    assert!(report.index_log_rewrite_skipped);
+    assert_eq!(report.index_log_records_removed, 0);
+    let surviving: std::collections::BTreeSet<_> = engine.index_log_store
+        .read_delta_records(1, 0).unwrap().into_iter().map(|record| record.sequence).collect();
+    assert!(original.is_subset(&surviving));
+    check(&engine, false);
+    check_extra(&engine, "zero-budget-late", b"kept");
+    drop(engine);
+    let recovered = open(dir.path(), "restart-cache", false);
+    check(&recovered, false);
+    check_extra(&recovered, "zero-budget-late", b"kept");
 }
 
 #[cfg(unix)]
