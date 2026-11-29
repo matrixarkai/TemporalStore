@@ -706,7 +706,10 @@ impl TemporalEngine {
             // The tally names the slabs below the floor it calls dead; only those are looked for,
             // in bucket slices. The whole walk is the fallback when the tally cannot be confirmed.
             let reclaim_live_refs = self
-                .live_block_slab_ids_confirming_candidates(|tally| {
+                .live_block_slab_ids_confirming_within(
+                    ConfirmPurpose::Collect,
+                    SLAB_CONFIRM_BUCKETS_PER_ROUND,
+                    |tally| {
                     reclaimable_block_slab_ids
                         .iter()
                         .copied()
@@ -714,7 +717,9 @@ impl TemporalEngine {
                             *block_slab_id < retain_from_block_slab_id && !tally.contains(block_slab_id)
                         })
                         .collect()
-                })
+                    },
+                )
+                .map(|confirmed| confirmed.live)
                 .unwrap_or_else(|| self.live_block_slab_ids_all_shards());
             match self.block_store.gc_slabs_before_with_live_refs_policy_limited(
                 retain_from_block_slab_id,

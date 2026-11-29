@@ -1470,20 +1470,38 @@ impl TemporalEngine {
         // A quarantine that can age out is checked by slab: the tally names which quarantined slabs
         // it calls dead, and only those are looked for in bucket slices. A referenced one stays
         // live, so the store-level check restores it instead of destroying it.
-        let mut live_block_slab_ids = approximate_live_set.unwrap_or_else(|| {
-            let quarantined = self.block_store.delayed_destroy_slab_ids().ok();
-            quarantined
-                .and_then(|quarantined| {
-                    self.live_block_slab_ids_confirming_candidates(|tally| {
-                        quarantined
-                            .iter()
-                            .copied()
-                            .filter(|block_slab_id| !tally.contains(block_slab_id))
-                            .collect()
-                    })
-                })
-                .unwrap_or_else(|| self.live_block_slab_ids_all_shards())
-        });
+        let mut live_block_slab_ids = match approximate_live_set {
+            Some(approximate) => approximate,
+            None => {
+                let quarantined = self.block_store.delayed_destroy_slab_ids().ok();
+                let confirmed = quarantined.and_then(|quarantined| {
+                    self.live_block_slab_ids_confirming_within(
+                        ConfirmPurpose::Purge,
+                        SLAB_CONFIRM_BUCKETS_PER_ROUND,
+                        |tally| {
+                            quarantined
+                                .iter()
+                                .copied()
+                                .filter(|block_slab_id| !tally.contains(block_slab_id))
+                                .collect()
+                        },
+                    )
+                });
+                match confirmed {
+                    // A pass still in flight would name every quarantined candidate live, and a
+                    // live name in the purge RESTORES a slab: that would undo the collector's
+                    // quarantine every unfinished round. So the purge waits for the pass instead.
+                    Some(confirmed) if confirmed.pending => {
+                        return Ok(crate::block_store::BlockStorePurgeDelayedDestroyReport {
+                            max_slabs_per_round: crate::block_store::DELAYED_DESTROY_MAX_SLABS_PER_ROUND,
+                            ..Default::default()
+                        });
+                    }
+                    Some(confirmed) => confirmed.live,
+                    None => self.live_block_slab_ids_all_shards(),
+                }
+            }
+        };
         let manifests = match list_reclaim_manifests_at(&self.index_dir) {
             Ok(manifests) => manifests,
             // Recovery can skip damaged dumps; physical deletion cannot assume they own nothing.
