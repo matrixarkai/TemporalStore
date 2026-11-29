@@ -2941,6 +2941,7 @@ impl TemporalEngine {
                 Some(
                     shard
                         .strings()
+                        .iter()
                         .filter(|(_, slot)| {
                             crate::wal_record::is_wal_resident(slot.address().block_slab_id())
                         })
