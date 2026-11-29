@@ -1448,10 +1448,7 @@ fn record_pressure_phases(
             let manifest_pinned_block_slab_ids = self
                 .inner
                 .engine
-                .list_bucket_dump_manifests(shard_id)
-                .into_iter()
-                .flat_map(|manifest| manifest.block_slab_ids.into_iter())
-                .collect::<std::collections::BTreeSet<_>>();
+                .bucket_dump_manifest_block_slab_ids(shard_id);
             // THE HIGHEST COLLECTABLE STALE SLAB, NOT THE LOWEST, and this is what lets a
             // per-round budget mean anything here.
             //
