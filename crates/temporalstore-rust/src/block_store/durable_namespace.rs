@@ -1,0 +1,1634 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+use super::*;
+use std::fs::{self, File};
+use std::path::Path;
+
+const FORMAT: &[u8] = b"TS-SLAB-IDENTITY-2\n";
+
+#[cfg(test)]
+#[path = "durable_namespace_tests.rs"]
+mod tests;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub(super) enum Binding {
+    Root {
+        token: String,
+    },
+    Quarantine {
+        token: String,
+        name: String,
+        arrived_ms: u64,
+    },
+    Lazy {
+        token: String,
+    },
+    LegacyAmbiguous,
+    Absent,
+}
+
+impl Default for Binding {
+    fn default() -> Self {
+        Self::Absent
+    }
+}
+
+impl Binding {
+    fn object(&self) -> Option<&str> {
+        match self {
+            Self::Root { token } | Self::Quarantine { token, .. } => Some(token),
+            _ => None,
+        }
+    }
+    fn validate(&self, id: u64) -> Result<(), String> {
+        match self {
+            Self::Root { token } | Self::Lazy { token } => valid_token(token),
+            Self::Quarantine { token, name, .. } => {
+                valid_token(token)?;
+                valid_name(id, name)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct History {
+    pub id: u64,
+    pub token: String,
+    pub name: String,
+    pub arrived_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub(super) enum Action {
+    Install,
+    BindLazy,
+    DestroyRoot,
+    Quarantine,
+    Restore,
+    Purge { entry: History },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Intent {
+    pub id: u64,
+    pub nonce: String,
+    pub before: Binding,
+    pub after: Binding,
+    pub before_descriptor: Option<BlockStoreSlabDescriptor>,
+    pub action: Action,
+    pub created_reservation_owner: Option<u64>,
+}
+
+impl Intent {
+    pub(super) fn capture_new_reservation(
+        &mut self,
+        root: &Path,
+        owner: Option<u64>,
+    ) -> Result<(), BlockStoreError> {
+        let path = owned_writer::reservation_path(root, self.id);
+        if owner.is_some() && !path.try_exists()? {
+            if path.with_extension("writing").try_exists()? {
+                return Err(invalid("unresolved ownership reservation staging file"));
+            }
+            self.created_reservation_owner = owner;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Catalog {
+    pub highwater: Option<u64>,
+    pub current: BTreeMap<u64, Binding>,
+    pub history: BTreeMap<String, History>,
+    pub pending: BTreeMap<u64, Intent>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Slot {
+    id: u64,
+    binding: Binding,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiskCatalog {
+    highwater: Option<u64>,
+    current: Vec<Slot>,
+    history: Vec<History>,
+    pending: Vec<Intent>,
+}
+
+fn valid_token(token: &str) -> Result<(), String> {
+    if token.len() == 32 && token.bytes().all(|c| c.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err("invalid physical incarnation token".into())
+    }
+}
+
+fn valid_name(id: u64, name: &str) -> Result<(), String> {
+    if Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name)
+        && !name.contains(['/', '\\'])
+        && delayed_destroy_slab_id_from_name(std::ffi::OsStr::new(name)) == Some(id)
+    {
+        Ok(())
+    } else {
+        Err("invalid quarantine locator".into())
+    }
+}
+
+fn invalid(reason: impl Into<String>) -> BlockStoreError {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, reason.into()).into()
+}
+
+pub(super) fn token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+pub(super) fn marker(root: &Path) -> PathBuf {
+    root.join(".block_segment_identity_v2")
+}
+pub(super) fn objects(root: &Path) -> PathBuf {
+    root.join(".block_segment_identity")
+}
+pub(super) fn object(root: &Path, id: u64, token: &str) -> PathBuf {
+    objects(root).join(format!("{id:020}.{token}.seg"))
+}
+fn temporary(root: &Path, plan: &Intent) -> PathBuf {
+    root.join(format!(
+        ".block_segment_install.{}.{:020}.tmp",
+        plan.nonce, plan.id
+    ))
+}
+
+impl Catalog {
+    pub(super) fn delayed_reports(
+        &self,
+        root: &Path,
+    ) -> Result<Vec<BlockStoreDelayedDestroySlabReport>, BlockStoreError> {
+        let mut reports = Vec::new();
+        for (&id, binding) in &self.current {
+            if let Binding::Quarantine { name, .. } = binding {
+                let path = delayed_destroy_dir(root).join(name);
+                let metadata = fs::metadata(&path)?;
+                reports.push(BlockStoreDelayedDestroySlabReport {
+                    block_slab_id: id,
+                    physical_bytes: metadata.len(),
+                    modified_unix_ms: file_modified_unix_ms(&path),
+                });
+            }
+        }
+        Ok(reports)
+    }
+
+    pub(super) fn apply_lifecycle(&self, slabs: &mut SlabCatalog) -> bool {
+        let mut changed = false;
+        for mut row in slabs.values_mut() {
+            changed |= self.apply_lifecycle_row(row.block_slab_id, &mut row);
+        }
+        changed
+    }
+
+    pub(super) fn apply_lifecycle_row(
+        &self,
+        id: u64,
+        row: &mut BlockStoreSlabDescriptor,
+    ) -> bool {
+        let old = (row.state, row.updated_unix_ms);
+        match self.current.get(&id) {
+            Some(Binding::Root { .. }) => {
+                if row.state != BlockStoreSlabState::Active {
+                    row.state = BlockStoreSlabState::Sealed;
+                }
+            }
+            Some(Binding::Quarantine { arrived_ms, .. }) => {
+                row.state = BlockStoreSlabState::DelayedDestroy;
+                row.updated_unix_ms = Some(*arrived_ms);
+            }
+            Some(Binding::Lazy { .. }) => row.state = BlockStoreSlabState::Sealed,
+            Some(Binding::LegacyAmbiguous) => row.state = BlockStoreSlabState::DelayedDestroy,
+            _ if self.highwater.is_some_and(|high| id <= high) => {
+                row.state = BlockStoreSlabState::Purged
+            }
+            _ => {}
+        }
+        old != (row.state, row.updated_unix_ms)
+    }
+
+    pub(super) fn encode(&self) -> Result<Vec<u8>, BlockStoreError> {
+        self.validate().map_err(invalid)?;
+        let disk = DiskCatalog {
+            highwater: self.highwater,
+            current: self
+                .current
+                .iter()
+                .map(|(&id, binding)| Slot {
+                    id,
+                    binding: binding.clone(),
+                })
+                .collect(),
+            history: self.history.values().cloned().collect(),
+            pending: self.pending.values().cloned().collect(),
+        };
+        serde_json::to_vec(&disk).map_err(|error| invalid(error.to_string()))
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let disk: DiskCatalog = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        let mut catalog = Self::default();
+        catalog.highwater = disk.highwater;
+        for slot in disk.current {
+            if catalog.current.insert(slot.id, slot.binding).is_some() {
+                return Err("duplicate incarnation slot".into());
+            }
+        }
+        for entry in disk.history {
+            if catalog.history.insert(entry.name.clone(), entry).is_some() {
+                return Err("duplicate quarantine identity".into());
+            }
+        }
+        for intent in disk.pending {
+            if catalog.pending.insert(intent.id, intent).is_some() {
+                return Err("duplicate namespace intent".into());
+            }
+        }
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self
+            .highwater
+            .is_some_and(|id| id > MAX_ADDRESSABLE_BLOCK_SLAB_ID)
+        {
+            return Err("identity high-water mark is out of range".into());
+        }
+        for (&id, binding) in &self.current {
+            if id > MAX_ADDRESSABLE_BLOCK_SLAB_ID {
+                return Err("incarnation slab ID is out of range".into());
+            }
+            if self.highwater.is_none_or(|high| id > high) {
+                return Err("incarnation exceeds its durable high-water mark".into());
+            }
+            binding.validate(id)?;
+            if let Binding::Quarantine {
+                token,
+                name,
+                arrived_ms,
+            } = binding
+            {
+                let entry = self
+                    .history
+                    .get(name)
+                    .ok_or("current quarantine has no identity")?;
+                if entry.id != id || &entry.token != token || entry.arrived_ms != *arrived_ms {
+                    return Err("current quarantine identity disagrees".into());
+                }
+            }
+        }
+        for (name, entry) in &self.history {
+            if name != &entry.name || entry.id > MAX_ADDRESSABLE_BLOCK_SLAB_ID {
+                return Err("invalid quarantine identity key".into());
+            }
+            if self.highwater.is_none_or(|high| entry.id > high) {
+                return Err("history exceeds its durable high-water mark".into());
+            }
+            valid_name(entry.id, name)?;
+            valid_token(&entry.token)?;
+        }
+        for (&id, intent) in &self.pending {
+            if intent.created_reservation_owner.is_some()
+                && !matches!(intent.action, Action::Install)
+            {
+                return Err("ownership reservation is not an install intent".into());
+            }
+            if id != intent.id || id > MAX_ADDRESSABLE_BLOCK_SLAB_ID {
+                return Err("invalid namespace intent key".into());
+            }
+            if self.highwater.is_none_or(|high| id > high) {
+                return Err("intent exceeds its durable high-water mark".into());
+            }
+            valid_token(&intent.nonce)?;
+            intent.before.validate(id)?;
+            intent.after.validate(id)?;
+            if self.current.get(&id).cloned().unwrap_or_default() != intent.before {
+                return Err("namespace intent lost its committed predecessor".into());
+            }
+            let coherent = match (&intent.action, &intent.before, &intent.after) {
+                (Action::Install, _, Binding::Root { .. }) => true,
+                (Action::BindLazy, _, Binding::Lazy { .. }) => true,
+                (Action::DestroyRoot, Binding::Root { .. }, Binding::Absent) => true,
+                (
+                    Action::Quarantine,
+                    Binding::Root { token: old },
+                    Binding::Quarantine {
+                        token: new, name, ..
+                    },
+                ) => {
+                    old == new
+                        && name
+                            == &format!("block_segment_{id:020}.seg.deleted.{new}.{}", intent.nonce)
+                }
+                (
+                    Action::Restore,
+                    Binding::Quarantine { token: old, .. },
+                    Binding::Root { token: new },
+                ) => old == new,
+                (Action::Purge { entry }, before, after) => {
+                    self.history.get(&entry.name) == Some(entry)
+                        && entry.id == id
+                        && match before {
+                            Binding::Quarantine { name, .. } if name == &entry.name => {
+                                *after == Binding::Absent
+                            }
+                            _ => before == after,
+                        }
+                }
+                _ => false,
+            };
+            if !coherent {
+                return Err("incoherent namespace transition".into());
+            }
+            if intent
+                .before_descriptor
+                .as_ref()
+                .is_some_and(|row| row.block_slab_id != id)
+            {
+                return Err("namespace intent descriptor belongs to another slab".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn referenced_objects(&self) -> BTreeSet<(u64, String)> {
+        let mut keep = BTreeSet::new();
+        for (&id, binding) in &self.current {
+            if let Some(token) = binding.object() {
+                keep.insert((id, token.into()));
+            }
+        }
+        for entry in self.history.values() {
+            keep.insert((entry.id, entry.token.clone()));
+        }
+        for intent in self.pending.values() {
+            for binding in [&intent.before, &intent.after] {
+                if let Some(token) = binding.object() {
+                    keep.insert((intent.id, token.into()));
+                }
+            }
+        }
+        keep
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct IoCounts {
+    pub publications: u64,
+    pub metadata_syncs: u64,
+    pub directory_syncs: u64,
+    pub data_syncs: u64,
+    pub links: u64,
+}
+#[cfg(test)]
+thread_local! { static COUNTS: std::cell::Cell<IoCounts> = const { std::cell::Cell::new(IoCounts { publications: 0, metadata_syncs: 0, directory_syncs: 0, data_syncs: 0, links: 0 }) }; }
+#[cfg(test)]
+pub(super) fn counts() -> IoCounts {
+    COUNTS.with(|counts| counts.replace(IoCounts::default()))
+}
+
+#[cfg(test)]
+pub(super) fn adopt_legacy_fixture(store: &BlockStore) {
+    // Scale fixtures seed files directly instead of issuing N whole-catalog
+    // installs. Give that setup the same identity proof as a cold legacy open.
+    let (slabs, previous) = {
+        let inner = store.catalog();
+        assert!(inner.namespace.pending.is_empty());
+        assert!(inner.read_pins.is_empty());
+        (inner.slabs.snapshot(), inner.namespace.clone())
+    };
+    let mut catalog = migrate(&store.read_view.root, &slabs, Some(&previous), false).unwrap();
+    catalog.current.extend(previous.current);
+    catalog.history.extend(previous.history);
+    catalog.highwater = catalog.highwater.max(previous.highwater);
+    let mut tickets = catalog
+        .current
+        .keys()
+        .map(|id| store.slab_operation(*id).unwrap())
+        .collect::<Vec<_>>();
+    for ticket in &mut tickets {
+        ticket.advance(store);
+    }
+    let mut inner = store.catalog();
+    inner.namespace = catalog;
+    inner.persist_slab_manifest_counted().unwrap();
+    for ticket in &tickets {
+        ticket
+            .bind_durable(store, &inner.namespace.current[&ticket.completion().slab()])
+            .unwrap();
+        ticket.confirm_namespace(store).unwrap();
+    }
+    drop(inner);
+    let catalog = store.catalog().namespace.clone();
+    cleanup_objects(
+        &store.read_view.root,
+        &catalog,
+        orphan_objects(&store.read_view.root).unwrap(),
+    )
+    .unwrap();
+}
+#[cfg(test)]
+pub(super) fn note_publication() {
+    COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.publications += 1;
+        counts.set(value);
+    });
+}
+#[cfg(test)]
+pub(super) fn note_metadata_sync() {
+    COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.metadata_syncs += 1;
+        counts.set(value);
+    });
+}
+
+pub(super) fn sync_dir(root: &Path) -> Result<(), BlockStoreError> {
+    let file = File::open(root)?;
+    #[cfg(test)]
+    {
+        COUNTS.with(|counts| {
+            let mut value = counts.get();
+            value.directory_syncs += 1;
+            counts.set(value);
+        });
+        slab_operations::error("identity_directory_sync")?;
+    }
+    paths::note_directory_sync();
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn note_owned_directory_barrier() {
+    COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.directory_syncs += 1;
+        counts.set(value);
+    });
+}
+
+pub(super) fn sync_names(
+    root: &Path,
+    root_changed: bool,
+    trash_changed: bool,
+) -> Result<(), BlockStoreError> {
+    #[cfg(test)]
+    if root_changed || trash_changed {
+        slab_operations::error("namespace_sync")?;
+    }
+    if root_changed {
+        sync_dir(root)?;
+    }
+    if trash_changed {
+        sync_dir(&delayed_destroy_dir(root))?;
+    }
+    Ok(())
+}
+
+fn hard_link(from: &Path, to: &Path) -> Result<(), BlockStoreError> {
+    #[cfg(test)]
+    COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.links += 1;
+        counts.set(value);
+    });
+    fs::hard_link(from, to)?;
+    Ok(())
+}
+
+fn same_file(a: &Path, b: &Path) -> Result<bool, BlockStoreError> {
+    let a = fs::symlink_metadata(a)?;
+    let b = fs::symlink_metadata(b)?;
+    same_file_metadata(&a, &b)
+}
+
+fn same_file_metadata(a: &std::fs::Metadata, b: &std::fs::Metadata) -> Result<bool, BlockStoreError> {
+    if !a.file_type().is_file() || !b.file_type().is_file() {
+        return Err(invalid("incarnation alias is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "durable slab identity requires stable file identity support",
+        )
+        .into())
+    }
+}
+
+pub(super) fn require_open_alias(root: &Path, id: u64, token: &str, file: &File) -> Result<(), BlockStoreError> {
+    if same_file_metadata(&fs::symlink_metadata(object(root, id, token))?, &file.metadata()?)? {
+        Ok(())
+    } else {
+        Err(invalid("opened slab does not match its committed incarnation"))
+    }
+}
+
+fn require_alias(root: &Path, id: u64, token: &str, path: &Path) -> Result<(), BlockStoreError> {
+    if same_file(&object(root, id, token), path)? {
+        Ok(())
+    } else {
+        Err(invalid(
+            "physical alias does not match its committed incarnation",
+        ))
+    }
+}
+
+fn remove_alias(root: &Path, id: u64, token: &str, path: &Path) -> Result<bool, BlockStoreError> {
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    require_alias(root, id, token, path)?;
+    fs::remove_file(path)?;
+    Ok(true)
+}
+
+fn ensure_alias(
+    root: &Path,
+    plan: &Intent,
+    token: &str,
+    path: &Path,
+) -> Result<bool, BlockStoreError> {
+    let anchor = object(root, plan.id, token);
+    if path.try_exists()? {
+        if same_file(&anchor, path)? {
+            return Ok(false);
+        }
+        let allowed = match (&plan.action, plan.after.object()) {
+            (Action::Install, Some(candidate)) if path == slab_path(root, plan.id) => {
+                same_file(&object(root, plan.id, candidate), path)?
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(invalid("recovery encountered an unrelated physical alias"));
+        }
+    }
+    let temp = temporary(root, plan);
+    if temp.try_exists()? {
+        remove_alias(root, plan.id, token, &temp)?;
+    }
+    hard_link(&anchor, &temp)?;
+    fs::rename(&temp, path)?;
+    Ok(true)
+}
+
+fn clean_temporary(root: &Path, plan: &Intent) -> Result<bool, BlockStoreError> {
+    let path = temporary(root, plan);
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    let tokens = [
+        plan.before.object(),
+        plan.after.object(),
+        match &plan.action {
+            Action::Purge { entry } => Some(entry.token.as_str()),
+            _ => None,
+        },
+    ];
+    for token in tokens.into_iter().flatten() {
+        let anchor = object(root, plan.id, token);
+        if anchor.try_exists()? && same_file(&anchor, &path)? {
+            fs::remove_file(path)?;
+            return Ok(true);
+        }
+    }
+    Err(invalid("unrecognized pending namespace temporary"))
+}
+
+fn rollback(
+    root: &Path,
+    plan: &Intent,
+    tally: &mut BlockStoreReadTally,
+) -> Result<(bool, bool), BlockStoreError> {
+    let mut root_changed = clean_temporary(root, plan)?;
+    let mut trash_changed = false;
+    match &plan.before {
+        Binding::Root { token } => {
+            root_changed |= ensure_alias(root, plan, token, &slab_path(root, plan.id))?
+        }
+        Binding::Quarantine { token, name, .. } => {
+            let changed = ensure_alias(root, plan, token, &delayed_destroy_dir(root).join(name))?;
+            root_changed |= changed;
+            trash_changed |= changed;
+            if let Some(candidate) = plan.after.object() {
+                root_changed |= remove_alias(root, plan.id, candidate, &slab_path(root, plan.id))?;
+            }
+        }
+        _ => {
+            if let Some(candidate) = plan.after.object() {
+                root_changed |= remove_alias(root, plan.id, candidate, &slab_path(root, plan.id))?;
+            }
+        }
+    }
+    if let Action::Quarantine = &plan.action {
+        if let Binding::Quarantine { token, name, .. } = &plan.after {
+            trash_changed |=
+                remove_alias(root, plan.id, token, &delayed_destroy_dir(root).join(name))?;
+        }
+    }
+    if let Action::Purge { entry } = &plan.action {
+        let changed = ensure_alias(
+            root,
+            plan,
+            &entry.token,
+            &delayed_destroy_dir(root).join(&entry.name),
+        )?;
+        root_changed |= changed;
+        trash_changed |= changed;
+    }
+    if let Some(owner) = plan.created_reservation_owner {
+        let expected = super::record::encode_slab_owner(plan.id, owner);
+        let published = owned_writer::reservation_path(root, plan.id);
+        for (path, partial) in [
+            (published.clone(), false),
+            (published.with_extension("writing"), true),
+        ] {
+            match read_block_store_file(&path, tally)
+                .map(|read| read.into_bytes_charged_to_the_process_only())
+            {
+                Ok(bytes) if bytes == expected || (partial && expected.starts_with(&bytes)) => {
+                    fs::remove_file(path)?;
+                    root_changed = true;
+                }
+                Ok(_) => {
+                    return Err(invalid(
+                        "pending ownership reservation has unrelated contents",
+                    ))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    // A prior attempt may have changed names but failed its directory barrier.
+    // Retried recovery owes that barrier even when the aliases already match.
+    match plan.action {
+        Action::Install | Action::DestroyRoot => root_changed = true,
+        Action::Quarantine | Action::Restore => {
+            root_changed = true;
+            trash_changed = true;
+        }
+        Action::Purge { .. } => trash_changed = true,
+        Action::BindLazy => {}
+    }
+    Ok((root_changed, trash_changed))
+}
+
+fn marker_enabled(root: &Path, tally: &mut BlockStoreReadTally) -> Result<bool, BlockStoreError> {
+    match read_block_store_file(&marker(root), tally)
+        .map(|read| read.into_bytes_charged_to_the_process_only())
+    {
+        Ok(bytes) if bytes == FORMAT => Ok(true),
+        Ok(_) => Err(invalid("invalid slab identity format marker")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn enable_marker(root: &Path) -> Result<(), BlockStoreError> {
+    if marker_enabled(root, &mut BlockStoreReadTally::start())? {
+        return Ok(());
+    }
+    let path = marker(root);
+    let temp = root.join(format!(".block_segment_identity_format.{}.tmp", token()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    file.write_all(FORMAT)?;
+    file.sync_all()?;
+    fs::rename(temp, path)?;
+    sync_dir(root)
+}
+
+fn migrate_anchor(root: &Path, id: u64, path: &Path) -> Result<String, BlockStoreError> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(invalid("legacy slab is not a regular file"));
+    }
+    let token = token();
+    #[cfg(test)]
+    COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.data_syncs += 1;
+        counts.set(value);
+    });
+    File::open(path)?.sync_all()?;
+    hard_link(path, &object(root, id, &token))?;
+    Ok(token)
+}
+
+fn migrate(
+    root: &Path,
+    slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
+    trusted: Option<&Catalog>,
+    trusted_legacy_descriptors: bool,
+) -> Result<Catalog, BlockStoreError> {
+    fs::create_dir_all(objects(root))?;
+    let mut catalog = Catalog::default();
+    let roots = slab_ids_at(root)?.into_iter().collect::<BTreeSet<_>>();
+    let mut legacy_paths = Vec::new();
+    let mut trash = BTreeMap::<u64, Vec<History>>::new();
+    let trash_entries = match fs::read_dir(delayed_destroy_dir(root)) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    for entry in trash_entries.into_iter().flatten() {
+        let entry = entry?;
+        if let Some(id) = delayed_destroy_slab_id_from_name(&entry.file_name()) {
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| invalid("non-UTF8 legacy quarantine locator"))?;
+            valid_name(id, &name).map_err(invalid)?;
+            if roots.contains(&id) {
+                let Some(Binding::Root { token }) =
+                    trusted.and_then(|catalog| catalog.current.get(&id))
+                else {
+                    return Err(invalid(
+                        "legacy root and quarantine have ambiguous incarnation authority",
+                    ));
+                };
+                require_alias(root, id, token, &slab_path(root, id))?;
+            }
+            legacy_paths.push((id, name, entry.path()));
+        }
+    }
+    let mut counts = BTreeMap::<u64, usize>::new();
+    for (id, _, _) in &legacy_paths {
+        *counts.entry(*id).or_default() += 1;
+    }
+    for &id in &roots {
+        let token = migrate_anchor(root, id, &slab_path(root, id))?;
+        catalog.current.insert(id, Binding::Root { token });
+    }
+    for (id, name, path) in legacy_paths {
+        let token = migrate_anchor(root, id, &path)?;
+        let arrived_ms = slabs
+            .get(&id)
+            .filter(|_| trusted_legacy_descriptors && counts.get(&id) == Some(&1))
+            .filter(|row| row.state == BlockStoreSlabState::DelayedDestroy)
+            .and_then(|row| row.updated_unix_ms)
+            .unwrap_or_else(now_unix_ms);
+        let history = History {
+            id,
+            token,
+            name: name.clone(),
+            arrived_ms,
+        };
+        trash.entry(id).or_default().push(history.clone());
+        catalog.history.insert(name, history);
+    }
+    for (&id, entries) in &trash {
+        if roots.contains(&id) {
+            continue;
+        }
+        if entries.len() == 1 {
+            let entry = &entries[0];
+            catalog.current.insert(
+                id,
+                Binding::Quarantine {
+                    token: entry.token.clone(),
+                    name: entry.name.clone(),
+                    arrived_ms: entry.arrived_ms,
+                },
+            );
+        } else {
+            catalog.current.insert(id, Binding::LegacyAmbiguous);
+        }
+    }
+    for (&id, row) in slabs {
+        if !catalog.current.contains_key(&id) && row.state != BlockStoreSlabState::Purged {
+            catalog.current.insert(id, Binding::LegacyAmbiguous);
+        }
+    }
+    catalog.highwater = slabs
+        .keys()
+        .copied()
+        .chain(roots.iter().copied())
+        .chain(trash.keys().copied())
+        .max();
+    sync_dir(&objects(root))?;
+    catalog.validate().map_err(invalid)?;
+    Ok(catalog)
+}
+
+fn ensure_committed_alias(
+    root: &Path,
+    id: u64,
+    token: &str,
+    path: &Path,
+) -> Result<bool, BlockStoreError> {
+    let anchor = object(root, id, token);
+    if !fs::symlink_metadata(&anchor)?.file_type().is_file() {
+        return Err(invalid("committed incarnation anchor is not regular"));
+    }
+    if path.try_exists()? {
+        require_alias(root, id, token, path)?;
+        return Ok(false);
+    }
+    hard_link(&anchor, path)?;
+    Ok(true)
+}
+
+fn verify_committed(root: &Path, catalog: &Catalog) -> Result<(bool, bool), BlockStoreError> {
+    let mut root_changed = false;
+    let mut trash_changed = false;
+    for id in slab_ids_at(root)? {
+        if !matches!(catalog.current.get(&id), Some(Binding::Root { .. })) {
+            return Err(invalid(
+                "unbound physical root in an identity-enabled store",
+            ));
+        }
+    }
+    for (&id, binding) in &catalog.current {
+        if let Binding::Root { token } = binding {
+            root_changed |= ensure_committed_alias(root, id, token, &slab_path(root, id))?;
+        }
+    }
+    for entry in catalog.history.values() {
+        trash_changed |= ensure_committed_alias(
+            root,
+            entry.id,
+            &entry.token,
+            &delayed_destroy_dir(root).join(&entry.name),
+        )?;
+    }
+    Ok((root_changed, trash_changed))
+}
+
+fn cleanup_objects(
+    root: &Path,
+    catalog: &Catalog,
+    candidates: impl IntoIterator<Item = (u64, String)>,
+) -> Result<(), BlockStoreError> {
+    let referenced = catalog.referenced_objects();
+    let mut changed = false;
+    for (id, token) in candidates {
+        if referenced.contains(&(id, token.clone())) {
+            continue;
+        }
+        // Missing candidates may have been unlinked by a failed sync attempt.
+        changed = true;
+        let path = object(root, id, &token);
+        match fs::remove_file(path) {
+            Ok(()) => changed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if changed {
+        sync_dir(&objects(root))?;
+    }
+    Ok(())
+}
+
+fn cleanup_with_debt(
+    store: &BlockStore,
+    catalog: &Catalog,
+    candidates: BTreeSet<(u64, String)>,
+) -> Result<(), BlockStoreError> {
+    let result = cleanup_objects(&store.read_view.root, catalog, candidates.iter().cloned());
+    let mut inner = store.catalog();
+    if result.is_err() {
+        inner.namespace_garbage.extend(candidates);
+    } else {
+        for entry in candidates {
+            inner.namespace_garbage.remove(&entry);
+        }
+    }
+    result
+}
+
+fn orphan_objects(root: &Path) -> Result<Vec<(u64, String)>, BlockStoreError> {
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(objects(root))? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("non-UTF8 incarnation object"))?;
+        let Some(body) = name.strip_suffix(".seg") else {
+            return Err(invalid("unknown file in incarnation object directory"));
+        };
+        let Some((id, token)) = body.split_once('.') else {
+            return Err(invalid("invalid incarnation object name"));
+        };
+        let id = id
+            .parse::<u64>()
+            .map_err(|_| invalid("invalid incarnation object ID"))?;
+        valid_token(token).map_err(invalid)?;
+        if id > MAX_ADDRESSABLE_BLOCK_SLAB_ID || !entry.file_type()?.is_file() {
+            return Err(invalid("invalid incarnation object"));
+        }
+        candidates.push((id, token.to_owned()));
+    }
+    Ok(candidates)
+}
+
+pub(super) fn open(
+    root: &Path,
+    tally: &mut BlockStoreReadTally,
+    stats: &mut BlockStoreStats,
+) -> Result<(BTreeMap<u64, BlockStoreSlabDescriptor>, Catalog, bool), BlockStoreError> {
+    #[cfg(not(unix))]
+    return Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "durable slab identity requires stable file identity support",
+    )
+    .into());
+    let enabled = marker_enabled(root, tally)?;
+    let raw = match read_block_store_file(&slab_manifest_path(root), tally) {
+        Ok(bytes) => Some(bytes.into_bytes_charged_to_the_process_only()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !enabled => None,
+        Err(error) => return Err(error.into()),
+    };
+    let decoded = raw
+        .as_deref()
+        .map(super::slab_manifest_wire::decode_slab_manifest_with_identity)
+        .transpose();
+    let (mut slabs, mut catalog, legacy) = match decoded {
+        Ok(Some((manifest, Some(catalog)))) => (
+            manifest
+                .slabs
+                .into_iter()
+                .map(|row| (row.block_slab_id, row))
+                .collect(),
+            catalog,
+            false,
+        ),
+        Ok(Some((manifest, None))) if !enabled => {
+            let slabs = manifest
+                .slabs
+                .into_iter()
+                .map(|row| (row.block_slab_id, row))
+                .collect::<BTreeMap<_, _>>();
+            let catalog = migrate(root, &slabs, None, true)?;
+            (slabs, catalog, true)
+        }
+        Ok(None) | Err(_) if !enabled => {
+            let slabs = slab_manifest::rebuild_slab_manifest_at(root, tally)?.snapshot();
+            let catalog = migrate(root, &slabs, None, false)?;
+            (slabs, catalog, true)
+        }
+        _ => {
+            return Err(invalid(
+                "authoritative incarnation manifest is missing, corrupt, or downgraded",
+            ))
+        }
+    };
+    let plans = catalog.pending.values().cloned().collect::<Vec<_>>();
+    let mut root_changed = false;
+    let mut trash_changed = false;
+    for plan in &plans {
+        let (a, b) = rollback(root, plan, tally)?;
+        root_changed |= a;
+        trash_changed |= b;
+        if let Some(row) = &plan.before_descriptor {
+            slabs.insert(plan.id, row.clone());
+        } else {
+            slabs.remove(&plan.id);
+        }
+    }
+    catalog.pending.clear();
+    let (a, b) = verify_committed(root, &catalog)?;
+    root_changed |= a;
+    trash_changed |= b;
+    sync_names(root, root_changed, trash_changed)?;
+    if legacy || !plans.is_empty() {
+        slab_manifest::persist_slab_manifest_with_identity(root, &slabs, &catalog, stats)?;
+    }
+    if !enabled {
+        enable_marker(root)?;
+    }
+    cleanup_objects(root, &catalog, orphan_objects(root)?)?;
+    Ok((slabs, catalog, legacy || !plans.is_empty()))
+}
+
+pub(super) struct Batch {
+    pub plans: BTreeMap<u64, Intent>,
+    owners: BTreeMap<u64, slab_operations::Completion>,
+}
+
+fn invalidate_memos(inner: &mut BlockStoreInner, changes: usize) {
+    inner.quarantine_epoch = inner
+        .quarantine_epoch
+        .checked_add(u64::try_from(changes).expect("namespace change count overflow"))
+        .expect("quarantine epoch exhausted");
+    inner.delayed_destroy_earliest_unix_ms = None;
+    inner.quarantine_known_empty = false;
+}
+
+impl BlockStore {
+    pub(super) fn retry_namespace_debt(&self) -> Result<(), BlockStoreError> {
+        let ids = {
+            let inner = self.catalog();
+            inner
+                .namespace
+                .pending
+                .keys()
+                .copied()
+                .chain(inner.namespace_garbage.iter().map(|(id, _)| *id))
+                .collect::<BTreeSet<_>>()
+        };
+        let tickets = ids
+            .into_iter()
+            .filter_map(|id| self.try_slab_operation(id))
+            .collect::<Vec<_>>();
+        self.recover_namespace(&tickets)
+    }
+
+    // Caller holds the legacy cursor gate; no catalog guard may be held here.
+    pub(super) fn create_legacy_root(&self, id: u64) -> Result<(), BlockStoreError> {
+        let mut ticket = self.slab_operation(id)?;
+        self.recover_namespace(std::slice::from_ref(&ticket))?;
+        let binding = self
+            .catalog()
+            .namespace
+            .current
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        if let Binding::Root { token } = &binding {
+            require_alias(
+                &self.read_view.root,
+                id,
+                token,
+                &slab_path(&self.read_view.root, id),
+            )?;
+            ticket.bind_durable(self, &binding)?;
+            return ticket.confirm_namespace(self);
+        }
+        if binding != Binding::Absent {
+            return Err(invalid(
+                "legacy cursor cannot adopt a retired or lazy incarnation",
+            ));
+        }
+        let plan = self.namespace_plan(id, Action::Install)?;
+        let batch = self.prepare_namespace(vec![plan], std::slice::from_mut(&mut ticket))?;
+        drop(batch.write_candidate(self, &ticket, &[])?);
+        batch.execute(self, &ticket)?;
+        sync_names(&self.read_view.root, true, false)?;
+        let mut inner = self.catalog();
+        let previous = inner.block_slab_id;
+        if previous != id {
+            if let Some(mut row) = inner.slabs.get_mut(&previous) {
+                if row.owner_shard_id.is_none() && row.state == BlockStoreSlabState::Active {
+                    row.state = BlockStoreSlabState::Sealed;
+                }
+            }
+        }
+        set_slab_state(&mut inner.slabs, id, BlockStoreSlabState::Active);
+        batch.commit(&mut inner, std::slice::from_ref(&ticket))?;
+        drop(inner);
+        batch.cleanup(self, std::slice::from_ref(&ticket))
+    }
+
+    pub(super) fn recover_namespace(
+        &self,
+        tickets: &[slab_operations::Ticket],
+    ) -> Result<(), BlockStoreError> {
+        let owners = tickets
+            .iter()
+            .map(|ticket| (ticket.completion().slab(), ticket))
+            .collect::<BTreeMap<_, _>>();
+        let plans = {
+            let inner = self.catalog();
+            owners
+                .keys()
+                .filter_map(|id| inner.namespace.pending.get(id).cloned())
+                .collect::<Vec<_>>()
+        };
+        let debt = {
+            let inner = self.catalog();
+            owners
+                .keys()
+                .flat_map(|id| {
+                    inner
+                        .namespace_garbage
+                        .range((*id, String::new())..)
+                        .take_while(move |(other, _)| other == id)
+                        .cloned()
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        if plans.is_empty() {
+            if debt.is_empty() {
+                return Ok(());
+            }
+            let catalog = self.catalog().namespace.clone();
+            return cleanup_with_debt(self, &catalog, debt);
+        }
+        let root = &self.read_view.root;
+        let mut tally = BlockStoreReadTally::start();
+        invalidate_memos(&mut self.catalog(), plans.len());
+        let mut root_changed = false;
+        let mut trash_changed = false;
+        for plan in &plans {
+            if !owners
+                .get(&plan.id)
+                .is_some_and(|ticket| ticket.authorizes(self, plan.id))
+            {
+                return Err(invalid("pending recovery lost its physical owner"));
+            }
+            let (a, b) = rollback(root, plan, &mut tally)?;
+            root_changed |= a;
+            trash_changed |= b;
+        }
+        sync_names(root, root_changed, trash_changed)?;
+        let mut retired = Vec::new();
+        let mut inner = self.catalog();
+        invalidate_memos(&mut inner, plans.len());
+        for plan in &plans {
+            if inner.namespace.pending.get(&plan.id) != Some(plan) {
+                return Err(invalid("pending recovery completion is stale"));
+            }
+            inner.slabs.restore_descriptor(plan.id, plan.before_descriptor.as_ref(), &mut retired);
+            inner.namespace.pending.remove(&plan.id);
+        }
+        if let Err(error) = inner.persist_slab_manifest_counted() {
+            for plan in &plans {
+                inner.namespace.pending.insert(plan.id, plan.clone());
+            }
+            return Err(error);
+        }
+        for plan in &plans {
+            let ticket = owners[&plan.id];
+            ticket.bind_durable(self, &plan.before)?;
+            ticket.confirm_namespace(self)?;
+        }
+        let catalog = inner.namespace.clone();
+        drop(inner);
+        let mut candidates = debt;
+        candidates.extend(
+            plans
+                .iter()
+                .filter_map(|plan| plan.after.object().map(|token| (plan.id, token.to_owned()))),
+        );
+        cleanup_with_debt(self, &catalog, candidates)
+    }
+
+    pub(super) fn namespace_plan(
+        &self,
+        id: u64,
+        action: Action,
+    ) -> Result<Intent, BlockStoreError> {
+        let inner = self.catalog();
+        let before = inner
+            .namespace
+            .current
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let nonce = token();
+        let after = match &action {
+            Action::Install => Binding::Root {
+                token: match &before {
+                    Binding::Lazy { token } => token.clone(),
+                    _ => token(),
+                },
+            },
+            Action::BindLazy => Binding::Lazy {
+                token: match &before {
+                    Binding::Lazy { token } => token.clone(),
+                    _ => token(),
+                },
+            },
+            Action::DestroyRoot => {
+                if !matches!(before, Binding::Root { .. }) {
+                    return Err(invalid("destruction has no committed root incarnation"));
+                }
+                Binding::Absent
+            }
+            Action::Quarantine => {
+                let Binding::Root { token } = &before else {
+                    return Err(invalid("collection has no committed root incarnation"));
+                };
+                Binding::Quarantine {
+                    token: token.clone(),
+                    name: format!("block_segment_{id:020}.seg.deleted.{token}.{nonce}"),
+                    arrived_ms: now_unix_ms(),
+                }
+            }
+            Action::Restore => {
+                let Binding::Quarantine { token, .. } = &before else {
+                    return Err(invalid("restore has no committed quarantine incarnation"));
+                };
+                Binding::Root {
+                    token: token.clone(),
+                }
+            }
+            Action::Purge { entry } => match &before {
+                Binding::Quarantine { name, .. } if name == &entry.name => Binding::Absent,
+                _ => before.clone(),
+            },
+        };
+        Ok(Intent {
+            id,
+            nonce,
+            before,
+            after,
+            before_descriptor: inner.slabs.get(&id).map(|descriptor| descriptor.clone()),
+            action,
+            created_reservation_owner: None,
+        })
+    }
+
+    pub(super) fn prepare_namespace(
+        &self,
+        plans: Vec<Intent>,
+        tickets: &mut [slab_operations::Ticket],
+    ) -> Result<Batch, BlockStoreError> {
+        if plans.is_empty() {
+            return Ok(Batch {
+                plans: BTreeMap::new(),
+                owners: BTreeMap::new(),
+            });
+        }
+        let owners = tickets
+            .iter()
+            .enumerate()
+            .map(|(index, ticket)| (ticket.completion().slab(), index))
+            .collect::<BTreeMap<_, _>>();
+        let mut seen = BTreeSet::new();
+        for plan in &plans {
+            if !seen.insert(plan.id) {
+                return Err(invalid("duplicate slab in namespace batch"));
+            }
+            let ticket = owners
+                .get(&plan.id)
+                .and_then(|index| tickets.get_mut(*index))
+                .ok_or_else(|| invalid("namespace plan lacks its physical owner"))?;
+            if !ticket.authorizes(self, plan.id) {
+                return Err(invalid("namespace owner is stale"));
+            }
+            ticket.advance(self);
+        }
+        let mut inner = self.catalog();
+        for plan in &plans {
+            if inner.namespace.pending.contains_key(&plan.id) {
+                return Err(invalid("namespace recovery is required before retry"));
+            }
+            if inner
+                .namespace
+                .current
+                .get(&plan.id)
+                .cloned()
+                .unwrap_or_default()
+                != plan.before
+            {
+                return Err(invalid("namespace plan predecessor changed"));
+            }
+        }
+        for plan in &plans {
+            inner.namespace.highwater = Some(
+                inner
+                    .namespace
+                    .highwater
+                    .map_or(plan.id, |high| high.max(plan.id)),
+            );
+            inner.namespace.pending.insert(plan.id, plan.clone());
+        }
+        inner.namespace.validate().map_err(invalid)?;
+        inner.persist_slab_manifest_counted()?;
+        Ok(Batch {
+            owners: tickets
+                .iter()
+                .filter(|ticket| seen.contains(&ticket.completion().slab()))
+                .map(|ticket| (ticket.completion().slab(), ticket.completion()))
+                .collect(),
+            plans: plans.into_iter().map(|plan| (plan.id, plan)).collect(),
+        })
+    }
+}
+
+impl Batch {
+    fn checked_plan(
+        &self,
+        store: &BlockStore,
+        ticket: &slab_operations::Ticket,
+    ) -> Result<&Intent, BlockStoreError> {
+        let id = ticket.completion().slab();
+        if !ticket.authorizes(store, id)
+            || !self
+                .owners
+                .get(&id)
+                .is_some_and(|owner| owner.current(store))
+        {
+            return Err(invalid("namespace batch lost its captured physical owner"));
+        }
+        self.plans
+            .get(&id)
+            .ok_or_else(|| invalid("namespace owner has no batch intent"))
+    }
+
+    pub(super) fn cleanup(
+        &self,
+        store: &BlockStore,
+        tickets: &[slab_operations::Ticket],
+    ) -> Result<(), BlockStoreError> {
+        let catalog = store.catalog().namespace.clone();
+        let owners = tickets
+            .iter()
+            .map(|ticket| (ticket.completion().slab(), ticket))
+            .collect::<BTreeMap<_, _>>();
+        let mut candidates = BTreeSet::new();
+        for plan in self.plans.values() {
+            self.checked_plan(
+                store,
+                owners
+                    .get(&plan.id)
+                    .ok_or_else(|| invalid("object cleanup lost its physical owner"))?,
+            )?;
+            for binding in [&plan.before, &plan.after] {
+                if let Some(token) = binding.object() {
+                    candidates.insert((plan.id, token.to_owned()));
+                }
+            }
+            if let Action::Purge { entry } = &plan.action {
+                candidates.insert((plan.id, entry.token.clone()));
+            }
+        }
+        cleanup_with_debt(store, &catalog, candidates)
+    }
+
+    pub(super) fn write_candidate(
+        &self,
+        store: &BlockStore,
+        ticket: &slab_operations::Ticket,
+        bytes: &[u8],
+    ) -> Result<File, BlockStoreError> {
+        let plan = self.checked_plan(store, ticket)?;
+        let id = plan.id;
+        let root = &store.read_view.root;
+        let Binding::Root { token } = &plan.after else {
+            return Err(invalid("candidate target is not a root"));
+        };
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(object(root, id, token))?;
+        file.write_all(bytes)?;
+        #[cfg(test)]
+        {
+            COUNTS.with(|counts| {
+                let mut value = counts.get();
+                value.data_syncs += 1;
+                counts.set(value);
+            });
+            slab_operations::error("identity_data_sync")?;
+        }
+        file.sync_all()?;
+        sync_dir(&objects(root))?;
+        Ok(file)
+    }
+
+    pub(super) fn execute(
+        &self,
+        store: &BlockStore,
+        ticket: &slab_operations::Ticket,
+    ) -> Result<(), BlockStoreError> {
+        let plan = self.checked_plan(store, ticket)?;
+        let id = plan.id;
+        let root = &store.read_view.root;
+        #[cfg(test)]
+        slab_operations::error("identity_before_rename")?;
+        #[cfg(test)]
+        slab_operations::phase("identity_before_transition", id);
+        match &plan.action {
+            Action::BindLazy => {}
+            Action::DestroyRoot => {
+                let Binding::Root { token } = &plan.before else {
+                    return Err(invalid("invalid destruction source"));
+                };
+                #[cfg(test)]
+                slab_operations::error("unlink")?;
+                remove_alias(root, id, token, &slab_path(root, id))?;
+            }
+            Action::Install => {
+                let Binding::Root { token } = &plan.after else {
+                    return Err(invalid("invalid install target"));
+                };
+                let path = slab_path(root, id);
+                if path.try_exists()? {
+                    let Binding::Root { token: old } = &plan.before else {
+                        return Err(invalid("unbound root blocks installation"));
+                    };
+                    require_alias(root, id, old, &path)?;
+                }
+                let temp = temporary(root, plan);
+                hard_link(&object(root, id, token), &temp)?;
+                fs::rename(temp, path)?;
+            }
+            Action::Quarantine => {
+                let Binding::Root { token } = &plan.before else {
+                    return Err(invalid("invalid collection source"));
+                };
+                let Binding::Quarantine { name, .. } = &plan.after else {
+                    return Err(invalid("invalid collection target"));
+                };
+                let destination = delayed_destroy_dir(root).join(name);
+                if destination.try_exists()? {
+                    return Err(invalid("quarantine locator already exists"));
+                }
+                require_alias(root, id, token, &slab_path(root, id))?;
+                fs::rename(slab_path(root, id), destination)?;
+            }
+            Action::Restore => {
+                let Binding::Quarantine { token, name, .. } = &plan.before else {
+                    return Err(invalid("invalid restore source"));
+                };
+                if slab_path(root, id).try_exists()? {
+                    return Err(invalid("restore destination is occupied"));
+                }
+                let source = delayed_destroy_dir(root).join(name);
+                require_alias(root, id, token, &source)?;
+                fs::rename(source, slab_path(root, id))?;
+            }
+            Action::Purge { entry } => {
+                #[cfg(test)]
+                {
+                    slab_operations::phase("before_unlink", id);
+                    slab_operations::phase("after_irreversible", id);
+                    slab_operations::error("unlink")?;
+                }
+                remove_alias(
+                    root,
+                    id,
+                    &entry.token,
+                    &delayed_destroy_dir(root).join(&entry.name),
+                )?;
+            }
+        }
+        #[cfg(test)]
+        slab_operations::error("identity_after_rename")?;
+        #[cfg(test)]
+        slab_operations::phase("identity_after_transition", id);
+        Ok(())
+    }
+
+    pub(super) fn commit(
+        &self,
+        inner: &mut catalog_publication::CatalogGuard<'_>,
+        tickets: &[slab_operations::Ticket],
+    ) -> Result<(), BlockStoreError> {
+        if self.plans.is_empty() {
+            return Ok(());
+        }
+        let store = inner.store();
+        let owners = tickets
+            .iter()
+            .map(|ticket| (ticket.completion().slab(), ticket))
+            .collect::<BTreeMap<_, _>>();
+        for plan in self.plans.values() {
+            let ticket = owners
+                .get(&plan.id)
+                .ok_or_else(|| invalid("namespace completion lacks its owner"))?;
+            if self.checked_plan(store, ticket)? != plan
+                || inner.namespace.pending.get(&plan.id) != Some(plan)
+            {
+                return Err(invalid("namespace completion is stale"));
+            }
+        }
+        // An empty scan can start after admission but before a rename. Completion
+        // must invalidate it too, not only the admission-side generation bump.
+        invalidate_memos(inner, self.plans.len());
+        for plan in self.plans.values() {
+            let mut after = plan.after.clone();
+            if let Binding::Quarantine { arrived_ms, .. } = &mut after {
+                if matches!(plan.action, Action::Quarantine) {
+                    *arrived_ms = (*arrived_ms).max(now_unix_ms());
+                }
+            }
+            match (&plan.action, &after) {
+                (
+                    Action::Quarantine,
+                    Binding::Quarantine {
+                        token,
+                        name,
+                        arrived_ms,
+                    },
+                ) => {
+                    inner.namespace.history.insert(
+                        name.clone(),
+                        History {
+                            id: plan.id,
+                            token: token.clone(),
+                            name: name.clone(),
+                            arrived_ms: *arrived_ms,
+                        },
+                    );
+                    if let Some(mut descriptor) = inner.slabs.get_mut(&plan.id) {
+                        descriptor.updated_unix_ms = Some(*arrived_ms);
+                    }
+                }
+                (Action::Restore, _) => {
+                    if let Binding::Quarantine { name, .. } = &plan.before {
+                        inner.namespace.history.remove(name);
+                    }
+                }
+                (Action::Purge { entry }, _) => {
+                    inner.namespace.history.remove(&entry.name);
+                }
+                _ => {}
+            }
+            if after == Binding::Absent {
+                inner.namespace.current.remove(&plan.id);
+            } else {
+                inner.namespace.current.insert(plan.id, after);
+            }
+            inner.namespace.pending.remove(&plan.id);
+        }
+        inner.namespace.validate().map_err(invalid)?;
+        if let Err(error) = inner.persist_slab_manifest_counted() {
+            let mut retired = Vec::new();
+            for plan in self.plans.values() {
+                if plan.before == Binding::Absent {
+                    inner.namespace.current.remove(&plan.id);
+                } else {
+                    inner.namespace.current.insert(plan.id, plan.before.clone());
+                }
+                inner.namespace.pending.insert(plan.id, plan.clone());
+                match (&plan.action, &plan.before, &plan.after) {
+                    (Action::Quarantine, _, Binding::Quarantine { name, .. }) => {
+                        inner.namespace.history.remove(name);
+                    }
+                    (
+                        Action::Restore,
+                        Binding::Quarantine {
+                            token,
+                            name,
+                            arrived_ms,
+                        },
+                        _,
+                    ) => {
+                        inner.namespace.history.insert(
+                            name.clone(),
+                            History {
+                                id: plan.id,
+                                token: token.clone(),
+                                name: name.clone(),
+                                arrived_ms: *arrived_ms,
+                            },
+                        );
+                    }
+                    (Action::Purge { entry }, _, _) => {
+                        inner
+                            .namespace
+                            .history
+                            .insert(entry.name.clone(), entry.clone());
+                    }
+                    _ => {}
+                }
+                inner.slabs.restore_descriptor(plan.id, plan.before_descriptor.as_ref(), &mut retired);
+            }
+            inner.unlocked(|| {
+                drop(retired);
+                Ok(())
+            })?;
+            return Err(error);
+        }
+        for plan in self.plans.values() {
+            let ticket = owners
+                .get(&plan.id)
+                .ok_or_else(|| invalid("namespace owner disappeared"))?;
+            let binding = inner
+                .namespace
+                .current
+                .get(&plan.id)
+                .cloned()
+                .unwrap_or_default();
+            ticket.bind_durable(store, &binding)?;
+            ticket.confirm_namespace(store)?;
+        }
+        Ok(())
+    }
+}

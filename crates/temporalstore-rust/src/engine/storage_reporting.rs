@@ -106,6 +106,20 @@ impl ObjectLifecycleAccumulator {
         self.observe_identity(object_id, term);
     }
 
+    pub(super) fn observe_including_tombstones(&mut self, shard_id: ShardId, entry: &LiveBlockEntry) {
+        self.observe(shard_id, entry);
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.live_block_refs += other.live_block_refs;
+        self.reused.extend(other.reused);
+        for (object_id, term) in other.owners {
+            if self.owners.insert(object_id, term).is_some_and(|prior| prior != term) {
+                self.reused.insert(object_id);
+            }
+        }
+    }
+
     fn observe_identity(&mut self, object_id: u64, term: u64) {
         self.live_block_refs += 1;
         // One term plus a conflict bit is enough to answer whether an id has multiple owners.
@@ -176,12 +190,30 @@ pub(super) fn object_lifecycle_report_from_entries(
     selected_buckets: &BTreeSet<u32>,
     routing_bucket_for_key: impl Fn(&str) -> u32,
 ) -> StorageObjectLifecycleReport {
+    object_lifecycle_report_from_entry_slice(
+        shard_id,
+        shard,
+        &entries,
+        selected_buckets,
+        routing_bucket_for_key,
+    )
+}
+
+/// The same report over a listing the caller keeps, so one listing can feed this and the samples
+/// taken beside it.
+pub(super) fn object_lifecycle_report_from_entry_slice(
+    shard_id: ShardId,
+    shard: &ShardState,
+    entries: &[LiveBlockEntry],
+    selected_buckets: &BTreeSet<u32>,
+    routing_bucket_for_key: impl Fn(&str) -> u32,
+) -> StorageObjectLifecycleReport {
     let mut report = ObjectLifecycleAccumulator::default();
     for entry in entries {
         // Use the container's filing, not the reading process's routing range.
         let bucket = entry.filed_bucket().unwrap_or_else(|| routing_bucket_for_key(&entry.object_key));
         if selected_buckets.is_empty() || selected_buckets.contains(&bucket) {
-            report.observe(shard_id, &entry);
+            report.observe(shard_id, entry);
         }
     }
     report.finish(shard, selected_buckets, routing_bucket_for_key)
@@ -258,6 +290,11 @@ pub(super) fn dirty_bucket_nodes(shard: &ShardState) -> BTreeSet<u32> {
     dirty_bucket_claims(shard).into_keys().collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DIRTY_CLAIM_BUILDS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// THE DIRTY BUCKETS AND THE LOG POSITIONS EACH ONE HOLDS, read off the map's own dirty set.
 ///
 /// This is [`dirty_bucket_nodes`] with the two claims the callers used to fetch separately. Each of
@@ -273,23 +310,29 @@ pub(super) fn dirty_bucket_nodes(shard: &ShardState) -> BTreeSet<u32> {
 ///
 /// `(wal, index_log)`, 0 meaning no claim recorded, exactly as the node holds them.
 pub(super) fn dirty_bucket_claims(shard: &ShardState) -> BTreeMap<u32, (u64, u64)> {
+    dirty_bucket_claims_with_summary_state(shard).0
+}
+
+pub(super) fn dirty_bucket_claims_with_summary_state(
+    shard: &ShardState,
+) -> (BTreeMap<u32, (u64, u64)>, bool) {
+    #[cfg(test)]
+    DIRTY_CLAIM_BUILDS_FOR_TEST.with(|count| count.set(count.get() + 1));
     let buckets = &shard.bucket_index.bucket_map;
     let dirty = buckets.dirty_buckets();
     crate::engine::state::count_bucket_node_scan_visits(dirty.len() as u64);
-    dirty
-        .iter()
-        .filter_map(|routing_bucket| {
-            buckets.get(routing_bucket).map(|bucket| {
-                (
-                    *routing_bucket,
-                    (
-                        bucket.first_dirty_wal_sequence,
-                        bucket.first_dirty_index_log_sequence,
-                    ),
-                )
-            })
-        })
-        .collect()
+    let mut all_marked_dirty = true;
+    let mut capture = |routing_bucket, bucket: &BucketNode| {
+        all_marked_dirty &= bucket.dirty();
+        (routing_bucket, (bucket.first_dirty_wal_sequence, bucket.first_dirty_index_log_sequence))
+    };
+    // Membership names only filed nodes; equal counts cover the map without per-key seeks.
+    let claims = if dirty.len() == buckets.len() {
+        buckets.iter().map(|(&key, node)| capture(key, node)).collect()
+    } else {
+        dirty.iter().filter_map(|key| buckets.get(key).map(|node| capture(*key, node))).collect()
+    };
+    (claims, all_marked_dirty)
 }
 
 /// How many times [`dirty_generations_of`] had to fall back to the whole-shard summaries, across
@@ -366,15 +409,183 @@ pub(super) fn bucket_summaries_and_digests(
     Vec<BucketStorageSummary>,
     BTreeMap<u32, BucketFingerprintDigest>,
 ) {
-    let entries = collect_live_block_entries(shard);
-    let summaries = bucket_storage_summaries_from_entries(
-        shard,
+    if !with_digests {
+        return (bucket_storage_summaries(shard, start_routing_bucket, end_routing_bucket), BTreeMap::new());
+    }
+    build_summaries_and_digests(
+        shard_id,
+        capture_live_listing(shard),
         start_routing_bucket,
         end_routing_bucket,
-        &entries,
+        with_digests,
+    )
+}
+
+/// What the summaries read of the shard besides its live blocks: each bucket node's own record
+/// and the dirty-object tallies. One row per bucket, so it is copied out while the caller holds
+/// the shard and the summaries are built from the copy once the shard is released.
+pub(super) struct BucketNodeFacts {
+    /// `(routing_bucket, dirty, object_count, dirty_generation)` for every bucket node.
+    nodes: Vec<(u32, bool, u64, u64)>,
+    /// `(routing_bucket, dirty_object_count)` for every bucket holding a dirty object.
+    dirty_object_counts: Vec<(u32, u64)>,
+}
+
+/// Everything a listing takes from the shard. Owned, so the caller can drop the guard on the
+/// shard before the summaries and digests are built from it.
+pub(super) struct LiveListing {
+    entries: Vec<LiveBlockEntry>,
+    facts: BucketNodeFacts,
+}
+
+/// Copy out of `shard` everything the summaries and digests need. This is the only part of a
+/// listing that has to run under the caller's read of the shard.
+pub(super) fn capture_live_listing(shard: &ShardState) -> LiveListing {
+    LiveListing {
+        entries: collect_live_block_entries(shard),
+        facts: bucket_node_facts(shard),
+    }
+}
+
+/// Owned metadata reuses the existing selected-summary fold and its generation rules.
+pub(super) struct BucketSummaryMetadata {
+    facts: BucketNodeFacts,
+}
+
+impl BucketSummaryMetadata {
+    pub(super) fn capture(shard: &ShardState) -> Self {
+        Self { facts: bucket_node_facts(shard) }
+    }
+
+    pub(super) fn summaries_from_entries(
+        self,
+        start: u32,
+        end: u32,
+        entries: &[LiveBlockEntry],
+    ) -> Vec<BucketStorageSummary> {
+        summaries_from_listing(start, end, entries, &self.facts)
+    }
+
+    pub(super) fn summaries_from_visit(
+        self,
+        start: u32,
+        end: u32,
+        visit: impl FnOnce(&mut dyn FnMut(&LiveBlockEntry)),
+    ) -> Vec<BucketStorageSummary> {
+        summaries_from_visit_and_facts(start, end, visit, &self.facts, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn recorded_bucket_counts(&self) -> (usize, usize) {
+        (self.facts.nodes.len(), self.facts.dirty_object_counts.len())
+    }
+}
+
+/// [`capture_live_listing`] for a SET of buckets: the live blocks filed under those buckets and
+/// those buckets' own records, and nothing of the rest of the shard. The copy under the caller's
+/// read of the shard is O(the named buckets), not O(the shard).
+///
+/// The blocks come from each bucket's own block list (`visit_bucket_nodes_live_block_entries`), so
+/// they are the FILED blocks; a live block with no filing is not reached. The reclaim plan asks
+/// this only about dirty buckets, and the differential test of the plan names any difference from
+/// the whole-shard walk.
+pub(super) fn capture_live_listing_for(
+    shard: &ShardState,
+    buckets: &BTreeSet<u32>,
+) -> LiveListing {
+    let mut entries = Vec::new();
+    visit_bucket_nodes_live_block_entries(
+        shard,
+        buckets
+            .iter()
+            .filter_map(|routing_bucket| {
+                shard.bucket_index.bucket_map.get(routing_bucket).map(|node| (routing_bucket, node))
+            }),
+        |entry| entries.push(entry),
+    );
+    LiveListing {
+        entries,
+        facts: BucketNodeFacts {
+            nodes: buckets
+                .iter()
+                .filter_map(|routing_bucket| {
+                    shard.bucket_index.bucket_map.get(routing_bucket).map(|bucket| {
+                        (
+                            *routing_bucket,
+                            bucket.dirty(),
+                            bucket.object_index.object_count() as u64,
+                            bucket.dirty_generation,
+                        )
+                    })
+                })
+                .collect(),
+            dirty_object_counts: shard
+                .dirty_objects
+                .bucket_counts()
+                .filter(|(routing_bucket, _)| buckets.contains(routing_bucket))
+                .collect(),
+        },
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LISTING_RELEASED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Run `hook` once, on this thread, at the point a listing has released its guard on the shard.
+#[cfg(test)]
+pub(super) fn on_next_listing_released(hook: impl FnOnce() + 'static) {
+    LISTING_RELEASED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(super) fn run_listing_released_hook() {
+    if let Some(hook) = LISTING_RELEASED_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+fn bucket_node_facts(shard: &ShardState) -> BucketNodeFacts {
+    BucketNodeFacts {
+        nodes: shard
+            .bucket_index
+            .bucket_map
+            .iter()
+            .map(|(routing_bucket, bucket)| {
+                (
+                    *routing_bucket,
+                    bucket.dirty(),
+                    bucket.object_index.object_count() as u64,
+                    bucket.dirty_generation,
+                )
+            })
+            .collect(),
+        dirty_object_counts: shard.dirty_objects.bucket_counts().collect(),
+    }
+}
+
+/// The summaries and, when asked, the digests of a listing already taken. Reads no shard state,
+/// so it runs after the caller has released its guard on the shard.
+pub(super) fn build_summaries_and_digests(
+    shard_id: ShardId,
+    listing: LiveListing,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    with_digests: bool,
+) -> (
+    Vec<BucketStorageSummary>,
+    BTreeMap<u32, BucketFingerprintDigest>,
+) {
+    let summaries = summaries_from_listing(
+        start_routing_bucket,
+        end_routing_bucket,
+        &listing.entries,
+        &listing.facts,
     );
     let digests = if with_digests {
-        bucket_generation_digests_from_entries(shard_id, &entries)
+        bucket_generation_digests_from_entries(shard_id, &listing.entries)
     } else {
         BTreeMap::new()
     };
@@ -400,6 +611,93 @@ pub(super) fn bucket_storage_summaries_from_visit(
     start_routing_bucket: u32,
     end_routing_bucket: u32,
     visit: impl FnOnce(&mut dyn FnMut(&LiveBlockEntry)),
+) -> Vec<BucketStorageSummary> {
+    summaries_from_visit_and_facts(
+        start_routing_bucket,
+        end_routing_bucket,
+        visit,
+        &bucket_node_facts(shard),
+        None,
+    )
+}
+
+/// The summaries of a listing already taken: the live blocks as `entries` and the bucket nodes'
+/// own records as `facts`. Reads no shard state.
+fn summaries_from_listing(
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    entries: &[LiveBlockEntry],
+    facts: &BucketNodeFacts,
+) -> Vec<BucketStorageSummary> {
+    summaries_from_visit_and_facts(
+        start_routing_bucket,
+        end_routing_bucket,
+        |consume| entries.iter().for_each(consume),
+        facts,
+        None,
+    )
+}
+
+/// Summarize selected owners from the caller's full-image traversal.
+pub(super) fn selected_bucket_storage_summaries_from_visit(
+    shard: &ShardState,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    selected: &BTreeSet<u32>,
+    visit: impl FnOnce(&mut dyn FnMut(&LiveBlockEntry)),
+) -> Vec<BucketStorageSummary> {
+    if selected.is_empty() {
+        return bucket_storage_summaries_from_visit(
+            shard, start_routing_bucket, end_routing_bucket, visit,
+        );
+    }
+
+    let mut facts = BucketNodeFacts {
+        nodes: Vec::with_capacity(selected.len()),
+        dirty_object_counts: Vec::new(),
+    };
+    for &routing_bucket in selected {
+        #[cfg(test)]
+        SELECTED_SUMMARY_WORK.with(|work| {
+            let (entries, nodes, dirty) = work.get();
+            work.set((entries, nodes + 1, dirty + 1));
+        });
+        if let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) {
+            facts.nodes.push((
+                routing_bucket,
+                bucket.dirty(),
+                bucket.object_index.object_count() as u64,
+                bucket.dirty_generation,
+            ));
+        }
+        let count = shard.dirty_objects.bucket_count(routing_bucket);
+        if count != 0 {
+            facts.dirty_object_counts.push((routing_bucket, count));
+        }
+    }
+    summaries_from_visit_and_facts(
+        start_routing_bucket, end_routing_bucket, visit, &facts, Some(selected),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    // Accumulated entries, node lookups, and dirty-count lookups on the selected path.
+    static SELECTED_SUMMARY_WORK: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+pub(super) fn take_selected_summary_work() -> (usize, usize, usize) {
+    SELECTED_SUMMARY_WORK.with(|work| work.replace((0, 0, 0)))
+}
+
+fn summaries_from_visit_and_facts(
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    visit: impl FnOnce(&mut dyn FnMut(&LiveBlockEntry)),
+    facts: &BucketNodeFacts,
+    selected: Option<&BTreeSet<u32>>,
 ) -> Vec<BucketStorageSummary> {
     let mut buckets = BTreeMap::<u32, BucketStorageSummary>::new();
     let mut block_slabs_by_bucket = BTreeMap::<u32, BTreeSet<u64>>::new();
@@ -435,6 +733,16 @@ pub(super) fn bucket_storage_summaries_from_visit(
         let routing_bucket = entry.filed_bucket().unwrap_or_else(|| {
             block_routing_bucket(&entry.object_key, start_routing_bucket, end_routing_bucket)
         });
+        if let Some(selected) = selected {
+            if !selected.contains(&routing_bucket) {
+                return;
+            }
+            #[cfg(test)]
+            SELECTED_SUMMARY_WORK.with(|work| {
+                let (entries, nodes, dirty) = work.get();
+                work.set((entries + 1, nodes, dirty));
+            });
+        }
         let summary = buckets.entry(routing_bucket).or_insert(BucketStorageSummary {
             routing_bucket,
             ..BucketStorageSummary::default()
@@ -457,7 +765,7 @@ pub(super) fn bucket_storage_summaries_from_visit(
             );
         }
     });
-    for (routing_bucket, bucket) in &shard.bucket_index.bucket_map {
+    for &(routing_bucket, dirty, object_count, dirty_generation) in &facts.nodes {
         // object_count and the base dirty_generation are durable-generation IDENTITY
         // fields (compared by bucket_dump_summary_matches_current_generation to anchor
         // WAL/index reclaim). They must reflect durable bucket content, not the
@@ -466,19 +774,19 @@ pub(super) fn bucket_storage_summaries_from_visit(
         // reclaim fingerprint. Populate whenever the bucket is dirty OR already has a
         // live-block summary; behaviour is unchanged for every pre-clear state (a bucket
         // with content is dirty today, so the branch was always taken).
-        let has_live_summary = buckets.contains_key(routing_bucket);
-        if !bucket.dirty() && !has_live_summary {
+        let has_live_summary = buckets.contains_key(&routing_bucket);
+        if !dirty && !has_live_summary {
             continue;
         }
-        let summary = buckets.entry(*routing_bucket).or_insert(BucketStorageSummary {
-            routing_bucket: *routing_bucket,
+        let summary = buckets.entry(routing_bucket).or_insert(BucketStorageSummary {
+            routing_bucket,
             ..BucketStorageSummary::default()
         });
         // object_index.len() is the bucket's total object count, not its dirty count;
         // assigning it to dirty_object_count double-counted (the dirty_objects loop
         // below is the authoritative per-key dirty tally).
-        summary.object_count = bucket.object_index.object_count() as u64;
-        summary.dirty_generation = bucket.dirty_generation;
+        summary.object_count = object_count;
+        summary.dirty_generation = dirty_generation;
     }
     // ONE ITERATION PER DIRTY BUCKET, where this was one per dirty OBJECT.
     //
@@ -490,7 +798,7 @@ pub(super) fn bucket_storage_summaries_from_visit(
     //
     // This function runs three times in one `apply_storage_lifecycle` and again on each metrics
     // scrape, so the per-key hash was paid four times a round over a set that grows with ingest.
-    for (routing_bucket, dirty_object_count) in shard.dirty_objects.bucket_counts() {
+    for &(routing_bucket, dirty_object_count) in &facts.dirty_object_counts {
         DIRTY_SUMMARY_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let summary = buckets.entry(routing_bucket).or_insert(BucketStorageSummary {
             routing_bucket,
@@ -1011,17 +1319,34 @@ pub(super) fn bucket_object_block_ownership_report_from_entries(
     report
 }
 
-pub(super) fn merge_last_dump_sequence(
-    mut summaries: Vec<BucketStorageSummary>,
-    manifest: &BucketDumpManifest,
-) -> Vec<BucketStorageSummary> {
-    let dumped_buckets = manifest.bucket_ids.iter().copied().collect::<BTreeSet<_>>();
-    for summary in &mut summaries {
-        if dumped_buckets.contains(&summary.routing_bucket) {
-            summary.last_dump_sequence = manifest.index_log_sequence;
+pub(super) struct BucketDumpSequenceAnnotation {
+    dumped_buckets: BTreeSet<u32>,
+    sequence: u64,
+}
+
+impl BucketDumpSequenceAnnotation {
+    pub(super) fn capture(manifest: &BucketDumpManifest) -> Self {
+        Self {
+            dumped_buckets: manifest.bucket_ids.iter().copied().collect(),
+            sequence: manifest.index_log_sequence,
         }
     }
-    summaries
+
+    pub(super) fn apply(self, mut summaries: Vec<BucketStorageSummary>) -> Vec<BucketStorageSummary> {
+        for summary in &mut summaries {
+            if self.dumped_buckets.contains(&summary.routing_bucket) {
+                summary.last_dump_sequence = self.sequence;
+            }
+        }
+        summaries
+    }
+}
+
+pub(super) fn merge_last_dump_sequence(
+    summaries: Vec<BucketStorageSummary>,
+    manifest: &BucketDumpManifest,
+) -> Vec<BucketStorageSummary> {
+    BucketDumpSequenceAnnotation::capture(manifest).apply(summaries)
 }
 
 pub(super) fn bucket_dump_manifest_comparable_summaries(
@@ -1037,6 +1362,10 @@ pub(super) fn bucket_dump_manifest_comparable_summaries(
             .collect(),
     )
 }
+
+#[cfg(test)]
+#[path = "streamed_bucket_summary_tests.rs"]
+mod streamed_bucket_summary_tests;
 
 pub(super) fn comparable_bucket_dump_summaries(
     mut summaries: Vec<BucketStorageSummary>,
@@ -1120,25 +1449,57 @@ pub(super) fn bucket_generation_digests_from_entries(
     shard_id: ShardId,
     entries: &[LiveBlockEntry],
 ) -> BTreeMap<u32, BucketFingerprintDigest> {
-    let mut lines = BTreeMap::<u32, Vec<(u64, u64)>>::new();
+    let mut builder = BucketDigestBuilder::default();
     for entry in entries {
+        builder.observe(shard_id, entry);
+    }
+    builder.finish()
+}
+
+#[derive(Default)]
+pub(super) struct BucketDigestBuilder {
+    lines: BTreeMap<u32, Vec<(u64, u64)>>,
+}
+
+impl BucketDigestBuilder {
+    pub(super) fn observe(&mut self, shard_id: ShardId, entry: &LiveBlockEntry) {
         let routing_bucket = entry
             .filed_bucket()
             .unwrap_or_else(|| bucket_for_object(&entry.object_key, 0, u32::MAX));
-        lines
+        self.lines
             .entry(routing_bucket)
             .or_default()
             .push(fingerprint_fields_hash(shard_id, entry, routing_bucket));
     }
-    lines
-        .into_iter()
-        .map(|(routing_bucket, mut hashes)| {
-            // Repeated entries do not change the bucket's fingerprint set.
-            hashes.sort_unstable();
-            hashes.dedup();
-            (routing_bucket, BucketFingerprintDigest::of_sorted(&hashes))
-        })
-        .collect()
+
+    pub(super) fn finish(self) -> BTreeMap<u32, BucketFingerprintDigest> {
+        self.lines
+            .into_iter()
+            .map(|(routing_bucket, mut hashes)| {
+                // Repeated entries do not change the bucket's fingerprint set.
+                hashes.sort_unstable();
+                hashes.dedup();
+                (routing_bucket, BucketFingerprintDigest::of_sorted(&hashes))
+            })
+            .collect()
+    }
+}
+
+pub(super) fn bucket_generation_digests_for_coverage(
+    shard_id: ShardId,
+    shard: &ShardState,
+    buckets: &[u32],
+) -> BTreeMap<u32, BucketFingerprintDigest> {
+    let wanted = buckets.iter().copied().collect::<BTreeSet<_>>();
+    let mut builder = BucketDigestBuilder::default();
+    visit_live_block_entries(shard, |entry| {
+        let bucket = entry.filed_bucket()
+            .unwrap_or_else(|| bucket_for_object(&entry.object_key, 0, u32::MAX));
+        if wanted.contains(&bucket) {
+            builder.observe(shard_id, &entry);
+        }
+    });
+    builder.finish()
 }
 
 /// The 128-bit digest of one bucket's fingerprint set. Two buckets compare equal exactly when their

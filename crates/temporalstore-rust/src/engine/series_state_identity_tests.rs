@@ -5,7 +5,7 @@ use super::*;
 use crate::engine::timestamped_series::{TimestampedSeries, TimestampedSeriesWrite};
 
 type Points = BTreeMap<u64, ElementEntry>;
-type Slots = HashMap<state::ModelKey, object_record::ObjectSlot>;
+type Slots = state::ObjectTable;
 
 fn address(offset: u64) -> ElementEntry {
     ElementEntry::from_parts(1, offset, 16, None, None)
@@ -31,14 +31,14 @@ fn slot_with_filed_blocks() -> object_record::ObjectSlot {
 fn series_state_restore_keeps_the_record_and_all_filed_identities() {
     let slot = slot_with_filed_blocks();
     let record = slot.record();
-    let refs = slot.refs().unwrap().as_slice().to_vec();
+    let refs = slot.refs().unwrap().iter().cloned().collect::<Vec<_>>();
     let mut slots = Slots::from([("series".into(), slot)]);
     let points = Points::from([(0, address(32)), (u64::MAX, address(48))]);
     let value = serde_json::to_value(&points).unwrap();
     apply_key_state_field::<Points, _>(&mut slots, "series", Some(&value));
     let restored = slots.get("series").unwrap();
     assert_eq!(restored.record(), record);
-    assert_eq!(restored.refs().unwrap().as_slice(), refs.as_slice());
+    assert!(restored.refs().unwrap().iter().eq(refs.iter()));
     assert_eq!(restored.to_btree(), points);
     assert!(
         restored.get(1).is_none(),
@@ -50,13 +50,13 @@ fn series_state_restore_keeps_the_record_and_all_filed_identities() {
 fn clearing_series_keeps_filed_identities_until_the_block_fold_removes_them() {
     let slot = slot_with_filed_blocks();
     let record = slot.record();
-    let refs = slot.refs().unwrap().as_slice().to_vec();
+    let refs = slot.refs().unwrap().iter().cloned().collect::<Vec<_>>();
     let mut slots = Slots::from([("series".into(), slot)]);
     apply_key_state_field::<Points, _>(&mut slots, "series", None);
     let cleared = slots.get("series").unwrap();
     assert!(cleared.is_empty());
     assert_eq!(cleared.record(), record);
-    assert_eq!(cleared.refs().unwrap().as_slice(), refs.as_slice());
+    assert!(cleared.refs().unwrap().iter().eq(refs.iter()));
     slots.get_mut("series").unwrap().take_refs();
     apply_key_state_field::<Points, _>(&mut slots, "series", None);
     assert!(!slots.contains_key("series"));

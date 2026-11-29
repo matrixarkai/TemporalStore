@@ -507,9 +507,8 @@ mod tests {
         let records = engine.index_log_store.read_delta_records(1, 0).unwrap();
         let mixed = records.last().unwrap();
         let sequence = mixed.sequence;
-        {
-            let state = engine.shards.read().unwrap();
-            let shard = state.get(&1).unwrap();
+        engine.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
             assert!(
                 !shard.expires_at_ms().contains_key("deadline"),
                 "the fixture must actually clear the deadline before testing recovery"
@@ -518,7 +517,7 @@ mod tests {
                 shard.expires_at_ms().contains_key("armed"),
                 "the later hash upsert must actually arm a deadline"
             );
-        }
+        });
         assert_eq!(
             mixed.upsert.replacement_keys().unwrap(),
             &[
@@ -677,12 +676,10 @@ mod tests {
                 value: Some(vec![9])
             }
         );
-        let state = reopened.shards.read().unwrap();
-        assert!(state.get(&1).unwrap().expires_at_ms().contains_key("armed"));
-        assert!(!state
-            .get(&1)
-            .unwrap()
-            .expires_at_ms()
-            .contains_key("deadline"));
+        reopened.shards.with_state(1, |state| {
+            let shard = state.expect("shard 1");
+            assert!(shard.expires_at_ms().contains_key("armed"));
+            assert!(!shard.expires_at_ms().contains_key("deadline"));
+        });
     }
 }

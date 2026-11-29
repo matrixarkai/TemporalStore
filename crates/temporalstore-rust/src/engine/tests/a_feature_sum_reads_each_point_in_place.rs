@@ -19,7 +19,7 @@
 //!     summed with the retained `aggregate_feature_values`, over an empty series, one point, many,
 //!     negatives, values that are not integers (NaN, inf, text, whitespace), a window, a count cap,
 //!     with the rollup ladder on and off, after a trim and after a reload.
-//!   * `page_keys_equal_the_constructors_keys` -- the keys the run builds are the keys
+//!   * `block_keys_equal_the_constructors_keys` -- the keys the run builds are the keys
 //!     `CacheKey::page_with_slot` builds, field for field. A changed byte is a silent cache miss.
 //!   * `probe::a_feature_sum_does_not_allocate_per_point` needs `alloc-probe` and `--ignored`.
 //!
@@ -31,7 +31,7 @@ use super::*;
 use crate::engine::packed_blocks::{
     decode_feature_block_strict, encode_feature_block, with_feature_point_value,
 };
-use crate::engine::state::{PackedFeatureBlock, PackedFeatureBlockDecode};
+use crate::engine::state::PackedFeatureBlockDecode;
 use crate::types::FeaturePoint;
 
 fn point(timestamp_ms: u64, value: &[u8]) -> FeaturePoint {
@@ -126,21 +126,14 @@ fn with_feature_point_value_answers_what_the_decoder_answers() {
     assert_eq!(None, decoded_answer(&forged, 1_000));
     assert_eq!(None, in_place_answer(&forged, 1_000));
 
-    // THE JSON SHAPE and an UNFRAMED value, which keep the allocating reader.
+    // THE RETIRED JSON SHAPE is refused by both readers; an UNFRAMED value keeps the allocating one.
     let json_block = {
         let mut bytes = crate::engine::constants::FEATURE_BLOCK_MAGIC.to_vec();
-        bytes.extend_from_slice(
-            &serde_json::to_vec(&PackedFeatureBlock {
-                version: 1,
-                points: many.clone(),
-            })
-            .expect("the block serialises"),
-        );
+        bytes.extend_from_slice(br#"{"version":1,"points":[]}"#);
         bytes
     };
-    assert_eq!(Some(b"-7".to_vec()), decoded_answer(&json_block, 1_000));
-    assert_eq!(Some(b"-7".to_vec()), in_place_answer(&json_block, 1_000));
-    assert_eq!(None, in_place_answer(&json_block, 4));
+    assert_eq!(None, decoded_answer(&json_block, 1_000));
+    assert_eq!(None, in_place_answer(&json_block, 1_000));
     assert_eq!(Some(b"123".to_vec()), in_place_answer(b"123", 77));
     assert_eq!(decoded_answer(b"123", 77), in_place_answer(b"123", 77));
 }
@@ -333,7 +326,7 @@ fn a_sum_answers_what_the_collected_values_summed_to() {
 }
 
 #[test]
-fn page_keys_equal_the_constructors_keys() {
+fn block_keys_equal_the_constructors_keys() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path(), false, 100_000);
     // Values of growing width so offsets and lengths take one, two and many digits and the blocks
@@ -350,19 +343,20 @@ fn page_keys_equal_the_constructors_keys() {
         assert!(outcome.status.ok);
     }
     let addresses: Vec<crate::ElementEntry> = {
-        let shards = engine.shards.read().expect("engine lock poisoned");
-        let shard = shards.get(&1).expect("shard is loaded");
-        shard
-            .bucket_index.hashes
-            .get("h")
-            .expect("the hash exists")
-            .iter()
-            .map(|(_, address)| address.clone())
-            .collect()
+        engine.shards.with_state(1, |owner| {
+            let shard = owner.expect("shard is loaded");
+            shard
+                .bucket_index.hashes
+                .get("h")
+                .expect("the hash exists")
+                .iter()
+                .map(|(_, address)| address.clone())
+                .collect()
+        })
     };
     assert_eq!(120, addresses.len());
 
-    let mut keys = crate::engine::PageKeys::new();
+    let mut keys = crate::engine::BlockKeys::new();
     let mut slabs = std::collections::BTreeSet::new();
     let mut shared = 0usize;
     for bucket in [None, Some(0u32), Some(7), Some(65_535), Some(u32::MAX)] {
@@ -487,7 +481,7 @@ mod probe {
         );
         assert!(
             sum_slope <= 1.5,
-            "a sum spent {sum_slope:.2} allocations per point; the page key's selector is the one \
+            "a sum spent {sum_slope:.2} allocations per point; the block key's selector is the one \
              that may remain"
         );
     }
