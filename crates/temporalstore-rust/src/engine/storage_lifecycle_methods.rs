@@ -20,9 +20,15 @@ mod eviction_completion_retry_tests {
     }
 
     fn put(engine: &TemporalEngine, value: &[u8]) {
+        let text = std::str::from_utf8(value).unwrap();
+        let node = serde_json::from_value(serde_json::json!({
+            "node_hash": 7,
+            "canonical_name": text,
+            "l0": text,
+        })).unwrap();
         assert!(engine.execute_durable(ExecuteRequest {
             shard_id: 1,
-            command: Command::HashSet { key: "victim".into(), field: "field".into(), value: value.to_vec() },
+            command: Command::ContextUpsertNode { tenant_hash: 1, node: Box::new(node) },
         }).status.ok);
     }
 
@@ -30,10 +36,11 @@ mod eviction_completion_retry_tests {
         engine.cache().invalidate_shard(1).unwrap();
         let response = engine.execute(ExecuteRequest {
             shard_id: 1,
-            command: Command::HashGet { key: "victim".into(), field: "field".into() },
+            command: Command::ContextGetNode { tenant_hash: 1, node_hash: 7 },
         });
         assert!(response.status.ok);
-        assert!(matches!(response.response, CommandResponse::Bytes { value: Some(bytes) } if bytes == expected));
+        assert!(matches!(response.response, CommandResponse::ContextNode { node: Some(node), .. }
+            if node.canonical_name.as_bytes() == expected && node.l0.as_bytes() == expected));
     }
 
     #[test]
@@ -58,7 +65,7 @@ mod eviction_completion_retry_tests {
         EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
         let report = engine.apply_storage_eviction(1, 0, 1, true, false);
         assert!(!report.dump_manifest_ids.is_empty());
-        assert!(report.bucket_index_buckets_released > 0);
+        assert!(report.bucket_index_buckets_released > 0, "{report:?}");
         EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 1));
         check(&engine, b"initial value");
         drop(engine);
@@ -129,7 +136,7 @@ mod eviction_completion_retry_tests {
 
         let retry = engine.apply_storage_eviction(1, 0, 1, true, false);
         assert!(!retry.dump_manifest_ids.is_empty());
-        assert!(retry.bucket_index_buckets_released > 0);
+        assert!(retry.bucket_index_buckets_released > 0, "{retry:?}");
         EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 1));
         check(&engine, b"initial value");
         drop(engine);
@@ -243,7 +250,7 @@ mod eviction_completion_retry_tests {
         assert_eq!(report.bucket_index_buckets_released, 0);
         assert!(report.bucket_index_release_refused > 0);
         EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 0));
-        let bucket_id = engine.routing_bucket_for_key(1, "victim");
+        let bucket_id = report.selected_victims[0].routing_bucket;
         engine.shards.with_state(1, |state| {
             let bucket = state.unwrap().bucket_index.bucket_map.get(&bucket_id).unwrap();
             assert!(bucket.dirty());
@@ -257,6 +264,32 @@ mod eviction_completion_retry_tests {
         );
         reopened.load_shard(1);
         check(&reopened, b"replacement owner value");
+    }
+
+    #[test]
+    fn unsupported_hash_remains_refused_after_dump() {
+        let _physical = crate::engine::value_once_in_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashSet { key: "hash-victim".into(), field: "field".into(), value: b"retained hash".to_vec() },
+        }).status.ok);
+        let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+        assert!(!report.dump_manifest_ids.is_empty(), "{report:?}");
+        assert_eq!(report.bucket_index_buckets_released, 0, "{report:?}");
+        assert!(report.bucket_index_release_refused > 0, "{report:?}");
+        engine.cache().invalidate_shard(1).unwrap();
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashGet { key: "hash-victim".into(), field: "field".into() },
+        });
+        assert!(response.status.ok);
+        assert!(matches!(response.response, CommandResponse::Bytes { value: Some(bytes) }
+            if bytes == b"retained hash"));
     }
 }
 

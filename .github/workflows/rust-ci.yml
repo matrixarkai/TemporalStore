@@ -598,13 +598,14 @@ jobs:
             "engine::storage_lifecycle_methods::eviction_completion_retry_tests::failed_publication_preserves_refusal_until_a_successful_retry"
             "engine::storage_lifecycle_methods::eviction_completion_retry_tests::inline_identity_refusal_still_runs_the_productive_noninline_fallback"
             "engine::storage_lifecycle_methods::eviction_completion_retry_tests::replaced_owner_does_not_receive_the_captured_completion_credit"
-            "engine::compaction_slice_copy_tests::a_write_to_another_key_completes_while_a_slice_copies_its_blocks"
-            "engine::compaction_slice_copy_tests::a_key_overwritten_while_its_slice_copies_keeps_the_new_value"
-            "engine::compaction_slice_copy_tests::without_the_install_check_a_write_made_during_the_copy_is_lost"
-            "engine::compaction_slice_copy_tests::a_container_with_one_element_rewritten_during_the_copy_is_not_half_moved"
-            "engine::compaction_slice_copy_tests::without_the_per_object_rule_a_container_is_left_half_moved"
+            "engine::recovery_sweep_compact::compaction_slice_copy_tests::a_write_to_another_key_completes_while_a_slice_copies_its_blocks"
+            "engine::recovery_sweep_compact::compaction_slice_copy_tests::a_key_overwritten_while_its_slice_copies_keeps_the_new_value"
+            "engine::recovery_sweep_compact::compaction_slice_copy_tests::without_the_install_check_a_write_made_during_the_copy_is_lost"
+            "engine::recovery_sweep_compact::compaction_slice_copy_tests::a_container_with_one_element_rewritten_during_the_copy_is_not_half_moved"
+            "engine::recovery_sweep_compact::compaction_slice_copy_tests::without_the_per_object_rule_a_container_is_left_half_moved"
+            "engine::storage_lifecycle_methods::eviction_completion_retry_tests::unsupported_hash_remains_refused_after_dump"
           )
-          test "${#tests[@]}" = 30
+          test "${#tests[@]}" = 31
           index=0
           failures=0
           for selector in "${tests[@]}"; do

@@ -651,7 +651,7 @@ mod reclaim_frontier_tests {
 
     #[test]
     fn operator_reclaim_without_a_durable_frontier_keeps_both_logs() {
-        let _placement = crate::engine::value_once_in_test(false);
+        let _placement = crate::engine::value_once_in_test(true);
         let dir = tempfile::tempdir().unwrap();
         let engine = crate::engine::TemporalEngine::with_local_dirs(
             1 << 20,
@@ -661,7 +661,7 @@ mod reclaim_frontier_tests {
         );
         engine.load_shard(1);
         for number in 0..16 {
-            let response = engine.execute_durable(crate::types::ExecuteRequest {
+            let response = engine.execute(crate::types::ExecuteRequest {
                 shard_id: 1,
                 command: crate::types::Command::StringSet {
                     key: format!("uncheckpointed-{number}"),
@@ -670,6 +670,11 @@ mod reclaim_frontier_tests {
             });
             assert!(response.status.ok);
         }
+        engine.write_ahead_log_store().flush(1).unwrap();
+        assert_eq!(engine.registration_count_for_test(1), 16);
+        assert_eq!(engine.materialize_synthetic_blocks(1), 16);
+        engine.block_store().sync_durable().unwrap();
+        assert_eq!(engine.synthetic_address_count_for_test(1), 0);
         let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
         assert!(!plan.safe_to_reclaim);
         assert!(plan.current_index_log_sequence > 1);
