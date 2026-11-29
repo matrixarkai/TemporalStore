@@ -2451,11 +2451,11 @@ fn record_pressure_phases(
         }
     }
 
-    /// The loop as short ticks. Every `tick` it does the cheap work for each loaded shard, and at
-    /// most one heavy stage per shard per tick, each heavy stage falling due once per `period`
-    /// and the five spread across the period (see `round_budget`). Where
-    /// `start_storage_manager_scheduler_for_all_shards` runs every stage to completion in one
-    /// round every interval, a request here can wait behind at most ONE stage, not all of them.
+    /// The loop as short ticks. Every `tick` it does the cheap work for each loaded shard, then
+    /// every heavy slot that has work, in stage order: a slot runs when its `period` comes round
+    /// (the five are spread across the period, see `round_budget`), when its last step said
+    /// `More`, or when a counter the write path keeps says it has work now. Bounded stages run one
+    /// capped step per tick, so a request waits behind steps, not behind whole stages.
     pub fn start_storage_manager_tick_scheduler_for_all_shards(
         &self,
         tick: Duration,
@@ -2502,9 +2502,9 @@ fn record_pressure_phases(
         options: &StorageManagerOptions,
         state: &mut ShardRoundState,
         period: Duration,
-    ) -> Option<(HeavySlot, StorageManagerLoopReport)> {
+    ) -> Vec<(HeavySlot, StorageManagerLoopReport)> {
         if self.inner.engine.shard_is_recovering(shard_id) {
-            return None;
+            return Vec::new();
         }
         if options.enable_prepare {
             if let Err(error) = self.inner.engine.block_store().prepare_next_slab_for_shard(
@@ -2539,9 +2539,53 @@ fn record_pressure_phases(
             stats.storage_manager_expire_runs += 1;
             stats.expired_records_removed += removed as u64;
         }
-        let slot = state.due_slot(std::time::Instant::now())?;
+        let mut ran = Vec::new();
+        // EVERY STAGE THAT HAS WORK THIS TICK, IN THE ORDER THE STAGES ALWAYS RUN: write-ahead log,
+        // memory, pages, index, compaction. A slot runs when its period is due, when its last step
+        // said `More`, or when an O(1) counter says it has work now; a slot with no work costs
+        // nothing between its periods.
+        for slot in HeavySlot::ALL {
+            let now = std::time::Instant::now();
+            if !(state.is_due(slot, now) || self.slot_has_work_now(shard_id, options, slot)) {
+                continue;
+            }
+            ran.push((slot, self.run_storage_manager_slot_step(shard_id, options, state, period, slot)));
+        }
+        ran
+    }
+
+    /// Whether a slot has work THIS tick, read from counters the write path keeps: no plan, no
+    /// pressure snapshot, no shard guard. A slot with no counter-backed gate yet answers `false`
+    /// and keeps running on its period.
+    ///
+    /// The memory slot's eviction is gated on the bucket index's resident bytes against the
+    /// configured limit. The write-ahead-log slot is NOT gated here yet: until a capped dump costs
+    /// only the buckets it captures, re-running it while its gate stays open would chain dumps of
+    /// the whole shard image, so it keeps its period (and its `More`). The index slot keeps its
+    /// period too, until its forced dump has moved into the write-ahead-log slot's capped dump:
+    /// re-running it on a counter would repeat an uncapped dump.
+    fn slot_has_work_now(&self, shard_id: ShardId, options: &StorageManagerOptions, slot: HeavySlot) -> bool {
+        match slot {
+            HeavySlot::Memory => {
+                options.index_resident_limit_bytes > 0
+                    && self.inner.engine.bucket_index_resident_bytes_gauge(shard_id)
+                        > options.index_resident_limit_bytes
+            }
+            HeavySlot::WalReclaim | HeavySlot::PageGc | HeavySlot::IndexGc | HeavySlot::Compaction => false,
+        }
+    }
+
+    /// One step of one heavy slot, and its next due time.
+    fn run_storage_manager_slot_step(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        state: &mut ShardRoundState,
+        period: Duration,
+        slot: HeavySlot,
+    ) -> StorageManagerLoopReport {
         if slot == HeavySlot::Compaction {
-            return Some((slot, self.run_compaction_step(shard_id, options, state, period)));
+            return self.run_compaction_step(shard_id, options, state, period);
         }
         let started = std::time::Instant::now();
         let mut resume = false;
@@ -2566,7 +2610,7 @@ fn record_pressure_phases(
         } else {
             state.finished(slot, std::time::Instant::now(), period);
         }
-        Some((slot, report))
+        report
     }
 
     /// A round that outlasts the interval means the loop never idles: the next round starts the
@@ -3907,7 +3951,7 @@ mod maintenance_expiry_budget_routes {
         let writes = engine.write_ahead_log_store().stats(1).writes;
         let period = Duration::from_secs(3600);
         let mut state = ShardRoundState::new(std::time::Instant::now(), period);
-        assert!(runtime.run_storage_manager_tick(1, &options(), &mut state, period).is_none());
+        assert!(runtime.run_storage_manager_tick(1, &options(), &mut state, period).is_empty());
         assert_eq!(runtime.stats().storage_manager_expire_runs, 1);
         assert_eq!(runtime.stats().expired_records_removed, 0);
         assert_eq!(engine.write_ahead_log_store().stats(1).writes, writes);
