@@ -403,7 +403,8 @@ mod tests {
             let key = "raw-series\u{1}not-a-composite";
             let table = snapshot.rollups.entry(domain).or_default();
             assert_eq!(super::super::control_rollup::windowed_sum_series(table,
-                &std::collections::BTreeMap::from([(1000, 3)]), key, 0, 2000), 3);
+                &std::collections::BTreeMap::from([(1000, 3)]), key,
+                super::super::control_rollup::UNTAGGED_ONLY, 0, 2000), 3);
             let mut expected: BTreeSet<_> = (0..64).collect();
             expected.remove(&bucket(key));
             assert_eq!(selected_buckets_without_logical_authority(&snapshot, &(0..64).collect()), expected);

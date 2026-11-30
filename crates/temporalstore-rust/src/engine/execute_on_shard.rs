@@ -3706,7 +3706,7 @@ pub(crate) fn execute_on_shard(
                 // and a listing can never answer EMPTY for a key whose blocks say otherwise
                 // -- which is exactly the `listed=0` against 40 that killed the entries walk.
                 if let Some(answer) = set_members_from_map(shard, &key) {
-                    return answer;
+                    return ExecuteOutcome { response: answer, mutated: false };
                 }
                 // IDENTITY IS IN THE PAYLOAD, AND THERE IS NO LONGER ANOTHER WAY.
                 //
