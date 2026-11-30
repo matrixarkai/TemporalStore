@@ -112,6 +112,25 @@ fn zset_scan_rejects_unbounded_pages() {
     }
 }
 
+/// The set scan shares the sorted-set scan's bound and its read fast path, so it shares the guard.
+#[test]
+fn set_scan_rejects_unbounded_pages() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    for limit in [0, 10_001] {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::SetScan {
+                key: "identities".to_string(),
+                after: Vec::new(),
+                limit,
+            },
+        });
+        assert!(!response.status.ok, "limit {limit}: {:?}", response.status);
+        assert_eq!(response.status.code, "invalid_argument");
+    }
+}
+
 #[test]
 fn zset_count_adjust_mixed_batch_logs_only_changed_blocks() {
     use crate::types::BatchExecuteRequest;

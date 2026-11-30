@@ -667,6 +667,26 @@ pub(super) fn now_epoch_seconds() -> u64 {
         .unwrap_or_default()
 }
 
+/// The page bound of a set or sorted-set scan: between 1 and 10,000 members.
+///
+/// ONE HOME, ASKED FROM TWO PLACES. [`validate_command_preconditions`] asks it on the ordinary path,
+/// and the read fast path asks it before answering a scan from the resident map. The fast path
+/// answers these scans itself, so before it asked, a page of any size was served under the shared
+/// lock and a page of 0 came back empty instead of refused.
+pub(super) fn scan_limit_error(command: &Command) -> Option<Status> {
+    match command {
+        Command::SetScan { limit, .. } if *limit == 0 || *limit > 10_000 => Some(Status::error(
+            "invalid_argument",
+            "set scan limit must be between 1 and 10000",
+        )),
+        Command::ZSetScan { limit, .. } if *limit == 0 || *limit > 10_000 => Some(Status::error(
+            "invalid_argument",
+            "zset scan limit must be between 1 and 10000",
+        )),
+        _ => None,
+    }
+}
+
 pub(super) fn validate_command_preconditions(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
@@ -735,17 +755,10 @@ pub(super) fn validate_command_preconditions(
                 ),
             ));
         }
-        Command::SetScan { limit, .. } if *limit == 0 || *limit > 10_000 => {
-            return Err(Status::error(
-                "invalid_argument",
-                "set scan limit must be between 1 and 10000",
-            ));
-        }
-        Command::ZSetScan { limit, .. } if *limit == 0 || *limit > 10_000 => {
-            return Err(Status::error(
-                "invalid_argument",
-                "zset scan limit must be between 1 and 10000",
-            ));
+        Command::SetScan { .. } | Command::ZSetScan { .. } => {
+            if let Some(status) = scan_limit_error(command) {
+                return Err(status);
+            }
         }
         Command::HashMultiSetIfTimestampOlder {
             timestamp_nanos, ..
