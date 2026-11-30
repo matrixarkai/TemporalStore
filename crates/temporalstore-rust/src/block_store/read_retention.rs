@@ -3,11 +3,11 @@
 
 use super::*;
 
-/// A single-use capture of an open physical file under its namespace ticket.
+/// A single-use capture of an open physical file under its shared namespace guard.
 /// It cannot survive replacement or be recreated from a detached numeric ID.
 pub(crate) struct SlabReadAuthority {
     slab: u64,
-    ticket: slab_operations::Ticket,
+    guard: slab_operations::ReadGuard,
     _file: std::fs::File,
 }
 
@@ -34,10 +34,8 @@ impl BlockStore {
                 return Err(BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is not regular" });
             }
         }
-        let ticket = self.try_slab_operation(slab).ok_or(BlockStoreError::SlabReadUnavailable {
-            block_slab_id: slab, reason: "physical namespace is busy; recapture the owning state",
-        })?;
-        if !ticket.read_authorizes(self, slab) {
+        let guard = self.slab_read_guard(slab)?;
+        if !guard.read_authorizes(self, slab) {
             return Err(BlockStoreError::SlabReadUnavailable {
                 block_slab_id: slab, reason: "physical mutation has an uncertain outcome",
             });
@@ -47,8 +45,8 @@ impl BlockStore {
                 BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is absent" }
             } else { error.into() }
         })?;
-        ticket.require_open_root(self, &file)?;
-        Ok(SlabReadAuthority { slab, ticket, _file: file })
+        guard.require_open_root(self, &file)?;
+        Ok(SlabReadAuthority { slab, guard, _file: file })
     }
 }
 
@@ -73,9 +71,9 @@ impl BlockStoreReadSnapshot {
         let result = {
             let store = self.store.clone();
             let mut inner = store.inner.lock().expect("block store lock poisoned");
-            self.pin_locked(&mut inner, authority.slab, &authority.ticket)
+            self.pin_read_locked(&mut inner, authority.slab, &authority.guard)
         };
-        // The file and ticket are released only after the catalog guard.
+        // The file and namespace guard are released only after the catalog guard.
         drop(authority);
         result
     }
@@ -93,6 +91,17 @@ impl BlockStoreReadSnapshot {
         if !ticket.read_authorizes(&self.store, slab) {
             return Err(BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "capture belongs to another store or incarnation" });
         }
+        self.pin_current_locked(inner, slab)
+    }
+
+    fn pin_read_locked(&mut self, inner: &mut BlockStoreInner, slab: u64, guard: &slab_operations::ReadGuard) -> Result<(), BlockStoreError> {
+        if !guard.read_authorizes(&self.store, slab) {
+            return Err(BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "capture belongs to another store or incarnation" });
+        }
+        self.pin_current_locked(inner, slab)
+    }
+
+    fn pin_current_locked(&mut self, inner: &mut BlockStoreInner, slab: u64) -> Result<(), BlockStoreError> {
         inner.check_owned_recovery()?;
         if inner.slabs.get(&slab).is_some_and(|entry| matches!(entry.state,
             BlockStoreSlabState::DelayedDestroy | BlockStoreSlabState::Purged)) {
@@ -155,6 +164,43 @@ mod tests {
         fn fetch_slab(&self, id: u64) -> Result<Option<Vec<u8>>, BlockStoreError> {
             Ok((id == self.id).then(|| self.contents.to_vec()))
         }
+    }
+
+    #[test]
+    fn a_read_capture_shares_the_incarnation_with_an_active_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(dir.path());
+        store.install_slab(9, b"original").unwrap();
+        let reader = store.slab_read_guard(9).unwrap();
+        let authority = store.capture_slab_read(9).expect("another reader does not mutate the namespace");
+        assert!(store.try_slab_operation(9).is_none());
+        let mut snapshot = BlockStoreReadSnapshot::new(&store);
+        snapshot.pin(authority).unwrap();
+        drop(reader);
+        assert!(store.install_slab(9, b"replacement").is_err());
+        assert_eq!(store.read_slab(9).unwrap(), b"original");
+        drop(snapshot);
+        store.install_slab(9, b"replacement").unwrap();
+        assert_eq!(store.read_slab(9).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn two_read_captures_pin_the_same_incarnation_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(dir.path());
+        store.install_slab(9, b"original").unwrap();
+        let first = store.capture_slab_read(9).unwrap();
+        let second = store.capture_slab_read(9).expect("read captures share a physical incarnation");
+        assert!(store.try_slab_operation(9).is_none());
+        let mut first_pin = BlockStoreReadSnapshot::new(&store);
+        let mut second_pin = BlockStoreReadSnapshot::new(&store);
+        first_pin.pin(first).unwrap();
+        second_pin.pin(second).unwrap();
+        drop(first_pin);
+        assert!(store.install_slab(9, b"replacement").is_err());
+        drop(second_pin);
+        store.install_slab(9, b"replacement").unwrap();
+        assert_eq!(store.read_slab(9).unwrap(), b"replacement");
     }
 
     #[test]

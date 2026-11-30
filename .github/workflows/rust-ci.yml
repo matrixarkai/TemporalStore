@@ -1797,6 +1797,30 @@ jobs:
             ${{ runner.temp }}/owned-slab-locking/receipt.json
             ${{ runner.temp }}/owned-slab-locking/*.log
 
+      - name: cargo test (shared slab read capture, sixteen tests, hard gate)
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/shared-slab-read-capture
+          log=/tmp/shared-slab-read-capture/tests.log
+          cargo test --locked --release -p temporalstore-rust --lib block_store::read_retention::tests:: \
+            -- --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Fxc 'running 16 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test block_store::read_retention::tests::[^ ]+ \.\.\. ok$' "$log" || true)" = 16 ]
+          [ "$(grep -Fxc 'test block_store::read_retention::tests::a_read_capture_shares_the_incarnation_with_an_active_reader ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test block_store::read_retention::tests::two_read_captures_pin_the_same_incarnation_independently ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 16 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
+
+      - name: Archive shared slab read capture execution
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-slab-read-capture
+          path: /tmp/shared-slab-read-capture/tests.log
+          if-no-files-found: error
+
       - name: cargo test (lib + integration, single-threaded, release)
         timeout-minutes: 45
         # Reports every failure but does not block the merge: about a hundred tests in unrelated

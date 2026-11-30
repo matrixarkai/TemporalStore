@@ -30,7 +30,7 @@ matrixraft = { package = "matrixraft", git = "https://github.com/matrixarkai/Mat
 matrixcache = { git = "https://github.com/matrixarkai/matrixcache.git", rev = "9dddf7d9ee6cacb3ff96ab1549fd1229065a9b9e", features = ["rocksdb-ssd"] }
 # The block cache's disk tier. The same crate and features matrixcache's "rocksdb-ssd" already builds.
 rocksdb = { version = "0.25", default-features = false }
-matrixobjectstore-rs = { git = "https://github.com/matrixarkai/MatrixObject.git", rev = "1ca38c65d0b8e8a92dbb65840a77037f9c897777" }
+matrixobjectstore-rs = { git = "https://github.com/matrixarkai/MatrixObject.git", rev = "4cc0b4d08b5a574915e495cdc6e02727a6ef93ee" }
 temporalstore-snapshot = { path = "../temporalstore-snapshot" }
 thiserror = "1"
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync"] }
@@ -99,7 +99,7 @@ name = "native_persistence_workflow"
 path = "src/bin/native_persistence_workflow.rs"
 
 [dev-dependencies]
-matrixobject-client = { git = "https://github.com/matrixarkai/MatrixObject.git", rev = "1ca38c65d0b8e8a92dbb65840a77037f9c897777" }
+matrixobject-client = { git = "https://github.com/matrixarkai/MatrixObject.git", rev = "4cc0b4d08b5a574915e495cdc6e02727a6ef93ee" }
 async-trait = "0.1"
 fastcdc = { version = "5.0", default-features = false }
 syn = { version = "2", features = ["full", "visit"] }
