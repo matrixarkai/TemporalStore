@@ -2009,7 +2009,6 @@ fn expiry_scan_budget(limit: usize) -> usize {
             EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.select, phase);
             let mut expired_records_removed = 0;
             let mut skipped_records = 0usize;
-            let mut expired_keys: Vec<String> = Vec::new();
             let mut deletions = Vec::new();
             let mut pending_index_flush: Option<ExpiryIndexCheckpoint> = None;
             for (key, expires_at) in hot_selected.iter() {
@@ -2020,7 +2019,6 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     if let Some(deletion) = removed {
                         deletions.push(deletion);
                         expired_records_removed += 1;
-                        expired_keys.push(key.clone());
                     }
                 } else {
                     skipped_records = skipped_records.saturating_add(1);
@@ -2034,7 +2032,6 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     if let Some(deletion) = removed {
                         deletions.push(deletion);
                         expired_records_removed += 1;
-                        expired_keys.push(key.clone());
                     } else {
                         crate::engine::clear_expiry(shard, key);
                     }
@@ -2042,35 +2039,6 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     skipped_records = skipped_records.saturating_add(1);
                 }
             }
-            // ONE PASS OVER THE RECORD CACHE FOR THE WHOLE ROUND, and STILL INSIDE THIS GUARD.
-            //
-            // This was `invalidate_record_all` per expired key, in both loops above. Each of those
-            // makes two `MultiLayerCache::invalidate_record` calls, and each of THOSE chains the key
-            // sets of all three cache tiers and filters them -- so a round expiring N keys stepped
-            // over the whole cache 2N times, inside the one guard that excludes every reader and
-            // every writer on the shard.
-            //
-            // MEASURED ON THIS PATH, not inherited from the sibling one.
-            // `what_an_expiry_rounds_cache_sweep_walks_cold_and_warm` on the per-key shape:
-            // 704,548 cache-entry visits for a 250-key round on a warm 500-object store and
-            // 44,134,298 for a 2,000-key round on a warm 4,000-object store -- 2,818 and 22,067 PER
-            // EXPIRED KEY. The per-key figure moves 7.83x over an eightfold corpus, because each key
-            // walks two whole cache lengths: the cost of expiring one key is a property of the STORE,
-            // not of the round.
-            //
-            // The swept namespaces do not vary by key, so the walk does not have to be repeated:
-            // `invalidate_records_all_batched` lists the shard's cache ONCE and tests each entry
-            // against this round's expired-key set. It removes exactly the same entries --
-            // `one_expiry_pass_walks_the_cache_once_instead_of_twice_per_expired_key` proves that as a
-            // whole-listing set equality against the per-key arm on matched fixtures, and asserts that
-            // a key the round did NOT expire keeps exactly the entry count it had.
-            //
-            // NOT DEFERRED PAST THE GUARD, and that door stays closed. `cached_response` is
-            // cache-first and a record `CacheKey` carries no generation, sequence or version stamp, so
-            // a reader in the window is answered with a value the shard has already deleted. The pass
-            // moved; the guard did not.
-            // `a_key_the_expiry_round_has_removed_is_never_still_answered_out_of_the_cache` is what
-            // holds that, and it is the only test in the suite that does.
             if expired_records_removed > 0 {
                 // Capture the logged deletion set before applying it. Absent family names have no
                 // tombstone to describe and must not inflate checkpoint sorting or state capture.
@@ -2948,7 +2916,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "a sliced compaction pass owns this shard; a whole round would roll a second slab",
             ));
         }
-        let bytes_written_before_relocation = self.block_store.stats().bytes_written;
+        let bytes_written_before_relocation = self.block_store.compaction_write_baseline();
         let (start_routing_bucket, end_routing_bucket) = self
             .infos
             .read()

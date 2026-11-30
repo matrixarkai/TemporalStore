@@ -19,6 +19,10 @@ mod lifecycle_report_work_tests;
 mod reclaim_manifest_tests;
 
 #[cfg(test)]
+#[path = "eviction_retry_gate_tests.rs"]
+mod eviction_retry_gate_tests;
+
+#[cfg(test)]
 #[derive(Debug)]
 pub(super) struct DirtyPlanCapture {
     pub(super) shard_id: ShardId,
@@ -3780,12 +3784,17 @@ impl TemporalEngine {
                     );
                     release.released_buckets = retained.released_buckets;
                     release.released_blocks = retained.released_blocks;
+                    // Kept: the retry below runs only when one of these refusals could now pass,
+                    // and when it does not run these are the round's answer.
+                    release.refused_buckets = retained.refused_buckets;
+                    release.refusals = retained.refusals;
                 }
             });
             drop(retired);
         }
         let retained_inline = release.released_buckets.iter().copied().collect::<BTreeSet<_>>();
         let mut dump_manifest_ids = Vec::new();
+        let mut dumped = false;
         if dump_before_evict {
             // A VICTIM IS DUMPED WHEN ITS BUCKET IS DIRTY, NOT ONLY WHEN ONE OF ITS BLOCKS IS.
             //
@@ -3823,6 +3832,7 @@ impl TemporalEngine {
             if !dirty_buckets.is_empty() {
                 if let Ok(manifest) = self.create_bucket_dump_manifest_and_clear(shard_id, dirty_buckets, false) {
                     dump_manifest_ids.push(manifest.manifest_id.clone());
+                    dumped = true;
                 }
             }
         }
@@ -3838,7 +3848,17 @@ impl TemporalEngine {
         // Release derived index state, not cached page values. The cache owns its own capacity
         // policy; retaining a page does not prevent the bucket from becoming cold. Destructive
         // deletion instead invalidates cached pages above and removes the records below.
-        if !delete_drop && retained_inline.len() < victims.len() {
+        // THE RETRY TAKES A SECOND SHARD WRITE GUARD ONLY WHEN IT COULD RELEASE SOMETHING. It runs
+        // the stricter pass (the one that keeps no inline values): every term it tests is the inline
+        // pass's term or a stricter one, except the model-map agreement that only the inline pass
+        // checks. So a victim the inline pass refused can pass now only if a dump just cleared it
+        // or the inline pass refused it for model-map disagreement. Anything else would be refused
+        // again, after a write guard and a walk of every candidate; a change made between the two
+        // passes is picked up by the next round.
+        if !delete_drop
+            && retained_inline.len() < victims.len()
+            && (dumped || release.refusals.model_map_disagreement > 0)
+        {
             let candidates = victims
                 .iter()
                 .map(|victim| victim.routing_bucket)
