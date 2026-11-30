@@ -484,6 +484,32 @@ impl TemporalEngine {
         (narrow, full)
     }
 
+    /// Every DIRTY bucket node's (id, first WAL claim, dirty generation, dirty objects filed under
+    /// it, dirty blocks it holds), for a test that has to see why a bucket stays dirty.
+    #[cfg(test)]
+    pub(crate) fn dirty_bucket_states_for_test(&self, shard_id: ShardId) -> Vec<(u32, u64, u64, usize, usize)> {
+        self.shards.with_state(shard_id, |shard| {
+            let Some(shard) = shard else {
+                return Vec::new();
+            };
+            let mut out = shard
+                .bucket_index
+                .bucket_map
+                .iter()
+                .filter(|(_, bucket)| bucket.dirty())
+                .map(|(routing_bucket, bucket)| {
+                    let objects = shard.dirty_objects.iter().filter(|key| {
+                        shard.dirty_objects.is_marked_at(key, *routing_bucket)
+                    }).count();
+                    let blocks = bucket.block_index.values().filter(|block| block.dirty()).count();
+                    (*routing_bucket, bucket.first_dirty_wal_sequence, bucket.dirty_generation, objects, blocks)
+                })
+                .collect::<Vec<_>>();
+            out.sort();
+            out
+        })
+    }
+
     /// Each dirty bucket's first undumped write sequence, for the test that pins it.
     #[cfg(test)]
     pub(crate) fn first_dirty_sequences_for_test(&self, shard_id: ShardId) -> Vec<(u32, u64)> {

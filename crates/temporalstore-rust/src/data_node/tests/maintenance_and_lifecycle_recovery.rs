@@ -1866,7 +1866,18 @@ fn a_wal_gated_dirty_set_dumps_from_the_capped_stages_and_never_from_reclaim_ind
                    "round {round}: the reclaim_index stage dumped under the WAL gate; dirty so far {dirty:?}");
         assert_eq!(stats.storage_manager_index_dumps_forced_by_index_log, 0,
                    "round {round}: a log far below max(1 MiB, last image) never forces the dump");
+        let states_before = engine.dirty_bucket_states_for_test(1);
         report = runtime.run_storage_manager_once(1, options());
+        // Which buckets this round's manifest named, and every dirty bucket's (id, first WAL
+        // claim, generation, dirty objects, dirty blocks) around the round. Captured output is
+        // shown only when the test fails, so a red run says whether the dumped bucket stayed
+        // dirty unchanged (its clear was refused) or was dirtied again (its generation moved).
+        println!(
+            "DIAG round {round}: stages {:?} manifest {:?} before {states_before:?} after {:?}",
+            report.executed_stages,
+            report.lifecycle_report.as_ref().and_then(|r| r.dump_manifest.as_ref()).map(|m| m.bucket_ids.clone()),
+            engine.dirty_bucket_states_for_test(1),
+        );
         dirty.push(report.pressure.dirty_bucket_count);
         if report.pressure.dirty_bucket_count == 0 {
             break;
