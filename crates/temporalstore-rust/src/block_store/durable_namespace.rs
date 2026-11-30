@@ -87,6 +87,15 @@ pub(super) struct Intent {
 }
 
 impl Intent {
+    /// The shard that owns this slab: what its descriptor named when the plan was made, or, for a
+    /// slab this plan creates, the owner its new reservation records. `None` for an unowned slab.
+    pub(super) fn owner(&self) -> Option<u64> {
+        self.before_descriptor
+            .as_ref()
+            .and_then(|descriptor| descriptor.owner_shard_id)
+            .or(self.created_reservation_owner)
+    }
+
     pub(super) fn capture_new_reservation(
         &mut self,
         root: &Path,
@@ -597,8 +606,7 @@ fn ensure_alias(
             return Ok(false);
         }
         let allowed = match (&plan.action, plan.after.object()) {
-            // owner: resolved by the per-shard layout
-            (Action::Install, Some(candidate)) if path == slab_path_of(root, None, plan.id) => {
+            (Action::Install, Some(candidate)) if path == slab_path_of(root, plan.owner(), plan.id) => {
                 same_file(&object(root, plan.id, candidate), path)?
             }
             _ => false,
@@ -648,22 +656,19 @@ fn rollback(
     let mut trash_changed = false;
     match &plan.before {
         Binding::Root { token } => {
-            // owner: resolved by the per-shard layout
-            root_changed |= ensure_alias(root, plan, token, &slab_path_of(root, None, plan.id))?
+            root_changed |= ensure_alias(root, plan, token, &slab_path_of(root, plan.owner(), plan.id))?
         }
         Binding::Quarantine { token, name, .. } => {
             let changed = ensure_alias(root, plan, token, &delayed_destroy_dir(root).join(name))?;
             root_changed |= changed;
             trash_changed |= changed;
             if let Some(candidate) = plan.after.object() {
-                // owner: resolved by the per-shard layout
-                root_changed |= remove_alias(root, plan.id, candidate, &slab_path_of(root, None, plan.id))?;
+                root_changed |= remove_alias(root, plan.id, candidate, &slab_path_of(root, plan.owner(), plan.id))?;
             }
         }
         _ => {
             if let Some(candidate) = plan.after.object() {
-                // owner: resolved by the per-shard layout
-                root_changed |= remove_alias(root, plan.id, candidate, &slab_path_of(root, None, plan.id))?;
+                root_changed |= remove_alias(root, plan.id, candidate, &slab_path_of(root, plan.owner(), plan.id))?;
             }
         }
     }
