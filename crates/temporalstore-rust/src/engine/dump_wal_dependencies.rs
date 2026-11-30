@@ -1276,8 +1276,15 @@ mod tests {
         }
     }
 
+    /// A DUMP MOVES ITS BUCKETS' LOG-RESIDENT VALUES INTO BLOCKS, and an idle round writes nothing.
+    ///
+    /// This used to assert the opposite: an async-mode dump bound the value's WAL frame into the
+    /// manifest and wrote no pages. #3554 made a completing dump move the log-resident values of the
+    /// buckets it captures before the capture, so the image names a block and the log record stops
+    /// being the value's only copy. Here: one write, one round that dumps and moves it, idle rounds
+    /// that change nothing, a reopen that reads it, and a later write that the next dump moves too.
     #[test]
-    fn periodic_string_dump_keeps_the_wal_frame_and_writes_no_pages() {
+    fn a_periodic_string_dump_moves_the_value_into_a_block_and_an_idle_round_writes_nothing() {
         use crate::data_node::{DataNodeRuntime, DataNodeRuntimeOptions, StorageManagerOptions};
         let root = tempfile::tempdir().unwrap();
         let source = engine_at(root.path());
@@ -1292,6 +1299,7 @@ mod tests {
         let resident = source.shards.with_state(1, |state| {
             state.unwrap().string_address("selected").unwrap()
         });
+        // NON-VACUITY: the value starts in the log, so the move has something to do.
         assert!(crate::wal_record::is_wal_resident(resident.block_slab_id()));
         let runtime = DataNodeRuntime::new_without_workers_with_options(source.clone(), DataNodeRuntimeOptions {
             worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
@@ -1304,32 +1312,27 @@ mod tests {
         let before = source.block_store.stats();
         let result = runtime.run_wal_reclaim_slot_for_test(1, &options);
         let after = source.block_store.stats();
-        assert!(result.status.ok && result.wal_reclaim_round.dumped);
-        assert_eq!(result.wal_reclaim_round.moved_blocks, 0);
-        assert_eq!((before.writes, before.bytes_written), (after.writes, after.bytes_written));
+        assert!(result.status.ok && result.wal_reclaim_round.dumped, "{result:?}");
+        assert!(after.writes > before.writes, "the dump wrote no block for the log-resident value");
         source.shards.with_state(1, |state| {
-            assert_eq!(state.unwrap().string_address("selected"), Some(resident));
+            let moved = state.unwrap().string_address("selected").unwrap();
+            assert!(!crate::wal_record::is_wal_resident(moved.block_slab_id()),
+                "the dumped bucket's value is still only in its log record");
         });
         let manifests = source.list_bucket_dump_manifests(1);
         assert_eq!(manifests.len(), 1);
         assert_eq!(manifests[0].bucket_ids, [source.routing_bucket_for_key(1, "selected")]);
-        assert_eq!(manifests[0].version, 4);
-        assert_eq!(manifests[0].wal_frames.len(), 1);
         source.validate_bucket_dump_manifest(&manifests[0]).unwrap();
-        let floor = source.wal_store.block_retention_floor(1);
-        assert!(floor.is_some());
+        // IDLE: nothing dirty, so no round dumps, moves or writes, and the manifest set is unchanged.
         for _ in 0..32 {
             let idle = runtime.run_wal_reclaim_slot_for_test(1, &options);
             assert!(idle.status.ok);
             assert!(!idle.wal_reclaim_round.dumped);
             assert_eq!(idle.wal_reclaim_round.moved_blocks, 0);
-            assert!(idle.skipped_stages.iter().any(|stage| stage == "reclaim_wal_no_pressure"));
         }
         assert_eq!(source.list_bucket_dump_manifests(1), manifests);
-        assert_eq!(source.wal_store.block_retention_floor(1), floor);
         let idle_after = source.block_store.stats();
         assert_eq!((after.writes, after.bytes_written), (idle_after.writes, idle_after.bytes_written));
-        // The inline stage needs no queue worker holding the original engine and its WAL lock.
         drop(runtime);
         drop(source);
         let reopened = engine_at(root.path());
@@ -1342,7 +1345,7 @@ mod tests {
         assert!(got.status.ok);
         assert_eq!(got.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
 
-        let previous_tail = reopened.wal_store.stats_without_rescan(1).last_sequence;
+        // A LATER WRITE starts in the log and the next dump moves it.
         let write = reopened.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::StringSet { key: "later".into(), value: vec![9; 64] },
@@ -1352,25 +1355,17 @@ mod tests {
             let later = state.unwrap().string_address("later").unwrap();
             assert!(crate::wal_record::is_wal_resident(later.block_slab_id()));
         });
-        let flush = reopened.wal_store.flush(1).unwrap();
-        assert!(flush.synced && flush.last_sequence > previous_tail, "{previous_tail} {flush:?}");
-        assert!(
-            super::super::block_in_wal::min_registered_sequence(&reopened.block_store, 1, &reopened.wal_store)
-                .is_some_and(|floor| floor < flush.last_sequence),
-            "the earlier block must pin a sequence before the durable tail",
-        );
         let runtime = DataNodeRuntime::new_without_workers_with_options(reopened.clone(), DataNodeRuntimeOptions {
             worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
         });
         let next = runtime.run_wal_reclaim_slot_for_test(1, &options);
         assert!(next.status.ok && next.wal_reclaim_round.dumped, "{next:?}");
-        assert_eq!(next.wal_reclaim_round.moved_blocks, 1);
         reopened.shards.with_state(1, |state| {
             let shard = state.unwrap();
-            let earlier = shard.string_address("selected").unwrap();
-            let later = shard.string_address("later").unwrap();
-            assert!(!crate::wal_record::is_wal_resident(earlier.block_slab_id()));
-            assert!(crate::wal_record::is_wal_resident(later.block_slab_id()));
+            for key in ["selected", "later"] {
+                let address = shard.string_address(key).unwrap();
+                assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()), "{key} is still only in the log");
+            }
         });
         reopened.cache.invalidate_shard(1).unwrap();
         for (key, value) in [("selected", 7), ("later", 9)] {
