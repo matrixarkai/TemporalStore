@@ -2172,7 +2172,6 @@ fn storage_manager_loop_runs_prepare_reclaim_evict_expire_compact_and_index_gc()
             purge_delayed_destroy: true,
             prune_bucket_dump_manifests: true,
             roll_forward_bucket_dump_installs: true,
-            invalidate_cache: true,
             warm_cache: true,
             ..StorageLifecycleRequest::default()
         },
@@ -2180,7 +2179,7 @@ fn storage_manager_loop_runs_prepare_reclaim_evict_expire_compact_and_index_gc()
 
     assert!(report.loop_ready, "{report:?}");
     for phase in [
-        "prepare", "reclaim", "evict", "expire", "compact", "index_gc",
+        "prepare", "reclaim", "expire", "compact", "index_gc",
     ] {
         assert!(
             report
@@ -8152,10 +8151,6 @@ fn what_apply_storage_lifecycle_walks() {
         (
             "with warm_cache",
             crate::engine::reports::StorageLifecycleRequest { warm_cache: true, ..all_on() },
-        ),
-        (
-            "with invalidate_cache",
-            crate::engine::reports::StorageLifecycleRequest { invalidate_cache: true, ..all_on() },
         ),
     ] {
         let (without, _) = walks_for(request);

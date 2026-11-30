@@ -200,7 +200,6 @@ async fn run_case(root: &Path, case: &StorageMigrationCase) -> StorageProduction
         block_gc_checkpoint_floor_slab_id: None,
         block_gc_raft_install_floor_slab_id: None,
         block_gc_delayed_destroy_grace_ms: 0,
-        invalidate_cache: true,
         warm_cache: true,
     });
     assert_lifecycle_ok(&lifecycle, &case.name);

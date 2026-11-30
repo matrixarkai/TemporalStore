@@ -1040,7 +1040,6 @@ fn storage_merged_dump_load_policy_coordinates_dump_load_replay_and_index_gc() {
                 max_dump_buckets_per_round: 16,
                 prune_bucket_dump_manifests: true,
                 roll_forward_bucket_dump_installs: true,
-                invalidate_cache: true,
                 warm_cache: true,
                 ..StorageLifecycleRequest::default()
             },
@@ -1204,7 +1203,6 @@ fn storage_merged_dump_load_policy_coordinates_dump_load_replay_and_index_gc() {
                 max_dump_buckets_per_round: 16,
                 prune_bucket_dump_manifests: true,
                 roll_forward_bucket_dump_installs: true,
-                invalidate_cache: true,
                 warm_cache: true,
                 ..StorageLifecycleRequest::default()
             },
@@ -1517,7 +1515,6 @@ fn bucket_dump_manifest_prune_keeps_latest_parent_chain_and_removes_obsolete_for
         prune_bucket_dump_manifests: true,
         roll_forward_bucket_dump_installs: false,
         follower_replay_cursors: Vec::new(),
-        invalidate_cache: false,
         warm_cache: false,
         ..StorageLifecycleRequest::default()
     });
@@ -2813,7 +2810,6 @@ fn storage_lifecycle_plan_and_boundary_report_cover_dirty_and_orphan_slabs() {
         prune_bucket_dump_manifests: false,
         roll_forward_bucket_dump_installs: false,
         follower_replay_cursors: Vec::new(),
-        invalidate_cache: false,
         warm_cache: false,
         ..StorageLifecycleRequest::default()
     });
@@ -2840,7 +2836,6 @@ fn storage_lifecycle_plan_and_boundary_report_cover_dirty_and_orphan_slabs() {
         prune_bucket_dump_manifests: false,
         roll_forward_bucket_dump_installs: false,
         follower_replay_cursors: Vec::new(),
-        invalidate_cache: true,
         warm_cache: false,
         ..StorageLifecycleRequest::default()
     });
@@ -3215,7 +3210,6 @@ fn storage_lifecycle_apply_warms_cache_from_block_index() {
         prune_bucket_dump_manifests: false,
         roll_forward_bucket_dump_installs: false,
         follower_replay_cursors: Vec::new(),
-        invalidate_cache: false,
         warm_cache: false,
         ..StorageLifecycleRequest::default()
     });
@@ -3229,7 +3223,6 @@ fn storage_lifecycle_apply_warms_cache_from_block_index() {
         prune_bucket_dump_manifests: false,
         roll_forward_bucket_dump_installs: false,
         follower_replay_cursors: Vec::new(),
-        invalidate_cache: false,
         warm_cache: true,
         ..StorageLifecycleRequest::default()
     });
@@ -3515,7 +3508,6 @@ fn storage_lifecycle_plan_matches_delayed_and_limited_dirty_bucket_dump_policy()
             prune_bucket_dump_manifests: false,
             roll_forward_bucket_dump_installs: false,
             follower_replay_cursors: Vec::new(),
-            invalidate_cache: false,
             warm_cache: false,
             ..StorageLifecycleRequest::default()
         });
@@ -3534,7 +3526,6 @@ fn storage_lifecycle_plan_matches_delayed_and_limited_dirty_bucket_dump_policy()
         prune_bucket_dump_manifests: false,
         roll_forward_bucket_dump_installs: false,
         follower_replay_cursors: Vec::new(),
-        invalidate_cache: false,
         warm_cache: false,
         ..StorageLifecycleRequest::default()
     });
@@ -3554,7 +3545,6 @@ fn storage_lifecycle_plan_matches_delayed_and_limited_dirty_bucket_dump_policy()
         prune_bucket_dump_manifests: false,
         roll_forward_bucket_dump_installs: false,
         follower_replay_cursors: Vec::new(),
-        invalidate_cache: false,
         warm_cache: false,
         ..StorageLifecycleRequest::default()
     });
@@ -3573,7 +3563,6 @@ fn storage_lifecycle_plan_matches_delayed_and_limited_dirty_bucket_dump_policy()
         prune_bucket_dump_manifests: false,
         roll_forward_bucket_dump_installs: false,
         follower_replay_cursors: Vec::new(),
-        invalidate_cache: false,
         warm_cache: false,
         ..StorageLifecycleRequest::default()
     });
@@ -5937,7 +5926,6 @@ fn what_the_lifecycle_plan_costs_alone() {
             block_gc_checkpoint_floor_slab_id: None,
             block_gc_raft_install_floor_slab_id: None,
             block_gc_delayed_destroy_grace_ms: 0,
-            invalidate_cache: false,
             warm_cache: false,
         }
     }
@@ -6091,7 +6079,6 @@ fn where_the_index_reclaim_time_goes() {
             block_gc_checkpoint_floor_slab_id: None,
             block_gc_raft_install_floor_slab_id: None,
             block_gc_delayed_destroy_grace_ms: 0,
-            invalidate_cache: false,
             warm_cache: false,
         }
     }

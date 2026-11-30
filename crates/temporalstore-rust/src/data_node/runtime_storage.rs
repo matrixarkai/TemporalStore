@@ -809,7 +809,6 @@ fn record_pressure_phases(
                 // the purge never reaches.
                 block_gc_delayed_destroy_grace_ms:
                     crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
-                invalidate_cache: false,
                 warm_cache: false,
             }, detailed_report);
         let plan_us = phase_started.elapsed().as_micros() as u64;
@@ -1166,7 +1165,6 @@ fn record_pressure_phases(
                 block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
                 block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
                 block_gc_delayed_destroy_grace_ms: 0,
-                invalidate_cache: false,
                 warm_cache: false,
             }, detailed_report);
             if let Some(manifest) = response.report.dump_manifest.as_ref() {
@@ -2001,7 +1999,6 @@ fn record_pressure_phases(
                 // constant; only the periodic loop, the path a server actually runs, did not.
                 block_gc_delayed_destroy_grace_ms:
                     crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
-                invalidate_cache: false,
                 warm_cache: false,
             };
             let lifecycle_started = std::time::Instant::now();

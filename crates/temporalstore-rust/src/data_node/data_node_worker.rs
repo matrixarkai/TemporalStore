@@ -216,7 +216,6 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
                         block_gc_checkpoint_floor_slab_id: None,
                         block_gc_raft_install_floor_slab_id: None,
                         block_gc_delayed_destroy_grace_ms: 0,
-                        invalidate_cache: false,
                         warm_cache: false,
                     })
                     .selected_dump_buckets

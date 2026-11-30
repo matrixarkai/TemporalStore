@@ -3395,8 +3395,6 @@ pub struct StorageLifecycleRequest {
     #[serde(default)]
     pub block_gc_delayed_destroy_grace_ms: u64,
     #[serde(default)]
-    pub invalidate_cache: bool,
-    #[serde(default)]
     pub warm_cache: bool,
 }
 

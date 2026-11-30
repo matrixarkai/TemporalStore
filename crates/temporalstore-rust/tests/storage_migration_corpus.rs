@@ -137,7 +137,6 @@ fn verify_engine_dump_load_recovery(case: &StorageMigrationCase) {
         block_gc_checkpoint_floor_slab_id: None,
         block_gc_raft_install_floor_slab_id: None,
         block_gc_delayed_destroy_grace_ms: 0,
-        invalidate_cache: true,
         warm_cache: true,
     });
     let report_manifest = lifecycle

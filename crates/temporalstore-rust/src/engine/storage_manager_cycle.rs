@@ -194,7 +194,6 @@ impl TemporalEngine {
             block_gc_checkpoint_floor_slab_id: request.block_gc_checkpoint_floor_slab_id,
             block_gc_raft_install_floor_slab_id: request.block_gc_raft_install_floor_slab_id,
             block_gc_delayed_destroy_grace_ms: request.block_gc_delayed_destroy_grace_ms,
-            invalidate_cache: false,
             warm_cache: request.warm_cache,
         };
         #[cfg(test)]
