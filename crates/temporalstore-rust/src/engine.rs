@@ -87,6 +87,7 @@ mod shard_table;
 mod engine_cache;
 pub use engine_cache::{CacheFactory, EngineCache};
 mod relocation_dump_selection;
+pub use relocation_dump_selection::relocation_dump_rounds_without_progress;
 #[path = "engine/wal_application.rs"]
 mod wal_application;
 #[path = "engine/maintenance_log.rs"]

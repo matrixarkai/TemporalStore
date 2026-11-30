@@ -936,23 +936,9 @@ impl TemporalEngine {
         // on the next round. Nothing is destroyed while a manifest still needs it: the order is
         // dump, prune, then collect, each in its own round.
         //
-        // TERMINATING BY CONSTRUCTION, which is what keeps this off a busy shard and off a loop.
-        // The condition reads the NEWEST manifest only, and the dump it selects BECOMES the
-        // newest and names live slabs alone -- so it cannot ask twice for the same vacated slab.
-        // An OLDER manifest kept because it is the only dump covering some bucket can still hold
-        // a slab back; that is a retention decision this does not override, and it does not
-        // re-arm this either.
-        //
-        // RE-CHECKED after `block_slab_ids` was widened to every slab the manifest's whole-shard
-        // index can install, rather than only the dumped buckets'. The argument turns on one
-        // premise -- that a fresh dump names LIVE slabs only -- and widening makes that premise
-        // exact rather than weakening it: the widened set is derived from the live block refs of
-        // the index the dump exports, which IS the shard's live slab set at that moment, so every
-        // id in it is live by construction. What changes is how often this fires, not whether it
-        // ends: a slab holding nothing but unnamed-bucket blocks is now named, so vacating it now
-        // arms this where before it armed nothing and the slab was destroyed under a manifest
-        // that needed it. Each firing still replaces the newest manifest with one naming live
-        // slabs alone, so it still cannot fire twice for the same vacated slab.
+        // TERMINATION: each refresh covers its buckets in a newer manifest, so the set below only
+        // shrinks -- provided every bucket in it is one a dump can cover; the counter
+        // `relocation_dump_rounds_without_progress` says when one is not.
         // THE BUCKETS A DUMP MUST STILL REFRESH BEFORE A VACATED SLAB IS RELEASED, from every durable
         // manifest that names one (`relocation_dump_selection`), added after the dirty buckets and
         // within the round's cap, with at least one slot whenever the set is not empty. A capped
@@ -961,13 +947,27 @@ impl TemporalEngine {
         //
         // An unreadable listing asks for no refresh: nothing is released by not dumping, and the
         // collector refuses its round on the same error.
-        let relocation_buckets = if explicit_buckets || full_dump_forced_by_item_amplification {
+        //
+        // A QUIET ROUND PAYS NOTHING: with no stale slab there is nothing to release, and the
+        // manifests are not listed.
+        let relocation_buckets = if explicit_buckets
+            || full_dump_forced_by_item_amplification
+            || stale_block_slab_set.is_empty()
+        {
             BTreeSet::new()
         } else {
             match list_bucket_dump_manifests_shared_at(&self.index_dir, request.shard_id) {
-                Ok(manifests) => relocation_dump_selection::relocation_dump_buckets(
-                    &manifests, &stale_block_slab_set,
-                ),
+                Ok(manifests) => {
+                    let needed = relocation_dump_selection::relocation_dump_buckets(
+                        &manifests, &stale_block_slab_set,
+                    );
+                    relocation_dump_selection::note_relocation_set(
+                        request.shard_id,
+                        relocation_dump_selection::newest_manifest_id(&manifests),
+                        needed.len(),
+                    );
+                    needed
+                }
                 Err(_) => BTreeSet::new(),
             }
         };
@@ -975,6 +975,7 @@ impl TemporalEngine {
             &mut selected_dump_buckets,
             &relocation_buckets,
             request.max_dump_buckets_per_round,
+            &BTreeSet::new(),
         );
         let delayed_destroy_reports = self
             .block_store
@@ -1007,7 +1008,7 @@ impl TemporalEngine {
         }
         if selected_dump_buckets.iter().any(|bucket| !relocation_buckets.contains(bucket)) {
             reasons.push("dirty_slot_dump".to_string());
-        } else if dump_delayed && !dirty_buckets.is_empty() {
+        } else if !dump_refreshes_a_vacated_slab && dump_delayed && !dirty_buckets.is_empty() {
             reasons.push("dirty_slot_dump_delayed".to_string());
         }
         if !stale_block_slab_ids.is_empty() {

@@ -746,3 +746,5 @@ mod a_compaction_pass_pins_the_bound_slabs_without_listing_the_root;
 mod a_dump_selection_lists_no_shard;
 #[path = "tests/a_round_plan_does_not_list_the_shard_to_report_it.rs"]
 mod a_round_plan_does_not_list_the_shard_to_report_it;
+#[path = "tests/a_relocation_dump_refreshes_a_slice_per_round.rs"]
+mod a_relocation_dump_refreshes_a_slice_per_round;

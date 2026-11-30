@@ -16,9 +16,52 @@
 //! for the buckets nobody refreshed -- the slab pinned for good. Computing the set from every
 //! manifest is what lets a round take a capped slice and the next round take the rest.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 
 use super::BucketDumpManifest;
+use crate::types::ShardId;
+
+/// Dumps published while a relocation set was pending that did NOT shrink it: the set after the
+/// dump was no smaller than before. Always 0 when every bucket a relocation names can be covered by
+/// a dump; a value that grows is a bucket no dump covers, refreshed for nothing every round.
+pub(crate) static RELOCATION_DUMP_ROUNDS_WITHOUT_PROGRESS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many dumps left a pending relocation set no smaller than they found it.
+pub fn relocation_dump_rounds_without_progress() -> u64 {
+    RELOCATION_DUMP_ROUNDS_WITHOUT_PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Per shard: the newest manifest the last plan saw, and the relocation set's size then.
+static LAST_RELOCATION_SET: Mutex<Option<HashMap<ShardId, (String, usize)>>> = Mutex::new(None);
+
+/// Records one plan's relocation set. A dump happened between two plans exactly when the newest
+/// manifest changed, so the plan is built as often as a round likes without counting twice: only a
+/// NEW newest manifest that left the set no smaller is a round without progress.
+pub(super) fn note_relocation_set(shard_id: ShardId, newest_manifest_id: Option<&str>, size: usize) {
+    let Some(newest) = newest_manifest_id else { return };
+    let mut table = LAST_RELOCATION_SET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let table = table.get_or_insert_with(HashMap::new);
+    if let Some((last_newest, last_size)) = table.get(&shard_id) {
+        if last_newest != newest && *last_size > 0 && size >= *last_size {
+            RELOCATION_DUMP_ROUNDS_WITHOUT_PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    table.insert(shard_id, (newest.to_string(), size));
+}
+
+/// The newest manifest in retention order, `(index_log_sequence, created_unix_ms)`.
+pub(super) fn newest_manifest_id<M>(manifests: &[M]) -> Option<&str>
+where
+    M: std::borrow::Borrow<BucketDumpManifest>,
+{
+    manifests
+        .iter()
+        .map(std::borrow::Borrow::borrow)
+        .max_by_key(|manifest| (manifest.index_log_sequence, manifest.created_unix_ms))
+        .map(|manifest| manifest.manifest_id.as_str())
+}
 
 /// The buckets a manifest covers.
 ///
@@ -51,10 +94,18 @@ where
 
 /// Adds relocation buckets to a round's selection, after the dirty ones, within `cap` (0: no cap).
 /// When the set is not empty and nothing in the selection already refreshes one of its buckets, at
-/// least ONE slot is given to it, taken from the last dirty bucket if the selection is full -- so a
-/// shard that always has a full round of dirty buckets still releases its vacated slabs.
+/// least ONE slot is given to it, taken from the last selected bucket that is not `protected` if the
+/// selection is full -- so a shard that always has a full round of dirty buckets still releases its
+/// vacated slabs. A `protected` bucket (another reserved slot, such as an unclaimed dirty bucket's)
+/// is never taken; when every selected bucket is protected the round gives relocation no slot, and
+/// the caller alternates rounds between the two.
 /// Returns whether the selection refreshes any relocation bucket.
-pub(super) fn add_relocation_buckets(selected: &mut Vec<u32>, relocation: &BTreeSet<u32>, cap: usize) -> bool {
+pub(super) fn add_relocation_buckets(
+    selected: &mut Vec<u32>,
+    relocation: &BTreeSet<u32>,
+    cap: usize,
+    protected: &BTreeSet<u32>,
+) -> bool {
     if relocation.is_empty() {
         return false;
     }
@@ -68,7 +119,13 @@ pub(super) fn add_relocation_buckets(selected: &mut Vec<u32>, relocation: &BTree
         pending.len()
     } else {
         if !refreshes_one && selected.len() >= cap {
-            selected.truncate(cap - 1);
+            selected.truncate(cap);
+            match selected.iter().rposition(|bucket| !protected.contains(bucket)) {
+                Some(evicted) => {
+                    selected.remove(evicted);
+                }
+                None => return false,
+            }
         }
         cap.saturating_sub(selected.len())
     };
@@ -112,7 +169,7 @@ mod tests {
     fn a_full_round_of_dirty_buckets_still_gives_relocation_one_slot() {
         let relocation = BTreeSet::from([100u32, 101, 102]);
         let mut selected = vec![1, 2, 3, 4];
-        assert!(add_relocation_buckets(&mut selected, &relocation, 4));
+        assert!(add_relocation_buckets(&mut selected, &relocation, 4, &BTreeSet::new()));
         assert_eq!(selected, vec![1, 2, 3, 100]);
     }
 
@@ -120,10 +177,10 @@ mod tests {
     fn relocation_fills_the_room_left_after_the_dirty_buckets() {
         let relocation = BTreeSet::from([100u32, 101, 102]);
         let mut selected = vec![1];
-        assert!(add_relocation_buckets(&mut selected, &relocation, 3));
+        assert!(add_relocation_buckets(&mut selected, &relocation, 3, &BTreeSet::new()));
         assert_eq!(selected, vec![1, 100, 101]);
         let mut uncapped = vec![1];
-        assert!(add_relocation_buckets(&mut uncapped, &relocation, 0));
+        assert!(add_relocation_buckets(&mut uncapped, &relocation, 0, &BTreeSet::new()));
         assert_eq!(uncapped, vec![1, 100, 101, 102]);
     }
 
@@ -131,9 +188,32 @@ mod tests {
     fn a_dirty_bucket_that_is_also_a_relocation_bucket_counts_and_takes_no_slot() {
         let relocation = BTreeSet::from([2u32, 100]);
         let mut selected = vec![1, 2];
-        assert!(add_relocation_buckets(&mut selected, &relocation, 2));
+        assert!(add_relocation_buckets(&mut selected, &relocation, 2, &BTreeSet::new()));
         assert_eq!(selected, vec![1, 2]);
         let mut none = vec![1, 2];
-        assert!(!add_relocation_buckets(&mut none, &BTreeSet::new(), 2));
+        assert!(!add_relocation_buckets(&mut none, &BTreeSet::new(), 2, &BTreeSet::new()));
+    }
+
+    #[test]
+    fn a_protected_slot_is_never_taken_for_relocation() {
+        let relocation = BTreeSet::from([100u32]);
+        let mut selected = vec![1, 2, 3];
+        assert!(add_relocation_buckets(&mut selected, &relocation, 3, &BTreeSet::from([3u32])));
+        assert_eq!(selected, vec![1, 3, 100], "the last UNPROTECTED bucket gave up its slot");
+        let mut only = vec![9];
+        assert!(!add_relocation_buckets(&mut only, &relocation, 1, &BTreeSet::from([9u32])),
+            "at cap 1 with the slot protected, relocation waits for its turn");
+        assert_eq!(only, vec![9]);
+    }
+
+    #[test]
+    fn only_a_new_newest_manifest_that_did_not_shrink_the_set_counts() {
+        let before = relocation_dump_rounds_without_progress();
+        note_relocation_set(9_001, Some("a"), 5);
+        note_relocation_set(9_001, Some("a"), 5);
+        note_relocation_set(9_001, Some("b"), 3);
+        assert_eq!(relocation_dump_rounds_without_progress() - before, 0, "same manifest, or the set shrank");
+        note_relocation_set(9_001, Some("c"), 3);
+        assert_eq!(relocation_dump_rounds_without_progress() - before, 1, "a dump that left the set as it was");
     }
 }
