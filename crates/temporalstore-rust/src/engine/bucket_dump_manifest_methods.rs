@@ -87,6 +87,8 @@ thread_local! {
     static FAIL_EMPTY_OWNER_AFTER_METADATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The plant for the dumped-frontier tests: the dump completes but records no frontier.
     pub(super) static SKIP_DUMPED_FRONTIER_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The plant for the durable-base cap: the recorded frontier ignores the durable base's anchor.
+    pub(super) static UNCAPPED_DUMPED_FRONTIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Fault seam: stop `apply_bucket_dump_manifest_prune_with_retention_refs` dead between its two
@@ -773,8 +775,24 @@ impl TemporalEngine {
                 if SKIP_DUMPED_FRONTIER_RECORD.with(std::cell::Cell::get) {
                     return Ok(manifest);
                 }
+                // THE BASE IMAGE IS THE DURABLE STATE A LOAD STARTS FROM, so it is made durable here,
+                // and the recorded frontier is capped by exactly the bytes that were: no higher than
+                // their replay anchor, and below the oldest log record they still name. Truncation
+                // is bounded by this frontier, so a crash that brings back these bytes finds every
+                // record they need to replay or to read.
+                let durable = self.sync_base_image_durable(shard_id).map_err(|err| {
+                    Status::error("slot_dump_failed", format!("served index durability barrier failed: {err}"))
+                })?;
+                let Some((base_anchor, base_floor)) = durable else {
+                    return Ok(manifest);
+                };
+                #[cfg(test)]
+                let base_anchor = if UNCAPPED_DUMPED_FRONTIER.with(std::cell::Cell::get) { u64::MAX } else { base_anchor };
+                let wal_sequence = frontier.wal_sequence
+                    .min(base_anchor)
+                    .min(base_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
                 self.index_log_store
-                    .set_dumped_wal_sequence(shard_id, frontier.wal_sequence, frontier.index_log_sequence)
+                    .set_dumped_wal_sequence(shard_id, wal_sequence, frontier.index_log_sequence)
                     .map_err(|err| Status::error("slot_dump_failed", format!(
                         "dumped frontier could not be recorded in the index log: {err}"
                     )))?;

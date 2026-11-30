@@ -259,6 +259,8 @@ pub(crate) fn calling_thread_wal_reclaim_plan_builds() -> u64 {
 thread_local! {
     static DUMPED_FRONTIER_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CLAIMS_FRONTIER_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The plant for the truncation bound: truncate by the base image as the file reads now.
+    pub(super) static TRUNCATE_BY_THE_CURRENT_BASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2051,6 +2053,26 @@ impl TemporalEngine {
         }
     }
 
+    /// THE BOUND ON WAL TRUNCATION: the dumped log id. Every record at or below it is reflected in
+    /// the base image the last dump made durable, and that image names no log record at or below it,
+    /// so a load from whatever survives a crash replays and reads only records above it. Recorded
+    /// by the dump in the shard's index log (`LocalIndexLogStore::set_dumped_wal_sequence`).
+    ///
+    /// With no frontier recorded -- a shard no completing dump has reached -- the base image's
+    /// anchor as the file reads now. That is the bound the plan applied before a frontier existed,
+    /// minus the dump manifests, which a load no longer installs.
+    pub(super) fn wal_truncation_bound(&self, shard_id: ShardId) -> u64 {
+        #[cfg(test)]
+        if TRUNCATE_BY_THE_CURRENT_BASE.with(std::cell::Cell::get) {
+            return base_checkpoint_anchor::read(&self.index_path(shard_id));
+        }
+        match self.index_log_store.dumped_wal_sequence(shard_id) {
+            Ok(Some((wal_sequence, _))) => wal_sequence,
+            Ok(None) => base_checkpoint_anchor::read(&self.index_path(shard_id)),
+            Err(_) => 0,
+        }
+    }
+
     pub fn storage_wal_reclaim_plan(
         &self,
         shard_id: ShardId,
@@ -2415,21 +2437,9 @@ impl TemporalEngine {
         // A clean bucket can still have a later expiry tombstone in the WAL. The default
         // loader does not fold index-log deltas, so only its actual load base can release it.
         if durable_wal_frontier > 0 {
-            let recovery_manifest = manifests.iter().max_by_key(|manifest| {
-                (manifest.wal_sequence, manifest.index_log_sequence, manifest.created_unix_ms)
-            }).filter(|manifest| {
-                bucket_dump_io::manifest_wal_floor_memoised(manifest, || {
-                    let image = decode_index_bytes(installable_image(manifest).map_err(|_| ())?)
-                        .map_err(|_| ())?;
-                    self.retained_dump_wal_floor(manifest, &image)
-                }).is_ok()
-            });
-            let manifest_anchor = recovery_manifest.map_or(0, |manifest| manifest.wal_sequence);
-            if manifest_anchor < durable_wal_frontier {
-                let base_anchor = base_checkpoint_anchor::read(&self.index_path(shard_id));
-                durable_wal_frontier = durable_wal_frontier.min(base_anchor.max(manifest_anchor));
-            }
+            durable_wal_frontier = durable_wal_frontier.min(self.wal_truncation_bound(shard_id));
         }
+        let _ = manifests;
         if durable_index_log_frontier == u64::MAX {
             durable_index_log_frontier = current_index_log_sequence;
         }
@@ -2794,14 +2804,12 @@ impl TemporalEngine {
         // The same reading a load makes -- the file as it is, no delta folded -- and the same answer
         // a manifest gives. An image that is absent names nothing; one that will not decode is not
         // what a load would use either (it falls back to the log), so neither narrows the floor.
-        let (base_anchor, base_floor) =
+        let (_, base_floor) =
             base_checkpoint_anchor::recovery_bounds(&self.index_path(plan.shard_id));
-        // The listing above has validated every installable image. Use the same
-        // highest WAL sequence as recovery, even when the base was replaced
-        // after the plan was captured.
-        let manifest_anchor = manifests.iter().map(|manifest| manifest.wal_sequence)
-            .max().unwrap_or(0);
-        let replay_anchor = base_anchor.max(manifest_anchor);
+        // THE DUMPED LOG ID BOUNDS THE TRUNCATION, re-read under the publication: the plan may have
+        // been built before a dump moved it. A load no longer installs a dump manifest, so a
+        // manifest's anchor is no longer a place recovery can start from.
+        let replay_anchor = self.wal_truncation_bound(plan.shard_id);
         if replay_anchor < plan.durable_bucket_generation_frontier_wal_sequence {
             plan.safe_to_reclaim = false;
             plan.blocker_reasons.push("reclaim_replay_anchor_changed".into());

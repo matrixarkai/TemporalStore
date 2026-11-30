@@ -237,6 +237,33 @@ impl TemporalEngine {
         self.index_dir.join(format!("shard-{shard_id}.index.json"))
     }
 
+    /// THE DUMP'S DURABILITY BARRIER ON THE SERVED INDEX: the base image as it stands is made durable
+    /// (file, then directory), and the replay anchor and resident-block floor of exactly those bytes
+    /// are returned. `None` when the shard has no base image.
+    ///
+    /// The per-command rewrite of this file defers its fsync under the single-barrier default, so
+    /// between dumps the file on disk can be newer than what survives a crash. A dump records its
+    /// frontier only from bytes this barrier made durable. Taken as a publication, so no base
+    /// writer replaces the file between the read and the sync.
+    pub(super) fn sync_base_image_durable(&self, shard_id: ShardId) -> std::io::Result<Option<(u64, Option<u64>)>> {
+        use std::io::Read;
+        let path = self.index_path(shard_id);
+        self.checkpoint_publications.publish_current(shard_id, || {
+            let mut file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            file.sync_all()?;
+            if let Some(parent) = path.parent() {
+                fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(Some(base_checkpoint_anchor::recovery_bounds_of_bytes(&bytes)))
+        })
+    }
+
     /// Bytes of base index a dump of this shard would have to write, as the last completed dump
     /// left it on disk.
     ///
@@ -578,38 +605,13 @@ impl TemporalEngine {
     ) -> Result<(Option<ShardState>, u64, Option<crate::index_log::MetaItem>,
                  Option<super::dump_wal_dependencies::VerifiedDumpWal>), Status> {
         let base = self.read_index_base_with(shard_id, crate::engine::decode_index_bytes_inner);
-        let mut watermark = base.as_ref().and_then(|(state, _)| state.applied_wal_sequence).unwrap_or(0);
-        let mut selected = base.map(|(state, present)| (state, present, false));
-        let mut wal_proof = None;
-        // Use the highest durable WAL frontier, not the last manifest in index-log order:
-        // WAL reclamation can already have removed records covered by an earlier manifest.
-        // FAIL CLOSED: a listing that cannot be read refuses the load rather than reading as "no dump".
-        let recovery_manifest = durable_recovery_bucket_dump_manifest_shared_at(&self.index_dir, shard_id)
-            .map_err(|err| super::bucket_dump_manifest_methods::refuse_load_on_unreadable_listing(shard_id, err))?;
-        if let Some(manifest) = recovery_manifest
-            .filter(|manifest| manifest.wal_sequence > watermark || (manifest.version == 4 && manifest.wal_sequence == watermark))
-        {
-            match installable_image(&manifest).map_err(|error| error.to_string())
-                .and_then(crate::engine::decode_index_bytes_inner)
-            {
-                Ok(state) => {
-                    if manifest.version >= 4 || !manifest.wal_frames.is_empty() {
-                        self.validate_bucket_dump_manifest(&manifest)?;
-                        let entries = collect_live_block_entries(&state);
-                        let mut proof = self.verify_committed_dump_wal(&manifest, &state, &entries)?
-                            .ok_or_else(|| Status::error("slot_dump_invalid_wal_binding", "missing WAL proof"))?;
-                        proof.arm_adoption();
-                        wal_proof = Some(proof);
-                    }
-                    watermark = manifest.wal_sequence;
-                    selected = Some((state, true, true));
-                }
-                Err(_) if manifest.version >= 4 => {
-                    return Err(Status::error("slot_dump_invalid_index", "cannot load committed WAL manifest image"));
-                }
-                Err(_) => note_index_load(IndexLoadPath::Undecodable),
-            }
-        }
+        // THE BASE IMAGE IS WHERE A LOAD STARTS, and its anchor is where the log replay starts. A dump
+        // makes this image durable and records a frontier no higher than its anchor, and the log is
+        // never truncated past that frontier, so whichever version of this file survives a crash
+        // finds every record it needs. Dump manifests are not installed.
+        let watermark = base.as_ref().and_then(|(state, _)| state.applied_wal_sequence).unwrap_or(0);
+        let selected = base.map(|(state, present)| (state, present, false));
+        let wal_proof = None;
         let Some((mut state, present, from_manifest)) = selected else {
             let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
             return Ok((None, watermark, catalog, None));
