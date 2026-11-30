@@ -793,6 +793,25 @@ mod tests {
         );
     }
 
+    /// THE SHIPPED SAMPLER: sixteen samples per wanted victim, a pool of sixteen, one scan turn, so
+    /// a pass at the shipped batch of ten looks at 160 buckets.
+    #[test]
+    fn the_shipped_sampler_takes_sixteen_samples_into_a_pool_of_sixteen() {
+        let shipped = EvictionSamplerConfig::default();
+        assert_eq!(
+            (shipped.samples, shipped.pool_size, shipped.scan_turns),
+            (16, 16, 1),
+            "the shipped sampler moved"
+        );
+        let batch = crate::engine::reports::DEFAULT_EVICTION_BATCH_LIMIT;
+        assert_eq!(batch, 10, "the shipped eviction batch moved");
+        assert_eq!(
+            shipped.samples * batch * shipped.scan_turns,
+            160,
+            "a shipped pass no longer looks at 160 buckets"
+        );
+    }
+
     #[test]
     fn the_pool_stays_bounded_and_keeps_the_coldest() {
         let config = EvictionSamplerConfig {
