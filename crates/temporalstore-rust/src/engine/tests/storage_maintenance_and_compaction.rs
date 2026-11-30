@@ -5742,7 +5742,7 @@ fn what_a_block_read_costs_hit_against_miss() {
             .collect()
     });
     assert!(addresses.len() >= 8, "need several blocks to cycle through: {}", addresses.len());
-    let small_cache = &small.cache;
+    let small_cache = &small.cache.for_shard(1);
     let small_blocks = &small.block_store;
     for (routing_bucket, key, address) in &addresses {
         let _ = super::read_block_shared(small_cache, small_blocks, 1, address, crate::engine::hashing::BlockIdentity::of(1, "string", key, None), *routing_bucket);
