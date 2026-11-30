@@ -202,6 +202,9 @@ pub(super) type ShardHandle = ShardStateHandle<ShardState>;
 pub(super) struct ShardsLock {
     owners: ShardStateRegistry<ShardState>,
     gauges: std::sync::RwLock<BTreeMap<ShardId, std::sync::Arc<ShardGauges>>>,
+    /// The block store's per-slab live table. Every state this registry holds has its live tally
+    /// attached to it; a state that leaves takes its contribution with it when it drops.
+    slab_live: std::sync::OnceLock<std::sync::Arc<crate::block_store::SlabLiveStats>>,
 }
 
 /// WHAT A SHARD'S MAINTENANCE READS, PUBLISHED AS ATOMICS SO IT IS READ WITHOUT THE SHARD GUARD.
@@ -296,12 +299,45 @@ impl Drop for OwnerObservation {
 
 impl ShardsLock {
     pub(crate) fn new(map: HashMap<ShardId, ShardState>) -> Self {
-        let lock = Self { owners: ShardStateRegistry::default(), gauges: Default::default() };
+        let lock = Self {
+            owners: ShardStateRegistry::default(),
+            gauges: Default::default(),
+            slab_live: std::sync::OnceLock::new(),
+        };
         for (id, state) in map {
             lock.publish(id, &state);
             lock.owners.replace(id, state);
         }
         lock
+    }
+
+    /// Connect the registry to the block store's per-slab live table. Once; a second call with a
+    /// different table is ignored. States already held are attached and counted here.
+    pub(crate) fn set_slab_live(&self, stats: std::sync::Arc<crate::block_store::SlabLiveStats>) {
+        if self.slab_live.set(std::sync::Arc::clone(&stats)).is_err() {
+            return;
+        }
+        let shard_ids = self.owners.shard_ids();
+        stats.note_loaded(shard_ids.len() as i64);
+        for shard_id in shard_ids {
+            self.owners.with_shard_mut(shard_id, |mut state| {
+                if let Some(state) = state.as_deref_mut() {
+                    state.bucket_index.block_slab_live.attach(&stats);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn slab_live(&self) -> Option<&std::sync::Arc<crate::block_store::SlabLiveStats>> {
+        self.slab_live.get()
+    }
+
+    /// Re-attach after a write that may have replaced the tally or the whole state. Free when it
+    /// is still attached.
+    fn attach_slab_live(&self, state: &mut ShardState) {
+        if let Some(stats) = self.slab_live.get() {
+            state.bucket_index.block_slab_live.attach(stats);
+        }
     }
 
     /// The shard's gauges, created on first use. Kept across a reload of the shard: the next
@@ -326,13 +362,27 @@ impl ShardsLock {
         self.owners.shard_ids()
     }
 
-    pub(crate) fn install(&self, shard_id: ShardId, state: ShardState) -> Option<ShardState> {
+    pub(crate) fn install(&self, shard_id: ShardId, mut state: ShardState) -> Option<ShardState> {
         self.publish(shard_id, &state);
-        self.owners.replace(shard_id, state)
+        self.attach_slab_live(&mut state);
+        let retired = self.owners.replace(shard_id, state);
+        if retired.is_none() {
+            if let Some(stats) = self.slab_live.get() {
+                stats.note_loaded(1);
+            }
+        }
+        // The retired state, if any, is still attached: it detaches when the caller drops it.
+        retired
     }
 
     pub(crate) fn retire_if_current(&self, handle: &ShardHandle) -> Option<ShardState> {
-        self.owners.retire_if_current(handle)
+        let retired = self.owners.retire_if_current(handle);
+        if retired.is_some() {
+            if let Some(stats) = self.slab_live.get() {
+                stats.note_loaded(-1);
+            }
+        }
+        retired
     }
 
     #[track_caller]
@@ -358,6 +408,9 @@ impl ShardsLock {
         handle.with_write(|mut state| {
             let _held = state.is_some().then(|| observation.enter());
             let result = write(state.as_deref_mut());
+            if let Some(state) = state.as_deref_mut() {
+                self.attach_slab_live(state);
+            }
             if let Some(state) = state {
                 self.publish(handle.shard_id(), state);
             }
@@ -388,6 +441,9 @@ impl ShardsLock {
         self.owners.with_shard_mut(shard_id, |mut state| {
             let _held = state.is_some().then(|| observation.enter());
             let result = write(state.as_deref_mut());
+            if let Some(state) = state.as_deref_mut() {
+                self.attach_slab_live(state);
+            }
             if let Some(state) = state {
                 self.publish(shard_id, state);
             }
@@ -416,6 +472,9 @@ impl ShardsLock {
         self.owners.with_all_shards_mut(|states| {
             let _held = observation.enter();
             let result = write(&mut *states);
+            for state in states.values_mut() {
+                self.attach_slab_live(state);
+            }
             for (shard_id, state) in states.iter() {
                 self.publish(*shard_id, state);
             }
@@ -452,6 +511,17 @@ impl ShardsLock {
             observation.note_entries(visited.get());
             result
         })
+    }
+}
+
+impl Drop for ShardsLock {
+    /// The states this registry holds drop with it and detach themselves; the count of loaded
+    /// shards it added to the table has to leave too, or a store reopened by a new engine would
+    /// wait forever for shards nobody holds.
+    fn drop(&mut self) {
+        if let Some(stats) = self.slab_live.get() {
+            stats.note_loaded(-(self.owners.shard_ids().len() as i64));
+        }
     }
 }
 

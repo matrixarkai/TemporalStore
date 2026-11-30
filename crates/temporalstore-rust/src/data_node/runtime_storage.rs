@@ -3796,7 +3796,7 @@ impl BlockGcStage<'_> {
             // what asking cost; its absence next to a `reclaim_page` row says nothing was collected.
             let gate_started = std::time::Instant::now();
             let engine = &self.runtime.inner.engine;
-            engine.publish_block_slab_live_bytes();
+            engine.refresh_block_slab_live_bytes();
             let gate = engine
                 .block_store()
                 .reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS);

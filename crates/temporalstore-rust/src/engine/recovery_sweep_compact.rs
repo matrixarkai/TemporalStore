@@ -5,6 +5,15 @@
 use crate::engine::timestamped_series::TimestampedSeries as _;
 use super::*;
 
+/// Maintenance rounds that had to walk every shard to publish live bytes because the store's kept
+/// per-slab table was not complete. Zero in steady state.
+pub static SLAB_LIVE_PUBLISH_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn slab_live_publish_fallbacks() -> u64 {
+    SLAB_LIVE_PUBLISH_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn visit_compaction_objects<V>(
     objects: &mut std::collections::BTreeMap<crate::engine::state::ModelKey, V>,
     selected: Option<&std::collections::HashSet<crate::engine::state::ModelKey>>,
@@ -1115,6 +1124,9 @@ impl TemporalEngine {
     /// fresh), a figure that is wrong for a reason nobody can see is not worth publishing.
     ///
     /// Costs SLABS, not blocks -- which is the whole point of maintaining the tally.
+    ///
+    /// The maintenance paths call [`Self::refresh_block_slab_live_bytes`] instead, which skips
+    /// this walk whenever the store's kept per-slab table is complete.
     pub fn publish_block_slab_live_bytes(&self) -> usize {
         let published = self.shards.with_all_states(|shards| {
             if shards.is_empty() {
@@ -1144,6 +1156,20 @@ impl TemporalEngine {
         };
         self.block_store.publish_live_block_bytes(live);
         ready_shards
+    }
+
+    /// Make sure the block store can read per-slab live bytes. When every loaded shard's tally
+    /// forwards to the store's kept table, there is nothing to do and no shard guard is taken.
+    /// Otherwise -- a shard whose tally is not derived yet -- fall back to the all-shard publish.
+    ///
+    /// Returns whether the kept table was used.
+    pub fn refresh_block_slab_live_bytes(&self) -> bool {
+        if self.block_store.slab_live_stats().is_ready() {
+            return true;
+        }
+        SLAB_LIVE_PUBLISH_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.publish_block_slab_live_bytes();
+        false
     }
 
     /// Live block bytes summed over every loaded shard, and whether every shard's tally is

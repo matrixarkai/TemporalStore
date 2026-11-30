@@ -618,7 +618,7 @@ impl TemporalEngine {
         let index_dir = index_dir.into();
         let wal_store = LocalWriteAheadLogStore::new(index_dir.join("wals"));
         let index_log_store = LocalIndexLogStore::new(index_dir.join("indexlogs"));
-        Self {
+        let engine = Self {
             shards: Arc::default(),
             checkpoint_publications: Arc::default(),
             retention_registry: Arc::default(),
@@ -672,7 +672,11 @@ impl TemporalEngine {
                     crate::engine::visibility_publish_index_flush_interval_from_env(),
                 ),
             ),
-        }
+        };
+        // Every shard state this engine installs keeps the store's per-slab live table current
+        // from its own mutation path.
+        engine.shards.set_slab_live(engine.block_store.slab_live_stats());
+        engine
     }
 
     /// Warm this engine's block cache in the BACKGROUND rather than during `load_shard`, so a

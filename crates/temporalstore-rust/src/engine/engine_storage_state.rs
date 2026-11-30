@@ -4720,6 +4720,49 @@ pub(super) struct BlockSlabLiveIndex {
     /// read the shard's live bytes without walking the map. Charged and discharged in the same
     /// two functions that move `by_slab`, and rebuilt by the two that replace it.
     total_live_bytes: u64,
+    /// The store-wide table every change to `by_slab` is forwarded to, as the exact difference it
+    /// made. Set only on the index of a shard state the registry holds; see [`SlabLiveSink`].
+    sink: SlabLiveSink,
+}
+
+/// Where a live tally forwards its changes: the block store's [`SlabLiveStats`].
+///
+/// NOT CLONED. A clone of a shard state -- for a checkpoint, a raft image, a scratch rebuild --
+/// is a second copy of the same blocks, and forwarding its changes would count them twice. The
+/// copy starts detached; the registry attaches the one state it holds.
+///
+/// NOT COMPARED, NOT PERSISTED. Two tallies are equal when they count the same blocks, wherever
+/// they forward to.
+///
+/// DETACHED ON DROP. `BlockSlabLiveIndex::drop` takes the index's own contribution back out, so a
+/// state that is replaced or retired leaves the table exactly once.
+#[derive(Default)]
+pub(super) struct SlabLiveSink(Option<std::sync::Arc<crate::block_store::SlabLiveStats>>);
+
+impl Clone for SlabLiveSink {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl PartialEq for SlabLiveSink {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SlabLiveSink {}
+
+impl std::fmt::Debug for SlabLiveSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "attached" } else { "detached" })
+    }
+}
+
+impl Drop for BlockSlabLiveIndex {
+    fn drop(&mut self) {
+        self.detach();
+    }
 }
 
 /// Every charge and discharge this process has made against a live tally.
@@ -4743,6 +4786,70 @@ impl BlockSlabLiveIndex {
         self.ready
     }
 
+    /// Forward one slab's change to the kept table: the difference between its tally before and
+    /// after. Every change to `by_slab` passes through here, so the table never needs a walk.
+    #[inline]
+    fn forward(&self, block_slab_id: u64, before: SlabLiveTally, after: SlabLiveTally) {
+        if let Some(stats) = self.sink.0.as_ref() {
+            stats.apply(
+                block_slab_id,
+                after.block_refs as i64 - before.block_refs as i64,
+                after.bytes as i64 - before.bytes as i64,
+            );
+        }
+    }
+
+    fn set_ready(&mut self, ready: bool) {
+        if self.ready != ready {
+            if let Some(stats) = self.sink.0.as_ref() {
+                stats.note_unready(if ready { -1 } else { 1 });
+            }
+            self.ready = ready;
+        }
+    }
+
+    /// Start forwarding to `stats`, adding this index's whole contribution first. Idempotent for
+    /// the table it is already attached to; moves from any other.
+    pub(super) fn attach(&mut self, stats: &std::sync::Arc<crate::block_store::SlabLiveStats>) {
+        if let Some(current) = self.sink.0.as_ref() {
+            if std::sync::Arc::ptr_eq(current, stats) {
+                return;
+            }
+            self.detach();
+        }
+        for (block_slab_id, tally) in &self.by_slab {
+            stats.apply(*block_slab_id, tally.block_refs as i64, tally.bytes as i64);
+        }
+        stats.note_attached(1, i64::from(!self.ready));
+        self.sink.0 = Some(std::sync::Arc::clone(stats));
+    }
+
+    pub(super) fn is_attached(&self) -> bool {
+        self.sink.0.is_some()
+    }
+
+    /// Stop forwarding, taking this index's whole contribution back out. Exactly once: the sink
+    /// is taken, so a second call finds nothing.
+    pub(super) fn detach(&mut self) {
+        if let Some(stats) = self.sink.0.take() {
+            for (block_slab_id, tally) in &self.by_slab {
+                stats.apply(*block_slab_id, -(tally.block_refs as i64), -(tally.bytes as i64));
+            }
+            stats.note_attached(-1, -i64::from(!self.ready));
+        }
+    }
+
+    /// Replace this tally with `replacement`, keeping the attachment. A plain assignment would
+    /// drop this one (detaching it) and leave the replacement detached.
+    pub(super) fn replace_keeping_attachment(&mut self, mut replacement: BlockSlabLiveIndex) {
+        let sink = self.sink.0.clone();
+        std::mem::swap(self, &mut replacement);
+        drop(replacement);
+        if let Some(stats) = sink {
+            self.attach(&stats);
+        }
+    }
+
     /// Make the tally read as never-derived, so a consumer takes its fallback.
     ///
     /// The A side of the measurement: the same process, the same shard, the same round, with the
@@ -4750,7 +4857,7 @@ impl BlockSlabLiveIndex {
     /// without also comparing two different corpora.
     #[cfg(test)]
     pub(super) fn forget_for_test(&mut self) {
-        self.ready = false;
+        self.set_ready(false);
     }
 
     /// Drop one slab's entry, so the tally under-reports a slab the index still points at.
@@ -4760,7 +4867,9 @@ impl BlockSlabLiveIndex {
     /// `recompute_block_slab_live` would otherwise correct it before the guard looked.
     #[cfg(test)]
     pub(super) fn drop_slab_for_test(&mut self, block_slab_id: u64) {
-        self.by_slab.remove(&block_slab_id);
+        if let Some(before) = self.by_slab.remove(&block_slab_id) {
+            self.forward(block_slab_id, before, SlabLiveTally::default());
+        }
     }
 
     /// The slabs this tally says hold at least one live block, in order.
@@ -4773,10 +4882,14 @@ impl BlockSlabLiveIndex {
 
     pub(super) fn add_address(&mut self, address: &ElementEntry) {
         BLOCK_SLAB_LIVE_CHARGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tally = self.by_slab.entry(address.block_slab_id()).or_default();
+        let block_slab_id = address.block_slab_id();
+        let tally = self.by_slab.entry(block_slab_id).or_default();
+        let before = *tally;
         tally.block_refs = tally.block_refs.saturating_add(1);
         tally.bytes = tally.bytes.saturating_add(address.length());
+        let after = *tally;
         self.total_live_bytes = self.total_live_bytes.saturating_add(address.length());
+        self.forward(block_slab_id, before, after);
     }
 
     /// Discharge a block from the live tally AND record the range it retired.
@@ -4811,20 +4924,24 @@ impl BlockSlabLiveIndex {
     /// "a branch that reports none charges without discharging".
     pub(super) fn remove_address_unrecorded(&mut self, address: &ElementEntry) {
         BLOCK_SLAB_LIVE_CHARGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(tally) = self.by_slab.get_mut(&address.block_slab_id()) else {
+        let block_slab_id = address.block_slab_id();
+        let Some(tally) = self.by_slab.get_mut(&block_slab_id) else {
             return;
         };
+        let before = *tally;
         // The tally gives up at most what it holds, and the total must give up the same.
         let discharged = tally.bytes.min(address.length());
         tally.block_refs = tally.block_refs.saturating_sub(1);
         tally.bytes = tally.bytes.saturating_sub(address.length());
+        let after = *tally;
         self.total_live_bytes = self.total_live_bytes.saturating_sub(discharged);
         if tally.block_refs == 0 && tally.bytes == 0 {
             // A slab nothing points at any more is ABSENT, not zero. Keeping the entry would grow
             // this map with every slab the store ever rolled, and the caller that wants a zero for
             // a slab it can name gets one from `tally` regardless.
-            self.by_slab.remove(&address.block_slab_id());
+            self.by_slab.remove(&block_slab_id);
         }
+        self.forward(block_slab_id, before, after);
     }
 
     /// Append the retired range, taking the slab cap into account first.
@@ -5028,7 +5145,7 @@ impl BlockSlabLiveIndex {
     /// emptied it first -- `rebuild_bucket_block_ownership` does, right where it clears the map it
     /// counts.
     pub(super) fn mark_ready(&mut self) {
-        self.ready = true;
+        self.set_ready(true);
     }
 
     /// Empty the tally and un-derive it. Pairs with `mark_ready` around a rebuild.
@@ -5045,13 +5162,16 @@ impl BlockSlabLiveIndex {
     /// figure that understates garbage under-recommends a compaction, where one that overstates it
     /// would recommend discarding bytes that are live.
     pub(super) fn clear(&mut self) {
-        self.by_slab.clear();
+        let cleared = std::mem::take(&mut self.by_slab);
+        for (block_slab_id, before) in cleared {
+            self.forward(block_slab_id, before, SlabLiveTally::default());
+        }
         self.total_live_bytes = 0;
         self.stale.clear();
         self.stale_bytes_by_cause = [0; 3];
         self.stale_slabs_pruned = 0;
         self.stale_bytes_discarded = 0;
-        self.ready = false;
+        self.set_ready(false);
     }
 
     /// Replace the whole tally and declare it derived.
@@ -5068,8 +5188,19 @@ impl BlockSlabLiveIndex {
         self.total_live_bytes = tallies
             .values()
             .fold(0_u64, |sum, tally| sum.saturating_add(tally.bytes));
-        self.by_slab = tallies;
-        self.ready = true;
+        let previous = std::mem::replace(&mut self.by_slab, tallies);
+        if self.sink.0.is_some() {
+            for (block_slab_id, before) in &previous {
+                let after = self.by_slab.get(block_slab_id).copied().unwrap_or_default();
+                self.forward(*block_slab_id, *before, after);
+            }
+            for (block_slab_id, after) in &self.by_slab {
+                if !previous.contains_key(block_slab_id) {
+                    self.forward(*block_slab_id, SlabLiveTally::default(), *after);
+                }
+            }
+        }
+        self.set_ready(true);
     }
 }
 
@@ -9509,7 +9640,7 @@ impl CoreIndex {
         // of the finished state rather than a guess about which refs are stale, and it is the same
         // question `serialize_block_index` asks from the other direction.
         self.bucket_map = bucket_map;
-        self.block_slab_live = block_slab_live;
+        self.block_slab_live.replace_keeping_attachment(block_slab_live);
         self.object_block_lookup = object_block_lookup;
         self.kind_pool = kind_pool;
         self.object_element_name_block_refs = object_element_name_block_refs;

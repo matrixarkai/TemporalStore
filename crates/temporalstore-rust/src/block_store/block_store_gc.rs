@@ -5,7 +5,41 @@
 
 use super::*;
 
+/// The per-slab live figures a reader consults: the table the shard indexes keep on their
+/// mutation path when every loaded shard is attached to it, else the last published snapshot.
+#[derive(Clone)]
+enum LiveTally {
+    Kept(Arc<SlabLiveStats>),
+    Published(Arc<BTreeMap<u64, BlockStoreSlabLive>>),
+}
+
+impl LiveTally {
+    fn get(&self, block_slab_id: u64) -> Option<BlockStoreSlabLive> {
+        match self {
+            LiveTally::Kept(stats) => stats.get(block_slab_id).map(|live| BlockStoreSlabLive {
+                live_block_refs: live.block_refs,
+                live_bytes: live.bytes,
+            }),
+            LiveTally::Published(published) => published.get(&block_slab_id).copied(),
+        }
+    }
+}
+
 impl BlockStore {
+    /// The table the shard indexes keep per slab. One per store, shared by every engine on it.
+    pub fn slab_live_stats(&self) -> Arc<SlabLiveStats> {
+        Arc::clone(&self.read_view.slab_live)
+    }
+
+    /// What a reader of live bytes should consult. The kept table wins whenever it is ready;
+    /// `None` means no figure at all, which every reader treats as unknown.
+    fn live_tally(&self, inner: &BlockStoreInner) -> Option<LiveTally> {
+        if self.read_view.slab_live.is_ready() {
+            return Some(LiveTally::Kept(Arc::clone(&self.read_view.slab_live)));
+        }
+        inner.live_block_bytes.clone().map(LiveTally::Published)
+    }
+
     /// Take the per-slab live tally the INDEX maintains.
     ///
     /// Publishing rather than deriving, because the store has no way to derive it: a block dies
@@ -25,6 +59,18 @@ impl BlockStore {
 
     /// What was last published, or `None` if nothing ever was.
     pub fn published_live_block_bytes(&self) -> Option<BTreeMap<u64, BlockStoreSlabLive>> {
+        if self.read_view.slab_live.is_ready() {
+            return Some(
+                self.read_view
+                    .slab_live
+                    .snapshot()
+                    .into_iter()
+                    .map(|(id, live)| {
+                        (id, BlockStoreSlabLive { live_block_refs: live.block_refs, live_bytes: live.bytes })
+                    })
+                    .collect(),
+            );
+        }
         let snapshot = {
             let inner = self.inner.lock().expect("block store lock poisoned");
             inner.live_block_bytes.clone()
@@ -45,8 +91,18 @@ impl BlockStore {
             .iter()
             .filter(|(id, _)| !inner.protects_writer_slab(**id))
             .fold(0_u64, |sum, (_, slab)| sum.saturating_add(slab.logical_bytes));
-        match inner.live_block_bytes.as_ref() {
-            Some(published) => {
+        match self.live_tally(&inner) {
+            // O(slabs in the catalog), one atomic read apiece; no shard guard.
+            Some(tally @ LiveTally::Kept(_)) => {
+                let live: u64 = inner
+                    .slabs
+                    .keys()
+                    .filter(|id| !inner.protects_writer_slab(**id))
+                    .filter_map(|id| tally.get(*id))
+                    .fold(0_u64, |sum, slab| sum.saturating_add(slab.live_bytes));
+                evaluate_reclaim_gate(live, logical, true, threshold_basis_points)
+            }
+            Some(LiveTally::Published(published)) => {
                 let live: u64 = published
                     .iter()
                     .filter(|(id, _)| !inner.protects_writer_slab(**id))
@@ -69,7 +125,7 @@ impl BlockStore {
     /// stand, so a caller can tell "no live pages" from "no tally".
     pub fn slab_live_fractions(&self) -> Result<Vec<BlockStoreSlabLiveFraction>, BlockStoreError> {
         let inner = self.inner.lock().expect("block store lock poisoned");
-        let published = inner.live_block_bytes.as_deref();
+        let published = self.live_tally(&inner);
         let mut out = Vec::new();
         for block_slab_id in slab_ids_at(&inner.root)?.into_iter().filter(|id| inner.namespace.binds_root(*id)) {
             let physical_bytes = slab_path(&inner.root, block_slab_id)
@@ -82,7 +138,7 @@ impl BlockStore {
                 .map(|slab| slab.logical_bytes)
                 .filter(|bytes| *bytes > 0)
                 .unwrap_or(physical_bytes);
-            let live = published.and_then(|tally| tally.get(&block_slab_id)).copied().unwrap_or_default();
+            let live = published.as_ref().and_then(|tally| tally.get(block_slab_id)).unwrap_or_default();
             // Capped at the denominator. A live block can be counted at its logical length while
             // the slab total was written before that block was rewritten in place, and a fraction
             // above 1 is never a useful reading.
@@ -368,7 +424,7 @@ impl BlockStore {
     ) -> Result<BlockStoreCandidateWindow, BlockStoreError> {
         let inner = self.inner.lock().expect("block store lock poisoned");
         inner.check_owned_recovery()?;
-        let published_live = inner.live_block_bytes.clone();
+        let published_live = self.live_tally(&inner);
         let live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
         let slab_ids = slab_ids_at(&inner.root)?
             .into_iter()
@@ -465,7 +521,7 @@ impl BlockStore {
                             .filter(|logical| *logical > 0)
                             .unwrap_or(bytes);
                         let live_bytes = published
-                            .get(&block_slab_id)
+                            .get(block_slab_id)
                             .map(|live| live.live_bytes)
                             .unwrap_or_default();
                         (logical_bytes, live_bytes.min(logical_bytes))
@@ -621,10 +677,9 @@ impl BlockStore {
             //
             // `None` (nobody has published) reads as zero and the check is inert, which is the only
             // reading that is safe: a store with no tally must reclaim exactly as it did before.
-            let tallied_live_bytes = inner
-                .live_block_bytes
-                .as_ref()
-                .and_then(|published| published.get(&block_slab_id))
+            let tallied_live_bytes = self
+                .live_tally(&inner)
+                .and_then(|tally| tally.get(block_slab_id))
                 .map(|live| live.live_bytes)
                 .unwrap_or_default();
             let holds_tallied_live_bytes = tallied_live_bytes > 0;

@@ -39,6 +39,8 @@ mod quarantine_probe_tests;
 pub(crate) use read_retention::{BlockStoreReadSnapshot, SlabReadAuthority};
 mod slab_ids;
 mod slab_backend;
+mod slab_live_stats;
+pub use slab_live_stats::{SlabLive, SlabLiveStats, SLAB_LIVE_RING_SLOTS};
 pub use slab_backend::block_store_file_read_counts;
 use slab_backend::{
     read_block_store_file, BlockStoreReadTally, LocalSlabBackend, SlabBackend,
@@ -1976,6 +1978,9 @@ struct ReadView {
     recovery_error: Option<String>,
     sources: std::sync::RwLock<SharedSlabSources>,
     counters: slab_backend::ReadCounters,
+    /// Per-slab live refs and bytes, kept by the shard indexes on their own mutation path and
+    /// read here with no shard guard and no store mutex. See [`SlabLiveStats`].
+    slab_live: Arc<SlabLiveStats>,
 }
 
 #[derive(Debug, Default)]
@@ -2499,6 +2504,7 @@ impl BlockStore {
             recovery_error: identity_error,
             sources: std::sync::RwLock::new(SharedSlabSources::default()),
             counters: slab_backend::ReadCounters::default(),
+            slab_live: Arc::new(SlabLiveStats::default()),
         });
         let owned_directory = Arc::new(owned_writer::OwnedWriterDirectory::new(
             owned_writers, options, owned_recovery_error, failed_owners,
