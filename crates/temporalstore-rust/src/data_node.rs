@@ -1194,6 +1194,11 @@ pub struct StorageManagerOptions {
     pub stale_block_slab_pressure: usize,
     #[serde(default)]
     pub reclaimable_physical_bytes_pressure: u64,
+    /// Compaction runs only while the store's space utility -- live bytes over the bytes of every
+    /// sealed slab -- is strictly below this, in basis points. Half by default. 0 switches the gate
+    /// off, so compaction is always due.
+    #[serde(default = "default_storage_manager_compaction_space_utility_threshold_basis_points")]
+    pub compaction_space_utility_threshold_basis_points: u64,
     #[serde(default)]
     pub cache_memory_bytes_pressure: u64,
     #[serde(default)]
@@ -1503,6 +1508,10 @@ fn default_storage_manager_min_undumped_wal_bytes() -> u64 {
     128 * 1024 * 1024
 }
 
+fn default_storage_manager_compaction_space_utility_threshold_basis_points() -> u64 {
+    crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS
+}
+
 impl StorageManagerOptions {
     /// How many of the retention-owner inputs are non-empty.
     pub fn retention_owner_input_count(&self) -> usize {
@@ -1525,6 +1534,8 @@ impl Default for StorageManagerOptions {
             min_undumped_wal_bytes: default_storage_manager_min_undumped_wal_bytes(),
             stale_block_slab_pressure: 1,
             reclaimable_physical_bytes_pressure: 1,
+            compaction_space_utility_threshold_basis_points:
+                default_storage_manager_compaction_space_utility_threshold_basis_points(),
             // OFF BY DEFAULT: the stage these open drops every cached block of the shard, so a
             // bound of one byte meant a shard that had served a single read lost its cache on every
             // round. Expire and evict relieve memory pressure; this is a blanket invalidation, so

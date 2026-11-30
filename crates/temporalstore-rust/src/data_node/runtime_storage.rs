@@ -2158,9 +2158,11 @@ fn record_pressure_phases(
         // compaction off on every single-node store in the world, silently.
         let leadership = self.shard_leadership(shard_id);
         let leadership_permits_compaction = !leadership.is_known_not_leading();
+        // THE SAME GATE THE PERIODIC STAGE READS: the store's space utility under the threshold.
+        let compaction_utility_due = super::compaction_stage::compaction_space_utility_due(self, &options);
         if options.enable_block_compaction
             && leadership_permits_compaction
-            && stale_block_pressure
+            && compaction_utility_due
             && compaction_has_work
         {
             if detailed_report {
@@ -2191,7 +2193,7 @@ fn record_pressure_phases(
             skipped_stages.push("compact_pages_disabled".to_string());
         } else if !leadership_permits_compaction {
             skipped_stages.push("compact_pages_not_leading".to_string());
-        } else if !stale_block_pressure {
+        } else if !compaction_utility_due {
             skipped_stages.push("compact_pages_no_pressure".to_string());
         } else {
             skipped_stages.push("compact_pages_nothing_to_relocate".to_string());
@@ -2200,10 +2202,10 @@ fn record_pressure_phases(
         pressure_decisions.push(storage_manager_pressure_decision(
             "compact_pages",
             options.enable_block_compaction && leadership_permits_compaction,
-            stale_block_pressure,
+            compaction_utility_due,
             options.enable_block_compaction
                 && leadership_permits_compaction
-                && stale_block_pressure
+                && compaction_utility_due
                 && compaction_has_work,
             vec![
                 storage_manager_pressure_signal(
@@ -2249,10 +2251,11 @@ fn record_pressure_phases(
                         >= options.reclaimable_physical_bytes_pressure.max(1),
                     "reclaimable_physical_bytes_pressure",
                 ),
+                (compaction_utility_due, "space_utility_below_threshold"),
             ]),
             storage_manager_skip_reason(
                 options.enable_block_compaction,
-                stale_block_pressure,
+                compaction_utility_due,
                 "compact_pages",
             )
             .or_else(|| {
