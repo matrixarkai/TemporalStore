@@ -10813,7 +10813,14 @@ fn read_block_frame_from_storage(
     }
     // NO COPY ANSWERED: the index names this block and neither the store nor the log can produce
     // it. That is not the absence of a value, and it must not reach a client as one.
-    block_read_failure::note(shard_id, address, &store_error);
+    //
+    // Only for a block filed in a slab. A log-resident address has no slab copy to fail: once the
+    // record carrying it is gone (a tombstoned element replayed after a restart, say) the caller's
+    // `None` is the element's real absence, and the store's refusal of the synthetic slab says
+    // nothing about the data.
+    if !crate::wal_record::is_wal_resident(address.block_slab_id()) {
+        block_read_failure::note(shard_id, address, &store_error);
+    }
     None
 }
 
