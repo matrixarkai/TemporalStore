@@ -3723,6 +3723,14 @@ mod periodic_index_prefix_tests {
 
     #[test]
     fn default_index_round_resumes_pinned_manifest_cut_and_allows_peer_writer() {
+        crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(true));
+        struct FullRecordReset;
+        impl Drop for FullRecordReset {
+            fn drop(&mut self) {
+                crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(false));
+            }
+        }
+        let _full_records = FullRecordReset;
         struct ResetRoll;
         impl Drop for ResetRoll {
             fn drop(&mut self) {

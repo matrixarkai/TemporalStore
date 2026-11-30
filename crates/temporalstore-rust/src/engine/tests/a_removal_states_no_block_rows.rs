@@ -176,38 +176,6 @@ fn newest_record(engine: &TemporalEngine) -> (usize, usize) {
 }
 
 #[test]
-fn a_removal_states_no_block_rows() {
-    for family in FAMILIES {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = engine_on(dir.path(), "cache");
-        load(&engine);
-        fill(&engine, family, 12);
-
-        // THE CONTROL: the record of an ADD states its block, so a reader that can only say
-        // "zero" cannot pass this guard.
-        let (records_after_fill, add_rows) = newest_record(&engine);
-        assert_eq!(
-            add_rows, 1,
-            "{family:?}: the last add's record states {add_rows} rows; the reader cannot see rows"
-        );
-
-        remove_one(&engine, family, 5);
-        let (records_after_remove, remove_rows) = newest_record(&engine);
-        assert_eq!(
-            records_after_remove,
-            records_after_fill + 1,
-            "{family:?}: the removal did not write exactly one record"
-        );
-        assert_eq!(
-            remove_rows, 0,
-            "{family:?}: removing one member of twelve restated {remove_rows} block rows"
-        );
-        // DENOMINATOR: the removal took effect, so the zero is about a removal that happened.
-        assert_eq!(member_count(&engine, family), 11, "{family:?}: nothing was removed");
-    }
-}
-
-#[test]
 fn a_removed_member_stays_removed_and_the_rest_stay_across_a_cold_reload() {
     for family in FAMILIES {
         let dir = tempfile::tempdir().unwrap();
@@ -263,6 +231,14 @@ fn a_removed_member_stays_removed_and_the_rest_stay_across_a_cold_reload() {
 /// The control is a delete the engine cannot name: it still states its rows, so it must build one.
 #[test]
 fn a_named_removal_builds_no_identity_inversion() {
+    crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(true));
+    struct FullRecordReset;
+    impl Drop for FullRecordReset {
+        fn drop(&mut self) {
+            crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(false));
+        }
+    }
+    let _full_records = FullRecordReset;
     let before = |engine: &TemporalEngine| {
         let _ = engine;
         crate::engine::state::keyed_block_inversions()

@@ -2167,15 +2167,22 @@ impl TemporalEngine {
                     // Append the blocks this batch changed (O(delta)) to the index-log (advances
                     // the sequence + populates the delta stream). The whole-index base rewrite is
                     // deferred to the next compaction point (see the single-command execute path).
-                    let (items, upsert_record) = batch_index_delta_plan.collect(
-                        shard, &delta_command_keys, start_routing_bucket, end_routing_bucket,
-                    );
+                    // Collected only when something folds the record; see
+                    // `command_index_record_is_foldable`.
+                    let foldable = super::command_index_record_is_foldable();
+                    let (items, upsert_record) = if foldable {
+                        batch_index_delta_plan.collect(
+                            shard, &delta_command_keys, start_routing_bucket, end_routing_bucket,
+                        )
+                    } else {
+                        (Vec::new(), false)
+                    };
                     // Capturing serializes every entry the per-key maps hold for each key, so
                     // appending to a posting of length N serialized all N -- 99.5% of the index log
                     // on a real corpus (3.53 GB against 16 MB for the same 20,001 messages). A write
                     // that only ADDED leaves nothing to resurrect, so it is skipped there, exactly as
                     // the single-command execute path already does.
-                    let mut key_states = if batch_membership_shrank {
+                    let mut key_states = if foldable && batch_membership_shrank {
                         capture_key_states(shard, &delta_command_keys)
                     } else {
                         Vec::new()
@@ -2184,11 +2191,13 @@ impl TemporalEngine {
                     // single-command path states: the gate above asks about a shrink or a deadline,
                     // and a pure add -- the write whose element the fold could not restore -- is
                     // neither.
-                    key_states.extend(
-                        capture_container_element_states(shard, &batch_touched_container_elements)
-                            .into_iter()
-                            .map(crate::index_log::KeyState::from),
-                    );
+                    if foldable {
+                        key_states.extend(
+                            capture_container_element_states(shard, &batch_touched_container_elements)
+                                .into_iter()
+                                .map(crate::index_log::KeyState::from),
+                        );
+                    }
                     let appended_index_log_sequence = self
                         .index_log_store
                         .append_delta(

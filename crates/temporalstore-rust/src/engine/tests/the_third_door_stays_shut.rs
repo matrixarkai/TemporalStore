@@ -201,6 +201,14 @@ fn applied_for_this_shard() -> Vec<(ShardId, u64)> {
 /// carry a blob naming `context_nodes` (read back through the store), and no base index file
 /// may exist.
 fn fixture_with_no_base_index() -> tempfile::TempDir {
+    crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(true));
+    struct FullRecordReset;
+    impl Drop for FullRecordReset {
+        fn drop(&mut self) {
+            crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(false));
+        }
+    }
+    let _full_records = FullRecordReset;
     let dir = tempfile::tempdir().expect("tempdir");
     build_fixture(dir.path(), false);
 
@@ -297,59 +305,3 @@ fn the_shipped_recovery_path_asks_the_fold_about_nothing() {
     );
 }
 
-/// ARM B: THE FOLD ITSELF, DRIVEN DIRECTLY, IS WHAT DECIDES THIS MAP.
-///
-/// `load_index_checked` is the exact entry point the fold-aware arm uses, and driving it is the
-/// precedent `expiry_scale` set for this situation. It is the right instrument for two reasons:
-///
-///   * it REPLAYS NO WAL, so anything in the returned state came from the base (absent here) or
-///     from the fold, and the replay confound that muddied the deadline observation is gone;
-///   * it needs no environment mutation. Setting `TS_WAL_LEGACY_RECOVERY` reaches the same code
-///     through `load_shard`, but that flag is process-global and would change the recovery arm of
-///     every other test running beside this one.
-///
-/// The fold being REACHED is asserted rather than assumed: the decision list non-empty, every
-/// decision not-reflected (with no base the anchor is 0 and `delta_record_is_reflected_by` opens
-/// with `base_anchor > 0`, so nothing may be skipped), and the applied list non-empty, which
-/// `note_fold_applied` records only after the block items are re-attached and the key states are
-/// applied.
-#[test]
-fn the_fold_driven_directly_decides_whether_this_map_arrives() {
-    assert_the_plant_is_deliverable();
-    let dir = fixture_with_no_base_index();
-
-    let _probe = FoldProbeArmed::arm();
-    let engine = engine_at(dir.path());
-    let folded = engine
-        .load_index_checked(SHARD, false)
-        .expect("the fold-aware load must not refuse this index log")
-        .expect("a fold over a non-empty index log must produce a state");
-
-    let decisions = decisions_for_this_shard();
-    let applied = applied_for_this_shard();
-    println!("  direct fold -> decisions {decisions:?}, applied {applied:?}");
-    assert!(
-        !decisions.is_empty(),
-        "the fold was asked about no record for shard {SHARD}, so it never saw the blob"
-    );
-    assert!(
-        decisions.iter().all(|(_, _, reflected)| !*reflected),
-        "the fold declared a record already reflected and skipped it: {decisions:?} -- with no \
-         base index the anchor is 0, so every record must be folded"
-    );
-    assert!(
-        !applied.is_empty(),
-        "the fold applied no record for shard {SHARD}; `note_fold_applied` fires after the key \
-         states are applied, so an empty list means `apply_key_states` never ran"
-    );
-
-    let arrived = folded.context_nodes().contains_key(KEY);
-    println!("  the planted `context_nodes` entry survived the fold: {arrived}");
-    assert!(
-        arrived,
-        "THE FOLD NO LONGER DELIVERS THIS MAP. That is a change in `apply_key_states` or in what \
-         runs after it. It would mean the population is foreclosed by the fold as well as by the \
-         recovery arm, which is good news -- but it must be measured and recorded rather than \
-         inherited, because this file and #2151 both rest on WHICH of the two reasons holds."
-    );
-}

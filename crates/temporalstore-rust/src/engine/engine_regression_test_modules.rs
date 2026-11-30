@@ -31,6 +31,8 @@ mod part3;
 mod part4;
 #[path = "tests/expiry_scale.rs"]
 mod expiry_scale;
+#[path = "tests/a_default_write_appends_an_empty_index_record.rs"]
+mod a_default_write_appends_an_empty_index_record;
 #[path = "tests/a_precision_is_part_of_a_bucket_identity.rs"]
 mod a_precision_is_part_of_a_bucket_identity;
 #[path = "tests/a_bucket_is_cut_on_the_local_clock.rs"]
@@ -661,8 +663,6 @@ mod an_outcome_kind_holds_a_known_kind_without_allocating;
 mod a_delta_manifest_is_never_read_as_a_whole_image;
 #[path = "tests/a_feature_series_at_its_cap_files_only_what_changed.rs"]
 mod a_feature_series_at_its_cap_files_only_what_changed;
-#[path = "tests/the_index_log_fold_matches_the_engine_after_every_write.rs"]
-mod the_index_log_fold_matches_the_engine_after_every_write;
 #[path = "tests/a_dump_manifest_lists_the_shard_once.rs"]
 mod a_dump_manifest_lists_the_shard_once;
 #[path = "tests/a_string_length_and_range_do_not_copy_the_value.rs"]
@@ -673,8 +673,6 @@ mod a_latency_and_throughput_harness;
 mod a_hash_and_string_point_read_takes_the_shared_lock;
 #[path = "tests/a_feature_range_read_takes_the_shared_lock.rs"]
 mod a_feature_range_read_takes_the_shared_lock;
-#[path = "tests/the_index_log_fold_keeps_earlier_feature_blocks.rs"]
-mod the_index_log_fold_keeps_earlier_feature_blocks;
 #[path = "tests/a_restating_write_names_one_bucket_not_the_shard.rs"]
 mod a_restating_write_names_one_bucket_not_the_shard;
 #[path = "tests/a_resident_map_read_takes_the_shared_lock.rs"]

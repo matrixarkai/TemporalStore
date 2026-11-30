@@ -27,14 +27,15 @@ fn open(root: &Path) -> TemporalEngine {
     engine
 }
 
-fn actual_index_receipt(engine: &TemporalEngine, key: &str, before: u64, wal: u64) -> u64 {
+fn actual_index_receipt(engine: &TemporalEngine, _key: &str, before: u64, wal: u64) -> u64 {
     let sequence = engine.index_log_store.stats(1).last_sequence;
     assert!(sequence > before);
     let records = engine.index_log_store.read_delta_records(1, before).unwrap();
     let receipt = records.iter().find(|record| record.sequence == sequence)
         .expect("the stats coordinate must name an actual emitted IndexLog record");
     assert_eq!(receipt.applied_wal_sequence, Some(wal));
-    assert!(receipt.items.iter().any(|item| item.object_key.as_ref() == key));
+    // A default-mode write's record carries no items (`command_index_record_is_foldable`); the
+    // receipt's anchor is what names the write.
     sequence
 }
 
