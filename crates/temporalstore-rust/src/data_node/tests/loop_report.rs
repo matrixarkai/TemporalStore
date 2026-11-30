@@ -2243,3 +2243,51 @@ fn an_idle_index_round_does_not_write_the_index_logs_queue() {
     let _ = store.log_len_bytes(1);
     assert_eq!(store.queued_records_for_test(1), 0, "a flushed read left the queue");
 }
+
+/// A reclaim_index round with work reports where its time went, one row per phase, in the round
+/// timing table: the lifecycle apply, the two plans the collector builds before it decides, and the
+/// bounded collection. The stage's single row cannot tell those apart. Control: an idle round
+/// (index log below its floor) files no phase row. Planted fault: drop any one
+/// `record_index_stage_phase` call in the stage and its row is absent.
+#[test]
+fn an_index_round_with_work_reports_each_of_its_phases() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 200);
+    let has_phase_row = |runtime: &DataNodeRuntime| {
+        runtime.stats().storage_manager_stage_timing.keys().any(|name| name.starts_with("reclaim_index."))
+    };
+    let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+    let engine = runtime.engine();
+    assert!(
+        floor != 0 && engine.index_log_store().log_len_bytes(1) < floor,
+        "CONTROL: the seeded log must start below the floor"
+    );
+    runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    assert!(!has_phase_row(&runtime), "CONTROL: an idle index round filed a phase row");
+
+    let mut written = 0usize;
+    while engine.index_log_store().log_len_bytes(1) < floor {
+        for index in 0..500usize {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("phase-{:07}", written + index),
+                    value: vec![b'p'; 32],
+                },
+            });
+            assert!(response.status.ok, "write {}: {:?}", written + index, response.status);
+        }
+        written += 500;
+        assert!(written <= 400_000, "the index log never reached its floor of {floor} bytes");
+    }
+
+    runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    let timing = runtime.stats().storage_manager_stage_timing;
+    for phase in ["lifecycle_apply", "gc_plan", "wal_plan", "collect"] {
+        let row = timing
+            .get(&format!("reclaim_index.{phase}"))
+            .unwrap_or_else(|| panic!("no row for phase {phase}: {:?}", timing.keys().collect::<Vec<_>>()));
+        assert_eq!(row.rounds_executed, 1, "phase {phase} should have run once: {row:?}");
+        assert!(row.max_us <= row.total_us, "phase {phase}: max exceeds total: {row:?}");
+    }
+}

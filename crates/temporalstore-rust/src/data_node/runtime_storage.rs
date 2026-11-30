@@ -1873,9 +1873,11 @@ fn record_pressure_phases(
                 invalidate_cache: false,
                 warm_cache: false,
             };
+            let lifecycle_started = std::time::Instant::now();
             let response = self.apply_storage_lifecycle_with_report_details(
                 index_gc_request.clone(), detailed_report,
             );
+            record_index_stage_phase(&self.inner, "lifecycle_apply", lifecycle_started.elapsed());
             // WHY THIS STAGE DUMPED, counted only when it wrote a manifest. Two paths reach the
             // dump above: the index log over max(1 MiB, last image) forces it, or the WAL gate
             // passes and this stage's uncapped dump takes the dirty buckets the reclaim_wal
@@ -1897,14 +1899,21 @@ fn record_pressure_phases(
             // one this stage's dump produced; and this stage's OWN report, so a dump that
             // committed dirty buckets is visible to
             // `index_gc_commit_dirty_buckets_before_truncation`.
-            let index_gc = self
+            let (index_gc, index_gc_timing) = self
                 .inner
                 .engine
-                .apply_periodic_index_gc(
+                .apply_periodic_index_gc_timed(
                     index_gc_request,
                     Some(&response.report),
                     options.index_gc_max_entries_per_round,
                 );
+            // WHERE A LONG ROUND WENT. The stage's one row cannot say whether its time was the
+            // lifecycle apply above (plan, manifest prune, install roll-forward, and a dump only when
+            // the index log forced one), the two plans the collector builds before it decides, or
+            // the bounded collection itself. These rows can, as `reclaim_index.<phase>`.
+            record_index_stage_phase(&self.inner, "gc_plan", index_gc_timing.lifecycle_plan);
+            record_index_stage_phase(&self.inner, "wal_plan", index_gc_timing.wal_plan);
+            record_index_stage_phase(&self.inner, "collect", index_gc_timing.collect);
             if index_gc.applied {
                 tracing::debug!(
                     shard_id,
@@ -2969,6 +2978,25 @@ fn record_pressure_phases(
 /// the floor is the lower bound and the image the scaling term.
 fn index_log_forces_dump(index_log_bytes: u64, floor: u64, last_image_bytes: u64) -> bool {
     index_log_bytes >= floor.max(last_image_bytes)
+}
+
+/// Charge one phase of the reclaim_index stage to the round timing table as
+/// `reclaim_index.<phase>`, the same table and shape `reclaim_page.<phase>` uses: rounds the phase
+/// ran in, total time, and the longest single run.
+fn record_index_stage_phase(
+    inner: &DataNodeRuntimeInner,
+    phase: &str,
+    elapsed: std::time::Duration,
+) {
+    let us = elapsed.as_micros() as u64;
+    let mut stats = inner.stats.lock().expect("runtime stats lock poisoned");
+    let timing = stats
+        .storage_manager_stage_timing
+        .entry(format!("reclaim_index.{phase}"))
+        .or_default();
+    timing.rounds_executed += 1;
+    timing.total_us = timing.total_us.saturating_add(us);
+    timing.max_us = timing.max_us.max(us);
 }
 
 #[cfg(test)]
