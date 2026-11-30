@@ -1145,6 +1145,8 @@ fn record_pressure_phases(
                 shard_id, options.max_dump_buckets_per_round,
             );
             wal_reclaim_round.moved_blocks = moved_blocks;
+            record_wal_stage_phase(&self.inner, "move", dump_started);
+            let dump_call_started = std::time::Instant::now();
             // INTERIM: AT THE SHIPPED CAP, EVERY DIRTY BUCKET. A dump still writes the shard's WHOLE
             // index image however few buckets it selects, so a capped dump costs what an uncapped
             // one does and the cap only multiplies image writes; capped at the shipped 200, a 100k
@@ -1179,6 +1181,8 @@ fn record_pressure_phases(
                 block_gc_delayed_destroy_grace_ms: 0,
                 warm_cache: false,
             }, detailed_report);
+            record_wal_stage_phase(&self.inner, "dump", dump_call_started);
+            let after_dump_started = std::time::Instant::now();
             if let Some(manifest) = response.report.dump_manifest.as_ref() {
                 clear_dirty_shard_buckets(
                     &self.inner.dirty,
@@ -1218,8 +1222,11 @@ fn record_pressure_phases(
             }
             wal_reclaim_round.dumped = response.report.dump_manifest.is_some();
             lifecycle_report = Some(response.report);
+            record_wal_stage_phase(&self.inner, "clear", after_dump_started);
+            let manifests_started = std::time::Instant::now();
             round_pruned_manifests |=
                 self.prune_manifests_after_wal_stage_dump(shard_id, &options, wal_reclaim_round.dumped);
+            record_wal_stage_phase(&self.inner, "manifests", manifests_started);
             executed_stages.push("reclaim_wal".to_string());
         } else if !options.enable_wal_reclaim {
             skipped_stages.push("reclaim_wal_disabled".to_string());
@@ -4754,4 +4761,21 @@ fn stage_enabled(options: &StorageManagerOptions, stage: &str) -> Option<bool> {
         "reap_metrics" => options.enable_metrics_reap,
         _ => return None,
     })
+}
+
+
+/// Charge `started.elapsed()` to a named phase of the reclaim_wal stage, as `reclaim_wal.<phase>` in
+/// the same per-stage timing table the stages use: `move` (the periodic value move), `dump` (the
+/// dump call), `clear` (clearing the dumped buckets and the dump counters) and `manifests` (the
+/// prune and roll-forward). Whatever the stage's own row holds beyond their sum is its gate.
+fn record_wal_stage_phase(inner: &DataNodeRuntimeInner, phase: &str, started: std::time::Instant) {
+    let us = started.elapsed().as_micros() as u64;
+    let mut stats = inner.stats.lock().expect("runtime stats lock poisoned");
+    let timing = stats
+        .storage_manager_stage_timing
+        .entry(format!("reclaim_wal.{phase}"))
+        .or_default();
+    timing.rounds_executed += 1;
+    timing.total_us = timing.total_us.saturating_add(us);
+    timing.max_us = timing.max_us.max(us);
 }
