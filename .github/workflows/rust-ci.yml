@@ -3532,7 +3532,8 @@ jobs:
             engine::recovery_sweep_compact::compaction_slice_tests::terminal_receipt_counts_a_small_final_batch \
             engine::recovery_sweep_compact::compaction_slice_tests::terminal_receipt_counts_intermediate_batches_and_the_tail \
             engine::recovery_sweep_compact::compaction_slice_tests::terminal_receipt_distinguishes_failed_tail_from_published_image \
-            data_node::runtime_storage::maintenance_report_tests::the_draining_stage_always_runs_the_sliced_pass \n            engine::all_shard_walk_tests::all_shard_reads_that_need_no_single_view_visit_one_shard_at_a_time
+            data_node::runtime_storage::maintenance_report_tests::the_draining_stage_always_runs_the_sliced_pass \
+            engine::all_shard_walk_tests::all_shard_reads_that_need_no_single_view_visit_one_shard_at_a_time
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-compact.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
