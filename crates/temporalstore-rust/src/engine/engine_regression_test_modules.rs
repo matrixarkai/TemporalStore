@@ -740,3 +740,5 @@ mod a_capped_maintenance_hold_does_not_grow_with_the_store;
 mod a_dump_moves_every_kind_of_log_resident_block;
 #[path = "tests/a_set_with_a_live_member_always_lists_it.rs"]
 mod a_set_with_a_live_member_always_lists_it;
+#[path = "tests/a_compaction_pass_pins_the_bound_slabs_without_listing_the_root.rs"]
+mod a_compaction_pass_pins_the_bound_slabs_without_listing_the_root;

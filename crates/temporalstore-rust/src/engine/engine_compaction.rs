@@ -339,6 +339,9 @@ pub(super) struct CompactionRewriteStats {
 #[cfg(test)]
 pub(super) struct ShardGuardHeldForTest {
     was: bool,
+    /// The snapshot probe's mark before this hold, so a slab directory listing inside the hold is
+    /// counted as one taken under the shard guard.
+    probe_was: bool,
 }
 
 #[cfg(test)]
@@ -350,7 +353,10 @@ thread_local! {
 #[cfg(test)]
 impl ShardGuardHeldForTest {
     pub(super) fn enter() -> Self {
-        Self { was: SHARD_GUARD_HELD.with(|held| held.replace(true)) }
+        Self {
+            was: SHARD_GUARD_HELD.with(|held| held.replace(true)),
+            probe_was: crate::snapshot_probe::mark_shard_write_guard(true),
+        }
     }
 
     pub(super) fn note_block_copy() {
@@ -364,6 +370,7 @@ impl ShardGuardHeldForTest {
 impl Drop for ShardGuardHeldForTest {
     fn drop(&mut self) {
         SHARD_GUARD_HELD.with(|held| held.set(self.was));
+        crate::snapshot_probe::mark_shard_write_guard(self.probe_was);
     }
 }
 
