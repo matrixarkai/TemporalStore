@@ -83,6 +83,7 @@ mod bucket_dump_chain;
 use bucket_dump_chain::{chain_to_retain, installable_image, ChainLink};
 mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
+mod config_table;
 #[path = "engine/wal_application.rs"]
 mod wal_application;
 #[path = "engine/maintenance_log.rs"]
@@ -324,7 +325,7 @@ pub struct TemporalEngine {
     // Set only when the engine minted its own index_dir (no caller-supplied one): the
     // engine owns that scratch directory, and the last clone's drop removes it.
     index_scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
-    configs: Arc<RwLock<HashMap<ShardId, Config>>>,
+    configs: Arc<config_table::ConfigTable>,
     infos: Arc<RwLock<HashMap<ShardId, ShardInfo>>>,
     admissions: Arc<RwLock<HashMap<AdmissionScope, AdmissionState>>>,
     context_embedding_indexes: Arc<RwLock<crate::llm_context::EmbeddingIndexRegistry>>,
@@ -1063,12 +1064,9 @@ impl TemporalEngine {
     ///
     /// One shared config lock and a map get, on the path that exists to avoid the engine write lock.
     fn read_admission_limited(&self, shard_id: ShardId) -> bool {
-        self.configs
-            .read()
-            .expect("config lock poisoned")
-            .get(&shard_id)
-            .map(|config| !admission_limits(shard_id, false, config, Some("-")).is_empty())
-            .unwrap_or(false)
+        self.configs.read(shard_id, |config| {
+            config.is_some_and(|config| !admission_limits(shard_id, false, config, Some("-")).is_empty())
+        })
     }
 
     /// Move the stamps the read fast path left into each shard's `bucket_recency`, keeping the
@@ -1174,15 +1172,10 @@ impl TemporalEngine {
                 | Command::StringIncrBy { .. }
                 | Command::StringAppend { .. }
         );
-        let mut config = self
-            .configs
-            .read()
-            .expect("config lock poisoned")
-            .get(&request.shard_id)
-            .cloned()
-            .unwrap_or_default();
+        // No lock, and no copy unless the override changes it.
+        let mut config = self.configs.get(request.shard_id).unwrap_or_default();
         if let Some(async_storage) = async_storage_override {
-            config.async_storage = async_storage;
+            Arc::make_mut(&mut config).async_storage = async_storage;
         }
         // Synchronous writes still wait on the engine WAL. A replicated cache
         // insert can keep its bytes there until normal storage maintenance
@@ -2018,12 +2011,9 @@ impl TemporalEngine {
     /// The read bound a feature range takes when the request names no count: the shard's configured
     /// series bound, as the ordinary path reads it.
     fn feature_read_bound(&self, shard_id: ShardId) -> usize {
-        self.configs
-            .read()
-            .expect("config lock poisoned")
-            .get(&shard_id)
-            .map(|config| config.feature_max_size)
-            .unwrap_or_else(|| Config::default().feature_max_size)
+        self.configs.read(shard_id, |config| {
+            config.map(|config| config.feature_max_size).unwrap_or_else(|| Config::default().feature_max_size)
+        })
     }
 
     fn fast_string_address(shard: &ShardState, key: &str) -> Option<ElementEntry> {
@@ -2037,12 +2027,7 @@ impl TemporalEngine {
     /// Whether the shard has the counter rollup on: its windowed sum is the ordinary arm's, so the
     /// fast path leaves those reads to it.
     fn control_rollup_on(&self, shard_id: ShardId) -> bool {
-        self.configs
-            .read()
-            .expect("config lock poisoned")
-            .get(&shard_id)
-            .map(|config| config.control_rollup_enabled())
-            .unwrap_or(false)
+        self.configs.read(shard_id, |config| config.is_some_and(|config| config.control_rollup_enabled()))
     }
 
     fn execute_read_only_fast_path(&self, request: &ExecuteRequest) -> Option<ExecuteResponse> {
@@ -3061,19 +3046,23 @@ impl TemporalEngine {
         if !self.is_shard_loaded(request.shard_id) {
             return Status::error("shard_not_found", "shard is not loaded");
         }
-        let mut configs = self.configs.write().expect("config lock poisoned");
-        let current = configs.get(&request.shard_id).cloned().unwrap_or_default();
-        if request.config.version < current.version {
-            return Status::error("failed_precondition", "legacy config version");
-        }
-        if request.config.version == current.version {
-            return Status::ok();
-        }
+        // The version check and the insert are one writer step; readers never wait for it. The
+        // durable append below runs after it, outside the writer.
         let applied = request.config.clone();
-        configs.insert(request.shard_id, request.config);
-        // Drop the config lock before touching the WAL/disk so the durable append never runs
-        // under the config mutex.
-        drop(configs);
+        let decided = self.configs.update(|configs| {
+            let current_version = configs.get(&request.shard_id).map(|config| config.version).unwrap_or_default();
+            if request.config.version < current_version {
+                return Err(Status::error("failed_precondition", "legacy config version"));
+            }
+            if request.config.version == current_version {
+                return Err(Status::ok());
+            }
+            configs.insert(request.shard_id, Arc::new(request.config));
+            Ok(())
+        });
+        if let Err(status) = decided {
+            return status;
+        }
         // Durably log the config so it survives reload REGARDLESS of barrier mode. Runtime config
         // (feature_max_size + the representation-changing extend gate flags: control_rollup /
         // coalesce / distinct_sketch) is NOT carried in the served-index checkpoint, so without a
@@ -3168,13 +3157,7 @@ impl TemporalEngine {
                 config: Config::default(),
             };
         }
-        let config = self
-            .configs
-            .read()
-            .expect("config lock poisoned")
-            .get(&shard_id)
-            .cloned()
-            .unwrap_or_default();
+        let config = self.configs.get(shard_id).map(|config| Config::clone(&config)).unwrap_or_default();
         GetConfigResponse {
             status: Status::ok(),
             config,

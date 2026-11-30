@@ -916,13 +916,7 @@ impl TemporalEngine {
                     "shard is not loaded on this server",
                 ));
             };
-            let config = self
-                .configs
-                .read()
-                .expect("config lock poisoned")
-                .get(&shard_id)
-                .cloned()
-                .unwrap_or_default();
+            let config = self.configs.get(shard_id).unwrap_or_default();
             let info = self.request_shard_info(
                 shard_id,
                 config.table_read_qps.filter(|limit| *limit > 0).is_some(),
@@ -1359,15 +1353,9 @@ impl TemporalEngine {
                     "shard is not loaded on this server",
                 )));
             };
-            let mut config = self
-                .configs
-                .read()
-                .expect("config lock poisoned")
-                .get(&shard_id)
-                .cloned()
-                .unwrap_or_default();
+            let mut config = self.configs.get(shard_id).unwrap_or_default();
             if let Some(async_storage) = async_storage_override {
-                config.async_storage = async_storage;
+                Arc::make_mut(&mut config).async_storage = async_storage;
             }
             let table_admission_enabled = config
                 .table_read_qps
