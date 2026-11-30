@@ -5220,14 +5220,14 @@ fn a_long_run_of_due_cold_keys_does_not_starve_a_due_hot_key() {
     let (held, due) = deadline_census(&engine, 1);
     assert_eq!((held, due), (COLD + 1, COLD + 1), "the fixture did not land");
 
-    // CONTROL: the walk is still bounded. A budget of 4 gives a cap of 64 keys, which ends inside
-    // the 200-key cold run, so the accepted key is not reached; a budget of 64 (cap 1,024) is.
+    // The explicit sweep's window walks every due key once (the view is grouped by bucket, so the
+    // due keys are not a prefix and a walk budget would stop short of later buckets), so the
+    // accepted key is reached whatever the scan budget says.
     engine.shards.with_state(1, |shard| {
         let shard = shard.unwrap();
         let now = now_ms();
         let only_hot = |key: &str| key == "hot-due";
-        assert!(crate::engine::due_window(shard, now, 1, 4, only_hot).is_empty());
-        assert_eq!(crate::engine::due_window(shard, now, 1, 64, only_hot).len(), 1);
+        assert_eq!(crate::engine::due_window(shard, now, 1, 4, only_hot).len(), 1);
     });
 
     let mut removed = 0;

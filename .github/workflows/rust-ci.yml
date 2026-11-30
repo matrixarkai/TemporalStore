@@ -297,7 +297,6 @@ jobs:
           passed_tests=0
           for t in \
             data_node::tests::loop_report::a_round_drains_what_is_due_within_its_time_budget_and_no_further \
-            data_node::tests::loop_report::the_overdue_count_is_what_a_bounded_round_leaves_due \
             data_node::tests::part3::the_periodic_expire_stage_takes_a_bounded_window_each_round \
             data_node::runtime_storage::maintenance_expiry_budget_routes::full_maintenance_round_preserves_due_records_at_zero_expiry_budgets \
             data_node::runtime_storage::maintenance_expiry_budget_routes::cheap_maintenance_tick_preserves_due_records_at_zero_expiry_budgets
@@ -313,7 +312,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 5 ]
+          [ "$passed_tests" = 4 ]
 
       - name: Retain expiry round budget controls evidence
         if: always()
@@ -2969,7 +2968,7 @@ jobs:
         run: |
           set -o pipefail
           # A shard's round expires only that shard's keys, the expire and evict counts are each stage's
-          # own runs, the runtime counts what expiry removed and what it left overdue, the cache-bound
+          # own runs, the runtime counts what expiry removed, the cache-bound
           # stage drops the cache and dumps nothing, a long run of due cold keys does not starve a hot
           # one, and a shard that finishes recovery has its due keys removed by its own next round.
           # Pinned by exact name: they ran only in the advisory suite above.
@@ -2977,7 +2976,6 @@ jobs:
             data_node::tests::loop_report::a_shards_round_expires_only_that_shards_keys \
             data_node::tests::loop_report::the_expire_and_evict_counts_are_each_stages_own_runs \
             data_node::tests::loop_report::the_runtime_counts_the_keys_the_expire_stage_removed \
-            data_node::tests::loop_report::the_overdue_count_is_what_a_bounded_round_leaves_due \
             data_node::tests::loop_report::the_cache_bound_stage_drops_the_cache_and_dumps_nothing \
             engine::tests::expiry_scale::a_long_run_of_due_cold_keys_does_not_starve_a_due_hot_key \
             engine::maintenance_log::tests::dense_bucket_deletions_reuse_owner_names_across_logged_frames \

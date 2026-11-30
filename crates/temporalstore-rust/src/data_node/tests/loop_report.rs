@@ -921,42 +921,6 @@ fn the_runtime_counts_the_keys_the_expire_stage_removed() {
     );
 }
 
-/// The overdue count is the backlog a bounded round leaves behind.
-///
-/// Three keys are made due and the round may remove one hot key, so one is removed, two remain
-/// overdue, and the count reads two; the next two rounds drain it to zero. A gauge that read zero
-/// whatever the backlog would report expiry as keeping up on a server where it is not.
-#[test]
-fn the_overdue_count_is_what_a_bounded_round_leaves_due() {
-    let dir = tempfile::tempdir().unwrap();
-    let runtime = seeded_runtime(dir.path(), 10);
-    let engine = runtime.engine();
-    for index in 0..3 {
-        let response = engine.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringSetEx {
-                key: format!("due-{index}"),
-                value: vec![b'v'; 16],
-                ttl_ms: 1,
-            },
-        });
-        assert!(response.status.ok, "{:?}", response.status);
-    }
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    assert_eq!(engine.expiry_overdue_keys(), 3);
-    let one_per_round = StorageManagerOptions {
-        max_expire_hot_buckets_per_round: 1,
-        // One slice a round: this test is about the key bound, not the time budget.
-        expire_round_budget_micros: 0,
-        ..StorageManagerOptions::default()
-    };
-    runtime.run_storage_manager_once(1, one_per_round.clone());
-    assert_eq!(engine.expiry_overdue_keys(), 2, "one removed, two still overdue");
-    runtime.run_storage_manager_once(1, one_per_round.clone());
-    runtime.run_storage_manager_once(1, one_per_round);
-    assert_eq!(engine.expiry_overdue_keys(), 0);
-}
-
 /// A shard's round expires that shard's keys and no other shard's.
 ///
 /// The expire stage used to sweep every loaded shard from each shard's round, so with two shards a

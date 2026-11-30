@@ -2261,29 +2261,6 @@ fn expiry_scan_budget(limit: usize) -> usize {
         }
     }
 
-    /// How many keys across the loaded shards carry a deadline that has already passed and have
-    /// not been removed yet.
-    ///
-    /// The expire stage is bounded per round, so this is the backlog: zero when expiry keeps up,
-    /// growing when deadlines pass faster than rounds remove them. The deadline view is grouped by
-    /// bucket, so the due keys are not a prefix of it: this walks every timed key of each shard
-    /// under the read guard. It is meant for a metrics scrape, not a hot path.
-    pub fn expiry_overdue_keys(&self) -> u64 {
-        let now = now_ms();
-        self.shards.with_all_states(|shards| {
-            shards
-                .values()
-                .map(|shard| {
-                    shard
-                        .expiry_by_bucket
-                        .iter()
-                        .filter(|(_, deadline, _)| *deadline <= now)
-                        .count() as u64
-                })
-                .sum()
-        })
-    }
-
     /// Test-only: sweeps every loaded shard, unbounded.
     pub fn sweep_all_expired_records(&self) -> Vec<ShardExpirySweepReport> {
         self.loaded_shard_ids()
