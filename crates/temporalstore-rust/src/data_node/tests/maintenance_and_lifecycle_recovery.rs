@@ -1802,16 +1802,15 @@ fn the_index_stage_counts_a_dump_under_the_reason_that_issued_it() {
         runtime.stats()
     };
 
+    // The reclaim_index stage asks for no dump at all; a debug assertion in the stage fails the
+    // round if one is written anyway, so these rounds prove it with the stage running.
     let capped = run(1);
-    assert_eq!(capped.storage_manager_index_dumps_by_wal_gate, 0,
-               "the index stage must not dump what the capped reclaim_wal stage left");
-    assert_eq!(capped.storage_manager_index_dumps_forced_by_index_log, 0,
-               "a log far below max(1 MiB, last image) never forces the dump");
     assert_eq!(capped.storage_manager_reclaim_wal_runs, 1,
                "control: the reclaim_wal stage saw the gate open and dumped");
     let metrics = crate::data_node::data_node_storage_lifecycle_metrics(&capped);
-    assert_eq!(metrics.get("storage_manager_index_dump_wal_gate_count").copied(), Some(0));
-    assert_eq!(metrics.get("storage_manager_index_dump_forced_index_log_count").copied(), Some(0));
+    for retired in ["storage_manager_index_dump_wal_gate_count", "storage_manager_index_dump_forced_index_log_count"] {
+        assert!(!metrics.contains_key(retired), "{retired} counts dumps the index stage no longer writes");
+    }
     assert_eq!(
         capped.storage_manager_stage_skip_reasons.values().sum::<u64>(),
         capped.storage_manager_stage_skips,
@@ -1820,9 +1819,7 @@ fn the_index_stage_counts_a_dump_under_the_reason_that_issued_it() {
     );
 
     let uncapped = run(4096);
-    assert_eq!(uncapped.storage_manager_index_dumps_by_wal_gate, 0,
-               "control: nothing is left dirty for the index stage, so it writes no dump");
-    assert_eq!(uncapped.storage_manager_index_dumps_forced_by_index_log, 0);
+    assert!(uncapped.storage_manager_reclaim_wal_runs >= 1, "control: the uncapped reclaim_wal stage dumped");
 }
 
 /// PLANT for the guard below: the dump gate's old count, which read the bytes AFTER the oldest
@@ -1870,8 +1867,8 @@ fn under_the_exclusive_count_the_last_dirty_bucket_is_held_for_good() {
 }
 
 /// A dirty set the WAL gate releases is dumped by the capped stages, a bounded number of buckets a
-/// round, and never by the reclaim_index stage. That stage dumps only when its own index log is
-/// over max(1 MiB, last image), which 32 small keys never reach. Its WAL-gated dump used to share
+/// round, and never by the reclaim_index stage, which no longer dumps at all (every dump is the
+/// capped reclaim_wal stage's, including the one the index log forces). Its WAL-gated dump used to share
 /// the WAL-bytes gate with reclaim_wal, and being uncapped it took the whole dirty set first: a
 /// long run showed reclaim_wal at zero rounds while every dump came from the index stage.
 ///
@@ -1908,12 +1905,9 @@ fn a_wal_gated_dirty_set_dumps_from_the_capped_stages_and_never_from_reclaim_ind
     // `pressure` is read at the START of a round, so round N's report shows what round N-1 left.
     let mut dirty = vec![start];
     for round in 0..(start * 2 + 8) {
+        // Each round runs the reclaim_index stage, whose debug assertion fails the round if it
+        // writes a dump.
         assert!(report.status.ok, "round {round}: {report:?}");
-        let stats = runtime.stats();
-        assert_eq!(stats.storage_manager_index_dumps_by_wal_gate, 0,
-                   "round {round}: the reclaim_index stage dumped under the WAL gate; dirty so far {dirty:?}");
-        assert_eq!(stats.storage_manager_index_dumps_forced_by_index_log, 0,
-                   "round {round}: a log far below max(1 MiB, last image) never forces the dump");
         report = runtime.run_storage_manager_once(1, options());
         dirty.push(report.pressure.dirty_bucket_count);
         if report.pressure.dirty_bucket_count == 0 {
@@ -1929,10 +1923,6 @@ fn a_wal_gated_dirty_set_dumps_from_the_capped_stages_and_never_from_reclaim_ind
     }
     let stats = runtime.stats();
     assert!(stats.storage_manager_reclaim_wal_runs >= 1, "reclaim_wal must have run: {dirty:?}");
-    assert_eq!(stats.storage_manager_index_dumps_by_wal_gate, 0);
-    let metrics = crate::data_node::data_node_storage_lifecycle_metrics(&stats);
-    assert_eq!(metrics.get("storage_manager_index_dump_wal_gate_count").copied(), Some(0));
-    assert_eq!(metrics.get("storage_manager_index_dump_forced_index_log_count").copied(), Some(0));
 }
 #[test]
 // shared-corpus: storage_manager_pressure_scale_evidence;
@@ -4607,17 +4597,31 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     // unlinks a piece only once it has read all of it, so the first unlink is due after
     // ceil(records per piece / budget) collecting rounds -- plus the round that dumps. A fixed
     // three rounds was shorter than that at a 64 KiB piece, and read as "never reclaims".
+    //
+    // AND HOW MANY THE DUMP NEEDS. The reclaim_index stage writes no dump: every dump is the
+    // reclaim_wal stage's, capped at `max_dump_buckets_per_round` buckets a round, and the
+    // collection's floor waits on the dirty buckets those dumps have not reached yet. So the
+    // collecting rounds start after ceil(dirty buckets / cap) dumping rounds, read off the first
+    // round's pressure (taken at the START of the round, so it is the fixture's own dirty set).
     let budget = crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND;
-    let (per_piece, due_by) = {
+    let dump_cap = StorageManagerOptions::default().max_dump_buckets_per_round.max(1);
+    let per_piece = {
         let gate = runtime.engine().index_log_store().gate_summary(1, 0);
-        let per_piece = gate.records / gate.pieces.max(1);
-        (per_piece, per_piece.div_ceil(budget.max(1)) + 2)
+        gate.records / gate.pieces.max(1)
     };
-    const MAX_ROUNDS: usize = 64;
+    let mut due_by = per_piece.div_ceil(budget.max(1)) + 2;
+    let mut max_rounds = 64usize;
     let mut rounds = Vec::new();
     let mut reclaimed_at = None;
-    for round in 0..MAX_ROUNDS {
+    let mut round = 0usize;
+    while round < max_rounds {
         let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        if round == 0 {
+            let drain_rounds = report.pressure.dirty_bucket_count.div_ceil(dump_cap);
+            assert!(drain_rounds > 0, "PRECONDITION: the fixture left no dirty bucket to dump");
+            due_by += drain_rounds;
+            max_rounds = max_rounds.max(due_by + 8);
+        }
         let dumped = report
             .lifecycle_report
             .as_ref()
@@ -4632,6 +4636,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             reclaimed_at = Some(round);
             break;
         }
+        round += 1;
     }
     let runtime_engine = runtime.engine();
     let after = index_log_records(&runtime_engine, 1);
@@ -4648,7 +4653,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
         let cycle = StorageManagerCycleRequest::default();
         let usage_bp = crate::engine::removable_share_basis_points(gate.removable_bytes, gate.bytes);
         panic!(
-            "the periodic loop must reclaim index-log records within {MAX_ROUNDS} rounds: {before} before, \
+            "the periodic loop must reclaim index-log records within {max_rounds} rounds: {before} before, \
              {after} after ({per_piece} records a piece, budget {budget}, due by round {due_by})\n\
              {}\n\
              wal_plan: safe_to_reclaim={} retain_from_index_log_sequence={} blockers={:?}\n\
