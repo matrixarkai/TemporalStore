@@ -209,7 +209,7 @@ jobs:
             engine::tests::zset_count_adjust::zset_count_adjust_removes_zero_and_keeps_absent_decrements_at_zero \
             engine::tests::zset_count_adjust::zset_scan_pages_in_member_order_without_sorting_by_count \
             engine::tests::zset_count_adjust::zset_scan_rejects_unbounded_pages \
-            engine::tests::zset_count_adjust::set_scan_rejects_unbounded_pages \
+            engine::tests::set_scan::set_scan_rejects_unbounded_pages \
             engine::tests::zset_count_adjust::zset_count_adjust_mixed_batch_logs_only_changed_blocks \
             engine::tests::zset_count_adjust::zset_count_adjust_recovers_mixed_updates_and_zero_removals_without_unload
           do
