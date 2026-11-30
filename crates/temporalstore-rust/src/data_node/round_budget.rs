@@ -217,6 +217,9 @@ pub(crate) fn options_for_slot(
 /// What the tick scheduler remembers about one shard between ticks.
 pub(crate) struct ShardRoundState {
     next_due: [Instant; HeavySlot::ALL.len()],
+    /// A counter-gated slot whose last run made no progress: it waits for its period instead of
+    /// running again on the next tick (see `run_storage_manager_tick`).
+    stalled: [bool; HeavySlot::ALL.len()],
     #[allow(dead_code)]
     pub(crate) cursors: StageCursors,
 }
@@ -233,8 +236,18 @@ impl ShardRoundState {
         }
         Self {
             next_due,
+            stalled: [false; HeavySlot::ALL.len()],
             cursors: StageCursors::default(),
         }
+    }
+
+    /// Whether `slot` last ran on its counter and made no progress.
+    pub(crate) fn is_stalled(&self, slot: HeavySlot) -> bool {
+        self.stalled[slot.ordinal()]
+    }
+
+    pub(crate) fn set_stalled(&mut self, slot: HeavySlot, stalled: bool) {
+        self.stalled[slot.ordinal()] = stalled;
     }
 
     /// The most overdue slot, if any is due. One per tick.
@@ -414,7 +427,12 @@ mod tests {
                 max_background_queue_depth: 2,
             },
         );
-        let options = StorageManagerOptions::default();
+        // The memory slot has no period: it runs when its resident gauge is over the limit, so a
+        // limit below the fixture's resident bytes gives it work on this tick too.
+        let options = StorageManagerOptions {
+            index_resident_limit_bytes: 1,
+            ..StorageManagerOptions::default()
+        };
         let period = Duration::from_secs(600);
         // Every slot already overdue.
         let mut state = ShardRoundState::new(Instant::now() - period * 2, period);
