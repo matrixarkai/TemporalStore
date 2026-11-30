@@ -1872,7 +1872,14 @@ fn expiry_scan_budget(limit: usize) -> usize {
         &self,
         request: ShardExpirySweepRequest,
     ) -> Result<ShardExpirySweepReport, Status> {
-        self.sweep_expired_records_with_budget_mode(request, true)
+        let shard_id = request.shard_id;
+        let outcome = self.sweep_expired_records_with_budget_mode(request, true);
+        // EVERY ROUND ENDS WITH A COMMIT OF ITS LOG, and the commit does not wait. The round's
+        // deletions are appended unsynced (`MaintenanceDeletion`, `sync = false`), so without this
+        // they would become durable only at some later barrier. Done on every round, whether it
+        // removed anything, failed, or had both limits at zero, so a quiet shard's tail is synced too.
+        self.wal_store.request_background_flush(shard_id);
+        outcome
     }
 
     fn sweep_expired_records_with_budget_mode(
