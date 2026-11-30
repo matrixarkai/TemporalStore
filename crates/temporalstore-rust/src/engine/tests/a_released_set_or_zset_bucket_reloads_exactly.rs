@@ -79,7 +79,9 @@ fn write_members(engine: &TemporalEngine, kind: Kind, members: std::ops::Range<u
 
 fn dump_everything(engine: &TemporalEngine) {
     let request: StorageManagerCycleRequest = serde_json::from_str(
-        r#"{"shard_id":1,"block_gc_delayed_destroy_grace_ms":0,"max_dump_buckets_per_round":1000000}"#,
+        // No eviction in this cycle: these kinds are releasable, so an evicting cycle would release the
+        // bucket itself and leave the test nothing to release.
+        r#"{"shard_id":1,"block_gc_delayed_destroy_grace_ms":0,"max_dump_buckets_per_round":1000000,"enable_evict":false}"#,
     )
     .expect("the cycle request parses");
     engine.run_storage_manager_cycle(request);
