@@ -3462,6 +3462,24 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-holdcount.log || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (a compaction pass pins the bound slabs without listing the root, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The pass's pin set reads every slab the store holds from the namespace in memory, never by
+          # listing the store root inside the shard write hold. Pinned by exact name.
+          for t in \
+            engine::tests::a_compaction_pass_pins_the_bound_slabs_without_listing_the_root::the_bound_slab_ids_cover_every_slab_the_root_lists \
+            engine::tests::a_compaction_pass_pins_the_bound_slabs_without_listing_the_root::a_compaction_pass_lists_no_slab_directory_under_the_shard_guard
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-boundslabs.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-boundslabs.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-boundslabs.log || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (sliced compaction groups, hard gate)
         timeout-minutes: 40
         run: |

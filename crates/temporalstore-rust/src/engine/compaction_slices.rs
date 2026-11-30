@@ -1293,8 +1293,11 @@ impl TemporalEngine {
             // THE TALLY ONLY SKIPS WORK, IT NEVER AUTHORISES ONE. An under-counted tally would leave
             // a slab the durable index names out of the pin, and reclaim could then purge it. So the
             // pin is the tally's slabs UNION every slab the block store holds: a superset, O(slabs).
+            // "Every slab the store holds" is read from the namespace in memory, not by listing the
+            // store root: no directory IO runs inside this shard write hold. The bound set is a
+            // superset of what a listing returns, so the pin can only grow.
             let mut pinned = tally.live_slab_ids().collect::<BTreeSet<u64>>();
-            pinned.extend(self.block_store.slab_ids().unwrap_or_default());
+            pinned.extend(self.block_store.bound_slab_ids());
             (pinned, Vec::new())
         } else {
             let entries = collect_live_block_entries(shard);

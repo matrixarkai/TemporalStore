@@ -3045,6 +3045,26 @@ impl BlockStore {
         Ok(ids.into_iter().filter(|id| inner.namespace.binds_root(*id)).collect())
     }
 
+    /// Every slab id the durable namespace binds at the store root, read from memory under one
+    /// short catalog hold: no directory listing, no IO.
+    ///
+    /// A SUPERSET of [`Self::slab_ids`]. That listing keeps only ids the namespace binds at the
+    /// root, so all it can add to this set is nothing, and all it can drop is a bound id whose file
+    /// is missing. The namespace is rebuilt complete at open (catalog slots, proven root files, the
+    /// quarantine directory) and changes only at a namespace commit, so the set is complete after a
+    /// restart too. A caller that needs "every slab the store holds" as a safety net, where naming
+    /// one too many is harmless and one too few is not, reads this instead of listing the root.
+    pub fn bound_slab_ids(&self) -> Vec<u64> {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        inner
+            .namespace
+            .current
+            .keys()
+            .copied()
+            .filter(|id| inner.namespace.binds_root(*id))
+            .collect()
+    }
+
     pub fn slab_usage(&self) -> Vec<BlockStoreSlabUsage> {
         compute_slab_usage(
             &self
