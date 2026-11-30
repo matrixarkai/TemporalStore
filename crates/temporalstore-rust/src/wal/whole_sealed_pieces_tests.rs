@@ -33,11 +33,12 @@ fn append(store: &LocalWriteAheadLogStore, index: u64) -> u64 {
 
 /// A log of many small sealed pieces plus an active one. Returns the store and the last sequence.
 fn rolled_log(root: &std::path::Path) -> (LocalWriteAheadLogStore, u64) {
-    // Small pieces so a few hundred records make many of them.
+    // Small pieces so the records make many of them. 400 records made only 6 pieces at this roll
+    // size (measured; the capped test needs 8), so the count is sized well over that.
     set_wal_segment_bytes_for_test(Some(4 * 1024));
     let store = LocalWriteAheadLogStore::new(root);
     let mut last = 0;
-    for index in 0..400 {
+    for index in 0..2_000 {
         last = append(&store, index);
     }
     (store, last)
