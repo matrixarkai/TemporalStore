@@ -3122,13 +3122,15 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-shard-guard.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
-      - name: cargo test (each shard has its own cache, hard gate)
+      - name: cargo test (one server cache striped by record, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
-          # Each loaded shard gets its own cache, the budgets add up to no more than the whole, and the
-          # single-cache mode still routes every method to its one cache. Pinned by exact name.
-          for t in engine::engine_cache::tests::the_single_cache_mode_routes_every_method_to_the_one_cache engine::engine_cache::tests::the_per_shard_mode_keeps_each_shards_entries_in_its_own_cache engine::engine_cache::tests::a_shard_writes_while_another_shards_cache_is_busy
+          # One cache and one budget for every shard, cut into stripes by record: a busy shard fills
+          # more than its share, a shard's invalidation reaches only its keys, a record's keys share a
+          # stripe, batches answer in order, a busy stripe holds up no other, and a record's stripe is
+          # fixed. The single-stripe mode still routes every method to its one cache. Pinned by name.
+          for t in engine::engine_cache::tests::the_single_cache_mode_routes_every_method_to_the_one_cache engine::engine_cache::tests::one_busy_shard_fills_more_than_its_share_of_one_budget engine::engine_cache::tests::invalidating_a_shard_touches_only_that_shards_keys engine::engine_cache::tests::a_records_keys_share_a_stripe_and_its_invalidation_finds_them engine::engine_cache::tests::a_batch_answers_in_the_callers_order_across_stripes engine::engine_cache::tests::a_read_on_one_stripe_finishes_while_another_stripe_is_busy engine::engine_cache::tests::a_hot_shards_keys_land_on_every_stripe_under_a_skewed_load engine::engine_cache::tests::a_records_stripe_is_fixed
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-shard-cache.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
@@ -3138,23 +3140,6 @@ jobs:
               exit 1
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-shard-cache.log || { echo "::error::$t did not pass"; exit 1; }
-          done
-      - name: cargo test (a shard cache budget follows its demand, hard gate)
-        timeout-minutes: 20
-        run: |
-          set -o pipefail
-          # The budgets follow each shard's recent demand above a floor, never add up to more than the
-          # whole, and each shard reports its own hit rate. Pinned by exact name.
-          for t in engine::engine_cache::tests::a_hot_shard_gets_more_than_an_even_share_within_the_cap engine::engine_cache::tests::a_demand_split_never_adds_up_to_more_than_the_whole engine::engine_cache::tests::each_shard_reports_its_own_hit_rate
-          do
-            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-cache-demand.log
-            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
-            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-cache-demand.log | head -1)
-            if [ "$ran" != "1" ]; then
-              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
-              exit 1
-            fi
-            grep -q 'test result: ok. 1 passed' /tmp/pin-cache-demand.log || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (shared WAL sink read without a lock, hard gate)
         timeout-minutes: 20
