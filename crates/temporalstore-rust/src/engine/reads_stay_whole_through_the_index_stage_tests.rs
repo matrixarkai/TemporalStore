@@ -142,9 +142,26 @@ fn string_address(engine: &TemporalEngine, key: &str) -> crate::block_store::Ele
         .expect("the key has an address")
 }
 
-/// Run the scenario. With `plant`, the post-publication pause point also points PLANTED at
-/// SIBLING's address for the length of the pause, then restores it.
-fn run(stage: Stage, plant: bool) -> (Vec<String>, u64, u64, usize) {
+/// Where the instrument check points PLANTED at SIBLING's address for one pause, then restores it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plant {
+    None,
+    /// At the dump's post-publication pause point.
+    AfterPublication,
+    /// Inside the log-resident value move, between the block write and the address publish, when
+    /// PLANTED is the key being moved: a wrong address is visible exactly where the value changes
+    /// address from the log to a block.
+    InsideResidentMove,
+}
+
+fn sibling_address(handle: &crate::engine::shard_guard::ShardHandle) -> crate::block_store::ElementEntry {
+    handle
+        .with_read(|state| state.and_then(|shard| shard.string_address(SIBLING)))
+        .expect("the sibling has an address")
+}
+
+/// Run the scenario against one stage's dump path, with an optional planted fault.
+fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         16 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
@@ -181,7 +198,29 @@ fn run(stage: Stage, plant: bool) -> (Vec<String>, u64, u64, usize) {
                 // Pause point 2: the image is published, the dumped buckets' dirty state not yet
                 // cleared. The planted arm unpublishes PLANTED here and publishes it back.
                 let handle = engine.shards.handle(1).expect("shard is loaded");
-                let planted_from = plant.then(|| string_address(engine, SIBLING));
+                let planted_from = (plant == Plant::AfterPublication).then(|| string_address(engine, SIBLING));
+                // Pause point 3: inside the log-resident value move, after the block copy is
+                // written and before the new address is published. Held once per round (on the
+                // first key moved), and on PLANTED when that is the planted arm.
+                let move_handle = engine.shards.handle(1).expect("shard is loaded");
+                let mut paused_this_round = false;
+                crate::engine::lifecycle::BEFORE_RESIDENT_MOVE_PUBLISH.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move |key: &str| {
+                        let planted_here = plant == Plant::InsideResidentMove && key == PLANTED;
+                        if paused_this_round && !planted_here {
+                            return;
+                        }
+                        paused_this_round = true;
+                        let previous = planted_here.then(|| {
+                            let to = sibling_address(&move_handle);
+                            swap_string_address(&move_handle, PLANTED, &to)
+                        });
+                        std::thread::sleep(PAUSE);
+                        if let Some(previous) = previous {
+                            swap_string_address(&move_handle, PLANTED, &previous);
+                        }
+                    }));
+                });
                 BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
                     *cell.borrow_mut() = Some(Box::new(move || {
                         let previous = planted_from.as_ref().map(|to| swap_string_address(&handle, PLANTED, to));
@@ -202,6 +241,7 @@ fn run(stage: Stage, plant: bool) -> (Vec<String>, u64, u64, usize) {
                 in_apply.store(false, AtomicOrdering::Relaxed);
                 BEFORE_DUMP_CHECKPOINT_CAPTURE.with(|cell| { cell.borrow_mut().take(); });
                 BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| { cell.borrow_mut().take(); });
+                crate::engine::lifecycle::BEFORE_RESIDENT_MOVE_PUBLISH.with(|cell| { cell.borrow_mut().take(); });
             }
             churn_stop.store(true, AtomicOrdering::Relaxed);
         });
@@ -219,7 +259,7 @@ fn run(stage: Stage, plant: bool) -> (Vec<String>, u64, u64, usize) {
 }
 
 fn assert_every_read_whole(stage: Stage) {
-    let (wrong, reads, inside, dumps) = run(stage, false);
+    let (wrong, reads, inside, dumps) = run(stage, Plant::None);
     // CONTROLS: the busy path dumped, and the readers really were inside it.
     assert!(dumps >= ROUNDS / 2, "the busy path wrote only {dumps} dumps in {ROUNDS} rounds");
     assert!(inside > 100, "only {inside} of {reads} reads landed inside the apply");
@@ -242,7 +282,19 @@ fn every_written_key_reads_back_while_the_wal_stage_dumps() {
 /// The instrument check: a key pointed away from its own block for one pause is reported.
 #[test]
 fn a_key_unpublished_inside_the_apply_is_reported_by_the_readers() {
-    let (wrong, reads, inside, dumps) = run(Stage::ReclaimIndex, true);
+    assert_only_the_planted_key_reported(Stage::ReclaimIndex, Plant::AfterPublication);
+}
+
+/// The instrument check for the value move: PLANTED shows a wrong address between its block
+/// write and its publication, and the readers must report it. Without the pause at that point the
+/// window is microseconds; with it the WAL arm turns red on exactly this key.
+#[test]
+fn a_key_misaddressed_inside_the_resident_move_is_reported_by_the_readers() {
+    assert_only_the_planted_key_reported(Stage::ReclaimWal, Plant::InsideResidentMove);
+}
+
+fn assert_only_the_planted_key_reported(stage: Stage, plant: Plant) {
+    let (wrong, reads, inside, dumps) = run(stage, plant);
     assert!(dumps >= ROUNDS / 2, "the busy path wrote only {dumps} dumps in {ROUNDS} rounds");
     assert!(inside > 100, "only {inside} of {reads} reads landed inside the apply");
     assert!(

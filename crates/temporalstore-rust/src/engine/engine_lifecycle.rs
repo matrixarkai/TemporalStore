@@ -161,6 +161,16 @@ fn insert_timestamped_point_if_absent(
 mod timestamped_replay_append_tests;
 
 #[cfg(test)]
+thread_local! {
+    /// Runs inside the log-resident value move, once per key, after the value's block copy is
+    /// written and before its new address is published (and the log registration retired). The
+    /// key is the one being moved. A test pauses here so readers land in the window where a value
+    /// changes address from the log to a block; without the pause that window is microseconds.
+    pub(crate) static BEFORE_RESIDENT_MOVE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 pub(crate) static LAST_REPLAY_WATERMARK: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -3182,6 +3192,12 @@ impl TemporalEngine {
                 continue;
             };
             before_publish(&key);
+            #[cfg(test)]
+            BEFORE_RESIDENT_MOVE_PUBLISH.with(|cell| {
+                if let Some(hook) = cell.borrow_mut().as_mut() {
+                    hook(&*key);
+                }
+            });
             // Through the shard lock's writer, so the published gauges (the dirty set's claim
             // order among them) see the bucket this re-files.
             self.shards.with_handle_state_mut(&handle, |state| {
