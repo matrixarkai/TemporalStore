@@ -1537,6 +1537,10 @@ fn record_pressure_phases(
                 StorageLifecycleRequest {
                     shard_id,
                     selected_dump_buckets: lifecycle_plan.selected_dump_buckets.clone(),
+                    // BOUNDED BY THE PLAN: the selection is the dirty buckets plus a capped slice of
+                    // the buckets the relocation still needs refreshed (`relocation_dump_selection`),
+                    // and the next round takes the rest. The history below is why it was not.
+                    //
                     // DELIBERATELY UNBOUNDED, and it is NOT the struct default showing through.
                     //
                     // This dump is 92.7% of a `reclaim_page` round -- 39,202 ms of 42,312 ms at

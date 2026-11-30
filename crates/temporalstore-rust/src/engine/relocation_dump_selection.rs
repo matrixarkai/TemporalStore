@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+//! WHICH BUCKETS A DUMP MUST STILL REFRESH AFTER A RELOCATION, AND HOW MANY A ROUND TAKES.
+//!
+//! A slab a relocation vacated is still live while any durable manifest names it: the collector
+//! adds the slabs of every manifest on disk to its live set, and a manifest is retained while it
+//! alone covers some bucket (`retained_bucket_dump_manifest_ids`). So the slab is released when
+//! newer manifests cover every bucket of every manifest naming it, and not before. Those buckets
+//! are what a dump must refresh -- read here from the durable manifests themselves, so the set
+//! survives a restart and shrinks only as dumps are published.
+//!
+//! The set used to be "every bucket of the shard, in one dump", fired only while the LATEST
+//! manifest named the vacated slab. Capping that dump was not enough: after one capped round the
+//! latest manifest names no vacated slab, the trigger stops, and the older manifests stay retained
+//! for the buckets nobody refreshed -- the slab pinned for good. Computing the set from every
+//! manifest is what lets a round take a capped slice and the next round take the rest.
+
+use std::collections::BTreeSet;
+
+use super::BucketDumpManifest;
+
+/// The buckets a manifest covers.
+///
+/// ONE PLACE, because a dump that also carries the coverage of the buckets it skipped (#3569)
+/// must count that coverage here as well: otherwise a set that one dump has fully superseded keeps
+/// asking for refreshes.
+fn manifest_coverage(manifest: &BucketDumpManifest) -> impl Iterator<Item = u32> + '_ {
+    manifest.bucket_ids.iter().copied()
+}
+
+/// The buckets a dump must still refresh before the `vacated` slabs can be released: those of a
+/// manifest naming a vacated slab that no NEWER manifest covers. Newer is the retention order,
+/// `(index_log_sequence, created_unix_ms)`.
+pub(super) fn relocation_dump_buckets<M>(manifests: &[M], vacated: &BTreeSet<u64>) -> BTreeSet<u32>
+where
+    M: std::borrow::Borrow<BucketDumpManifest>,
+{
+    let mut ordered = manifests.iter().map(std::borrow::Borrow::borrow).collect::<Vec<_>>();
+    ordered.sort_by_key(|manifest| std::cmp::Reverse((manifest.index_log_sequence, manifest.created_unix_ms)));
+    let mut covered = BTreeSet::<u32>::new();
+    let mut needed = BTreeSet::<u32>::new();
+    for manifest in ordered {
+        if manifest.block_slab_ids.iter().any(|slab| vacated.contains(slab)) {
+            needed.extend(manifest_coverage(manifest).filter(|bucket| !covered.contains(bucket)));
+        }
+        covered.extend(manifest_coverage(manifest));
+    }
+    needed
+}
+
+/// Adds relocation buckets to a round's selection, after the dirty ones, within `cap` (0: no cap).
+/// When the set is not empty and nothing in the selection already refreshes one of its buckets, at
+/// least ONE slot is given to it, taken from the last dirty bucket if the selection is full -- so a
+/// shard that always has a full round of dirty buckets still releases its vacated slabs.
+/// Returns whether the selection refreshes any relocation bucket.
+pub(super) fn add_relocation_buckets(selected: &mut Vec<u32>, relocation: &BTreeSet<u32>, cap: usize) -> bool {
+    if relocation.is_empty() {
+        return false;
+    }
+    let already = selected.iter().copied().collect::<BTreeSet<_>>();
+    let refreshes_one = already.iter().any(|bucket| relocation.contains(bucket));
+    let pending = relocation.iter().copied().filter(|bucket| !already.contains(bucket)).collect::<Vec<_>>();
+    if pending.is_empty() {
+        return refreshes_one;
+    }
+    let room = if cap == 0 {
+        pending.len()
+    } else {
+        if !refreshes_one && selected.len() >= cap {
+            selected.truncate(cap - 1);
+        }
+        cap.saturating_sub(selected.len())
+    };
+    let before = selected.len();
+    selected.extend(pending.into_iter().take(room));
+    refreshes_one || selected.len() > before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(id: &str, sequence: u64, buckets: &[u32], slabs: &[u64]) -> BucketDumpManifest {
+        BucketDumpManifest {
+            manifest_id: id.into(),
+            index_log_sequence: sequence,
+            bucket_ids: buckets.to_vec(),
+            block_slab_ids: slabs.to_vec(),
+            ..BucketDumpManifest::default()
+        }
+    }
+
+    #[test]
+    fn the_set_is_the_buckets_no_newer_manifest_covers() {
+        let vacated = BTreeSet::from([7u64]);
+        let old = manifest("old", 1, &(0..10).collect::<Vec<_>>(), &[7, 8]);
+        let newer = manifest("newer", 2, &[0, 1, 2], &[8, 9]);
+        assert_eq!(relocation_dump_buckets(&[old.clone(), newer.clone()], &vacated), (3..10).collect());
+        let rest = manifest("rest", 3, &(3..10).collect::<Vec<_>>(), &[9]);
+        assert!(relocation_dump_buckets(&[old, newer, rest], &vacated).is_empty(),
+            "every bucket of the manifest naming the vacated slab is covered by a newer one");
+    }
+
+    #[test]
+    fn a_manifest_naming_no_vacated_slab_asks_for_nothing() {
+        let vacated = BTreeSet::from([7u64]);
+        assert!(relocation_dump_buckets(&[manifest("m", 1, &[0, 1], &[8])], &vacated).is_empty());
+    }
+
+    #[test]
+    fn a_full_round_of_dirty_buckets_still_gives_relocation_one_slot() {
+        let relocation = BTreeSet::from([100u32, 101, 102]);
+        let mut selected = vec![1, 2, 3, 4];
+        assert!(add_relocation_buckets(&mut selected, &relocation, 4));
+        assert_eq!(selected, vec![1, 2, 3, 100]);
+    }
+
+    #[test]
+    fn relocation_fills_the_room_left_after_the_dirty_buckets() {
+        let relocation = BTreeSet::from([100u32, 101, 102]);
+        let mut selected = vec![1];
+        assert!(add_relocation_buckets(&mut selected, &relocation, 3));
+        assert_eq!(selected, vec![1, 100, 101]);
+        let mut uncapped = vec![1];
+        assert!(add_relocation_buckets(&mut uncapped, &relocation, 0));
+        assert_eq!(uncapped, vec![1, 100, 101, 102]);
+    }
+
+    #[test]
+    fn a_dirty_bucket_that_is_also_a_relocation_bucket_counts_and_takes_no_slot() {
+        let relocation = BTreeSet::from([2u32, 100]);
+        let mut selected = vec![1, 2];
+        assert!(add_relocation_buckets(&mut selected, &relocation, 2));
+        assert_eq!(selected, vec![1, 2]);
+        let mut none = vec![1, 2];
+        assert!(!add_relocation_buckets(&mut none, &BTreeSet::new(), 2));
+    }
+}

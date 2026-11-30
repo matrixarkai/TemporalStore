@@ -86,6 +86,7 @@ mod bucket_dump_manifest_methods;
 mod shard_table;
 mod engine_cache;
 pub use engine_cache::{CacheFactory, EngineCache};
+mod relocation_dump_selection;
 #[path = "engine/wal_application.rs"]
 mod wal_application;
 #[path = "engine/maintenance_log.rs"]
