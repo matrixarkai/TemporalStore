@@ -10868,7 +10868,8 @@ fn a_compaction_round_that_fails_partway_keeps_its_resume_anchor() {
         .expect("slab ids readable")
         .len();
 
-    // ROUND ONE: roll a slab, move `RELOCATIONS_BEFORE_FAILURE` blocks, then fail the next read.
+    // ROUND ONE: roll a slab, read `RELOCATIONS_BEFORE_FAILURE` blocks, then fail the next read.
+    // The round loads before it moves, so it fails with nothing moved.
     crate::engine::compaction::fail_compaction_block_read_after_for_test(Some(
         RELOCATIONS_BEFORE_FAILURE,
     ));
@@ -10926,15 +10927,14 @@ fn a_compaction_round_that_fails_partway_keeps_its_resume_anchor() {
          {slabs_after_second_round} after round two)",
     );
 
-    // NUMBER TWO -- relocations. Resuming moves only what round one did not reach; starting
-    // fresh re-moves everything, because nothing sits on the newly rolled slab yet.
+    // NUMBER TWO -- relocations. Round one could not read a block, so it moved nothing, and round
+    // two moves every live block exactly once.
     assert_eq!(
         second_round.rewritten_block_refs,
-        live_blocks - RELOCATIONS_BEFORE_FAILURE,
-        "round two relocated {} of {live_blocks} live block refs; resuming should have moved only \
-         the {} round one never reached, and re-moving all {live_blocks} means it rolled fresh",
+        live_blocks,
+        "round two relocated {} of {live_blocks} live block refs; round one moved nothing, so \
+         round two must move each of them once",
         second_round.rewritten_block_refs,
-        live_blocks - RELOCATIONS_BEFORE_FAILURE,
     );
 
     // A round that relocated everything CLOSES, so the next one starts fresh. The anchor is a
@@ -10950,18 +10950,82 @@ fn a_compaction_round_that_fails_partway_keeps_its_resume_anchor() {
     );
 }
 
-/// AN UNREADABLE BLOCK STOPS ITSELF, NOT THE BLOCKS BEHIND IT.
+/// A ROUND THAT FILLS ITS LOAD MOVES WHAT IT HELD AND READS NOTHING AGAIN.
 ///
-/// One read in the middle of the walk fails and every other read succeeds. The round must still
-/// FAIL -- an incomplete round stays loud and commits its partial index -- but it must have walked
-/// past the bad block first. Blocks already moved are skipped by the next round, so a round that
-/// stopped AT the bad block would arrive at it first again and never reach anything after it.
-///
-/// Two numbers, asserted separately: the failed round's message names the one block it left, and the
-/// round after it moves exactly that one block and nothing else. A round that stopped at the bad
-/// block would leave every block behind it, so the second round would move all of those too.
+/// The load cap is lowered so only the first block fits. The load pass reads that block and the next
+/// (which does not fit), and then stops; every read after those two is made to fail. If the move pass
+/// read any block again, that read would fail and the round would move part of its blocks. Instead the
+/// round must succeed, move exactly the one held block and stay open; each later round then moves one
+/// block, until every live block has moved once.
 #[test]
-fn a_round_walks_past_one_unreadable_block_and_still_fails() {
+fn a_round_past_its_load_cap_moves_only_what_it_held_and_reads_nothing_twice() {
+    const RECORDS: usize = 8;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    for index in 0..RECORDS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: format!("held-{index:04}"),
+                value: vec![b'v'; 64],
+            },
+        });
+        assert!(response.status.ok, "write {index}: {:?}", response.status);
+    }
+    let live_blocks: usize = engine
+        .bucket_storage_summaries(1)
+        .iter()
+        .map(|summary| summary.block_ref_count as usize)
+        .sum();
+    assert!(live_blocks >= 3, "{live_blocks} live block refs is too few to fill a load");
+
+    crate::engine::compaction::set_compaction_load_held_bytes_for_test(Some(1));
+    crate::engine::compaction::fail_compaction_block_read_after_for_test(Some(2));
+    let first_round = engine.compact_shard_blocks_with_budgets(1, u64::MAX, usize::MAX);
+    crate::engine::compaction::fail_compaction_block_read_after_for_test(None);
+    let first_round = first_round.expect("the move pass read a block again and that read failed");
+    assert_eq!(first_round.rewritten_block_refs, 1, "the round must move exactly the block it held");
+    assert!(
+        engine.compaction_rounds.read().expect("compaction round lock poisoned").get(&1).is_some(),
+        "a round that left blocks past its load must stay open"
+    );
+
+    let mut moved = first_round.rewritten_block_refs;
+    let mut rounds = 1;
+    while engine.compaction_rounds.read().expect("compaction round lock poisoned").get(&1).is_some() {
+        let round = engine
+            .compact_shard_blocks_with_budgets(1, u64::MAX, usize::MAX)
+            .expect("a later round reads its blocks");
+        assert_eq!(round.rewritten_block_refs, 1, "each round holds one block under this cap");
+        moved += round.rewritten_block_refs;
+        rounds += 1;
+        assert!(rounds <= live_blocks + 1, "the rounds never closed");
+    }
+    crate::engine::compaction::set_compaction_load_held_bytes_for_test(None);
+    assert_eq!(moved, live_blocks, "every live block moves exactly once across the rounds");
+    for index in 0..RECORDS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: format!("held-{index:04}") },
+        });
+        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'v'; 64]) });
+    }
+}
+
+/// ONE UNREADABLE BLOCK FAILS THE WHOLE ROUND, AND THE ROUND MOVES NOTHING.
+///
+/// One read in the middle of the walk fails and every other read succeeds. The round loads every
+/// block before it moves any, so it must FAIL, name exactly the one block it could not read (it read
+/// the rest), and leave every block where it was. The round after it moves every block once.
+#[test]
+fn a_round_with_one_unreadable_block_fails_and_moves_nothing() {
     const RECORDS: usize = 32;
     const UNREADABLE_READ: usize = 2;
 
@@ -10993,23 +11057,29 @@ fn a_round_walks_past_one_unreadable_block_and_still_fails() {
         "{live_blocks} live block refs leaves nothing behind the unreadable one"
     );
 
+    let slabs_before = engine.live_block_slab_ids(1);
     crate::engine::compaction::fail_only_compaction_block_read_at_for_test(Some(UNREADABLE_READ));
     let first_round = engine.compact_shard_blocks_with_budgets(1, u64::MAX, usize::MAX);
     crate::engine::compaction::fail_only_compaction_block_read_at_for_test(None);
     let failure = first_round.expect_err("a round that left a block unread must not report success");
     assert_eq!(failure.code, "block_compaction_failed", "{failure:?}");
     assert!(
-        failure.message.contains("1 block(s)"),
-        "the failure should name the one block it left: {failure:?}"
+        failure.message.contains("1 block(s)") && failure.message.contains("moved nothing"),
+        "the failure should name the one block it could not read and say nothing moved: {failure:?}"
+    );
+    assert_eq!(
+        engine.live_block_slab_ids(1),
+        slabs_before,
+        "a round that could not read a block moved some of the others"
     );
 
     let second_round = engine
         .compact_shard_blocks_with_budgets(1, u64::MAX, usize::MAX)
         .expect("round two reads every block");
     assert_eq!(
-        second_round.rewritten_block_refs, 1,
-        "round two moved {} blocks; the failed round should have moved all but the one it could \
-         not read ({live_blocks} live), and moving more means it stopped at the bad block",
+        second_round.rewritten_block_refs, live_blocks,
+        "round two moved {} blocks; the failed round moved nothing, so round two must move all \
+         {live_blocks} live blocks once",
         second_round.rewritten_block_refs,
     );
 }

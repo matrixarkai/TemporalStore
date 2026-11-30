@@ -1047,7 +1047,7 @@ fn delete_drop_eviction_emits_a_wal_delete_marker_and_does_not_resurrect() {
 }
 
 #[test]
-fn partial_compaction_failure_durably_persists_the_consistent_partial_index() {
+fn a_compaction_that_cannot_read_a_block_leaves_the_durable_index_as_it_was() {
     truncated_slab_compaction_recovers_on_restart(true);
 }
 
@@ -1060,16 +1060,15 @@ fn truncated_slab_compaction_recovers_on_restart(inject_failure: bool) {
     // CP4 regression. A mid-compaction read failure used to return with the in-memory index
     // half-advanced (relocated blocks point at the fresh slab) but UNPERSISTED, so it diverged from
     // the on-disk index -- and the independent reclaim path could then physically purge a
-    // fully-vacated old slab the durable index still referenced -> silent data loss on reload. The
-    // fix durably commits the consistent partial state before propagating the error. avoids the
-    // desync structurally (the compactor leaves the index unchanged on failure + one atomic commit).
+    // fully-vacated old slab the durable index still referenced -> silent data loss on reload. A
+    // round now reads every block before it moves any, so a read failure leaves the in-memory index
+    // unchanged and there is nothing to diverge: the on-disk index must be byte-identical after it.
     //
     // Setup: k1 (string, relocated FIRST by compact_shard_blocks) lives in an earlier slab; k2 (hash,
-    // relocated after) lives in a later slab. We corrupt ONLY the latest slab (k2's), so compaction
-    // relocates k1 (vacating its old slab). An injected read failure prevents WAL repair for k2
-    // in the partial-publication case; otherwise the WAL repairs its slab. A tiny cache forces reads
-    // to hit disk. Assert the on-disk index CHANGED -- i.e. the relocated partial state was durably
-    // persisted (it stays byte-identical without the fix).
+    // relocated after) lives in a later slab. We corrupt ONLY the latest slab (k2's). An injected
+    // read failure prevents WAL repair for k2, so the round must fail with k1 unmoved and the on-disk
+    // index unchanged; otherwise the WAL repairs k2's slab, both move, and the on-disk index changes.
+    // A tiny cache forces reads to hit disk.
     let dir = tempfile::tempdir().unwrap();
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
@@ -1134,12 +1133,18 @@ fn truncated_slab_compaction_recovers_on_restart(inject_failure: bool) {
         result.is_err() == inject_failure,
         "compaction must report an injected failure, or repair from WAL, got {result:?}"
     );
-    let index_after = fs::read(engine.index_path(1)).unwrap();
-    assert_ne!(
-        index_before, index_after,
-        "a partial-failure compaction must durably persist the relocated partial index (CP4), \
-         so the volatile and on-disk indexes cannot diverge and let reclaim purge a needed slab"
-    );
+    let index_after = fs::read(engine.index_path(1)).unwrap_or_default();
+    if inject_failure {
+        assert_eq!(
+            index_before, index_after,
+            "a compaction that could not read a block moved some of the others and published them"
+        );
+    } else {
+        assert_ne!(
+            index_before, index_after,
+            "a compaction that relocated every block must durably publish the index naming them"
+        );
+    }
     if inject_failure {
         assert!(engine.wal_resident_block_count(1) > 0,
             "the unmoved, unreadable hash slab must retain its WAL fallback");

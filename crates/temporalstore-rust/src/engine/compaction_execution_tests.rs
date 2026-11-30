@@ -218,24 +218,25 @@ fn background_compaction_keeps_budget_resume_anchor() {
 }
 
 #[test]
-fn background_compaction_partial_failure_is_durable_and_resumable() {
+fn background_compaction_read_failure_moves_nothing_and_is_resumable() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path(), false);
     seed(&engine, 16);
+    let slabs_before = engine.live_block_slab_ids(1);
     crate::engine::compaction::fail_compaction_block_read_after_for_test(Some(4));
     let failed = engine.compact_shard_blocks_relocating_inner(1, u64::MAX, usize::MAX, None, false);
     crate::engine::compaction::fail_compaction_block_read_after_for_test(None);
-    assert_eq!(
-        failed.expect_err("injected read failure").code,
-        "block_compaction_failed"
-    );
+    let failed = failed.expect_err("injected read failure");
+    assert_eq!(failed.code, "block_compaction_failed");
+    assert!(failed.message.contains("moved nothing"), "{failed:?}");
+    assert_eq!(engine.live_block_slab_ids(1), slabs_before, "a round that could not read moved blocks");
     let anchor = engine.compaction_rounds.read().unwrap().get(&1).copied();
     assert!(anchor.is_some());
     engine.shards.with_state_mut(1, |owner_state| {
         assert_the_index_names_what_the_maps_hold(owner_state.as_deref().unwrap());
     });
     check_values(&engine, 16);
-    // Reopen the partially published image before another round can repair anything.
+    // Reopen before another round runs: the image on disk is the one from before the round.
     drop(engine);
     let engine = open(dir.path(), false);
     check_values(&engine, 16);
@@ -337,23 +338,24 @@ fn a_compaction_whose_barrier_failed_keeps_the_slabs_the_disk_index_names() {
     assert_pre_round_slabs_still_live(&engine, &before);
 }
 
-/// The barrier arm of the partial-failure handler.
+/// The barrier arm of the partial-failure handler. A round that cannot read a block moves nothing,
+/// so the handler is reached by a round write that fails after the round has loaded every block.
 #[test]
 fn a_partial_compaction_whose_barrier_failed_keeps_the_slabs_the_disk_index_names() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path(), false);
     seed(&engine, 16);
     let before = engine.live_block_slab_ids(1);
-    crate::engine::compaction::fail_compaction_block_read_after_for_test(Some(4));
+    crate::engine::compaction::fail_compaction_round_write_at_for_test(Some(1));
     fail_next_compaction_barrier_for_test(true);
     let failed = engine.compact_shard_blocks_relocating_inner(1, u64::MAX, usize::MAX, None, false);
-    crate::engine::compaction::fail_compaction_block_read_after_for_test(None);
+    crate::engine::compaction::fail_compaction_round_write_at_for_test(None);
     fail_next_compaction_barrier_for_test(false);
     let status = failed.expect_err("the barrier must fail");
     assert!(status.message.contains("partial compaction"), "wrong arm: {}", status.message);
     assert_pre_round_slabs_still_live(&engine, &before);
-    // Only some blocks moved, so the old slabs stay live by their remaining blocks alone: the hold
-    // itself is what must name them.
+    // The first arm's write moved its blocks and the second failed, so the old slabs stay live by
+    // their remaining blocks alone: the hold itself is what must name them.
     let held = engine.unpublished_compaction_slabs.read().unwrap().get(&1).cloned().unwrap_or_default();
     assert!(before.iter().all(|slab| held.contains(slab)), "the hold lost a slab: {held:?} vs {before:?}");
 }

@@ -727,15 +727,12 @@ fn the_element_cap_binds_so_one_block_never_holds_a_whole_large_container() {
 ///     `part4::partial_compaction_failure_durably_persists_the_consistent_partial_index` went red
 ///     because its `result.is_err()` no longer held.
 ///
-/// So the round FAILS, whatever had already been flushed stays flushed, and the handler durably
-/// commits that consistent partial. All three are asserted below.
+/// So the round FAILS, and because it reads every element before it folds any, it folds nothing:
+/// every element keeps the block it had. All three are asserted below.
 ///
 /// THE SEAM IS THE ONE THE COMPACTION TESTS ALREADY USE (`fail_compaction_block_read_after_for_test`),
 /// so the failure is injected where a torn block would produce it rather than simulated elsewhere.
-///
-/// THE DENOMINATOR: the arm asserts the seam actually fired PARTWAY -- some elements folded and not
-/// all of them -- because a seam that never tripped and a seam that tripped on the first read both
-/// leave assertions about a partial state passing for the wrong reason.
+/// It fails the read a few elements in, so a round that folded as it read would have folded those.
 ///
 /// rust-internal: drives the engine's own command surface through a documented failure seam
 #[test]
@@ -759,7 +756,7 @@ fn a_container_element_whose_block_cannot_be_read_fails_the_round_rather_than_fo
     }
     let before: Vec<(String, Vec<u8>)> = fields.clone();
 
-    // Fail the read a few blocks in, so some elements fold and at least one does not.
+    // Fail the read a few blocks in, so at least one element cannot be read.
     crate::engine::compaction::fail_compaction_block_read_after_for_test(Some(5));
     crate::engine::reset_container_batch_counts();
     let outcome = engine.compact_shard_blocks(1);
@@ -779,16 +776,16 @@ fn a_container_element_whose_block_cannot_be_read_fails_the_round_rather_than_fo
          the durable index still names (CP4)"
     );
 
-    // AND IT MUST HAVE FAILED PARTWAY, or the assertions about a partial state are about nothing.
-    assert!(
-        (folded as usize) < before.len(),
-        "every one of {} elements folded, so the injected read failure never tripped",
-        before.len()
+    // AND IT MUST HAVE MOVED NOTHING: the round loads every element before it folds any, so an
+    // element it could not read stops the round before a single batch is written.
+    assert_eq!(
+        (batches, folded),
+        (0, 0),
+        "a round that could not read an element still folded some of the others"
     );
 
-    // THE FINDING: every element still answers with the bytes it was written with. An element the
-    // round never reached keeps its own block; one already folded is inside a flushed batch. Neither
-    // is empty.
+    // THE FINDING: every element still answers with the bytes it was written with, from the block it
+    // had before the round. None is empty.
     for (field, value) in &before {
         match read(
             &engine,
