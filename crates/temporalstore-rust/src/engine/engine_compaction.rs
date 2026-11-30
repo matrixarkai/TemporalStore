@@ -1890,63 +1890,41 @@ pub(super) fn compact_feature_block_addresses(
 /// No threshold here, and no shard-wide question about staleness or density: the three predicates
 /// of that shape were each refused by the suite. This is the drain SET, and what makes a slab a
 /// member of it is that some object still has a block there.
-/// WHICH drainable slabs this round should actually point its relocation budget at, in order.
+/// THE ONE slab a pass drains: the drainable slab with the least live data for its size.
 ///
-/// THE BUDGET IS ALREADY BOUNDED -- `COMPACTION_ROUND_BLOCK_REFS` caps how many block refs one
-/// round relocates. What was unbounded is the TARGETING: every candidate carrying a live ref went
-/// into the drain set, so the round's refs were spent in whatever order the live-block walk
-/// happened to reach them, spread thinly across every holed slab.
+/// A pass works on one slab until it is empty. Its utility is `live_physical_bytes /
+/// physical_bytes` (a slab with no physical bytes counts as zero), and the slab with the lowest
+/// utility is taken: it returns the most space for the bytes the pass has to rewrite. Ties go to the
+/// lowest slab id. A slab no object holds a block on is never taken; that is the collector's.
 ///
-/// That matters because of what a relocation is worth. A slab's space comes back only when the
-/// slab is emptied COMPLETELY and its file is unlinked; `compact_block_addresses` copies a block's
-/// bytes verbatim, so a ref moved off a slab that still holds other refs has bought nothing except
-/// to put those bytes somewhere else. Spreading a fixed budget across many slabs can therefore
-/// finish none of them and reclaim nothing, round after round, while the same budget spent on the
-/// cheapest slabs empties several.
-///
-/// SO THE ORDER IS VALUE PER UNIT OF WORK: `stale_physical_bytes` is what emptying a slab actually
-/// returns (its live bytes are rewritten elsewhere, so they are not a saving), and
-/// `live_block_refs` is what emptying it costs. Highest dead-bytes-per-ref first.
-///
-/// AND THE CUT IS A SPENDING BOUND, the same shape as every other per-round bound here: include
-/// while the budget is unspent, so the FIRST candidate is always admitted whatever it costs. That
-/// is what stops a slab holding more refs than one whole round starving -- it is admitted, makes
-/// partial progress, and is admitted again next round, because progress accumulates in the index
-/// rather than being discarded. A refusal ("skip anything that would overshoot") would drop such a
-/// slab for ever, which is the closed-gate shape this tree has produced more than once.
-///
-/// Ties break on fewer refs first, then slab id, so the order is total and a fixture cannot depend
-/// on map iteration order.
+/// A slab holding more refs than one round moves is still taken whole: the pass keeps it across
+/// rounds until it is empty, and the next pass picks again.
 pub(super) fn compaction_selected_drain_candidates(
     reclaim_candidates: &[StorageReclaimCandidate],
 ) -> Vec<&StorageReclaimCandidate> {
-    let mut drainable = reclaim_candidates
+    reclaim_candidates
         .iter()
         .filter(|candidate| candidate.live_block_refs > 0)
-        .collect::<Vec<_>>();
-    // Dead bytes returned per ref relocated. Compared as a cross-product so the ratio is exact
-    // and never divides by a ref count of zero -- the filter above already excludes those, and a
-    // cross-product does not care.
-    drainable.sort_by(|left, right| {
-        let left_value = (left.stale_physical_bytes as u128)
-            .saturating_mul(right.live_block_refs as u128);
-        let right_value = (right.stale_physical_bytes as u128)
-            .saturating_mul(left.live_block_refs as u128);
-        right_value
-            .cmp(&left_value)
-            .then(left.live_block_refs.cmp(&right.live_block_refs))
-            .then(left.block_slab_id.cmp(&right.block_slab_id))
-    });
-    let mut selected = Vec::new();
-    let mut selected_refs = 0_u64;
-    for candidate in drainable {
-        if selected_refs >= COMPACTION_ROUND_BLOCK_REFS as u64 {
-            break;
-        }
-        selected_refs = selected_refs.saturating_add(candidate.live_block_refs);
-        selected.push(candidate);
+        .min_by(|left, right| {
+            compare_slab_utility(left, right).then(left.block_slab_id.cmp(&right.block_slab_id))
+        })
+        .into_iter()
+        .collect()
+}
+
+/// `live_physical_bytes / physical_bytes` of two slabs, compared exactly as a cross-product. A slab
+/// with no physical bytes has utility zero.
+fn compare_slab_utility(
+    left: &StorageReclaimCandidate,
+    right: &StorageReclaimCandidate,
+) -> std::cmp::Ordering {
+    match (left.physical_bytes, right.physical_bytes) {
+        (0, 0) => std::cmp::Ordering::Equal,
+        (0, _) => 0_u128.cmp(&(right.live_physical_bytes as u128)),
+        (_, 0) => (left.live_physical_bytes as u128).cmp(&0),
+        (left_total, right_total) => (left.live_physical_bytes as u128 * right_total as u128)
+            .cmp(&(right.live_physical_bytes as u128 * left_total as u128)),
     }
-    selected
 }
 
 /// The slabs a round will relocate off, as a set for membership tests.
@@ -2114,175 +2092,66 @@ mod compaction_selection_tests {
         }
     }
 
-    /// A candidate with a dead-bytes-per-ref ratio, which is what the selection sorts on.
-    fn ratio_candidate(
+    /// A candidate with a size and its live share, which is what the selection reads.
+    fn sized_candidate(
         block_slab_id: u64,
         live_block_refs: u64,
-        stale_physical_bytes: u64,
+        live_physical_bytes: u64,
+        physical_bytes: u64,
     ) -> StorageReclaimCandidate {
         StorageReclaimCandidate {
             block_slab_id,
             live_block_refs,
-            stale_physical_bytes,
+            live_physical_bytes,
+            physical_bytes,
+            stale_physical_bytes: physical_bytes - live_physical_bytes,
             ..StorageReclaimCandidate::default()
         }
     }
 
-    /// A COLD, PARTLY DEAD SLAB IS STARVED WHILE HIGHER-RATIO WORK KEEPS ARRIVING.
+    /// A PASS DRAINS ONE SLAB: THE ONE WITH THE LEAST LIVE DATA FOR ITS SIZE.
     ///
-    /// # THIS PINS A KNOWN HOLE, NOT A BEHAVIOUR ANYONE WANTS
-    ///
-    /// The selection spends a round's refs on the best dead-bytes-per-ref first, which is the
-    /// right objective and is what makes a bounded round return space at all. Nothing ages a
-    /// candidate in, so a slab whose ratio is merely MODEST is skipped for as long as better
-    /// work keeps arriving -- and on a store with steady overwrite traffic, better work keeps
-    /// arriving indefinitely. Such a slab holds its dead bytes for ever.
-    ///
-    /// IT IS NOT A REGRESSION, which is why it is pinned rather than fixed. Before the
-    /// selection was ordered, a round spread its budget across every holed slab and finished
-    /// NONE of them, so nothing was reclaimed at all; this slab is not something that used to
-    /// be collected and now is not. And a WARM slab climbs out on its own: its live refs only
-    /// FALL as its blocks are overwritten onto newer slabs, so its ratio rises until it is
-    /// selected. The uncovered case is specifically the slab that is both cold and partly dead.
-    ///
-    /// WHY AN ARM AND NOT A COMMENT. A comment cannot fail. If ageing is ever added -- forcing
-    /// the longest-waiting candidate in every N rounds, which is the fix if this is ever
-    /// measured -- this assertion goes red and says the hole is closed, instead of leaving a
-    /// note describing a limitation the code no longer has.
-    ///
-    /// NOT a reason to add ageing now: nothing measured says a cold partly-dead slab occurs in
-    /// a real store, and a policy knob added for an unobserved case is a guess with a
-    /// maintenance cost.
+    /// Four drainable slabs and one the collector owns. The pass must name exactly one slab, the
+    /// drainable one with the lowest live share, however few refs it holds and however many the
+    /// others hold; an empty slab is never named; ties go to the lowest slab id; and a slab holding
+    /// more refs than a whole round is still named, since the pass keeps it across rounds.
     #[test]
-    fn a_cold_partly_dead_slab_is_starved_while_higher_ratio_work_keeps_arriving() {
-        const COLD: u64 = 99;
-        // Half dead, but finishing it costs many refs, so its dead-bytes-per-ref is modest.
-        let cold = ratio_candidate(COLD, 512, 512 * 64);
-        // Strictly better work, and exactly enough of it to spend the whole round budget.
-        let better: Vec<StorageReclaimCandidate> = (0..8)
-            .map(|index| ratio_candidate(index + 1, 256, 256 * 4_096))
-            .collect();
-        assert_eq!(
-            COMPACTION_ROUND_BLOCK_REFS as u64,
-            better.iter().map(|c| c.live_block_refs).sum::<u64>(),
-            "the competing work must total exactly the round budget, or this arm is about a \
-             budget that was never filled rather than about starvation"
-        );
-
-        let mut candidates = vec![cold.clone()];
-        candidates.extend(better);
-        let selected = compaction_drain_block_slab_ids(&candidates);
-
-        // THE CONTROL COMES FIRST, because without it the assertion below could pass for a
-        // reason that has nothing to do with starvation -- a filter excluding this slab
-        // outright would look identical. With no competition it IS selected.
-        let alone = compaction_drain_block_slab_ids(std::slice::from_ref(&cold));
-        assert!(
-            alone.contains(&COLD),
-            "the cold slab is not selected even with no competition ({alone:?}), so it is \
-             excluded by a filter and this arm measures nothing about starvation"
-        );
-
-        assert!(
-            !selected.contains(&COLD),
-            "the cold slab WAS selected ({selected:?}) although higher-ratio work already \
-             spends the whole {COMPACTION_ROUND_BLOCK_REFS}-ref budget. If that is because \
-             ageing now forces a long-waiting candidate in, the hole this arm pins is CLOSED: \
-             say so and delete it, rather than loosening the assertion."
-        );
-    }
-
-    /// THE ROUND'S RELOCATION BUDGET GOES TO THE SLABS IT CAN FINISH EMPTYING.
-    ///
-    /// A slab returns its space only when it is emptied COMPLETELY and its file is unlinked, and
-    /// `compact_block_addresses` copies bytes verbatim -- so a ref moved off a slab that still
-    /// holds others has bought nothing. Spending a fixed budget thinly across every holed slab can
-    /// finish none of them; spending it on the best-value slabs finishes some.
-    ///
-    /// ORDERED BY DEAD BYTES RETURNED PER REF RELOCATED. `stale_physical_bytes` is the saving (the
-    /// live bytes are rewritten elsewhere, so they are not one) and `live_block_refs` is the cost.
-    ///
-    /// THE BUDGET MUST ACTUALLY BIND HERE, and that is asserted rather than assumed. Every other
-    /// drain test in this tree runs ~1,200 refs against the shipped 2,048, so the bound is
-    /// invisible to all of them and a selection that ignored it would pass every one -- which is
-    /// the state this test exists to end.
-    #[test]
-    fn the_drain_set_spends_the_round_budget_on_the_best_value_slabs_first() {
-        fn valued(
-            block_slab_id: u64,
-            live_block_refs: u64,
-            stale_physical_bytes: u64,
-        ) -> StorageReclaimCandidate {
-            StorageReclaimCandidate {
-                block_slab_id,
-                live_block_refs,
-                stale_physical_bytes,
-                ..StorageReclaimCandidate::default()
-            }
-        }
-
-        let budget = COMPACTION_ROUND_BLOCK_REFS as u64;
-        let refs_each = budget * 3 / 4;
-
-        // Three slabs, each holding three quarters of the whole budget, so at most TWO can be
-        // taken. Dead bytes per ref: slab 2 returns ten, slab 3 five, slab 1 one.
+    fn a_pass_drains_the_one_slab_with_the_least_live_data() {
         let candidates = vec![
-            valued(1, refs_each, refs_each),
-            valued(2, refs_each, refs_each.saturating_mul(10)),
-            valued(3, refs_each, refs_each.saturating_mul(5)),
+            sized_candidate(1, 900, 800, 1_000), // 80% live
+            sized_candidate(2, 3, 300, 1_000),   // 30% live
+            sized_candidate(3, 40, 100, 1_000),  // 10% live: the one
+            sized_candidate(4, 0, 0, 1_000),     // nothing live: the collector's
+            sized_candidate(5, 7, 500, 1_000),   // 50% live
         ];
-
-        // DENOMINATOR: without this the assertions below are satisfied by a selection that never
-        // consults the budget at all.
-        let drainable_refs = candidates
-            .iter()
-            .map(|candidate| candidate.live_block_refs)
-            .fold(0_u64, |total, refs| total.saturating_add(refs));
-        assert!(
-            drainable_refs > budget,
-            "the fixture offers {drainable_refs} refs against a budget of {budget}, so the budget \
-             does not bind and this test says nothing about ordering or cutting"
-        );
-
-        let selected = compaction_selected_drain_candidates(&candidates)
-            .into_iter()
-            .map(|candidate| candidate.block_slab_id)
-            .collect::<Vec<_>>();
         assert_eq!(
-            selected,
-            vec![2, 3],
-            "the round must take the best-value slabs first and stop once the budget is spent: \
-             slab 2 returns ten dead bytes per ref and slab 3 five, so slab 1 at one per ref waits \
-             for a later round"
+            compaction_drain_block_slab_ids(&candidates),
+            [3_u64].into_iter().collect::<BTreeSet<_>>(),
+            "the pass must drain only the slab with the lowest live share"
+        );
+        assert_eq!(
+            compaction_relocatable_block_refs(&candidates),
+            40,
+            "the count a round reads must be the picked slab's refs and nothing else"
         );
 
-        // The published count answers "what will THIS round move", so it reads the selected set.
-        // Two independent copies of one filter is how two answers to one question drift apart.
-        let relocatable = compaction_relocatable_block_refs(&candidates);
+        // Ties go to the lowest slab id, so the pick does not depend on input order.
+        let tied = vec![sized_candidate(8, 5, 100, 1_000), sized_candidate(6, 9, 200, 2_000)];
         assert_eq!(
-            relocatable,
-            refs_each.saturating_mul(2),
-            "the relocatable count must be summed over the SELECTED slabs, not every drainable one"
-        );
-        assert!(
-            relocatable < drainable_refs,
-            "a bounded round reports less work than the whole drainable set, or the bound is not \
-             reaching the published count"
+            compaction_drain_block_slab_ids(&tied),
+            [6_u64].into_iter().collect::<BTreeSet<_>>()
         );
 
-        // AND NOTHING STARVES. Slab 1 is last by value and alone exceeds nothing, but the point is
-        // the general one: a spending bound always admits its first candidate, so even a slab
-        // costing more than a whole round is selected rather than refused for ever.
-        let only_expensive = vec![valued(9, budget.saturating_mul(4), 1)];
+        // A slab bigger than a whole round is still picked.
+        let only_expensive =
+            vec![sized_candidate(9, COMPACTION_ROUND_BLOCK_REFS as u64 * 4, 10, 1_000)];
         assert_eq!(
-            compaction_selected_drain_candidates(&only_expensive)
-                .into_iter()
-                .map(|candidate| candidate.block_slab_id)
-                .collect::<Vec<_>>(),
-            vec![9],
-            "a slab holding more refs than one whole round must still be admitted, or it is \
-             refused for ever and its space never comes back"
+            compaction_drain_block_slab_ids(&only_expensive),
+            [9_u64].into_iter().collect::<BTreeSet<_>>()
         );
+
+        // Nothing drainable, nothing picked.
+        assert!(compaction_drain_block_slab_ids(&[sized_candidate(4, 0, 0, 1_000)]).is_empty());
     }
 
     /// A block left where it is because nobody asked for its slab is NOT work left behind.
@@ -2392,16 +2261,19 @@ mod compaction_selection_tests {
              but dead space has no block for a relocation to move: putting it in the drain set is \
              how compaction comes to run on its own residue",
         );
+        // Slabs 1 and 3 both hold live refs and have no size, so both have utility zero and the
+        // lower id is the one slab the pass drains.
         assert_eq!(
             drain,
-            [1_u64, 3].into_iter().collect::<BTreeSet<_>>(),
-            "the drain set must be exactly the candidates some object still holds a block on",
+            [1_u64].into_iter().collect::<BTreeSet<_>>(),
+            "the drain set must be the one slab, among those some object still holds a block on, \
+             with the least live data",
         );
 
         // And the sum the gate reads agrees with the set, over the same plan.
         assert_eq!(
             compaction_relocatable_block_refs(&candidates),
-            11,
+            4,
             "the gate's count must be the live refs on the drain set and nothing else",
         );
     }
