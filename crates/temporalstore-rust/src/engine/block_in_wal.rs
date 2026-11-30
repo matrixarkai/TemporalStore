@@ -1076,10 +1076,10 @@ pub(super) fn has_registrations(
     block_store: &crate::block_store::BlockStore,
     shard_id: ShardId,
 ) -> bool {
-    let logical = registry()
-        .lock()
-        .map(|map| map.entries(block_store.store_id(), shard_id).next().is_some())
-        .unwrap_or(true);
+    let logical = match logical_cell(block_store.store_id(), shard_id) {
+        None => false,
+        Some(cell) => cell.lock().map(|entries| counted_entries(&entries).next().is_some()).unwrap_or(true),
+    };
     logical || physical::has_entries(block_store, shard_id)
 }
 
