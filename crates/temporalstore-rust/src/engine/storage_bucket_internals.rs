@@ -11975,12 +11975,18 @@ fn eviction_drops_detached_index_after_releasing_its_owner() {
 
 #[cfg(test)]
 #[test]
-fn dirty_hash_eviction_releases_only_after_a_current_durable_dump() {
-    use crate::{Command, CommandResponse, ExecuteRequest, TemporalEngine};
+/// A dirty bucket whose blocks are not inline string blocks is released only once a current durable
+/// dump covers it. A CONTEXT NODE is used because it is a kind a released bucket can be rebuilt from
+/// (`released_model_kind_is_addressable`) and is not an inline string block, which is released
+/// without a dump; a hash, which this test used before, is not releasable at all.
+fn dirty_context_node_eviction_releases_only_after_a_current_durable_dump() {
+    use crate::{Command, ExecuteRequest, TemporalEngine};
     use std::sync::mpsc;
     use std::time::Duration;
 
     enum Case { Productive, FailedDump, Redirtied }
+    const TENANT: u64 = 7;
+    const NODE: u64 = 4_242;
     let _physical = crate::engine::value_once_in_test(false);
     for case in [Case::Productive, Case::FailedDump, Case::Redirtied] {
         let root = tempfile::tempdir().unwrap();
@@ -11989,15 +11995,18 @@ fn dirty_hash_eviction_releases_only_after_a_current_durable_dump() {
         );
         let engine = open();
         engine.load_shard(1);
-        let key = "retry-dirty-hash";
-        let set = move |engine: &TemporalEngine, value| {
+        let key = crate::engine::context::context_node_key(TENANT, NODE);
+        let set = move |engine: &TemporalEngine, summary: &str| {
+            let node = serde_json::from_value(serde_json::json!({
+                "node_hash": NODE, "canonical_name": "node", "l0": summary
+            })).expect("node");
             assert!(engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
-                command: Command::HashSet { key: key.into(), field: "field".into(), value },
+                command: Command::ContextUpsertNode { tenant_hash: TENANT, node: Box::new(node) },
             }).status.ok);
         };
-        set(&engine, vec![7; 128]);
-        let bucket = engine.routing_bucket_for_key(1, key);
+        set(&engine, "the first summary");
+        let bucket = engine.routing_bucket_for_key(1, &key);
         engine.shards.with_state(1, |state| {
             let state = state.unwrap();
             let node = state.bucket_index.bucket_map.get(&bucket).unwrap();
@@ -12040,7 +12049,7 @@ fn dirty_hash_eviction_releases_only_after_a_current_durable_dump() {
             Case::Redirtied => {
                 let writer = engine.clone();
                 super::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION.with(|slot| {
-                    *slot.borrow_mut() = Some(Box::new(move || set(&writer, vec![9; 128])));
+                    *slot.borrow_mut() = Some(Box::new(move || set(&writer, "the second summary")));
                 });
             }
         }
@@ -12080,13 +12089,13 @@ fn dirty_hash_eviction_releases_only_after_a_current_durable_dump() {
         assert!(super::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION.with(|slot| {
             slot.borrow_mut().take().is_none()
         }));
-        let expected = if matches!(case, Case::Redirtied) { 9 } else { 7 };
+        let expected = if matches!(case, Case::Redirtied) { "the second summary" } else { "the first summary" };
         let assert_value = |engine: &TemporalEngine| {
             let read = engine.execute(ExecuteRequest {
-                shard_id: 1, command: Command::HashGet { key: key.into(), field: "field".into() },
+                shard_id: 1, command: Command::ContextGetNode { tenant_hash: TENANT, node_hash: NODE },
             });
-            assert!(read.status.ok);
-            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![expected; 128]) });
+            assert!(read.status.ok, "{:?}", read.status);
+            assert!(format!("{:?}", read.response).contains(expected), "{:?}", read.response);
         };
         engine.cache.invalidate_shard(1).unwrap();
         assert_value(&engine);
