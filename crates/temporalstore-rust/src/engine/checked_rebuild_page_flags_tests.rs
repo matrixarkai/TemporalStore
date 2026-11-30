@@ -342,9 +342,19 @@ fn loaded_manifest_checked_suffix_refusal_keeps_serving_closed_and_reopens_exact
     TemporalEngine::before_checked_replay_rebuild_for_test(|engine, shard_id| {
         assert_eq!(shard_id, 1);
         assert!(engine.shard_is_recovering(shard_id));
-        assert!(!engine.execute(ExecuteRequest {
-            shard_id, command: Command::StringGet { key: "tail".into() },
-        }).status.ok);
+        // FROM ANOTHER THREAD, AS A CLIENT WOULD. This hook runs on the replay thread, which
+        // holds the replay flag that lets replayed records through the serving gate; a read made
+        // here takes that bypass and is served whatever the gate does. A client thread has no
+        // such flag, so it is the one that must be refused while the shard recovers.
+        let refused = std::thread::scope(|scope| {
+            scope
+                .spawn(|| !engine.execute(ExecuteRequest {
+                    shard_id, command: Command::StringGet { key: "tail".into() },
+                }).status.ok)
+                .join()
+                .expect("client read thread")
+        });
+        assert!(refused, "a client read was served while the shard was recovering");
         engine.shards.with_state_mut(shard_id, |state| {
             let state = state.unwrap();
             let address = state.string_address("tail").expect("actual WAL suffix has been applied");
