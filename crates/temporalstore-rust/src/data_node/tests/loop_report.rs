@@ -2002,7 +2002,9 @@ fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
     let slots: Vec<HeavySlot> = ran.iter().map(|(slot, _)| *slot).collect();
     let expected: Vec<HeavySlot> = HeavySlot::ALL
         .into_iter()
-        .filter(|slot| *slot != HeavySlot::Compaction || slots.contains(&HeavySlot::Compaction))
+        .filter(|slot| {
+            !matches!(slot, HeavySlot::Compaction | HeavySlot::IndexGc) || slots.contains(slot)
+        })
         .collect();
     assert_eq!(slots, expected, "every slot with work runs on the tick, in stage order");
     let (last, earlier) = ran.split_last().unwrap();
@@ -2514,5 +2516,57 @@ fn idle_tick_and_tally_publish_cost() {
          tally_publishes={} listing_reads={}",
         after.storage_manager_slab_tally_publishes - before.storage_manager_slab_tally_publishes,
         after.storage_manager_slab_listing_reads - before.storage_manager_slab_listing_reads,
+    );
+}
+
+/// INDEX COLLECTION HAS NO PERIOD: it runs on the first tick its written log reaches the collector's
+/// byte floor, and not before. Below the floor it does not run on a tick where its old period was
+/// overdue; once writes carry the log over the floor (measured, not assumed from a record width) it
+/// runs on a tick where no period is due. Deciding reads the log's written length and the
+/// publication map, never the shard guard. Planted fault: gating index collection on its period
+/// again leaves the second tick without an index step.
+#[test]
+fn index_collection_runs_on_the_first_tick_its_log_reaches_the_floor() {
+    use crate::data_node::round_budget::{HeavySlot, ShardRoundState};
+    use crate::data_node::runtime_storage::SlotGate;
+    use crate::engine::reports::StorageManagerCycleRequest;
+    use crate::engine::shard_guard;
+    let period = std::time::Duration::from_secs(600);
+    let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 100);
+    let options = StorageManagerOptions::default();
+    let log = runtime.engine().index_log_store();
+    assert!(log.log_len_bytes_unflushed(1) < floor, "CONTROL: the fixture must start below the floor");
+
+    let mut overdue = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
+    shard_guard::reset_holds();
+    shard_guard::set_hold_probe(true);
+    let decided = runtime.slot_gate(1, &options, HeavySlot::IndexGc);
+    shard_guard::set_hold_probe(false);
+    assert!(shard_guard::hold_report().0.is_empty(), "the index decision took the shard lock");
+    assert!(!matches!(decided, SlotGate::Counter(true)), "below the floor the index gate said work");
+    let ran = runtime.run_storage_manager_tick(1, &options, &mut overdue, period);
+    assert!(
+        !ran.iter().any(|(slot, _)| *slot == HeavySlot::IndexGc),
+        "below its floor index collection ran on its old period"
+    );
+
+    let engine = runtime.engine();
+    let mut index = 0usize;
+    while log.log_len_bytes_unflushed(1) < floor {
+        engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("over-floor-{index:07}"), value: vec![b'i'; 64] },
+        });
+        index += 1;
+        assert!(index < 200_000, "the index log never reached its floor");
+    }
+    let mut fresh = ShardRoundState::new(std::time::Instant::now(), period);
+    let ran = runtime.run_storage_manager_tick(1, &options, &mut fresh, period);
+    assert!(
+        ran.iter().any(|(slot, _)| *slot == HeavySlot::IndexGc),
+        "the index log reached its floor after {index} writes and index collection did not run on a \
+         tick no period was due"
     );
 }
