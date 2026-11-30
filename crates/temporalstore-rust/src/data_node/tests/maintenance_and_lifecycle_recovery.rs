@@ -9763,9 +9763,23 @@ fn the_log_reclaim_stage_keeps_running_while_the_log_is_still_reclaimable() {
         },
     );
     // Round 0 dumps. After it the writer is gone and every later round is an idle one.
+    //
+    // ROUND 0 DUMPS EVERY BUCKET, so the cap is lifted to cover them all. Every dump is capped per
+    // round, and at the shipped cap these writes leave more dirty buckets than the idle rounds
+    // below can drain: the buckets not yet dumped hold the log's reclaim frontier at their claims,
+    // so a round can be reclaimable and still free nothing. That is the capped dump drain, which
+    // `the_footprint_columns_stay_bounded_on_an_idle_shard` measures; this test is about the
+    // collection stage on a shard that has finished it. The planted switch
+    // `TS_PLANT_CADENCE_SHIPPED_DUMP_CAP` keeps the shipped cap and must turn this red.
+    let max_dump_buckets_per_round = if std::env::var_os("TS_PLANT_CADENCE_SHIPPED_DUMP_CAP").is_some() {
+        StorageManagerOptions::default().max_dump_buckets_per_round
+    } else {
+        4_096
+    };
     let options = StorageManagerOptions {
         dirty_bucket_pressure: 1,
         min_undumped_wal_records: 1,
+        max_dump_buckets_per_round,
         ..StorageManagerOptions::default()
     };
     let first = runtime.run_storage_manager_once(1, StorageManagerOptions {
@@ -10814,6 +10828,10 @@ struct LongFootprintRun {
     rounds_run: usize,
     /// First round of the tail: the point past which the relocation cannot still owe work.
     tail_start: usize,
+    /// The most dump manifests the run may hold at once: the newest, plus one per capped dump
+    /// round needed to cover every bucket once (each such manifest is the only cover of the
+    /// buckets it dumped, so retention keeps it until a newer dump covers them).
+    manifest_bound: u64,
     columns: Vec<(&'static str, Vec<u64>)>,
     rounds_that_compacted: usize,
     last_compacting_round: Option<usize>,
@@ -10859,7 +10877,6 @@ fn drive_long_footprint_run(records: usize, tail_rounds: usize, inject_age: bool
     // also has to dump, reclaim and prune does not spend its whole ref budget on relocation.
     let budget_drain_rounds = records.div_ceil(LONG_RUN_COMPACTION_ROUND_BLOCK_REFS);
     let drain_cap = budget_drain_rounds * 2 + 8;
-    let max_rounds = drain_cap + tail_rounds;
 
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -10899,6 +10916,23 @@ fn drive_long_footprint_run(records: usize, tail_rounds: usize, inject_age: bool
         min_undumped_wal_bytes: 1,
         ..StorageManagerOptions::default()
     };
+    // THE DUMP DRAIN IS A SECOND DRAIN. Every dump is capped per round, so the buckets the writes
+    // left dirty are dumped `cap` at a time, one manifest per round, and the shard only goes idle
+    // once the last of them is dumped. The tail therefore starts once BOTH drains are done: the
+    // relocation's allowance above, and the round from which nothing is dirty and the manifest
+    // count has stopped changing. Bounded, so a drain that never ends still reaches a verdict.
+    let dump_cap = options.max_dump_buckets_per_round.max(1);
+    let summaries_at_start = engine.bucket_storage_summaries(1);
+    let dirty_at_start = summaries_at_start
+        .iter()
+        .filter(|summary| summary.dirty_object_count > 0)
+        .count();
+    let dump_drain_rounds = dirty_at_start.div_ceil(dump_cap) + 1;
+    let max_rounds = drain_cap + dump_drain_rounds + tail_rounds;
+    let manifest_bound = 1 + (summaries_at_start.len() as u64).div_ceil(dump_cap as u64);
+    // Planted: the tail starts after the relocation's allowance alone, as it used to. On the
+    // corpus below that tail begins mid dump drain, and the idle-shard verdicts must go red.
+    let compaction_only_allowance = std::env::var_os("TS_PLANT_LONG_RUN_COMPACTION_ONLY_ALLOWANCE").is_some();
 
     // FROM HERE ON NOTHING WRITES. `objects` is carried as a column so that is checkable rather
     // than asserted in prose: a run whose object count moves had a writer, and every "did not
@@ -10906,8 +10940,8 @@ fn drive_long_footprint_run(records: usize, tail_rounds: usize, inject_age: bool
     eprintln!(
         "  [longrun] {records} records written, then NO further writes. relocation budget \
 {LONG_RUN_COMPACTION_ROUND_BLOCK_REFS} refs/round -> the drain owes at least \
-{budget_drain_rounds} rounds; drain allowance {drain_cap}; tail {tail_rounds}; \
-cap {max_rounds}"
+{budget_drain_rounds} rounds; drain allowance {drain_cap}; {dirty_at_start} dirty buckets dump \
+{dump_cap}/round, ~{dump_drain_rounds} rounds; tail {tail_rounds}; cap {max_rounds}"
     );
     eprintln!(
         "  [longrun] {:>5} {:>11} {:>8} {:>9} {:>6} {:>11} {:>10} {:>8} {:>9} {:>6} {:>8} {:>8} \
@@ -10947,7 +10981,9 @@ cap {max_rounds}"
     let mut went_stale = std::collections::BTreeSet::<u64>::new();
     let mut cumulative_removed = 0u64;
     let mut cumulative_purged = 0u64;
-
+    let mut settled_at: Option<usize> = None;
+    let mut rounds_run = 0usize;
+    let mut tail_start = drain_cap;
     for round in 0..max_rounds {
         let quarantined_before = engine.block_store().delayed_destroy_slab_ids().unwrap();
         let report = runtime.run_storage_manager_once(1, options.clone());
@@ -11016,6 +11052,31 @@ cap {max_rounds}"
         removed_series.push(cumulative_removed);
         quarantine_series.push(quarantined);
         purged_series.push(cumulative_purged);
+        rounds_run = round + 1;
+        // Settled: nothing dirty, and this round published no manifest the last one did not
+        // have. A round that unsettles it restarts the count.
+        let manifests_steady = manifests_series.len() >= 2
+            && manifests_series[manifests_series.len() - 2] == manifests;
+        if dirty == 0 && manifests_steady {
+            settled_at.get_or_insert(round);
+        } else {
+            settled_at = None;
+        }
+        tail_start = if compaction_only_allowance {
+            drain_cap
+        } else {
+            match settled_at {
+                Some(settled) => drain_cap.max(settled),
+                None => usize::MAX,
+            }
+        };
+        if tail_start != usize::MAX && rounds_run >= tail_start + tail_rounds {
+            break;
+        }
+    }
+    // Never settled within the bound: judge the last `tail_rounds`, so the verdicts say so.
+    if tail_start == usize::MAX || rounds_run < tail_start + tail_rounds {
+        tail_start = rounds_run.saturating_sub(tail_rounds);
     }
 
     // Cross the shipped one-day grace without changing its policy. Count actual file removal:
@@ -11069,8 +11130,9 @@ cap {max_rounds}"
 
     LongFootprintRun {
         records,
-        rounds_run: max_rounds,
-        tail_start: drain_cap,
+        rounds_run,
+        tail_start,
+        manifest_bound,
         columns: vec![
             ("wal_bytes", wal_bytes),
             ("wal_seq", wal_seq),
@@ -11464,6 +11526,17 @@ fn the_footprint_columns_stay_bounded_on_an_idle_shard() {
             run.tail(column),
         );
     }
+
+    // BOUNDED THROUGHOUT, not only flat at the end: no round, drain included, holds more manifests
+    // than one per capped dump round plus the newest.
+    let most_manifests = run.column("manifests").iter().copied().max().unwrap_or(0);
+    assert!(
+        most_manifests <= run.manifest_bound,
+        "the run held {most_manifests} dump manifests at once, above the bound {} (the newest plus \
+         one per capped dump round over {} buckets)",
+        run.manifest_bound,
+        run.buckets_at_end,
+    );
 
     // The dirty set must reach zero and stay there: that is what "the writer stopped" means to the
     // store manager, and a non-zero dirty column would mean every reclaim above was being taken
