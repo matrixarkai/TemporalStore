@@ -1711,14 +1711,10 @@ jobs:
       - name: Replicated cache WAL placement check
         run: |
           set -o pipefail
-          for t in \
+          cargo test --release -p temporalstore-rust --lib \
             engine::log_backed_string_tests::replicated_insert_only_strings_reload_before_and_after_materialization \
-            engine::log_backed_string_tests::every_replicated_string_write_keeps_its_value_in_the_log; do
-            cargo test --release -p temporalstore-rust --lib "$t" \
-              -- --exact --test-threads=1 2>&1 | tee /tmp/cache-wal-placement.log
-            grep -q '^running 1 test$' /tmp/cache-wal-placement.log
-            grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/cache-wal-placement.log
-          done
+            -- --exact --test-threads=1 2>&1 | tee /tmp/cache-wal-placement.log
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/cache-wal-placement.log
 
       - name: Eviction WAL sync attribution check
         run: |

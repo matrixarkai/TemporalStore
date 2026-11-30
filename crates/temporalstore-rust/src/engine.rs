@@ -1258,24 +1258,25 @@ impl TemporalEngine {
         if let Some(async_storage) = async_storage_override {
             Arc::make_mut(&mut config).async_storage = async_storage;
         }
-        // A REPLICATED STRING WRITE KEEPS ITS VALUE IN THE LOG, like a standalone one.
-        //
-        // Every string write a raft apply makes -- set, set with a deadline, every conditional
-        // form including GETSET and KEEPTTL, increment and append -- stores its value once, in the
-        // engine record it acks on, and the dump moves it into a block later. The apply still waits
-        // on that record's barrier, so the acknowledgement promises exactly what it did when the
-        // value was written to a block first. A raft snapshot image never names a value that lives
-        // only in the log: the portable export drains every log-resident value into blocks before
-        // it captures (`export_portable_checkpoint_index_inner`).
-        //
-        // The record has to carry the value rather than the command for that, which is what
-        // `wal_data_only_enabled` decides; with it off, a replicated write keeps writing its block.
-        let raft_write_uses_wal_placement = crate::wal::wal_data_only_enabled;
+        // Synchronous writes still wait on the engine WAL. A replicated cache
+        // insert can keep its bytes there until normal storage maintenance
+        // materializes them, just like a standalone synchronous string write.
+        let raft_insert_uses_wal_placement = || {
+            matches!(
+                &command,
+                Command::StringSetConditional {
+                    condition: crate::types::StringSetCondition::IfNotExists,
+                    return_old: false,
+                    keep_ttl: false,
+                    ..
+                }
+            ) && crate::wal::wal_data_only_enabled()
+        };
         let value_once = writes_string_block
             && !config.async_storage
             && !bulk_ingest_mode()
             && !replaying_wal()
-            && (!raft_applying() || raft_write_uses_wal_placement())
+            && (!raft_applying() || raft_insert_uses_wal_placement())
             && self.sync_value_once_on();
         let defer_storage = config.async_storage || value_once;
         let table_admission_enabled = (if write_command {
