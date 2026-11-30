@@ -199,7 +199,7 @@ impl TemporalEngine {
         };
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "before_initial_plan");
-        let plan = self.storage_lifecycle_plan(plan_request.clone());
+        let plan = self.storage_lifecycle_plan_for_round(plan_request.clone());
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_initial_plan");
         let block_gc_dependency_plan = self.storage_block_gc_dependency_plan(
@@ -215,9 +215,10 @@ impl TemporalEngine {
         );
         // THE ONE PLACE "did not look" COLLAPSES TO A ZERO IN THIS FUNCTION.
         //
-        // `plan.bucket_summaries` is `None` when the round skipped the whole-shard walk because
-        // no bucket was dirty. That is NOT "the shard holds nothing": a settled shard with
-        // millions of live blocks reports `None` every round. The stage figures below are derived
+        // `plan.bucket_summaries` is `None` on a round that did not walk the shard's live blocks,
+        // which is nearly every round: the round's plan (`storage_lifecycle_plan_for_round`) does
+        // not list the shard to report it, dirty or not. That is NOT "the shard holds nothing": a
+        // store with millions of live blocks reports `None`. The stage figures below are derived
         // from it and therefore read 0 on such a round.
         //
         // What keeps that 0 honest is that the plan travels WITH them:
@@ -1415,8 +1416,8 @@ impl TemporalEngine {
             reason: if live_block_summaries_measured {
                 "reported slot/block/cache pressure metrics for the completed cycle".to_string()
             } else {
-                "no slot was dirty, so the round did not walk the live blocks: the slot and block \
-counts on this stage are NOT MEASURED and read 0, they are not a measurement of zero"
+                "the round did not walk the live blocks: the slot and block counts on this stage \
+are NOT MEASURED and read 0, they are not a measurement of zero"
                     .to_string()
             },
             skipped: !live_block_summaries_measured,

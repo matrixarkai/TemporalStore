@@ -64,6 +64,8 @@ impl TemporalEngine {
         shard_id: ShardId,
         with_digests: bool,
     ) -> Option<BucketSummarySnapshot> {
+        #[cfg(test)]
+        WHOLE_SHARD_SUMMARY_CAPTURES.with(|count| count.set(count.get() + 1));
         let (start, end, entries, metadata) = self.shards.with_state(shard_id, |state| {
         let shard = state?;
         let info = self
@@ -113,6 +115,12 @@ impl TemporalEngine {
             dump_sequence,
         })
     }
+}
+
+/// TEST ONLY: whole-shard summary listings taken on this thread (`capture_bucket_storage_summaries`).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WHOLE_SHARD_SUMMARY_CAPTURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

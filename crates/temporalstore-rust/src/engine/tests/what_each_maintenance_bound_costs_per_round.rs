@@ -754,14 +754,21 @@ fn an_idle_round_skips_the_whole_shard_survey_and_what_it_still_walks() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _due) = seeded(dir.path());
 
-    // DENOMINATOR FIRST: a round with work must survey, or "an idle round does not" is a claim
-    // about a flag that is false in every round.
+    // DENOMINATOR FIRST: something on this store must still survey, or "a round does not" is a
+    // claim about a counter that never moves. A round ranks its dump from the dirty claims and
+    // takes no listing, busy or idle; the detailed plan that reports bucket summaries still lists.
     let busy = engine.run_storage_manager_cycle(round(true));
+    let listings = || crate::engine::bucket_summary_snapshot::WHOLE_SHARD_SUMMARY_CAPTURES.with(|count| count.get());
+    let before = listings();
+    let _detailed = engine.storage_lifecycle_plan(crate::engine::reports::StorageLifecycleRequest {
+        shard_id: SHARD,
+        ..Default::default()
+    });
+    assert!(listings() > before,
+        "DENOMINATOR: the detailed plan took no listing on a freshly seeded store, so a zero below measures nothing");
     assert!(
-        busy.pressure_signals.live_block_summaries_measured,
-        "DENOMINATOR: a round on a freshly seeded store must survey the live block set, or this \
-         report field cannot tell a surveying round from a skipping one"
-    );
+        !busy.pressure_signals.live_block_summaries_measured,
+        "a busy round surveyed the live block set; its dump is ranked from the dirty claims");
     let busy_entries: u64 = busy.stages.iter().map(|stage| stage.walk.live_block_entries).sum();
     eprintln!("  BUSY round: survey={} entries={busy_entries}", busy.pressure_signals.live_block_summaries_measured);
     for stage in &busy.stages {
