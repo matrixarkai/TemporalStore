@@ -3754,8 +3754,11 @@ pub(crate) fn execute_on_shard(
                 });
                 if derived.is_complete() {
                     GATED_LISTING_DERIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return CommandResponse::Members {
-                        members: derived.live.into_values().collect(),
+                    return ExecuteOutcome {
+                        response: CommandResponse::Members {
+                            members: derived.live.into_values().collect(),
+                        },
+                        mutated: false,
                     };
                 }
                 // AN INCOMPLETE DERIVATION MUST NOT BE SERVED, and the reason is not
