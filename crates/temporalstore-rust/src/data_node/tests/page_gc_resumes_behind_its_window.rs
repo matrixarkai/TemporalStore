@@ -216,3 +216,42 @@ fn a_mostly_live_store_with_a_stale_slab_closes_the_gate_and_the_stage_skips_col
         "CONTROL: without the gate the round must collect, or this test proves nothing"
     );
 }
+
+/// COMPACTION HAS NO PERIOD: a pass starts on the first tick its slab gate is due, and a store
+/// whose gate is closed does not compact on a tick where the old period would have been overdue.
+/// The gate reads the block store's slab table, never the shard guard. Planted fault: gating
+/// compaction on its period again leaves the first tick without a compaction step.
+#[test]
+fn compaction_starts_a_pass_on_the_tick_its_slab_gate_opens() {
+    let options = StorageManagerOptions::default();
+    let period = Duration::from_secs(600);
+
+    let stale = seeded();
+    stale.engine().publish_block_slab_live_bytes();
+    assert!(
+        stale.compaction_slot_gate(SHARD, &options),
+        "CONTROL: repeated overwrites must leave the slab gate due"
+    );
+    let mut fresh = ShardRoundState::new(Instant::now(), period);
+    let ran = stale.run_storage_manager_tick(SHARD, &options, &mut fresh, period);
+    assert!(
+        ran.iter().any(|(slot, _)| *slot == HeavySlot::Compaction),
+        "the slab gate was due and compaction did not run on a tick no period was due: {:?}",
+        ran.iter().map(|(slot, _)| *slot).collect::<Vec<_>>()
+    );
+
+    let live = seeded_over(2000);
+    let store = live.engine().block_store();
+    let _ = store.roll_slab_for_shard(SHARD);
+    live.engine().publish_block_slab_live_bytes();
+    assert!(
+        !live.compaction_slot_gate(SHARD, &options),
+        "CONTROL: a mostly-live store must keep the slab gate closed"
+    );
+    let mut overdue = ShardRoundState::new(Instant::now() - period * 2, period);
+    let ran = live.run_storage_manager_tick(SHARD, &options, &mut overdue, period);
+    assert!(
+        !ran.iter().any(|(slot, _)| *slot == HeavySlot::Compaction),
+        "compaction ran on its old period with its slab gate closed"
+    );
+}
