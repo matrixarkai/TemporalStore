@@ -139,11 +139,21 @@ pub(super) fn rebuild_slab_manifest_at(
     root: &Path,
     tally: &mut BlockStoreReadTally,
 ) -> Result<SlabCatalog, BlockStoreError> {
+    rebuild_slab_manifest_of(root, slab_ids_at(root)?, tally)
+}
+
+/// `rebuild_slab_manifest_at` over the given root slabs only: a file at a slab name outside the
+/// set is neither read nor described.
+pub(super) fn rebuild_slab_manifest_of(
+    root: &Path,
+    slab_ids: Vec<u64>,
+    tally: &mut BlockStoreReadTally,
+) -> Result<SlabCatalog, BlockStoreError> {
     let mut slabs = SlabCatalog::new();
     let mut retired = Vec::new();
-    let latest = latest_slab_id_at(root)?;
+    let latest = slab_ids.iter().copied().max().unwrap_or_default();
     let owned_formats = owned_writer::owned_format_ids(root)?;
-    for block_slab_id in slab_ids_at(root)? {
+    for block_slab_id in slab_ids {
         let path = slab_path(root, block_slab_id);
         let bytes = read_block_store_file(&path, tally)?
             .into_bytes_charged_to_the_process_only();
@@ -243,25 +253,29 @@ pub(super) fn reconcile_slab_manifest_with_disk(
     root: &Path,
     slabs: &mut SlabCatalog,
 ) -> Result<SlabManifestReconcileOutcome, BlockStoreError> {
-    reconcile_with_reports(root, slabs, delayed_destroy_slab_reports_at(root)?)
+    reconcile_with_reports(root, slabs, delayed_destroy_slab_reports_at(root)?, None)
 }
 
 pub(super) fn reconcile_with_identity(
     root: &Path, slabs: &mut SlabCatalog, catalog: &durable_namespace::Catalog,
 ) -> Result<SlabManifestReconcileOutcome, BlockStoreError> {
-    let mut outcome = reconcile_with_reports(root, slabs, catalog.delayed_reports(root)?)?;
+    let mut outcome = reconcile_with_reports(root, slabs, catalog.delayed_reports(root)?, Some(catalog))?;
     outcome.changed |= catalog.apply_lifecycle(slabs);
     Ok(outcome)
 }
 
 fn reconcile_with_reports(
     root: &Path, slabs: &mut SlabCatalog, reports: Vec<BlockStoreDelayedDestroySlabReport>,
+    catalog: Option<&durable_namespace::Catalog>,
 ) -> Result<SlabManifestReconcileOutcome, BlockStoreError> {
     let mut retired = Vec::new();
     let mut changed = false;
     let mut file_bytes_read = 0_u64;
     let mut file_reads = 0_u64;
-    let live_slab_ids = slab_ids_at(root)?.into_iter().collect::<BTreeSet<_>>();
+    let live_slab_ids = slab_ids_at(root)?
+        .into_iter()
+        .filter(|id| catalog.map_or(true, |catalog| catalog.binds_root(*id)))
+        .collect::<BTreeSet<_>>();
     let owned_formats = owned_writer::owned_format_ids(root)?;
     let delayed_slabs = reports
         .into_iter()

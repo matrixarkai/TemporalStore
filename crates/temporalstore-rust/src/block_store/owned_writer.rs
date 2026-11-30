@@ -2615,19 +2615,19 @@ mod tests {
                 .max(inner.slabs.last_key_value().map_or(0, |(id, _)| *id))
                 + 1
         };
-        let colliding_temp = slab_path(root, blocked_id).with_extension("writing");
-        fs::write(&colliding_temp, b"occupied").unwrap();
+        // Fail the publication between writing the new incarnation and naming it.
+        super::super::slab_operations::ERROR.with(|slot| slot.set(Some("identity_before_rename")));
+        let failed = store.roll_slab_for_shard(0);
+        super::super::slab_operations::ERROR.with(|slot| slot.set(None));
         assert!(matches!(
-            store.roll_slab_for_shard(0),
-            Err(BlockStoreError::Io(error)) if error.kind() == ErrorKind::AlreadyExists
+            failed,
+            Err(BlockStoreError::Io(error)) if error.to_string().contains("injected slab identity_before_rename failure")
         ));
-        assert_eq!(fs::read(&colliding_temp).unwrap(), b"occupied");
         assert!(!slab_path(root, blocked_id).exists());
         assert_eq!(stored_slab_owner(root, blocked_id).unwrap(), Some(0));
         assert_eq!(fs::read(cursor_path(root, 0)).unwrap(), old_cursor);
         assert_eq!(fs::read(cursor_path(root, 42)).unwrap(), peer_cursor);
         assert_eq!(store.active_block_slab_ids(), active);
-        fs::remove_file(colliding_temp).unwrap();
         drop(store);
 
         let reopened = BlockStore::new(root);
@@ -2636,7 +2636,16 @@ mod tests {
         let retry = reopened.roll_slab_for_shard(0).unwrap();
         assert_eq!(retry.previous_block_slab_id, outgoing.block_slab_id());
         assert!(retry.new_block_slab_id > blocked_id);
+        // Recovery rolls the failed install intent back but keeps the reservation of the id it
+        // allocated; the id also stays under the durable high-water mark.
         assert_eq!(stored_slab_owner(root, blocked_id).unwrap(), Some(0));
+        assert!(reopened
+            .inner
+            .lock()
+            .unwrap()
+            .namespace
+            .highwater
+            .is_some_and(|high| high >= blocked_id));
         assert_eq!(fs::read(cursor_path(root, 42)).unwrap(), peer_cursor);
         let current = reopened
             .append_block_of_object_for_shard(0, b"current", None, None, 0)

@@ -234,7 +234,7 @@ impl BlockStore {
         let slab_reports = {
             let mut tally = BlockStoreReadTally::start();
             let mut reports = Vec::new();
-            for id in slab_ids_at(&root)? {
+            for id in self.bound_slab_ids_at(&root)? {
                 let _incarnation = self.slab_read_guard(id)?;
                 let bytes = LocalSlabBackend::new(&root)
                     .read_all(id, &mut tally)?

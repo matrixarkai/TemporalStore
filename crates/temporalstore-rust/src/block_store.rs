@@ -2323,7 +2323,16 @@ impl BlockStore {
             Some(Err(error)) => (BTreeMap::new(), durable_namespace::Catalog::default(), false, Some(error.to_string())),
         };
         let mut slabs = slabs.into_iter().collect::<SlabCatalog>();
-        let latest_slab_id = latest_slab_id_at(&root).unwrap_or_default();
+        // Files at slab names the namespace does not bind are not this store's: the write cursor
+        // never lands on one, and their ids are fenced from allocation below.
+        let on_disk_slab_ids = if root_is_dir { slab_ids_at(&root).unwrap_or_default() } else { Vec::new() };
+        let unbound_slab_ids = on_disk_slab_ids.iter().copied()
+            .filter(|id| namespace_error.is_none() && !namespace.binds_root(*id))
+            .collect::<BTreeSet<u64>>();
+        let latest_slab_id = on_disk_slab_ids.iter().copied()
+            .filter(|id| !unbound_slab_ids.contains(id))
+            .max()
+            .unwrap_or_default();
         // Loaded BEFORE the block-id scan on purpose: the manifest already records `last_page_id`
         // per slab, and reading it turns a walk over every block record header -- 90% of a
         // steady-state open's reads -- into a few MB. Any slab the manifest cannot prove unchanged
@@ -2392,6 +2401,16 @@ impl BlockStore {
             namespace.highwater.filter(|high| block_slab_id <= *high)
                 .map_or(block_slab_id, |high| high.saturating_add(1))
         } else { block_slab_id };
+        let block_slab_id = match unbound_slab_ids.last().copied() {
+            Some(fence) if unbound_slab_ids.contains(&block_slab_id) => fence
+                .max(namespace.highwater.unwrap_or(0))
+                .max(owned_highest_id)
+                .saturating_add(1),
+            _ => block_slab_id,
+        };
+        if let Some(fence) = unbound_slab_ids.last().copied() {
+            owned_highest_id = owned_highest_id.max(fence);
+        }
         if let Some((high, _)) = restore_watermark {
             for mut slab in slabs.range_mut(..=high).map(|(_, descriptor)| descriptor) {
                 if slab.owner_shard_id.is_none()
@@ -2794,6 +2813,14 @@ impl BlockStore {
         slab_path(&self.read_view.root, id).try_exists()
     }
 
+    /// The slab ids under the store root that this store's namespace binds. See
+    /// `durable_namespace::Catalog::binds_root`.
+    pub(super) fn bound_slab_ids_at(&self, root: &std::path::Path) -> Result<Vec<u64>, BlockStoreError> {
+        let ids = slab_ids_at(root)?;
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        Ok(ids.into_iter().filter(|id| inner.namespace.binds_root(*id)).collect())
+    }
+
     pub(crate) fn ensure_slab_present(&self, block_slab_id: u64) -> Result<(), BlockStoreError> {
         if let Some(error) = &self.read_view.recovery_error {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error.clone()).into());
@@ -2971,7 +2998,9 @@ impl BlockStore {
             .expect("block store lock poisoned")
             .root
             .clone();
-        slab_ids_at(&root)
+        let ids = slab_ids_at(&root)?;
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        Ok(ids.into_iter().filter(|id| inner.namespace.binds_root(*id)).collect())
     }
 
     pub fn slab_usage(&self) -> Vec<BlockStoreSlabUsage> {
@@ -3693,7 +3722,7 @@ impl BlockStore {
         let mut tally = BlockStoreReadTally::start();
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
-        for block_slab_id in slab_ids_at(&root)? {
+        for block_slab_id in self.bound_slab_ids_at(&root)? {
             let incarnation = self.slab_read_guard(block_slab_id)?;
             // Taken BEFORE the read: a file that grows in between is then recorded under the
             // shorter length, and the next call sees a mismatch and counts it again.
@@ -3737,7 +3766,7 @@ impl BlockStore {
             .clone();
         let mut tally = BlockStoreReadTally::start();
         let mut reports = Vec::new();
-        for block_slab_id in slab_ids_at(&root)? {
+        for block_slab_id in self.bound_slab_ids_at(&root)? {
             let _incarnation = self.slab_read_guard(block_slab_id)?;
             let bytes = LocalSlabBackend::new(&root)
                 .read_all(block_slab_id, &mut tally)?
@@ -3771,7 +3800,7 @@ impl BlockStore {
         let root = self.inner.lock().expect("block store lock poisoned").root.clone();
         let mut tally = BlockStoreReadTally::start();
         let mut corrupt = Vec::new();
-        for block_slab_id in slab_ids_at(&root)? {
+        for block_slab_id in self.bound_slab_ids_at(&root)? {
             let _incarnation = self.slab_read_guard(block_slab_id)?;
             let bytes = LocalSlabBackend::new(&root)
                 .read_all(block_slab_id, &mut tally)?
@@ -3967,10 +3996,15 @@ fn roll_slab_inner(
     if inner.owned_highest_id == next {
         inner.owned_highest_id = previous_owned_highest;
     }
+    // The namespace commit inside `create_legacy_root` already sealed the previous slab and
+    // recorded the new one in the manifest it wrote. Rewriting either row here would leave the
+    // catalog ahead of disk: only rows the commit did not write are filled in.
     let transition_unix_ms = now_unix_ms();
     if let Some(mut previous) = inner.slabs.get_mut(&previous_block_slab_id) {
-        previous.state = BlockStoreSlabState::Sealed;
-        previous.updated_unix_ms = Some(transition_unix_ms);
+        if previous.state != BlockStoreSlabState::Sealed {
+            previous.state = BlockStoreSlabState::Sealed;
+            previous.updated_unix_ms = Some(transition_unix_ms);
+        }
     }
     let new_slab = BlockStoreSlabDescriptor {
         stored_slab_id: inner.block_slab_id,
@@ -3990,7 +4024,9 @@ fn roll_slab_inner(
         first_error: None,
     };
     let block_slab_id = inner.block_slab_id;
-    inner.slabs.insert(block_slab_id, new_slab, retired);
+    if inner.slabs.get(&block_slab_id).is_none() {
+        inner.slabs.insert(block_slab_id, new_slab, retired);
+    }
     Ok(BlockStoreRollReport {
         previous_block_slab_id,
         new_block_slab_id: inner.block_slab_id,
@@ -9681,7 +9717,10 @@ const RETIRED_NAMES: &[&str] = &[
         // DENOMINATORS, before the roll: the store's own id is BELOW the stranded one, so the
         // disk half of the derivation is the half that has to win here. Without this the test
         // would pass on a store that never needed the disk scan at all.
-        let active_before = store.slab_ids().unwrap();
+        // Read the directory itself: an unbound file at a slab name is never listed as a slab
+        // of this store, but it still holds its id.
+        let active_before = crate::block_store::slab_ids::slab_ids_at(dir.path()).unwrap();
+        assert!(!store.slab_ids().unwrap().contains(&stranded));
         assert!(
             active_before.contains(&stranded),
             "the stranded slab really is on disk: {active_before:?}"

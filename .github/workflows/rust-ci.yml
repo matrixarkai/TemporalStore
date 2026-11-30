@@ -824,11 +824,15 @@ jobs:
             block_store::durable_namespace::tests::post_namespace_manifest_failures_reopen_to_a_valid_committed_binding \
             block_store::durable_namespace::tests::failed_unlink_and_sync_do_not_lose_recovery_authority \
             block_store::durable_namespace::tests::legacy_unique_migrates_and_legacy_ambiguous_never_guesses \
-            block_store::durable_namespace::tests::corrupt_missing_or_downgraded_identity_manifest_fails_closed \
+            block_store::durable_namespace::tests::missing_or_corrupt_identity_manifest_rebuilds_and_a_downgraded_one_fails_closed \
+            block_store::durable_namespace::tests::a_rebuild_binds_only_files_proven_by_an_anchor \
+            block_store::durable_namespace::tests::a_slab_file_replaced_under_its_anchor_refuses_the_rebuild \
+            block_store::durable_namespace::tests::an_unbound_file_at_a_slab_name_is_never_read_moved_or_reallocated \
             block_store::durable_namespace::tests::wrong_anchor_inode_is_not_authority_even_with_same_length_and_payload \
             block_store::durable_namespace::tests::lazy_binding_survives_restart_and_materialization_keeps_its_token \
             block_store::durable_namespace::tests::shared_read_fence_refuses_mutation_until_exact_reader_finishes \
             block_store::durable_namespace::tests::failed_owned_materialization_rolls_back_its_reservation_with_the_lazy_binding \
+            block_store::owned_writer::tests::failed_slab_publication_preserves_reservation_and_writer_cursors \
             block_store::durable_namespace::tests::completion_invalidates_an_empty_scan_started_after_admission \
             block_store::durable_namespace::tests::legacy_root_plus_same_id_trash_is_not_a_proven_current_incarnation \
             block_store::durable_namespace::tests::legacy_unknown_arrival_gets_a_full_window_not_an_old_payload_mtime \
@@ -852,7 +856,7 @@ jobs:
             fi
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" -eq 29 ] || { echo '::error::expected all 29 slab lifecycle tests to execute and pass'; exit 1; }
+          [ "$passed_tests" -eq 33 ] || { echo '::error::expected all 33 slab lifecycle tests to execute and pass'; exit 1; }
 
       - name: Retain slab lifecycle execution evidence
         if: always()

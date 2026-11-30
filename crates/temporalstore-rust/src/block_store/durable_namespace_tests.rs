@@ -275,7 +275,7 @@ fn legacy_unique_migrates_and_legacy_ambiguous_never_guesses() {
 }
 
 #[test]
-fn corrupt_missing_or_downgraded_identity_manifest_fails_closed() {
+fn missing_or_corrupt_identity_manifest_rebuilds_and_a_downgraded_one_fails_closed() {
     for corruption in [0, 1, 2] {
         let root = tempfile::tempdir().unwrap();
         let store = BlockStore::new(root.path());
@@ -292,10 +292,92 @@ fn corrupt_missing_or_downgraded_identity_manifest_fails_closed() {
             .unwrap(),
         }
         let reopened = BlockStore::new(root.path());
-        assert!(reopened.read_slab(0).is_err());
-        assert!(reopened.install_slab(0, b"different").is_err());
+        if corruption == 2 {
+            // A manifest that decodes without an identity catalog is a downgrade, not a loss.
+            assert!(reopened.read_slab(0).is_err());
+            assert!(reopened.install_slab(0, b"different").is_err());
+        } else {
+            // Lost or unreadable: every incarnation is rebuilt from its anchor.
+            assert_eq!(reopened.read_slab(0).unwrap(), b"exact");
+            assert!(reopened.slab_descriptors().iter().any(|slab| slab.block_slab_id == 0));
+            drop(reopened);
+            assert_eq!(BlockStore::new(root.path()).read_slab(0).unwrap(), b"exact");
+        }
         assert_eq!(fs::read(slab_path(root.path(), 0)).unwrap(), b"exact");
     }
+}
+
+fn highest_slab_id(store: &BlockStore) -> u64 {
+    store.slab_descriptors().iter().map(|slab| slab.block_slab_id).max().unwrap_or_default()
+}
+
+#[test]
+fn a_rebuild_binds_only_files_proven_by_an_anchor() {
+    let root = tempfile::tempdir().unwrap();
+    let store = BlockStore::new(root.path());
+    store.install_slab(0, b"exact").unwrap();
+    store.install_slab(1, b"live").unwrap();
+    drop(store);
+    let foreign = 5;
+    fs::write(slab_path(root.path(), foreign), b"not this store's").unwrap();
+    fs::remove_file(slab_manifest_path(root.path())).unwrap();
+
+    let reopened = BlockStore::new(root.path());
+    assert_eq!(reopened.read_slab(0).unwrap(), b"exact");
+    assert_eq!(reopened.read_slab(1).unwrap(), b"live");
+    assert!(reopened.read_slab(foreign).is_err());
+    assert!(!reopened.slab_descriptors().iter().any(|slab| slab.block_slab_id == foreign));
+    assert!(!reopened.slab_ids().unwrap().contains(&foreign));
+    reopened.gc_slabs_before_with_live_refs_delayed_destroy(u64::MAX, [0, 1]).unwrap();
+    let address = reopened.append_block_of_object_for_shard(3, b"after rebuild", None, None, 0).unwrap();
+    assert!(address.block_slab_id() > foreign);
+    assert_eq!(fs::read(slab_path(root.path(), foreign)).unwrap(), b"not this store's");
+}
+
+#[test]
+fn a_slab_file_replaced_under_its_anchor_refuses_the_rebuild() {
+    let root = tempfile::tempdir().unwrap();
+    let store = BlockStore::new(root.path());
+    store.install_slab(0, b"exact").unwrap();
+    drop(store);
+    fs::remove_file(slab_manifest_path(root.path())).unwrap();
+    // A new inode under the bound name: the anchor still holds the original bytes.
+    fs::remove_file(slab_path(root.path(), 0)).unwrap();
+    fs::write(slab_path(root.path(), 0), b"replaced").unwrap();
+
+    let reopened = BlockStore::new(root.path());
+    assert!(reopened.read_slab(0).is_err());
+    assert!(reopened.install_slab(0, b"different").is_err());
+    assert_eq!(fs::read(slab_path(root.path(), 0)).unwrap(), b"replaced");
+    let anchors = fs::read_dir(objects(root.path())).unwrap().count();
+    assert_eq!(anchors, 1, "the anchor holding the original bytes must survive the refused open");
+}
+
+#[test]
+fn an_unbound_file_at_a_slab_name_is_never_read_moved_or_reallocated() {
+    let root = tempfile::tempdir().unwrap();
+    let store = BlockStore::new(root.path());
+    let first = store.append_block_of_object_for_shard(7, b"owned", None, None, 0).unwrap();
+    store.sync_durable().unwrap();
+    let planted = highest_slab_id(&store) + 1;
+    drop(store);
+    fs::write(slab_path(root.path(), planted), b"planted bytes").unwrap();
+
+    let reopened = BlockStore::new(root.path());
+    assert_eq!(reopened.read(&first).unwrap(), b"owned");
+    assert_eq!(fs::read(slab_path(root.path(), planted)).unwrap(), b"planted bytes");
+    assert!(!reopened.slab_ids().unwrap().contains(&planted));
+    reopened.gc_slabs_before_with_live_refs_delayed_destroy(u64::MAX, [first.block_slab_id()]).unwrap();
+    reopened.purge_delayed_destroy_slabs_older_than(0).unwrap();
+    assert_eq!(fs::read(slab_path(root.path(), planted)).unwrap(), b"planted bytes");
+    let rolled = reopened.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+    assert!(rolled > planted, "the planted id {planted} must never be allocated, got {rolled}");
+    let legacy = reopened.append(b"legacy write").unwrap();
+    assert_ne!(legacy.block_slab_id(), planted);
+    assert_eq!(fs::read(slab_path(root.path(), planted)).unwrap(), b"planted bytes");
+    drop(reopened);
+    assert_eq!(BlockStore::new(root.path()).read(&first).unwrap(), b"owned");
+    assert_eq!(fs::read(slab_path(root.path(), planted)).unwrap(), b"planted bytes");
 }
 
 #[test]
@@ -556,8 +638,15 @@ fn reports_and_scans_refuse_busy_or_failed_identity_authority() {
     assert!(store.stream_backed_slab_runtime_report().is_err());
     drop(ticket);
     assert!(store.slab_block_counts().is_ok());
+    let descriptors = store.slab_descriptors();
     drop(store);
-    fs::remove_file(slab_manifest_path(root.path())).unwrap();
+    // A manifest without an identity catalog (a downgrade) still fails identity recovery; a
+    // missing one is rebuilt from anchors and would leave nothing to refuse.
+    fs::write(
+        slab_manifest_path(root.path()),
+        slab_manifest_wire::encode_slab_manifest(1, &descriptors),
+    )
+    .unwrap();
     let failed = BlockStore::new(root.path());
     assert!(failed.slab_block_counts().is_err());
     assert!(failed.slab_reports().is_err());
