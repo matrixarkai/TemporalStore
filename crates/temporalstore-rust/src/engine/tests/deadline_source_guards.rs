@@ -39,6 +39,11 @@ struct MutationUses {
     sites: usize,
     discarded: Vec<String>,
     raw_checks: Vec<String>,
+    /// `expired_now` calls: the read-side check, which removes nothing.
+    hidden_sites: usize,
+    /// Functions where an `expired_now` answer was folded into `mutated` -- a read reporting a
+    /// change it never made.
+    hidden_reported: Vec<String>,
 }
 
 impl<'ast> Visit<'ast> for MutationUses {
@@ -94,6 +99,12 @@ impl<'ast> Visit<'ast> for MutationUses {
                     self.discarded.push(self.function.clone());
                 }
             }
+            Some("expired_now") => {
+                self.hidden_sites += 1;
+                if self.accounted {
+                    self.hidden_reported.push(self.function.clone());
+                }
+            }
             Some("remove_if_expired" | "remove_if_expired_with")
                 if self.function != "drop_if_expired" =>
             {
@@ -137,6 +148,29 @@ pub(super) fn assert_mutation_reports(source: &str) {
         planted.discarded.len(),
         1,
         "discarded-result control must be detected"
+    );
+
+    // THE READ SIDE: a read hides an expired key and removes nothing, so its check must never
+    // feed `mutated`. A read reporting a mutation would put a log record and a cache retirement
+    // behind a command that changed nothing.
+    assert!(
+        uses.hidden_sites > 20,
+        "no meaningful read-side expiry coverage: {}",
+        uses.hidden_sites
+    );
+    assert!(
+        uses.hidden_reported.is_empty(),
+        "a read reports its expiry check as a mutation in: {:?}",
+        uses.hidden_reported
+    );
+    let planted = source.replacen("let hidden = expired_now(", "mutated |= expired_now(", 1);
+    assert_ne!(source, planted, "read-side control did not change source");
+    let planted = mutation_uses(&planted);
+    assert_eq!(uses.hidden_sites, planted.hidden_sites);
+    assert_eq!(
+        planted.hidden_reported.len(),
+        1,
+        "a read check folded into `mutated` must be detected"
     );
 }
 
@@ -194,15 +228,17 @@ impl<'ast> Visit<'ast> for Calls {
     }
 }
 
-fn guarded(
+/// Whether `expression` calls one of `targets`, directly or through a function of this file.
+fn reaches(
     expression: &Expr,
     functions: &HashMap<String, &ItemFn>,
     visiting: &mut HashSet<String>,
+    targets: &[&str],
 ) -> bool {
     let mut calls = Calls::default();
     calls.visit_expr(expression);
     calls.names.iter().any(|name| {
-        if name == "drop_if_expired" {
+        if targets.contains(&name.as_str()) {
             return true;
         }
         if name == "execute_on_shard" || !visiting.insert(name.clone()) {
@@ -214,11 +250,126 @@ fn guarded(
                 label: None,
                 block: (*function.block).clone(),
             });
-            guarded(&body, functions, visiting)
+            reaches(&body, functions, visiting, targets)
         });
         visiting.remove(name);
         found
     })
+}
+
+/// An arm honours a deadline when it reaches either check: `drop_if_expired` (a write, which
+/// removes the expired incarnation before it writes) or `expired_now` (a read, which hides it).
+fn guarded(
+    expression: &Expr,
+    functions: &HashMap<String, &ItemFn>,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    reaches(expression, functions, visiting, &["drop_if_expired", "expired_now"])
+}
+
+/// The arms that READ a key: they answer from it and never change it. Each must hide an expired
+/// key through `expired_now` and must never reach `drop_if_expired`, which removes the key, stages
+/// a log outcome and invalidates the cache. Only the periodic expirer and a write remove an
+/// expired key. None of these may ever be exempt from the deadline check.
+const READ_ARMS: [&str; 57] = [
+    "CommonExists",
+    "CommonTtl",
+    "StringGet",
+    "StringLen",
+    "StringGetRange",
+    "HashFieldExists",
+    "HashGet",
+    "HashMultiGet",
+    "HashGetAll",
+    "HashLen",
+    "ZSetScore",
+    "ZSetCard",
+    "ZSetRange",
+    "ZSetRangeByScore",
+    "ZSetScan",
+    "ZSetRank",
+    "SeenCard",
+    "BucketPeek",
+    "ListRange",
+    "ListLen",
+    "SetMembers",
+    "SetCard",
+    "SetIsMember",
+    "SetScan",
+    "FeatureQuery",
+    "FeatureQueryFiltered",
+    "FeatureAggQuery",
+    "FeatureProtoAggQuery",
+    "FeatureReduceQuery",
+    "SequenceQuery",
+    "SequenceBatchQuery",
+    "WindowReduceRank",
+    "WindowReduceRankBatch",
+    "WindowReduceFanInRank",
+    "ControlStateCount",
+    "ControlStateQuery",
+    "ControlStateDetail",
+    "ControlStateFamilyQuery",
+    "ControlStateSelectionQuery",
+    "ControlStateManager",
+    "ControlStateDebug",
+    "ContextQueryNodeEmbeddings",
+    "ContextQueryNodeVectorProjections",
+    "ContextGetNode",
+    "ContextGetNodes",
+    "ContextQueryEvents",
+    "ContextQueryEventsByIds",
+    "ContextQueryIndex",
+    "ContextQueryIndexIntersection",
+    "ContextQueryPackAudit",
+    "ContextGetEntity",
+    "ContextQueryEntities",
+    "ContextQueryChildren",
+    "ContextQuerySummaries",
+    "ContextQuerySummaryVectors",
+    "ContextQueryCompressionEvents",
+    "ContextQueryNodeContext",
+];
+
+fn assert_read_arms_hide_and_never_remove(source: &str) {
+    let file = syn::parse_file(source).expect("valid executor source");
+    let functions: HashMap<_, _> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(function) => Some((function.sig.ident.to_string(), function)),
+            _ => None,
+        })
+        .collect();
+    let executor = functions
+        .get("execute_on_shard")
+        .expect("executor function");
+    let mut found = CommandArms::default();
+    found.visit_block(&executor.block);
+    let mut seen = HashSet::new();
+    let mut not_hidden = Vec::new();
+    let mut removing = Vec::new();
+    for (names, body) in &found.arms {
+        if !names.iter().any(|name| READ_ARMS.contains(&name.as_str())) {
+            continue;
+        }
+        // A read arm shares its body with no write: one arm, one kind of command.
+        assert!(
+            names.iter().all(|name| READ_ARMS.contains(&name.as_str())),
+            "an arm mixes read and write commands: {names:?}"
+        );
+        seen.extend(names.iter().cloned());
+        if !reaches(body, &functions, &mut HashSet::new(), &["expired_now"]) {
+            not_hidden.push(names.join(" | "));
+        }
+        if reaches(body, &functions, &mut HashSet::new(), &["drop_if_expired"]) {
+            removing.push(names.join(" | "));
+        }
+    }
+    let missing: Vec<_> = READ_ARMS.iter().filter(|name| !seen.contains(**name)).collect();
+    assert!(missing.is_empty(), "stale read arm names: {missing:?}");
+    assert!(not_hidden.is_empty(), "read arms that do not hide an expired key: {not_hidden:?}");
+    assert!(removing.is_empty(), "read arms that remove an expired key: {removing:?}");
 }
 
 pub(super) fn assert_command_deadlines(source: &str) {
@@ -287,7 +438,13 @@ pub(super) fn assert_command_deadlines(source: &str) {
                 .any(|(names, _)| names.iter().any(|held| held == name)),
             "stale exemption: {name}"
         );
+        assert!(
+            !READ_ARMS.contains(&name),
+            "a read arm may not be exempt from the deadline check: {name}"
+        );
     }
+    // Reads hide through `expired_now`; only writes reach `drop_if_expired`.
+    assert_read_arms_hide_and_never_remove(source);
     let mut unguarded = 0;
     let mut surprises = Vec::new();
     for ((names, body), guarded) in found.arms.iter().zip(guarded) {
@@ -359,12 +516,31 @@ fn syntax_scan_distinguishes_mutation_reports_and_discarded_checks() {
 }
 
 #[test]
+fn syntax_scan_tells_a_hiding_read_from_one_that_reports_a_mutation() {
+    let source = r#"
+        fn example() {
+            if expired_now(shard, key) {
+                return ExecuteOutcome { mutated: false, response };
+            }
+            let hidden = expired_now(shard, key);
+            mutated |= expired_now(shard, key);
+            if expired_now(shard, key) { mutated = true; }
+        }
+    "#;
+    let uses = mutation_uses(source);
+    assert_eq!(uses.sites, 0);
+    assert_eq!(uses.hidden_sites, 4);
+    assert_eq!(uses.hidden_reported, vec!["example", "example"]);
+}
+
+#[test]
 fn delegation_scan_requires_a_real_cache_aware_check() {
     let source = r#"
         fn first() { second(); }
         fn second() { drop_if_expired(cache, shard_id, shard, key); }
         fn cycle() { cycle(); }
         fn raw() { remove_if_expired(shard, key); }
+        fn hides() { expired_now(shard, key); }
     "#;
     let file = syn::parse_file(source).unwrap();
     let functions = file
@@ -380,6 +556,7 @@ fn delegation_scan_requires_a_real_cache_aware_check() {
         ("missing()", false),
         ("cycle()", false),
         ("raw()", false),
+        ("hides()", true),
     ] {
         let expression: Expr = syn::parse_str(call).unwrap();
         assert_eq!(

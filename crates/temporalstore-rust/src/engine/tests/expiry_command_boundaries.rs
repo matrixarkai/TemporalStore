@@ -109,22 +109,15 @@ fn pending_writes(engine: &TemporalEngine, key: &str) -> (usize, bool) {
 }
 
 // =====================================================================================
-// ONE: a `TTL` that collects an expired key has to REPORT that it collected one.
+// ONE: a `TTL` HIDES an expired key; the periodic round that collects it maintains the index.
 // =====================================================================================
 
-/// `TTL` on a key whose deadline has passed removes the record, and must say that it did.
+/// `TTL` on a key whose deadline has passed answers -2 and removes nothing: a read hides an
+/// expired key, and only the periodic expirer (or a write) removes it. The round that does must
+/// maintain the block index and keep the pending deletion it filed until durable completion.
 ///
-/// THE LINE. `execute_on_shard`'s `CommonTtl` arm reads
-/// `mutated |= drop_if_expired(cache, shard_id, shard, &key)`. Dropping the accumulation --
-/// `let _ = drop_if_expired(..)` -- still collects the record and still invalidates its cached
-/// copy, so every answer the command gives is unchanged. It survived 201 selected tests and
-/// then 566 durability-selected ones.
-///
-/// The TTL arm updates the block index while collecting the expired key. Post-command
-/// handling must keep the pending deletion that it filed until durable completion.
-///
-/// SO THE CLAIM IS COUNTED, NOT ASSERTED AS A FLAG. The test never reads `mutated`. It reads
-/// how many blocks the index accounts for, before and after, and that number has to fall.
+/// SO THE CLAIM IS COUNTED, NOT ASSERTED AS A FLAG. It reads how many blocks the index accounts
+/// for: unchanged across the read, and fallen by one across the collecting round.
 ///
 /// THE CONTROL IS A SECOND KEY THAT IS STILL LIVE. Without it, an index that had been emptied
 /// wholesale -- or a rebuild that dropped everything it touched -- would satisfy the claim and
@@ -133,7 +126,7 @@ fn pending_writes(engine: &TemporalEngine, key: &str) -> (usize, bool) {
 /// Empty deleted ownership remains pending until successful durable completion. The block
 /// denominator must fall immediately; its exact deletion authority must survive until then.
 #[test]
-fn a_ttl_that_collects_an_expired_key_maintains_the_block_index() {
+fn a_ttl_hides_an_expired_key_and_the_collecting_round_maintains_the_block_index() {
     let _clock = crate::engine::ReplayClockGuard::enter(Some(100_000));
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -193,31 +186,58 @@ fn a_ttl_that_collects_an_expired_key_maintains_the_block_index() {
     // Only one of them expires, and it expires without any command seeing it.
     backdate(&engine, "ttl:collected");
 
-    // ---- THE CLAIM: the collection is reported, so the index is maintained --------------
+    // ---- THE READ: TTL hides the expired key and changes nothing -----------------------
+    let wal_before_read = engine.write_ahead_log_store().cached_last_sequence(1);
+    let owner_before_read = ttl_owner_authority(&engine, collected_bucket);
     assert_eq!(
         RespValue::Integer(-2),
         resp(&engine, &["TTL", "ttl:collected"]),
-        "TTL on a key whose deadline has passed answers -2. This is the same answer the \
-         unreported collection gives, which is exactly why the rest of this test does not \
-         look at the answer.",
+        "TTL on a key whose deadline has passed answers -2",
     );
+    assert_eq!(
+        (true, true),
+        shard_state(&engine, "ttl:collected"),
+        "a TTL is a read: the record and its deadline stay for the periodic expirer",
+    );
+    assert_eq!(
+        (blocks_before, true),
+        index_state(&engine, "ttl:collected"),
+        "a TTL is a read: the index must account for exactly what it did before",
+    );
+    assert_eq!(
+        ttl_owner_authority(&engine, collected_bucket),
+        owner_before_read,
+        "a read moved the owner",
+    );
+    assert_eq!(
+        wal_before_read,
+        engine.write_ahead_log_store().cached_last_sequence(1),
+        "a read of an expired key wrote a log record",
+    );
+
+    // ---- THE COLLECTION: one periodic round removes it, and the index is maintained ----
+    let report = engine
+        .sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+            shard_id: 1,
+            max_hot_buckets_per_round: 100,
+            max_cold_buckets_per_round: 0,
+            load_cold_buckets: false,
+        })
+        .unwrap();
+    assert_eq!(report.expired_records_removed, 1, "{report:?}");
     let (record, deadline) = shard_state(&engine, "ttl:collected");
     assert!(
         !record && !deadline,
-        "the record must have left the shard -- it does so whether or not the collection is \
-         reported, and if it has not then the arm did not collect at all and the count below \
-         would be measuring nothing",
+        "the record must have left the shard, or the count below would be measuring nothing",
     );
 
     let (blocks_after, collected_bucket_after) = index_state(&engine, "ttl:collected");
     assert_eq!(
         1, blocks_after,
         "THE CLAIM: the index accounted for {blocks_before} blocks and must now account for 1, \
-         and it accounts for {blocks_after}. A count that has not moved is the collection going \
-         unreported: `drop_if_expired` removed the record, `mutated` stayed false, and the \
-         whole index-maintenance block was skipped -- so the index still accounts for a block \
-         belonging to a record that is no longer there, and reclaim will go on treating it as \
-         live.",
+         and it accounts for {blocks_after}. A count that has not moved is a collection that \
+         skipped index maintenance -- so the index still accounts for a block belonging to a \
+         record that is no longer there, and reclaim will go on treating it as live.",
     );
     assert!(collected_bucket_after, "the empty owner still holds the uncompleted deletion");
     engine.shards.with_state(1, |state| {
@@ -707,10 +727,24 @@ fn assert_expired_owner_preserved(owner: &TtlOwnerAuthority, initial: &TtlOwnerA
 fn first_index_rebuild_keeps_ttl_owner_through_later_exists_and_real_readd() {
     let _clock = crate::engine::ReplayClockGuard::enter(Some(100_000));
     let (engine, buckets, initial) = expiry_rebuild_fixture();
+    // ---- READS HIDE: TTL and EXISTS answer absent, remove nothing, rebuild nothing ----------
     backdate(&engine, "ttl:collected");
+    backdate(&engine, "ttl:later");
+    let owners_before_reads = [
+        ttl_owner_authority(&engine, buckets[0]),
+        ttl_owner_authority(&engine, buckets[1]),
+    ];
     let before = crate::engine::storage_bucket_internals::first_index_rebuilds_for_test();
     assert_eq!(resp(&engine, &["TTL", "ttl:collected"]), RespValue::Integer(-2));
+    assert_eq!(resp(&engine, &["EXISTS", "ttl:later"]), RespValue::Integer(0));
     assert_eq!(crate::engine::storage_bucket_internals::first_index_rebuilds_for_test(), before);
+    assert_eq!(shard_state(&engine, "ttl:collected"), (true, true));
+    assert_eq!(shard_state(&engine, "ttl:later"), (true, true));
+    assert_eq!(ttl_owner_authority(&engine, buckets[0]), owners_before_reads[0]);
+    assert_eq!(ttl_owner_authority(&engine, buckets[1]), owners_before_reads[1]);
+
+    // ---- THE EXPIRER COLLECTS, AND A FIRST-INDEX REBUILD KEEPS BOTH PENDING OWNERS ----------
+    assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 2);
     engine.shards.with_state_mut(1, |state| {
         let state = state.unwrap(); let (start, end) = state.routing_range();
         crate::engine::storage_bucket_internals::rebuild_bucket_first_index(1, state, start, end);
@@ -718,13 +752,12 @@ fn first_index_rebuild_keeps_ttl_owner_through_later_exists_and_real_readd() {
     assert!(crate::engine::storage_bucket_internals::first_index_rebuilds_for_test() > before);
     let first = ttl_owner_authority(&engine, buckets[0]);
     assert_expired_owner_preserved(&first, &initial[0]);
-    backdate(&engine, "ttl:later");
-    let before = crate::engine::storage_bucket_internals::first_index_rebuilds_for_test();
-    assert_eq!(resp(&engine, &["EXISTS", "ttl:later"]), RespValue::Integer(0));
-    assert!(crate::engine::storage_bucket_internals::first_index_rebuilds_for_test() > before);
-    assert_eq!(ttl_owner_authority(&engine, buckets[0]), first);
     let second = ttl_owner_authority(&engine, buckets[1]);
     assert_expired_owner_preserved(&second, &initial[1]);
+    // A read of a collected key changes nothing either.
+    assert_eq!(resp(&engine, &["EXISTS", "ttl:later"]), RespValue::Integer(0));
+    assert_eq!(ttl_owner_authority(&engine, buckets[0]), first);
+    assert_eq!(ttl_owner_authority(&engine, buckets[1]), second);
     assert_eq!(shard_state(&engine, "ttl:collected"), (false, false));
     assert_eq!(shard_state(&engine, "ttl:later"), (false, false));
     assert_eq!(ttl_owner_authority(&engine, buckets[2]), initial[2]);
@@ -752,6 +785,10 @@ fn first_index_rebuild_preserves_real_batch_ttl_and_exists_in_both_orders() {
         let ttl = Command::CommonTtl { key: "ttl:collected".into() };
         let exists = Command::CommonExists { key: "ttl:later".into() };
         let commands = if ttl_first { vec![ttl, exists] } else { vec![exists, ttl] };
+        let owners_before_reads = [
+            ttl_owner_authority(&engine, buckets[0]),
+            ttl_owner_authority(&engine, buckets[1]),
+        ];
         let before = crate::engine::storage_bucket_internals::first_index_rebuilds_for_test();
         let result = engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands });
         assert!(result.status.ok, "{:?}", result.status);
@@ -761,12 +798,19 @@ fn first_index_rebuild_preserves_real_batch_ttl_and_exists_in_both_orders() {
             assert!(response.status.ok, "{:?}", response.status);
             assert_eq!(response.response, CommandResponse::Integer { value });
         }
-        assert!(crate::engine::storage_bucket_internals::first_index_rebuilds_for_test() >= before + 1);
+        // A batch of reads hides both lapsed keys and changes nothing.
+        assert_eq!(crate::engine::storage_bucket_internals::first_index_rebuilds_for_test(), before);
+        assert_eq!(shard_state(&engine, "ttl:collected"), (true, true));
+        assert_eq!(shard_state(&engine, "ttl:later"), (true, true));
+        assert_eq!(ttl_owner_authority(&engine, buckets[0]), owners_before_reads[0]);
+        assert_eq!(ttl_owner_authority(&engine, buckets[1]), owners_before_reads[1]);
+        // The expirer collects them, and a first-index rebuild keeps both pending owners.
+        assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 2);
         engine.shards.with_state_mut(1, |state| {
             let state = state.unwrap(); let (start, end) = state.routing_range();
             crate::engine::storage_bucket_internals::rebuild_bucket_first_index(1, state, start, end);
         });
-        assert!(crate::engine::storage_bucket_internals::first_index_rebuilds_for_test() >= before + 2);
+        assert!(crate::engine::storage_bucket_internals::first_index_rebuilds_for_test() >= before + 1);
         assert_expired_owner_preserved(&ttl_owner_authority(&engine, buckets[0]), &initial[0]);
         assert_expired_owner_preserved(&ttl_owner_authority(&engine, buckets[1]), &initial[1]);
         assert_eq!(shard_state(&engine, "ttl:collected"), (false, false));
@@ -794,7 +838,6 @@ fn expiry_owners_keep_real_claims_across_mixed_batch_rebuilds() {
         }
         let mut commands = vec![
             Command::CommonTtl { key: keys[0].into() },
-            // An expired GET exercises the generic post-command rebuild.
             Command::StringGet { key: keys[1].into() },
         ];
         if reverse {
@@ -808,6 +851,12 @@ fn expiry_owners_keep_real_claims_across_mixed_batch_rebuilds() {
             "{batch:?}",
         );
         assert_eq!(resp(&engine, &["GET", keys[2]]), RespValue::Bulk(None));
+        // The reads in a mixed batch hide the lapsed keys and remove none of them.
+        for key in &keys[..3] {
+            assert_eq!(shard_state(&engine, key), (true, true), "a read removed {key}");
+        }
+        // The expirer collects all three.
+        assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 3);
         for i in 0..3 {
             let pending = ttl_owner_authority(&engine, buckets[i]);
             assert!(pending.dirty && pending.deleted);

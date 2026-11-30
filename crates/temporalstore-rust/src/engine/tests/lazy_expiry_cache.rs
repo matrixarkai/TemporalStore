@@ -109,7 +109,29 @@ fn assert_lazy_expiry_with_residents(trigger: Command, writes_new_field: bool, p
         assert!(std::time::Instant::now() < limit, "deadline did not lapse");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    // A READ hides the lapsed key and removes nothing; a WRITE removes it before it writes.
+    let trigger_is_read = matches!(
+        trigger,
+        Command::HashGet { .. }
+            | Command::HashMultiGet { .. }
+            | Command::CommonExists { .. }
+            | Command::CommonTtl { .. }
+    );
     run(&engine, trigger);
+    if trigger_is_read {
+        let (deadline_held, fields_held) = engine.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
+            let row = shard.bucket_index.hashes.get("due");
+            (
+                shard.expires_at_ms().contains_key("due"),
+                ["a", "b"].iter().all(|field| row.and_then(|row| row.get(*field)).is_some()),
+            )
+        });
+        assert!(
+            deadline_held && fields_held,
+            "a read removed the lapsed key; only the expirer and a write may remove it"
+        );
+    }
     if pages > 0 {
         for index in [0, pages / 2, pages - 1] {
             assert_eq!(
@@ -195,7 +217,13 @@ fn assert_lazy_expiry_with_residents(trigger: Command, writes_new_field: bool, p
         );
     }
     restored.shards.with_state(1, |shard| {
-        let row = shard.unwrap().bucket_index.hashes.get("due");
+        let shard = shard.unwrap();
+        if trigger_is_read {
+            // Nothing removed the key, so its row may come back with it; the answers above are
+            // the claim (it stays hidden), and removing it is the expirer's job.
+            return;
+        }
+        let row = shard.bucket_index.hashes.get("due");
         for field in ["a", "b"] {
             assert!(
                 row.and_then(|row| row.get(field)).is_none(),
@@ -232,7 +260,7 @@ fn assert_lazy_expiry_with_residents(trigger: Command, writes_new_field: bool, p
 }
 
 #[test]
-fn lazy_expiry_point_read_retires_cached_siblings() {
+fn lazy_expiry_point_read_hides_cached_siblings() {
     assert_lazy_expiry_clears_siblings(
         Command::HashGet {
             key: "due".into(),
@@ -243,7 +271,7 @@ fn lazy_expiry_point_read_retires_cached_siblings() {
 }
 
 #[test]
-fn lazy_expiry_projected_read_retires_cached_siblings() {
+fn lazy_expiry_projected_read_hides_cached_siblings() {
     assert_lazy_expiry_clears_siblings(
         Command::HashMultiGet {
             key: "due".into(),
@@ -304,12 +332,12 @@ fn lazy_expiry_conditional_write_retires_cached_siblings() {
 }
 
 #[test]
-fn lazy_expiry_exists_retires_cached_siblings() {
+fn lazy_expiry_exists_hides_cached_siblings() {
     assert_lazy_expiry_clears_siblings(Command::CommonExists { key: "due".into() }, false);
 }
 
 #[test]
-fn lazy_expiry_ttl_read_retires_cached_siblings() {
+fn lazy_expiry_ttl_read_hides_cached_siblings() {
     assert_lazy_expiry_clears_siblings(Command::CommonTtl { key: "due".into() }, false);
 }
 

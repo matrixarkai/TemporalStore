@@ -94,9 +94,13 @@ fn seed(root: &Path) -> (TemporalEngine, u32, String) {
     }
     {
         let _clock = ReplayClockGuard::enter(Some(1011));
+        // A read hides the lapsed key and leaves it for the expirer.
         assert_eq!(run(&engine, Command::CommonTtl { key: DEAD.into() }),
             CommandResponse::Integer { value: -2 });
+        assert!(engine.shards.with_state(1, |state| state.unwrap().strings().contains_key(DEAD)));
     }
+    // THE REAL EXPIRY: the expirer collects the only key holding a deadline.
+    assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 1);
     assert_eq!(engine.materialize_synthetic_blocks(1), 1);
     assert_eq!(engine.synthetic_address_count_for_test(1), 0);
     let state = engine.capture_shard_checkpoint(1).unwrap().0;
