@@ -1070,6 +1070,154 @@ pub(super) fn compact_container_blocks_batched<'a>(
     cache: &MultiLayerCache,
     shard_id: ShardId,
     model_id: &str,
+    object_key: &str,
+    routing_bucket: u32,
+    elements: impl IntoIterator<Item = ContainerElementRef<'a>>,
+    rewrite_stats: &mut CompactionRewriteStats,
+) -> Result<(), Status> {
+    let mut round = RoundAppends::default();
+    stage_container_blocks_batched(
+        block_store, cache, shard_id, model_id, object_key, routing_bucket, elements, rewrite_stats,
+        &mut round,
+    )?;
+    round.write(block_store, shard_id, rewrite_stats)
+}
+
+/// The blocks one compaction round re-encodes, HELD until the round writes them all at once.
+///
+/// A round reads every block it moves and encodes each again for the target slab, as before; what
+/// this changes is the write. Each block used to be appended the moment it was encoded: one writer
+/// lock and one `write` per block. The round now stages them here, and [`RoundAppends::write`] hands
+/// all of them to the block store in one call, which takes the writer lock once and issues one
+/// `write` per stretch between slab rolls. The round's one durability barrier is where it was.
+///
+/// Nothing names a staged block until the write succeeds: every address, `MovedBlock` and cache
+/// entry is filled in by `write`, after the block store has answered. So a round whose write fails
+/// moves nothing, and every element keeps the block it had.
+#[derive(Default)]
+pub(super) struct RoundAppends<'a> {
+    records: Vec<RoundRecord>,
+    moves: Vec<StagedMove<'a>>,
+}
+
+struct RoundRecord {
+    bytes: Vec<u8>,
+    object_id: Option<u64>,
+    routing_bucket: u32,
+    ordinal: u32,
+}
+
+/// What a staged record becomes once it has an address.
+enum StagedMove<'a> {
+    /// One element's block, moved whole.
+    Block {
+        record: usize,
+        model_id: String,
+        object_key: String,
+        destination: &'a mut ElementEntry,
+        cold: bool,
+    },
+    /// Several container elements folded into one block.
+    Batch {
+        record: usize,
+        model_id: String,
+        object_key: String,
+        spelling: super::container_blocks::ElementKeySpelling,
+        object_id: Option<u64>,
+        keys: Vec<Vec<u8>>,
+        destinations: Vec<&'a mut ElementEntry>,
+        cold: bool,
+    },
+}
+
+impl<'a> RoundAppends<'a> {
+    fn stage(&mut self, bytes: Vec<u8>, object_id: Option<u64>, routing_bucket: u32, ordinal: u32) -> usize {
+        self.records.push(RoundRecord { bytes, object_id, routing_bucket, ordinal });
+        self.records.len() - 1
+    }
+
+    /// Write every staged block in one call, then point each staged element at its new address.
+    pub(super) fn write(
+        self,
+        block_store: &BlockStore,
+        shard_id: ShardId,
+        rewrite_stats: &mut CompactionRewriteStats,
+    ) -> Result<(), Status> {
+        if self.records.is_empty() {
+            return Ok(());
+        }
+        let parts: Vec<crate::block_store::BlockAppendRecord<'_>> = self
+            .records
+            .iter()
+            .map(|record| (record.bytes.as_slice(), record.object_id, Some(record.routing_bucket), record.ordinal))
+            .collect();
+        let addresses = block_store
+            .append_blocks_of_objects_for_shard(shard_id, &parts)
+            .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+        drop(parts);
+        #[cfg(test)]
+        ROUND_WRITES.with(|writes| writes.set(writes.get() + 1));
+        for staged in self.moves {
+            match staged {
+                StagedMove::Block { record, model_id, object_key, destination, cold } => {
+                    let new_address = addresses[record].clone();
+                    rewrite_stats.moved.push(MovedBlock {
+                        model_id: model_id.clone(),
+                        object_key,
+                        element_name: None,
+                        old: destination.clone(),
+                        new: new_address.clone(),
+                    });
+                    *destination = new_address;
+                    rewrite_stats.record(&model_id, cold);
+                }
+                StagedMove::Batch { record, model_id, object_key, spelling, object_id, keys, destinations, cold } => {
+                    let new_address = &addresses[record];
+                    for (destination, key) in destinations.into_iter().zip(keys.iter()) {
+                        let element_name = super::container_blocks::element_name_from_element_key(spelling, key);
+                        if crate::wal_record::is_wal_resident(destination.block_slab_id()) {
+                            if let (Some(object_id), Some(element_name)) = (object_id, element_name.clone()) {
+                                rewrite_stats.retired_container_wal_blocks.push((object_id, element_name));
+                            }
+                        }
+                        rewrite_stats.moved.push(MovedBlock {
+                            model_id: model_id.clone(),
+                            object_key: object_key.clone(),
+                            element_name,
+                            old: destination.clone(),
+                            new: new_address.clone(),
+                        });
+                        *destination = new_address.clone();
+                        rewrite_stats.record(&model_id, cold);
+                    }
+                }
+            }
+        }
+        // No cache fill: compaction leaves the cache to reads.
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Block-store writes a compaction round made on this thread: one per round that moved anything.
+    static ROUND_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many round writes this thread has made since the last call; resets the count.
+#[cfg(test)]
+pub(crate) fn take_round_writes_for_test() -> usize {
+    ROUND_WRITES.with(|writes| writes.replace(0))
+}
+
+/// [`compact_container_blocks_batched`] without the write: reads and folds the elements as before and
+/// stages each batch in `round`, which the caller writes once for the whole round.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_container_blocks_batched<'a>(
+    block_store: &BlockStore,
+    cache: &MultiLayerCache,
+    shard_id: ShardId,
+    model_id: &str,
     // THE OBJECT THESE BLOCKS BELONG TO, and one value for the whole call rather than one per
     // element -- the shape `compact_feature_block_addresses` already uses, for the same reason: the
     // caller is standing on one object and every element it hands over is an element OF that object.
@@ -1083,6 +1231,7 @@ pub(super) fn compact_container_blocks_batched<'a>(
     routing_bucket: u32,
     elements: impl IntoIterator<Item = ContainerElementRef<'a>>,
     rewrite_stats: &mut CompactionRewriteStats,
+    round: &mut RoundAppends<'a>,
 ) -> Result<(), Status> {
     let Some(spelling) = super::container_blocks::ElementKeySpelling::for_kind(model_id) else {
         // Not a kind whose blocks name an element, so there is nothing to batch by. Never reached
@@ -1150,9 +1299,7 @@ pub(super) fn compact_container_blocks_batched<'a>(
             && (items.len() >= CONTAINER_BATCH_ELEMENT_CAP
                 || batch_bytes + item_bytes > target_bytes)
         {
-            blocks_folded += flush_container_batch(
-                block_store,
-                shard_id,
+            blocks_folded += stage_container_batch(
                 model_id,
                 spelling,
                 object_key,
@@ -1163,8 +1310,8 @@ pub(super) fn compact_container_blocks_batched<'a>(
                 &mut destinations,
                 &mut batch_bytes,
                 &mut cold_in_batch,
-                rewrite_stats,
-            )?;
+                round,
+            );
             batches += 1;
         }
 
@@ -1175,9 +1322,7 @@ pub(super) fn compact_container_blocks_batched<'a>(
     }
 
     if !items.is_empty() {
-        blocks_folded += flush_container_batch(
-            block_store,
-            shard_id,
+        blocks_folded += stage_container_batch(
             model_id,
             spelling,
             object_key,
@@ -1188,8 +1333,8 @@ pub(super) fn compact_container_blocks_batched<'a>(
             &mut destinations,
             &mut batch_bytes,
             &mut cold_in_batch,
-            rewrite_stats,
-        )?;
+            round,
+        );
         batches += 1;
     }
     note_container_batch_round(batches, blocks_folded);
@@ -1240,11 +1385,10 @@ fn read_block_bytes_for_container_element(
     )
 }
 
-/// Write one batch and point every contributing address at it. Returns how many blocks it folded.
+/// Encode one batch and stage it in the round; [`RoundAppends::write`] points every contributing
+/// address at it once the round's write has given it one. Returns how many blocks it folds.
 #[allow(clippy::too_many_arguments)]
-fn flush_container_batch(
-    block_store: &BlockStore,
-    shard_id: ShardId,
+fn stage_container_batch<'a>(
     model_id: &str,
     spelling: super::container_blocks::ElementKeySpelling,
     object_key: &str,
@@ -1252,11 +1396,11 @@ fn flush_container_batch(
     object_id: Option<u64>,
     batch_ordinal: usize,
     items: &mut Vec<(Vec<u8>, Vec<u8>)>,
-    destinations: &mut Vec<&mut ElementEntry>,
+    destinations: &mut Vec<&'a mut ElementEntry>,
     batch_bytes: &mut usize,
     cold_in_batch: &mut bool,
-    rewrite_stats: &mut CompactionRewriteStats,
-) -> Result<usize, Status> {
+    round: &mut RoundAppends<'a>,
+) -> usize {
     let borrowed: Vec<(&[u8], &[u8])> = items
         .iter()
         .map(|(key, value)| (key.as_slice(), value.as_slice()))
@@ -1268,31 +1412,22 @@ fn flush_container_batch(
     // header and one address, so it has one ordinal, and numbering batches is the only numbering
     // that stays true when the elements inside them move between blocks.
     let ordinal = u32::try_from(batch_ordinal).unwrap_or(u32::MAX);
-    let new_address = block_store
-        .append_block_of_object_for_shard(shard_id, &bytes, object_id, Some(routing_bucket), ordinal)
-        .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+    let record = round.stage(bytes, object_id, routing_bucket, ordinal);
     let folded = destinations.len();
-    for (destination, (key, _)) in destinations.drain(..).zip(items.iter()) {
-        let element_name = super::container_blocks::element_name_from_element_key(spelling, key);
-        if crate::wal_record::is_wal_resident(destination.block_slab_id()) {
-            if let (Some(object_id), Some(element_name)) = (object_id, element_name.clone()) {
-                rewrite_stats.retired_container_wal_blocks.push((object_id, element_name));
-            }
-        }
-        rewrite_stats.moved.push(MovedBlock {
-            model_id: model_id.to_string(),
-            object_key: object_key.to_string(),
-            element_name,
-            old: destination.clone(),
-            new: new_address.clone(),
-        });
-        *destination = new_address.clone();
-        rewrite_stats.record(model_id, *cold_in_batch);
-    }
+    round.moves.push(StagedMove::Batch {
+        record,
+        model_id: model_id.to_string(),
+        object_key: object_key.to_string(),
+        spelling,
+        object_id,
+        keys: items.drain(..).map(|(key, _)| key).collect(),
+        destinations: std::mem::take(destinations),
+        cold: *cold_in_batch,
+    });
     items.clear();
     *batch_bytes = 0;
     *cold_in_batch = false;
-    Ok(folded)
+    folded
 }
 
 /// Batches written and blocks folded into them, so a guard can assert a round actually batched.
@@ -1351,6 +1486,22 @@ pub(super) fn compact_block_addresses<'a>(
     addresses: impl IntoIterator<Item = (u32, std::borrow::Cow<'a, str>, &'a mut ElementEntry)>,
     rewrite_stats: &mut CompactionRewriteStats,
 ) -> Result<(), Status> {
+    let mut round = RoundAppends::default();
+    stage_block_addresses(block_store, cache, shard_id, model_id, addresses, rewrite_stats, &mut round)?;
+    round.write(block_store, shard_id, rewrite_stats)
+}
+
+/// [`compact_block_addresses`] without the write: reads each block that moves and stages it, whole,
+/// in `round`, which the caller writes once for the whole round.
+pub(super) fn stage_block_addresses<'a>(
+    block_store: &BlockStore,
+    cache: &MultiLayerCache,
+    shard_id: ShardId,
+    model_id: &str,
+    addresses: impl IntoIterator<Item = (u32, std::borrow::Cow<'a, str>, &'a mut ElementEntry)>,
+    rewrite_stats: &mut CompactionRewriteStats,
+    round: &mut RoundAppends<'a>,
+) -> Result<(), Status> {
     for (routing_bucket, object_key, address) in addresses {
         if !rewrite_stats.should_relocate(address) {
             continue;
@@ -1371,28 +1522,20 @@ pub(super) fn compact_block_addresses<'a>(
         // already has. A block id is an index inside its object: taking a fresh one here would
         // give every block of a multi-block object the same index, and the index entries would
         // collide -- which reads back as a reload losing rows.
-        let new_address = block_store
-            .append_block_of_object_for_shard(
-                shard_id,
-                &bytes,
-                Some({
-                    #[cfg(test)]
-                    ShardGuardHeldForTest::note_block_copy();
-                    stable_block_object_id(shard_id, model_id, &object_key)
-                }),
-                Some(routing_bucket),
-                address.block_id().unwrap_or_default() as u32,
-            )
-            .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
-        rewrite_stats.moved.push(MovedBlock {
+        let object_id = Some({
+            #[cfg(test)]
+            ShardGuardHeldForTest::note_block_copy();
+            stable_block_object_id(shard_id, model_id, &object_key)
+        });
+        let ordinal = address.block_id().unwrap_or_default() as u32;
+        let record = round.stage(bytes, object_id, routing_bucket, ordinal);
+        round.moves.push(StagedMove::Block {
+            record,
             model_id: model_id.to_string(),
             object_key: object_key.to_string(),
-            element_name: None,
-            old: address.clone(),
-            new: new_address.clone(),
+            destination: address,
+            cold: cold_block,
         });
-        *address = new_address.clone();
-        rewrite_stats.record(model_id, cold_block);
     }
     Ok(())
 }

@@ -236,6 +236,14 @@ thread_local! {
     static AFTER_OWNED_RECORD_ENCODE: std::cell::RefCell<Option<(
         std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>,
     )>> = const { std::cell::RefCell::new(None) };
+    /// `write` calls this thread made into an owned slab's file.
+    static OWNED_SLAB_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many `write` calls this thread made into owned slab files since the last call; resets it.
+#[cfg(test)]
+pub(crate) fn take_owned_slab_writes_for_test() -> usize {
+    OWNED_SLAB_WRITES.with(|writes| writes.replace(0))
 }
 
 #[derive(Debug, Default)]
@@ -583,6 +591,8 @@ impl OwnedWriter {
         }
         slab.dirty = true;
         slab.needs_truncate = true;
+        #[cfg(test)]
+        OWNED_SLAB_WRITES.with(|writes| writes.set(writes.get() + 1));
         slab.file.write_all(bytes)?;
         slab.needs_truncate = false;
         slab.offset += address.length();
@@ -593,6 +603,50 @@ impl OwnedWriter {
                 .expect("append requires explicit release after complete write");
         }
         Ok(address)
+    }
+
+    /// Several records written as ONE `write` at the slab's end, in order, with the same no-hole
+    /// rule as [`append`](Self::append): an interrupted write is truncated back to the last fully
+    /// written offset before the next one. The caller has already decided that none of them rolls
+    /// the slab.
+    pub(super) fn append_many(
+        &mut self,
+        root: &Path,
+        records: &[(&[u8], u64, Option<u64>)],
+    ) -> Result<Vec<ElementEntry>, BlockStoreError> {
+        if self.needs_directory_sync {
+            self.sync(root)?;
+        }
+        let slab = self
+            .current
+            .as_mut()
+            .expect("owned slab allocated before append");
+        let mut addresses = Vec::with_capacity(records.len());
+        let mut joined = Vec::with_capacity(records.iter().map(|(bytes, _, _)| bytes.len()).sum());
+        let mut end = slab.offset;
+        for (bytes, block_id, object_id) in records {
+            let address = ElementEntry::try_from_parts(
+                slab.id,
+                end,
+                bytes.len() as u64,
+                Some(*block_id),
+                *object_id,
+            )?;
+            end += address.length();
+            joined.extend_from_slice(bytes);
+            addresses.push(address);
+        }
+        if slab.needs_truncate {
+            slab.file.set_len(slab.offset)?;
+        }
+        slab.dirty = true;
+        slab.needs_truncate = true;
+        #[cfg(test)]
+        OWNED_SLAB_WRITES.with(|writes| writes.set(writes.get() + 1));
+        slab.file.write_all(&joined)?;
+        slab.needs_truncate = false;
+        slab.offset = end;
+        Ok(addresses)
     }
 
     pub(super) fn sync(&mut self, root: &Path) -> Result<(), BlockStoreError> {
@@ -1072,6 +1126,75 @@ impl BlockStore {
         let mut addresses = Vec::with_capacity(records.len());
         for record in records {
             addresses.push(self.append_owned_record(shard_id, &mut writer, accounting, options, record)?);
+        }
+        if !bulk_relaxed_durability() && !block_wal_single_barrier() {
+            writer.sync(&self.read_view.root)?;
+        }
+        Ok(addresses)
+    }
+
+    /// A compaction round's blocks, each encoded exactly as
+    /// [`append_block_of_object_for_shard`](Self::append_block_of_object_for_shard) encodes one and
+    /// outside the writer lock as it does, then written under ONE writer lock as one `write` per
+    /// stretch between slab rolls instead of one `write` per block. Per record, the roll rule, the
+    /// lease publication, the accounting and the durability rule are the single path's; only the
+    /// lock and the syscalls are shared. The addresses come back in the order the records went in.
+    pub(crate) fn append_blocks_of_objects_for_shard(
+        &self,
+        shard_id: u64,
+        records: &[BlockAppendRecord<'_>],
+    ) -> Result<Vec<ElementEntry>, BlockStoreError> {
+        let mut addresses = Vec::with_capacity(records.len());
+        if records.is_empty() {
+            return Ok(addresses);
+        }
+        let (writer, options) = self.owned_writer(shard_id)?;
+        let mut encoded = Vec::with_capacity(records.len());
+        for (bytes, object_id, routing_bucket, ordinal) in records {
+            let block_id = u64::from(*ordinal);
+            let record = encode_block_record(bytes, block_id, *object_id, *routing_bucket, options)?;
+            encoded.push((record, block_id, *object_id));
+        }
+        let accounting = &writer.accounting;
+        let mut writer = self.owned_directory.lock_writer(&writer);
+        let target = effective_block_slab_target_bytes();
+        let mut start = 0;
+        while start < encoded.len() {
+            self.confirm_owned_cursor_if_pending(&mut writer)?;
+            let first = encoded[start].0.bytes.len() as u64;
+            if writer.id().is_none()
+                || (writer.offset() > OWNED_SLAB_HEADER_LEN as u64
+                    && should_roll_before_append(writer.offset(), first, target))
+            {
+                self.roll_owned_writer(shard_id, &mut writer)?;
+            }
+            // The stretch this write carries: the first record, and every following one that would
+            // not roll the slab.
+            let mut end = start + 1;
+            let mut offset = writer.offset() + first;
+            while end < encoded.len() {
+                let length = encoded[end].0.bytes.len() as u64;
+                if should_roll_before_append(offset, length, target) {
+                    break;
+                }
+                offset += length;
+                end += 1;
+            }
+            let parts: Vec<(&[u8], u64, Option<u64>)> = encoded[start..end]
+                .iter()
+                .map(|(record, block_id, object_id)| (record.bytes.as_slice(), *block_id, *object_id))
+                .collect();
+            let written = writer.append_many(&self.read_view.root, &parts)?;
+            for ((record, block_id, _), address) in encoded[start..end].iter().zip(&written) {
+                writer.current.as_ref().expect("appended owned record").lease.publish_append(
+                    address.offset() + address.length(), record.logical_len as u64, *block_id,
+                );
+                let compressed = record.compression == BlockRecordCompression::Zstd;
+                accounting.add(1, address.length(), record.logical_len as u64,
+                    u64::from(compressed), if compressed { record.logical_len.saturating_sub(record.stored_len) as u64 } else { 0 });
+            }
+            addresses.extend(written);
+            start = end;
         }
         if !bulk_relaxed_durability() && !block_wal_single_barrier() {
             writer.sync(&self.read_view.root)?;
