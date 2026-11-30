@@ -190,7 +190,7 @@ fn the_fast_reads_answer_what_the_ordinary_reads_answer() {
         CommandResponse::Bytes { value: Some(b"third".to_vec()) },
         run(&engine, Command::ControlStateSelectionQuery { key: "l".into() })
     );
-    // A LAPSED KEY is answered as a missing one, and the ordinary path drops it for good.
+    // A LAPSED KEY is answered as a missing one; the read hides it and the expirer removes it.
     for key in ["c", "d", "l", "s"] {
         run(&engine, Command::CommonExpire { key: key.into(), ttl_ms: 1 });
     }
@@ -208,7 +208,7 @@ fn the_fast_reads_answer_what_the_ordinary_reads_answer() {
 }
 
 #[test]
-fn a_lapsed_key_declines_to_the_ordinary_path_which_drops_it() {
+fn a_lapsed_key_is_hidden_by_every_read_and_left_for_the_expirer() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
     seed(&engine);
@@ -224,15 +224,26 @@ fn a_lapsed_key_declines_to_the_ordinary_path_which_drops_it() {
     run(&engine, Command::CommonExpire { key: "l".into(), ttl_ms: 1 });
     assert_eq!(deadlines(&engine), vec!["c".to_string(), "l".to_string()]);
     std::thread::sleep(Duration::from_millis(30));
-    // THE FAST PATH NEVER MUTATES, so a deadline that is gone after the read means the ordinary
-    // path answered it and dropped the key: the read declined.
+    // NO READ MUTATES: the fast path declines a lapsed key and the ordinary path hides it, so both
+    // reads answer as for a missing key and both deadlines are still held afterwards.
     assert_eq!(integer(0), run(&engine, query("c", 0, u64::MAX, "sum")));
-    assert_eq!(deadlines(&engine), vec!["l".to_string()], "the counter read left its lapsed key");
+    assert_eq!(
+        deadlines(&engine),
+        vec!["c".to_string(), "l".to_string()],
+        "the counter read removed a lapsed key"
+    );
     assert_eq!(
         CommandResponse::Bytes { value: None },
         run(&engine, Command::ControlStateSelectionQuery { key: "l".into() })
     );
-    assert!(deadlines(&engine).is_empty(), "the selection read left its lapsed key");
+    assert_eq!(
+        deadlines(&engine),
+        vec!["c".to_string(), "l".to_string()],
+        "the selection read removed a lapsed key"
+    );
+    // The expirer is what removes them.
+    assert!(engine.sweep_expired_records(1).expect("sweep").expired_records_removed > 0);
+    assert!(deadlines(&engine).is_empty(), "the expirer left a lapsed key");
     // A key that never had a deadline is not dropped by anything, and a live deadline does not make
     // the read decline for good: the unexpired keys still answer.
     run(&engine, Command::CommonExpire { key: "d".into(), ttl_ms: 3_600_000 });

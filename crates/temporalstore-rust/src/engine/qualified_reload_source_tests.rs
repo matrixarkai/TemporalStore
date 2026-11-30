@@ -168,8 +168,11 @@ fn range_reload_while_publication_is_parked_keeps_the_prepared_empty_owner_pendi
     }
     {
         let _clock = ReplayClockGuard::enter(Some(1011));
+        // A read hides the lapsed key and leaves it for the expirer.
         assert_eq!(run(&engine, Command::CommonTtl { key: key.into() }), CommandResponse::Integer { value: -2 });
     }
+    // The expirer collects the only key holding a deadline.
+    assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 1);
     let bucket = engine.routing_bucket_for_key(1, key);
     let before = pending(&engine, bucket);
     assert!(before.dirty && before.deleted && before.wal > 0 && !before.deleted_ids.is_empty());

@@ -8371,8 +8371,10 @@ fn maybe_auto_compress_context_node(
     mutated
 }
 
-fn ttl_ms(shard: &mut ShardState, key: &str) -> i64 {
-    if remove_if_expired(shard, key) {
+/// A TTL query is a read: an expired key answers -2 and stays where it is for the periodic
+/// expirer (or a write) to remove. `expired_now` is the removal's own rule, asked without removing.
+fn ttl_ms(shard: &ShardState, key: &str) -> i64 {
+    if expired_now(shard, key) {
         return -2;
     }
     if !record_exists(shard, key) {
@@ -8604,6 +8606,10 @@ where
     selected
 }
 
+/// The removal without a per-record callback. Production removes through `drop_if_expired` (a
+/// write) or the periodic expirer; a read asks `expired_now` and removes nothing. Kept for the
+/// boundary tests that drive the removal rule directly.
+#[cfg(test)]
 fn remove_if_expired(shard: &mut ShardState, key: &str) -> bool {
     remove_if_expired_with(shard, key, |_| {})
 }
@@ -8668,6 +8674,55 @@ fn remove_if_expired_with(
         }
     }
     removed
+}
+
+/// Whether `remove_if_expired_with` would remove anything for `key` right now, WITHOUT removing it.
+///
+/// A READ asks this and answers "absent" when it is true; only the periodic expirer and a write to
+/// the key remove an expired record. So a read changes nothing: it stages no outcome, writes no log
+/// record and leaves every cached block where it is.
+///
+/// THE SAME CLOCK AND THE SAME RULE as `remove_if_expired_with`, so the two can never disagree on
+/// whether a key is gone: the replay-aware `resolve_now_ms`, a deadline `<= now`, the key as given
+/// and -- unless the key is itself a control-state key -- its three control-state family keys. The
+/// removal counts a key as removed when it holds an expired deadline (the deletion clears that
+/// deadline, so it always reports a change), and this answers true on exactly that condition.
+pub(crate) fn expired_now(shard: &ShardState, key: &str) -> bool {
+    if shard.expires_at_ms().is_empty() {
+        return false;
+    }
+
+    let now = resolve_now_ms();
+    let expired = |candidate: &str| {
+        shard
+            .expires_at_ms()
+            .get(candidate)
+            .is_some_and(|expires_at| *expires_at <= now)
+    };
+
+    if expired(key) {
+        return true;
+    }
+    if key.starts_with("control_state:") {
+        return false;
+    }
+
+    let mut candidate = String::with_capacity("control_state:".len() + 4 + key.len());
+    for family in [
+        ControlStateFamily::Counter,
+        ControlStateFamily::Distinct,
+        ControlStateFamily::Selection,
+    ] {
+        candidate.clear();
+        candidate.push_str("control_state:");
+        candidate.push_str(control_state_family_name(family));
+        candidate.push(':');
+        candidate.push_str(key);
+        if expired(&candidate) {
+            return true;
+        }
+    }
+    false
 }
 
 fn delete_record(shard: &mut ShardState, key: &str) -> bool {

@@ -16168,9 +16168,12 @@ fn a_no_block_command_in_a_batch_does_not_rebuild_the_index() {
         );
     });
     crate::engine::bucket_visit_sites::reset();
+    // A WRITE collects the lapsed key: a read only hides it and changes nothing, so a read can no
+    // longer serve as the control. `PERSIST` on a lapsed key is the write that removes it through
+    // the same expiry deletion the read used to run, and plants nothing in its place.
     let control = engine.batch_execute(BatchExecuteRequest {
         shard_id: 1,
-        commands: vec![Command::CommonTtl {
+        commands: vec![Command::CommonPersist {
             key: "unrelated-00000000".to_string(),
         }],
     });

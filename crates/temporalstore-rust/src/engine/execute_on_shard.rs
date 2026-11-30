@@ -423,7 +423,11 @@ fn write_context_node(
 /// It is a PER-CALL-SITE obligation: `execute_on_shard` has one arm per command and each one
 /// has to remember. So it is spelled once here and called, and
 /// `execute_on_shard_guards_every_arm_that_can_hold_a_deadline` fails when an arm appears
-/// that cannot reach this helper and is not listed as exempt with a reason.
+/// that cannot reach this helper or `expired_now` and is not listed as exempt with a reason.
+///
+/// A READ NEVER REMOVES. A read arm asks `expired_now` and answers as for a missing key; only a
+/// write (through `drop_if_expired`) and the periodic expirer remove an expired key, so a read
+/// stages no outcome, writes no log record and retires no cached block.
 ///
 /// COST. `remove_if_expired` returns on an `is_empty` when the shard holds no deadlines at
 /// all, and otherwise examines only the key it is given plus the three control-state families
@@ -731,12 +735,12 @@ pub(super) fn execute_hash_multi_get(
     projection_plan: &container_blocks::Utf8ProjectionPlan<'_>,
     projection_scratch: &mut container_blocks::Utf8ProjectionScratch,
 ) -> ExecuteOutcome {
-    if drop_if_expired(cache, shard_id, shard, key) {
+    if expired_now(shard, key) {
         return ExecuteOutcome {
             response: CommandResponse::Values {
                 values: vec![None; fields.len()],
             },
-            mutated: true,
+            mutated: false,
         };
     }
     let routing_bucket = block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
@@ -1670,31 +1674,25 @@ pub(crate) fn execute_on_shard(
             }
         }
         Command::CommonTtl { key } => {
-            // Take the answer from the COLLECTION, the way the other thirty-six arms do, rather
-            // than from a second and narrower predicate beside it. `ttl_ms` calls
-            // `remove_if_expired`, which collects the key AND its three control-state families
-            // (`associated_record_keys`). Asking `expires_at_ms` about the bare key alone
-            // answered a narrower question than the collection actually performed, so a TTL that
-            // collected an expired `control_state:<family>:<key>` record reported no mutation:
-            // the record left memory and no WAL tombstone was ever appended for it, leaving it to
-            // come back on the next recovery after the caller had been told it was gone. An
-            // expiry deletion is a LOGGED deletion on this path as much as in the sweep.
-            //
-            // `drop_if_expired` is the one spelling the other arms use. It also drops the cached
-            // copy of the record it removes -- which the inline predicate never did, so the next
-            // read could answer from the cache of a record just collected -- and it reads the
-            // same replay-aware clock as every other deadline check, where the inline test read
-            // the live clock instead.
-            mutated |= drop_if_expired(cache, shard_id, shard, &key);
-            let value = ttl_ms(shard, &key);
+            // A TTL QUERY IS A READ: it hides an expired key and removes nothing. `expired_now`
+            // asks exactly what `remove_if_expired` would collect -- the key AND its three
+            // control-state families (`associated_record_keys`), on the same replay-aware clock --
+            // so a key any of them has lapsed answers -2, as it did when this arm collected them.
+            // Asking `expires_at_ms` about the bare key alone would answer a narrower question
+            // than every other read asks. Removing the records is the periodic expirer's job (or
+            // a write's), and that removal is the logged one.
+            let value = if expired_now(shard, &key) {
+                -2
+            } else {
+                ttl_ms(shard, &key)
+            };
             CommandResponse::Integer { value }
         }
         Command::CommonExists { key } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             CommandResponse::Integer {
@@ -1955,11 +1953,10 @@ pub(crate) fn execute_on_shard(
             }
         }
         Command::StringGet { key } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Bytes { value: None },
-                    mutated,
+                    mutated: false,
                 };
             }
             // THE PAYLOAD IS NOT CACHED A SECOND TIME UNDER THE LOGICAL KEY.
@@ -1994,11 +1991,10 @@ pub(crate) fn execute_on_shard(
             }
         }
         Command::StringLen { key } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             CommandResponse::Integer {
@@ -2008,11 +2004,10 @@ pub(crate) fn execute_on_shard(
             }
         }
         Command::StringGetRange { key, start, end } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Bytes { value: None },
-                    mutated,
+                    mutated: false,
                 };
             }
             // ONLY THE SLICE IS COPIED. The whole value used to be copied out of the cache and the
@@ -2110,11 +2105,10 @@ pub(crate) fn execute_on_shard(
             CommandResponse::Empty
         }
         Command::HashFieldExists { key, field } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             // THE FIELD MAP IS THE SOURCE `HashGet` READS A FIELD'S ADDRESS FROM, so asking it
@@ -2131,11 +2125,10 @@ pub(crate) fn execute_on_shard(
             }
         }
         Command::HashGet { key, field } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Bytes { value: None },
-                    mutated,
+                    mutated: false,
                 };
             }
             if let Some(value) = shard.bucket_index.hashes.cached_timestamp_bytes(&key, &field) {
@@ -2324,13 +2317,12 @@ pub(crate) fn execute_on_shard(
             CommandResponse::Integer { value }
         }
         Command::HashGetAll { key } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::HashEntries {
                         entries: Vec::new(),
                     },
-                    mutated,
+                    mutated: false,
                 };
             }
             // THE TWO SOURCES THAT NAME THIS OBJECT'S FIELDS, AND WHY THIS READ NOW ASKS BOTH.
@@ -2459,11 +2451,10 @@ pub(crate) fn execute_on_shard(
             CommandResponse::HashEntries { entries }
         }
         Command::HashLen { key } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             CommandResponse::Integer {
@@ -2760,11 +2751,10 @@ pub(crate) fn execute_on_shard(
             }
         }
         Command::ZSetScore { key, member } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Bytes { value: None },
-                    mutated,
+                    mutated: false,
                 };
             }
             zset_score_answer(shard, &key, &member)
@@ -2838,11 +2828,10 @@ pub(crate) fn execute_on_shard(
             }
         }
         Command::ZSetCard { key } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             zset_card_answer(shard, &key)
@@ -2853,8 +2842,13 @@ pub(crate) fn execute_on_shard(
             stop,
             rev,
         } => {
-            mutated |= drop_if_expired(cache, shard_id, shard, &key);
-            zset_range_answer(shard, &key, start, stop, rev)
+            // An expired key reads as absent -- the empty listing a missing key answers -- and
+            // stays for the periodic expirer to remove.
+            if expired_now(shard, &key) {
+                CommandResponse::Members { members: Vec::new() }
+            } else {
+                zset_range_answer(shard, &key, start, stop, rev)
+            }
         }
         Command::ZSetRangeByScore {
             key,
@@ -2864,7 +2858,12 @@ pub(crate) fn execute_on_shard(
             max_exclusive,
             rev,
         } => {
-            mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            if expired_now(shard, &key) {
+                return ExecuteOutcome {
+                    response: CommandResponse::Members { members: Vec::new() },
+                    mutated: false,
+                };
+            }
             let min_bits = zset_score_bits(min);
             let max_bits = zset_score_bits(max);
             // The score test runs before the member bytes are copied, so a narrow window copies
@@ -2887,13 +2886,12 @@ pub(crate) fn execute_on_shard(
             CommandResponse::Members { members }
         }
         Command::ZSetScan { key, after, limit } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Members {
                         members: Vec::new(),
                     },
-                    mutated,
+                    mutated: false,
                 };
             }
             zset_scan_answer(shard, &key, &after, limit)
@@ -2957,14 +2955,13 @@ pub(crate) fn execute_on_shard(
         }
         Command::SeenCard { key } => {
             // A count is a read like any other: a set whose deadline has passed counts zero,
-            // not whatever it held when the deadline arrived. The removal is a real change to
-            // the shard, so it is reported as one -- the same shape `StringGet` and
-            // `CommonExists` use.
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            // not whatever it held when the deadline arrived. The set is hidden, not removed:
+            // only the periodic expirer and a write remove an expired key, so this changes
+            // nothing -- the same shape `StringGet` and `CommonExists` use.
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             CommandResponse::Integer {
@@ -3020,14 +3017,15 @@ pub(crate) fn execute_on_shard(
             capacity,
             refill_per_sec,
         } => {
-            // A peek that drops a lapsed bucket has changed the shard, so it says so -- the
-            // answer below then describes a bucket at full capacity, which is what the caller
-            // would get from the next take.
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
-            }
+            // A peek is a read: a lapsed bucket is hidden, not removed, and the answer below then
+            // describes a bucket at full capacity, which is what the caller would get from the
+            // next take (that take, a write, is what removes the lapsed bucket).
             let now = resolve_now_ms();
-            let current = shard.buckets.get(&key[..]).copied();
+            let current = if expired_now(shard, &key) {
+                None
+            } else {
+                shard.buckets.get(&key[..]).copied()
+            };
             let (allowed, remaining, retry_after_ms, _) =
                 bucket_take(current, now, tokens, capacity, refill_per_sec);
             CommandResponse::Members {
@@ -3239,7 +3237,12 @@ pub(crate) fn execute_on_shard(
             CommandResponse::Members { members }
         }
         Command::ZSetRank { key, member, rev } => {
-            mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            if expired_now(shard, &key) {
+                return ExecuteOutcome {
+                    response: CommandResponse::Bytes { value: None },
+                    mutated: false,
+                };
+            }
             let target = shard
                 .bucket_index
                 .zsets
@@ -3634,13 +3637,12 @@ pub(crate) fn execute_on_shard(
             CommandResponse::Integer { value: removed }
         }
         Command::ListRange { key, start, stop } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Members {
                         members: Vec::new(),
                     },
-                    mutated,
+                    mutated: false,
                 };
             }
             // The length comes from the map itself -- `ListLen` below takes the same number the
@@ -3658,23 +3660,21 @@ pub(crate) fn execute_on_shard(
             CommandResponse::Members { members }
         }
         Command::ListLen { key } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             list_len_answer(shard, &key)
         }
         Command::SetMembers { key } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Members {
                         members: Vec::new(),
                     },
-                    mutated,
+                    mutated: false,
                 };
             }
             {
@@ -3786,11 +3786,10 @@ pub(crate) fn execute_on_shard(
             }
         }
         Command::SetCard { key } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             // THE LENGTH OF THE MAP THE MEMBERS LIVE IN. The listing this replaces cloned every
@@ -3825,11 +3824,10 @@ pub(crate) fn execute_on_shard(
             CommandResponse::Integer { value }
         }
         Command::SetIsMember { key, member } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             // ONE LOOKUP IN THE ORDERED MAP, keyed by member bytes.
@@ -3863,13 +3861,12 @@ pub(crate) fn execute_on_shard(
             CommandResponse::Integer { value }
         }
         Command::SetScan { key, after, limit } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Members {
                         members: Vec::new(),
                     },
-                    mutated,
+                    mutated: false,
                 };
             }
             set_scan_answer(shard, &key, &after, limit)
@@ -4264,11 +4261,10 @@ pub(crate) fn execute_on_shard(
             // Apply lazy expiry before serving, matching FeatureAggQuery/SequenceQuery and
             // every sibling read: a key past its deadline but not yet swept must read empty,
             // otherwise FeatureQuery and FeatureAggQuery disagree on the same expired key.
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::FeaturePoints { points: Vec::new() },
-                    mutated,
+                    mutated: false,
                 };
             }
             {
@@ -4323,11 +4319,10 @@ pub(crate) fn execute_on_shard(
             // Apply lazy expiry before serving, matching FeatureAggQuery/SequenceQuery and
             // every sibling read: an expired-but-unswept key must read empty so filtered and
             // aggregate reads stay consistent with each other on the same key.
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::FeaturePoints { points: Vec::new() },
-                    mutated,
+                    mutated: false,
                 };
             }
             let limit = count.unwrap_or(feature_max_size).min(feature_max_size);
@@ -4438,11 +4433,10 @@ pub(crate) fn execute_on_shard(
                 } => (key, start_ms, end_ms, aggregator, count),
                 _ => unreachable!(),
             };
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Aggregate { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             // The additive "sum" aggregate over the full window can be served in O(levels) via
@@ -4600,11 +4594,10 @@ pub(crate) fn execute_on_shard(
             scale,
             count,
         } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Aggregate { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             // The same points the name-based aggregate reads, in the same order, each parsed in
@@ -4724,11 +4717,10 @@ pub(crate) fn execute_on_shard(
             count,
             filters,
         } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::SequenceRows { rows: Vec::new() },
-                    mutated,
+                    mutated: false,
                 };
             }
             let identity = BlockIdentity::of(shard_id, "feature", &key, None);
@@ -4778,8 +4770,7 @@ pub(crate) fn execute_on_shard(
                          count,
                          filters,
                      }| {
-                        if drop_if_expired(cache, shard_id, shard, &key) {
-                            mutated = true;
+                        if expired_now(shard, &key) {
                             return (key, Vec::new());
                         }
                         let rows = sequence_rows_in_range(
@@ -4800,13 +4791,12 @@ pub(crate) fn execute_on_shard(
             CommandResponse::SequenceRowGroups { groups }
         }
         Command::WindowReduceRank { key, spec } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::WindowReduceRanking {
                         ranked: crate::types::RankedCells::default(),
                     },
-                    mutated,
+                    mutated: false,
                 };
             }
             CommandResponse::WindowReduceRanking {
@@ -4964,12 +4954,11 @@ pub(crate) fn execute_on_shard(
             }
         }
         Command::WindowReduceRankBatch { queries } => {
-            // Each read is the one-key read: an expired key is dropped and answers empty, a read
+            // Each read is the one-key read: an expired key is hidden and answers empty, a read
             // that cannot be served answers with its reason, and neither touches the others.
             let mut rankings = Vec::with_capacity(queries.len());
             for crate::types::WindowReduceRankBatchItem { key, spec } in queries {
-                if drop_if_expired(cache, shard_id, shard, &key) {
-                    mutated = true;
+                if expired_now(shard, &key) {
                     rankings.push(crate::types::RankedCells::default());
                     continue;
                 }
@@ -4988,24 +4977,27 @@ pub(crate) fn execute_on_shard(
             CommandResponse::WindowReduceRankings { rankings }
         }
         Command::WindowReduceFanInRank { keys, spec } => {
-            // An expired key is dropped exactly as a one-key read drops it, and then holds
-            // nothing: it contributes no sample and is not counted as read.
-            for key in &keys {
-                if drop_if_expired(cache, shard_id, shard, key) {
-                    mutated = true;
+            // An expired key is hidden exactly as a one-key read hides it: its snapshot is the
+            // empty one a key the shard does not hold has, so it contributes no sample and is not
+            // counted as read. It keeps its position, so a refusal still names the same key.
+            let now_ms = resolve_now_ms();
+            let mut snapshots = window_reduce_rank_read::snapshot_many(shard, &keys, &spec, now_ms);
+            for (key, snapshot) in keys.iter().zip(snapshots.iter_mut()) {
+                if expired_now(shard, key) {
+                    *snapshot = Default::default();
                 }
             }
             CommandResponse::WindowReduceRanking {
-                ranked: window_reduce_rank_read::serve_many(
+                ranked: window_reduce_rank_read::serve_many_snapshots(
                     cache,
                     block_store,
                     shard_id,
-                    shard,
                     &keys,
                     &spec,
                     start_routing_bucket,
                     end_routing_bucket,
-                    resolve_now_ms(),
+                    now_ms,
+                    snapshots,
                 ),
             }
         }
@@ -5183,11 +5175,10 @@ pub(crate) fn execute_on_shard(
             start_ms,
             end_ms,
         } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             let value = if control_rollup_enabled {
@@ -5213,11 +5204,10 @@ pub(crate) fn execute_on_shard(
             aggregator,
             precision_ms,
         } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             if is_control_state_change_aggregator(&aggregator) {
@@ -5255,11 +5245,10 @@ pub(crate) fn execute_on_shard(
             end_ms,
             count,
         } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::FeaturePoints { points: Vec::new() },
-                    mutated,
+                    mutated: false,
                 };
             }
             // BOUNDED THE WAY ITS SIBLING IS. `FeatureDetail` beside this computes
@@ -5511,11 +5500,10 @@ pub(crate) fn execute_on_shard(
             end_ms,
             aggregator,
         } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
-                    mutated,
+                    mutated: false,
                 };
             }
             let key = control_state_family_key(family, &key);
@@ -5606,11 +5594,10 @@ pub(crate) fn execute_on_shard(
             CommandResponse::Empty
         }
         Command::ControlStateSelectionQuery { key } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::Bytes { value: None },
-                    mutated,
+                    mutated: false,
                 };
             }
             CommandResponse::Bytes {
@@ -5628,13 +5615,12 @@ pub(crate) fn execute_on_shard(
             end_offset,
             is_distinct,
         } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::HashEntries {
                         entries: Vec::new(),
                     },
-                    mutated,
+                    mutated: false,
                 };
             }
             let entries = control_state_manager_entries(
@@ -5653,13 +5639,12 @@ pub(crate) fn execute_on_shard(
             start_ms,
             end_ms,
         } => {
-            if drop_if_expired(cache, shard_id, shard, &key) {
-                mutated = true;
+            if expired_now(shard, &key) {
                 return ExecuteOutcome {
                     response: CommandResponse::HashEntries {
                         entries: Vec::new(),
                     },
-                    mutated,
+                    mutated: false,
                 };
             }
             let mut entries = Vec::new();
@@ -5746,15 +5731,12 @@ pub(crate) fn execute_on_shard(
             tenant_hash,
             node_hashes,
         } => {
-            let node_hashes = dedupe_nonzero_u64_preserve_order(node_hashes);
-            for node_hash in node_hashes.iter().copied() {
-                mutated |= drop_if_expired(
-                    cache,
-                    shard_id,
-                    shard,
-                    &context_node_key(tenant_hash, node_hash),
-                );
-            }
+            // An expired node is hidden -- left out, as a node the shard does not hold is -- and
+            // stays for the periodic expirer to remove.
+            let mut node_hashes = dedupe_nonzero_u64_preserve_order(node_hashes);
+            node_hashes.retain(|node_hash| {
+                !expired_now(shard, &context_node_key(tenant_hash, *node_hash))
+            });
             // One node read per hash. Decode only the vector: this command feeds embedding
             // backfill and scoring, so allocating node text and the cached summary vector would
             // create short-lived work proportional to the batch without changing the response.
@@ -5786,15 +5768,12 @@ pub(crate) fn execute_on_shard(
             tenant_hash,
             node_hashes,
         } => {
-            let node_hashes = dedupe_nonzero_u64_preserve_order(node_hashes);
-            for node_hash in node_hashes.iter().copied() {
-                mutated |= drop_if_expired(
-                    cache,
-                    shard_id,
-                    shard,
-                    &context_node_key(tenant_hash, node_hash),
-                );
-            }
+            // An expired node is hidden: the loader skips a node it cannot find, so leaving it out
+            // answers exactly what a removed node answered.
+            let mut node_hashes = dedupe_nonzero_u64_preserve_order(node_hashes);
+            node_hashes.retain(|node_hash| {
+                !expired_now(shard, &context_node_key(tenant_hash, *node_hash))
+            });
             let projections = load_context_node_vector_projections(
                 cache,
                 block_store,
@@ -5869,7 +5848,9 @@ pub(crate) fn execute_on_shard(
             node_hash,
         } => {
             let object_key = context_node_key(tenant_hash, node_hash);
-            mutated |= drop_if_expired(cache, shard_id, shard, &object_key);
+            // An expired node is hidden (`None`, as a missing node reads) and stays for the
+            // periodic expirer to remove.
+            let hidden = expired_now(shard, &object_key);
             let node = shard
                 .bucket_index
                 .hashes
@@ -5896,6 +5877,7 @@ pub(crate) fn execute_on_shard(
                             )
                         })
                 })
+                .filter(|_| !hidden)
                 .and_then(|(address, identity)| {
                     read_block_shared(
                         cache,
@@ -5917,18 +5899,13 @@ pub(crate) fn execute_on_shard(
             tenant_hash,
             node_hashes,
         } => {
-            // The guard runs over the same hashes the read below uses, in a pass of its own:
-            // the read borrows the shard for the whole closure, so the check cannot run
-            // inside it.
-            let node_hashes = dedupe_nonzero_u64_preserve_order(node_hashes);
-            for node_hash in node_hashes.iter().copied() {
-                mutated |= drop_if_expired(
-                    cache,
-                    shard_id,
-                    shard,
-                    &context_node_key(tenant_hash, node_hash),
-                );
-            }
+            // The guard runs over the same hashes the read below uses, in a pass of its own. An
+            // expired node is hidden -- left out, as a node the shard does not hold is -- and
+            // stays for the periodic expirer to remove.
+            let mut node_hashes = dedupe_nonzero_u64_preserve_order(node_hashes);
+            node_hashes.retain(|node_hash| {
+                !expired_now(shard, &context_node_key(tenant_hash, *node_hash))
+            });
             let nodes = node_hashes
                 .into_iter()
                 .filter_map(|node_hash| {
@@ -6279,11 +6256,13 @@ pub(crate) fn execute_on_shard(
             min_importance,
         } => {
             let object_key = context_event_key(tenant_hash, node_hash);
-            mutated |= drop_if_expired(cache, shard_id, shard, &object_key);
+            // An expired key is hidden (no events, as a missing key answers), not removed.
+            let hidden = expired_now(shard, &object_key);
             let scan_limit = context_limit(max_scan);
             let events = shard
                 .context_events()
                 .get(&*object_key)
+                .filter(|_| !hidden)
                 .map(|_series| {
                     let mut block_cache = HashMap::new();
                     // Range the TIME INDEX, not the primary map: the primary is keyed by event
@@ -6336,7 +6315,8 @@ pub(crate) fn execute_on_shard(
             limit,
         } => {
             let object_key = context_event_key(tenant_hash, node_hash);
-            mutated |= drop_if_expired(cache, shard_id, shard, &object_key);
+            // An expired key is hidden (no events, as a missing key answers), not removed.
+            let hidden = expired_now(shard, &object_key);
             let requested = dedupe_nonzero_u64_preserve_order(event_id_hashes)
                 .into_iter()
                 .take(context_limit(limit))
@@ -6357,6 +6337,7 @@ pub(crate) fn execute_on_shard(
             let events = shard
                 .context_events()
                 .get(&*object_key)
+                .filter(|_| !hidden)
                 .map(|series| {
                     requested
                         .into_iter()
@@ -6440,10 +6421,12 @@ pub(crate) fn execute_on_shard(
         } => {
             let object_key =
                 context_index_key(tenant_hash, &index_name, index_value_hash, scope_hash);
-            mutated |= drop_if_expired(cache, shard_id, shard, &object_key);
+            // An expired key is hidden (no refs, as a missing key answers), not removed.
+            let hidden = expired_now(shard, &object_key);
             let refs = shard
                 .context_indexes()
                 .get(&object_key[..])
+                .filter(|_| !hidden)
                 .map(|series| {
                     series
                         .range(
@@ -6476,19 +6459,6 @@ pub(crate) fn execute_on_shard(
             predicates,
             limit,
         } => {
-            for predicate in &predicates {
-                mutated |= drop_if_expired(
-                    cache,
-                    shard_id,
-                    shard,
-                    &context_index_key(
-                        tenant_hash,
-                        &predicate.index_name,
-                        predicate.index_value_hash,
-                        predicate.scope_hash,
-                    ),
-                );
-            }
             let mut scanned_ref_count = 0usize;
             let mut deduped_ref_count = 0usize;
             let mut candidate_refs: Option<HashMap<(u64, u64, u64), ContextIndexRef>> = None;
@@ -6501,7 +6471,14 @@ pub(crate) fn execute_on_shard(
                     predicate.scope_hash,
                 );
                 let mut seen_for_predicate = HashMap::new();
-                if let Some(series) = shard.context_indexes().get(&object_key[..]) {
+                // An expired index key is hidden -- it holds nothing, as a missing key does --
+                // and stays for the periodic expirer to remove.
+                let hidden = expired_now(shard, &object_key);
+                if let Some(series) = shard
+                    .context_indexes()
+                    .get(&object_key[..])
+                    .filter(|_| !hidden)
+                {
                     let mut block_cache = HashMap::new();
                     for (timeline_key, address) in series.range(
                         context_timeline_start(predicate.start_time_ms)
@@ -6605,10 +6582,12 @@ pub(crate) fn execute_on_shard(
             limit,
         } => {
             let object_key = context_audit_key(tenant_hash, session_hash);
-            mutated |= drop_if_expired(cache, shard_id, shard, &object_key);
+            // An expired key is hidden (no audits, as a missing key answers), not removed.
+            let hidden = expired_now(shard, &object_key);
             let audits = shard
                 .context_audits()
                 .get(&object_key[..])
+                .filter(|_| !hidden)
                 .map(|series| {
                     series
                         .range(
@@ -6889,7 +6868,8 @@ pub(crate) fn execute_on_shard(
         } => {
             let collection_key = context_entity_collection_key(tenant_hash, node_hash);
             let object_key = collection_key.clone();
-            mutated |= drop_if_expired(cache, shard_id, shard, &collection_key);
+            // An expired collection is hidden (`None`, as a missing one reads), not removed.
+            let hidden = expired_now(shard, &collection_key);
             // THE BLOCK'S OWN KEY IS THE PER-ENTITY KEY, not the collection key this map is keyed
             // by: `ContextUpsertEntity` files the block under `context_entity_key(..)` and derives
             // its routing bucket from that, so a read has to name the same string or it looks in
@@ -6898,6 +6878,7 @@ pub(crate) fn execute_on_shard(
             let entity = shard
                 .context_entities()
                 .get(&collection_key[..])
+                .filter(|_| !hidden)
                 .and_then(|series| series.get(entity_hash))
                 .and_then(|address| {
                     read_block_bytes(
@@ -6931,8 +6912,13 @@ pub(crate) fn execute_on_shard(
             limit,
         } => {
             let object_key = context_entity_collection_key(tenant_hash, node_hash);
-            mutated |= drop_if_expired(cache, shard_id, shard, &object_key);
-            let series = shard.context_entities().get(&object_key[..]);
+            // An expired collection is hidden (no entities, as a missing one answers), not
+            // removed.
+            let hidden = expired_now(shard, &object_key);
+            let series = shard
+                .context_entities()
+                .get(&object_key[..])
+                .filter(|_| !hidden);
             // TAKES THE ENTITY HASH, because the block's routing bucket comes from the per-entity
             // key and this map is keyed by the node's collection key. The "every entity" arm below
             // therefore iterates `iter()` rather than `values()`: the hash it was discarding is
@@ -7042,8 +7028,12 @@ pub(crate) fn execute_on_shard(
             limit,
         } => {
             let object_key = context_child_key(tenant_hash, parent_hash);
-            mutated |= drop_if_expired(cache, shard_id, shard, &object_key);
-            let mut refs = load_context_children(cache, block_store, shard_id, shard, &object_key);
+            // An expired key is hidden (no children, as a missing key answers), not removed.
+            let mut refs = if expired_now(shard, &object_key) {
+                Vec::new()
+            } else {
+                load_context_children(cache, block_store, shard_id, shard, &object_key)
+            };
             refs.sort_by_key(|child_ref| (child_ref.updated_at_ms, child_ref.child_hash));
             // Keep the NEWEST `limit`, not the oldest. Sorting ascending and truncating handed back
             // a parent's first children and hid everything recently added -- five children with
@@ -7197,16 +7187,20 @@ pub(crate) fn execute_on_shard(
             limit,
         } => {
             let object_key = context_summary_key(tenant_hash, node_hash, level);
-            mutated |= drop_if_expired(cache, shard_id, shard, &object_key);
-            let mut summaries = load_context_summaries(
-                cache,
-                block_store,
-                shard_id,
-                shard,
-                &object_key,
-                as_of_ms,
-                limit,
-            );
+            // An expired key is hidden (no summaries, as a missing key answers), not removed.
+            let mut summaries = if expired_now(shard, &object_key) {
+                Vec::new()
+            } else {
+                load_context_summaries(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &object_key,
+                    as_of_ms,
+                    limit,
+                )
+            };
             summaries.sort_by_key(|summary| summary.valid_from_ms);
             CommandResponse::ContextSummaries {
                 object_key,
@@ -7219,15 +7213,12 @@ pub(crate) fn execute_on_shard(
             level,
             as_of_ms,
         } => {
-            let node_hashes = dedupe_nonzero_u64_preserve_order(node_hashes);
-            for node_hash in node_hashes.iter().copied() {
-                mutated |= drop_if_expired(
-                    cache,
-                    shard_id,
-                    shard,
-                    &context_summary_key(tenant_hash, node_hash, level),
-                );
-            }
+            // An expired summary key is hidden -- left out, as a node with no summary is -- and
+            // stays for the periodic expirer to remove.
+            let mut node_hashes = dedupe_nonzero_u64_preserve_order(node_hashes);
+            node_hashes.retain(|node_hash| {
+                !expired_now(shard, &context_summary_key(tenant_hash, *node_hash, level))
+            });
             // One summary read per node -- the same per-node cost the separate embedding rows
             // had, minus the second keyspace. Only the newest summary at or before `as_of_ms`
             // is consulted; a summary carrying no vector contributes nothing, so the caller can
@@ -7303,25 +7294,24 @@ pub(crate) fn execute_on_shard(
             end_time_ms,
             limit,
         } => {
-            for node_hash in node_hashes
+            // An expired compression key is hidden -- left out of what is loaded, as a key the
+            // shard does not hold is -- and stays for the periodic expirer to remove. The answer's
+            // `object_key` below still names the first requested node, as it always did.
+            let live_node_hashes: Vec<u64> = node_hashes
                 .iter()
                 .copied()
-                .filter(|node_hash| *node_hash != 0)
-            {
-                mutated |= drop_if_expired(
-                    cache,
-                    shard_id,
-                    shard,
-                    &context_compression_key(tenant_hash, node_hash),
-                );
-            }
+                .filter(|node_hash| {
+                    *node_hash == 0
+                        || !expired_now(shard, &context_compression_key(tenant_hash, *node_hash))
+                })
+                .collect();
             let mut events = load_context_compression_events(
                 cache,
                 block_store,
                 shard_id,
                 shard,
                 tenant_hash,
-                &node_hashes,
+                &live_node_hashes,
                 start_time_ms,
                 end_time_ms,
                 limit,
@@ -7446,7 +7436,9 @@ pub(crate) fn execute_on_shard(
             compression_limit,
         } => {
             let node_key = context_node_key(tenant_hash, node_hash);
-            mutated |= drop_if_expired(cache, shard_id, shard, &node_key);
+            // An expired node is hidden (`None`, as a missing node reads), not removed. Only the
+            // node key was ever examined here; the summary and compression keys are read as is.
+            let hidden = expired_now(shard, &node_key);
             let node = shard
                 .bucket_index
                 .hashes
@@ -7470,6 +7462,7 @@ pub(crate) fn execute_on_shard(
                         )
                     })
                 })
+                .filter(|_| !hidden)
                 .and_then(|(address, identity)| {
                     read_block_shared(
                         cache,

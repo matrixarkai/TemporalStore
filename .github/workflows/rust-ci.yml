@@ -2265,7 +2265,7 @@ jobs:
               engine::block_in_wal::physical::registration_summary_tests::summaries_combine_domains_and_follow_replacement_retirement_and_clear \
               engine::block_in_wal::physical::registration_summary_tests::summary_queries_complete_while_both_locator_registries_are_locked \
               engine::storage_lifecycle_methods::planning_order_tests::claim_ranks_match_manifest_augmented_summaries \
-              engine::tests::expiry_command_boundaries::a_ttl_that_collects_an_expired_key_maintains_the_block_index \
+              engine::tests::expiry_command_boundaries::a_ttl_hides_an_expired_key_and_the_collecting_round_maintains_the_block_index \
               engine::tests::part2::a_capped_dump_still_reclaims \
               engine::tests::reclaim_dump::a_container_tombstone_retains_its_wal_record_after_restart \
               engine::storage_lifecycle_methods::lifecycle_report_work_tests::execution_plan_uses_dirty_metadata_without_block_summaries \
@@ -4105,7 +4105,7 @@ jobs:
             engine::tests::a_restating_write_names_one_bucket_not_the_shard::a_bucket_projection_names_what_the_whole_shard_inversion_names \
             engine::tests::a_model_read_takes_the_shared_lock::each_model_read_answers_while_the_shared_lock_is_held \
             engine::tests::a_model_read_takes_the_shared_lock::the_fast_reads_answer_what_the_ordinary_reads_answer \
-            engine::tests::a_model_read_takes_the_shared_lock::a_lapsed_key_declines_to_the_ordinary_path_which_drops_it \
+            engine::tests::a_model_read_takes_the_shared_lock::a_lapsed_key_is_hidden_by_every_read_and_left_for_the_expirer \
             engine::tests::a_model_read_takes_the_shared_lock::a_read_that_fetches_no_blocks_pins_nothing \
             engine::tests::a_string_length_and_range_do_not_copy_the_value::length_and_range_answer_what_the_whole_read_answers \
             engine::tests::a_string_length_and_range_do_not_copy_the_value::a_lapsed_string_has_no_length_and_no_range \
@@ -4430,7 +4430,7 @@ jobs:
           export CARGO_TERM_COLOR=never
           passed_tests=0
           for t in \
-            engine::tests::expiry_command_boundaries::a_ttl_that_collects_an_expired_key_maintains_the_block_index \
+            engine::tests::expiry_command_boundaries::a_ttl_hides_an_expired_key_and_the_collecting_round_maintains_the_block_index \
             engine::tests::part2::a_capped_dump_still_reclaims \
             engine::tests::reclaim_dump::a_container_tombstone_retains_its_wal_record_after_restart \
             engine::tests::reclaim_dump::a_durable_manifest_reopens_clean_without_losing_models_deletions_or_ttl \

@@ -2624,13 +2624,14 @@ fn a_with_options_deadline_survives_recovery() {
 /// state no block backs: the seen-set and the token bucket.
 ///
 /// WHAT IS BEING DEFENDED. A deadline is honoured in two places and both have to agree: the
-/// background sweep, which collects the key eventually, and LAZY EXPIRY on the command path
-/// (`remove_if_expired`), which makes the key read as gone the instant its deadline passes.
+/// background sweep, which collects the key eventually, and the check on the command path
+/// (`expired_now` on a read, which hides the key; `drop_if_expired` on a write, which removes
+/// it), which makes the key read as gone the instant its deadline passes.
 /// Without the second, a key stays visible -- and answers with real data -- for the whole
 /// interval between its deadline and whichever sweep round happens to collect it. Collection
 /// being late is a cost question; serving a value whose deadline has passed is a correctness one.
 ///
-/// Every other kind's read arms already call `remove_if_expired`. Four did not: `SeenCheck`,
+/// Every other kind's arms already checked the deadline. Four did not: `SeenCheck`,
 /// `SeenCard`, `BucketTake` and `BucketPeek`. Both kinds are reachable by `EXPIRE` -- they are in
 /// `record_exists_exact`, so the deadline is accepted -- and both are removed by `delete_record`,
 /// so the sweep does collect them. Only their own reads disagreed.
@@ -3541,9 +3542,9 @@ fn every_clock_read_on_the_serving_read_path_is_replay_aware() {
         fast_path.lines().count(),
     );
     assert!(
-        ttl.contains("remove_if_expired"),
+        ttl.contains("expired_now"),
         "VACUITY: the extracted `ttl_ms` body ({} lines) does not contain its \
-         `remove_if_expired` call, so the extraction is reading the wrong span.",
+         `expired_now` call, so the extraction is reading the wrong span.",
         ttl.lines().count(),
     );
 
@@ -3574,7 +3575,7 @@ fn every_clock_read_on_the_serving_read_path_is_replay_aware() {
         ttl_live.len(),
         0,
         "HALF TWO: {} of {} clock reads in `ttl_ms` bypass the replay-aware clock:\n{}\n\n\
-         `ttl_ms` already COLLECTS through `remove_if_expired`, which resolves against the \
+         `ttl_ms` already HIDES through `expired_now`, which resolves against the \
          replay clock; the remaining-time arithmetic beside it must ask the same clock, or the \
          two disagree about the same deadline in the same call.",
         ttl_live.len(),

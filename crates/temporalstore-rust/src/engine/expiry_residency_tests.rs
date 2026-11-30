@@ -340,6 +340,112 @@ fn an_expire_rounds_deletions_become_durable_with_no_later_write() {
     );
 }
 
+/// A READ OF AN EXPIRED KEY ANSWERS ABSENT AND CHANGES NOTHING; THE EXPIRER REMOVES IT.
+///
+/// The read hides the key: the answer is the one a missing key gets, the record and its deadline
+/// stay in the shard, no log record is written, no cached block is retired, and the read reports
+/// no mutation. Only the periodic expirer (or a write to the key) removes it, and one round does.
+#[test]
+fn a_read_hides_an_expired_key_and_the_expirer_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        64 * 1024, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "hidden".into(), value: b"v".to_vec() },
+    }).status.ok);
+    // A deadline already in the past, written straight into the shard so no command sees it first.
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.expect("shard 1 is loaded");
+        let past = crate::engine::resolve_now_ms().saturating_sub(60_000);
+        crate::engine::set_expiry(shard, "hidden".to_string(), past);
+    });
+    let held = |engine: &TemporalEngine| {
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("shard 1 is loaded");
+            (shard.strings().contains_key("hidden"), shard.expires_at_ms().contains_key("hidden"))
+        })
+    };
+    assert_eq!(held(&engine), (true, true), "DENOMINATOR: the record and its deadline are held");
+
+    let wal = engine.write_ahead_log_store();
+    let before = wal.cached_last_sequence(1);
+    let invalidations = engine.cache().stats().invalidations;
+
+    // ---- THE READ, AT THE EXECUTOR: absent, and no mutation reported ----------------------
+    let outcome = engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.expect("shard 1 is loaded");
+        let (start, end) = shard.routing_range();
+        execute_on_shard(
+            &engine.cache.for_shard(1),
+            &engine.block_store,
+            0,
+            false,
+            false,
+            false,
+            0,
+            false,
+            false,
+            false,
+            1,
+            start,
+            end,
+            shard,
+            Command::StringGet { key: "hidden".into() },
+        )
+    });
+    assert_eq!(outcome.response, CommandResponse::Bytes { value: None });
+    assert!(!outcome.mutated, "a read of an expired key reported a mutation");
+
+    // ---- THE READS, THROUGH THE ENGINE: the absent answers, and still nothing written -------
+    let get = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet { key: "hidden".into() },
+    });
+    assert!(get.status.ok, "{:?}", get.status);
+    assert_eq!(get.response, CommandResponse::Bytes { value: None });
+    let exists = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::CommonExists { key: "hidden".into() },
+    });
+    assert_eq!(exists.response, CommandResponse::Integer { value: 0 });
+    let ttl = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::CommonTtl { key: "hidden".into() },
+    });
+    assert_eq!(ttl.response, CommandResponse::Integer { value: -2 });
+
+    assert_eq!(
+        held(&engine),
+        (true, true),
+        "a read removed the expired key; only the expirer and a write may remove it"
+    );
+    assert_eq!(
+        wal.cached_last_sequence(1),
+        before,
+        "a read of an expired key wrote a log record"
+    );
+    assert_eq!(
+        engine.cache().stats().invalidations,
+        invalidations,
+        "a read of an expired key retired cached blocks"
+    );
+
+    // ---- ONE PERIODIC ROUND REMOVES IT ----------------------------------------------------
+    let report = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        shard_id: 1, max_hot_buckets_per_round: 100, max_cold_buckets_per_round: 0,
+        load_cold_buckets: false,
+    }).unwrap();
+    assert_eq!(report.expired_records_removed, 1, "the round did not remove the key: {report:?}");
+    assert_eq!(held(&engine), (false, false), "the round left the record or its deadline");
+    assert!(
+        wal.cached_last_sequence(1) > before,
+        "the round's removal wrote no log record"
+    );
+}
+
 /// Keys of the form `{prefix}-{n}` that route into `bucket`, `count` of them.
 fn keys_in_bucket(engine: &TemporalEngine, prefix: &str, bucket: u32, count: usize) -> Vec<String> {
     (0..)
