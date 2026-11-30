@@ -223,6 +223,7 @@ pub(crate) mod key_state_wire;
 mod block_in_wal;
 pub(crate) use block_in_wal::clear_store_registrations;
 mod checkpoint_publication;
+mod undumped_counters;
 mod retention_registry;
 pub use retention_registry::ReplayReaderLease;
 #[cfg(test)]
