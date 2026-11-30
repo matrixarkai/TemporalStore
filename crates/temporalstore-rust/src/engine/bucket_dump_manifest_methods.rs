@@ -85,6 +85,8 @@ thread_local! {
     static BEFORE_DUMP_CHECKPOINT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static FAIL_EMPTY_OWNER_AFTER_METADATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The plant for the dumped-frontier tests: the dump completes but records no frontier.
+    pub(super) static SKIP_DUMPED_FRONTIER_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Fault seam: stop `apply_bucket_dump_manifest_prune_with_retention_refs` dead between its two
@@ -731,20 +733,20 @@ impl TemporalEngine {
                 if let Some(hook) = hook { hook(); }
             });
             // Through the shard lock's writer, so the gauges publish the buckets this clears.
-            let retired_owners = self.shards.with_handle_state_mut(&owner, |state| {
-                let Some(shard) = state else { return Vec::new(); };
+            let (retired_owners, recorded_frontier) = self.shards.with_handle_state_mut(&owner, |state| {
+                let Some(shard) = state else { return (Vec::new(), None); };
                 if !publication.is_completed_for_captured_owner() {
-                    return Vec::new();
+                    return (Vec::new(), None);
                 }
                 // The exported bulk image can trail the owner's current pending work.
                 // Its generation match cannot authorize clearing work outside that image.
                 let bulk_tail = if bulk_capture {
-                    let Some(anchor) = image_wal_anchor else { return Vec::new(); };
+                    let Some(anchor) = image_wal_anchor else { return (Vec::new(), None); };
                     if shard.checkpoint_wal_sequence() != Some(anchor) {
-                        return Vec::new();
+                        return (Vec::new(), None);
                     }
                     let tail = self.wal_store.stats_without_rescan(shard_id).last_sequence;
-                    if tail != anchor { return Vec::new(); }
+                    if tail != anchor { return (Vec::new(), None); }
                     Some(tail)
                 } else { None };
                 let retired = empty_owners.retire_matching(shard);
@@ -757,9 +759,26 @@ impl TemporalEngine {
                 {
                     shard.mark_items_dumped();
                 }
-                retired
+                // The frontier the clear above just recorded: the ONE computation, handed out so
+                // it can be made durable after this hold is released.
+                (retired, shard.dumped_log_frontier)
             });
             drop(retired_owners);
+            // THE DUMPED LOG ID, MADE DURABLE: one meta record in the shard's index log, appended
+            // after the dump's blocks and manifest are durable and outside the shard's write hold.
+            // A frontier the claims could not answer is not recorded; the last one recorded stays,
+            // and it is below every record a bucket still dirty now has written.
+            if let Some(frontier) = recorded_frontier {
+                #[cfg(test)]
+                if SKIP_DUMPED_FRONTIER_RECORD.with(std::cell::Cell::get) {
+                    return Ok(manifest);
+                }
+                self.index_log_store
+                    .set_dumped_wal_sequence(shard_id, frontier.wal_sequence, frontier.index_log_sequence)
+                    .map_err(|err| Status::error("slot_dump_failed", format!(
+                        "dumped frontier could not be recorded in the index log: {err}"
+                    )))?;
+            }
         }
         Ok(manifest)
     }

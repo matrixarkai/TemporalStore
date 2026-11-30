@@ -2522,13 +2522,16 @@ impl TemporalEngine {
     /// manifest that matches the bucket's CURRENT generation -- written after the bucket's first undumped
     /// write, so its sequence is at least that write's claim -- or, with none matching, `claim - 1`.
     /// Taking `claim - 1` for every dirty bucket is therefore the same floor or a lower one, which keeps
-    /// more of the log, never less. Clean buckets contribute nothing in either plan.
+    /// more of the log, never less. Clean buckets contribute nothing in either plan. The one place this
+    /// plan answers where the whole plan refuses is a bucket with an unknown claim, bounded below by the
+    /// recorded dumped frontier; see the comment at that branch for why every record it owes is above it.
     ///
     /// A CLAIM OF 0 IS UNKNOWN, NEVER "NOTHING TO RETAIN". A bucket replayed after a restart carries a
     /// WAL claim and no index claim, a write that appended nothing (bulk ingest, a disabled log) stamps
     /// none, and a bucket dirtied only through batch outcomes may have none. Any such bucket -- or a WAL
-    /// claim of 1 or less, which `periodic_wal_reclaim_is_pinned` also reads as unknown -- sends the round
-    /// to the whole plan, which knows how to block on it.
+    /// claim of 1 or less, which `periodic_wal_reclaim_is_pinned` reads as unknown -- is bounded by
+    /// the dumped frontier recorded in the index log, and with none recorded sends the round to the
+    /// whole plan, which knows how to block on it.
     ///
     /// The claims are set only while 0, right after the append that dirties the bucket and under the
     /// same shard write hold, and are zeroed only by a successful dump clear or a fresh load from an
@@ -2564,12 +2567,27 @@ impl TemporalEngine {
         }
         let mut durable_wal_frontier = u64::MAX;
         let mut durable_index_log_frontier = u64::MAX;
+        let mut unknown_claims = false;
         for &(wal_claim, index_log_claim) in claims.values() {
             if wal_claim <= 1 || index_log_claim == 0 {
-                return None;
+                unknown_claims = true;
+                continue;
             }
             durable_wal_frontier = durable_wal_frontier.min(wal_claim - 1);
             durable_index_log_frontier = durable_index_log_frontier.min(index_log_claim - 1);
+        }
+        // A BUCKET THAT CANNOT NAME ITS CLAIM IS BOUNDED BY THE DUMPED FRONTIER THE INDEX LOG HOLDS.
+        //
+        // A dump records a frontier only when every bucket still dirty can name both claims, and a
+        // claim, once named, stays named until a dump clears it. So a bucket that cannot name one
+        // now first wrote after the last dump that recorded a frontier, which puts every record it
+        // owes above that frontier, in both logs. The same holds across a restart: the recorded
+        // frontier is at or below the anchor of the dump it followed, and the load replays from at
+        // least that anchor. With no frontier recorded the claims cannot answer, as before.
+        if unknown_claims {
+            let (wal, index_log) = self.index_log_store.dumped_wal_sequence(shard_id).ok().flatten()?;
+            durable_wal_frontier = durable_wal_frontier.min(wal);
+            durable_index_log_frontier = durable_index_log_frontier.min(index_log);
         }
         let manifests =
             list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).unwrap_or_default();
