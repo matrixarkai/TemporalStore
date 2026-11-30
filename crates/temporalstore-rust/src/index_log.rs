@@ -3213,6 +3213,54 @@ impl LocalIndexLogStore {
     pub fn log_len_bytes(&self, shard_id: ShardId) -> u64 {
         let stream = self.stream(shard_id);
         let mut inner = lock_stream_flushed(&stream);
+        log_len_bytes_locked(&mut inner, shard_id)
+    }
+
+    /// [`Self::log_len_bytes`] WITHOUT finishing the queue first: the bytes already written, not
+    /// counting records still queued. For pressure gauges and metrics, which only need to know how
+    /// long the log is roughly, and which must not do the writers' batch I/O under the stream lock
+    /// to find out (`log_len_bytes` encodes and writes every queued record before it answers).
+    /// Callers that act on the log -- a dump, a collection, a truncation -- keep the flushed read.
+    ///
+    /// THE BYTES EXCLUDE THE QUEUE, while [`Self::last_sequence_unflushed`] INCLUDES it (a queued
+    /// record is numbered at enqueue), so `last_sequence - dumped` counts records accepted but not
+    /// yet written. The pair disagreeing is deliberate. With `failed_append` set this returns 0,
+    /// exactly as the flushed read does.
+    pub fn log_len_bytes_unflushed(&self, shard_id: ShardId) -> u64 {
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        log_len_bytes_locked(&mut inner, shard_id)
+    }
+
+    /// The last sequence numbered for a shard WITHOUT finishing the queue first. A queued record
+    /// is numbered when it is appended, so this includes records not yet written. For gauges.
+    /// With `failed_append` set this returns 0; it never encodes, writes or clears the queue.
+    pub fn last_sequence_unflushed(&self, shard_id: ShardId) -> u64 {
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        if inner.failed_append.is_some() {
+            return 0;
+        }
+        match inner.last_sequence_by_shard.get(&shard_id).copied() {
+            Some(sequence) => sequence,
+            None => {
+                TAIL_SCANS.with(|cell| cell.set(cell.get().saturating_add(1)));
+                let sequence = last_sequence_at(&inner.root, shard_id).unwrap_or(0);
+                inner.last_sequence_by_shard.insert(shard_id, sequence);
+                sequence
+            }
+        }
+    }
+
+    /// Records numbered and queued for a shard but not yet written. Test only.
+    #[cfg(test)]
+    pub(crate) fn queued_records_for_test(&self, shard_id: ShardId) -> usize {
+        self.stream(shard_id).lock().expect("index log lock poisoned").queued.len()
+    }
+}
+
+fn log_len_bytes_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> u64 {
+    {
         if inner.failed_append.is_some() {
             return 0;
         }
@@ -3236,7 +3284,9 @@ impl LocalIndexLogStore {
             .unwrap_or(0);
         sealed.saturating_add(active)
     }
+}
 
+impl LocalIndexLogStore {
     /// Undumped index-log length for a shard: the on-disk byte growth since the last catalog
     /// dump (`mark_catalog_dumped`). This is the native analog of this design
     /// the undumped WAL length, and is the signal compared against `index_dump_wal_gap_bytes`

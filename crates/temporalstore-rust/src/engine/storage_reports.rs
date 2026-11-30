@@ -473,17 +473,21 @@ impl TemporalEngine {
         // Not `stats`: that reads the active piece of each log back, record by record, to learn a
         // sequence the appenders already keep. This report is taken at the top of every round.
         let wal_stats = self.wal_store.stats_without_rescan(shard_id);
-        let index_log_stats = self.index_log_store.stats_without_rescan(shard_id);
+        // THE INDEX LOG IS READ WITHOUT FINISHING ITS QUEUE. Its flushed reads encode and write
+        // every queued record under the stream lock before answering, so this gauge did the
+        // writers' batch I/O, twice per call, and appenders waited behind it: 27 ms a call on
+        // average over a long 100k-key run, 2.7 s at worst. A gauge needs the length the log
+        // has, not the length it will have once the queue is written.
         StorageLogPressureReport {
             shard_id,
             wal_last_sequence: wal_stats.last_sequence,
-            index_log_last_sequence: index_log_stats.last_sequence,
+            index_log_last_sequence: self.index_log_store.last_sequence_unflushed(shard_id),
             // What each log holds NOW, not what it has ever been handed. `bytes_written` is a
             // lifetime counter that no reclaim lowers, so reading it here made both figures --
             // and the pressure score they feed -- rise for ever on a shard whose logs are
             // truncated every round.
             wal_bytes: wal_stats.persistent_bytes,
-            index_log_bytes: self.index_log_store.log_len_bytes(shard_id),
+            index_log_bytes: self.index_log_store.log_len_bytes_unflushed(shard_id),
         }
     }
 
