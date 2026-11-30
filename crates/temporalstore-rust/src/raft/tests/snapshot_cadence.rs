@@ -756,12 +756,26 @@ fn a_receiving_peer_cannot_apply_an_increment() {
     );
     let partial_peer = crate::raft::rebuild_snapshot_engine(&partial).unwrap();
     let mut served_by_partial = 0usize;
+    let mut unreadable = 0usize;
     for index in 0..records {
-        if read_back(&partial_peer, &format!("key-{index:08}")).is_some() {
-            served_by_partial += 1;
+        // A record whose block was in the dropped slab is still NAMED by the index, so its read
+        // answers `block_read_failed`, not "not found": the loss is reported, not silent.
+        let response = partial_peer.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: format!("key-{index:08}") },
+        });
+        match (response.status.ok, response.response) {
+            (true, CommandResponse::Bytes { value: Some(_) }) => served_by_partial += 1,
+            (false, _) if response.status.code == "block_read_failed" => unreadable += 1,
+            (ok, other) => panic!("key-{index:08}: ok={ok} {:?} {other:?}", response.status),
         }
     }
-    println!("  partial image: {served_by_partial} of {records} records served");
+    println!("  partial image: {served_by_partial} of {records} records served, {unreadable} unreadable");
+    assert_eq!(
+        served_by_partial + unreadable,
+        records,
+        "every record of the partial peer is either served or reported unreadable"
+    );
     assert!(
         served_by_partial < served_by_whole,
         "a peer rebuilt from an image missing one slab served the same {served_by_partial} \

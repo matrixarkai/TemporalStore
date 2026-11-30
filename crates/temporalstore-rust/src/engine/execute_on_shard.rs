@@ -3769,20 +3769,25 @@ pub(crate) fn execute_on_shard(
                     super::bucket_store::bucket_index_all_block_addresses_with_tombstones(
                         shard, "set", &key,
                     );
-                let derived = crate::engine::container_membership::derive_membership(
-                    "set",
-                    addresses,
-                    |address| {
-                        read_block_bytes(
-                            cache,
-                            block_store,
-                            shard_id,
-                            address,
-                            BlockIdentity::of(shard_id, "set", &key, None),
-                            Some(routing_bucket),
-                        )
-                    },
-                );
+                // AN UNREADABLE BLOCK HERE IS ANSWERED BELOW, not passed on: the fold is declined
+                // and counted, and the durable member map answers. So its read failures are the
+                // caller's to handle, not the command's error.
+                let derived = super::block_read_failure::handled_by_caller(|| {
+                    crate::engine::container_membership::derive_membership(
+                        "set",
+                        addresses,
+                        |address| {
+                            read_block_bytes(
+                                cache,
+                                block_store,
+                                shard_id,
+                                address,
+                                BlockIdentity::of(shard_id, "set", &key, None),
+                                Some(routing_bucket),
+                            )
+                        },
+                    )
+                });
                 if derived.is_complete() {
                     GATED_LISTING_DERIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return CommandResponse::Members {

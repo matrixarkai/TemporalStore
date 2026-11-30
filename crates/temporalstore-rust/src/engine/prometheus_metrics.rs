@@ -431,6 +431,12 @@ impl TemporalEngine {
 
     pub fn prometheus_metrics(&self) -> String {
         let mut out = String::new();
+        out.push_str("# HELP temporalstore_read_block_errors_total Block reads that failed although the index named the block: an unreadable or corrupt block, never a missing key. A read command that hits one answers block_read_failed.\n");
+        out.push_str("# TYPE temporalstore_read_block_errors_total counter\n");
+        out.push_str(&format!(
+            "temporalstore_read_block_errors_total {}\n",
+            super::block_read_failure::total()
+        ));
         out.push_str("# HELP temporalstore_shard_records Number of records by shard and kind.\n");
         out.push_str("# TYPE temporalstore_shard_records gauge\n");
         out.push_str("# HELP temporalstore_cache_operations_total Cache operation counters by shard and kind.\n");
