@@ -283,6 +283,8 @@ pub(super) fn storage_reclaim_candidates_from_slab_reports(
                 } else {
                     "low_live_density".to_string()
                 },
+                // Marked by the plan, which can ask the block store.
+                writer_slab: false,
             })
         })
         .collect::<Vec<_>>();

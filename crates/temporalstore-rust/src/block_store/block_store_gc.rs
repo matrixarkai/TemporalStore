@@ -78,6 +78,12 @@ impl BlockStore {
         snapshot.map(|live| (*live).clone())
     }
 
+    /// Whether a writer is still filling this slab (or holds it for one), so it is not sealed.
+    pub(crate) fn is_writer_slab(&self, block_slab_id: u64) -> bool {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        inner.protects_writer_slab(block_slab_id)
+    }
+
     /// Whether the collector is worth running now: the live fraction over noncurrent slabs
     /// against `threshold_basis_points`. O(slabs), one lock, no file is opened and no block read.
     ///

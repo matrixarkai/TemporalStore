@@ -1925,7 +1925,8 @@ pub(super) fn compact_feature_block_addresses(
 /// A pass works on one slab until it is empty. Its utility is `live_physical_bytes /
 /// physical_bytes` (a slab with no physical bytes counts as zero), and the slab with the lowest
 /// utility is taken: it returns the most space for the bytes the pass has to rewrite. Ties go to the
-/// lowest slab id. A slab no object holds a block on is never taken; that is the collector's.
+/// lowest slab id. A slab no object holds a block on is never taken; that is the collector's. A slab
+/// a writer is still filling is never taken either: only sealed slabs are candidates.
 ///
 /// A slab holding more refs than one round moves is still taken whole: the pass keeps it across
 /// rounds until it is empty, and the next pass picks again.
@@ -1934,7 +1935,7 @@ pub(super) fn compaction_selected_drain_candidates(
 ) -> Vec<&StorageReclaimCandidate> {
     reclaim_candidates
         .iter()
-        .filter(|candidate| candidate.live_block_refs > 0)
+        .filter(|candidate| candidate.live_block_refs > 0 && !candidate.writer_slab)
         .min_by(|left, right| {
             compare_slab_utility(left, right).then(left.block_slab_id.cmp(&right.block_slab_id))
         })
@@ -2182,6 +2183,23 @@ mod compaction_selection_tests {
 
         // Nothing drainable, nothing picked.
         assert!(compaction_drain_block_slab_ids(&[sized_candidate(4, 0, 0, 1_000)]).is_empty());
+    }
+
+    /// ONLY A SEALED SLAB IS A CANDIDATE. The slab a writer is still filling has the lowest live
+    /// share here and would win the pick, so it must be passed over for the next-lowest sealed one;
+    /// alone, it is not picked at all.
+    #[test]
+    fn a_pass_never_picks_a_slab_a_writer_is_still_filling() {
+        let mut filling = sized_candidate(7, 5, 10, 1_000); // 1% live, and a writer's slab
+        filling.writer_slab = true;
+        let candidates = vec![filling.clone(), sized_candidate(3, 40, 100, 1_000)];
+        assert_eq!(
+            compaction_drain_block_slab_ids(&candidates),
+            [3_u64].into_iter().collect::<BTreeSet<_>>(),
+            "the pass picked the slab a writer is still filling"
+        );
+        assert_eq!(compaction_relocatable_block_refs(&candidates), 40);
+        assert!(compaction_drain_block_slab_ids(std::slice::from_ref(&filling)).is_empty());
     }
 
     /// A block left where it is because nobody asked for its slab is NOT work left behind.
