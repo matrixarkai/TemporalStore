@@ -508,6 +508,7 @@ const OWNER_REPLACEMENT: &str = concat!(
     "letreplacement=Arc::new(ShardStateOwner{",
     "value:RwLock::new(Some(state)),",
     "fast_read_recency:Mutex::new(BTreeMap::new()),",
+    "evict_sampler:Mutex::new(Default::default()),",
     "});",
 );
 

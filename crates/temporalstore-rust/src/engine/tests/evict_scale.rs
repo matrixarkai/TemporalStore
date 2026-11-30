@@ -40,9 +40,14 @@
 //!     The historical table above predates this cache. The counter now charges actual nodes,
 //!     not the number of blocks represented by their constant-time length reads.
 //!
-//! AND IT IS UNDER THE SHARD-TABLE WRITE GUARD. `apply_storage_eviction` takes `shards.write()`
-//! and calls `release_bucket_blocks` inside it, so the whole-store walk is an interval every
-//! serving read and write on the shard queues behind.
+//! AND THE RELEASE IS UNDER THE SHARD WRITE GUARD. A batch selects its victims under a READ guard
+//! (the sampler's cursor and pool live on the shard's registry owner, behind their own mutex, not
+//! on `ShardState`), dumps outside every shard guard, and then opens ONE write window in which the
+//! inline release pass and, when it could release more, the strict pass both run. The model-map
+//! walk the release makes is inside that window, so it is an interval every serving read and
+//! write on the shard queues behind -- once per batch rather than once per pass. The helpers
+//! below call `sampled_eviction_victims` (whose `.victims` are the candidates) and then the
+//! release primitive under `with_state_mut` directly, to price that window on its own.
 //!
 //! WHAT THE ACTUATOR RELEASES AT THE SHIPPED SETTINGS: a bucket that holds only inline string
 //! pages, dirty or not, because the page state stays resident. A plain release of a dirty bucket
@@ -360,6 +365,7 @@ fn plain_release_round(engine: &TemporalEngine, records: usize) -> RoundCost {
         .collect::<BTreeMap<_, _>>();
     let candidates = engine
         .sampled_eviction_victims(1, BATCH, &cache_by_bucket)
+        .victims
         .iter()
         .map(|victim| victim.routing_bucket)
         .collect::<Vec<_>>();
@@ -674,6 +680,7 @@ fn the_release_actuator_refuses_a_dirty_bucket_with_the_dump_off_and_releases_wi
             .collect::<BTreeMap<_, _>>();
         let candidates = engine
             .sampled_eviction_victims(1, BATCH, &cache_by_bucket)
+            .victims
             .iter()
             .map(|victim| victim.routing_bucket)
             .collect::<Vec<_>>();
@@ -1125,6 +1132,7 @@ fn what_an_eviction_round_costs_on_a_large_store_in_both_victim_regimes() {
         let select = select.stop().allocs;
 
         let candidates = picked
+            .victims
             .iter()
             .map(|victim| victim.routing_bucket)
             .collect::<Vec<_>>();

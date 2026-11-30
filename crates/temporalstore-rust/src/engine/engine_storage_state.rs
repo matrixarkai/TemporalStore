@@ -786,11 +786,10 @@ pub(super) struct ShardState {
     /// full reconcile and re-establishes it. Only consulted when the log's `flat_append()`.
     #[serde(skip)]
     pub(super) promote_scan_done: bool,
-    /// Resume point and candidate pool for sampled eviction. In-memory and ephemeral like
-    /// `bucket_recency`: on restart the scan simply restarts from the top, which costs one
-    /// pass, not correctness. Only consulted when the engine's `evict_sampled_lru` is on.
-    #[serde(skip)]
-    pub(super) evict_sampler: super::eviction_sampler::EvictionSamplerState,
+    // The sampled-eviction resume point and candidate pool are NOT here. They live beside this
+    // state on its registry owner (`ShardStateOwner::evict_sampler`), behind their own mutex, so
+    // victim selection runs under a shard READ guard. They stay ephemeral: a load or replacement
+    // builds a new owner, and with it a fresh sampler that restarts the scan from the top.
     /// THE ROUTING RANGE THIS SHARD IS LOADED ON, travelling with the shard instead of with a
     /// caller. Read through [`ShardState::routing_range`], never directly.
     ///
@@ -914,7 +913,6 @@ impl ShardState {
             index_flush_countdown: self.index_flush_countdown,
             publish_index_flush_countdown: self.publish_index_flush_countdown,
             promote_scan_done: self.promote_scan_done,
-            evict_sampler: self.evict_sampler.clone(),
             routing_range_start: self.routing_range_start,
             routing_range_end: self.routing_range_end,
             routing_range_known: self.routing_range_known,
@@ -11578,7 +11576,6 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         // value rather than a claim that the durable form holds nothing.
         durable_items: _,
         promote_scan_done: _,
-        evict_sampler: _,
         routing_range_start: _,
         routing_range_end: _,
         routing_range_known: _,

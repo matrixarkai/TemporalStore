@@ -207,7 +207,6 @@ impl ShardState {
             index_flush_countdown,
             publish_index_flush_countdown,
             promote_scan_done,
-            evict_sampler,
             routing_range_start,
             routing_range_end,
             routing_range_known,

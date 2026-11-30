@@ -7656,16 +7656,17 @@ fn where_a_record_is_kept_everywhere() {
         // probe ACCOUNTS FOR, exactly once each:
         //
         //   34  top-level containers, every one listed above
-        //    6  scalars that cannot hold a per-record entry (index_format_version,
+        //    5  scalars that cannot hold a per-record entry (index_format_version,
         //       control_coalesce_persist, control_distinct_sketch, applied_wal_sequence,
-        //       promote_scan_done, evict_sampler)
+        //       promote_scan_done). The sampled-eviction state that was a sixth now lives on the
+        //       shard's registry owner, not on `ShardState`.
         //    1  bucket_index, expanded into the 6 rows above: its own bucket_map, kind_pool and
         //       object_page_lookup, plus the three per-object maps summed across buckets
         //
-        // 40 NAMED FIELDS, AND THAT IS NOT THE STRUCT'S FIELD COUNT. This block read "ShardState has
+        // 39 NAMED FIELDS, AND THAT IS NOT THE STRUCT'S FIELD COUNT. This block read "ShardState has
         // 42 fields", and the assert under it compared 35 + 6 + 1 against the literal 42 -- an
         // identity between three constants written in one place, true whatever the struct does.
-        // Measured: `ShardState` has 48 fields. `expiry_by_bucket` is a container this probe does
+        // Measured: `ShardState` had 48 fields (47 since the eviction sampler moved off it). `expiry_by_bucket` is a container this probe does
         // not list, and five scalars (routing_range_start, routing_range_end, routing_range_known,
         // shard_id, shard_id_known) are not among the six named above. So the claim is stated as what
         // it is -- the extent of THIS LIST.
@@ -7692,9 +7693,9 @@ fn where_a_record_is_kept_everywhere() {
         // out of the list made it 38 against the same 40. Counted from the list as it now stands:
         // 32 top-level rows, 6 expanded out of bucket_index.
         const TOP_LEVEL_CONTAINERS: usize = 33;
-        const NON_CONTAINER_FIELDS: usize = 6;
+        const NON_CONTAINER_FIELDS: usize = 5;
         const BUCKET_INDEX_ROWS: usize = 6;
-        const NAMED_FIELDS: usize = 40;
+        const NAMED_FIELDS: usize = 39;
         assert_eq!(
             TOP_LEVEL_CONTAINERS + NON_CONTAINER_FIELDS + 1,
             NAMED_FIELDS,

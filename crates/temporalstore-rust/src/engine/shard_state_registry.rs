@@ -28,6 +28,12 @@ pub(super) struct ShardStateRegistry<T> {
 struct ShardStateOwner<T> {
     value: RwLock<Option<T>>,
     fast_read_recency: Mutex<BTreeMap<u32, u64>>,
+    /// Sampled-eviction resume point and candidate pool, per incarnation like the stamps above.
+    /// Kept off the state so victim selection needs only a READ guard on `value`. A load or a
+    /// replacement builds a new owner, so the sampler restarts from the top exactly as it did when
+    /// it was a `#[serde(skip)]` field of the state. LOCK ORDER: this mutex FIRST, then `value`
+    /// for read; it is never taken while `value` is held for write.
+    evict_sampler: Mutex<super::eviction_sampler::EvictionSamplerState>,
 }
 
 pub(super) struct ShardStateHandle<T> {
@@ -51,6 +57,14 @@ impl<T> ShardStateHandle<T> {
     pub(super) fn take_fast_read_recency(&self) -> BTreeMap<u32, u64> {
         let mut stamps = self.state.fast_read_recency.lock().expect("fast read recency lock poisoned");
         std::mem::take(&mut *stamps)
+    }
+
+    /// This incarnation's eviction sampler. Take it BEFORE any guard on the shard's state, and
+    /// never while holding the state for write.
+    pub(super) fn lock_evict_sampler(
+        &self,
+    ) -> std::sync::MutexGuard<'_, super::eviction_sampler::EvictionSamplerState> {
+        self.state.evict_sampler.lock().expect("eviction sampler lock poisoned")
     }
 
     #[cfg(test)]
@@ -144,6 +158,7 @@ impl<T> ShardStateRegistry<T> {
         let replacement = Arc::new(ShardStateOwner {
             value: RwLock::new(Some(state)),
             fast_read_recency: Mutex::new(BTreeMap::new()),
+            evict_sampler: Mutex::new(Default::default()),
         });
         loop {
             let Some(previous) = self.handle(shard_id) else {
