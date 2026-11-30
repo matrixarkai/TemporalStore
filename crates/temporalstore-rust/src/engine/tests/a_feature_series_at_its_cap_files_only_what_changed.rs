@@ -406,6 +406,12 @@ fn the_old_and_the_new_filing_store_the_same() {
 }
 
 /// Every file under `root`, by path relative to it.
+///
+/// A slab's identity anchor is named `<id>.<token>.seg`, where the token is a fresh random
+/// 32-hex string per store, so two stores holding the same slab never spell its anchor alike.
+/// Inside the identity directory that token is written as `<token>`; every other part of every
+/// name, and every byte of every file, is kept as it is. Two anchors that would collapse to one
+/// name fail here rather than hide each other.
 fn tree_files(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -414,13 +420,89 @@ fn tree_files(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
                 walk(root, &path, out);
             } else if let Ok(bytes) = std::fs::read(&path) {
                 let name = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-                out.insert(name, bytes);
+                let name = without_anchor_token(&name);
+                assert!(out.insert(name.clone(), bytes).is_none(), "{name}: two files share one name");
             }
         }
     }
     let mut out = BTreeMap::new();
     walk(root, root, &mut out);
     out
+}
+
+/// `blocks/.block_segment_identity/<id>.<32 hex>.seg` -> `.../<id>.<token>.seg`; any other name
+/// is returned unchanged.
+fn without_anchor_token(name: &str) -> String {
+    let Some((directory, file)) = name.rsplit_once('/') else { return name.to_string() };
+    if !directory.ends_with("/.block_segment_identity") && directory != ".block_segment_identity" {
+        return name.to_string();
+    }
+    let parts: Vec<&str> = file.split('.').collect();
+    match parts.as_slice() {
+        [id, token, "seg"]
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                && token.len() == 32 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            format!("{directory}/{id}.<token>.seg")
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// A 32-hex anchor suffix built from a seed, the shape `durable_namespace::token` writes.
+fn anchor_suffix(seed: u8) -> String {
+    format!("{:032x}", u128::from_le_bytes([seed; 16]))
+}
+
+#[test]
+fn only_the_anchor_token_is_left_out_of_a_compared_name() {
+    let suffix = anchor_suffix(0x5c);
+    assert_eq!(suffix.len(), 32);
+    assert_eq!(
+        without_anchor_token(&format!("blocks/.block_segment_identity/00000000000000000001.{suffix}.seg")),
+        "blocks/.block_segment_identity/00000000000000000001.<token>.seg"
+    );
+    for kept in [
+        format!("blocks/block_segment_00000000000000000001.{suffix}.seg"),
+        format!("blocks/.block_segment_identity/00000000000000000001.{suffix}.seg.tmp"),
+        format!("blocks/.block_segment_identity/00000000000000000001.{}.seg", suffix.to_ascii_uppercase()),
+        format!("blocks/.block_segment_identity/00000000000000000001.{}.seg", &suffix[..10]),
+        "blocks/.block_segment_identity_v2".to_string(),
+        "blocks/slab_writer_00000000000000000001".to_string(),
+    ] {
+        assert_eq!(without_anchor_token(&kept), kept);
+    }
+}
+
+#[test]
+fn an_extra_file_in_one_store_still_differs_after_the_token_is_left_out() {
+    let make = |seed: u8| {
+        let dir = tempfile::tempdir().unwrap();
+        let anchors = dir.path().join("blocks/.block_segment_identity");
+        std::fs::create_dir_all(&anchors).unwrap();
+        std::fs::write(dir.path().join("blocks/block_segment_00000000000000000001.seg"), b"slab").unwrap();
+        std::fs::write(anchors.join(format!("00000000000000000001.{}.seg", anchor_suffix(seed))), b"slab").unwrap();
+        dir
+    };
+    let a = make(0x87);
+    let b = make(0xfa);
+    assert_eq!(tree_files(a.path()), tree_files(b.path()), "the same slab under two suffixes");
+    // An extra anchor, an extra slab, or a changed byte in one store each still differs.
+    let anchors = b.path().join("blocks/.block_segment_identity");
+    std::fs::write(anchors.join(format!("00000000000000000002.{}.seg", anchor_suffix(0x01))), b"x").unwrap();
+    assert_ne!(tree_files(a.path()).keys().collect::<Vec<_>>(), tree_files(b.path()).keys().collect::<Vec<_>>());
+    let c = make(0x01);
+    std::fs::write(c.path().join("blocks/block_segment_00000000000000000002.seg"), b"x").unwrap();
+    assert_ne!(tree_files(a.path()).keys().collect::<Vec<_>>(), tree_files(c.path()).keys().collect::<Vec<_>>());
+    let d = make(0x00);
+    std::fs::write(d.path().join("blocks/block_segment_00000000000000000001.seg"), b"slaB").unwrap();
+    assert_ne!(tree_files(a.path()), tree_files(d.path()));
+    // Two anchors for one id in one store cannot hide behind a single compared name.
+    let e = make(0x11);
+    let anchors = e.path().join("blocks/.block_segment_identity");
+    std::fs::write(anchors.join(format!("00000000000000000001.{}.seg", anchor_suffix(0x22))), b"slab").unwrap();
+    let root = e.path().to_path_buf();
+    assert!(std::panic::catch_unwind(move || tree_files(&root)).is_err());
 }
 
 /// The restating filing and the `Value` capture together: what every write did before.
