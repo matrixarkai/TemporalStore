@@ -2356,6 +2356,17 @@ struct DataNodeRuntimeInner {
 }
 
 impl DataNodeRuntimeInner {
+    /// Whether the control plane has assigned this shard a cache budget. Reads the heartbeat
+    /// under its own mutex; takes no shard lock.
+    fn has_cache_budget(&self, shard_id: ShardId) -> bool {
+        self.meta_heartbeat
+            .lock()
+            .expect("meta heartbeat lock poisoned")
+            .cache_budgets
+            .iter()
+            .any(|budget| budget.shard_id == shard_id)
+    }
+
     fn reclaim_cache_budget(
         &self,
         shard_id: ShardId,

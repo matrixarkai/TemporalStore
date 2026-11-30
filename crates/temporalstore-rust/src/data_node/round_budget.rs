@@ -414,7 +414,12 @@ mod tests {
                 max_background_queue_depth: 2,
             },
         );
-        let options = StorageManagerOptions::default();
+        // The memory slot has no period: it runs when its resident gauge is over the limit, so a
+        // limit below the fixture's resident bytes gives it work on this tick too.
+        let options = StorageManagerOptions {
+            index_resident_limit_bytes: 1,
+            ..StorageManagerOptions::default()
+        };
         let period = Duration::from_secs(600);
         // Every slot already overdue.
         let mut state = ShardRoundState::new(Instant::now() - period * 2, period);

@@ -107,6 +107,15 @@ fn record_purge_work(
     report.refresh_public_lifecycle_metrics();
 }
 
+/// How the tick decides whether a heavy slot runs (see `slot_gate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotGate {
+    /// Every input is a counter: run exactly when this says there is work.
+    Counter(bool),
+    /// Some input is not a counter yet: run when the slot's period is due.
+    Period,
+}
+
 #[cfg(test)]
 mod purge_report_tests {
     use super::*;
@@ -2400,7 +2409,14 @@ fn record_pressure_phases(
         // nothing between its periods.
         for slot in HeavySlot::ALL {
             let now = std::time::Instant::now();
-            if !(state.is_due(slot, now) || self.slot_has_work_now(shard_id, options, slot)) {
+            let run = match self.slot_gate(shard_id, options, slot) {
+                // A slot whose every input is a counter runs exactly when the counter says so: no
+                // period, as every stage in the design runs each round behind its own threshold.
+                SlotGate::Counter(has_work) => has_work,
+                // A slot with an input that is not yet a counter keeps its period (and its `More`).
+                SlotGate::Period => state.is_due(slot, now),
+            };
+            if !run {
                 continue;
             }
             ran.push((slot, self.run_storage_manager_slot_step(shard_id, options, state, period, slot)));
@@ -2417,24 +2433,41 @@ fn record_pressure_phases(
         ran
     }
 
-    /// Whether a slot has work THIS tick, read from counters the write path keeps: no plan, no
-    /// pressure snapshot, no shard guard. A slot with no counter-backed gate yet answers `false`
-    /// and keeps running on its period.
+    /// How a slot decides whether it runs this tick, read without a plan, a pressure snapshot or
+    /// a shard guard.
     ///
-    /// The memory slot's eviction is gated on the bucket index's resident bytes against the
-    /// configured limit. The write-ahead-log slot is NOT gated here yet: until a capped dump costs
-    /// only the buckets it captures, re-running it while its gate stays open would chain dumps of
-    /// the whole shard image, so it keeps its period (and its `More`). The index slot keeps its
-    /// period too, until its forced dump has moved into the write-ahead-log slot's capped dump:
-    /// re-running it on a counter would repeat an uncapped dump.
-    fn slot_has_work_now(&self, shard_id: ShardId, options: &StorageManagerOptions, slot: HeavySlot) -> bool {
+    /// MEMORY is counter-gated when its inputs are all counters: eviction compares the bucket
+    /// index's resident bytes (an atomic the write path publishes) with `index_resident_limit_bytes`,
+    /// and does nothing at all with no limit configured, which is the shipped default (the same
+    /// early return as an eviction with no memory limit). It runs on EVERY tick the gauge is over
+    /// the limit, each run capped at `eviction_count_limit` buckets (100). It falls back to its
+    /// period when an input is not a counter yet: the wide pressure arm
+    /// (`eviction_memory_pressure_threshold`), a cache-invalidation threshold, or a cache budget the
+    /// control plane has assigned this shard.
+    ///
+    /// The write-ahead-log slot keeps its period until a capped dump costs only the buckets it
+    /// captures (re-running it on a counter would chain whole-image dumps). The index slot keeps
+    /// its period until its forced dump has moved into the write-ahead-log slot's capped dump. Page
+    /// collection and compaction keep theirs until their own caps land.
+    pub(crate) fn slot_gate(&self, shard_id: ShardId, options: &StorageManagerOptions, slot: HeavySlot) -> SlotGate {
         match slot {
             HeavySlot::Memory => {
-                options.index_resident_limit_bytes > 0
-                    && self.inner.engine.bucket_index_resident_bytes_gauge(shard_id)
-                        > options.index_resident_limit_bytes
+                let wide_arm = options.enable_evict && options.eviction_memory_pressure_threshold > 0;
+                let cache_threshold =
+                    options.enable_memory_reclaim && options.cache_memory_bytes_pressure != u64::MAX;
+                if wide_arm || cache_threshold || (options.enable_evict && self.inner.has_cache_budget(shard_id)) {
+                    return SlotGate::Period;
+                }
+                SlotGate::Counter(
+                    options.enable_evict
+                        && options.index_resident_limit_bytes > 0
+                        && self.inner.engine.bucket_index_resident_bytes_gauge(shard_id)
+                            > options.index_resident_limit_bytes,
+                )
             }
-            HeavySlot::WalReclaim | HeavySlot::PageGc | HeavySlot::IndexGc | HeavySlot::Compaction => false,
+            HeavySlot::WalReclaim | HeavySlot::PageGc | HeavySlot::IndexGc | HeavySlot::Compaction => {
+                SlotGate::Period
+            }
         }
     }
 

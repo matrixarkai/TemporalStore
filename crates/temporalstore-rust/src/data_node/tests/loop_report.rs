@@ -2016,6 +2016,8 @@ fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
     let runtime = seeded_runtime(dir.path(), 2_000);
     let options = StorageManagerOptions {
         reap_metrics_max_buckets_per_round: 50,
+        // The memory slot has no period; a limit below the fixture's resident bytes gives it work.
+        index_resident_limit_bytes: 1,
         ..StorageManagerOptions::default()
     };
     let cursor = || {
@@ -2231,4 +2233,58 @@ fn how_long_each_call_site_holds_the_shard_lock_during_a_round() {
             }
         }
     }
+}
+
+/// EVICTION RUNS ON EVERY TICK ITS GAUGE IS OVER THE LIMIT, AND ON NO OTHER: the memory slot has no
+/// period. Over its limit it runs on a tick where its period is not due; under its limit it does not
+/// run on a tick where its period is overdue (while the other slots, still on their periods, do).
+/// Deciding takes no shard lock: the gate reads the resident-bytes atomic. Planted fault: gating
+/// memory on its period again turns the first assertion red.
+#[test]
+fn the_memory_slot_runs_on_its_resident_gauge_not_its_period() {
+    use crate::data_node::round_budget::{HeavySlot, ShardRoundState};
+    use crate::engine::shard_guard;
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 300);
+    let resident = runtime.engine().bucket_index_resident_bytes_gauge(1);
+    assert!(resident > 1, "CONTROL: the fixture must hold resident index bytes");
+
+    let over = StorageManagerOptions {
+        index_resident_limit_bytes: resident / 2,
+        ..StorageManagerOptions::default()
+    };
+    // A fresh state's first slot falls due a sixth of a period from now: no period is due.
+    let mut fresh = ShardRoundState::new(std::time::Instant::now(), period);
+    let ran = runtime.run_storage_manager_tick(1, &over, &mut fresh, period);
+    let slots: Vec<HeavySlot> = ran.iter().map(|(slot, _)| *slot).collect();
+    assert_eq!(slots, vec![HeavySlot::Memory], "over its limit, only memory runs on a tick no period is due");
+    assert!(
+        ran[0].1.executed_stages.iter().any(|stage| stage == "evict"),
+        "the memory slot ran without evicting: {:?}",
+        ran[0].1.executed_stages
+    );
+
+    let under = StorageManagerOptions {
+        index_resident_limit_bytes: resident.saturating_mul(1_000).max(1),
+        ..StorageManagerOptions::default()
+    };
+    let mut overdue = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
+    let ran = runtime.run_storage_manager_tick(1, &under, &mut overdue, period);
+    let slots: Vec<HeavySlot> = ran.iter().map(|(slot, _)| *slot).collect();
+    assert!(!slots.contains(&HeavySlot::Memory), "under its limit, memory ran on its period: {slots:?}");
+    assert!(slots.contains(&HeavySlot::WalReclaim), "CONTROL: the overdue slots on periods must run: {slots:?}");
+
+    // The idle decision: no shard lock, and its cost per tick.
+    shard_guard::reset_holds();
+    shard_guard::set_hold_probe(true);
+    let started = std::time::Instant::now();
+    for _ in 0..10_000 {
+        let _ = runtime.slot_gate(1, &under, HeavySlot::Memory);
+    }
+    let per_call_ns = started.elapsed().as_nanos() / 10_000;
+    shard_guard::set_hold_probe(false);
+    let (holds, _) = shard_guard::hold_report();
+    assert!(holds.is_empty(), "the memory gate took the shard lock: {holds:?}");
+    eprintln!("MEMORY_GATE_IDLE_NS_PER_TICK={per_call_ns}");
 }
