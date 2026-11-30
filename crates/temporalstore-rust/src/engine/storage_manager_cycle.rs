@@ -1249,9 +1249,11 @@ impl TemporalEngine {
                 .as_ref()
                 .map(|report| report.records_removed)
                 .unwrap_or_default(),
+            // From the plan the report was built from, which this cycle always builds: the report
+            // leaves the floor out when it takes a cheap exit, and this row never did.
             retain_from_index_log_sequence: index_gc_report
                 .as_ref()
-                .map(|report| report.retain_from_index_log_sequence)
+                .map(|_| wal_reclaim_plan.retain_from_index_log_sequence)
                 .unwrap_or_default(),
             retention_blockers: if request.enable_index_gc {
                 wal_reclaim_plan.follower_cursor_block_count + wal_reclaim_plan.raft_snapshot_block_count

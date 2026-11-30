@@ -4360,9 +4360,9 @@ fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
     // answers, disagreeing about who is still reading.
     //
     // Asserted on the FLOOR the report carries rather than on bytes removed. The floor is the
-    // decision -- `storage_index_gc_report` hands it straight to `gc_before_sequence_limited` --
-    // and it is reported even when the shipped 768 KiB byte gate declines, so this needs no
-    // 16,000-record fixture to be meaningful. Halves one and two both passed with this reverted,
+    // decision -- `storage_index_gc_report` hands it straight to `gc_before_sequence_limited`.
+    // A round under the byte gate no longer builds the floor at all, so the gate is forced to 0
+    // for this arm rather than growing the fixture to 16,000 records. Halves one and two both passed with this reverted,
     // which is why it needs its own arm rather than a shared count.
     let floor_dir = tempfile::tempdir().unwrap();
     let floor_engine = build_with_dumps(floor_dir.path());
@@ -4378,32 +4378,33 @@ fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
             ..crate::engine::reports::StorageLifecycleRequest::default()
         }
     }
-    let uncursored_floor = floor_engine
-        .apply_periodic_index_gc(
-            index_gc_request(Vec::new()),
-            None,
-            crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
-        )
-        .retain_from_index_log_sequence;
+    // PAST THE BYTE GATE, forced on this small fixture: a round under the gate builds no reclaim
+    // plan and reports no floor, so the cursor plumbing is only visible where the floor is built.
+    let floor_of = |cursors| {
+        crate::engine::with_periodic_index_gc_bytes_threshold_for_test(0, || {
+            floor_engine.apply_periodic_index_gc(
+                index_gc_request(cursors),
+                None,
+                crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
+            )
+        })
+        .retain_from_index_log_sequence
+        .expect("past the byte gate the collection computes its floor")
+    };
+    let uncursored_floor = floor_of(Vec::new());
     assert!(
         uncursored_floor > 2,
         "DENOMINATOR: with no cursor the floor must sit above the sequence the cursor below names, \
          or clamping to it cannot show: {uncursored_floor}"
     );
-    let cursored_floor = floor_engine
-        .apply_periodic_index_gc(
-            index_gc_request(vec![
-                crate::engine::reports::BucketDumpFollowerReplayCursor {
-                    follower_id: "reader-held-behind".to_string(),
-                    shard_id: 1,
-                    wal_sequence: 1,
-                    index_log_sequence: 1,
-                },
-            ]),
-            None,
-            crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
-        )
-        .retain_from_index_log_sequence;
+    let cursored_floor = floor_of(vec![
+        crate::engine::reports::BucketDumpFollowerReplayCursor {
+            follower_id: "reader-held-behind".to_string(),
+            shard_id: 1,
+            wal_sequence: 1,
+            index_log_sequence: 1,
+        },
+    ]);
     assert!(
         cursored_floor < uncursored_floor,
         "the cursor on the request must clamp the index-log floor it is handed: cursored floor \
@@ -4554,7 +4555,7 @@ fn what_the_index_gc_gate_says() {
         );
         eprintln!(
             "  {records:>6} records -> enabled={} applied={} safe_dirty={} bytes_before={} \
-             threshold={} usage={}bp trigger={}bp retain_from={} before={} after={}",
+             threshold={} usage={}bp trigger={}bp retain_from={:?} before={} after={}",
             report.enabled,
             report.applied,
             report.dirty_buckets_committed_before_truncate,
