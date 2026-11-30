@@ -98,28 +98,32 @@ FALLBACK_SCAN_SKIP_DIRS = {
     "__pycache__",
 }
 
-# THE CONTAINMENT LIST: names of products, toolchains and internal systems that do not
-# belong in an open-source repository. Nothing else in CI has an opinion about prose, so a
+# Names of products, toolchains and internal systems that do not belong in an
+# open-source repository. Nothing else in CI has an opinion about prose, so a
 # change can add hundreds of occurrences and still pass every other gate.
 #
-# HELD AS SALTED DIGESTS, NEVER AS WORDS. A list of the words, published in this file, would
-# itself be the thing it exists to keep out. Each text is cut into tokens by a structural rule
-# that names no word, each token is hashed with the salt, and a token counts when its digest is
-# in the set. So this file names none of the words; to change the list, hash the new token
-# with `containment_digest` and add the digest with its label.
+# `matrixobjectstore` is deliberately NOT here: it is the published name of an
+# Apache-2.0 crate this tree depends on, so it appears in a Cargo.toml dependency, in
+# the feature that enables it and in the bridge whose name is public API.
+# validate_no_enterprise_object_store draws the distinction that matters -- depending on
+# that crate is ordinary, containing a copy of it is not -- and a blanket match here
+# would fail on all four.
+#
+# THE CONTAINMENT LIST IS HELD AS SALTED DIGESTS, NEVER AS WORDS. A list of the words,
+# published in this file, would itself be the thing it exists to keep out. Each text is cut
+# into tokens by a structural rule that names no word, each token is hashed with the salt,
+# and a token counts when its digest is in the set. So this file names none of the words;
+# to change the list, hash the new token with `containment_digest` and add the digest with
+# its label.
 #
 # The token shapes, and the boundary each keeps:
 #   letters  -- a maximal run of ASCII letters, lower-cased. A word counts only on a letter
-#               boundary, so one that is a substring of an ordinary word ("database" holds
-#               one of them) does not fire; a digit or `_` beside it is a boundary.
+#               boundary, so one that sits inside a longer ordinary word does not fire; a
+#               digit or `_` beside it is a boundary.
 #   word     -- a maximal run of letters and `_`, lower-cased, for the one spelling that has
 #               underscores in it.
 #   alnum    -- a maximal run of letters and digits, lower-cased, for the one name with a digit.
 #   plusplus -- one letter followed by `++`, lower-cased, with no boundary before it.
-#
-# Two spellings that used to count anywhere inside a longer word (the one with
-# underscores and its run-together form) now count as whole tokens of their shape; every
-# other boundary is the one the earlier patterns had.
 #   pair     -- two letter runs separated by exactly one space, lower-cased.
 #   camel / snake / upper -- CASE-SENSITIVE, for the retired data-model name, whose bare
 #               lower-case form is ordinary English: a three-letter capitalised run followed by
@@ -127,12 +131,9 @@ FALLBACK_SCAN_SKIP_DIRS = {
 #               lower-case run followed by `_`, and a three-letter all-capitals run, each
 #               starting where no letter or digit precedes it.
 #
-# `matrixobjectstore` is deliberately NOT in the list: it is the published name of an
-# Apache-2.0 crate this tree depends on, so it appears in a Cargo.toml dependency, in
-# the feature that enables it and in the bridge whose name is public API.
-# validate_no_enterprise_object_store draws the distinction that matters -- depending on
-# that crate is ordinary, containing a copy of it is not -- and a blanket match here
-# would fail on all four.
+# Two spellings that used to count anywhere inside a longer word (the one with underscores
+# and its run-together form) now count as whole tokens of their shape; every other boundary
+# is the one the earlier patterns had.
 CONTAINMENT_SALT = "temporalstore-readiness-containment-v1"
 
 CONTAINMENT_TOKEN_SHAPES: list[tuple[str, re.Pattern[str], bool]] = [
