@@ -1120,7 +1120,37 @@ fn read_block_bytes_for_compaction(
     // bytes are never wrong either way -- what is at stake is whether the failure stays loud.
     // Whole-object blocks, which is every `string` and `control_state`, are unaffected: `None`
     // is their actual element name.
-    read_block_bytes(cache, block_store, shard_id, address, identity, routing_bucket)
+    timed_copy_read(|| read_block_bytes(cache, block_store, shard_id, address, identity, routing_bucket))
+}
+
+/// `TS_COMPACTION_PHASE_TIMING=1` also sums the time the compaction copy spends in its block reads
+/// (positioned read, decompression, checksum), per thread, so the copy phase can be split into read,
+/// encode and write. Off by default: no clock is read unless it is on.
+fn copy_read_timing_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(std::env::var("TS_COMPACTION_PHASE_TIMING").as_deref(), Ok("1") | Ok("true"))
+    })
+}
+
+thread_local! {
+    static COPY_READ_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn timed_copy_read<T>(read: impl FnOnce() -> T) -> T {
+    if !copy_read_timing_on() {
+        return read();
+    }
+    let started = std::time::Instant::now();
+    let value = read();
+    let spent = started.elapsed().as_nanos() as u64;
+    COPY_READ_NS.with(|total| total.set(total.get().saturating_add(spent)));
+    value
+}
+
+/// Nanoseconds this thread's compaction block reads spent since the last call; resets it.
+pub(super) fn take_copy_read_ns() -> u64 {
+    COPY_READ_NS.with(|total| total.replace(0))
 }
 
 /// How many elements one rewritten container block may hold.
@@ -1615,14 +1645,14 @@ fn read_block_bytes_for_container_element(
             }
         }
     }
-    read_block_bytes(
+    timed_copy_read(|| read_block_bytes(
         cache,
         block_store,
         shard_id,
         address,
         identity,
         Some(routing_bucket),
-    )
+    ))
 }
 
 /// Encode one batch and stage it in the round; [`RoundAppends::write`] points every contributing
