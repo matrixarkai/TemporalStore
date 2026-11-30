@@ -75,6 +75,20 @@ fn phase_timing_elements(phase: &str, shard_id: ShardId, started: std::time::Ins
     }
 }
 
+/// The copy phase split into its parts, one line each beside `copy`: `copy_read` (the block reads:
+/// positioned read, decompression, checksum), `copy_encode` (checksum and compression of the
+/// rewritten records) and `copy_write` (writer lock, roll check, `write`, accounting). Whatever the
+/// three do not cover (container framing, cache puts, bookkeeping) is `copy` minus their sum.
+fn copy_split_timing(shard_id: ShardId, elements: usize) {
+    let read_ns = take_copy_read_ns();
+    let (encode_ns, write_ns) = crate::block_store::take_append_split_ns();
+    if phase_timing_on() {
+        for (phase, ns) in [("copy_read", read_ns), ("copy_encode", encode_ns), ("copy_write", write_ns)] {
+            eprintln!("COMPACTION_PHASE shard={shard_id} phase={phase} us={} elements={elements}", ns / 1000);
+        }
+    }
+}
+
 /// Report the durable outcome after the terminal attempt.
 /// Target slabs rolled INSIDE the shard write hold, across the process: the fallback taken when
 /// the tally could not say before the guard whether a pass has work, or said it had none and a
@@ -804,6 +818,9 @@ impl TemporalEngine {
         );
         let bucket_of = |key: &str| block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
         let copy_started = std::time::Instant::now();
+        // Whatever an earlier dump on this thread left in the split counters is not this copy's.
+        let _ = take_copy_read_ns();
+        let _ = crate::block_store::take_append_split_ns();
         let copied: Result<(), Status> = (|| {
             compact_block_addresses(
                 &self.block_store,
@@ -860,17 +877,14 @@ impl TemporalEngine {
             }
             Ok(())
         })();
-        phase_timing_elements(
-            "copy",
-            shard_id,
-            copy_started,
-            strings.len()
-                + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
-                + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
-                + lists.iter().map(|(_, items)| items.len()).sum::<usize>()
-                + sets.iter().map(|(_, members)| members.len()).sum::<usize>()
-                + unkeyed.len(),
-        );
+        let copy_elements = strings.len()
+            + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
+            + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
+            + lists.iter().map(|(_, items)| items.len()).sum::<usize>()
+            + sets.iter().map(|(_, members)| members.len()).sum::<usize>()
+            + unkeyed.len();
+        phase_timing_elements("copy", shard_id, copy_started, copy_elements);
+        copy_split_timing(shard_id, copy_elements);
         // Between the copy and the install, with no shard guard held: the slice's new blocks are
         // written, and every element still names its old address on a slab the pass has pinned.
         #[cfg(test)]

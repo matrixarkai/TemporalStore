@@ -18,6 +18,7 @@ mod slab_manifest;
 mod slab_manifest_wire;
 mod slab_reports;
 mod owned_writer;
+pub(crate) use owned_writer::take_append_split_ns;
 mod slab_record;
 use slab_record::{SlabCatalog, SlabView, SlabWriterLease, AppendAccounting};
 mod catalog_publication;

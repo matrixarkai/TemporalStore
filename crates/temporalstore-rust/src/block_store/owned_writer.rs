@@ -238,6 +238,34 @@ thread_local! {
     )>> = const { std::cell::RefCell::new(None) };
 }
 
+/// `TS_COMPACTION_PHASE_TIMING=1` also splits a single-block append into its encode (checksum and
+/// compression) and its write (writer lock, roll check, `write`, accounting), in nanoseconds summed
+/// per thread, so the compaction copy can report where its time goes. Off by default: no clock is
+/// read unless it is on.
+fn append_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(std::env::var("TS_COMPACTION_PHASE_TIMING").as_deref(), Ok("1") | Ok("true"))
+    })
+}
+
+thread_local! {
+    static APPEND_SPLIT_NS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn add_append_split(encode_ns: u64, write_ns: u64) {
+    APPEND_SPLIT_NS.with(|split| {
+        let (encode, write) = split.get();
+        split.set((encode.saturating_add(encode_ns), write.saturating_add(write_ns)));
+    });
+}
+
+/// Encode and write nanoseconds this thread's single-block appends spent since the last call
+/// (always zero unless `TS_COMPACTION_PHASE_TIMING` is on); resets both.
+pub(crate) fn take_append_split_ns() -> (u64, u64) {
+    APPEND_SPLIT_NS.with(|split| split.replace((0, 0)))
+}
+
 #[derive(Debug, Default)]
 pub(super) struct OwnedWriter {
     current: Option<OwnedSlab>,
@@ -981,7 +1009,13 @@ impl BlockStore {
     ) -> Result<ElementEntry, BlockStoreError> {
         let (writer, options) = self.owned_writer(shard_id)?;
         let block_id = u64::from(block_ordinal);
+        let split = append_split_on();
+        let encode_started = split.then(std::time::Instant::now);
         let record = encode_block_record(bytes, block_id, object_id, routing_bucket, options)?;
+        if let Some(started) = encode_started {
+            add_append_split(started.elapsed().as_nanos() as u64, 0);
+        }
+        let write_started = split.then(std::time::Instant::now);
         #[cfg(test)]
         {
             let pause = AFTER_OWNED_RECORD_ENCODE.with(|slot| slot.borrow_mut().take());
@@ -1003,6 +1037,10 @@ impl BlockStore {
         )?;
         if !bulk_relaxed_durability() && !block_wal_single_barrier() {
             writer.sync(&self.read_view.root)?;
+        }
+        drop(writer);
+        if let Some(started) = write_started {
+            add_append_split(0, started.elapsed().as_nanos() as u64);
         }
         Ok(address)
     }
