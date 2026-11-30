@@ -125,7 +125,7 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
     // PHASE 2: ONE FULL ROUND TRUNCATES. The reclaim_index stage finds nothing dirty, so its own
     // forced dump has nothing to take; it only truncates up to the frontier the capped dumps
     // already moved, and the log is back under its floor.
-    // A few rounds at most, in case the collector truncates in steps; never a dump of its own.
+    // As many rounds as the collector's per-round read takes (below); never a dump of its own.
     // "No dump of its own" is read from the manifests, not from a per-stage counter, so this holds
     // whichever stage counters exist: the newest manifest must stay the one phase 1 wrote.
     let newest = |engine: &TemporalEngine| engine.list_bucket_dump_manifests(1).into_iter()
@@ -135,7 +135,12 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
     assert!(phase_one_newest.is_some(), "phase 1 wrote no manifest");
     let full = StorageManagerOptions { max_dump_buckets_per_round: CAP, ..StorageManagerOptions::default() };
     let mut lengths = Vec::new();
-    for _ in 0..4 {
+    // THE COLLECTOR TRUNCATES IN STEPS: a round reads at most 200 frames of the oldest sealed piece
+    // and unlinks the piece only once it has read all of it, so the first piece goes after
+    // ceil(records in it / 200) rounds. Bounded by every record in the log, which no piece exceeds.
+    let records = engine.index_log_store().last_sequence_unflushed(1) as usize;
+    let truncation_rounds = (records + 199) / 200 + 2;
+    for _ in 0..truncation_rounds {
         let report = runtime.run_storage_manager_once(1, full.clone());
         assert!(report.status.ok, "{report:?}");
         assert_eq!(newest(engine), phase_one_newest,
