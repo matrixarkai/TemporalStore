@@ -2540,10 +2540,15 @@ impl TemporalEngine {
                 | "context_compression" => {
                     // No element name on a removal means the whole series went, not one point of it.
                     if item.deleted && item.element_name.is_none() {
+                        // THE MARK FIRST, THEN THE DROP -- the order the live delete keeps
+                        // (`delete_record_exact`). The mark names the object's blocks from what the
+                        // shard still holds for it; dropping the series first took that away, so the
+                        // series' block stayed filed in its bucket, dirty and named by nothing, and the
+                        // next load refused the whole shard over it (`dirty_block_identity_unresolved`).
+                        super::mark_bucket_index_object_deleted(shard, &item.object_key);
                         // The kind is one of the six matched above, so a `false` here can only mean
                         // the key held no series -- which a removal has nothing to do about.
                         remove_timestamped_series(shard, &item.kind, &item.object_key);
-                        super::mark_bucket_index_object_deleted(shard, &item.object_key);
                         return true;
                     }
                     let Some(element_name) = item.element_name.clone() else {

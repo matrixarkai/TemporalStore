@@ -5,7 +5,9 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::engine) enum DirtyRebuildFailure {
-    Unresolved { bucket: u32, handle: u64 },
+    /// A dirty, undeleted block no object's refs name. The model and address say WHICH block was
+    /// left behind, so a refused load names the orphan instead of only its position.
+    Unresolved { bucket: u32, handle: u64, model: StoredModelKind, address: ElementEntry },
     Conflicting { bucket: u32, handle: u64 },
     Invalid { bucket: u32, handle: u64 },
     UnmatchedCurrentModel,
@@ -81,7 +83,14 @@ impl DirtyPositions {
             }
         }
         for ((bucket, handle), pending) in self.positions {
-            let (kind, key) = pending.owner.ok_or(DirtyRebuildFailure::Unresolved { bucket, handle })?;
+            let Some((kind, key)) = pending.owner else {
+                return Err(DirtyRebuildFailure::Unresolved {
+                    bucket,
+                    handle,
+                    model: pending.model,
+                    address: pending.address,
+                });
+            };
             entries.insert((kind, key, pending.address), true);
         }
         Ok(QualifiedDirty { entries })

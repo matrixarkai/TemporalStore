@@ -218,6 +218,21 @@ fn a_key_deleted_after_its_token_was_filed_is_not_given_the_ring_back_by_replay(
     assert_eq!((1, 1, 0, false), receipt(&send(&restarted, &key, vec![adds(3)], Some(9))));
 }
 
+/// THE SAME SEQUENCE WITHOUT A TOKEN: the control that says whether the token's log item is what
+/// leaves the reload unable to name a dirty block, or whether any append then delete does.
+#[test]
+fn a_key_deleted_after_a_tokenless_append_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = engine_in(dir.path(), "cache", true);
+    let key = key_for(4);
+    live.flush_shard_index(1);
+    assert!(!receipt(&send(&live, &key, vec![adds(3)], None)).3);
+    assert!(live.execute(ExecuteRequest { shard_id: 1, command: Command::FeatureDelete { key: key.clone() } }).status.ok);
+    drop(live);
+    let restarted = engine_in(dir.path(), "cache-b", true);
+    assert_eq!(None, ring_tokens(&restarted, &key));
+}
+
 #[test]
 fn a_tokenless_append_logs_no_item_and_a_tokened_one_logs_exactly_one_whose_size_is_measured() {
     let key = key_for(3);
@@ -257,4 +272,42 @@ fn a_tokenless_append_logs_no_item_and_a_tokened_one_logs_exactly_one_whose_size
     // A guard on the size, with room: the item names its kind, its key, a routing bucket and the
     // entry, and nothing else.
     assert!(cost > items[0].value.as_ref().unwrap().len() && cost <= key.len() + 64, "+{cost} bytes");
+}
+
+/// THE SAME REPLAY ARM FOR ANOTHER SERIES KIND. Whole-series removals of a feature and of the five
+/// `context_*` kinds are installed by one arm, so the reload has to hold for a context series too:
+/// an index entry written, the key deleted, the shard reopened from the log.
+#[test]
+fn a_deleted_context_index_series_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = engine_in(dir.path(), "cache", true);
+    live.flush_shard_index(1);
+    let written = live.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::ContextWriteIndexRef {
+            tenant_hash: 7,
+            index_name: "topic".to_string(),
+            index_value_hash: 11,
+            scope_hash: 0,
+            event_time_ms: 1_000,
+            index_ref: crate::types::ContextIndexRef {
+                primary_node_hash: 3,
+                primary_event_time_ms: 1_000,
+                event_id_hash: 5,
+            },
+        },
+    });
+    assert!(written.status.ok, "{:?}", written.status);
+    let CommandResponse::ContextObjectKey { object_key } = written.response else {
+        panic!("a context index write answers its object key, got {:?}", written.response);
+    };
+    assert!(live.shards.with_state(1, |state| state.unwrap().context_indexes().contains_key(object_key.as_str())),
+        "the fixture wrote no context index series");
+    let deleted = live.execute(ExecuteRequest { shard_id: 1, command: Command::CommonDelete { key: object_key.clone() } });
+    assert!(deleted.status.ok, "{:?}", deleted.status);
+    drop(live);
+    // `engine_in` asserts the load and the config: a refused reload fails here with the load status.
+    let restarted = engine_in(dir.path(), "cache-b", true);
+    assert!(!restarted.shards.with_state(1, |state| state.unwrap().context_indexes().contains_key(object_key.as_str())),
+        "the deleted context index series came back on reload");
 }
