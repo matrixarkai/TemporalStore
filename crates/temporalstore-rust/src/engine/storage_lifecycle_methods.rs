@@ -2239,7 +2239,7 @@ impl TemporalEngine {
     }
 
     /// [`Self::apply_storage_wal_reclaim`] that only unlinks whole sealed log pieces below the
-    /// floor and never rewrites the active piece. For the periodic page stage.
+    /// floor and never rewrites the active piece. For the periodic block-reclaim stage.
     pub(crate) fn apply_storage_wal_reclaim_whole_sealed_pieces(
         &self,
         plan: StorageWalReclaimPlan,

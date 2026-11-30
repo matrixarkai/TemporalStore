@@ -4285,7 +4285,7 @@ impl LocalWriteAheadLogStore {
     ///
     /// This is the pass a periodic stage runs. The full pass rewrites the active piece every time
     /// (scan for the split, copy the survivors, fsync, rename): that rewrite was the whole of the
-    /// page stage's longest round. A sealed piece is never written again, so unlinking it needs
+    /// block-reclaim stage's longest round. A sealed piece is never written again, so unlinking it needs
     /// no copy, takes nothing a writer waits for beyond the listing, and leaves the active piece's
     /// descriptor and roll epoch untouched.
     pub fn gc_whole_sealed_pieces_before_sequence(

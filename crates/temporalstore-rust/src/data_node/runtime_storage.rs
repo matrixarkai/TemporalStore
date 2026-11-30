@@ -227,7 +227,7 @@ impl DataNodeRuntime {
             shard_id, options.follower_replay_cursors.clone(), options.raft_snapshot_refs.clone(),
         );
         super::task_execution::record_gc_phase(&self.inner, "wal_reclaim_plan", plan_started);
-        // WHOLE SEALED PIECES ONLY. The page stage runs every round, and the full pass rewrites
+        // WHOLE SEALED PIECES ONLY. The block-reclaim stage runs every round, and the full pass rewrites
         // the active piece every time (scan, copy the survivors, fsync, rename): that rewrite was
         // the stage's longest round. Explicit reclaim and the dump paths keep the full pass.
         let apply_started = std::time::Instant::now();
