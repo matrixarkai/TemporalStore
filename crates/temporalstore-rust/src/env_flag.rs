@@ -40,6 +40,26 @@ pub fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
+/// A flag read on the WRITE PATH, once per process.
+///
+/// `std::env::var` takes the process-wide environment lock and allocates the value, and a handful
+/// of flags were read that way on every write, inside the shard write guard -- every shard's writes
+/// meeting on one lock to ask a question whose answer cannot change after startup. Each such flag
+/// keeps its value in a `OnceLock` of its own: the first read pays, every later one is an atomic
+/// load. TEST BUILDS STILL READ THE ENVIRONMENT EVERY TIME, so a test that sets a flag for itself
+/// keeps seeing it. Only a flag no production code sets after startup may be read through this.
+pub fn startup_value<T: Copy>(cell: &'static std::sync::OnceLock<T>, read: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    {
+        let _ = cell;
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        *cell.get_or_init(read)
+    }
+}
+
 /// Read `name` as a boolean, falling back to `default` when it is unset, empty, or holds
 /// something outside the vocabulary.
 pub fn env_bool(name: &str, default: bool) -> bool {

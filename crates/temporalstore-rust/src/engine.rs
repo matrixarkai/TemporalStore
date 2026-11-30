@@ -7762,7 +7762,9 @@ fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
 /// (WAL-only fsync) + base-only recovery is the DEFAULT. This exists solely so an operator can
 /// revert the default in the field without a rebuild; steady state runs single-barrier.
 pub(crate) fn wal_legacy_recovery() -> bool {
-    env_flag_on("TS_WAL_LEGACY_RECOVERY")
+    // Asked several times on every write; read once per process (`startup_value`).
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::env_flag::startup_value(&LEGACY, || env_flag_on("TS_WAL_LEGACY_RECOVERY"))
 }
 
 /// On the write/ack path only the WAL takes a synchronous durability barrier; the served-index

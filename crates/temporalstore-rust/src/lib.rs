@@ -380,3 +380,6 @@ pub use wal::{
     WriteAheadLogRecord,
     WriteAheadLogRecordMetadata, WriteAheadLogStats, WRITE_AHEAD_LOG_FORMAT_VERSION,
 };
+
+#[cfg(test)]
+mod env_startup_flags_guard;
