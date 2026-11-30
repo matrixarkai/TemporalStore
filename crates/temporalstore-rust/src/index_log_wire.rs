@@ -167,6 +167,13 @@ pub struct ProtoMetaItem {
     /// and a catalog that silently lost a slab would be a slab nothing ever collects.
     #[prost(message, repeated, tag = "15")]
     pub overflow_slabs: Vec<ProtoSlabInfo>,
+    /// `MetaItem::dumped_wal_sequence`: the dumped log id the schema keeps in `start_wal_id`.
+    /// Ours is separate because `start_wal_id` already carries the base image's anchor.
+    #[prost(uint64, tag = "16")]
+    pub dumped_wal_sequence: u64,
+    /// `MetaItem::dumped_index_sequence`.
+    #[prost(uint64, tag = "17")]
+    pub dumped_index_sequence: u64,
 }
 
 /// One delta record.
@@ -376,6 +383,8 @@ impl ProtoMetaItem {
             start_wal_id: meta.start_wal_sequence,
             timestamp_ms: meta.timestamp_ms,
             slab_version: meta.slab_version,
+            dumped_wal_sequence: meta.dumped_wal_sequence,
+            dumped_index_sequence: meta.dumped_index_sequence,
             ..ProtoMetaItem::default()
         };
         for entry in &meta.slabs {
@@ -404,6 +413,8 @@ impl ProtoMetaItem {
             timestamp_ms: self.timestamp_ms,
             slabs,
             slab_version: self.slab_version,
+            dumped_wal_sequence: self.dumped_wal_sequence,
+            dumped_index_sequence: self.dumped_index_sequence,
         })
     }
 }

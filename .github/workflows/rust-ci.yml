@@ -429,6 +429,8 @@ jobs:
             lib:index_log::tests::malformed_keyed_mode_in_complete_frame_is_not_skipped_or_truncated:1 \
             lib:index_log::tests::keyed_snapshot_with_no_items_survives_log_reopen:1 \
             lib:index_log_wire::tests::legacy_protobuf_encoder_rejects_keyed_snapshots:1 \
+            lib:index_log_wire::tests::every_field_the_live_record_adds_is_load_bearing:1 \
+            lib:index_log::index_log_dumped_frontier_tests:::5 \
             bin:read_receipts::tests:::4 \
             bin:growth::tests:::5 \
             bin:memory_add_tests:::2 \
