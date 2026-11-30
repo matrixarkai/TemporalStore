@@ -658,17 +658,39 @@ pub(super) fn recover_owned_writers(
             if pending.is_some() {
                 continue;
             }
-            let reservation = fs::read(entry.path())?;
-            let owner = slab_owner(&reservation, id)?.ok_or_else(invalid_cursor)?;
+            // A reservation that cannot be read is damage to one shard's slab, not to the store:
+            // the shard is named by the slab's own header, and only that shard is fenced. With no
+            // readable name anywhere there is no shard to fence, so the open still fails.
+            let owner = match fs::read(entry.path()) {
+                Ok(reservation) => slab_owner(&reservation, id)?.ok_or_else(invalid_cursor)?,
+                Err(error) => {
+                    let HeaderName::Owner(owner) = read_header_name(&slab_path(root, id), id) else {
+                        return Err(error.into());
+                    };
+                    failed.entry(owner).or_insert_with(|| format!(
+                        "slab {id}: reservation of shard {owner} cannot be read: {error}"));
+                    continue;
+                }
+            };
             if let Some(slab) = slabs.get(&id).map(|slab| slab.clone()) {
                 if slab.state == BlockStoreSlabState::DelayedDestroy {
                     let Some(durable_namespace::Binding::Quarantine { name, .. }) = namespace.current.get(&id)
                         else { return Err(invalid_cursor().into()); };
                     let path = delayed_destroy_dir(root).join(name);
-                    let mut header = [0; OWNED_SLAB_HEADER_LEN];
-                    File::open(path)?.read_exact(&mut header)?;
-                    if slab_owner(&header, id)? != Some(owner) {
-                        return Err(invalid_cursor().into());
+                    // The reservation names the owner, so a quarantined file that cannot be opened
+                    // or read, or whose header names no shard, fences that owner alone. A header
+                    // naming ANOTHER shard or slab is an identity question and still fails the open.
+                    match read_header_name(&path, id) {
+                        HeaderName::Owner(named) if named == owner => {}
+                        HeaderName::Owner(_) | HeaderName::OtherSlab => {
+                            return Err(invalid_cursor().into());
+                        }
+                        HeaderName::Unreadable => {
+                            failed.entry(owner).or_insert_with(|| format!(
+                                "{}: quarantined slab {id} of shard {owner} cannot be read at {}",
+                                invalid_cursor(), path.display()));
+                            continue;
+                        }
                     }
                     slabs.get_mut(&id).expect("recovered quarantined record").owner_shard_id = Some(owner);
                 } else if slab.state != BlockStoreSlabState::Purged
@@ -708,6 +730,38 @@ pub(super) fn recover_owned_writers(
         }
     }
     Ok(RecoveredWriters { writers, highest, failed })
+}
+
+/// What a slab file's ownership header says about the file, read at open.
+enum HeaderName {
+    /// A valid header for this slab, naming its owning shard.
+    Owner(u64),
+    /// A valid header for a DIFFERENT slab: the file is not this slab.
+    OtherSlab,
+    /// The file cannot be opened or read, or its header is absent or damaged.
+    Unreadable,
+}
+
+fn read_header_name(path: &Path, id: u64) -> HeaderName {
+    let mut header = [0; OWNED_SLAB_HEADER_LEN];
+    if File::open(path).and_then(|mut file| file.read_exact(&mut header)).is_err() {
+        return HeaderName::Unreadable;
+    }
+    match slab_owner(&header, id) {
+        Ok(Some(owner)) => HeaderName::Owner(owner),
+        Ok(None) => HeaderName::Unreadable,
+        // `slab_owner` refuses both a damaged header and a header for another slab. Only an
+        // intact header (its checksum holds) naming another id is an identity mismatch.
+        Err(_) => {
+            let stored_id = u64::from_le_bytes(header[8..16].try_into().unwrap());
+            let checksum = u32::from_le_bytes(header[24..28].try_into().unwrap());
+            if stored_id != id && checksum == crate::checksum::crc32c(&header[..24]) {
+                HeaderName::OtherSlab
+            } else {
+                HeaderName::Unreadable
+            }
+        }
+    }
 }
 
 /// What reopen recovered: the writers that resumed, the highest id any reservation fences, and
@@ -2404,6 +2458,85 @@ mod tests {
         let next = reopened.append_block_of_object_for_shard(9, b"next", None, None, 1)
             .unwrap_or_else(|error| panic!("shard 9 append: {error}; {state}"));
         assert_eq!(reopened.read(&next).unwrap(), b"next");
+    }
+
+    /// Put a directory where a file was, so every read of it fails whatever the permissions.
+    fn make_unreadable(path: &Path) {
+        fs::remove_file(path).unwrap();
+        fs::create_dir(path).unwrap();
+    }
+
+    /// Reopen: the store itself is up, exactly `fenced` is fenced, and shard 9 still writes.
+    fn assert_only_fenced(reopened: &BlockStore, fenced: u64) {
+        let state = recovery_state(reopened);
+        {
+            let directory = reopened.owned_directory.read();
+            assert!(directory.recovery_error.is_none(), "the store must open: {state}");
+            assert_eq!(directory.failed_owners.keys().copied().collect::<Vec<_>>(), vec![fenced], "{state}");
+        }
+        let next = reopened.append_block_of_object_for_shard(9, b"nine again", None, None, 1)
+            .unwrap_or_else(|error| panic!("shard 9 append: {error}; {state}"));
+        assert_eq!(reopened.read(&next).unwrap(), b"nine again");
+        assert!(reopened.append_block_of_object_for_shard(fenced, b"refused", None, None, 9).is_err(), "{state}");
+    }
+
+    #[test]
+    fn an_unreadable_reservation_fences_only_the_shard_its_slab_names() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = BlockStore::new(root);
+        let seven = store.append_block_of_object_for_shard(7, b"seven", None, None, 0).unwrap();
+        let nine = store.append_block_of_object_for_shard(9, b"nine", None, None, 0).unwrap();
+        store.sync_durable().unwrap();
+        drop(store);
+        make_unreadable(&reservation_path(root, seven.block_slab_id()));
+
+        let reopened = BlockStore::new(root);
+        assert_eq!(reopened.read(&nine).unwrap(), b"nine", "{}", recovery_state(&reopened));
+        assert_only_fenced(&reopened, 7);
+    }
+
+    #[test]
+    fn an_unreadable_reservation_whose_slab_names_no_shard_still_fails_the_open() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = BlockStore::new(root);
+        let seven = store.append_block_of_object_for_shard(7, b"seven", None, None, 0).unwrap();
+        store.append_block_of_object_for_shard(9, b"nine", None, None, 0).unwrap();
+        store.sync_durable().unwrap();
+        drop(store);
+        make_unreadable(&reservation_path(root, seven.block_slab_id()));
+        zero_slab_file(root, seven.block_slab_id());
+
+        let reopened = BlockStore::new(root);
+        let state = recovery_state(&reopened);
+        assert!(reopened.owned_directory.read().recovery_error.is_some(), "no shard to fence: {state}");
+        assert!(reopened.append_block_of_object_for_shard(9, b"nine again", None, None, 1).is_err(), "{state}");
+    }
+
+    #[test]
+    fn a_quarantined_slab_that_cannot_be_read_fences_only_its_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = BlockStore::new(root);
+        let old = store.append_block_of_object_for_shard(7, b"retire", None, None, 0).unwrap().block_slab_id();
+        store.roll_slab_for_shard(7).unwrap();
+        let nine = store.append_block_of_object_for_shard(9, b"nine", None, None, 0).unwrap();
+        let removal = store.gc_slabs_before_with_live_refs_delayed_destroy(u64::MAX, []).unwrap();
+        assert!(!removal.delayed_destroy_block_slab_ids.contains(&nine.block_slab_id()), "{removal:?}");
+        assert!(removal.delayed_destroy_block_slab_ids.contains(&old), "{removal:?}");
+        store.sync_durable().unwrap();
+        drop(store);
+        let quarantined: Vec<_> = fs::read_dir(delayed_destroy_dir(root)).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .collect();
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+        make_unreadable(&quarantined[0]);
+
+        let reopened = BlockStore::new(root);
+        assert_eq!(reopened.read(&nine).unwrap(), b"nine", "{}", recovery_state(&reopened));
+        assert_only_fenced(&reopened, 7);
     }
 
     #[test]
