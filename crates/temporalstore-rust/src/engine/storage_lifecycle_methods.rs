@@ -1999,6 +1999,14 @@ impl TemporalEngine {
         if pins.is_empty() {
             return false;
         }
+        // A frontier the last dump recorded bounds every bucket whose claim is unknown, and the round
+        // takes its plan from that frontier or the claims (`storage_wal_reclaim_plan_for_round`), so
+        // none of them pins the attempt.
+        if self.shards.with_state(shard_id, |shard| shard.is_some_and(|shard| shard.dumped_log_frontier.is_some()))
+            || matches!(self.index_log_store.dumped_wal_sequence(shard_id), Ok(Some(_)))
+        {
+            return false;
+        }
         let Ok(manifests) = list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id) else {
             return false;
         };
@@ -2013,6 +2021,34 @@ impl TemporalEngine {
             }
         }
         !pins.is_empty()
+    }
+
+    /// THE RECLAIM PLAN A MAINTENANCE ROUND TAKES: from the frontier the last dump recorded, else from
+    /// the dirty buckets' claims (bounded by the frontier recorded in the index log), else the whole
+    /// plan. The first two list no block and read no dump manifest; each is never above the whole
+    /// plan's frontier except where the recorded frontier bounds a bucket whose claim is unknown (see
+    /// [`Self::storage_wal_reclaim_plan_from_claims`]). Counted as a plan build whichever answers, so
+    /// "a reclaim plan was built this round" keeps meaning what it meant.
+    pub(crate) fn storage_wal_reclaim_plan_for_round(
+        &self,
+        shard_id: ShardId,
+        follower_replay_cursors: Vec<BucketDumpFollowerReplayCursor>,
+        raft_snapshot_refs: Vec<BucketDumpRaftSnapshotRef>,
+    ) -> StorageWalReclaimPlan {
+        let answered = self
+            .storage_wal_reclaim_plan_from_dumped_frontier(shard_id, &follower_replay_cursors, &raft_snapshot_refs)
+            .or_else(|| {
+                self.storage_wal_reclaim_plan_from_claims(shard_id, &follower_replay_cursors, &raft_snapshot_refs)
+            });
+        match answered {
+            Some(plan) => {
+                WAL_RECLAIM_PLAN_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(test)]
+                CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS.with(|plans| plans.set(plans.get() + 1));
+                plan
+            }
+            None => self.storage_wal_reclaim_plan(shard_id, follower_replay_cursors, raft_snapshot_refs),
+        }
     }
 
     pub fn storage_wal_reclaim_plan(

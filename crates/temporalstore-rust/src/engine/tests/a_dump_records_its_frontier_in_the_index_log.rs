@@ -90,6 +90,44 @@ fn the_recorded_frontier_survives_a_reopen() {
     assert_eq!(durable(&reopened), Some(recorded), "the index log lost the dumped frontier across a reopen");
 }
 
+/// THE ROUND AFTER A RELOAD: the in-memory frontier is gone and a bucket's claim is unknown, yet the
+/// round's plan comes from the recorded frontier and lists no block. The control records nothing, and
+/// the same round has to build the whole plan, which lists the dirty buckets' blocks.
+#[test]
+fn after_a_reload_a_round_with_an_unknown_claim_lists_no_block() {
+    let run = |record: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = open(dir.path());
+            for item in 0..16 {
+                set(&engine, &format!("reloaded-{item:02}"), &[b'a'; 48]);
+            }
+            dump_everything(&engine, record);
+        }
+        let engine = open(dir.path());
+        assert_eq!(in_memory(&engine), None, "a load starts with no in-memory frontier");
+        let key = "written-after-the-reload";
+        set(&engine, key, b"after");
+        let bucket = engine.routing_bucket_for_key(1, key);
+        engine.shards.with_state_mut(1, |state| {
+            let mut node = state.unwrap().bucket_index.bucket_map.get_mut(&bucket).unwrap();
+            node.first_dirty_index_log_sequence = 0;
+        });
+        crate::engine::reset_live_block_scan_entries();
+        let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+        (crate::engine::live_block_scan_entries(), plan, durable(&engine))
+    };
+
+    let (control_visits, _, nothing) = run(false);
+    assert_eq!(nothing, None, "the plant must leave no frontier recorded");
+    assert!(control_visits > 0, "with nothing recorded the round must build the whole plan");
+
+    let (visits, plan, recorded) = run(true);
+    let (wal, _) = recorded.expect("the dump recorded a frontier");
+    assert_eq!(visits, 0, "the recorded frontier could answer, yet the round listed blocks");
+    assert!(plan.durable_bucket_generation_frontier_wal_sequence <= wal, "{plan:?}");
+}
+
 /// THE READER: a dirty bucket with no index claim -- the state a replay leaves -- is bounded by the
 /// recorded frontier. The control is the same state with no frontier recorded, where the claims
 /// still cannot answer.
