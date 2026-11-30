@@ -986,9 +986,26 @@ fn record_pressure_phases(
         // dirty bucket, because `dirty_bucket_pressure` shipped at 1.
         let wal_bytes_pressure = options.min_undumped_wal_bytes > 0
             && pressure.wal_bytes >= options.min_undumped_wal_bytes;
-        let dump_pressure = pressure.dirty_bucket_count >= options.dirty_bucket_pressure.max(1)
+        let gate_pressure = pressure.dirty_bucket_count >= options.dirty_bucket_pressure.max(1)
             || pressure.undumped_wal_records >= options.min_undumped_wal_records.max(1)
             || wal_bytes_pressure;
+        // THE INDEX LOG'S FORCED DUMP IS THIS STAGE'S TOO, under the same per-round cap. The index
+        // log is truncated only up to the dump frontier, so once it reaches max(1 MiB, the last
+        // image) a dump has to be taken whatever the write-ahead log's gate says, or that log grows
+        // without bound. It is re-read every round, so while the log stays over its floor every
+        // round with dirty buckets dumps another capped slice, and the log drains in
+        // ceil(dirty / cap) rounds once writes stop.
+        let index_log_floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+        let index_log_bytes = self.inner.engine.index_log_store().log_len_bytes(shard_id);
+        let index_log_dump_at = index_log_floor.max(self.inner.engine.latest_bucket_dump_image_bytes(shard_id));
+        let index_log_over_floor = index_log_floor != 0
+            && index_log_forces_dump(index_log_bytes, index_log_floor, index_log_dump_at);
+        #[cfg(test)]
+        let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
+        self.inner.stats.lock().expect("runtime stats lock poisoned")
+            .storage_manager_index_log_bytes_over_floor =
+            if index_log_over_floor { index_log_bytes.saturating_sub(index_log_dump_at) } else { 0 };
+        let dump_pressure = gate_pressure || index_log_over_floor;
         let cache_pressure = pressure.cache_memory_bytes
             >= options.cache_memory_bytes_pressure.max(1)
             || pressure.cache_disk_bytes >= options.cache_disk_bytes_pressure.max(1);
@@ -1015,8 +1032,10 @@ fn record_pressure_phases(
                 shard_id,
                 selected_dump_buckets: Vec::new(),
                 max_dump_buckets_per_round: options.max_dump_buckets_per_round,
-                min_undumped_wal_records: options.min_undumped_wal_records,
-                min_undumped_wal_bytes: options.min_undumped_wal_bytes,
+                // An index log over its floor forces the dump: thresholds of zero, which the
+                // plan's own gate (`dump_gate_delays`) reads as "never wait".
+                min_undumped_wal_records: if index_log_over_floor { 0 } else { options.min_undumped_wal_records },
+                min_undumped_wal_bytes: if index_log_over_floor { 0 } else { options.min_undumped_wal_bytes },
                 purge_delayed_destroy: false,
                 purge_delayed_destroy_slab_ids: None,
                 prune_bucket_dump_manifests: false,
@@ -1044,6 +1063,10 @@ fn record_pressure_phases(
                     .expect("runtime stats lock poisoned");
                 stats.dump_runs += 1;
                 stats.storage_manager_reclaim_wal_runs += 1;
+                if !gate_pressure {
+                    // Only the index log asked for this one.
+                    stats.storage_manager_wal_stage_dumps_forced_by_index_log += 1;
+                }
                 let dump_us = dump_started.elapsed().as_micros() as u64;
                 stats.storage_manager_dump_buckets = stats
                     .storage_manager_dump_buckets
