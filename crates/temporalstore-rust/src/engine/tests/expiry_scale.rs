@@ -3,6 +3,15 @@
 
 //! Expiry at scale: a round costs the DUE set, not the keyspace.
 //!
+//! SCOPE, since the periodic in-memory expire became a bucket cursor
+//! (`in_memory_expiry_scan`, pinned by
+//! `the_periodic_in_memory_expire_walks_a_bucket_cursor_and_restarts_after_an_empty_scan`):
+//! everything below is about the EXPLICIT sweep (`sweep_expired_records_with_request`) and the
+//! cold half of the maintenance round, which still read the deadline-ordered index. The periodic
+//! in-memory half walks `max_hot_buckets_per_round` buckets a round, so a due key there is found
+//! when the cursor reaches its bucket. A read never returns it meanwhile: every command arm drops
+//! an expired key first (`drop_if_expired`).
+//!
 //! WHAT IS BEING DEFENDED. `expiry_by_deadline` is a `BTreeMap<(deadline_ms, key), ()>` kept
 //! beside the key-ordered `expires_at_ms`. Because it is ordered by deadline, the keys that are
 //! due are a PREFIX of it, so the sweep reads `due_window` -- which stops at the first deadline in

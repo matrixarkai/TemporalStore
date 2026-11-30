@@ -291,6 +291,66 @@ pub(super) fn expiry_record_is_hot(shard: &ShardState, key: &str) -> bool {
     !shard.bucket_index.released_buckets.contains(&bucket) && record_exists_exact(shard, key)
 }
 
+/// THE IN-MEMORY EXPIRE SCAN: a cursor over routing buckets, `limit` buckets a round.
+///
+/// Each round takes the next `limit` buckets after `after` in bucket order. A bucket that is not
+/// in memory (released) is passed over and still counts toward `limit`. In every in-memory bucket,
+/// every object is checked against its own deadline, and each one that is due is selected. When
+/// the scan comes back EMPTY, because the cursor has reached the last bucket, the next cursor is
+/// `None`, so the following round starts over from the first bucket. A round therefore costs
+/// `limit` buckets whether or not anything is due, and a due key is found when the cursor reaches
+/// its bucket.
+///
+/// Returns the due `(key, deadline)` pairs, the cursor for the next round, and how many buckets
+/// this round scanned.
+pub(super) fn in_memory_expiry_scan(
+    shard: &ShardState,
+    now: u64,
+    limit: usize,
+    after: Option<u32>,
+) -> (Vec<(String, u64)>, Option<u32>, usize) {
+    let buckets: Vec<_> = shard.bucket_index.bucket_map.range_after(after).take(limit).collect();
+    let Some((last, _)) = buckets.last() else {
+        return (Vec::new(), None, 0);
+    };
+    let next = Some(**last);
+    let mut selected = Vec::new();
+    let mut seen: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
+    for (routing_bucket, bucket) in &buckets {
+        if !bucket.in_memory() {
+            continue;
+        }
+        seen.clear();
+        super::storage_bucket_internals::visit_owned_bucket_live_block_entries(
+            shard, routing_bucket, bucket,
+            |entry| {
+                if !seen.insert(Arc::clone(&entry.object_key)) {
+                    return;
+                }
+                match shard.expires_at_ms().get(&*entry.object_key) {
+                    Some(&deadline) if deadline != 0 && deadline <= now => {
+                        selected.push((entry.object_key.to_string(), deadline));
+                    }
+                    _ => {}
+                }
+            },
+        );
+    }
+    (selected, next, buckets.len())
+}
+
+/// The hot expire cursor, stored in the hot slot of `expiry_scan_positions`: the routing bucket
+/// the last round stopped at, in the first element. The second element is unused by this scan.
+pub(super) fn hot_expiry_bucket_cursor(shard: &ShardState) -> Option<u32> {
+    shard.expiry_scan_positions[0]
+        .as_ref()
+        .and_then(|(bucket, _)| u32::try_from(*bucket).ok())
+}
+
+fn hot_expiry_bucket_position(cursor: Option<u32>) -> Option<(u64, Arc<str>)> {
+    cursor.map(|bucket| (u64::from(bucket), Arc::from("")))
+}
+
 #[cfg(test)]
 thread_local! {
     static RECLAIM_REPORT_LIVE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1733,8 +1793,27 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     shard.expiry_scan_positions[class].as_ref(), keep,
                 )
             };
-            let (hot_selected, next_hot) = select(0, hot_limit, true);
-            let (cold_selected, next_cold) = select(1, cold_limit, false);
+            // THE IN-MEMORY HALF IS A BUCKET CURSOR on the maintenance path: `hot_limit` buckets a
+            // round, every object in each in-memory bucket checked against its own deadline
+            // (`in_memory_expiry_scan`). An explicit sweep keeps reading the whole due prefix.
+            let (hot_selected, next_hot_bucket, hot_buckets_walked) = if zero_disables {
+                if hot_limit == 0 {
+                    (Vec::new(), hot_expiry_bucket_cursor(shard), 0)
+                } else {
+                    in_memory_expiry_scan(shard, now, hot_limit, hot_expiry_bucket_cursor(shard))
+                }
+            } else {
+                let (selected, _) = select(0, hot_limit, true);
+                let walked = selected.len();
+                (selected, None, walked)
+            };
+            let (mut cold_selected, next_cold) = select(1, cold_limit, false);
+            // A key the bucket scan already took is not expired twice.
+            if !hot_selected.is_empty() && !cold_selected.is_empty() {
+                let taken: std::collections::HashSet<&str> =
+                    hot_selected.iter().map(|(key, _)| key.as_str()).collect();
+                cold_selected.retain(|(key, _)| !taken.contains(key.as_str()));
+            }
             EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.select, phase);
             let mut expired_records_removed = 0;
             let mut skipped_records = 0usize;
@@ -1931,7 +2010,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             // An append error leaves the previous positions intact so unlogged work can retry.
             // Policy-disabled cold scans still report skipped work, without advancing cold expiry.
             if zero_disables {
-                shard.expiry_scan_positions[0] = next_hot;
+                shard.expiry_scan_positions[0] = hot_expiry_bucket_position(next_hot_bucket);
                 shard.expiry_scan_positions[1] = if request.load_cold_buckets { next_cold } else { None };
             }
             // Admit deltas before releasing the owner. The whole-image measurement
@@ -1955,7 +2034,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let report = ShardExpirySweepReport {
                 shard_id: request.shard_id,
                 expired_records_removed,
-                hot_buckets_scanned: hot_selected.len(),
+                hot_buckets_scanned: hot_buckets_walked,
                 cold_buckets_scanned: cold_selected.len(),
                 scanned_records: hot_selected.len().saturating_add(cold_selected.len()),
                 skipped_records,
