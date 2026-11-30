@@ -236,6 +236,11 @@ pub struct DataNodeRuntimeStats {
     /// summed over rounds, so a stage that never runs shows up as a number and not as silence.
     #[serde(default)]
     pub storage_manager_stage_skips: u64,
+    /// `storage_manager_stage_skips` by reason (`reclaim_wal_no_pressure`,
+    /// `compact_pages_nothing_to_relocate`, ...), summed over rounds, so a stage that never runs
+    /// says which gate kept it out.
+    #[serde(default)]
+    pub storage_manager_stage_skip_reasons: std::collections::BTreeMap<String, u64>,
     /// Rounds that took longer than the loop interval, so the loop never idled.
     #[serde(default)]
     pub storage_manager_overrun_rounds: u64,
@@ -2438,6 +2443,7 @@ struct MutableRuntimeStats {
     storage_manager_evict_runs: u64,
     storage_manager_failed_rounds: u64,
     storage_manager_stage_skips: u64,
+    storage_manager_stage_skip_reasons: std::collections::BTreeMap<String, u64>,
     storage_manager_overrun_rounds: u64,
     storage_manager_retention_owners_configured: u64,
     storage_manager_round_us_total: u64,

@@ -858,11 +858,14 @@ fn record_pressure_phases(
         // this loop did not, and the stages it runs are the ones that change the most.
         // Declined, not failed: the next round after recovery runs normally.
         if self.inner.engine.shard_is_recovering(shard_id) {
-            self.inner
-                .stats
-                .lock()
-                .expect("runtime stats lock poisoned")
-                .storage_manager_stage_skips += 1;
+            {
+                let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+                stats.storage_manager_stage_skips += 1;
+                *stats
+                    .storage_manager_stage_skip_reasons
+                    .entry("shard_recovering".to_string())
+                    .or_insert(0) += 1;
+            }
             return (StorageManagerLoopReport {
                 shard_id,
                 pressure: StorageManagerPressureSnapshot::default(),
@@ -1764,21 +1767,12 @@ fn record_pressure_phases(
         // not a missed purge: the next round's plan lists it.
         let index_log_floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
         //
-        // NO DUMP TO MAKE has two forms: nothing dirty and nothing undumped, or a dirty shard that
-        // the byte gate holds back. The second is the busy shard under the gate, which used to pay
-        // three whole-shard plan builds a round to learn that the gate would decline. The decision
-        // is the one the plan itself makes (`dump_gate_delays`), read off the round's own counters.
-        // A log below the floor also rules out the forced dump, which needs at least the floor.
-        let index_dump_held_back = crate::engine::dump_gate_delays(
-            options.min_undumped_wal_records,
-            options.min_undumped_wal_bytes,
-            pressure.undumped_wal_records,
-            pressure.wal_bytes,
-        );
+        // NO DUMP TO MAKE whenever the index log is below its floor: this stage dumps only for its
+        // own log (see the dump request below), so a dirty shard or an open write-ahead-log gate is
+        // the reclaim_wal stage's work, not this one's. A log below the floor rules out the forced
+        // dump, which needs at least the floor.
         let index_gc_idle_apart_from_quarantine = !resumed_index_prefix && options.enable_index_gc
             && index_log_floor != 0
-            && ((pressure.dirty_bucket_count == 0 && pressure.undumped_wal_records == 0)
-                || index_dump_held_back)
             && !index_gc_pressure
             && self
                 .inner
@@ -1796,17 +1790,15 @@ fn record_pressure_phases(
                 .storage_manager_index_gc_runs += 1;
             executed_stages.push("reclaim_index".to_string());
         } else if options.enable_index_gc {
-            // THE DUMP IS GATED LIKE THE WAL STAGE'S, NOT FORCED EVERY ROUND.
+            // THE DUMP IS FORCED ONLY BY THIS STAGE'S OWN LOG.
             //
-            // A manifest embeds the whole shard index, so every dump this stage forced cost
-            // O(shard) bytes however few buckets were dirty: measured per-SET bytes written
-            // grew with run length (one dump per round, each larger than the last) while the
-            // per-op families stayed flat. So the shipped byte gate decides here, as it does
-            // in the WAL stage, and a dump is forced only when the index log itself has
-            // outgrown the floor the collector declines below, which is the one case where
-            // waiting would let that log grow without bound (its truncation rides on the
-            // dump frontier). Replay bound: the index log can reach max(1 MiB, last image)
-            // before a forced dump.
+            // A manifest embeds the whole shard index, so every dump this stage wrote cost
+            // O(shard) bytes however few buckets were dirty. A dump is therefore taken here only
+            // when the index log itself has outgrown the floor the collector declines below,
+            // which is the one case where waiting would let that log grow without bound (its
+            // truncation rides on the dump frontier). Replay bound: the index log can reach
+            // max(1 MiB, last image) before a forced dump. Dumps driven by the write-ahead log's
+            // byte gate are the reclaim_wal stage's (capped per round), not this stage's.
             //
             // The floor scales with the last image. A dump costs about one image of bytes, so
             // forcing one per fixed 1 MiB of index log made bytes written per SET grow with the
@@ -1821,30 +1813,29 @@ fn record_pressure_phases(
                 index_log_floor,
                 last_image_bytes,
             );
+            // THIS STAGE DUMPS ONLY FOR ITS OWN LOG. It used to dump on the write-ahead log's
+            // gate as well, uncapped, which made it a second, unbounded owner of WAL-driven dumps:
+            // whichever of it and the reclaim_wal stage saw the shared gate open first dumped the
+            // whole dirty set, and in a long run (e18a) this stage won every time -- reclaim_wal
+            // ran 0 rounds while this one ran 79, some for minutes. WAL-driven dumps belong to the
+            // reclaim_wal stage, which caps them per round. Here a dump is taken only when the
+            // index log is over its floor (records at 0 and bytes at 0 force it; see
+            // `dump_gate_delays`); otherwise the record arm at `u64::MAX` and the byte arm at 0
+            // both say wait, so the plan selects no bucket and no dump is written.
             let (dump_min_records, dump_min_bytes) = if index_log_over_floor {
                 (0, 0)
             } else {
-                (options.min_undumped_wal_records, options.min_undumped_wal_bytes)
+                (u64::MAX, 0)
             };
             let index_gc_request = StorageLifecycleRequest {
                 item_amplification_full_dump_ppm: 0,
                 shard_id,
                 selected_dump_buckets: Vec::new(),
-                // UNBOUNDED, and load-bearing -- do not cap this.
-                //
-                // Capping it was tried and it stopped index-log reclaim dead: 16,000 records
-                // before a round, 16,000 after. The reason is COVERAGE, not the commit check:
-                // `wal_plan.safe_to_reclaim` needs a durable manifest for every live generation,
-                // and this whole-dirty-set dump is what produces one. Bound it and the frontier
-                // never advances -- the #1439 finding seen from the other side.
-                //
-                // The consequence is that `max_dump_buckets_per_round` bounds the reclaim_wal
-                // and reclaim_memory stages, not a ROUND: this stage still dumps the whole dirty
-                // set by default.
-                //
-                // #1516 fixed the frozen frontier that made a bounded dump fail to advance the
-                // floor, so the cap is now reachable and its effect is measurable rather than
-                // assumed. Defaults to 0, which is exactly the behaviour above.
+                // Applies to the FORCED dump only (the only dump this stage still takes), which is
+                // uncapped by default (0): it is the backstop that keeps the index log bounded.
+                // Coverage for `wal_plan.safe_to_reclaim` (#1439) otherwise comes from the
+                // reclaim_wal stage's capped dumps plus manifest pruning; #1516 fixed the frozen
+                // frontier that once made a capped dump fail to advance the floor.
                 max_dump_buckets_per_round: options.index_gc_max_dump_buckets_per_round,
                 min_undumped_wal_records: dump_min_records,
                 min_undumped_wal_bytes: dump_min_bytes,
@@ -2290,6 +2281,12 @@ fn record_pressure_phases(
             // all-shards scheduler throws the report away, and before this the only trace of a
             // failed or skipped stage on a shipped server was a log line.
             stats.storage_manager_stage_skips += skipped_stages.len() as u64;
+            for reason in &skipped_stages {
+                *stats
+                    .storage_manager_stage_skip_reasons
+                    .entry(reason.clone())
+                    .or_insert(0) += 1;
+            }
             if !status.ok {
                 stats.storage_manager_failed_rounds += 1;
             }
