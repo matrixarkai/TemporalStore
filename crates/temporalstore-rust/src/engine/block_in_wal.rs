@@ -585,56 +585,122 @@ impl Drop for ShardRegistrations {
     }
 }
 
-#[derive(Default)]
-struct RegistrationRegistry {
-    stores: HashMap<usize, HashMap<ShardId, ShardRegistrations>>,
+/// ONE CELL PER (BLOCK STORE, SHARD), EACH UNDER ITS OWN LOCK -- the logical locator.
+///
+/// Every shard's registrations sat in one process-wide `Mutex`, taken on every write that stages a
+/// named block and on every WAL-resident read that misses the physical locator, inside the shard
+/// write guard. Every operation names one (store, shard), so each now locks that cell alone; the
+/// cell map is published whole and read with no lock, and a cell is added under `structure` the
+/// first time its shard registers a block.
+///
+/// A CELL IS NEVER DROPPED BEFORE ITS STORE CLOSES (as with the physical locator): an emptied
+/// shard keeps its empty cell and `clear_shard` empties the cell in place, so a writer that fetched
+/// a cell never registers into one that left the map. Only `clear_logical_store` removes cells,
+/// emptying each under its lock first. Lock order where both are taken: logical cell, then
+/// physical cell -- the order the two process-wide locks had.
+struct LogicalCells {
+    map: arc_swap::ArcSwap<HashMap<(usize, ShardId), Arc<Mutex<ShardRegistrations>>>>,
+    structure: Mutex<()>,
 }
 
-impl RegistrationRegistry {
-    fn shard(&self, owner: usize, shard: ShardId) -> Option<&ShardRegistrations> {
-        self.stores.get(&owner)?.get(&shard)
-    }
+fn logical_cells() -> &'static LogicalCells {
+    static CELLS: OnceLock<LogicalCells> = OnceLock::new();
+    CELLS.get_or_init(|| LogicalCells { map: arc_swap::ArcSwap::from_pointee(HashMap::new()), structure: Mutex::new(()) })
+}
 
-    fn shard_mut(&mut self, owner: usize, shard: ShardId) -> &mut ShardRegistrations {
-        self.stores.entry(owner).or_default().entry(shard).or_insert_with(|| {
-            ShardRegistrations::new(owner, shard)
-        })
-    }
+/// The shard's logical cell, if it ever registered a block. No lock.
+fn logical_cell(owner: usize, shard: ShardId) -> Option<Arc<Mutex<ShardRegistrations>>> {
+    logical_cells().map.load().get(&(owner, shard)).cloned()
+}
 
-    fn entries(&self, owner: usize, shard: ShardId)
-        -> impl Iterator<Item = (&BlockKey, &Registration)>
-    {
-        self.shard(owner, shard).into_iter().flat_map(|entries| entries.iter()).inspect(|_| {
-            #[cfg(test)]
-            REGISTRATION_QUERY_VISITS.with(|count| count.set(count.get() + 1));
-        })
+fn logical_cell_or_insert(owner: usize, shard: ShardId) -> Arc<Mutex<ShardRegistrations>> {
+    if let Some(cell) = logical_cell(owner, shard) {
+        return cell;
     }
+    let cells = logical_cells();
+    let _structure = cells.structure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cell) = cells.map.load().get(&(owner, shard)) {
+        return cell.clone();
+    }
+    let cell = Arc::new(Mutex::new(ShardRegistrations::new(owner, shard)));
+    let mut next = HashMap::clone(&cells.map.load());
+    next.insert((owner, shard), cell.clone());
+    cells.map.store(Arc::new(next));
+    cell
+}
 
-    fn remove_shard(&mut self, owner: usize, shard: ShardId) {
-        if let Some(shards) = self.stores.get_mut(&owner) {
-            shards.remove(&shard);
-            if shards.is_empty() {
-                self.stores.remove(&owner);
-            }
+fn clear_logical_store(owner: usize) {
+    let cells = logical_cells();
+    let removed: Vec<_> = {
+        let _structure = cells.structure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = cells.map.load();
+        let removed: Vec<_> = current.iter()
+            .filter(|((store, _), _)| *store == owner)
+            .map(|(key, cell)| (*key, cell.clone()))
+            .collect();
+        if !removed.is_empty() {
+            let mut next = HashMap::clone(&current);
+            next.retain(|(store, _), _| *store != owner);
+            cells.map.store(Arc::new(next));
         }
-    }
-
-    fn remove(&mut self, owner: usize, shard: ShardId, key: &BlockKey) {
-        let empty = self.stores.get_mut(&owner).and_then(|shards| shards.get_mut(&shard))
-            .map(|entries| {
-                entries.remove(key);
-                entries.release_empty_capacity();
-                entries.is_empty() && entries.folded_counts.is_none()
-            }).unwrap_or(false);
-        if empty {
-            self.remove_shard(owner, shard);
-        }
+        removed
+    };
+    for ((_, shard), cell) in removed {
+        let emptied = match cell.lock() {
+            Ok(mut entries) => std::mem::replace(&mut *entries, ShardRegistrations::new(owner, shard)),
+            Err(_) => continue,
+        };
+        drop(emptied);
     }
 }
 
-fn registry() -> &'static Mutex<RegistrationRegistry> {
-    static REGISTRY: OnceLock<Mutex<RegistrationRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(RegistrationRegistry::default()))
+/// A shard's registrations, counted per visit in tests (the walk the retirement pass pays for).
+fn counted_entries(entries: &ShardRegistrations) -> impl Iterator<Item = (&BlockKey, &Registration)> {
+    entries.iter().inspect(|_| {
+        #[cfg(test)]
+        REGISTRATION_QUERY_VISITS.with(|count| count.set(count.get() + 1));
+    })
+}
+
+/// A test-only view with the old table's shape: `shard` locks one cell, and reports a cell holding
+/// nothing a reader could see (empty, no fold tracking -- what the table used to drop) as absent.
+#[cfg(test)]
+struct RegistryView {
+    cells: Arc<HashMap<(usize, ShardId), Arc<Mutex<ShardRegistrations>>>>,
+}
+
+#[cfg(test)]
+impl RegistryView {
+    fn shard(&self, owner: usize, shard: ShardId) -> Option<std::sync::MutexGuard<'_, ShardRegistrations>> {
+        let guard = self.cells.get(&(owner, shard))?.lock().unwrap();
+        (!(guard.is_empty() && guard.folded_counts.is_none())).then_some(guard)
+    }
+
+    fn entries(&self, owner: usize, shard: ShardId) -> std::vec::IntoIter<(BlockKey, Registration)> {
+        self.shard(owner, shard)
+            .map(|entries| counted_entries(&entries).map(|(key, location)| (key.clone(), location.clone())).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+    }
+
+    fn has_store(&self, owner: usize) -> bool {
+        self.cells.keys().any(|(store, shard)| *store == owner && self.shard(owner, *shard).is_some())
+    }
+}
+
+#[cfg(test)]
+struct TestRegistry;
+
+#[cfg(test)]
+impl TestRegistry {
+    fn lock(&self) -> Result<RegistryView, std::convert::Infallible> {
+        Ok(RegistryView { cells: logical_cells().map.load_full() })
+    }
+}
+
+#[cfg(test)]
+fn registry() -> TestRegistry {
+    TestRegistry
 }
 
 #[cfg(test)]
@@ -781,19 +847,19 @@ fn register_record_locations(
         (key, location)
     }));
     folded.reserve(expected - folded.len());
-    if all_physical {
-        if let Ok(map) = registry().lock() {
-            if map.shard(block_store.store_id(), shard_id).is_none_or(|entries| entries.is_empty()) {
-                return folded;
-            }
-        }
+    if all_physical
+        && logical_cell(block_store.store_id(), shard_id)
+            .is_none_or(|cell| cell.lock().is_ok_and(|entries| entries.is_empty()))
+    {
+        return folded;
     }
     let names = names.unwrap_or_else(build_names);
-    if let Ok(mut map) = registry().lock() {
-        if all_physical && map.shard(block_store.store_id(), shard_id).is_none_or(|entries| entries.is_empty()) {
+    let cell = logical_cell_or_insert(block_store.store_id(), shard_id);
+    if let Ok(mut guard) = cell.lock() {
+        if all_physical && guard.is_empty() {
             return folded;
         }
-        let entries = map.shard_mut(block_store.store_id(), shard_id);
+        let entries = &mut *guard;
         for (index, (block, names)) in staged_blocks.iter().zip(names).enumerate() {
             if names.len() == 0 { continue; }
             if physical_indices.contains(index) {
@@ -831,9 +897,9 @@ fn register_record_locations(
                 }
             }
         }
+        // An emptied shard keeps its (empty) cell: see `LogicalCells`.
         if entries.is_empty() {
             entries.release_empty_capacity();
-            if entries.folded_counts.is_none() { map.remove_shard(block_store.store_id(), shard_id); }
         }
     }
     folded
@@ -853,8 +919,9 @@ pub(super) fn register_at(
     sequence: u64,
     store: &LocalWriteAheadLogStore,
 ) {
-    if let Ok(mut map) = registry().lock() {
-        map.shard_mut(block_store.store_id(), shard_id).insert(
+    let cell = logical_cell_or_insert(block_store.store_id(), shard_id);
+    if let Ok(mut entries) = cell.lock() {
+        entries.insert(
             block_key(object_id, element_name),
             std::sync::Arc::new((store.clone(), log_id, sequence, 0, None)),
         );
@@ -902,7 +969,8 @@ pub(super) fn register_from_record(
         names
     }).collect();
     let expected = names.iter().map(Vec::len).sum();
-    let Ok(mut map) = registry().lock() else { return false };
+    let cell = logical_cell_or_insert(block_store.store_id(), shard_id);
+    let Ok(mut entries) = cell.lock() else { return false };
     let mut found = std::collections::BTreeSet::new();
     for (index, (block, names)) in record.staged_blocks.iter().zip(names).enumerate() {
         let location = std::sync::Arc::new((store.clone(), log_id, record.sequence, expected, Some(index)));
@@ -910,8 +978,7 @@ pub(super) fn register_from_record(
             let folded = wal_resident_key(block.object_id, name.as_deref());
             if wanted.contains(&folded) {
                 found.insert(folded);
-                map.shard_mut(block_store.store_id(), shard_id)
-                    .insert((block.object_id, name), location.clone());
+                entries.insert((block.object_id, name), location.clone());
             }
         }
     }
@@ -978,11 +1045,15 @@ pub(super) fn registration_count(
     block_store: &crate::block_store::BlockStore,
     shard_id: ShardId,
 ) -> usize {
-    let Ok(map) = registry().lock() else {
-        return 0;
-    };
     let owner = block_store.store_id();
-    map.shard(owner, shard_id).map_or(0, |entries| entries.len()) + physical::count(block_store, shard_id)
+    let logical = match logical_cell(owner, shard_id) {
+        Some(cell) => match cell.lock() {
+            Ok(entries) => entries.len(),
+            Err(_) => return 0,
+        },
+        None => 0,
+    };
+    logical + physical::count(block_store, shard_id)
 }
 
 pub(super) struct RegistrationRetirement {
@@ -1034,8 +1105,8 @@ fn for_each_registration_sliced(
 ) {
     for part in 0..REGISTRATION_PARTS {
         let slice = {
-            let Ok(map) = registry().lock() else { return };
-            let Some(entries) = map.shard(owner, shard_id) else { return };
+            let Some(cell) = logical_cell(owner, shard_id) else { return };
+            let Ok(entries) = cell.lock() else { return };
             entries.part_snapshot(part)
         };
         for (key, location) in slice { visit(key, location); }
@@ -1079,18 +1150,24 @@ pub(super) fn retire_unchanged_registrations(
     shard_id: ShardId,
     retirements: &[RegistrationRetirement],
 ) {
-    let Ok(mut map) = registry().lock() else { return; };
     let owner = block_store.store_id();
+    let cell = logical_cell(owner, shard_id);
+    let mut logical = match cell.as_ref().map(|cell| cell.lock()) {
+        Some(Ok(guard)) => Some(guard),
+        Some(Err(_)) => return,
+        None => None,
+    };
     for retirement in retirements {
         let RetirementKey::Logical(block) = &retirement.block else {
             physical::retire(block_store, shard_id, retirement);
             continue;
         };
-        let unchanged = map.shard(owner, shard_id)
-            .and_then(|entries| entries.get(block))
+        let Some(entries) = logical.as_deref_mut() else { continue };
+        let unchanged = entries.get(block)
             .is_some_and(|current| std::sync::Arc::ptr_eq(current, &retirement.location));
         if unchanged {
-            map.remove(owner, shard_id, block);
+            entries.remove(block);
+            entries.release_empty_capacity();
         }
     }
 }
@@ -1107,12 +1184,11 @@ pub(super) fn deregister(
     object_id: u64,
     element_name: Option<&str>,
 ) {
-    if let Ok(mut map) = registry().lock() {
-        map.remove(
-            block_store.store_id(),
-            shard_id,
-            &block_key(object_id, element_name),
-        );
+    if let Some(cell) = logical_cell(block_store.store_id(), shard_id) {
+        if let Ok(mut entries) = cell.lock() {
+            entries.remove(&block_key(object_id, element_name));
+            entries.release_empty_capacity();
+        }
     }
 }
 
@@ -1121,17 +1197,19 @@ pub(super) fn deregister(
 /// re-derives whatever it needs.
 pub(super) fn clear_shard(block_store: &crate::block_store::BlockStore, shard_id: ShardId) {
     physical::clear_shard(block_store.store_id(), shard_id);
-    if let Ok(mut map) = registry().lock() {
-        let owner = block_store.store_id();
-        map.remove_shard(owner, shard_id);
+    let owner = block_store.store_id();
+    if let Some(cell) = logical_cell(owner, shard_id) {
+        let emptied = match cell.lock() {
+            Ok(mut entries) => Some(std::mem::replace(&mut *entries, ShardRegistrations::new(owner, shard_id))),
+            Err(_) => None,
+        };
+        drop(emptied);
     }
 }
 
 pub(crate) fn clear_store_registrations(owner: usize) {
     physical::clear_store(owner);
-    if let Ok(mut map) = registry().lock() {
-        map.stores.remove(&owner);
-    }
+    clear_logical_store(owner);
 }
 
 #[cfg(test)]
@@ -1147,7 +1225,7 @@ fn registrations_live_until_the_final_store_owner_is_dropped() {
     drop(blocks);
     assert_eq!(registration_count(&clone, 1), 1);
     drop(clone);
-    assert!(!registry().lock().unwrap().stores.contains_key(&owner));
+    assert!(!registry().lock().unwrap().has_store(owner));
     let next = crate::block_store::BlockStore::new(dir.path().join("next"));
     assert_ne!(next.store_id(), owner);
     assert_eq!(registration_count(&next, 1), 0);
@@ -1275,9 +1353,8 @@ pub(super) fn read_block(
     element_name: Option<&str>,
 ) -> Option<Vec<u8>> {
     let location = {
-        let map = registry().lock().ok()?;
-        let owner = block_store.store_id();
-        let entries = map.shard(owner, shard_id)?;
+        let cell = logical_cell(block_store.store_id(), shard_id)?;
+        let entries = cell.lock().ok()?;
         entries.get(&block_key(object_id, element_name))
             .or_else(|| entries.get(&block_key(object_id, None)))?
             .clone()
@@ -1312,8 +1389,8 @@ fn read_logical_block_at(
     address: &crate::block_store::ElementEntry,
 ) -> Option<Vec<u8>> {
     let location = {
-        let map = registry().lock().ok()?;
-        let entries = map.shard(block_store.store_id(), shard_id)?;
+        let cell = logical_cell(block_store.store_id(), shard_id)?;
+        let entries = cell.lock().ok()?;
         entries.get(&block_key(object_id, element_name))
             .or_else(|| entries.get(&block_key(object_id, None)))?.clone()
     };
@@ -1455,3 +1532,50 @@ pub(super) fn decoded_record_cache_shape_for_test() -> (usize, usize) {
 #[cfg(test)]
 #[path = "tests/shared_wal_record_cache.rs"]
 mod shared_wal_record_cache_tests;
+
+#[cfg(test)]
+mod logical_cell_tests {
+    use super::*;
+
+    /// ONE SHARD'S REGISTRATIONS DO NOT WAIT FOR ANOTHER'S. Shard 2's logical cell is held, as a
+    /// write registering blocks on shard 2 holds it, while another thread registers a block on
+    /// shard 1 and counts it: both must finish. The process-wide registry this replaces made them
+    /// wait.
+    #[test]
+    fn a_shard_registers_blocks_while_another_shards_logical_cell_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));
+        let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
+        register_at(&blocks, 2, 7, None, 1, 1, &wal);
+        let held_cell = logical_cell(blocks.store_id(), 2).expect("shard 2 has a logical cell");
+        let held = held_cell.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker_blocks = blocks.clone();
+        let worker_wal = wal.clone();
+        let handle = std::thread::spawn(move || {
+            register_at(&worker_blocks, 1, 42, None, 2, 2, &worker_wal);
+            let _ = done.send(registration_count(&worker_blocks, 1));
+        });
+        let result = finished.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        handle.join().expect("the shard 1 thread panicked");
+        assert_eq!(result, Ok(1), "shard 1's registration waited for shard 2's logical cell");
+    }
+
+    /// A LOGICAL CELL IS NEVER DROPPED BEFORE ITS STORE CLOSES. After `clear_shard` the shard still
+    /// has the SAME cell, now empty, and it still takes new registrations.
+    #[test]
+    fn clearing_a_shard_empties_its_logical_cell_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));
+        let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
+        register_at(&blocks, 1, 42, None, 1, 1, &wal);
+        let before = logical_cell(blocks.store_id(), 1).expect("shard 1 has a logical cell");
+        clear_shard(&blocks, 1);
+        let after = logical_cell(blocks.store_id(), 1).expect("clearing a shard removed its logical cell");
+        assert!(Arc::ptr_eq(&before, &after), "clearing a shard replaced its logical cell");
+        assert_eq!(registration_count(&blocks, 1), 0, "clearing a shard left a registration");
+        register_at(&blocks, 1, 43, None, 2, 2, &wal);
+        assert_eq!(registration_count(&blocks, 1), 1);
+    }
+}

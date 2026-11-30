@@ -90,8 +90,8 @@ fn retention_visits_only_local_records_and_keeps_log_identity_checks() {
     let other_wal = LocalWriteAheadLogStore::new(dir.path().join("other-wal"));
     let owner = blocks.store_id();
     {
-        let mut map = registry().lock().unwrap();
-        let entries = map.shard_mut(owner, 1);
+        let cell = logical_cell_or_insert(owner, 1);
+        let mut entries = cell.lock().unwrap();
         for sequence in 5..=7 {
             entries.insert((sequence, None), std::sync::Arc::new((wal.clone(), sequence, sequence, 1, None)));
         }
@@ -131,12 +131,12 @@ fn replacement_and_removal_keep_other_shards_and_stores() {
     assert_eq!(registration_count(&other, 1), 2);
     deregister(&blocks, 2, 42, None);
     deregister(&blocks, 2, 42, Some("field"));
-    assert!(!registry().lock().unwrap().stores.contains_key(&blocks.store_id()));
+    assert!(!registry().lock().unwrap().has_store(blocks.store_id()));
     assert_eq!(registration_count(&other, 1), 2);
     clear_store_registrations(other.store_id());
-    assert!(!registry().lock().unwrap().stores.contains_key(&other.store_id()));
+    assert!(!registry().lock().unwrap().has_store(other.store_id()));
     deregister(&blocks, 9, 42, None);
-    assert!(!registry().lock().unwrap().stores.contains_key(&blocks.store_id()));
+    assert!(!registry().lock().unwrap().has_store(blocks.store_id()));
 }
 
 #[test]

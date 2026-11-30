@@ -126,8 +126,8 @@ impl ReadSnapshotGuard {
             let captured = match physical {
                 Some(Some(location)) => PinnedLocation { location: Some(location), check_address: false },
                 missing => {
-                    let location = registry().lock().ok().and_then(|map| {
-                        let entries = map.shard(owner, shard)?;
+                    let location = logical_cell(owner, shard).and_then(|cell| {
+                        let entries = cell.lock().ok()?;
                         let location = entries.get(&block_key(object, element))
                             .or_else(|| entries.get(&block_key(object, None))).cloned();
                         if let Some(location) = &location { retain(location); }

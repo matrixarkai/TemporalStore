@@ -15,10 +15,9 @@ fn summaries_combine_domains_and_follow_replacement_retirement_and_clear() {
     let other = LocalWriteAheadLogStore::new(dir.path().join("other"));
     let owner = blocks.store_id();
     let key = (17, (u64::MAX, 1, 8));
-    registry()
+    logical_cell_or_insert(owner, 1)
         .lock()
         .unwrap()
-        .shard_mut(owner, 1)
         .insert((18, None), location(&wal, 7, 2));
     assert!(registered_record_span_has_holes(&blocks, 1, &wal));
     let previous = location(&wal, 7, 2);
@@ -27,10 +26,9 @@ fn summaries_combine_domains_and_follow_replacement_retirement_and_clear() {
     assert!(!registered_record_span_has_holes(&blocks, 1, &wal));
     let current = location(&wal, 8, 2);
     install(&blocks, 1, key, current.clone());
-    registry()
+    logical_cell_or_insert(owner, 1)
         .lock()
         .unwrap()
-        .shard_mut(owner, 1)
         .insert((18, None), location(&wal, 8, 2));
     assert_eq!(min_registered_sequence(&blocks, 1, &wal), Some(8));
     assert!(!registered_record_span_has_holes(&blocks, 1, &wal));
@@ -71,7 +69,9 @@ fn summary_queries_complete_while_both_locator_registries_are_locked() {
             )
         }),
     );
-    let logical = registry().lock().unwrap();
+    // Shard 1's logical cell, held as the old process-wide registry lock was.
+    let logical_cell = logical_cell(blocks.store_id(), 1).expect("shard 1 registered blocks");
+    let logical = logical_cell.lock().unwrap();
     // Shard 1's physical cell, held as the old process-wide locator lock was.
     let physical_cell = physical_cell_for_test(blocks.store_id(), 1).expect("shard 1 staged blocks");
     let physical = physical_cell.lock().unwrap();
