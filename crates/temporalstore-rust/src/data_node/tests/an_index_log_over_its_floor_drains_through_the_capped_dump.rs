@@ -9,10 +9,12 @@
 //! uncapped dump of the whole dirty set elsewhere.
 //!
 //! Here the shard is filled until its index log passes the floor, with the write-ahead log's
-//! gate at its shipped values (closed: far below 128 MiB, the record arm off). Writes then stop,
-//! and rounds run with a small cap. The reclaim_wal stage must dump under the index log's
-//! reason, never more than the cap per round, and the log must be back under its floor, with the
-//! gauge reading zero, within ceil(dirty / cap) rounds.
+//! gate at its shipped values (closed: far below 128 MiB, the record arm off). Writes then stop.
+//! First the reclaim_wal stage runs ALONE, with a small cap, so no other dump can take the work:
+//! it must dump under the index log's reason, never more than the cap per round, and clear the
+//! dirty set within ceil(dirty / cap) rounds. Then full rounds run: the reclaim_index stage must
+//! find nothing to dump and only truncate, the log must be back under its floor, and the gauge
+//! must read zero.
 //!
 //! Planted fault: `TS_PLANT_NO_INDEX_LOG_TRIGGER` removes the trigger from the reclaim_wal stage,
 //! which must turn this red.
@@ -73,36 +75,78 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
     assert_eq!(engine.latest_bucket_dump_image_bytes(1), 0, "a dump ran during the fill");
     assert!(start_log >= floor);
 
-    // The shipped options: the write-ahead log's gate stays closed, so only the index log can ask.
-    let options = StorageManagerOptions { max_dump_buckets_per_round: CAP, ..StorageManagerOptions::default() };
-    let mut report = runtime.run_storage_manager_once(1, options.clone());
+    // PHASE 1: THE RECLAIM_WAL STAGE ALONE. Every other stage is off, so no other dump can run --
+    // in particular not the reclaim_index stage's uncapped one -- and the cap and the round bound
+    // are this stage's alone. The write-ahead log's gate is at its shipped values (closed), so
+    // only the index log can open the dump.
+    let wal_stage_only = StorageManagerOptions {
+        max_dump_buckets_per_round: CAP,
+        enable_prepare: false,
+        enable_memory_reclaim: false,
+        enable_expire: false,
+        enable_block_gc: false,
+        enable_block_compaction: false,
+        enable_index_gc: false,
+        ..StorageManagerOptions::default()
+    };
+    let mut report = runtime.run_storage_manager_once(1, wal_stage_only.clone());
     assert!(report.status.ok, "{report:?}");
     let dirty = report.pressure.dirty_bucket_count;
     assert!(dirty > CAP, "the fill must leave more dirty buckets ({dirty}) than one round's cap ({CAP})");
+    let over = runtime.stats().storage_manager_index_log_bytes_over_floor;
+    assert_eq!(over, start_log - floor, "the gauge must read the log's bytes past its floor");
     let bound = (dirty + CAP - 1) / CAP;
     let mut rounds = 1usize;
     let mut dumped_buckets = runtime.stats().storage_manager_dump_buckets;
     assert!(dumped_buckets as usize <= CAP, "round 1 dumped {dumped_buckets} buckets past the cap {CAP}");
-    let mut trail = vec![(engine.index_log_store().log_len_bytes(1), runtime.stats().storage_manager_index_log_bytes_over_floor)];
-    while runtime.stats().storage_manager_index_log_bytes_over_floor > 0 || rounds == 1 {
-        assert!(rounds <= bound + 1, "the index log is still over its floor after {rounds} rounds \
-            (dirty {dirty}, cap {CAP}, bound {bound}); (log bytes, over floor) per round: {trail:?}");
-        report = runtime.run_storage_manager_once(1, options.clone());
+    // `pressure` is read at the START of a round, so round N's report shows what round N-1 left.
+    let mut trail = vec![dirty];
+    loop {
+        report = runtime.run_storage_manager_once(1, wal_stage_only.clone());
         assert!(report.status.ok, "{report:?}");
+        trail.push(report.pressure.dirty_bucket_count);
+        if report.pressure.dirty_bucket_count == 0 {
+            break;
+        }
         rounds += 1;
+        assert!(rounds <= bound, "dirty buckets remain after {rounds} capped rounds \
+            (dirty {dirty}, cap {CAP}, bound {bound}); dirty at the start of each round: {trail:?}");
         let stats = runtime.stats();
         assert!((stats.storage_manager_dump_buckets - dumped_buckets) as usize <= CAP,
-            "round {rounds}: the reclaim_wal stage dumped past its cap");
+            "round {rounds}: the reclaim_wal stage dumped past its cap; {trail:?}");
         dumped_buckets = stats.storage_manager_dump_buckets;
-        trail.push((engine.index_log_store().log_len_bytes(1), stats.storage_manager_index_log_bytes_over_floor));
     }
     let stats = runtime.stats();
-    println!("dirty {dirty} cap {CAP} bound {bound}: drained in {rounds} rounds; trail {trail:?}");
-    assert!(stats.storage_manager_wal_stage_dumps_forced_by_index_log >= 1,
-        "the reclaim_wal stage never dumped for the index log; trail {trail:?}");
+    println!("dirty {dirty} cap {CAP} bound {bound}: cleared in {rounds} rounds; dirty per round {trail:?}");
+    assert!(stats.storage_manager_wal_stage_dumps_forced_by_index_log >= rounds as u64,
+        "every clearing round must have dumped for the index log: {} dumps in {rounds} rounds",
+        stats.storage_manager_wal_stage_dumps_forced_by_index_log);
+
+    // PHASE 2: ONE FULL ROUND TRUNCATES. The reclaim_index stage finds nothing dirty, so its own
+    // forced dump has nothing to take; it only truncates up to the frontier the capped dumps
+    // already moved, and the log is back under its floor.
+    // A few rounds at most, in case the collector truncates in steps; never a dump of its own.
+    let full = StorageManagerOptions { max_dump_buckets_per_round: CAP, ..StorageManagerOptions::default() };
+    let mut lengths = Vec::new();
+    for _ in 0..4 {
+        let report = runtime.run_storage_manager_once(1, full.clone());
+        assert!(report.status.ok, "{report:?}");
+        assert_eq!(runtime.stats().storage_manager_index_dumps_forced_by_index_log, 0,
+            "the reclaim_index stage had to dump: the capped dumps left it work; lengths {lengths:?}");
+        let now = engine.index_log_store().log_len_bytes(1);
+        lengths.push(now);
+        if now < floor.max(engine.latest_bucket_dump_image_bytes(1)) {
+            break;
+        }
+    }
+    println!("index log from {start_log} bytes, per full round {lengths:?}");
     let now = engine.index_log_store().log_len_bytes(1);
     let dump_at = floor.max(engine.latest_bucket_dump_image_bytes(1));
-    assert!(now < dump_at, "the index log ({now} bytes) is not under its floor ({dump_at})");
+    assert!(now < dump_at, "the index log ({now} bytes, from {start_log}) is not under its floor ({dump_at}); per round {lengths:?}");
+    // The gauge is set at the top of a round, so the round after the truncation reads it.
+    assert!(runtime.run_storage_manager_once(1, full).status.ok);
+    let stats = runtime.stats();
+    assert_eq!(stats.storage_manager_index_log_bytes_over_floor, 0);
     let metrics = crate::data_node::data_node_storage_lifecycle_metrics(&stats);
     assert!(metrics.get("storage_manager_wal_stage_dump_forced_index_log_count").copied().unwrap_or(0) >= 1);
     assert_eq!(metrics.get("storage_manager_index_log_bytes_over_floor").copied(), Some(0));
