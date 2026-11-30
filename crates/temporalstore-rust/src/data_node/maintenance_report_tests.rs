@@ -389,3 +389,78 @@ fn timer_manager_compacts_without_a_partial_response_while_explicit_calls_keep_d
         }
     }
 }
+
+/// A LOOP ROUND'S INDEX STAGE BUILDS NO LIFECYCLE PLAN AND STILL COLLECTS.
+///
+/// The reclaim_index stage asks for no dump, so on a loop round (no detailed report) it collects
+/// directly instead of applying the lifecycle; install roll-forward and manifest prune are the
+/// reclaim_wal stage's.
+/// The index log is grown past its floor so the capped reclaim_wal stage's forced dump gives the
+/// collector a durable frontier; the rounds must then shrink the index log, every one of them on
+/// the plan-free branch. Control: detailed rounds on the same shape take the full apply (the branch
+/// counter does not move) and still report their manifest prune. Planted fault: make the stage
+/// apply the lifecycle on every round and the branch counter stays at 0.
+#[test]
+fn a_loop_round_index_stage_builds_no_lifecycle_plan_and_still_collects() {
+    fn grown(dir: &std::path::Path) -> (DataNodeRuntime, usize) {
+        let runtime = seeded_keys(dir, 0);
+        let floor = crate::engine::reports::StorageManagerCycleRequest::default()
+            .index_gc_index_log_bytes_threshold;
+        let engine = runtime.engine();
+        let mut written = 0usize;
+        while engine.index_log_store().log_len_bytes(1) < floor + floor / 4 {
+            assert!(written < 400_000, "PRECONDITION: the index log never passed {floor} bytes");
+            for i in written..written + 1_000 {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: format!("planless-{i:07}"), value: vec![b'p'; 48] },
+                });
+                assert!(response.status.ok, "{:?}", response.status);
+            }
+            written += 1_000;
+        }
+        let records = engine.index_log_store().scan(1, 0, u64::MAX, u64::MAX).map(|r| r.len()).unwrap_or(0);
+        (runtime, records)
+    }
+    let loop_options = || StorageManagerOptions { enable_block_compaction: false, ..StorageManagerOptions::default() };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, before) = grown(dir.path());
+    assert!(before > 0);
+    let rounds_before = INDEX_STAGE_PLANLESS_ROUNDS.with(std::cell::Cell::get);
+    // The forced dump is capped per round, so the durable frontier can take several rounds to pass
+    // the oldest records; stop at the first round that shrinks the log.
+    let count = |runtime: &DataNodeRuntime| {
+        runtime.engine().index_log_store().scan(1, 0, u64::MAX, u64::MAX).map(|r| r.len()).unwrap_or(0)
+    };
+    let mut index_rounds = 0u64;
+    let mut after = before;
+    for _ in 0..40 {
+        let report = runtime.run_storage_manager_once_with_report_details(1, loop_options(), false);
+        assert!(report.status.ok, "{:?}", report.status);
+        if report.executed_stages.iter().any(|stage| stage == "reclaim_index") {
+            index_rounds += 1;
+        }
+        after = count(&runtime);
+        if after < before {
+            break;
+        }
+    }
+    let planless = INDEX_STAGE_PLANLESS_ROUNDS.with(std::cell::Cell::get) - rounds_before;
+    assert!(index_rounds > 0, "the index stage never ran on a loop round");
+    assert_eq!(planless, index_rounds, "every loop round's index stage must take the plan-free branch");
+    assert!(after < before, "loop rounds without the lifecycle apply must still collect: {before} before, {after} after");
+
+    // CONTROL: detailed rounds keep the full apply and its report.
+    let control_dir = tempfile::tempdir().unwrap();
+    let (control, _) = grown(control_dir.path());
+    let before_detailed = INDEX_STAGE_PLANLESS_ROUNDS.with(std::cell::Cell::get);
+    let report = control.run_storage_manager_once_with_report_details(1, loop_options(), true);
+    assert!(report.status.ok, "{:?}", report.status);
+    assert_eq!(INDEX_STAGE_PLANLESS_ROUNDS.with(std::cell::Cell::get), before_detailed,
+        "a detailed round took the plan-free branch");
+    assert!(
+        report.lifecycle_report.as_ref().and_then(|r| r.manifest_prune_report.as_ref()).is_some(),
+        "a detailed round must still report its manifest prune"
+    );
+}
