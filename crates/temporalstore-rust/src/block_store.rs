@@ -3866,6 +3866,18 @@ impl BlockStore {
         stats
     }
 
+    /// The bytes written so far, without the store catalog's lock.
+    ///
+    /// `stats().bytes_written` takes the catalog lock only to copy figures the write accounting then
+    /// overwrites: `bytes_written` comes from the write accounting alone. A compaction pass reads
+    /// this baseline inside the shard write guard, and the catalog lock is the one a slab
+    /// collection holds across its directory listing, so the pass must not wait on it there.
+    pub(crate) fn compaction_write_baseline(&self) -> u64 {
+        let mut stats = BlockStoreStats::default();
+        self.write_accounting.merge_into(&mut stats);
+        stats.bytes_written
+    }
+
     /// Validate every record without retaining a per-block inspection inventory.
     pub(crate) fn corrupt_slab_ids(&self) -> Result<Vec<u64>, BlockStoreError> {
         self.catalog().check_owned_recovery()?;
@@ -10997,3 +11009,35 @@ const _: () = assert!(std::mem::size_of::<(String, ElementEntry)>() == 40);
 
 #[cfg(test)]
 mod reads_do_not_take_the_store_mutex;
+
+#[cfg(test)]
+mod compaction_baseline_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn compaction_baseline_matches_write_accounting_without_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(dir.path());
+        store.append(b"legacy bytes").unwrap();
+        store.append_block_of_object_for_shard(7, b"selected owner", Some(1), None, 0).unwrap();
+        store.append_block_of_object_for_shard(42, b"peer owner", Some(2), None, 0).unwrap();
+        let expected = store.stats().bytes_written;
+        assert!(expected > 0);
+        let source = store.clone();
+        let guard = store.inner.lock().unwrap();
+        let attempts = store.inner.lock_attempts.load(std::sync::atomic::Ordering::Relaxed);
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            send.send(source.compaction_write_baseline()).unwrap();
+        });
+        let observed = receive.recv_timeout(Duration::from_secs(3));
+        let attempts_after = store.inner.lock_attempts.load(std::sync::atomic::Ordering::Relaxed);
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(observed.unwrap(), expected);
+        assert_eq!(attempts_after, attempts);
+        assert_eq!(store.compaction_write_baseline(), store.stats().bytes_written);
+    }
+}

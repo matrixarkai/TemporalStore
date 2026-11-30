@@ -1383,6 +1383,9 @@ jobs:
             engine::shard_state_registry::tests::retired_waiter_and_cleanup_cannot_rebind_to_a_replacement \
             engine::storage_lifecycle_methods::eviction_owner_recency_tests::a_captured_recency_owner_cannot_mutate_its_replacement \
             engine::storage_lifecycle_methods::eviction_owner_recency_tests::a_fast_hot_read_is_folded_before_sampled_victim_ranking \
+            engine::storage_lifecycle_methods::eviction_retry_gate_tests::no_dump_preserves_first_refusal_without_a_retry_lock \
+            engine::storage_lifecycle_methods::eviction_retry_gate_tests::inline_identity_refusal_still_runs_the_productive_noninline_fallback \
+            block_store::compaction_baseline_tests::compaction_baseline_matches_write_accounting_without_the_catalog \
             engine::storage_lifecycle_methods::eviction_owner_recency_tests::a_parked_peer_stamp_mutex_does_not_block_target_read_or_eviction \
             engine::storage_lifecycle_methods::eviction_owner_recency_tests::declined_pressure_and_bound_gates_do_not_fold_either_owner \
             engine::storage_lifecycle_methods::eviction_owner_recency_tests::late_fast_plan_stamps_only_its_captured_incarnation \

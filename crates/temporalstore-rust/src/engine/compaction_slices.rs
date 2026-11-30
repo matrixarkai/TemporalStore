@@ -543,11 +543,17 @@ fn install_copied_moves(
     let moved = std::mem::take(&mut stats.moved);
     // AN ELEMENT MAY HAVE SEVERAL MOVES: a series object's blocks all carry the element name `None`,
     // and a series block is visited once for every point it holds. So the moves are listed per
-    // element, and a visited address picks the move that was copied from it.
-    let mut index: HashMap<(String, String, Option<String>), Vec<usize>> = HashMap::new();
+    // element, and a visited address picks the move that was copied from it. The index BORROWS its
+    // keys from `moved`: this runs inside the shard write guard, and an owned key cost three string
+    // copies per move to build and two more per visited element to look up.
+    let mut index: HashMap<(&str, &str, Option<&str>), Vec<usize>> = HashMap::new();
     for (at, block) in moved.iter().enumerate() {
         index
-            .entry((block.model_id.clone(), block.object_key.clone(), block.element_name.clone()))
+            .entry((
+                block.model_id.as_str(),
+                block.object_key.as_str(),
+                block.element_name.as_deref(),
+            ))
             .or_default()
             .push(at);
     }
@@ -556,7 +562,7 @@ fn install_copied_moves(
     let mut current: HashSet<crate::block_store::ElementEntry> = HashSet::new();
     visit_slice_elements(shard, keys, &mut |model, key, element, address| {
         current.insert(address.clone());
-        if let Some(candidates) = index.get(&(model.to_string(), key.to_string(), element)) {
+        if let Some(candidates) = index.get(&(model, key, element.as_deref())) {
             for &at in candidates {
                 if *address == moved[at].old {
                     still_old[at] = true;
@@ -593,7 +599,7 @@ fn install_copied_moves(
     // INSTALL, in the same hold as the check, so nothing can change in between.
     let mut applied = vec![false; moved.len()];
     visit_slice_elements(shard, keys, &mut |model, key, element, address| {
-        let Some(candidates) = index.get(&(model.to_string(), key.to_string(), element)) else {
+        let Some(candidates) = index.get(&(model, key, element.as_deref())) else {
             return;
         };
         // The move copied from this address. With the check off (a test control), an element with one
@@ -610,6 +616,8 @@ fn install_copied_moves(
             }
         }
     });
+    // The index borrows from `moved`, which the loop below consumes.
+    drop(index);
     let object_was_intact = |block: &super::compaction::MovedBlock| {
         intact
             .get(&(block.model_id.clone(), block.object_key.clone()))
@@ -1320,7 +1328,7 @@ impl TemporalEngine {
         // `None` when the round resumes, or when the tally could not say whether there is work.
         rolled_before_guard: Option<(u64, u64)>,
     ) -> Result<Option<SlicedPass>, Status> {
-        let bytes_written_before_relocation = self.block_store.stats().bytes_written;
+        let bytes_written_before_relocation = self.block_store.compaction_write_baseline();
         let by_bucket = shard.bucket_index.block_slab_live.is_ready()
             && shard.bucket_index.released_buckets.is_empty()
             && !shard.bucket_index.bucket_map.is_empty();
