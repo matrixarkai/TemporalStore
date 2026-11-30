@@ -1965,6 +1965,21 @@ pub struct MetaItem {
     pub slabs: Vec<SlabCatalogEntry>,
     #[serde(default)]
     pub slab_version: u64,
+    /// THE DUMPED LOG ID: every WAL record at or below this is reflected in blocks and index
+    /// records a dump made durable, so recovery and the WAL reclaim need nothing below it. Set
+    /// only by [`LocalIndexLogStore::set_dumped_wal_sequence`]. 0 = no dump recorded.
+    ///
+    /// Kept apart from `start_wal_sequence` because that field already means something else here:
+    /// the catalog dump writes it as the base image's anchor, which is the WAL TAIL at capture,
+    /// and buckets still dirty at that moment own records below it.
+    #[serde(default)]
+    pub dumped_wal_sequence: u64,
+    /// The same frontier in index-log sequences: every index record at or below it describes
+    /// state a dump made durable. Native has no such figure, because its index log holds only
+    /// dumped state; ours also takes a record per write, and a still-dirty bucket's records must
+    /// outlive the collection. 0 = no dump recorded.
+    #[serde(default)]
+    pub dumped_index_sequence: u64,
 }
 
 /// A per-key state blob on its way to the log.
@@ -2679,6 +2694,13 @@ struct IndexStreamHandle {
     writer: Arc<Mutex<IndexLogInner>>,
     counters: Arc<IndexStreamCounters>,
     flush: Arc<std::sync::OnceLock<Arc<background_flush::StreamFlush>>>,
+    /// The shard's current index meta. `None` until seeded from the log's last meta record.
+    ///
+    /// EVERY META WRITER GOES THROUGH THIS LOCK, and each writes the WHOLE meta: a record is a
+    /// full copy, so a writer that built its
+    /// record from anything but this cache would drop the fields the other writers own. Taken
+    /// BEFORE the stream lock and never while holding it.
+    meta: Arc<Mutex<Option<MetaItem>>>,
 }
 
 #[derive(Debug)]
@@ -3575,9 +3597,89 @@ impl LocalIndexLogStore {
                 queued_pending: PendingIndexRecords { root: Arc::clone(&self.root), count: 0 },
                 stuck: Vec::new(),
             }));
-            IndexStreamHandle { writer, counters, flush }
+            IndexStreamHandle { writer, counters, flush, meta: Arc::new(Mutex::new(None)) }
         });
         Arc::clone(&handle.writer)
+    }
+
+    fn meta_slot(&self, shard_id: ShardId) -> Arc<Mutex<Option<MetaItem>>> {
+        let _ = self.stream(shard_id);
+        Arc::clone(&self.streams.handles.read().expect("index stream registry poisoned")
+            .get(&shard_id).expect("stream registered above").meta)
+    }
+
+    /// The last meta record in the shard's log, whatever it carries.
+    fn latest_meta_in_log(&self, shard_id: ShardId) -> Result<Option<MetaItem>, IndexLogError> {
+        let mut latest = None;
+        self.for_each_delta_record(shard_id, 0, |record| {
+            if let Some(meta) = record.meta {
+                latest = Some(meta);
+            }
+        })?;
+        Ok(latest)
+    }
+
+    /// Changes the shard's meta under the meta lock and appends the whole of it, durably:
+    /// version bumped, timestamp stamped, one record. The
+    /// cache moves only once the record is written, so a failed append leaves it as the log has it.
+    fn on_meta_update(
+        &self,
+        shard_id: ShardId,
+        change: impl FnOnce(&mut MetaItem),
+    ) -> Result<(MetaItem, u64), IndexLogError> {
+        let slot = self.meta_slot(shard_id);
+        let mut cached = slot.lock().expect("index meta lock poisoned");
+        let mut meta = match cached.as_ref() {
+            Some(meta) => meta.clone(),
+            None => self.latest_meta_in_log(shard_id)?.unwrap_or_default(),
+        };
+        change(&mut meta);
+        meta.version += 1;
+        meta.timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let sequence = self.append_delta_inner(
+            shard_id, Vec::new(), Vec::new(), None, Some(meta.clone()), false.into(), true,
+            Relocation::default(), None, None,
+        )?;
+        *cached = Some(meta.clone());
+        Ok((meta, sequence))
+    }
+
+    /// THE DUMPED LOG ID, set by the storage manager once a dump's blocks are durable:
+    /// records that every WAL
+    /// record at or below `wal_sequence`, and every index record at or below `index_sequence`,
+    /// is reflected in dumped state. One meta record, durable before this returns; the other
+    /// meta fields are carried forward unchanged.
+    ///
+    /// LOCK ORDER: the caller must have finished every block append of the dump. A slab roll
+    /// writes this same meta, so holding a block writer across this call is fine, but holding
+    /// the meta lock across a block append is not -- and this function never does.
+    pub fn set_dumped_wal_sequence(
+        &self,
+        shard_id: ShardId,
+        wal_sequence: u64,
+        index_sequence: u64,
+    ) -> Result<u64, IndexLogError> {
+        let (_, sequence) = self.on_meta_update(shard_id, |meta| {
+            meta.dumped_wal_sequence = wal_sequence;
+            meta.dumped_index_sequence = index_sequence;
+        })?;
+        Ok(sequence)
+    }
+
+    /// The dumped frontier as
+    /// `(wal_sequence, index_sequence)`, or `None` when no dump has been recorded. Read from the
+    /// cache, seeded from the log's last meta record the first time it is asked.
+    pub fn dumped_wal_sequence(&self, shard_id: ShardId) -> Result<Option<(u64, u64)>, IndexLogError> {
+        let slot = self.meta_slot(shard_id);
+        let mut cached = slot.lock().expect("index meta lock poisoned");
+        if cached.is_none() {
+            *cached = Some(self.latest_meta_in_log(shard_id)?.unwrap_or_default());
+        }
+        Ok(cached.as_ref()
+            .filter(|meta| meta.dumped_wal_sequence > 0)
+            .map(|meta| (meta.dumped_wal_sequence, meta.dumped_index_sequence)))
     }
 
     fn aggregate_stats(&self) -> IndexLogStats {
@@ -3792,13 +3894,26 @@ impl LocalIndexLogStore {
         meta: MetaItem,
         captured_through: u64,
     ) -> Result<(u64, Option<CatalogIndexGc>), IndexLogError> {
+        // A meta record is a whole copy, so this one carries the dumped frontier forward: written
+        // without it, the last meta record would say no dump was ever recorded.
+        let slot = self.meta_slot(shard_id);
+        let mut cached = slot.lock().expect("index meta lock poisoned");
+        let current = match cached.as_ref() {
+            Some(current) => current.clone(),
+            None => self.latest_meta_in_log(shard_id)?.unwrap_or_default(),
+        };
+        let mut meta = meta;
+        meta.dumped_wal_sequence = current.dumped_wal_sequence;
+        meta.dumped_index_sequence = current.dumped_index_sequence;
         let anchor = meta.start_wal_sequence;
+        let appended = meta.clone();
         let mut authority = None;
         let capture = (anchor > 0 && !meta.slabs.is_empty()).then_some((captured_through, &mut authority));
         let sequence = self.append_delta_inner(
             shard_id, Vec::new(), Vec::new(), Some(anchor), Some(meta), false.into(), true,
             Relocation::default(), None, capture,
         )?;
+        *cached = Some(appended);
         Ok((sequence, authority))
     }
 
@@ -6782,6 +6897,10 @@ fn sync_parent_dir_observed(path: &Path) -> std::io::Result<bool> {
 mod index_log_scale;
 
 #[cfg(test)]
+#[path = "index_log_dumped_frontier_tests.rs"]
+mod index_log_dumped_frontier_tests;
+
+#[cfg(test)]
 #[path = "index_log_sweep_bound.rs"]
 mod index_log_sweep_bound;
 
@@ -7655,6 +7774,8 @@ mod tests {
                 last_block_id: None,
                 version: 1,
             }],
+            dumped_wal_sequence: 0,
+            dumped_index_sequence: 0,
         };
         // A meta that carries no slabs. An anchor looks like this whenever the fold is off.
         let slabless = MetaItem {
@@ -7663,6 +7784,8 @@ mod tests {
             timestamp_ms: 2,
             slab_version: 0,
             slabs: Vec::new(),
+            dumped_wal_sequence: 0,
+            dumped_index_sequence: 0,
         };
 
         store
@@ -9554,6 +9677,8 @@ mod tests {
                     version: 3,
                 },
             ],
+            dumped_wal_sequence: 0,
+            dumped_index_sequence: 0,
         };
         store
             .append_delta(4, Vec::new(), Vec::new(), Some(5), Some(meta.clone()), false, true)
@@ -9587,6 +9712,8 @@ mod tests {
                 last_block_id: None,
                 version: 1,
             }],
+            dumped_wal_sequence: 0,
+            dumped_index_sequence: 0,
         };
         let newer = MetaItem {
             version: 2,
@@ -9604,6 +9731,8 @@ mod tests {
                 last_block_id: None,
                 version: 2,
             }],
+            dumped_wal_sequence: 0,
+            dumped_index_sequence: 0,
         };
         store
             .append_delta(6, Vec::new(), Vec::new(), Some(1), Some(older), false, true)
@@ -9627,6 +9756,8 @@ mod tests {
                 created_unix_ms: None, updated_unix_ms: None,
                 first_block_id: None, last_block_id: None, version,
             }],
+            dumped_wal_sequence: 0,
+            dumped_index_sequence: 0,
         }
     }
 

@@ -128,6 +128,8 @@ fn record(items: Vec<IndexItem>) -> IndexDeltaRecord {
             timestamp_ms: 1_700_000_000_123,
             slabs,
             slab_version: 900,
+            dumped_wal_sequence: 870,
+            dumped_index_sequence: 33,
         }),
         applied_wal_sequence: Some(0),
         key_states: vec![
@@ -292,6 +294,8 @@ fn every_field_the_live_record_adds_is_load_bearing() {
         ("relocated_elements", Box::new(|w| w.relocated_elements.clear())),
         ("wal_sequence presence", Box::new(|w| w.wal_sequence = None)),
         ("overflow_slabs", Box::new(|w| w.meta_item.as_mut().unwrap().overflow_slabs.clear())),
+        ("dumped_wal_sequence", Box::new(|w| w.meta_item.as_mut().unwrap().dumped_wal_sequence = 0)),
+        ("dumped_index_sequence", Box::new(|w| w.meta_item.as_mut().unwrap().dumped_index_sequence = 0)),
         (
             "purged",
             Box::new(|w| {

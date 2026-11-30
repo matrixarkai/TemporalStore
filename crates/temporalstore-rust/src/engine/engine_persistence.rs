@@ -1161,6 +1161,8 @@ impl TemporalEngine {
                 timestamp_ms: now_ms(),
                 slab_version: anchor,
                 slabs,
+                dumped_wal_sequence: 0,
+                dumped_index_sequence: 0,
             };
             let result = if let Some(cut) = reclaim_cut {
                 self.index_log_store.append_catalog_for_gc(
