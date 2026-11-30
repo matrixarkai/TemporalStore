@@ -9,7 +9,6 @@ thread_local! {
     static CHECKPOINT_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
 /// Dump manifest listings that could not be read where the answer feeds a collection live set.
 /// Each one refused that collection round; none emptied its live set.
 pub(crate) static UNREADABLE_DUMP_MANIFEST_LISTINGS: std::sync::atomic::AtomicU64 =
@@ -26,6 +25,7 @@ pub(crate) fn fail_dump_manifest_listing_for_test(on: bool) {
     bucket_dump_io::FAIL_MANIFEST_LISTING_FOR_TEST.with(|cell| cell.set(on));
 }
 
+#[cfg(test)]
 pub(super) fn note_checkpoint_decode() {
     CHECKPOINT_DECODES.with(|count| count.set(count.get() + 1));
 }
