@@ -45,6 +45,7 @@ impl SingleNodeMeta {
             };
         };
         let now = at_ms;
+        let state_changed = server.state != next;
         server.state = next;
         match next {
             MetaEntityState::Frozen => {
@@ -60,12 +61,19 @@ impl SingleNodeMeta {
             MetaEntityState::Dropped => {}
         }
         stamp_dropped_since(&mut state, &dropped_key("server", &request.endpoint), next, now);
-        record_topology_event(
+        let topology_version = record_topology_event(
             &mut state,
             "server_state",
             format!("server:{}", request.endpoint),
             format!("state={},reason={}", next.as_str(), request.reason.as_str()),
         );
+        if state_changed {
+            // A server can be selected for placement even before it owns a shard.
+            // Version the table reply whenever the eligible server set changes.
+            for table in state.tables.values_mut() {
+                table.info.topology_version = topology_version;
+            }
+        }
         AckResponse {
             status: Status::ok(),
         }

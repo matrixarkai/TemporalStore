@@ -10018,6 +10018,32 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         assert!(unchanged.status.ok);
         assert!(unchanged.unchanged);
         assert!(unchanged.shards.is_empty());
+
+        let primary = StateChangeRequest {
+            endpoint: "s1".to_string(),
+            reason: FreezeReason::Operator,
+            freeze_cooldown_ms: 0,
+        };
+        assert!(meta.freeze_server(primary.clone()).status.ok);
+        let mut request = GetTableTopologyRequest {
+            client_location: String::new(),
+            namespace: "ns".to_string(),
+            table_name: "tbl".to_string(),
+            old_topology_version: topology_version,
+        };
+        let frozen = meta.get_table_topology(request.clone());
+        assert!(frozen.status.ok);
+        assert!(!frozen.unchanged);
+        assert_ne!(frozen.shards[0].primary.as_deref(), Some("s1"));
+        request.old_topology_version = frozen.table.unwrap().topology_version;
+        assert!(request.old_topology_version > topology_version);
+        assert!(meta.get_table_topology(request.clone()).unchanged);
+
+        assert!(meta.unfreeze_server(primary).status.ok);
+        let restored = meta.get_table_topology(request);
+        assert!(restored.status.ok);
+        assert!(!restored.unchanged);
+        assert_eq!(restored.shards[0].primary.as_deref(), Some("s1"));
     }
 
     #[test]
