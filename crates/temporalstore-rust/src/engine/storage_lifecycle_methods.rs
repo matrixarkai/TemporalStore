@@ -361,6 +361,38 @@ fn sorted_dirty_bucket_ids(mut ranked: Vec<(u64, u64, u32)>) -> Vec<u32> {
 ///
 /// This is the one definition: the plan decides with it whether to select buckets, and the index
 /// stage decides with it whether the round has any dump to make, so the two cannot disagree.
+#[cfg(test)]
+thread_local! {
+    /// PLANT: count the dump gate's undumped work the old way -- the bytes AFTER the oldest claim's
+    /// record and the records since the manifest's stamp only -- so a test can show its guard
+    /// turns red without the fix.
+    static PLANT_EXCLUSIVE_CLAIM_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn planted_exclusive_claim_count() -> bool {
+    PLANT_EXCLUSIVE_CLAIM_COUNT.with(std::cell::Cell::get)
+}
+
+/// Plant the old exclusive count on this thread for the life of the guard.
+#[cfg(test)]
+pub(crate) struct PlantExclusiveClaimCount;
+
+#[cfg(test)]
+impl PlantExclusiveClaimCount {
+    pub(crate) fn on() -> Self {
+        PLANT_EXCLUSIVE_CLAIM_COUNT.with(|cell| cell.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for PlantExclusiveClaimCount {
+    fn drop(&mut self) {
+        PLANT_EXCLUSIVE_CLAIM_COUNT.with(|cell| cell.set(false));
+    }
+}
+
 pub(crate) fn dump_gate_delays(
     min_undumped_wal_records: u64,
     min_undumped_wal_bytes: u64,
@@ -652,8 +684,24 @@ impl TemporalEngine {
         // is built several times a round and the rescan read the active WAL piece back each time.
         let wal_stats = self.wal_store.stats_without_rescan(request.shard_id);
         let current_wal_sequence = wal_stats.last_sequence;
-        let undumped_wal_records =
-            current_wal_sequence.saturating_sub(latest_dump_wal_sequence);
+        // FROM THE OLDEST PLACED CLAIM, NOT ONLY FROM THE MANIFEST'S STAMP. A capped dump stamps the
+        // shard's current WAL sequence although it wrote only the buckets it selected, so right
+        // after one this read 0 while buckets it left were still dirty -- and with the byte arm
+        // also reading 0, `dump_gate_delays` held the last of them for good. A dirty bucket with a
+        // placed claim owes every record from that claim on, its own included. The larger of the
+        // two figures is taken, so this is never below what the stamp alone said; with no claim
+        // placed (only claim-0 buckets dirty) it is the stamp, as before.
+        let undumped_since_stamp = current_wal_sequence.saturating_sub(latest_dump_wal_sequence);
+        let undumped_since_claim = dirty_claims
+            .values()
+            .map(|(wal_claim, _)| *wal_claim)
+            .filter(|wal_claim| *wal_claim > 0)
+            .min()
+            .map(|oldest| current_wal_sequence.saturating_sub(oldest).saturating_add(1))
+            .unwrap_or(0);
+        #[cfg(test)]
+        let undumped_since_claim = if planted_exclusive_claim_count() { 0 } else { undumped_since_claim };
+        let undumped_wal_records = undumped_since_stamp.max(undumped_since_claim);
         let explicit_buckets = !request.selected_dump_buckets.is_empty();
         // Durable bytes that are UNDUMPED, not the log's size. `persistent_bytes` is the whole
         // log across every segment, so a log that is large but fully dumped cleared this
@@ -1659,8 +1707,14 @@ impl TemporalEngine {
             .map(|(wal_claim, _)| *wal_claim)
             .filter(|wal_claim| *wal_claim > 0)
             .min();
+        // FROM the oldest claim, that record included: a claim names the first undumped record,
+        // not the last dumped one. See `appended_len_from_sequence`.
         let from_claims = placed_oldest.and_then(|oldest| {
-            self.wal_store.appended_len_since_sequence(shard_id, oldest)
+            #[cfg(test)]
+            if planted_exclusive_claim_count() {
+                return self.wal_store.appended_len_since_sequence(shard_id, oldest);
+            }
+            self.wal_store.appended_len_from_sequence(shard_id, oldest)
         });
         match from_claims {
             Some(bytes) if claims.values().all(|(wal_claim, _)| *wal_claim > 0) => bytes,

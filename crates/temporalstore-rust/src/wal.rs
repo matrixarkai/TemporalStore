@@ -4595,6 +4595,39 @@ impl LocalWriteAheadLogStore {
         Some(total.saturating_sub(through))
     }
 
+    /// Bytes appended FROM `first` on, that record INCLUDED, to the granularity of the marks.
+    ///
+    /// `appended_len_since_sequence` answers for a THROUGH point: a dump fence covers its own
+    /// sequence, so what is owed is what came after it. A dirty bucket's claim is the opposite kind
+    /// of point -- the FIRST record the bucket has not dumped -- and asking the through-question of
+    /// it dropped that record. When the claim was also the newest record, and a capped dump had
+    /// just put a mark there, the answer was 0 with a bucket still dirty, and the dump gate held
+    /// that bucket for as long as nothing else was written.
+    ///
+    /// Counted from the last mark BELOW `first`, so it can only over-count (the marks are
+    /// sparse), never drop a record at or after `first`.
+    ///
+    /// A `first` AT OR BEFORE THIS PROCESS'S FIRST MARK has no mark below it. Every byte this process
+    /// appended is at or after `first`, so the process total is a lower bound -- but only a lower
+    /// bound: when `first` names a record from before the process (a claim restored from a
+    /// replayed tail), the earlier process's bytes are owed too and the total does not see them.
+    /// The caller takes this figure as-is once every claim is placed, so the bound is raised HERE
+    /// to the shard's undumped counter, which the load seeds from the log on disk above the replay
+    /// start (`seed_undumped_from_sequence`). Both are lower bounds; the larger is the tighter.
+    pub fn appended_len_from_sequence(&self, shard_id: ShardId, first: u64) -> Option<u64> {
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner_raw();
+        let marks = inner.byte_marks_by_shard.get(&shard_id)?;
+        let total = inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
+        let at = marks.partition_point(|(mark_sequence, _)| *mark_sequence < first);
+        let Some(below) = at.checked_sub(1) else {
+            let seeded = inner.undumped_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
+            return (!marks.is_empty()).then_some(total.max(seeded));
+        };
+        let (_, through) = marks[below];
+        Some(total.saturating_sub(through))
+    }
+
     /// Seed the undumped-bytes counter from what is already on disk above `sequence`.
     ///
     /// The counter counts appends in this process, so a shard opened over a log that a previous

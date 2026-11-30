@@ -99,6 +99,8 @@ mod storage_lifecycle_methods;
 pub(crate) use storage_lifecycle_methods::calling_thread_wal_reclaim_plan_builds;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::with_periodic_index_gc_bytes_threshold_for_test;
+#[cfg(test)]
+pub(crate) use storage_lifecycle_methods::PlantExclusiveClaimCount;
 pub use storage_lifecycle_methods::{
     eviction_sampler_buckets_scanned, reset_eviction_sampler_buckets_scanned,
     reset_storage_plan_build_counts, storage_plan_build_counts,
