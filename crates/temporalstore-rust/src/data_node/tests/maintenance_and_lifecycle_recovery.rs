@@ -4606,7 +4606,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             .index_log_store()
             .gate_summary(1, wal_plan.retain_from_index_log_sequence);
         let cycle = StorageManagerCycleRequest::default();
-        let usage_bp = crate::engine::removable_share_basis_points(gate.removable_bytes, gate.bytes);
+        let usage_bp = crate::engine::live_share_basis_points(gate.removable_bytes, gate.bytes);
         panic!(
             "the periodic loop must reclaim index-log records within {MAX_ROUNDS} rounds: {before} before, \
              {after} after ({per_piece} records a piece, budget {budget}, due by round {due_by})\n\
@@ -4625,7 +4625,11 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             cycle.index_gc_index_log_bytes_threshold,
             gate.removable_bytes >= cycle.index_gc_index_log_bytes_threshold,
             cycle.index_gc_usage_ratio_trigger_basis_points,
-            usage_bp >= cycle.index_gc_usage_ratio_trigger_basis_points,
+            crate::engine::live_share_at_most(
+                gate.removable_bytes,
+                gate.bytes,
+                cycle.index_gc_usage_ratio_trigger_basis_points,
+            ),
         );
     }
     let reclaimed_at = reclaimed_at.expect("the loop above breaks exactly when the log shrank");

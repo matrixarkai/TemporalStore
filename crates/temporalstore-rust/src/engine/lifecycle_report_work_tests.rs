@@ -304,7 +304,7 @@ fn operational_dump_keeps_follower_and_snapshot_index_gc_fences() {
             enable_index_gc: true,
             dry_run: false,
             index_gc_index_log_bytes_threshold: 0,
-            index_gc_usage_ratio_trigger_basis_points: 0,
+            index_gc_usage_ratio_trigger_basis_points: 10_000,
             index_gc_commit_dirty_buckets_before_truncation: true,
             ..Default::default()
         };
@@ -352,6 +352,7 @@ fn the_index_gate_weighs_the_removable_share_in_bytes() {
     let plan = engine.storage_lifecycle_plan(request);
     let wal_plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
     for trigger in [0u64, 5_000, 10_000] {
+        // The trigger is the largest LIVE share at which the collection runs.
         let cycle = StorageManagerCycleRequest {
             shard_id: 1,
             enable_index_gc: true,
@@ -361,8 +362,10 @@ fn the_index_gate_weighs_the_removable_share_in_bytes() {
             ..Default::default()
         };
         let gc = engine.storage_index_gc_report(&plan, &wal_plan, Some(&operational), &cycle);
-        let by_bytes = gc.removable_bytes_before * 10_000 / gc.bytes_before.max(1);
-        let by_records = gc.removable_records_before_budget as u64 * 10_000 / gc.records_before.max(1) as u64;
+        let live_bytes = gc.bytes_before - gc.removable_bytes_before;
+        let live_records = gc.records_before - gc.removable_records_before_budget;
+        let by_bytes = live_bytes * 10_000 / gc.bytes_before.max(1);
+        let by_records = live_records as u64 * 10_000 / gc.records_before.max(1) as u64;
         // CONTROL: the two weighings differ on this fixture, so the equality below can only be
         // met by the byte share.
         assert!(
@@ -373,10 +376,73 @@ fn the_index_gate_weighs_the_removable_share_in_bytes() {
         assert_eq!(gc.usage_ratio_basis_points, by_bytes, "the share is not weighed in bytes: {gc:?}");
         assert_eq!(
             gc.usage_ratio_triggered,
-            trigger == 0 || by_bytes >= trigger,
+            live_bytes * 10_000 <= trigger * gc.bytes_before,
             "the trigger at {trigger} bp was not decided from the byte share: {gc:?}"
         );
     }
+}
+
+/// A collection unlinks only index-log pieces wholly below the retain floor, and everything below
+/// that floor is already in the dump a reload starts from. So a store reopened after a collection
+/// must read exactly what it read before the collection, key for key -- the pieces it gave back
+/// were never needed to rebuild it.
+#[test]
+fn a_reload_after_the_index_collection_reads_what_it_read_before() {
+    const KEYS: usize = 256;
+    let dir = tempfile::tempdir().unwrap();
+    let read_all = |engine: &TemporalEngine| -> Vec<String> {
+        (0..KEYS)
+            .map(|i| {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringGet { key: format!("key-{i}") },
+                });
+                format!("{}: {:?} {:?}", i, response.status.ok, response.response)
+            })
+            .collect()
+    };
+    let (before, after_collection, log_after) = {
+        let engine = open(dir.path());
+        // Rounds of overwrites, each dumped, so the index log fills sealed pieces whose records
+        // newer ones supersede, and the whole log ends below the floor.
+        let mut round = 0u8;
+        while engine.index_log_store.log_len_bytes(1) < 4 * crate::index_log::DEFAULT_INDEX_LOG_SEGMENT_BYTES {
+            assert!(round < 200, "the fixture never filled four index-log pieces");
+            for i in 0..KEYS {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: format!("key-{i}"), value: vec![round; 64] },
+                });
+                assert!(response.status.ok);
+            }
+            engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+            round += 1;
+        }
+        let before = read_all(&engine);
+        let log_before = engine.index_log_store.log_len_bytes(1);
+        let request = StorageLifecycleRequest { shard_id: 1, ..Default::default() };
+        let mut log_after = log_before;
+        for _ in 0..64 {
+            crate::engine::with_periodic_index_gc_bytes_threshold_for_test(0, || {
+                engine.apply_periodic_index_gc(request.clone(), None, 200)
+            });
+            log_after = engine.index_log_store.log_len_bytes(1);
+            if log_after < log_before {
+                break;
+            }
+        }
+        // CONTROL: the collection really gave pieces back, or the comparison below proves nothing.
+        assert!(log_after < log_before, "the collection removed nothing: {log_before} B before and after");
+        (before, read_all(&engine), log_after)
+    };
+    assert_eq!(after_collection, before, "the collection changed what the live store reads");
+    let reopened = open(dir.path());
+    assert_eq!(
+        reopened.index_log_store.log_len_bytes(1),
+        log_after,
+        "the reload did not start from the collected log"
+    );
+    assert_eq!(read_all(&reopened), before, "a reload after the collection reads something else");
 }
 
 #[test]

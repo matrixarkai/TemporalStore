@@ -2298,7 +2298,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         follower_replay_cursors: vec![lagging_cursor],
         raft_snapshot_refs: vec![lagging_snapshot],
         index_gc_index_log_bytes_threshold: 0,
-        index_gc_usage_ratio_trigger_basis_points: 0,
+        index_gc_usage_ratio_trigger_basis_points: 10_000,
         index_gc_max_entries_per_round: 8,
         min_undumped_wal_records: 0,
         ..StorageManagerCycleRequest::default()
@@ -2382,7 +2382,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         follower_replay_cursors: vec![released_cursor.clone()],
         raft_snapshot_refs: vec![released_snapshot.clone()],
         index_gc_index_log_bytes_threshold: u64::MAX,
-        index_gc_usage_ratio_trigger_basis_points: 0,
+        index_gc_usage_ratio_trigger_basis_points: 10_000,
         index_gc_max_entries_per_round: 1,
         min_undumped_wal_records: 0,
         enable_wal_reclaim: false,
@@ -2415,7 +2415,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         follower_replay_cursors: vec![final_cursor],
         raft_snapshot_refs: vec![final_snapshot],
         index_gc_index_log_bytes_threshold: 0,
-        index_gc_usage_ratio_trigger_basis_points: 0,
+        index_gc_usage_ratio_trigger_basis_points: 10_000,
         index_gc_max_entries_per_round: 1,
         min_undumped_wal_records: 0,
         ..StorageManagerCycleRequest::default()
@@ -7557,7 +7557,7 @@ fn what_a_write_costs_across_every_subsystem() {
             engine.run_storage_manager_cycle(StorageManagerCycleRequest {
                 shard_id: 1,
                 index_gc_index_log_bytes_threshold: 0,
-                index_gc_usage_ratio_trigger_basis_points: 0,
+                index_gc_usage_ratio_trigger_basis_points: 10_000,
                 index_gc_max_entries_per_round: usize::MAX,
                 min_undumped_wal_records: 0,
                 ..StorageManagerCycleRequest::default()

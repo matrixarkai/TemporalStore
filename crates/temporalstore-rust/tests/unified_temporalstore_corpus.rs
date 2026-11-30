@@ -3780,7 +3780,7 @@ fn verify_storage_wal_index_gc_generation_retention(shard_id: u64) {
         follower_replay_cursors: vec![lagging_cursor],
         raft_snapshot_refs: vec![lagging_snapshot],
         index_gc_index_log_bytes_threshold: 0,
-        index_gc_usage_ratio_trigger_basis_points: 0,
+        index_gc_usage_ratio_trigger_basis_points: 10_000,
         index_gc_max_entries_per_round: 8,
         min_undumped_wal_records: 0,
         ..StorageManagerCycleRequest::default()
@@ -3835,7 +3835,7 @@ fn verify_storage_wal_index_gc_generation_retention(shard_id: u64) {
         follower_replay_cursors: vec![released_cursor],
         raft_snapshot_refs: vec![released_snapshot],
         index_gc_index_log_bytes_threshold: 0,
-        index_gc_usage_ratio_trigger_basis_points: 0,
+        index_gc_usage_ratio_trigger_basis_points: 10_000,
         index_gc_max_entries_per_round: 1,
         min_undumped_wal_records: 0,
         ..StorageManagerCycleRequest::default()

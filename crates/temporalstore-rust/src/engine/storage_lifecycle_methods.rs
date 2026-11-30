@@ -269,14 +269,26 @@ fn periodic_index_gc_bytes_threshold() -> u64 {
     crate::engine::reports::DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD
 }
 
-/// The share of an index log's `bytes` that are `removable`, in basis points, rounded down. An
-/// empty log has no removable share. `removable` never exceeds `bytes` for a real log; it is
-/// clamped so a stale summary cannot report more than the whole.
-pub(crate) fn removable_share_basis_points(removable: u64, bytes: u64) -> u64 {
+/// The share of an index log's `bytes` that are still LIVE -- not below the retain floor -- in
+/// basis points, rounded down. An empty log counts as wholly live (10,000): it has nothing to give
+/// back.
+pub(crate) fn live_share_basis_points(removable: u64, bytes: u64) -> u64 {
     if bytes == 0 {
-        return 0;
+        return 10_000;
     }
-    ((removable.min(bytes) as u128 * 10_000) / bytes as u128) as u64
+    (((bytes - removable.min(bytes)) as u128 * 10_000) / bytes as u128) as u64
+}
+
+/// Whether the collection's usage trigger admits a log: its live share must be AT MOST
+/// `trigger_basis_points`. Decided exactly, by cross-multiplication rather than from a rounded
+/// share, so a log exactly at the trigger is admitted and one a byte over it is not. An empty log
+/// is wholly live, so only a trigger of 10,000 admits it.
+pub(crate) fn live_share_at_most(removable: u64, bytes: u64, trigger_basis_points: u64) -> bool {
+    if bytes == 0 {
+        return trigger_basis_points >= 10_000;
+    }
+    let live = (bytes - removable.min(bytes)) as u128;
+    live * 10_000 <= trigger_basis_points as u128 * bytes as u128
 }
 
 /// Run `work` with the periodic collection's byte threshold set to `bytes`, on this thread.
@@ -2669,11 +2681,14 @@ impl TemporalEngine {
         // of its bytes are still live, or the reverse. The collection exists to give back bytes,
         // so the share it is triggered on is a share of bytes, the same quantity the byte
         // threshold beside it measures.
-        let usage_ratio_basis_points = removable_share_basis_points(removable_bytes_before, bytes_before);
+        let usage_ratio_basis_points = live_share_basis_points(removable_bytes_before, bytes_before);
         let threshold_triggered = request.index_gc_index_log_bytes_threshold == 0
             || removable_bytes_before >= request.index_gc_index_log_bytes_threshold;
-        let usage_ratio_triggered = request.index_gc_usage_ratio_trigger_basis_points == 0
-            || usage_ratio_basis_points >= request.index_gc_usage_ratio_trigger_basis_points;
+        let usage_ratio_triggered = live_share_at_most(
+            removable_bytes_before,
+            bytes_before,
+            request.index_gc_usage_ratio_trigger_basis_points,
+        );
         // The same disjunction as before, with its cheap half first: a round whose dump committed
         // buckets needs no plan to know it.
         let dirty_buckets_committed_before_truncate = lifecycle_report
@@ -2753,7 +2768,7 @@ impl TemporalEngine {
         } else if !threshold_triggered {
             "index-log byte threshold not reached"
         } else if !usage_ratio_triggered {
-            "index-log usage ratio trigger not reached"
+            "index-log live share above the usage trigger"
         } else if let Some(reason) = bounded_reason {
             reason
         } else if gc.is_none() {

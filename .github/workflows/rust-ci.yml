@@ -3579,6 +3579,7 @@ jobs:
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::index_collection_keeps_refresh_selection_when_live_tallies_overreport \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::execution_plan_uses_dirty_metadata_without_block_summaries \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::the_index_gate_weighs_the_removable_share_in_bytes \
+            engine::storage_lifecycle_methods::lifecycle_report_work_tests::a_reload_after_the_index_collection_reads_what_it_read_before \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::operational_dump_keeps_follower_and_snapshot_index_gc_fences; do
             cargo test --release -p temporalstore-rust --lib "$t" \
               -- --exact --test-threads=1 2>&1 | tee /tmp/index-collection-plan.log

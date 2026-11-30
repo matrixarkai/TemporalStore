@@ -3082,7 +3082,10 @@ pub struct StorageIndexGcReport {
     pub applied: bool,
     pub dirty_buckets_committed_before_truncate: bool,
     pub bytes_threshold: u64,
+    /// The largest live share, in basis points, at which the collection still runs.
     pub usage_ratio_trigger_basis_points: u64,
+    /// The share of the log's bytes still live (not below the retain floor), in basis points,
+    /// rounded down. 10,000 for an empty log.
     pub usage_ratio_basis_points: u64,
     pub max_entries_per_round: usize,
     /// The index-log floor this round would truncate below. `None` when the round took a cheap
@@ -3469,6 +3472,9 @@ pub struct StorageManagerCycleRequest {
     pub block_gc_delayed_destroy_grace_ms: u64,
     #[serde(default = "default_index_gc_index_log_bytes_threshold")]
     pub index_gc_index_log_bytes_threshold: u64,
+    /// The index collection runs only while at most this share of the index log's bytes is still
+    /// live, in basis points: 5,000 runs it once half the log is removable, 10,000 never holds it
+    /// back on the share, and 0 runs it only on a log with nothing live.
     #[serde(default = "default_index_gc_usage_ratio_trigger_basis_points")]
     pub index_gc_usage_ratio_trigger_basis_points: u64,
     #[serde(default = "default_index_gc_max_entries_per_round")]
