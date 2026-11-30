@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-import hashlib
+import argparse
 import json
 import os
 import re
@@ -109,101 +109,57 @@ FALLBACK_SCAN_SKIP_DIRS = {
 # that crate is ordinary, containing a copy of it is not -- and a blanket match here
 # would fail on all four.
 #
-# THE CONTAINMENT LIST IS HELD AS SALTED DIGESTS, NEVER AS WORDS. A list of the words,
-# published in this file, would itself be the thing it exists to keep out. Each text is cut
-# into tokens by a structural rule that names no word, each token is hashed with the salt,
-# and a token counts when its digest is in the set. So this file names none of the words;
-# to change the list, hash the new token with `containment_digest` and add the digest with
-# its label.
+# THE CONTAINMENT LIST IS NOT IN THIS REPOSITORY, in any form. A list of the words published
+# here -- spelled out, or hashed with a salt that ships beside the hashes, which a short word
+# list can reverse -- would itself be the thing the check exists to keep out. The list lives
+# with the people who maintain it and is read at run time from the file named by
+# `--terms-file` or by the OSS_SENSITIVE_TERMS_FILE environment variable.
 #
-# The token shapes, and the boundary each keeps:
-#   letters  -- a maximal run of ASCII letters, lower-cased. A word counts only on a letter
-#               boundary, so one that sits inside a longer ordinary word does not fire; a
-#               digit or `_` beside it is a boundary.
-#   word     -- a maximal run of letters and `_`, lower-cased, for the one spelling that has
-#               underscores in it.
-#   alnum    -- a maximal run of letters and digits, lower-cased, for the one name with a digit.
-#   plusplus -- one letter followed by `++`, lower-cased, with no boundary before it.
-#   pair     -- two letter runs separated by exactly one space, lower-cased.
-#   camel / snake / upper -- CASE-SENSITIVE, for the retired data-model name, whose bare
-#               lower-case form is ordinary English: a three-letter capitalised run followed by
-#               a capital (with an optional leading `C` for its C-FFI spelling), a three-letter
-#               lower-case run followed by `_`, and a three-letter all-capitals run, each
-#               starting where no letter or digit precedes it.
+# File format: one regular expression per line, matched case-insensitively. A line that
+# starts with `case:` is matched case-sensitively (for a name whose lower-case form is
+# ordinary English). Blank lines and lines starting with `#` are ignored. A boundary is part
+# of the expression, so a term that is also a substring of an ordinary word carries its own
+# lookarounds.
 #
-# Two spellings that used to count anywhere inside a longer word (the one with underscores
-# and its run-together form) now count as whole tokens of their shape; every other boundary
-# is the one the earlier patterns had.
-CONTAINMENT_SALT = "temporalstore-readiness-containment-v1"
+# With no file, the term check is skipped, the run says so, and every other check still runs.
+TERMS_FILE_ENV = "OSS_SENSITIVE_TERMS_FILE"
 
-CONTAINMENT_TOKEN_SHAPES: list[tuple[str, re.Pattern[str], bool]] = [
-    # (kind, pattern whose group 1 is the token, lower-case the token first)
-    ("letters", re.compile(r"([A-Za-z]+)"), True),
-    # Only the maximal runs that hold an underscore, and only those that hold a digit: the
-    # listed tokens of these two shapes all do, and every other run is the `letters` shape's.
-    ("word", re.compile(r"(?<![A-Za-z_])([A-Za-z]*_[A-Za-z_]*)(?![A-Za-z_])"), True),
-    ("alnum", re.compile(r"(?<![A-Za-z0-9])([A-Za-z]*[0-9][A-Za-z0-9]*)(?![A-Za-z0-9])"), True),
-    ("plusplus", re.compile(r"([A-Za-z]\+\+)"), True),
-    ("pair", re.compile(r"(?<![A-Za-z])(?=([A-Za-z]+ [A-Za-z]+)(?![A-Za-z]))"), True),
-    ("camel", re.compile(r"(?<![A-Za-z0-9])C?([A-Z][a-z]{2})(?=[A-Z])"), False),
-    ("snake", re.compile(r"(?<![A-Za-z0-9])([a-z]{3})_"), False),
-    ("upper", re.compile(r"(?<![A-Za-z0-9])([A-Z]{3})(?![A-Za-z])"), False),
-]
-
-CONTAINMENT_DIGESTS: dict[tuple[str, str], str] = {
-    ("letters", "1b1297a6022e8feee14e2275a4a4f741bcbf69992b685f8acb942abade0a6c39"): "language and toolchain names",
-    ("letters", "2104dfce227b8972fbb42919f2052837ffde97351e302cab74f74fb509cbb82f"): "language and toolchain names",
-    ("letters", "5a58e1e122b78126714325c8d5e5180697b749ae87f322788efff64748173865"): "language and toolchain names",
-    ("letters", "ba6bc079fa0921980d3891151f811c7d212ec0bfd84c30fde40a419983886262"): "language and toolchain names",
-    ("word", "874a290f5acb80bda3caac5d116a1c05c044aefdf6ea48ab6c6bebb86da5fb19"): "language and toolchain names",
-    ("plusplus", "b7710bed37f1f534f2565cb2b0f90b01de7cc24226abd62e72189c1463c66217"): "language and toolchain names",
-    ("letters", "de26e54e44ee8fc19aab4bbff6a86b8807b765d540b61e592464ae899b64a9c8"): "third-party product names",
-    ("letters", "c2b10f8e52e77ef3c3634273e4c627eab66a60e235fedbe9f6fd5518c1f7b2d5"): "third-party product names",
-    ("letters", "fe782bb02271a9fa8a5665aae586d9b7ca1213a5c0da002a6b49e129eb120ce0"): "third-party product names",
-    ("letters", "e04c87ecfadfc6556c31335ecfc8d6531d80536e796db0ad509ee133b0f9d6aa"): "third-party product names",
-    ("letters", "6ca3d96bf4de372a4974e90e8b7c9c0d93aed56a9fbb57b82e71f9849e064574"): "third-party product names",
-    ("letters", "670ba497231c484fe140f5243ff3f529a62b710a5c44914fedd431327628a26c"): "third-party product names",
-    ("letters", "e0ad45022c41a10be90853b5aa01981b6d2407bfb7c438869a63cf9e31396213"): "third-party product names",
-    ("letters", "437b2734430991857494b957c8e81869479ba50fb34929cd87d02463757181f5"): "third-party product names",
-    ("letters", "19eb65c4142be1ac5da4dd0e349fbb0d208c6bcfba05dc450b95ddebf6b61cfe"): "third-party product names",
-    ("pair", "62158f3eea249ba00bbfe6101174eb5dc5f417c92cf7436b9b3392de22f517f1"): "third-party product names",
-    ("letters", "6de423bb7461331219b7fcf890d1cce97bda44448ee08cac1f1daf304c10eb70"): "internal datastore name",
-    ("alnum", "fc248e80680c4c2f554eef82fa7a3d0cab09056c5dfa98def4532498bc3638bb"): "internal component name",
-    ("camel", "26a1a1101daeff6586b8a19515c6ef8e649c52e9e89e952f1afc9e581f4e0a56"): "retired data-model name",
-    ("snake", "9d4b762a7f464804dee6caffef3ed7484766d0f3d0c7b16fc3e35245f60c871b"): "retired data-model name",
-    ("upper", "5d1dd59fa7cb81b239ddf23d94f364759da4324323aff637c936af1f9f293cf0"): "retired data-model name",
-}
-
-# Every file is scanned, this one included: it holds digests, not words.
+# Every file is scanned, this one included: it names no term.
 FOREIGN_VOCABULARY_FIXTURE_FILES: set[str] = set()
 
 
-def containment_digest(kind: str, token: str) -> str:
-    """The digest a token of `kind` is listed under. Use this to add an entry to the list."""
-    return hashlib.sha256(f"{CONTAINMENT_SALT}\0{kind}\0{token}".encode("utf-8")).hexdigest()
+def load_terms(path: str) -> list[tuple[int, re.Pattern[str]]]:
+    """(line number in the terms file, compiled pattern) for each term in `path`."""
+    terms: list[tuple[int, re.Pattern[str]]] = []
+    raw = Path(path).read_text(encoding="utf-8")
+    for number, line in enumerate(raw.splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        flags = re.IGNORECASE
+        if line.startswith("case:"):
+            line, flags = line[len("case:"):], 0
+        try:
+            terms.append((number, re.compile(line, flags)))
+        except re.error as error:
+            # The pattern is not printed: it is one of the terms.
+            raise SystemExit(f"terms file line {number} is not a valid expression: {error.msg}")
+    if not terms:
+        raise SystemExit("the terms file names no term, so the check would pass on anything")
+    return terms
 
 
-# One digest per distinct (kind, token) for the whole run, not per file: most tokens recur
-# across thousands of files.
-_CONTAINMENT_CACHE: dict[tuple[str, str], str | None] = {}
-
-
-def containment_findings(text: str) -> list[tuple[int, str]]:
-    """(line, label) for the first listed token of each label in `text`. Never the token."""
-    found: dict[str, int] = {}
-    cache = _CONTAINMENT_CACHE
-    for kind, pattern, fold in CONTAINMENT_TOKEN_SHAPES:
-        for match in pattern.finditer(text):
-            token = match.group(1)
-            if fold:
-                token = token.lower()
-            key = (kind, token)
-            if key not in cache:
-                cache[key] = CONTAINMENT_DIGESTS.get((kind, containment_digest(kind, token)))
-            label = cache[key]
-            if label is not None and label not in found:
-                found[label] = text.count("\n", 0, match.start()) + 1
-    return sorted((line, label) for label, line in found.items())
+def containment_findings(
+    text: str, terms: list[tuple[int, re.Pattern[str]]]
+) -> list[tuple[int, str]]:
+    """(line, label) for the first match of each term in `text`. The label names the term by
+    its line in the terms file, never by its text."""
+    found: list[tuple[int, str]] = []
+    for number, pattern in terms:
+        match = pattern.search(text)
+        if match is not None:
+            found.append((text.count("\n", 0, match.start()) + 1, f"listed term {number}"))
+    return sorted(found)
 
 PRIVATE_PATH_FIXTURE_FILES = {
     "tools/validate_open_source_readiness.py",
@@ -353,13 +309,21 @@ def validate_no_enterprise_object_store() -> None:
         )
 
 
-def validate_no_foreign_vocabulary() -> None:
-    """Fails if a tracked file names a product, toolchain or internal system.
+def validate_no_foreign_vocabulary(terms_file: str | None) -> str:
+    """Fails if a tracked file names a term on the containment list. Returns what it did.
 
     Scanning the whole tree rather than a diff, so that a name cannot arrive by
     a route the diff check misses -- a rename, a merge, a file added before the
-    check existed.
+    check existed. With no terms file there is no list to scan for, and the check
+    says it was skipped rather than reporting a pass it did not earn.
     """
+    if not terms_file:
+        print(
+            f"term check SKIPPED: no terms file (--terms-file or {TERMS_FILE_ENV})",
+            file=sys.stderr,
+        )
+        return "skipped: no terms file"
+    terms = load_terms(terms_file)
     tracked = [path for path in repository_files() if path not in FOREIGN_VOCABULARY_FIXTURE_FILES]
     skipped = len(repository_files()) - len(tracked)
     if skipped != len(FOREIGN_VOCABULARY_FIXTURE_FILES):
@@ -381,9 +345,9 @@ def validate_no_foreign_vocabulary() -> None:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        # The finding names the file, line and label, never the token: printing the word
+        # The finding names the file, line and term number, never the term: printing it
         # into a public CI log would publish what the check exists to keep out.
-        for line, label in containment_findings(text):
+        for line, label in containment_findings(text, terms):
             offenders.append(f"{relative_path}:{line}: {label}")
 
     if offenders:
@@ -391,6 +355,7 @@ def validate_no_foreign_vocabulary() -> None:
             "names that must not appear in this repository "
             "(use the project's own vocabulary):\n" + "\n".join(offenders[:50])
         )
+    return f"ran: {len(terms)} terms over {len(tracked)} files"
 
 
 def repository_files() -> list[str]:
@@ -414,7 +379,14 @@ def repository_files() -> list[str]:
         return sorted(files)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--terms-file",
+        default=os.environ.get(TERMS_FILE_ENV) or None,
+        help=f"the containment list, one expression per line (default: ${TERMS_FILE_ENV})",
+    )
+    args = parser.parse_args(argv)
     for path in REQUIRED_FILES:
         read(path)
     validate_cargo_license()
@@ -422,7 +394,7 @@ def main() -> int:
     validate_no_tracked_local_codex_config()
     validate_no_private_paths()
     validate_no_enterprise_object_store()
-    validate_no_foreign_vocabulary()
+    term_check = validate_no_foreign_vocabulary(args.terms_file)
     require_tokens("README.md", README_TOKENS)
     require_tokens("docs/SECURITY.md", SECURITY_TOKENS)
     require_tokens("docs/CONTRIBUTING.md", CONTRIBUTING_TOKENS)
@@ -440,6 +412,7 @@ def main() -> int:
         "required_files": REQUIRED_FILES,
         "license": "Apache-2.0",
         "open_source_ready": True,
+        "term_check": term_check,
     }
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0

@@ -155,8 +155,9 @@ const FOREIGN_NAME_NEEDLES: &[(&str, &str)] = &[
          would not fire on this token at all.",
     ),
     // A named internal component used to have a row here. Its name is on the containment list
-    // of `tools/validate_open_source_readiness.py`, held as a digest and checked over every
-    // tracked file, so this list -- which must spell its needles out -- no longer carries it.
+    // that `tools/validate_open_source_readiness.py` reads at run time from a file kept outside
+    // the repository, and checks over every tracked file, so this list -- which must spell its
+    // needles out -- does not carry it.
     (
         "StlWrapper",
         "A wrapper over the other language's template library. Nothing in a Rust crate has such \
