@@ -13277,6 +13277,20 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
                 }
                 runtime.run_storage_manager_once(1, options.clone());
             }
+            // A TAIL WRITTEN AFTER THE LAST ROUND, so pieces seal ABOVE the last dump: no round may
+            // drop them, and the reopen has to replay across them. Without it every sealed piece
+            // the rounds produced sits below a dump and is gone, and the reopen replays the active
+            // piece alone -- which is what a lone active piece would have tested before.
+            for index in 0..600 {
+                let response = runtime.engine().execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("reopen-{:05}", index % SPACE),
+                        value: vec![b'v'; 64],
+                    },
+                });
+                assert!(response.status.ok, "tail write: {:?}", response.status);
+            }
             wal_records = runtime
                 .engine()
                 .write_ahead_log_store()
@@ -13320,11 +13334,11 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
     let (ungated_wal, ungated_readable, ungated_index, ungated_manifests, _) = run(u64::MAX);
     let (gated_wal, gated_readable, gated_index, gated_manifests, gated_sealed) = run(1);
     crate::wal::set_wal_segment_bytes_for_test(None);
-    // The reopen replays from the retain point, which sits inside the first sealed piece the gated
-    // rounds kept: with one kept beside the active piece, the replay crosses more than one piece.
+    // The tail sealed pieces above the last dump, which the rounds may not drop: with one kept
+    // beside the active piece, the reopen replays across more than one piece.
     assert!(
         gated_sealed >= 1,
-        "the gated rounds kept no sealed piece, so the reopen replayed the active piece alone"
+        "no sealed piece is left above the last dump, so the reopen replayed the active piece alone"
     );
     eprintln!("ungated wal={ungated_wal} index={ungated_index} manifests={ungated_manifests}; gated wal={gated_wal} index={gated_index} manifests={gated_manifests}");
     assert_eq!(ungated_readable, SPACE, "a reopen lost keys under a gate no round crossed");
