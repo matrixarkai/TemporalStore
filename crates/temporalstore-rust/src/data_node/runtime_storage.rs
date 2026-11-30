@@ -123,7 +123,10 @@ fn slot_made_progress(slot: HeavySlot, report: &StorageManagerLoopReport) -> boo
                     eviction.bucket_index_buckets_released > 0 || eviction.dropped_object_count > 0
                 })
         }
-        HeavySlot::PageGc | HeavySlot::IndexGc | HeavySlot::Compaction => true,
+        // A step that found nothing to relocate (the gate was due but no candidate had live
+        // blocks to move) backs off rather than building its drain set again on the next tick.
+        HeavySlot::Compaction => report.executed_stages.iter().any(|stage| stage == "compact_pages"),
+        HeavySlot::PageGc | HeavySlot::IndexGc => true,
     }
 }
 
@@ -2534,7 +2537,12 @@ fn record_pressure_phases(
         // nothing between its periods.
         for slot in HeavySlot::ALL {
             let now = std::time::Instant::now();
-            let gate = self.slot_gate(shard_id, options, slot);
+            let gate = match slot {
+                // A compaction pass underway resumes on every tick until it is done; a new pass
+                // starts on the tick the slab gate opens.
+                HeavySlot::Compaction if state.cursors.compaction.in_pass() => SlotGate::Counter(true),
+                _ => self.slot_gate(shard_id, options, slot),
+            };
             let run = match gate {
                 // A slot whose every input is a counter runs exactly when the counter says so: no
                 // period, as every stage in the design runs each round behind its own threshold.
@@ -2611,12 +2619,17 @@ fn record_pressure_phases(
                 )
             }
             HeavySlot::WalReclaim => self.wal_slot_gate(shard_id, options),
-            // KEPT ON THEIR PERIOD, each behind a cap or a counter that has not landed yet:
-            // page collection until its log truncation drops only whole sealed pieces (its in-stage
-            // truncation stalled writers for seconds), index collection until its forced dump and
-            // its prune / roll-forward reasons stop needing the lifecycle plan, and compaction until
-            // a round is capped by the objects and blocks it scans.
-            HeavySlot::PageGc | HeavySlot::IndexGc | HeavySlot::Compaction => SlotGate::Period,
+            // COMPACTION, every tick, each step capped at 200 objects and 2,048 blocks. A new pass
+            // starts when the slab gate is due: the live fraction over noncurrent slabs, from the
+            // per-slab tally page collection publishes, under the threshold. That reads the block
+            // store's slab table (O(slabs), its own mutex, never the shard guard). Without it, every
+            // tick would build the pressure snapshot to choose a drain set and find none.
+            HeavySlot::Compaction => SlotGate::Counter(self.compaction_slot_gate(shard_id, options)),
+            // KEPT ON THEIR PERIOD until their counters land: page collection until its log
+            // truncation drops only whole sealed pieces (its in-stage truncation stalled writers for
+            // seconds), index collection until its forced dump and its prune / roll-forward reasons
+            // stop needing the lifecycle plan.
+            HeavySlot::PageGc | HeavySlot::IndexGc => SlotGate::Period,
         }
     }
 
@@ -2642,6 +2655,19 @@ fn record_pressure_phases(
         let wal_bytes_pressure =
             options.min_undumped_wal_bytes > 0 && bytes >= options.min_undumped_wal_bytes;
         SlotGate::Counter(records >= options.min_undumped_wal_records.max(1) || wal_bytes_pressure)
+    }
+
+    /// Whether compaction should start a pass: enabled, this node leads the shard (or nobody
+    /// knows it does not), and the slab gate is due.
+    pub(crate) fn compaction_slot_gate(&self, shard_id: ShardId, options: &StorageManagerOptions) -> bool {
+        options.enable_block_compaction
+            && !self.shard_leadership(shard_id).is_known_not_leading()
+            && self
+                .inner
+                .engine
+                .block_store()
+                .reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS)
+                .due
     }
 
     /// What a counter-gated slot's work looks like now, from the same counters as its gate: the

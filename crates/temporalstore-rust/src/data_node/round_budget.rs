@@ -472,13 +472,21 @@ mod tests {
             assert!(!seen.contains(&slot), "{slot:?} ran twice in one tick");
             seen.push(slot);
         }
-        assert_eq!(seen, HeavySlot::ALL.to_vec(), "one tick must run every overdue slot, in stage order");
-        assert!(
-            runtime
-                .run_storage_manager_tick(1, &options, &mut state, period)
-                .is_empty(),
-            "every slot just ran, so the next tick has only the cheap work"
-        );
+        // Compaction runs on its slab gate, not a period, so whether it runs here depends on the
+        // fixture's slabs; every other slot is overdue or over its limit and must run.
+        let expected: Vec<HeavySlot> = HeavySlot::ALL
+            .into_iter()
+            .filter(|slot| *slot != HeavySlot::Compaction || seen.contains(&HeavySlot::Compaction))
+            .collect();
+        assert_eq!(seen, expected, "one tick must run every slot with work, in stage order");
+        let next: Vec<HeavySlot> = runtime
+            .run_storage_manager_tick(1, &options, &mut state, period)
+            .into_iter()
+            .map(|(slot, _)| slot)
+            .collect();
+        for slot in [HeavySlot::WalReclaim, HeavySlot::PageGc, HeavySlot::IndexGc] {
+            assert!(!next.contains(&slot), "{slot:?} ran again on the next tick: {next:?}");
+        }
     }
 
     #[test]
