@@ -107,6 +107,61 @@ fn record_purge_work(
     report.refresh_public_lifecycle_metrics();
 }
 
+/// The tick loop's pacing: sleep one `tick`, then run one tick, until stopped. The delay is taken
+/// AFTER each tick ends, so the next tick starts at least one `tick` after the last one finished.
+/// A tick that overran is followed by a full sleep, never by a tick back to back (and never by a
+/// run of catch-up ticks).
+fn run_tick_loop(stop: &std::sync::atomic::AtomicBool, tick: Duration, mut tick_once: impl FnMut()) {
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(tick);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        tick_once();
+    }
+}
+
+#[cfg(test)]
+mod tick_loop_pacing_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    /// ONE SLOW TICK IS FOLLOWED BY A FULL SLEEP, NOT BY A TICK BACK TO BACK. The first tick takes
+    /// 200 ms against a 30 ms tick; the next must start at least 30 ms after the first ENDED.
+    /// Pacing from the tick's start would find the 30 ms long spent and start the next tick at
+    /// once. Planted fault: sleeping only `tick - elapsed` (fixed rate) starts the second tick
+    /// within a millisecond of the first's end and turns this red.
+    #[test]
+    fn a_slow_tick_is_followed_by_a_full_tick_of_sleep() {
+        let tick = Duration::from_millis(30);
+        let stop = AtomicBool::new(false);
+        let mut spans: Vec<(Instant, Instant)> = Vec::new();
+        run_tick_loop(&stop, tick, || {
+            let started = Instant::now();
+            if spans.is_empty() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            spans.push((started, Instant::now()));
+            if spans.len() == 3 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(spans.len(), 3, "the loop must stop after the third tick");
+        assert!(
+            spans[0].1 - spans[0].0 >= Duration::from_millis(200),
+            "CONTROL: the first tick must be the slow one"
+        );
+        for pair in spans.windows(2) {
+            let gap = pair[1].0 - pair[0].1;
+            assert!(
+                gap >= tick,
+                "a tick started {gap:?} after the previous one ended; the loop must sleep a full {tick:?}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod purge_report_tests {
     use super::*;
@@ -2457,7 +2512,7 @@ fn record_pressure_phases(
         let handle = thread::spawn(move || {
             let mut states: std::collections::HashMap<ShardId, ShardRoundState> =
                 std::collections::HashMap::new();
-            while !scheduler_stop.load(Ordering::Relaxed) {
+            run_tick_loop(&scheduler_stop, tick, || {
                 let started = std::time::Instant::now();
                 let shard_ids = runtime.inner.engine.loaded_shard_ids();
                 states.retain(|shard_id, _| shard_ids.contains(shard_id));
@@ -2470,12 +2525,7 @@ fn record_pressure_phases(
                         .or_insert_with(|| ShardRoundState::new(started, period));
                     runtime.run_storage_manager_tick(shard_id, &options, state, period);
                 }
-                // The next tick is one `tick` after this one STARTED, not after it ended, so a
-                // tick that did a stage does not push the cheap work of every other shard back.
-                if let Some(rest) = tick.checked_sub(started.elapsed()) {
-                    thread::sleep(rest);
-                }
-            }
+            });
         });
         StorageLifecycleScheduler {
             stop,
