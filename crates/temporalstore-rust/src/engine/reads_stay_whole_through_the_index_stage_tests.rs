@@ -120,7 +120,7 @@ fn busy_wal_round(engine: &TemporalEngine) -> bool {
     engine.apply_storage_lifecycle_with_report_details(request, false).dump_manifest.is_some()
 }
 
-/// The compact_pages stage's sliced pass: roll the shard's slab, drain every older slab in slices
+/// The slab compaction stage's sliced pass: roll the shard's slab, drain every older slab in slices
 /// of 32 buckets. Each slice copies its blocks with no shard guard and installs the new addresses
 /// under it, and the guard is released between slices. Returns whether a pass ran to its end.
 fn busy_compaction_round(engine: &TemporalEngine) -> bool {
@@ -135,7 +135,7 @@ fn busy_compaction_round(engine: &TemporalEngine) -> bool {
 enum Stage {
     ReclaimIndex,
     ReclaimWal,
-    CompactPages,
+    SlabCompaction,
 }
 
 fn swap_string_address(handle: &crate::engine::shard_guard::ShardHandle, key: &str, to: &crate::block_store::ElementEntry) -> crate::block_store::ElementEntry {
@@ -196,7 +196,7 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
     // async storage, and only a log-resident value is moved by a dump (or by the reclaim_wal
     // stage's periodic pass). Without this every stable value starts in a block, no dump moves
     // anything, and the relocation window these arms exist to test never opens.
-    if stage != Stage::CompactPages {
+    if stage != Stage::SlabCompaction {
         assert!(engine.set_config(crate::control::SetConfigRequest {
             shard_id: 1,
             config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
@@ -206,7 +206,7 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
         set(&engine, stable_key(index), stable_value(index));
     }
     // CONTROL (dump arms): the stable values really start in the log.
-    if stage != Stage::CompactPages {
+    if stage != Stage::SlabCompaction {
         let resident = (0..STABLE_KEYS)
             .filter(|&index| {
                 crate::wal_record::is_wal_resident(string_address(&engine, &stable_key(index)).block_slab_id())
@@ -215,7 +215,7 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
         assert!(resident > 0, "no stable value is log-resident, so no dump can move one");
     }
     // Compaction moves blocks that live in slabs, so its arm starts with every stable value in one.
-    if stage == Stage::CompactPages {
+    if stage == Stage::SlabCompaction {
         engine.materialize_synthetic_blocks(1);
     }
     let first_addresses: Vec<_> = (0..STABLE_KEYS).map(|index| string_address(&engine, &stable_key(index))).collect();
@@ -339,7 +339,7 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
                 let dumped = match stage {
                     Stage::ReclaimIndex => busy_index_round(engine),
                     Stage::ReclaimWal => busy_wal_round(engine),
-                    Stage::CompactPages => busy_compaction_round(engine),
+                    Stage::SlabCompaction => busy_compaction_round(engine),
                 };
                 crate::engine::set_slice_boundary_for_test(None);
                 crate::engine::set_slice_copied_for_test(None);
@@ -348,10 +348,10 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
                 // would skip them silently while every other control still passed.
                 // Recorded, not asserted here: a panic inside the scope would leave the readers
                 // spinning and the scope never joins.
-                if stage == Stage::CompactPages && dumped && boundary_hits.load(AtomicOrdering::Relaxed) == 0 {
+                if stage == Stage::SlabCompaction && dumped && boundary_hits.load(AtomicOrdering::Relaxed) == 0 {
                     boundary_missed += 1;
                 }
-                if stage == Stage::CompactPages && dumped && copied_hits.load(AtomicOrdering::Relaxed) == 0 {
+                if stage == Stage::SlabCompaction && dumped && copied_hits.load(AtomicOrdering::Relaxed) == 0 {
                     copied_missed += 1;
                 }
                 if dumped {
@@ -431,14 +431,14 @@ fn every_written_key_reads_back_while_the_wal_stage_dumps() {
 /// first four slice boundaries of each pass.
 #[test]
 fn every_written_key_reads_back_while_compaction_relocates_it() {
-    assert_every_read_whole(Stage::CompactPages);
+    assert_every_read_whole(Stage::SlabCompaction);
 }
 
 /// The instrument check for compaction: PLANTED shows a sibling's address at a slice boundary and
 /// the readers must report it.
 #[test]
 fn a_key_misaddressed_at_a_compaction_slice_boundary_is_reported_by_the_readers() {
-    assert_only_the_planted_key_reported(Stage::CompactPages, Plant::AtSliceBoundary);
+    assert_only_the_planted_key_reported(Stage::SlabCompaction, Plant::AtSliceBoundary);
 }
 
 /// The instrument check: a key pointed away from its own block for one pause is reported.
@@ -479,7 +479,7 @@ fn assert_only_the_planted_key_reported(stage: Stage, plant: Plant) {
 /// statuses -- not "not found", not a value -- and the read-failure counter must move.
 #[test]
 fn a_source_slab_destroyed_before_the_install_is_reported_by_the_readers() {
-    let (wrong, reads, _inside, _dumps, failures) = run(Stage::CompactPages, Plant::SourceDestroyedAtCopy);
+    let (wrong, reads, _inside, _dumps, failures) = run(Stage::SlabCompaction, Plant::SourceDestroyedAtCopy);
     assert!(
         wrong.iter().any(|verdict| verdict.contains(": error ")),
         "no reader saw an error status after the source slab was destroyed; {} verdicts of {reads} reads: {:?}",
