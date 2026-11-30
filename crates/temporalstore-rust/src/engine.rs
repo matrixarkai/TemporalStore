@@ -167,6 +167,9 @@ pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS}
 #[cfg(test)]
 pub(crate) use recovery_sweep_compact::{set_slice_boundary_for_test, set_slice_copied_for_test};
 pub use recovery_sweep_compact::slab_live_publish_fallbacks;
+pub use recovery_sweep_compact::{slab_destroy_by_counter, slab_destroy_by_counter_rounds};
+#[cfg(test)]
+pub(crate) use recovery_sweep_compact::set_slab_destroy_by_counter_for_test;
 pub use recovery_sweep_compact::{
     slab_confirm_disagreements, slab_confirm_passes, slab_confirm_passes_on_this_thread,
     slab_confirm_pending_rounds, whole_live_slab_walks,

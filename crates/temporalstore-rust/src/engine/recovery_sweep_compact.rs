@@ -341,6 +341,43 @@ pub fn whole_live_slab_walks() -> u64 {
 }
 
 
+/// DESTROY BY THE KEPT COUNT: collection and the purge name a slab dead when the block store's kept
+/// per-slab table counts no live block on it, with no bucket-slice confirmation.
+///
+/// Off by default. On, the live set a round acts on is the kept table's live slabs plus the
+/// slabs a compaction has written but not published, read with no shard guard. The table is the
+/// exact sum of the attached shard tallies (`SlabLiveStats`), so a slab it calls dead is one no
+/// tally counts; the confirmation pass this replaces checked the same tallies against the bucket
+/// index after the fact. Read once per call from `TS_SLAB_DESTROY_BY_COUNTER` (`1`/`true`/`on`),
+/// or set per thread by a test.
+pub fn slab_destroy_by_counter() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DESTROY_BY_COUNTER_OVERRIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    std::env::var("TS_SLAB_DESTROY_BY_COUNTER")
+        .map(|value| matches!(value.trim(), "1" | "true" | "on"))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DESTROY_BY_COUNTER_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Turn destroy-by-count on or off for THIS thread. `None` restores the environment's choice.
+#[cfg(test)]
+pub(crate) fn set_slab_destroy_by_counter_for_test(on: Option<bool>) {
+    DESTROY_BY_COUNTER_OVERRIDE.with(|cell| cell.set(on));
+}
+
+/// Rounds whose live set came from the kept count alone, since process start.
+static SLAB_DESTROY_BY_COUNTER_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn slab_destroy_by_counter_rounds() -> u64 {
+    SLAB_DESTROY_BY_COUNTER_ROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Buckets one ROUND of a resumable confirmation pass visits at most (a few slices).
 pub(crate) const SLAB_CONFIRM_BUCKETS_PER_ROUND: usize = 500;
 
@@ -1317,6 +1354,27 @@ impl TemporalEngine {
     /// decide that nothing is collectable, where a wrong answer costs a skipped round; it must
     /// not use it to decide that something is, which the walk has to confirm.
     pub(crate) fn live_block_slab_ids_from_tally(&self) -> Option<Vec<u64>> {
+        // THE KEPT TABLE IS THE SAME UNION, read with no shard guard. It is ready exactly when every
+        // loaded shard's tally is attached and derived, the condition the walk below checks shard
+        // by shard, and it holds their sum.
+        let kept = self.block_store.slab_live_stats();
+        if kept.is_ready() {
+            let mut ids: std::collections::BTreeSet<u64> = kept
+                .snapshot()
+                .into_iter()
+                .filter(|(_, live)| live.block_refs > 0)
+                .map(|(block_slab_id, _)| block_slab_id)
+                .collect();
+            for pinned in self
+                .unpublished_compaction_slabs
+                .read()
+                .expect("unpublished compaction lock poisoned")
+                .values()
+            {
+                ids.extend(pinned.iter().copied());
+            }
+            return Some(ids.into_iter().collect());
+        }
         self.shards.with_all_states(|shards| {
             let mut ids = std::collections::BTreeSet::new();
             for shard in shards.values() {
@@ -1431,6 +1489,12 @@ impl TemporalEngine {
         buckets_per_round: usize,
         candidates_of: impl FnOnce(&std::collections::BTreeSet<u64>) -> std::collections::BTreeSet<u64>,
     ) -> Option<ConfirmedLive> {
+        if slab_destroy_by_counter() && self.block_store.slab_live_stats().is_ready() {
+            // The kept count alone: no candidate set, no bucket slice, no shard guard.
+            let live = self.live_block_slab_ids_from_tally()?;
+            SLAB_DESTROY_BY_COUNTER_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(ConfirmedLive { live, pending: false });
+        }
         let tally: std::collections::BTreeSet<u64> =
             self.live_block_slab_ids_from_tally()?.into_iter().collect();
         let candidates = candidates_of(&tally);

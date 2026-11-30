@@ -689,6 +689,8 @@ mod the_tally_names_the_walks_slabs_in_every_model;
 mod a_tally_dead_slab_is_confirmed_in_bucket_slices;
 #[path = "tests/the_kept_slab_table_equals_the_walk.rs"]
 mod the_kept_slab_table_equals_the_walk;
+#[path = "tests/a_slab_is_destroyed_by_the_kept_live_count.rs"]
+mod a_slab_is_destroyed_by_the_kept_live_count;
 #[path = "tests/a_confirmation_pass_resumes_across_rounds.rs"]
 mod a_confirmation_pass_resumes_across_rounds;
 #[path = "tests/every_maintenance_step_queues_behind_a_command.rs"]
