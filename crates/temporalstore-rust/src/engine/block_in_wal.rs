@@ -920,12 +920,13 @@ pub(super) fn register_at(
     store: &LocalWriteAheadLogStore,
 ) {
     let cell = logical_cell_or_insert(block_store.store_id(), shard_id);
+    // A statement, not the tail: the guard must drop before `cell` does.
     if let Ok(mut entries) = cell.lock() {
         entries.insert(
             block_key(object_id, element_name),
             std::sync::Arc::new((store.clone(), log_id, sequence, 0, None)),
         );
-    }
+    };
 }
 
 /// Recover the identity of a block that has no live model-map element, such as a tombstone.
