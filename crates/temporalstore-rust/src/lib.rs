@@ -23,6 +23,11 @@ pub mod alloc_probe;
 #[cfg(test)]
 pub mod snapshot_probe;
 
+// Tests only. Copies a data directory as a crash or a faithful restore leaves it, hard links
+// included: a slab's two names must stay one file or the store refuses the slab.
+#[cfg(test)]
+pub(crate) mod test_fs;
+
 // Tests only, and only under the `alloc-probe` feature. RSS cannot resolve a per-request
 // allocation change -- 71% of the proxy's resident memory was measured as allocator retention
 // rather than live data -- so memory claims about a request path need the allocations counted

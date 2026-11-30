@@ -369,22 +369,7 @@ fn durable_watermark(dir: &std::path::Path) -> u64 {
 /// Both regimes of one arm are recovered off copies of the same files, which is what lets the two
 /// readings be compared at all.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> u64 {
-    std::fs::create_dir_all(to).expect("APPARATUS: the crash-state copy needs a directory");
-    let mut bytes = 0u64;
-    for entry in std::fs::read_dir(from)
-        .expect("APPARATUS: the crash state must be readable to be copied")
-        .flatten()
-    {
-        let src = entry.path();
-        let dst = to.join(entry.file_name());
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_dir() {
-            bytes += copy_tree(&src, &dst);
-        } else {
-            bytes += std::fs::copy(&src, &dst).expect("APPARATUS: a crash-state file must copy");
-        }
-    }
-    bytes
+    crate::test_fs::copy_tree_preserving_links(from, to)
 }
 
 /// An engine over `dir` that has NOT loaded the shard yet.
