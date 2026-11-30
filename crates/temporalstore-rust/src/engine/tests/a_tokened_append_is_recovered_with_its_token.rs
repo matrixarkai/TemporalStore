@@ -290,7 +290,7 @@ fn a_deleted_context_index_series_reloads() {
             index_value_hash: 11,
             scope_hash: 0,
             event_time_ms: 1_000,
-            index_ref: crate::command_protocol_types::ContextIndexRef {
+            index_ref: crate::types::ContextIndexRef {
                 primary_node_hash: 3,
                 primary_event_time_ms: 1_000,
                 event_id_hash: 5,
