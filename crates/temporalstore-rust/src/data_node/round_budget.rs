@@ -217,9 +217,10 @@ pub(crate) fn options_for_slot(
 /// What the tick scheduler remembers about one shard between ticks.
 pub(crate) struct ShardRoundState {
     next_due: [Instant; HeavySlot::ALL.len()],
-    /// A counter-gated slot whose last run made no progress: it waits for its period instead of
-    /// running again on the next tick (see `run_storage_manager_tick`).
-    stalled: [bool; HeavySlot::ALL.len()],
+    /// A counter-gated slot whose last run made no progress backs off: `(ticks left, work stamp)`.
+    /// It runs again once its work stamp moves (new work arrived) or the ticks run out, whichever is
+    /// first (see `run_storage_manager_tick`).
+    backoff: [Option<(u32, u64)>; HeavySlot::ALL.len()],
     #[allow(dead_code)]
     pub(crate) cursors: StageCursors,
 }
@@ -236,18 +237,34 @@ impl ShardRoundState {
         }
         Self {
             next_due,
-            stalled: [false; HeavySlot::ALL.len()],
+            backoff: [None; HeavySlot::ALL.len()],
             cursors: StageCursors::default(),
         }
     }
 
-    /// Whether `slot` last ran on its counter and made no progress.
-    pub(crate) fn is_stalled(&self, slot: HeavySlot) -> bool {
-        self.stalled[slot.ordinal()]
+    /// Whether `slot` is still backing off this tick. Spends one tick of the backoff; ends it early
+    /// when `stamp` (the slot's work stamp now) differs from the one recorded when it began.
+    pub(crate) fn backing_off(&mut self, slot: HeavySlot, stamp: u64) -> bool {
+        let entry = &mut self.backoff[slot.ordinal()];
+        match *entry {
+            Some((left, recorded)) if left > 0 && recorded == stamp => {
+                *entry = Some((left - 1, recorded));
+                true
+            }
+            _ => {
+                *entry = None;
+                false
+            }
+        }
     }
 
-    pub(crate) fn set_stalled(&mut self, slot: HeavySlot, stalled: bool) {
-        self.stalled[slot.ordinal()] = stalled;
+    /// Start a backoff of `ticks` for `slot`, recording its work stamp.
+    pub(crate) fn start_backoff(&mut self, slot: HeavySlot, ticks: u32, stamp: u64) {
+        self.backoff[slot.ordinal()] = Some((ticks, stamp));
+    }
+
+    pub(crate) fn clear_backoff(&mut self, slot: HeavySlot) {
+        self.backoff[slot.ordinal()] = None;
     }
 
     /// The most overdue slot, if any is due. One per tick.
@@ -475,5 +492,24 @@ mod tests {
         let late = StageBudget::new(Duration::ZERO, 100);
         assert!(late.exhausted(), "time is spent");
         assert_eq!(late.time_left(), Duration::ZERO);
+    }
+
+    /// A BACKOFF IS BOUNDED TWO WAYS: it ends after its ticks run out, and it ends at once when the
+    /// slot's work stamp moves (new work arrived). Neither waits for the slot's period.
+    #[test]
+    fn a_backoff_ends_after_its_ticks_or_at_new_work() {
+        let period = Duration::from_secs(600);
+        let mut state = ShardRoundState::new(Instant::now(), period);
+        state.start_backoff(HeavySlot::WalReclaim, 3, 7);
+        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
+        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
+        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
+        assert!(!state.backing_off(HeavySlot::WalReclaim, 7), "the backoff outlived its ticks");
+        assert!(!state.backing_off(HeavySlot::WalReclaim, 7), "an ended backoff came back");
+
+        state.start_backoff(HeavySlot::Memory, 3, 100);
+        assert!(state.backing_off(HeavySlot::Memory, 100));
+        assert!(!state.backing_off(HeavySlot::Memory, 101), "new work did not end the backoff");
+        assert!(!state.backing_off(HeavySlot::WalReclaim, 0), "one slot's backoff held another");
     }
 }
