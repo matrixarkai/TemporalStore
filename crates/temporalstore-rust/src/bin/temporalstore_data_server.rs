@@ -203,8 +203,9 @@ fn main() {
         disk_cache_tier,
         "deployment profile - cache tier follows the storage backend"
     );
-    // ONE CACHE PER LOADED SHARD: a command locks only its own shard's cache. The budgets are
-    // divided among the loaded shards, each shard's disk tier under `<cache_dir>/shard-<id>`.
+    // ONE RESIDENT STORE PER LOADED SHARD: a command locks only its own shard's store. Each store is
+    // memory only, with `TS_CACHE_MEMORY_BYTES` as its own ceiling (nothing is divided among the
+    // shards); blocks read from slabs are cached by the block cache attached below, not here.
     let engine = match cache_tiers::engine_cache_options(
         std::path::Path::new(&cache_dir),
         cache_memory_bytes,
