@@ -584,6 +584,8 @@ jobs:
             raft::local_wal::segment_runtime_state_tests::the_container_byte_is_not_json_and_a_damaged_body_is_refused \
             raft::local_wal::segment_runtime_state_tests::an_absent_file_reads_as_the_default \
             raft::tests::part5::incremental_wal_records_recover_the_whole_log \
+            raft::tests::part4::a_bad_record_in_a_sealed_segment_fails_recovery_and_truncates_nothing \
+            raft::tests::part4::a_bad_last_record_in_the_last_segment_is_truncated \
             raft::tests::part5::delayed_entry_before_the_wal_cursor_survives_segment_recovery \
             raft::tests::part5::wal_rebases_when_the_log_suffix_is_overwritten \
             raft::tests::part5::a_torn_binary_record_is_truncated_and_the_records_before_it_survive \
