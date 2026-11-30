@@ -132,3 +132,53 @@ fn a_finish_that_captures_the_whole_shard_is_counted_as_a_store_sized_hold() {
     );
     println!("image finish hold {install} entries, records-only {capped}, at {SMALL} keys");
 }
+
+/// LARGE VALUES HIT THE BYTE CAP BEFORE THE OBJECT CAP. 120 values of 48 KiB, about one a bucket:
+/// the object cap (200) and the block cap (2,048) would take them all in one install, 5.6 MiB of
+/// copying. The 1 MiB byte cap stops a round after about 22 of them -- one bucket over is allowed,
+/// since a bucket is taken whole -- and every value still moves and reads back.
+#[test]
+fn large_values_hit_the_byte_cap_before_the_object_cap() {
+    const VALUES: usize = 120;
+    const VALUE_BYTES: usize = 48 * 1024;
+    let _mode = FinishMode::records_only(true);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path());
+    for chunk in (0..VALUES).collect::<Vec<_>>().chunks(20) {
+        let commands = chunk
+            .iter()
+            .map(|i| Command::StringSet { key: format!("large-{i}"), value: vec![*i as u8; VALUE_BYTES] })
+            .collect();
+        assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    }
+    let drain: BTreeSet<u64> = engine.block_store.slab_ids().unwrap().into_iter().collect();
+    engine.block_store.roll_slab_for_shard(1).unwrap();
+    reset_capped_steps();
+    set_hold_probe(true);
+    let result = engine.compact_shard_blocks_draining_sliced(1, drain, 200);
+    set_hold_probe(false);
+    result.expect("the pass failed");
+    let report: std::collections::BTreeMap<_, _> =
+        capped_step_report().into_iter().map(|row| (row.step, (row.holds, row.entries_max))).collect();
+    let (holds, largest) = *report.get("compaction_install").expect("the install took no capped hold");
+    let per_round = (1024 * 1024 / VALUE_BYTES) as u64 + 1;
+    assert!(largest > 0, "the install moved nothing, so this measures nothing");
+    assert!(
+        largest <= per_round + 2,
+        "a round installed {largest} values of {VALUE_BYTES} bytes: over the 1 MiB byte cap ({per_round} plus one bucket)"
+    );
+    assert!(holds >= 4, "{holds} installs moved {VALUES} large values: the byte cap did not split the pass");
+    for i in 0..VALUES {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: format!("large-{i}") },
+        });
+        match response.response {
+            CommandResponse::Bytes { value: Some(bytes) } => {
+                assert_eq!(bytes, vec![i as u8; VALUE_BYTES], "large-{i} read back wrong");
+            }
+            other => panic!("large-{i} did not read back: {other:?}"),
+        }
+    }
+    println!("byte cap: {holds} installs, largest {largest} values (cap {per_round} values of {VALUE_BYTES} bytes)");
+}
