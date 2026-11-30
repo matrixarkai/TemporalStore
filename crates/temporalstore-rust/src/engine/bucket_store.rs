@@ -355,10 +355,10 @@ fn released_element_name_block_addresses(
     model_id: &str,
     object_key: &str,
 ) -> Vec<(Option<Arc<str>>, ElementEntry)> {
-    // A RELEASED HASH spans blocks: its whole-object answer is every distinct block its fields
-    // point at, each with no element name, which is how the index files them.
-    if model_id == "hash" {
-        return super::storage_bucket_internals::released_hash_block_addresses(shard, object_key)
+    // A RELEASED CONTAINER spans blocks: its whole-object answer is every distinct block its
+    // elements point at, each with no element name, which is how the index files them.
+    if matches!(model_id, "hash" | "set" | "zset") {
+        return super::storage_bucket_internals::released_container_block_addresses(shard, model_id, object_key)
             .into_iter()
             .map(|address| (None, address))
             .collect();

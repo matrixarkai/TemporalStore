@@ -1245,7 +1245,7 @@ fn both_inputs_to_the_merge_now_answer_the_same_live_block_question() {
 ///
 /// rust-internal: calls the engine's own release actuator and reconcile directly
 #[test]
-fn a_bucket_holding_a_container_block_is_never_released() {
+fn a_released_set_bucket_keeps_every_member_through_the_merge() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
     load_on(&engine);
@@ -1333,24 +1333,19 @@ fn a_bucket_holding_a_container_block_is_never_released() {
         "the release actuator released {released_count} bucket(s), so NOTHING in this fixture can \
          be released and the refusal below says nothing about the set"
     );
-    // THE FINDING: the set's bucket is refused, by KIND, and its blocks stay in the index.
+    // SETS ARE RELEASABLE NOW, so the set's bucket is released with the rest and its blocks leave
+    // the index. The finding this test exists for is below: the merge keeps every member anyway,
+    // because its live set comes from the listing, which supplements released blocks back in.
+    let _ = kind_refusals;
     assert!(
-        kind_refusals >= 1,
-        "no bucket was refused on `BlockKindNotAddressable`, so the set's bucket was not held back \
-         by its kind"
-    );
-    assert!(
-        !set_bucket_released,
-        "the bucket holding the set's blocks was RELEASED. `released_model_kind_is_addressable` has \
-         admitted a container kind, so a container block can now sit in a released bucket -- and the \
-         live-block set the merge filters against must come from \
-         `collect_bucket_index_live_block_entries`, which supplements released blocks back in, and \
-         never from `bucket_index.bucket_map`, which does not"
+        set_bucket_released,
+        "the bucket holding the set's blocks was NOT released, so this fixture no longer puts a \
+         container block in a released bucket and the merge below is not tested against one"
     );
     assert_eq!(
-        4, set_blocks_still_indexed,
-        "the index holds {set_blocks_still_indexed} live set block(s), not the 4 written, so the \
-         release took some after all"
+        0, set_blocks_still_indexed,
+        "the index still holds {set_blocks_still_indexed} live set block(s) after the set's bucket \
+         was released"
     );
 
     // Now the reconcile, on a shard whose block index is deliberately missing the released blocks.
