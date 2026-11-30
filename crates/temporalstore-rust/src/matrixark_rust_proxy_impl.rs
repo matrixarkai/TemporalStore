@@ -8664,7 +8664,7 @@ mod tests {
 
     /// A patch that grows a snapshot must be re-weighed, or the budget drifts upward silently.
     #[test]
-    fn patching_a_snapshot_reweighs_it() {
+    fn patching_a_snapshot_changes_its_weights() {
         let mut cache = cache_with_budget(10_000_000);
         cache.insert("k".to_string(), snapshot_of(10, 1));
         let before = cache.bytes;

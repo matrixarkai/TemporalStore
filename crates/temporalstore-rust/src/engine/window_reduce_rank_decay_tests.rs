@@ -23,7 +23,7 @@ fn pairs(ranked: &RankedCells) -> Vec<(u64, f64)> {
 }
 
 #[test]
-fn recency_outweighs_volume_exactly_when_the_half_life_says_it_does() {
+fn recency_beats_volume_exactly_when_the_half_life_says_it_does() {
     // m1 stored 1000 at 100, m2 stored 100 at 200; the newest sample is 200.
     let snaps: Samples = vec![(100, vec![cell(1, 0, [1000, 0, 0, 0])]), (200, vec![cell(2, 0, [100, 0, 0, 0])])];
     // Half-life 25: m1 is four half-lives old, 1000 / 16 = 62.5, behind m2's 100.
