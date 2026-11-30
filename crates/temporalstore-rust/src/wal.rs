@@ -2929,7 +2929,8 @@ impl LocalWriteAheadLogStore {
         // Take only IDs. Neither shared guard covers a writer lock, I/O, or FD drop.
         let ready: Vec<ShardId> = {
             let drain = self.inner.ready_drain.lock().expect("WAL ready queue poisoned");
-            drain.try_iter().collect()
+            let taken: Vec<ShardId> = drain.try_iter().collect();
+            taken
         };
         // Cleared before any shard is looked at, so an append from here on enrolls again.
         //
