@@ -410,7 +410,6 @@ fn write_context_node(
         }
         wrote = true;
     }
-    invalidate_context_record(cache, shard_id, object_key);
     wrote
 }
 
@@ -463,7 +462,6 @@ fn delete_whole_feature_series(
     mutated |= shard.features_mut().remove(key).is_some();
     shard.forget_retry_ring(key);
     control_rollup::feature_forget(shard, key);
-    let _ = cache.invalidate_record(shard_id, "feature", key);
     mutated
 }
 
@@ -482,7 +480,6 @@ fn drop_if_expired(
         removed_keys.push(removed_key.to_owned());
     });
     if removed {
-        invalidate_records_all_batched(cache, shard_id, &removed_keys, &CACHE_SWEEP_COUNTS);
         true
     } else {
         false
@@ -918,10 +915,6 @@ fn write_packed_hash_entries(
                 cache, shard, shard_id, routing_bucket, object_id, key,
                 packed_entries.iter().map(|(field, _)| field.as_str()), address, shared_fields,
             );
-            let mut invalidator = HashFieldCacheInvalidator::new(cache, shard_id, key);
-            for (field, _) in &packed_entries {
-                invalidator.invalidate(field);
-            }
             Some(HashIndexFiled(()))
         }
         Err(_) => None,
@@ -1006,7 +999,6 @@ pub(super) fn execute_hash_multi_set_reusing_metadata_at_bucket(
     } else {
         let mut applied = 0usize;
         let mut highest_ordinal: Option<Option<u64>> = None;
-        let mut invalidator = None;
         for (field, value) in &entries {
             let existing_ordinal = crate::engine::state::resident_element_name_address(
                 shard, "hash", &key, field,
@@ -1057,9 +1049,6 @@ pub(super) fn execute_hash_multi_set_reusing_metadata_at_bucket(
                     true,
                     address,
                 );
-                invalidator
-                    .get_or_insert_with(|| HashFieldCacheInvalidator::new(cache, shard_id, &key))
-                    .invalidate(field);
                 applied += 1;
             }
         }
@@ -1145,10 +1134,8 @@ pub(super) fn execute_packed_conditional_hash_write_at_bucket(
         .get(&key)
         .and_then(|fields| fields.get(&timestamp_field))
         .and_then(|address| {
-            // Consult the field cache only after the resident map confirms the field exists.
-            // Ordinary hash writes and deletes invalidate this same key under the shard lock.
-            cached_bytes_with(cache, CacheKey::hash(shard_id, &key, &timestamp_field), || {
-                    read_block_frame_shared(
+            // The resident map confirmed the field exists; its value is read from its block.
+            read_block_frame_shared(
                         cache,
                         block_store,
                         shard_id,
@@ -1156,7 +1143,7 @@ pub(super) fn execute_packed_conditional_hash_write_at_bucket(
                         BlockIdentity::of(shard_id, "hash", &key, Some(timestamp_field.as_str())),
                         Some(routing_bucket),
                     ).and_then(|frame| select_container_value(&frame, &timestamp_field))
-            }, |timestamp| timestamp.map(super::recorded_map::TimestampHintValue::from_bytes))
+                    .map(|timestamp| super::recorded_map::TimestampHintValue::from_bytes(&timestamp))
         })).flatten();
     let stored_timestamp = timestamp_hint.unwrap_or_else(|| loaded_timestamp.as_ref().and_then(|value| value.parsed()));
     if stored_timestamp.is_some_and(|stored| stored >= (timestamp_seconds, timestamp_nanos)) {
@@ -1215,11 +1202,7 @@ pub(super) fn execute_packed_conditional_hash_write_at_bucket(
     if packed_mutated {
         if let Some((value, large_raw_value)) = timestamp_value {
             shard.bucket_index.hashes.remember_timestamp_value(&key, &timestamp_field, value);
-            if let Some(value) = large_raw_value {
-                if let Some(encoded) = encode_cached_response(&CommandResponse::Bytes { value: Some(value) }) {
-                    cache.put_memory_only(CacheKey::hash(shard_id, &key, &timestamp_field), encoded);
-                }
-            }
+            let _ = large_raw_value;
         }
     }
     if let Some(ttl_ms) = ttl_ms {
@@ -1622,7 +1605,6 @@ pub(crate) fn execute_on_shard(
                 true,
             );
             mutated = delete_record(shard, &key);
-            invalidate_record_all(cache, shard_id, &key, &CACHE_SWEEP_COUNTS);
             CommandResponse::Empty
         }
         Command::CommonExpire { key, ttl_ms } => {
@@ -1651,7 +1633,6 @@ pub(crate) fn execute_on_shard(
                 Some(expires_at),
                 false,
             );
-            invalidate_record_all(cache, shard_id, &key, &CACHE_SWEEP_COUNTS);
             CommandResponse::Empty
         }
         Command::CommonPersist { key } => {
@@ -1682,7 +1663,6 @@ pub(crate) fn execute_on_shard(
                         None,
                         false,
                     );
-                    invalidate_record_all(cache, shard_id, &key, &CACHE_SWEEP_COUNTS);
                 }
                 CommandResponse::Integer {
                     value: i64::from(removed),
@@ -1759,7 +1739,6 @@ pub(crate) fn execute_on_shard(
                 shard.set_string_logical_size(key.as_str(), value.len() as u64);
                 mutated = true;
             }
-            invalidate_cache_key(cache, CacheKey::string(shard_id, &key), async_storage);
             CommandResponse::Empty
         }
         Command::StringSetEx { key, value, ttl_ms } => {
@@ -1816,7 +1795,6 @@ pub(crate) fn execute_on_shard(
                 );
                 mutated = true;
             }
-            invalidate_cache_key(cache, CacheKey::string(shard_id, &key), async_storage);
             CommandResponse::Empty
         }
         Command::StringSetConditional {
@@ -1967,7 +1945,6 @@ pub(crate) fn execute_on_shard(
                     }
                     mutated = true;
                 }
-                invalidate_cache_key(cache, CacheKey::string(shard_id, &key), async_storage);
             }
             if return_old {
                 CommandResponse::Bytes { value: old_value }
@@ -1980,7 +1957,6 @@ pub(crate) fn execute_on_shard(
         Command::StringGet { key } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                let _ = cache.invalidate(&CacheKey::string(shard_id, &key));
                 return ExecuteOutcome {
                     response: CommandResponse::Bytes { value: None },
                     mutated,
@@ -2020,7 +1996,6 @@ pub(crate) fn execute_on_shard(
         Command::StringLen { key } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                let _ = cache.invalidate(&CacheKey::string(shard_id, &key));
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
                     mutated,
@@ -2035,7 +2010,6 @@ pub(crate) fn execute_on_shard(
         Command::StringGetRange { key, start, end } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                let _ = cache.invalidate(&CacheKey::string(shard_id, &key));
                 return ExecuteOutcome {
                     response: CommandResponse::Bytes { value: None },
                     mutated,
@@ -2072,7 +2046,6 @@ pub(crate) fn execute_on_shard(
                 true,
             );
             mutated |= delete_record(shard, &key);
-            invalidate_records_all_batched(cache, shard_id, &[key.as_str()], &CACHE_SWEEP_COUNTS);
             CommandResponse::Empty
         }
         Command::HashSet { key, field, value } => {
@@ -2134,13 +2107,11 @@ pub(crate) fn execute_on_shard(
                 );
                 mutated = true;
             }
-            invalidate_if_cached(cache, CacheKey::hash(shard_id, &key, &field));
             CommandResponse::Empty
         }
         Command::HashFieldExists { key, field } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                invalidate_if_cached(cache, CacheKey::hash(shard_id, &key, &field));
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
                     mutated,
@@ -2162,7 +2133,6 @@ pub(crate) fn execute_on_shard(
         Command::HashGet { key, field } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                invalidate_if_cached(cache, CacheKey::hash(shard_id, &key, &field));
                 return ExecuteOutcome {
                     response: CommandResponse::Bytes { value: None },
                     mutated,
@@ -2174,7 +2144,7 @@ pub(crate) fn execute_on_shard(
                     mutated,
                 };
             }
-            cached_response(cache, CacheKey::hash(shard_id, &key, &field), || {
+            {
                 CommandResponse::Bytes {
                     // UNDER ONE ENTRY A BLOCK THE INDEX CANNOT NAME THIS FIELD, so the index-only
                     // read would answer `None` for a field that is there. `shard.bucket_index.hashes` is
@@ -2201,7 +2171,7 @@ pub(crate) fn execute_on_shard(
                             )
                         }),
                 }
-            })
+            }
         }
         Command::HashMultiGet { key, fields } => {
             let projection_plan = container_blocks::Utf8ProjectionPlan::new(&fields);
@@ -2349,7 +2319,6 @@ pub(crate) fn execute_on_shard(
                     true,
                     address,
                 );
-                invalidate_if_cached(cache, CacheKey::hash(shard_id, &key, &field));
                 mutated = true;
             }
             CommandResponse::Integer { value }
@@ -2357,7 +2326,6 @@ pub(crate) fn execute_on_shard(
         Command::HashGetAll { key } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                let _ = cache.invalidate_record(shard_id, "hash", &key);
                 return ExecuteOutcome {
                     response: CommandResponse::HashEntries {
                         entries: Vec::new(),
@@ -2493,7 +2461,6 @@ pub(crate) fn execute_on_shard(
         Command::HashLen { key } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                let _ = cache.invalidate_record(shard_id, "hash", &key);
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
                     mutated,
@@ -2563,7 +2530,6 @@ pub(crate) fn execute_on_shard(
                 end_routing_bucket,
                 async_storage,
             );
-            invalidate_if_cached(cache, CacheKey::hash(shard_id, &key, &field));
             CommandResponse::Integer { value: i64::from(existed) }
         }
         Command::SetAdd { key, member } => {
@@ -2627,7 +2593,6 @@ pub(crate) fn execute_on_shard(
                 );
                 mutated = true;
             }
-            invalidate_if_cached(cache, CacheKey::set_members(shard_id, &key));
             CommandResponse::Empty
         }
         Command::SetAddMany { key, members } => {
@@ -3705,7 +3670,6 @@ pub(crate) fn execute_on_shard(
         Command::SetMembers { key } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                invalidate_if_cached(cache, CacheKey::set_members(shard_id, &key));
                 return ExecuteOutcome {
                     response: CommandResponse::Members {
                         members: Vec::new(),
@@ -3713,7 +3677,7 @@ pub(crate) fn execute_on_shard(
                     mutated,
                 };
             }
-            cached_response(cache, CacheKey::set_members(shard_id, &key), || {
+            {
                 // THE DURABLE MAP ANSWERS FIRST, AND IT READS NO BLOCKS AT ALL.
                 //
                 // `shard.sets` is keyed BY MEMBER BYTES, so it holds the member identity the
@@ -3819,12 +3783,11 @@ pub(crate) fn execute_on_shard(
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 CommandResponse::Members { members }
-            })
+            }
         }
         Command::SetCard { key } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                invalidate_if_cached(cache, CacheKey::set_members(shard_id, &key));
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
                     mutated,
@@ -3864,7 +3827,6 @@ pub(crate) fn execute_on_shard(
         Command::SetIsMember { key, member } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                invalidate_if_cached(cache, CacheKey::set_members(shard_id, &key));
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
                     mutated,
@@ -3939,7 +3901,6 @@ pub(crate) fn execute_on_shard(
                 end_routing_bucket,
                 async_storage,
             );
-            invalidate_if_cached(cache, CacheKey::set_members(shard_id, &key));
             CommandResponse::Empty
         }
         Command::SetRemoveMany { key, members } => {
@@ -4075,7 +4036,6 @@ pub(crate) fn execute_on_shard(
                     mutated = true;
                 }
             }
-            let _ = cache.invalidate_record(shard_id, "feature", &key);
             CommandResponse::Empty
         }
         Command::FeatureAppendWithPolicy {
@@ -4274,7 +4234,6 @@ pub(crate) fn execute_on_shard(
                     }
                 }
             }
-            let _ = cache.invalidate_record(shard_id, "feature", &key);
             match merge_receipt {
                 // A plan that was never appended reports nothing landed.
                 Some((samples_written, cells_created, cells_merged)) if mutated => {
@@ -4307,16 +4266,12 @@ pub(crate) fn execute_on_shard(
             // otherwise FeatureQuery and FeatureAggQuery disagree on the same expired key.
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                let _ = cache.invalidate_record(shard_id, "feature", &key);
                 return ExecuteOutcome {
                     response: CommandResponse::FeaturePoints { points: Vec::new() },
                     mutated,
                 };
             }
-            cached_response(
-                cache,
-                CacheKey::feature_query(shard_id, &key, start_ms, end_ms, count),
-                || {
+            {
                     let identity = BlockIdentity::of(shard_id, "feature", &key, None);
                     let routing_bucket = Some(block_routing_bucket(
                         &key,
@@ -4356,8 +4311,7 @@ pub(crate) fn execute_on_shard(
                         })
                         .unwrap_or_default();
                     CommandResponse::FeaturePoints { points }
-                },
-            )
+                }
         }
         Command::FeatureQueryFiltered {
             key,
@@ -4371,7 +4325,6 @@ pub(crate) fn execute_on_shard(
             // aggregate reads stay consistent with each other on the same key.
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                let _ = cache.invalidate_record(shard_id, "feature", &key);
                 return ExecuteOutcome {
                     response: CommandResponse::FeaturePoints { points: Vec::new() },
                     mutated,
@@ -4451,7 +4404,6 @@ pub(crate) fn execute_on_shard(
                 trim_boundary_record,
                 mutated,
             );
-            let _ = cache.invalidate_record(shard_id, "feature", &key);
             CommandResponse::Empty
         }
         Command::FeatureDelete { key } => {
@@ -4488,7 +4440,6 @@ pub(crate) fn execute_on_shard(
             };
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                let _ = cache.invalidate_record(shard_id, "feature", &key);
                 return ExecuteOutcome {
                     response: CommandResponse::Aggregate { value: 0 },
                     mutated,
@@ -4764,7 +4715,6 @@ pub(crate) fn execute_on_shard(
                 shard, shard_id, "feature", &key, published, vacated, mutated,
             );
             // A sequence row is a feature point: retire cached feature answers, as the append does.
-            let _ = cache.invalidate_record(shard_id, "feature", &key);
             CommandResponse::Empty
         }
         Command::SequenceQuery {
@@ -4852,7 +4802,6 @@ pub(crate) fn execute_on_shard(
         Command::WindowReduceRank { key, spec } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
-                let _ = cache.invalidate_record(shard_id, "feature", &key);
                 return ExecuteOutcome {
                     response: CommandResponse::WindowReduceRanking {
                         ranked: crate::types::RankedCells::default(),
@@ -4916,7 +4865,6 @@ pub(crate) fn execute_on_shard(
                         // The numeric view of the series is rebuilt only when its length moves; a
                         // rollup can change the values and keep the length.
                         control_rollup::feature_forget(shard, &key);
-                        let _ = cache.invalidate_record(shard_id, "feature", &key);
                     }
                     CommandResponse::WindowReduceRollupReceipt {
                         samples_before: plan.samples_before,
@@ -4999,7 +4947,6 @@ pub(crate) fn execute_on_shard(
                         // The numeric view of the series is rebuilt only when its length moves; a
                         // removal can change the values and keep the length.
                         control_rollup::feature_forget(shard, &key);
-                        let _ = cache.invalidate_record(shard_id, "feature", &key);
                     }
                     CommandResponse::WindowReduceRemoveReceipt {
                         samples_before: plan.samples_before,
@@ -5023,7 +4970,6 @@ pub(crate) fn execute_on_shard(
             for crate::types::WindowReduceRankBatchItem { key, spec } in queries {
                 if drop_if_expired(cache, shard_id, shard, &key) {
                     mutated = true;
-                    let _ = cache.invalidate_record(shard_id, "feature", &key);
                     rankings.push(crate::types::RankedCells::default());
                     continue;
                 }
@@ -5047,7 +4993,6 @@ pub(crate) fn execute_on_shard(
             for key in &keys {
                 if drop_if_expired(cache, shard_id, shard, key) {
                     mutated = true;
-                    let _ = cache.invalidate_record(shard_id, "feature", key);
                 }
             }
             CommandResponse::WindowReduceRanking {
@@ -6051,7 +5996,6 @@ pub(crate) fn execute_on_shard(
                     }
                 }
             }
-            invalidate_context_record(cache, shard_id, &object_key);
             if !bulk_ingest_mode()
                 && maybe_auto_compress_context_node(
                     cache,
@@ -6158,7 +6102,6 @@ pub(crate) fn execute_on_shard(
                     }
                 }
             }
-            invalidate_context_record(cache, shard_id, &event_object_key);
 
             let index_ref = ContextIndexRef {
                 primary_node_hash: node_hash,
@@ -6205,7 +6148,6 @@ pub(crate) fn execute_on_shard(
                             series.set(timestamp_ms, address);
                             mutated = true;
                         }
-                        invalidate_context_record(cache, shard_id, &object_key);
                         index_object_keys.push(object_key);
                     }
                 };
@@ -6404,7 +6346,6 @@ pub(crate) fn execute_on_shard(
                     mutated = true;
                 }
             }
-            invalidate_context_record(cache, shard_id, &object_key);
             CommandResponse::ContextObjectKey { object_key }
         }
         Command::ContextQueryIndex {
@@ -6573,7 +6514,6 @@ pub(crate) fn execute_on_shard(
                     mutated = true;
                 }
             }
-            invalidate_context_record(cache, shard_id, &object_key);
             CommandResponse::ContextObjectKey { object_key }
         }
         Command::ContextQueryPackAudit {
@@ -6857,8 +6797,6 @@ pub(crate) fn execute_on_shard(
                     .set(entity.entity_hash, address);
                 mutated = true;
             }
-            invalidate_context_record(cache, shard_id, &object_key);
-            invalidate_context_record(cache, shard_id, &collection_key_for_response);
             CommandResponse::ContextObjectKey {
                 object_key: collection_key_for_response,
             }
@@ -7011,7 +6949,6 @@ pub(crate) fn execute_on_shard(
                     }
                 }
             }
-            invalidate_context_record(cache, shard_id, &object_key);
             CommandResponse::ContextChildRefs {
                 object_key,
                 refs: Vec::new(),
@@ -7120,7 +7057,6 @@ pub(crate) fn execute_on_shard(
                     mutated = true;
                 }
             }
-            invalidate_context_record(cache, shard_id, &object_key);
             // Keep the node's copy of this vector current. The summary record just written
             // remains the owner; the copy exists so the scoring pass, which fetches the node
             // anyway, does not have to come back here for one field.
@@ -7277,7 +7213,6 @@ pub(crate) fn execute_on_shard(
                     mutated = true;
                 }
             }
-            invalidate_context_record(cache, shard_id, &object_key);
             CommandResponse::ContextObjectKey { object_key }
         }
         Command::ContextQueryCompressionEvents {
@@ -7412,7 +7347,6 @@ pub(crate) fn execute_on_shard(
                         mutated = true;
                     }
                 }
-                invalidate_context_record(cache, shard_id, &object_key);
                 CommandResponse::ContextCompressionEvents {
                     object_key,
                     events: vec![event],

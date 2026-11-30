@@ -622,9 +622,6 @@ impl TemporalEngine {
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
     ) -> Self {
-        for namespace in SWEPT_RECORD_NAMESPACES {
-            cache.enable_record_key_index(namespace);
-        }
         let index_dir = index_dir.into();
         let wal_store = LocalWriteAheadLogStore::new(index_dir.join("wals"));
         let index_log_store = LocalIndexLogStore::new(index_dir.join("indexlogs"));
@@ -1852,8 +1849,6 @@ impl TemporalEngine {
                     return false;
                 };
                 let keys: Vec<_> = outcomes.iter().map(|item| item.object_key.as_str()).collect();
-                // Invalidate the frame under the deletion guard so warm followers cannot serve stale values.
-                super::invalidate_records_all_batched(&self.cache.for_shard(shard_id), shard_id, &keys, &super::CACHE_SWEEP_COUNTS);
                 for key in keys {
                     super::delete_record_exact(shard, key);
                 }

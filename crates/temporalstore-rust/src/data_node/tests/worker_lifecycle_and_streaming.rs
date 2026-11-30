@@ -712,8 +712,6 @@ fn shared_hash_ttl_refresh_skips_cache_sweeps_and_expires_untouched_fields() {
     });
     assert!(matches!(warmed.response, CommandResponse::Bytes { value: Some(_) }));
 
-    let sweep = &crate::engine::CACHE_SWEEP_COUNTS;
-    sweep.reset();
     let refreshed = runtime.batch_hash_multi_set(BatchHashMultiSetRequest {
         shard_id: 1,
         fields: vec!["score".to_string()],
@@ -725,7 +723,6 @@ fn shared_hash_ttl_refresh_skips_cache_sweeps_and_expires_untouched_fields() {
     });
     assert!(refreshed.status.ok, "{refreshed:?}");
     assert_eq!(refreshed.applied, 1);
-    assert_eq!(sweep.read().1, 0, "TTL refresh swept the cache");
 
     let expired = runtime.execute(ExecuteRequest {
         shard_id: 1,

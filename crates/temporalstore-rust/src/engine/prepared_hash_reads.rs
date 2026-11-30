@@ -81,52 +81,6 @@ impl PreparedHashRead {
                 fields.len(),
             )));
         };
-        if let [field] = fields {
-            if stored_fields.get(field).is_some() {
-                // Only memory may be consulted while preparing an unlocked batch snapshot.
-                let frame =
-                    crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
-                        let cache_key = CacheKey::hash(shard_id, key, field);
-                        if memory_only {
-                            cache.get_memory_shared(&cache_key)
-                        } else {
-                            cache.get_shared(&cache_key).ok().flatten()
-                        }
-                    });
-                if let Some(frame) = frame.filter(|frame| {
-                    frame
-                        .len()
-                        .saturating_add(std::mem::size_of::<Option<std::ops::Range<usize>>>())
-                        <= cache_budget
-                }) {
-                    if let Some(Some(value)) =
-                        super::super::command_validation::decode_borrowed_cached_bytes(&frame)
-                    {
-                        let range = if value.is_empty() {
-                            Some(0..0)
-                        } else {
-                            (value.as_ptr() as usize)
-                                .checked_sub(frame.as_ptr() as usize)
-                                .and_then(|start| {
-                                    start
-                                        .checked_add(value.len())
-                                        .filter(|end| *end <= frame.len())
-                                        .map(|end| start..end)
-                                })
-                        };
-                        if let Some(range) = range {
-                            #[cfg(test)]
-                            PROJECTED_FIELD_CACHE_HITS
-                                .with(|count| count.set(count.get().saturating_add(1)));
-                            return Self(ReadSource::Ready(ProjectedHashValues::Shared {
-                                frame,
-                                ranges: vec![Some(range)],
-                            }));
-                        }
-                    }
-                }
-            }
-        }
         let mut shared: Option<(&ElementEntry, usize)> = None;
         let mut present_count = 0;
         scratch.reset_index_presence(fields.len());

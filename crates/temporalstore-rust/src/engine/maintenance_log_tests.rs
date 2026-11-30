@@ -149,20 +149,11 @@ fn expiry_keeps_independently_live_records_in_memory_and_wal_recovery() {
                     assert_eq!(follower.execute(ExecuteRequest { shard_id: 1,
                         command: Command::HashGet { key: key.clone(), field: field.into() },
                     }).response, CommandResponse::Bytes { value: Some(b"cached".to_vec()) });
-                    // Point reads keep only physical payloads; seed supported query-response entries explicitly.
-                    follower.cache.put_memory_only(CacheKey::hash(1, key, field),
-                        encode_cached_response(&CommandResponse::Bytes { value: Some(b"cached".to_vec()) }).unwrap());
-                }
-            }
-            for key in [due, live] {
-                for field in ["alpha", "beta", "gamma"] {
-                    assert!(follower.cache.get(&CacheKey::hash(1, key, field)).unwrap().is_some());
                 }
             }
             assert!(follower.install_shared_outcomes(1, &frames[0]));
             for (key, expected) in [(due, None), (live, Some(b"cached".to_vec()))] {
                 for field in ["alpha", "beta", "gamma"] {
-                    assert_eq!(follower.cache.get(&CacheKey::hash(1, key, field)).unwrap().is_some(), key == live);
                     assert_eq!(follower.execute(ExecuteRequest { shard_id: 1,
                         command: Command::HashGet { key: key.clone(), field: field.into() },
                     }).response, CommandResponse::Bytes { value: expected.clone() });

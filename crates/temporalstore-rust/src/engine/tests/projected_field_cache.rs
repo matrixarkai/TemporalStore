@@ -66,7 +66,6 @@ fn timestamp_projection_reuses_seeded_fields_and_has_a_frame_fetch_control() {
             key: key.clone(), timestamp_field: "timestamp".into(),
             timestamp_seconds: 20, timestamp_nanos: 7, ttl_ms: None, entries,
         });
-        assert!(engine.cache.get_shared(&CacheKey::hash(1, &key, "timestamp")).unwrap().is_none());
         keys.push(key);
     }
     let req = request(keys.clone(), &["timestamp"]);
@@ -78,9 +77,6 @@ fn timestamp_projection_reuses_seeded_fields_and_has_a_frame_fetch_control() {
     assert_eq!(response.rows.len(), 32);
     assert!(response.rows.iter().all(|row| row.0 == vec![Some(timestamp.clone())]));
 
-    for key in &keys {
-        engine.cache.invalidate(&CacheKey::hash(1, key, "timestamp")).unwrap();
-    }
     reset_counts();
     assert_eq!(engine.batch_hash_multi_get_compact_msgpack(req.clone()), hot);
     assert_eq!(counts(), (32, 0), "inline bytes survive primary payload-cache eviction");
@@ -92,55 +88,6 @@ fn timestamp_projection_reuses_seeded_fields_and_has_a_frame_fetch_control() {
     let control = engine.batch_hash_multi_get_compact_msgpack(req);
     assert_eq!(counts(), (0, 32));
     assert_eq!(hot, control, "cache reuse must preserve exact response bytes");
-}
-
-#[test]
-fn projected_field_retains_the_cache_buffer_including_large_and_empty_values() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_on(dir.path());
-    for value in [Vec::new(), vec![0xff; 64 * 1024]] {
-        seed(&engine, "value", value.clone());
-        let cached = engine.cache.get_shared(&CacheKey::hash(1, "row", "value")).unwrap().unwrap();
-        let fields = vec!["value".to_string()];
-        let plan = container_blocks::Utf8ProjectionPlan::new(&fields);
-        let mut scratch = container_blocks::Utf8ProjectionScratch::new();
-        let info = engine.request_shard_info(1, false);
-        reset_counts();
-        let prepared = engine.shards.with_state(1, |state| {
-            crate::engine::execute_on_shard::PreparedHashRead::prepare(
-                &engine.cache.for_shard(1), 1, state.unwrap(), "row", &fields, &plan, &mut scratch,
-                false, usize::MAX,
-            )
-        });
-        let projected = prepared.load(
-            &engine.cache.for_shard(1), &engine.block_store, 1,
-            block_routing_bucket("row", info.start_routing_bucket, info.end_routing_bucket),
-            "row", &fields, &plan, &mut scratch,
-        );
-        assert_eq!(counts(), (1, 0));
-        let ProjectedHashValues::Shared { ref frame, .. } = projected else {
-            panic!("cached bytes must stay shared");
-        };
-        assert!(std::sync::Arc::ptr_eq(frame, &cached));
-        assert_eq!(projected.value_at(0), Some(value.as_slice()));
-        assert_eq!(projected.into_owned(), vec![Some(value)]);
-    }
-}
-
-#[test]
-fn cached_field_does_not_resurrect_a_deleted_index_entry() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_on(dir.path());
-    seed(&engine, "value", vec![1, 2, 3]);
-    run(&engine, Command::HashSet { key: "row".into(), field: "neighbor".into(), value: vec![9] });
-    let cache_key = CacheKey::hash(1, "row", "value");
-    let cached = engine.cache.get_shared(&cache_key).unwrap().unwrap();
-    run(&engine, Command::HashDelete { key: "row".into(), field: "value".into() });
-    engine.cache.put_memory_only(cache_key, cached.as_ref().to_vec());
-    reset_counts();
-    assert_eq!(read(&engine, &["value"]), vec![None]);
-    assert_eq!(counts(), (0, 0));
-    assert_eq!(read(&engine, &["neighbor"]), vec![Some(vec![9])]);
 }
 
 #[test]
@@ -157,29 +104,6 @@ fn ordinary_writes_invalidate_the_projected_field_cache() {
         run(&engine, command);
         reset_counts();
         assert_eq!(read(&engine, &["value"]), vec![Some(value.clone())]);
-        assert_eq!(counts(), (0, 1));
-        run(&engine, Command::HashGet { key: "row".into(), field: "value".into() });
-        reset_counts();
-        assert_eq!(read(&engine, &["value"]), vec![Some(value)]);
-        assert_eq!(counts(), (1, 0));
-    }
-}
-
-#[test]
-fn unborrowable_or_negative_cache_entries_keep_the_storage_fallback() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_on(dir.path());
-    seed(&engine, "value", vec![4, 5, 6]);
-    let legacy = rmp_serde::to_vec_named(&serde_json::json!({"kind": "bytes", "value": [9, 8, 7]})).unwrap();
-    for encoded in [
-        vec![0xc1],
-        encode_cached_response(&CommandResponse::Bytes { value: None }).unwrap(),
-        encode_cached_response(&CommandResponse::Integer { value: 2 }).unwrap(),
-        legacy,
-    ] {
-        engine.cache.put_memory_only(CacheKey::hash(1, "row", "value"), encoded);
-        reset_counts();
-        assert_eq!(read(&engine, &["value"]), vec![Some(vec![4, 5, 6])]);
         assert_eq!(counts(), (0, 1));
     }
 }

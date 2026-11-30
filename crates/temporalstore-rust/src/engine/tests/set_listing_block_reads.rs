@@ -419,57 +419,6 @@ fn a_set_listing_reads_one_block_per_member_and_a_zset_listing_reads_none() {
     );
 }
 
-/// THE COST IS PER COLD LISTING, NOT PER CALL.
-///
-/// Stated separately so the count above is not read as a per-request figure. `cached_response`
-/// stores the encoded answer under `CacheKey::set_members`, so the second listing of a key reads
-/// nothing. The first is asserted non-zero as this test's own denominator: if the first read no
-/// blocks either, the second reading none would say nothing.
-///
-/// rust-internal: drives the engine's own command surface
-#[test]
-fn a_second_set_listing_reads_no_blocks_at_all_because_the_answer_is_cached() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let engine = engine_on(dir.path());
-    load_on(&engine);
-
-    let key = "cached-listing".to_string();
-    const MEMBERS: usize = 16;
-    for index in 0..MEMBERS {
-        write(
-            &engine,
-            Command::SetAdd {
-                key: key.clone(),
-                member: member_of(32, index),
-            },
-        );
-    }
-
-    let (first_response, first_reads) =
-        block_reads_of(|| read(&engine, Command::SetMembers { key: key.clone() }));
-    let (second_response, second_reads) =
-        block_reads_of(|| read(&engine, Command::SetMembers { key: key.clone() }));
-
-    assert_eq!(MEMBERS, members_returned(&first_response).len());
-    assert_eq!(MEMBERS, members_returned(&second_response).len());
-
-    // THE DENOMINATOR.
-    assert_eq!(
-        MEMBERS as u64, first_reads,
-        "the cold listing read {first_reads} blocks for {MEMBERS} members; with zero, the warm \
-         listing reading zero would be no finding"
-    );
-    assert_eq!(
-        0, second_reads,
-        "the warm listing read {second_reads} blocks -- the whole answer is cached under \
-         `CacheKey::set_members`"
-    );
-    println!(
-        "\n  cold listing {first_reads} block reads, warm listing {second_reads} -- the per-member \
-         cost is paid once per cache fill, not once per SMEMBERS"
-    );
-}
-
 // =================================================================================================
 // 2. THE REDUNDANCY, AT BYTE LEVEL
 // =================================================================================================

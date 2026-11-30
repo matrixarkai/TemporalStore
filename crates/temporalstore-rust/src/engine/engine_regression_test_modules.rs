@@ -134,8 +134,6 @@ mod evict_scale;
 mod resident_size_cache;
 #[path = "tests/reclaiming_space_is_its_own_pass.rs"]
 mod reclaiming_space_is_its_own_pass;
-#[path = "tests/cache_invalidation_cost.rs"]
-mod cache_invalidation_cost;
 #[path = "tests/cache_read_cost.rs"]
 mod cache_read_cost;
 #[path = "tests/a_timestamped_point_names_itself_once.rs"]
@@ -473,8 +471,6 @@ mod whether_a_dead_slab_can_be_reclaimed;
 mod the_overwrite_records_what_it_retired;
 #[path = "tests/the_live_total_follows_every_charge.rs"]
 mod the_live_total_follows_every_charge;
-#[path = "tests/the_cached_payload_is_a_byte_string.rs"]
-mod the_cached_payload_is_a_byte_string;
 #[path = "tests/the_payload_cache_per_user_byte.rs"]
 mod the_payload_cache_per_user_byte;
 #[path = "tests/the_repack_brings_no_table_into_being.rs"]
@@ -687,8 +683,6 @@ mod a_list_position_and_removal_answer_what_a_walk_answered;
 mod a_sequence_read_takes_the_shared_lock;
 #[path = "tests/a_sorted_set_range_and_pop_select_the_first_members.rs"]
 mod a_sorted_set_range_and_pop_select_the_first_members;
-#[path = "tests/a_write_asks_the_cache_before_it_invalidates.rs"]
-mod a_write_asks_the_cache_before_it_invalidates;
 #[path = "tests/an_apply_lists_the_shard_once_for_its_report.rs"]
 mod an_apply_lists_the_shard_once_for_its_report;
 #[path = "tests/a_feature_series_drops_points_past_its_age_cut.rs"]
@@ -754,3 +748,6 @@ mod a_dump_selection_lists_no_shard;
 mod a_round_plan_does_not_list_the_shard_to_report_it;
 #[path = "tests/a_relocation_dump_refreshes_a_slice_per_round.rs"]
 mod a_relocation_dump_refreshes_a_slice_per_round;
+
+#[path = "tests/what_a_point_read_costs_without_a_kept_answer.rs"]
+mod what_a_point_read_costs_without_a_kept_answer;
