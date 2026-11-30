@@ -18,6 +18,9 @@
 //!   4. NO WALK: with the table complete, the gate is ready without a publish, and the refresh
 //!      the maintenance paths call does not fall back.
 //!
+//! A count below zero stops the process (`slab_live_stats::below_zero`), so every stage here
+//! also proves no path reaches that assert from a correct tally.
+//!
 //! Planted faults this must catch: a discharge that does not forward (test 1 goes red after the
 //! removals), and a clone that keeps the sink (test 3 goes red).
 //!
@@ -112,7 +115,6 @@ fn agree(engine: &TemporalEngine, stage: &str) {
     let stats = engine.block_store().slab_live_stats();
     assert_eq!(kept(engine), walked(engine), "{stage}: the kept table and the walk disagree");
     assert!(stats.is_ready(), "{stage}: the kept table is not ready: {stats:?}");
-    assert_eq!(stats.underflows(), 0, "{stage}: a count went below zero");
 }
 
 #[test]

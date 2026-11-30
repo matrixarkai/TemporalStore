@@ -30,8 +30,12 @@
 //! until its counts there reach zero. Live slab ids would have to span more than `RING_SLOTS`
 //! for that to happen at all.
 //!
-//! A count that would go below zero is a counting bug. It is clamped at zero, counted in
-//! `underflows`, and asserted in debug builds.
+//! A count that would go below zero is a counting bug, and it aborts the process in every build,
+//! with no clamp. The deltas are exact differences of a
+//! per-shard tally, so nothing but a corrupted tally can reach it;
+//! `the_kept_slab_table_equals_the_walk` drives every path that moves a tally (writes, overwrites,
+//! element and key removals, compaction, dump, bucket release, reconcile after drift, unload and
+//! load, restart, a dropped clone) and holds the table to the walk at each one.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -86,8 +90,21 @@ pub struct SlabLiveStats {
     attached_unready: AtomicI64,
     /// Set only by tests, to read the table as unknown.
     withheld: AtomicBool,
-    underflows: AtomicU64,
     side_entries_made: AtomicU64,
+}
+
+/// A live count went below zero: a corrupted tally. Never clamped, in any build. Outside tests it
+/// aborts rather than panics, so the unwind cannot leave a shard guard poisoned and the node
+/// serving on a count it knows is wrong; tests panic so the plants can assert the message.
+#[cold]
+#[inline(never)]
+fn below_zero(slab: u64, what: &str, had: u64, delta: i64) -> ! {
+    let message = format!("slab {slab}: live {what} went below zero (had {had}, delta {delta})");
+    if cfg!(test) {
+        panic!("{message}");
+    }
+    eprintln!("FATAL: {message}");
+    std::process::abort();
 }
 
 impl Default for SlabLiveStats {
@@ -105,7 +122,6 @@ impl Default for SlabLiveStats {
             attached: AtomicI64::new(0),
             attached_unready: AtomicI64::new(0),
             withheld: AtomicBool::new(false),
-            underflows: AtomicU64::new(0),
             side_entries_made: AtomicU64::new(0),
         }
     }
@@ -118,7 +134,6 @@ impl std::fmt::Debug for SlabLiveStats {
             .field("attached", &self.attached.load(Ordering::Relaxed))
             .field("attached_unready", &self.attached_unready.load(Ordering::Relaxed))
             .field("side_len", &self.side_len.load(Ordering::Relaxed))
-            .field("underflows", &self.underflows.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -182,10 +197,9 @@ impl SlabLiveStats {
             let take = d_bytes.unsigned_abs();
             let mut current = slot.bytes.load(Ordering::Acquire);
             loop {
-                let next = current.checked_sub(take).unwrap_or_else(|| {
-                    self.note_underflow(slab);
-                    0
-                });
+                let Some(next) = current.checked_sub(take) else {
+                    below_zero(slab, "bytes", current, d_bytes);
+                };
                 match slot.bytes.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => break,
                     Err(seen) => current = seen,
@@ -196,10 +210,9 @@ impl SlabLiveStats {
         let mut head = slot.head.load(Ordering::Acquire);
         loop {
             let refs = refs_of(head) as i64;
-            let mut next = refs - 1 + d_refs;
+            let next = refs - 1 + d_refs;
             if next < 0 {
-                self.note_underflow(slab);
-                next = 0;
+                below_zero(slab, "block refs", refs as u64 - 1, d_refs);
             }
             let next = (next as u64).min(REFS_MASK);
             match slot.head.compare_exchange_weak(
@@ -212,11 +225,6 @@ impl SlabLiveStats {
                 Err(current) => head = current,
             }
         }
-    }
-
-    fn note_underflow(&self, slab: u64) {
-        self.underflows.fetch_add(1, Ordering::Relaxed);
-        debug_assert!(false, "slab {slab}: a live count went below zero");
     }
 
     fn apply_side_if_present(&self, slab: u64, d_refs: i64, d_bytes: i64) -> bool {
@@ -327,11 +335,6 @@ impl SlabLiveStats {
         self.attached_unready.fetch_add(delta, Ordering::AcqRel);
     }
 
-    /// Counts that would have gone below zero. Nonzero means a counting bug.
-    pub fn underflows(&self) -> u64 {
-        self.underflows.load(Ordering::Relaxed)
-    }
-
     /// Slabs ever sent to the side table because their ring slot was held.
     pub fn side_entries_made(&self) -> u64 {
         self.side_entries_made.load(Ordering::Relaxed)
@@ -368,7 +371,6 @@ mod tests {
         stats.apply(other, 1, 10);
         assert_eq!(stats.get(other), Some(SlabLive { block_refs: 1, bytes: 10 }));
         assert_eq!(stats.side_entries_made(), 0);
-        assert_eq!(stats.underflows(), 0);
     }
 
     #[test]
@@ -412,7 +414,22 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(stats.get(11), Some(SlabLive { block_refs: 16_000, bytes: 16_000 * 64 }));
-        assert_eq!(stats.underflows(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "slab 5: live block refs went below zero")]
+    fn a_ref_count_below_zero_stops_the_process() {
+        let stats = SlabLiveStats::default();
+        stats.apply(5, 1, 10);
+        stats.apply(5, -2, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "slab 6: live bytes went below zero")]
+    fn a_byte_count_below_zero_stops_the_process() {
+        let stats = SlabLiveStats::default();
+        stats.apply(6, 1, 10);
+        stats.apply(6, 0, -11);
     }
 
     #[test]
