@@ -476,12 +476,16 @@ mod tests {
             seen.push(slot);
         }
         assert_eq!(seen, HeavySlot::ALL.to_vec(), "one tick must run every overdue slot, in stage order");
-        assert!(
-            runtime
-                .run_storage_manager_tick(1, &options, &mut state, period)
-                .is_empty(),
-            "every slot just ran, so the next tick has only the cheap work"
-        );
+        // The next tick: every slot on a period just ran, so none of them runs again. The
+        // counter-gated slots may: the memory slot is still over its one-byte limit.
+        let next: Vec<HeavySlot> = runtime
+            .run_storage_manager_tick(1, &options, &mut state, period)
+            .into_iter()
+            .map(|(slot, _)| slot)
+            .collect();
+        for slot in [HeavySlot::PageGc, HeavySlot::IndexGc, HeavySlot::Compaction] {
+            assert!(!next.contains(&slot), "{slot:?} ran again on the next tick: {next:?}");
+        }
     }
 
     #[test]
