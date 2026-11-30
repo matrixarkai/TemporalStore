@@ -40,13 +40,13 @@ fn cold_observations_do_not_publish_or_enroll_writers_with_flusher_enabled() {
     let store = LocalWriteAheadLogStore::new(dir.path());
     store.append_with_sync(1, command(1), true).unwrap();
     assert!(store.flusher_started.load(AtomicOrdering::Acquire));
-    let owners = store.inner.writers.lock().unwrap().len();
+    let owners = store.inner.writers.load().len();
     for shard in 2..10_002 {
         assert_eq!(store.cached_last_sequence(shard), 0);
         assert_eq!(store.raw_stats(shard), WriteAheadLogStats::default());
         assert_eq!(store.block_retention_floor(shard), None);
     }
-    assert_eq!(store.inner.writers.lock().unwrap().len(), owners);
+    assert_eq!(store.inner.writers.load().len(), owners);
     assert!(store.inner.ready.lock().unwrap().iter().all(|id| *id == 1));
 }
 
@@ -64,7 +64,7 @@ fn one_hot_writer_tick_visits_only_ready_work_not_idle_owners() {
     assert_eq!(store.flush_ready_once(), 1);
     assert_eq!(store.flush_ready_once(), 1); // bounded retirement of successful work
     assert_eq!(store.flush_ready_once(), 0);
-    assert_eq!(store.inner.writers.lock().unwrap().len(), 1001);
+    assert_eq!(store.inner.writers.load().len(), 1001);
     assert_eq!(store.info(1).unwrap().last_flushed_sequence, 1);
     assert_eq!(buffer(&store, 1, 2), 2);
     assert_eq!(store.flush_ready_once(), 1);
