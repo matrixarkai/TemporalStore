@@ -2168,6 +2168,39 @@ mod off_guard_finish_tests {
         );
         reopen(root.path(), engine, true);
     }
+
+    /// A DUMP BETWEEN THE DURABLE IMAGE AND THE RETIREMENT LOSES NO VALUE. The dump captures the live
+    /// shard while the finish's retirements are still registered, so its image -- the new base --
+    /// can name a block by its log placement. The finish then retires that registration, and a log
+    /// reclaim follows. The reclaim must keep every record the base still names: the persisted base
+    /// image's floor is what holds them, and it is the only thing that does. A restart from that
+    /// base must read every value back.
+    ///
+    /// PLANT: make the base image contribute no floor (`checked_wal_floor` -> `Ok(None)` in
+    /// `persisted_images_wal_floor`); this test must then fail.
+    #[test]
+    fn a_dump_between_the_image_and_the_retirement_loses_no_value() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), false);
+        let dumped = Arc::new(AtomicBool::new(false));
+        let hook_dumped = Arc::clone(&dumped);
+        BEFORE_RETIRE_AFTER_PUBLISH.with(|cell| *cell.borrow_mut() = Some(Box::new(move |this| {
+            this.create_bucket_dump_manifest_and_clear(1, Vec::new(), false)
+                .expect("the interleaved dump");
+            hook_dumped.store(true, Ordering::Release);
+        })));
+        engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
+        BEFORE_RETIRE_AFTER_PUBLISH.with(|cell| cell.borrow_mut().take());
+        assert!(
+            dumped.load(Ordering::Acquire),
+            "the finish retired nothing, so no dump ran between its image and its retirement"
+        );
+        let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
+        let _ = engine.apply_storage_wal_reclaim(plan);
+        reopen(root.path(), engine, false);
+    }
 }
 
 impl SlicedPass {
