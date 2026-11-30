@@ -1294,7 +1294,7 @@ impl TemporalEngine {
             .collect::<Vec<_>>();
         let mut retire_registrations = Vec::new();
         if crate::engine::block_in_wal::has_registrations(&self.block_store, shard_id) {
-            let retained_objects = super::recovery_sweep_compact::retained_objects_outside_slab(
+            let retained_objects = super::retained_objects_outside_slab(
                 shard,
                 shard_id,
                 pass.target_block_slab_id,

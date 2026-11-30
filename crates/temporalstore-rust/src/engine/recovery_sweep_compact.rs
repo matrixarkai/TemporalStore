@@ -3321,7 +3321,7 @@ mod dirty_owner_rebuild_tests;
 pub(super) mod compaction_view_rebuild_tests;
 
 #[track_caller]
-pub(super) fn retained_objects_outside_slab(
+fn retained_objects_outside_slab(
     shard: &ShardState,
     shard_id: ShardId,
     target_block_slab_id: u64,
