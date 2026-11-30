@@ -3215,3 +3215,15 @@ mod physical_empty_reclaim_ranking_tests {
         }
     }
 }
+
+/// Tests outside this module choose the release finish (records only, `true`) or the image fallback.
+#[cfg(test)]
+pub(crate) fn set_finish_without_image_for_test(on: bool) {
+    compaction_slices::FINISH_WITHOUT_IMAGE.with(|cell| cell.set(on));
+}
+
+/// Whole-shard finishes taken on the calling thread (see `compaction_whole_shard_finishes`).
+#[cfg(test)]
+pub(crate) fn whole_shard_finishes_on_this_thread_for_test() -> u64 {
+    compaction_slices::WHOLE_SHARD_FINISHES_ON_THIS_THREAD.with(std::cell::Cell::get)
+}

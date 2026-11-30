@@ -105,6 +105,42 @@ thread_local! {
     pub(crate) static ROLLS_UNDER_GUARD_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Finishes that captured or walked the WHOLE SHARD inside the shard write hold: the image fallback
+/// (`prepare_off_guard_publish`, a checkpoint capture) and the guarded finish (`finish_pass`). The
+/// records-only finish -- the default -- takes neither: its last round's records are its commit.
+/// Each one is a hold that grows with the store, so it is also reported to the capped hold count
+/// at the shard's object count (`note_whole_shard_finish`).
+pub(crate) static COMPACTION_WHOLE_SHARD_FINISHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many compaction finishes captured or walked the whole shard under its write hold.
+pub fn compaction_whole_shard_finishes() -> u64 {
+    COMPACTION_WHOLE_SHARD_FINISHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The same count, for the calling thread only.
+    pub(crate) static WHOLE_SHARD_FINISHES_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A finish is about to capture or walk the whole shard inside its write hold: count it, and report
+/// the hold to the capped hold count at the shard's object count, so a guard over hold sizes sees a
+/// hold that grows with the store instead of the round's few elements. O(routing buckets).
+fn note_whole_shard_finish(shard: &ShardState, visited: &crate::engine::shard_guard::EntriesVisited) {
+    COMPACTION_WHOLE_SHARD_FINISHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    WHOLE_SHARD_FINISHES_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    visited.add(
+        shard
+            .bucket_index
+            .bucket_map
+            .values()
+            .map(|bucket| bucket.object_index.object_count() as u64)
+            .sum(),
+    );
+}
+
 fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
@@ -115,7 +151,7 @@ fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
         let complete = pass.records_failed == 0 && pending == 0
             && pass.records_written == pass.rewritten_block_refs;
         let summary = format!(
-            "COMPACTION_PASS shard={shard_id} slices={} moved_refs={} drain_slabs={} records={} records_complete={complete} records_failed={} records_pending={pending} image_published={} rolls_under_guard={} status={}",
+            "COMPACTION_PASS shard={shard_id} slices={} moved_refs={} drain_slabs={} records={} records_complete={complete} records_failed={} records_pending={pending} image_published={} rolls_under_guard={} whole_shard_finishes={} status={}",
             pass.slices,
             pass.rewritten_block_refs,
             pass.drain_block_slab_ids.len(),
@@ -123,6 +159,7 @@ fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
             pass.records_failed,
             pass.image_published,
             compaction_rolls_under_guard(),
+            compaction_whole_shard_finishes(),
             if succeeded { "ok" } else { "error" },
         );
         if on {
@@ -922,6 +959,7 @@ impl TemporalEngine {
             // write run after the guard is released (see `publish_off_guard`).
             if moved.is_ok() && self.finish_can_publish_off_guard(shard_id, &pass) {
                 let started = std::time::Instant::now();
+                note_whole_shard_finish(shard, visited);
                 return Ok(match self.prepare_off_guard_publish(
                     shard_id, shard, pass, start_routing_bucket, end_routing_bucket,
                 ) {
@@ -939,6 +977,7 @@ impl TemporalEngine {
                 Err(err) => Err(self.fail_pass(shard_id, shard, &mut pass, err)),
                 Ok(()) => {
                     let started = std::time::Instant::now();
+                    note_whole_shard_finish(shard, visited);
                     let finished = self
                         .finish_pass(shard_id, shard, &mut pass, start_routing_bucket, end_routing_bucket)
                         .map(|()| SliceProgress::Done);
@@ -1033,10 +1072,13 @@ impl TemporalEngine {
             return (pass, Ok(()));
         }
         // A record is missing: the old slabs stay pinned and the image is published instead.
-        let prepared = self.shards.with_state_mut(shard_id, |shard| match shard {
-            Some(shard) => self.prepare_off_guard_publish(
-                shard_id, shard, pass, start_routing_bucket, end_routing_bucket,
-            ),
+        let prepared = self.shards.with_state_mut_capped(shard_id, "compaction_install", |shard, visited| match shard {
+            Some(shard) => {
+                note_whole_shard_finish(shard, visited);
+                self.prepare_off_guard_publish(
+                    shard_id, shard, pass, start_routing_bucket, end_routing_bucket,
+                )
+            }
             None => Err((pass, Status::error("shard_not_loaded", "shard is not loaded"))),
         });
         match prepared {
