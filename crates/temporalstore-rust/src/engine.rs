@@ -151,6 +151,9 @@ pub(crate) mod routing_range_reads {
 // which previously kept a drifted subset that mis-classified context/control-state writes
 // as reads -> lifecycle-write-barrier bypass + missing dump scheduling).
 pub(crate) use command_validation::{command_object_keys, is_write_command};
+pub use bucket_dump_manifest_methods::unreadable_dump_manifest_listings;
+#[cfg(test)]
+pub(crate) use bucket_dump_manifest_methods::fail_dump_manifest_listing_for_test;
 pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS};
 #[cfg(test)]
 pub(crate) use recovery_sweep_compact::set_slice_boundary_for_test;

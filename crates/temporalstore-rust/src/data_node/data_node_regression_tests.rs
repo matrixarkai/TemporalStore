@@ -49,3 +49,5 @@ mod the_shared_wal_sink_is_read_without_a_lock;
 mod the_shard_leadership_source_is_read_without_a_lock;
 #[path = "tests/a_write_checks_the_shard_lifecycle_without_a_lock.rs"]
 mod a_write_checks_the_shard_lifecycle_without_a_lock;
+#[path = "tests/an_unreadable_manifest_listing_destroys_no_slab.rs"]
+mod an_unreadable_manifest_listing_destroys_no_slab;

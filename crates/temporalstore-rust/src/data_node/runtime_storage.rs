@@ -1491,6 +1491,8 @@ fn record_pressure_phases(
             // a manifest. Excluding them does not make them deletable -- `gc_slabs_before_..`
             // checks `is_live` itself and still refuses them -- it only stops them dictating how
             // far back the round is allowed to look.
+            // `Err` when the listing cannot be read: then there is no floor (below), and the
+            // collection the floor feeds collects no slab this round.
             let manifest_pinned_block_slab_ids = self
                 .inner
                 .engine
@@ -1527,7 +1529,7 @@ fn record_pressure_phases(
             // `run_gc_inner` puts every slab a retained manifest names into the live set. So a
             // live, current or manifest-pinned slab below the new floor is refused exactly as it
             // was before.
-            let retain_block_slabs_from_id = lifecycle_plan
+            let retain_block_slabs_from_id = manifest_pinned_block_slab_ids.as_ref().ok().and_then(|manifest_pinned_block_slab_ids| lifecycle_plan
                 .stale_block_slab_ids
                 .iter()
                 .filter(|slab_id| !manifest_pinned_block_slab_ids.contains(slab_id))
@@ -1541,7 +1543,7 @@ fn record_pressure_phases(
                         .iter()
                         .max()
                         .map(|slab_id| slab_id.saturating_add(1))
-                });
+                }));
             let response = run_gc_inner(
                 &self.inner,
                 GcRequest {

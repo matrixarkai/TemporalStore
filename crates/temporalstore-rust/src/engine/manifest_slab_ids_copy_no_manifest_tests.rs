@@ -57,7 +57,7 @@ fn the_slab_ids_of_retained_manifests_are_read_without_copying_a_manifest() {
         .collect::<std::collections::BTreeSet<u64>>();
 
     let before = bucket_dump_io::bucket_dump_manifest_io_counts();
-    let ids = engine.bucket_dump_manifest_block_slab_ids(1);
+    let ids = engine.bucket_dump_manifest_block_slab_ids(1).expect("the listing is readable");
     let count = engine.bucket_dump_manifest_count(1);
     let after = bucket_dump_io::bucket_dump_manifest_io_counts();
     assert_eq!(ids, expected, "the shared reader names the same slabs as the owned listing");
