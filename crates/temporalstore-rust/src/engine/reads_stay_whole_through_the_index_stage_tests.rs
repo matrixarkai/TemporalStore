@@ -192,8 +192,27 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
         16 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
     );
     engine.load_shard(1);
+    // THE DUMP ARMS NEED VALUES IN THE LOG. A string write lands in a block unless the shard runs
+    // async storage, and only a log-resident value is moved by a dump (or by the reclaim_wal
+    // stage's periodic pass). Without this every stable value starts in a block, no dump moves
+    // anything, and the relocation window these arms exist to test never opens.
+    if stage != Stage::CompactPages {
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+    }
     for index in 0..STABLE_KEYS {
         set(&engine, stable_key(index), stable_value(index));
+    }
+    // CONTROL (dump arms): the stable values really start in the log.
+    if stage != Stage::CompactPages {
+        let resident = (0..STABLE_KEYS)
+            .filter(|&index| {
+                crate::wal_record::is_wal_resident(string_address(&engine, &stable_key(index)).block_slab_id())
+            })
+            .count();
+        assert!(resident > 0, "no stable value is log-resident, so no dump can move one");
     }
     // Compaction moves blocks that live in slabs, so its arm starts with every stable value in one.
     if stage == Stage::CompactPages {
@@ -287,6 +306,9 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
                         let _ = engine.block_store.gc_slabs_before_with_live_refs(target, [target]);
                         let left = engine.block_store.slab_ids().expect("list slabs").len();
                         destroyed_here.store(slabs.len().saturating_sub(left), AtomicOrdering::Relaxed);
+                        // The shard cache still holds copies of the destroyed blocks and would
+                        // answer every reader from them; drop it so a read must reach the slab.
+                        let _ = engine.invalidate_shard_cache(1);
                     }
                     std::thread::sleep(PAUSE);
                 })));
