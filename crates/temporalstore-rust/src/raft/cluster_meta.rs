@@ -547,14 +547,22 @@ impl MetaRaftCluster {
     }
 
     pub fn get_table_topology(&self, request: GetTableTopologyRequest) -> TableTopologyResponse {
+        self.get_shared_table_topology(request).into()
+    }
+
+    #[doc(hidden)]
+    pub fn get_shared_table_topology(
+        &self,
+        request: GetTableTopologyRequest,
+    ) -> crate::meta::SharedTableTopologyResponse {
         self.read_meta().map_or_else(
-            |status| TableTopologyResponse {
+            |status| crate::meta::SharedTableTopologyResponse {
                 status,
                 table: None,
-                shards: Vec::new(),
+                shards: Arc::default(),
                 unchanged: false,
             },
-            |meta| meta.get_table_topology(request),
+            |meta| meta.get_shared_table_topology(request),
         )
     }
 

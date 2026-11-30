@@ -1079,6 +1079,25 @@ pub struct TableTopologyResponse {
     pub unchanged: bool,
 }
 
+#[doc(hidden)]
+pub struct SharedTableTopologyResponse {
+    pub status: Status,
+    pub table: Option<TableMetaInfo>,
+    pub shards: Arc<[TableShard]>,
+    pub unchanged: bool,
+}
+
+impl From<SharedTableTopologyResponse> for TableTopologyResponse {
+    fn from(response: SharedTableTopologyResponse) -> Self {
+        Self {
+            status: response.status,
+            table: response.table,
+            shards: response.shards.to_vec(),
+            unchanged: response.unchanged,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TopologyVersionRequest {
     #[serde(default)]

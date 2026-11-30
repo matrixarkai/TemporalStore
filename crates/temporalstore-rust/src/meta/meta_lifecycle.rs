@@ -32,6 +32,11 @@ fn simple_conviction_round(
 
 impl SingleNodeMeta {
     pub fn get_table_topology(&self, request: GetTableTopologyRequest) -> TableTopologyResponse {
+        self.get_shared_table_topology(request).into()
+    }
+
+    #[doc(hidden)]
+    pub fn get_shared_table_topology(&self, request: GetTableTopologyRequest) -> SharedTableTopologyResponse {
         let response = self.get_table_topology_answered(request);
         if !response.status.ok {
             // The request counter counts a refusal as a query like any other, so
@@ -45,7 +50,7 @@ impl SingleNodeMeta {
     fn get_table_topology_answered(
         &self,
         request: GetTableTopologyRequest,
-    ) -> TableTopologyResponse {
+    ) -> SharedTableTopologyResponse {
         // Timed around the whole answer, lock included: a client waiting on a
         // metaserver that is busy waits for the lock as surely as for the work,
         // and timing only the work would report the metaserver as fast while
@@ -60,7 +65,7 @@ impl SingleNodeMeta {
     fn get_table_topology_timed(
         &self,
         request: GetTableTopologyRequest,
-    ) -> TableTopologyResponse {
+    ) -> SharedTableTopologyResponse {
         self.counters.topology_query_total.fetch_add(1, Ordering::Relaxed);
         // Resolving a topology only reads. It took the exclusive lock solely to
         // count, which serialised every client's and every proxy's hottest call
@@ -70,26 +75,26 @@ impl SingleNodeMeta {
             .tables
             .get(&table_key(&request.namespace, &request.table_name))
         else {
-            return TableTopologyResponse {
+            return SharedTableTopologyResponse {
                 status: Status::error("table_not_found", "table not found"),
                 table: None,
-                shards: Vec::new(),
+                shards: Arc::default(),
                 unchanged: false,
             };
         };
         if table.info.state == MetaEntityState::Dropped {
-            return TableTopologyResponse {
+            return SharedTableTopologyResponse {
                 status: Status::error("table_not_found", "table is dropped"),
                 table: Some(table.info.clone()),
-                shards: Vec::new(),
+                shards: Arc::default(),
                 unchanged: false,
             };
         }
         if table.info.state == MetaEntityState::Frozen {
-            return TableTopologyResponse {
+            return SharedTableTopologyResponse {
                 status: Status::error("resource_frozen", "table is frozen"),
                 table: Some(table.info.clone()),
-                shards: Vec::new(),
+                shards: Arc::default(),
                 unchanged: false,
             };
         }
@@ -98,18 +103,18 @@ impl SingleNodeMeta {
         // slip through.
         match state.namespaces.get(&request.namespace).copied() {
             Some(MetaEntityState::Dropped) => {
-                return TableTopologyResponse {
+                return SharedTableTopologyResponse {
                     status: Status::error("table_not_found", "namespace is dropped"),
                     table: Some(table.info.clone()),
-                    shards: Vec::new(),
+                    shards: Arc::default(),
                     unchanged: false,
                 };
             }
             Some(MetaEntityState::Frozen) => {
-                return TableTopologyResponse {
+                return SharedTableTopologyResponse {
                     status: Status::error("resource_frozen", "namespace is frozen"),
                     table: Some(table.info.clone()),
-                    shards: Vec::new(),
+                    shards: Arc::default(),
                     unchanged: false,
                 };
             }
@@ -121,10 +126,10 @@ impl SingleNodeMeta {
             table_info.topology_version = state.topology_version;
         }
         if request.old_topology_version >= table_info.topology_version {
-            return TableTopologyResponse {
+            return SharedTableTopologyResponse {
                 status: Status::ok(),
                 table: Some(table_info),
-                shards: Vec::new(),
+                shards: Arc::default(),
                 unchanged: true,
             };
         }
@@ -162,10 +167,10 @@ impl SingleNodeMeta {
         };
         drop(state);
         self.metrics.record_placement(placement.under_replicated);
-        TableTopologyResponse {
+        SharedTableTopologyResponse {
             status: Status::ok(),
             table: Some(table_info),
-            shards: placement.shards.to_vec(),
+            shards: placement.shards,
             unchanged: false,
         }
     }
