@@ -235,6 +235,12 @@ pub struct DataNodeRuntimeStats {
     /// which a dump is forced. Zero while the log is under it.
     #[serde(default)]
     pub storage_manager_index_log_bytes_over_floor: u64,
+    /// Buckets with no write-ahead log claim (claim 0) that the reclaim_wal stage's dumps took.
+    #[serde(default)]
+    pub storage_manager_dump_unclaimed_buckets: u64,
+    /// The same count for the last round that dumped.
+    #[serde(default)]
+    pub storage_manager_dump_unclaimed_buckets_last_round: u64,
     #[serde(default)]
     pub storage_manager_evict_runs: u64,
     /// Dumps that failed and were left for a later round. `dump_runs` counts the ones that
@@ -522,6 +528,14 @@ fn data_node_storage_lifecycle_metrics(stats: &DataNodeRuntimeStats) -> BTreeMap
     metrics.insert(
         "storage_manager_index_log_bytes_over_floor".to_string(),
         stats.storage_manager_index_log_bytes_over_floor,
+    );
+    metrics.insert(
+        "storage_manager_dump_unclaimed_bucket_count".to_string(),
+        stats.storage_manager_dump_unclaimed_buckets,
+    );
+    metrics.insert(
+        "storage_manager_dump_unclaimed_buckets_last_round".to_string(),
+        stats.storage_manager_dump_unclaimed_buckets_last_round,
     );
     metrics.insert(
         "storage_manager_delayed_destroy_count".to_string(),
@@ -2483,6 +2497,8 @@ struct MutableRuntimeStats {
     storage_manager_wal_stage_installs_rolled_forward: u64,
     storage_manager_wal_stage_manifest_work_skipped_busy: u64,
     storage_manager_index_log_bytes_over_floor: u64,
+    storage_manager_dump_unclaimed_buckets: u64,
+    storage_manager_dump_unclaimed_buckets_last_round: u64,
     storage_manager_evict_runs: u64,
     storage_manager_failed_rounds: u64,
     storage_manager_stage_skips: u64,

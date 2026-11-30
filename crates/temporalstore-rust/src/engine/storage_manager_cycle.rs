@@ -346,9 +346,9 @@ impl TemporalEngine {
         // after the warm, by subtracting itself out of the total, and anything folded into it
         // would be subtracted away with it.
         let bucket_index_resident_bytes = self.bucket_index_resident_bytes(request.shard_id);
+        // The dirty COUNT, not the ranked list: a capped plan ranks only what its cap can reach.
         let total_pressure_score = plan
-            .dirty_buckets
-            .len()
+            .dirty_bucket_count
             .saturating_add(expired_bucket_object_scan_debt)
             .saturating_add(delayed_destroy_slab_count)
             .saturating_add(compaction_debt_model_count) as u64
@@ -364,7 +364,7 @@ impl TemporalEngine {
             + compaction_debt_score;
         let mut pressure_signals = StorageManagerPressureSignals {
             live_block_summaries_measured,
-            dirty_bucket_count: plan.dirty_buckets.len(),
+            dirty_bucket_count: plan.dirty_bucket_count,
             undumped_wal_records: plan.undumped_wal_records,
             wal_bytes: log_pressure.wal_bytes,
             index_log_bytes: log_pressure.index_log_bytes,
@@ -477,7 +477,7 @@ impl TemporalEngine {
             after_bytes: bucket_physical_bytes,
             live_bytes: reclaim_live_bytes,
             stale_bytes: reclaim_stale_bytes,
-            dirty_bucket_count: plan.dirty_buckets.len(),
+            dirty_bucket_count: plan.dirty_bucket_count,
             undumped_wal_records: plan.undumped_wal_records,
             metrics_bucket_count: bucket_count,
             metrics_block_ref_count: bucket_block_ref_count,
@@ -883,15 +883,14 @@ impl TemporalEngine {
             pressure_threshold: request.min_undumped_wal_records,
             pressure_triggered: request.enable_wal_reclaim
                 && !plan.dump_delayed,
-            candidate_count: plan.dirty_buckets.len(),
+            candidate_count: plan.dirty_bucket_count,
             skipped_count: plan
-                .dirty_buckets
-                .len()
+                .dirty_bucket_count
                 .saturating_sub(plan.selected_dump_buckets.len()),
             before_bytes: bucket_logical_bytes,
             after_bytes: bucket_logical_bytes,
             live_bytes: bucket_logical_bytes,
-            dirty_bucket_count: plan.dirty_buckets.len(),
+            dirty_bucket_count: plan.dirty_bucket_count,
             undumped_wal_records: plan.undumped_wal_records,
             dumped_bucket_count: lifecycle_report
                 .as_ref()

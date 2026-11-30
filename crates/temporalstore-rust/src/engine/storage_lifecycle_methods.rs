@@ -343,11 +343,12 @@ fn oldest_dirty_bucket_claims(
     for (&bucket, &(wal, _)) in claims {
         #[cfg(test)]
         DUMP_RANK_LOOKUPS.with(|count| count.set(count.get() + 1));
-        ranked.push((
-            if wal == 0 { u64::MAX } else { wal },
-            if covered.contains(&bucket) { sequence } else { 0 },
-            bucket,
-        ));
+        // (claim, bucket), the dirty set's own order with claim 0 moved last. The newest dump's
+        // coverage is no longer a tiebreaker: a round that captures only the first buckets of
+        // that order has to rank them the way the order does, or it would select differently
+        // from a plan that captured every claim.
+        let _ = (&covered, sequence);
+        ranked.push((if wal == 0 { u64::MAX } else { wal }, 0, bucket));
     }
     sorted_dirty_bucket_ids(ranked)
 }
@@ -361,11 +362,42 @@ fn rank_dirty_buckets(
         #[cfg(test)]
         DUMP_RANK_LOOKUPS.with(|count| count.set(count.get() + 1));
         if let Some(&(wal, _)) = claims.get(&bucket) {
+            // (claim, bucket), as `oldest_dirty_bucket_claims` ranks: see the note there.
+            let _ = last_dump_sequence;
             let oldest = if wal == 0 { u64::MAX } else { wal };
-            ranked.push((oldest, last_dump_sequence, bucket));
+            ranked.push((oldest, 0, bucket));
         }
     }
     sorted_dirty_bucket_ids(ranked)
+}
+
+/// Cut a ranked dump selection to the per-round cap, keeping one slot for a bucket with no log
+/// claim.
+///
+/// The ranking puts claimed buckets first, oldest claim first, and buckets with no log claim (claim
+/// 0: re-filed by the periodic value move, or a replayed owner whose claim is unknown) after all of
+/// them. A plain cut therefore never reaches an unclaimed bucket while at least `cap` claimed ones
+/// are dirty, which under steady writes is always, and a dirty bucket holds the log's reclaim
+/// frontier. With a cap of two or more and both kinds waiting, the last slot goes to the first
+/// unclaimed bucket, so neither kind can starve the other: claimed buckets still take `cap - 1`
+/// slots, and when either kind is short the other fills every slot, as the plain cut did. A cap of
+/// one stays a plain cut.
+fn cap_keeping_an_unclaimed_slot(
+    selected: &mut Vec<u32>,
+    cap: usize,
+    claims: &BTreeMap<u32, (u64, u64)>,
+) {
+    let unclaimed = |bucket: &u32| claims.get(bucket).is_some_and(|&(wal, _)| wal == 0);
+    #[cfg(test)]
+    let reserve = cap >= 2 && std::env::var_os("TS_PLANT_NO_UNCLAIMED_SLOT").is_none();
+    #[cfg(not(test))]
+    let reserve = cap >= 2;
+    if reserve && selected.len() > cap && !selected[..cap].iter().any(unclaimed) {
+        if let Some(position) = selected[cap..].iter().position(unclaimed) {
+            selected[cap - 1] = selected[cap + position];
+        }
+    }
+    selected.truncate(cap);
 }
 
 fn sorted_dirty_bucket_ids(mut ranked: Vec<(u64, u64, u32)>) -> Vec<u32> {
@@ -571,11 +603,42 @@ impl TemporalEngine {
         let mut dirty_capture = None;
         #[cfg(test)]
         let mut dirty_capture_index = None;
-        let (shard_has_dirty_objects, dirty_claims, durable_items, live_items, claims_are_summarized) = self.shards.with_state(request.shard_id, |shard| {
+        // A ROUND THAT RANKS FROM THE CLAIMS AND DUMPS AT MOST A CAP takes only the claims the cap
+        // can reach: see `capped_dirty_bucket_claims`. Every other plan takes every claim.
+        let capped_per_kind = (!(detailed_report && with_bucket_summaries)
+            && request.selected_dump_buckets.is_empty()
+            && request.max_dump_buckets_per_round > 0
+            && request.item_amplification_full_dump_ppm == 0)
+            .then_some(request.max_dump_buckets_per_round);
+        // The dirty-input captures compare the claims with every other record of the dirty set,
+        // so a plan they observe takes the whole set.
+        #[cfg(test)]
+        let capped_per_kind = capped_per_kind.filter(|_| !capture_dirty_inputs);
+        let (shard_has_dirty_objects, dirty_claims, durable_items, live_items, claims_are_summarized, dirty_bucket_count) = self.shards.with_state(request.shard_id, |shard| {
             shard
             .map(|shard| {
-                let (claims, all_marked_dirty) =
-                    crate::engine::storage_reporting::dirty_bucket_claims_with_summary_state(shard);
+                let (claims, all_marked_dirty, dirty_bucket_count) = match capped_per_kind {
+                    Some(per_kind) => {
+                        let (claims, count, marked) =
+                            crate::engine::storage_reporting::capped_dirty_bucket_claims(shard, per_kind);
+                        if marked {
+                            (claims, true, count)
+                        } else {
+                            // Stale membership in what was captured: the full capture is the
+                            // answer, and the plan lists the shard to rank it.
+                            let (claims, all_marked_dirty) =
+                                crate::engine::storage_reporting::dirty_bucket_claims_with_summary_state(shard);
+                            let count = claims.len();
+                            (claims, all_marked_dirty, count)
+                        }
+                    }
+                    None => {
+                        let (claims, all_marked_dirty) =
+                            crate::engine::storage_reporting::dirty_bucket_claims_with_summary_state(shard);
+                        let count = claims.len();
+                        (claims, all_marked_dirty, count)
+                    }
+                };
                 #[cfg(test)]
                 if capture_dirty_inputs {
                     // All four memberships belong to this SAME owner read. The existing claim
@@ -601,6 +664,7 @@ impl TemporalEngine {
                     shard.durable_items(),
                     shard.live_item_count(),
                     claims_are_summarized,
+                    dirty_bucket_count,
                 )
             })
             .unwrap_or_default()
@@ -824,7 +888,9 @@ impl TemporalEngine {
             && request.max_dump_buckets_per_round > 0
             && selected_dump_buckets.len() > request.max_dump_buckets_per_round
         {
-            selected_dump_buckets.truncate(request.max_dump_buckets_per_round);
+            cap_keeping_an_unclaimed_slot(
+                &mut selected_dump_buckets, request.max_dump_buckets_per_round, &dirty_claims,
+            );
         }
         let physical_slab_ids = self.block_store.slab_ids();
         let live_block_slab_ids = self.planning_live_block_slab_ids(
@@ -1005,10 +1071,16 @@ impl TemporalEngine {
         if request.invalidate_cache {
             reasons.push("cache_invalidation".to_string());
         }
+        let selected_unclaimed_dump_buckets = selected_dump_buckets
+            .iter()
+            .filter(|bucket| dirty_claims.get(bucket).is_some_and(|&(wal, _)| wal == 0))
+            .count();
         (StorageLifecyclePlan {
             full_dump_forced_by_item_amplification,
             shard_id: request.shard_id,
             dirty_buckets,
+            dirty_bucket_count,
+            selected_unclaimed_dump_buckets,
             selected_dump_buckets,
             undumped_wal_records,
             undumped_wal_objects,
@@ -5788,4 +5860,184 @@ pub(super) fn wal_floor_of_index_image(snapshot: &ShardState) -> Option<u64> {
     // Placement metadata can outlive its frames. A legacy frame without a placement, however,
     // cannot prove a narrower retention floor.
     if needs_wal { Some(floor.unwrap_or(0)) } else { None }
+}
+
+#[cfg(test)]
+mod unclaimed_slot_tests {
+    use super::cap_keeping_an_unclaimed_slot;
+    use std::collections::BTreeMap;
+
+    /// Claimed buckets 1..=10 at claims 100.., unclaimed buckets 50..=52 at claim 0, ranked as the
+    /// plan ranks them: claimed oldest first, then unclaimed.
+    fn ranked() -> (Vec<u32>, BTreeMap<u32, (u64, u64)>) {
+        let mut claims = BTreeMap::new();
+        let mut order = Vec::new();
+        for bucket in 1..=10u32 {
+            claims.insert(bucket, (100 + bucket as u64, 7));
+            order.push(bucket);
+        }
+        for bucket in 50..=52u32 {
+            claims.insert(bucket, (0, 0));
+            order.push(bucket);
+        }
+        (order, claims)
+    }
+
+    /// With more claimed buckets than the cap, the cut keeps `cap - 1` of the oldest claimed and
+    /// one unclaimed. The planted switch `TS_PLANT_NO_UNCLAIMED_SLOT` restores the plain cut and must
+    /// turn this red.
+    #[test]
+    fn an_unclaimed_bucket_keeps_one_slot_under_a_full_claimed_backlog() {
+        let (mut selected, claims) = ranked();
+        cap_keeping_an_unclaimed_slot(&mut selected, 4, &claims);
+        assert_eq!(selected, vec![1, 2, 3, 50], "the cut starved the unclaimed buckets");
+    }
+
+    /// The other direction: with fewer claimed buckets than the cap, unclaimed ones fill the rest, and
+    /// a flood of unclaimed buckets never displaces the claimed ones from the front.
+    #[test]
+    fn neither_kind_starves_the_other_and_short_sides_fill_every_slot() {
+        let (_, claims) = ranked();
+        let mut few_claimed = vec![1, 2, 50, 51, 52];
+        cap_keeping_an_unclaimed_slot(&mut few_claimed, 4, &claims);
+        assert_eq!(few_claimed, vec![1, 2, 50, 51]);
+        let mut only_unclaimed = vec![50, 51, 52];
+        cap_keeping_an_unclaimed_slot(&mut only_unclaimed, 2, &claims);
+        assert_eq!(only_unclaimed, vec![50, 51]);
+        let mut only_claimed: Vec<u32> = (1..=10).collect();
+        cap_keeping_an_unclaimed_slot(&mut only_claimed, 4, &claims);
+        assert_eq!(only_claimed, vec![1, 2, 3, 4]);
+        // A cap of one stays the plain cut: the oldest claim.
+        let (mut one, _) = ranked();
+        cap_keeping_an_unclaimed_slot(&mut one, 1, &claims);
+        assert_eq!(one, vec![1]);
+    }
+}
+
+#[cfg(test)]
+mod capped_capture_tests {
+    use crate::engine::TemporalEngine;
+    use crate::engine::reports::StorageLifecycleRequest;
+    use crate::{Command, ExecuteRequest};
+
+    const LAST_BUCKET: u32 = 63;
+    const CAP: usize = 4;
+
+    fn open(dir: &std::path::Path) -> TemporalEngine {
+        let engine = TemporalEngine::with_local_dirs(
+            16 * 1024 * 1024, dir.join("cache"), dir.join("blocks"), dir.join("indexes"),
+        );
+        let response = engine.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1,
+            table_name: "capped-capture".to_string(),
+            shard_uri: "local://capped-capture/1".to_string(),
+            start_routing_bucket: 0,
+            end_routing_bucket: LAST_BUCKET,
+            readonly: false,
+            load_version: 1,
+            local_node_id: Some(1),
+        });
+        assert!(response.status.ok, "load shard 1: {:?}", response.status);
+        engine
+    }
+
+    fn write(engine: &TemporalEngine, prefix: &str, count: usize) {
+        for item in 0..count {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("{prefix}-{item:04}"), value: vec![9; 64] },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+        }
+    }
+
+    /// Dirty buckets of both kinds: writes leave every bucket dirty at a real claim, then every
+    /// other dirty bucket forgets its claim, as a replayed owner whose claim is unknown does.
+    ///
+    /// Made by hand rather than by a move: a write into a bucket at claim 0 gives it a claim, so a
+    /// fixture that moves and then writes ends with every bucket claimed.
+    fn both_kinds(dir: &std::path::Path) -> TemporalEngine {
+        let engine = open(dir);
+        write(&engine, "first", 500);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            let dirty: Vec<u32> = shard.bucket_index.bucket_map.dirty_buckets_by_claim()
+                .iter().map(|(_, bucket)| *bucket).collect();
+            for bucket in dirty.iter().step_by(2) {
+                if let Some(mut node) = shard.bucket_index.bucket_map.get_mut(bucket) {
+                    node.first_dirty_wal_sequence = 0;
+                }
+            }
+        });
+        engine
+    }
+
+    fn unclaimed_and_claimed(engine: &TemporalEngine) -> (usize, usize) {
+        engine.shards.with_state(1, |state| {
+            let ordered = state.unwrap().bucket_index.bucket_map.dirty_buckets_by_claim();
+            let unclaimed = ordered.iter().filter(|(claim, _)| *claim == 0).count();
+            (unclaimed, ordered.len() - unclaimed)
+        })
+    }
+
+    /// The capped capture names the same oldest claim, the same "some bucket has no claim", and
+    /// the same dirty count as the capture of every claim, and is a subset of it. The planted
+    /// switch `TS_PLANT_CAPTURE_FIRST_N_ONLY` takes the first entries of the whole order, which are
+    /// all unclaimed here, and must turn this red.
+    #[test]
+    fn a_capped_capture_names_the_same_oldest_claim_as_the_full_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = both_kinds(dir.path());
+        let (unclaimed, claimed) = unclaimed_and_claimed(&engine);
+        // NON-VACUITY: both kinds, each more than the cap.
+        assert!(unclaimed > CAP && claimed > CAP, "unclaimed {unclaimed} claimed {claimed}, cap {CAP}");
+        engine.shards.with_state(1, |state| {
+            let shard = state.unwrap();
+            let (full, _) = crate::engine::storage_reporting::dirty_bucket_claims_with_summary_state(shard);
+            let (capped, count, marked) = crate::engine::storage_reporting::capped_dirty_bucket_claims(shard, CAP);
+            assert!(marked, "a consistent dirty set reported stale membership");
+            let oldest = |claims: &std::collections::BTreeMap<u32, (u64, u64)>| {
+                claims.values().map(|(wal, _)| *wal).filter(|wal| *wal > 0).min()
+            };
+            let any_unclaimed = |claims: &std::collections::BTreeMap<u32, (u64, u64)>| {
+                claims.values().any(|(wal, _)| *wal == 0)
+            };
+            assert_eq!(count, full.len(), "the dirty count");
+            assert!(oldest(&full).is_some());
+            assert_eq!(oldest(&capped), oldest(&full), "the oldest claim");
+            assert_eq!(any_unclaimed(&capped), any_unclaimed(&full));
+            assert!(capped.len() <= 2 * CAP, "captured {}", capped.len());
+            for (bucket, claim) in &capped {
+                assert_eq!(full.get(bucket), Some(claim), "bucket {bucket}");
+            }
+        });
+    }
+
+    /// A round's plan at a cap with both kinds over it selects `CAP - 1` claimed buckets, oldest
+    /// first, and one unclaimed bucket, reports the true dirty count, and counts the unclaimed
+    /// pick. The planted switch `TS_PLANT_NO_UNCLAIMED_SLOT` drops the reserved slot and must turn
+    /// this red.
+    #[test]
+    fn a_capped_round_keeps_one_slot_for_an_unclaimed_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = both_kinds(dir.path());
+        let (unclaimed, claimed) = unclaimed_and_claimed(&engine);
+        assert!(unclaimed > CAP && claimed > CAP, "unclaimed {unclaimed} claimed {claimed}, cap {CAP}");
+        let plan = engine.storage_lifecycle_plan_for_round(StorageLifecycleRequest {
+            shard_id: 1,
+            max_dump_buckets_per_round: CAP,
+            min_undumped_wal_records: 0,
+            min_undumped_wal_bytes: 0,
+            ..StorageLifecycleRequest::default()
+        });
+        assert_eq!(plan.dirty_bucket_count, unclaimed + claimed, "the plan's dirty count");
+        assert_eq!(plan.selected_dump_buckets.len(), CAP, "{:?}", plan.selected_dump_buckets);
+        assert_eq!(plan.selected_unclaimed_dump_buckets, 1,
+            "a full claimed backlog starved the unclaimed buckets: {:?}", plan.selected_dump_buckets);
+        let oldest_claimed: Vec<u32> = engine.shards.with_state(1, |state| {
+            state.unwrap().bucket_index.bucket_map.dirty_buckets_by_claim().iter()
+                .filter(|(claim, _)| *claim > 0).take(CAP - 1).map(|(_, bucket)| *bucket).collect()
+        });
+        assert_eq!(&plan.selected_dump_buckets[..CAP - 1], &oldest_claimed[..], "claimed, oldest first");
+    }
 }

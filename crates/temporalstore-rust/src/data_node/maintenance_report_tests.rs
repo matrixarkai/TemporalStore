@@ -109,6 +109,14 @@ fn timer_pressure_plans_preserve_work_without_bucket_reports() {
         detailed_pressure.live_block_summaries_measured = false;
         detailed_pressure.expired_bucket_object_scan_debt = 0;
         detailed_plan.bucket_summaries = None;
+        // A capped execution plan ranks only the claims its cap reaches: a window of the detailed
+        // ranking in the same order, with the whole set's count. Past that the plans are equal.
+        let mut whole = detailed_plan.dirty_buckets.iter();
+        assert!(plan.dirty_buckets.iter().all(|bucket| whole.any(|other| other == bucket)),
+            "the execution plan's ranking is not a window of the detailed one: {:?} vs {:?}",
+            plan.dirty_buckets, detailed_plan.dirty_buckets);
+        assert_eq!(plan.dirty_bucket_count, detailed_plan.dirty_buckets.len());
+        detailed_plan.dirty_buckets = plan.dirty_buckets.clone();
         assert_eq!(pressure, detailed_pressure);
         assert_eq!(plan, detailed_plan);
         assert!(detailed_work > execution_work,

@@ -1102,7 +1102,15 @@ pub struct StorageLifecyclePlan {
     /// `dirty_buckets` nearly empty, and no field would say why.
     #[serde(default)]
     pub full_dump_forced_by_item_amplification: bool,
+    /// The dirty buckets ranked for this plan's dump. A capped round that ranks from the claims
+    /// lists only the candidates its cap can reach; `dirty_bucket_count` is how many are dirty.
     pub dirty_buckets: Vec<u32>,
+    /// How many buckets are dirty, whatever `dirty_buckets` lists.
+    #[serde(default)]
+    pub dirty_bucket_count: usize,
+    /// Of `selected_dump_buckets`, how many have no write-ahead log claim (claim 0).
+    #[serde(default)]
+    pub selected_unclaimed_dump_buckets: usize,
     pub selected_dump_buckets: Vec<u32>,
     #[serde(rename = "undumped_wal_records", default)]
     pub undumped_wal_records: u64,

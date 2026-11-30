@@ -22,10 +22,10 @@ fn previous_order(
             Some(sequence) => sequence,
         }
     };
+    // (claim, bucket): the order the dirty set keeps, with no coverage tiebreak.
     rows.sort_by(|left, right| {
         rank(left.routing_bucket)
             .cmp(&rank(right.routing_bucket))
-            .then_with(|| left.last_dump_sequence.cmp(&right.last_dump_sequence))
             .then_with(|| left.routing_bucket.cmp(&right.routing_bucket))
     });
     (rows.iter().map(|row| row.routing_bucket).collect(), lookups.get())
@@ -212,7 +212,7 @@ fn runtime_pressure_snapshot_collects_dirty_claims_once() {
         1, &crate::data_node::StorageManagerOptions::default(),
     );
     assert!(pressure.dirty_bucket_count > 0);
-    assert_eq!(pressure.dirty_bucket_count, plan.dirty_buckets.len());
+    assert_eq!(pressure.dirty_bucket_count, plan.dirty_bucket_count);
     assert_eq!(pressure.wal_bytes, expected_bytes);
     assert_eq!(storage_reporting::DIRTY_CLAIM_BUILDS_FOR_TEST.with(|count| count.get()), 1);
     engine.undumped_wal_bytes_above_oldest_dirty(1);
@@ -257,7 +257,10 @@ fn inconsistent_dirty_membership_still_requires_authoritative_summaries() {
         let shard = state.unwrap();
         let buckets = &mut shard.bucket_index.bucket_map;
         assert_eq!(buckets.dirty_buckets().len(), buckets.len());
-        let changed_bucket = *buckets.dirty_buckets().first().unwrap();
+        // The OLDEST claim: a capped plan captures it whatever its cap, so the stale node is one
+        // the plan reads. A stale node outside the capture cannot be selected.
+        let changed_bucket = buckets.dirty_buckets_by_claim().iter()
+            .find(|(claim, _)| *claim > 0).map(|(_, bucket)| *bucket).unwrap();
         let mut node = buckets.get_mut(&changed_bucket).unwrap();
         node.set_dirty(false);
         // Simulate stale membership without running the mutation guard.

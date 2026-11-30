@@ -80,6 +80,9 @@ impl DataNodeRuntime {
             storage_manager_wal_stage_manifest_work_skipped_busy: stats
                 .storage_manager_wal_stage_manifest_work_skipped_busy,
             storage_manager_index_log_bytes_over_floor: stats.storage_manager_index_log_bytes_over_floor,
+            storage_manager_dump_unclaimed_buckets: stats.storage_manager_dump_unclaimed_buckets,
+            storage_manager_dump_unclaimed_buckets_last_round: stats
+                .storage_manager_dump_unclaimed_buckets_last_round,
             storage_manager_evict_runs: stats.storage_manager_evict_runs,
             storage_dump_failures: self.inner.engine.storage_dump_failures(),
             storage_manager_failed_rounds: stats.storage_manager_failed_rounds,

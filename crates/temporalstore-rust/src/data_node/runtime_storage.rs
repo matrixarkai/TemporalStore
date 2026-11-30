@@ -853,7 +853,7 @@ fn record_pressure_phases(
         (
             StorageManagerPressureSnapshot {
                 shard_id,
-                dirty_bucket_count: plan.dirty_buckets.len(),
+                dirty_bucket_count: plan.dirty_bucket_count,
                 selected_dirty_bucket_count: plan.selected_dump_buckets.len(),
                 undumped_wal_records: plan.undumped_wal_records,
                 // BYTES, as the field says. This was the record count copied into a field named for
@@ -882,9 +882,9 @@ fn record_pressure_phases(
                 raft_snapshot_retention_blockers: 0,
                 compaction_debt_model_count: usize::from(!plan.stale_block_slab_ids.is_empty()),
                 compaction_debt_score: plan.reclaimable_physical_bytes,
+                // The dirty COUNT, not the ranked list: a capped plan ranks only what its cap reaches.
                 total_pressure_score: plan
-                    .dirty_buckets
-                    .len()
+                    .dirty_bucket_count
                     .saturating_add(plan.selected_dump_buckets.len())
                     as u64
                     + plan.undumped_wal_records
@@ -1174,6 +1174,10 @@ fn record_pressure_phases(
                         stats.storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty += 1;
                     }
                 }
+                let unclaimed = response.report.plan.selected_unclaimed_dump_buckets as u64;
+                stats.storage_manager_dump_unclaimed_buckets =
+                    stats.storage_manager_dump_unclaimed_buckets.saturating_add(unclaimed);
+                stats.storage_manager_dump_unclaimed_buckets_last_round = unclaimed;
                 let dump_us = dump_started.elapsed().as_micros() as u64;
                 stats.storage_manager_dump_buckets = stats
                     .storage_manager_dump_buckets

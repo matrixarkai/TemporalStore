@@ -373,7 +373,7 @@ impl TemporalEngine {
         }
 
         let mut warnings = Vec::new();
-        if !plan.dirty_buckets.is_empty() {
+        if plan.dirty_bucket_count > 0 {
             warnings.push("dirty_slots_pending_dump".to_string());
         }
         if !plan.stale_block_slab_ids.is_empty() {
@@ -387,7 +387,7 @@ impl TemporalEngine {
         }
         if policy
             .max_dirty_buckets
-            .map(|limit| plan.dirty_buckets.len() > limit)
+            .map(|limit| plan.dirty_bucket_count > limit)
             .unwrap_or(false)
         {
             blockers.push("dirty_slots_exceed_policy".to_string());
@@ -429,7 +429,7 @@ impl TemporalEngine {
             production_ready: blockers.is_empty(),
             blockers,
             warnings,
-            dirty_bucket_count: plan.dirty_buckets.len(),
+            dirty_bucket_count: plan.dirty_bucket_count,
             stale_block_slab_count: plan.stale_block_slab_ids.len(),
             orphan_block_slab_count: boundary.orphan_block_slab_ids.len(),
             undumped_wal_records,
