@@ -28,6 +28,17 @@ fn engine_at(root: &std::path::Path) -> TemporalEngine {
         root.join("indexes"),
     );
     engine.load_shard(SHARD);
+    // ASYNC STORAGE, as the dump-cycle tests use: a write files its blocks and the dump cycle then
+    // captures and cleans every bucket. On the default synchronous path a value lives in its log
+    // record alone until a dump moves it, so the bucket would hold no block to release.
+    assert!(
+        engine
+            .set_config(crate::control::SetConfigRequest {
+                shard_id: SHARD,
+                config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+            })
+            .ok
+    );
     engine
 }
 
