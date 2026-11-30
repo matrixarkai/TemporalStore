@@ -44,13 +44,7 @@ impl TemporalEngine {
         request: BorrowedHashTimestampRequest<'_>,
         mut authorize_slice: impl FnMut() -> Result<(), Status>,
     ) -> (BatchConditionalWriteResponse, Vec<String>) {
-        let config = self
-            .configs
-            .read()
-            .expect("config lock poisoned")
-            .get(&request.shard_id)
-            .cloned()
-            .unwrap_or_default();
+        let config = self.configs.get(request.shard_id).unwrap_or_default();
         if config.maxmemory_bytes.is_some()
             || !crate::wal::wal_data_only_enabled()
             || wal_legacy_recovery()

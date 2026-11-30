@@ -13,6 +13,7 @@ categories = ["database-implementations", "data-structures"]
 [dependencies]
 tempfile = "=3.10.1"
 ahash = "0.8"
+arc-swap = "=1.9.0"
 async-trait = "0.1"
 bytes = "1"
 crc32c = "0.6.9"

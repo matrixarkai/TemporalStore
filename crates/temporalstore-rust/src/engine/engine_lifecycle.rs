@@ -1279,11 +1279,7 @@ impl TemporalEngine {
             },
         );
         self.install_shard_state(request.shard_id, state);
-        self.configs
-            .write()
-            .expect("config lock poisoned")
-            .entry(request.shard_id)
-            .or_default();
+        self.configs.ensure(request.shard_id);
         // Config is not carried in the served-index checkpoint, so restore the last durably-logged
         // config before replay REGARDLESS of barrier mode. This covers the no-replay path (a clean
         // dump with nothing to tail-replay) and post-restart client writes; the replay loop below
@@ -1291,10 +1287,7 @@ impl TemporalEngine {
         // then restores the latest again. Without this, a reload defaults `Config` and silently
         // resets feature_max_size + the representation-changing extend gate flags.
         if let Some(entry) = self.config_log_entries(request.shard_id).into_iter().last() {
-            self.configs
-                .write()
-                .expect("config lock poisoned")
-                .insert(request.shard_id, entry.config);
+            self.configs.insert(request.shard_id, entry.config);
         }
         self.admissions
             .write()
@@ -2112,12 +2105,11 @@ impl TemporalEngine {
         // config entry in force at each record's frontier before it installs the record, so this
         // is the bound the write that produced the point trimmed to. A bound of 0 is unbounded.
         let counter_bound = if item.kind == "control_counter" {
-            self.configs
-                .read()
-                .expect("config lock poisoned")
-                .get(&shard_id)
-                .map(|config| config.control_state_max_size())
-                .unwrap_or_else(|| crate::control::Config::default().control_state_max_size())
+            self.configs.read(shard_id, |config| {
+                config
+                    .map(|config| config.control_state_max_size())
+                    .unwrap_or_else(|| crate::control::Config::default().control_state_max_size())
+            })
         } else {
             0
         };
@@ -3431,10 +3423,7 @@ impl TemporalEngine {
                 while config_cursor < config_log.len()
                     && config_log[config_cursor].after_seq < record.sequence
                 {
-                    self.configs
-                        .write()
-                        .expect("config lock poisoned")
-                        .insert(shard_id, config_log[config_cursor].config.clone());
+                    self.configs.insert(shard_id, config_log[config_cursor].config.clone());
                     config_cursor += 1;
                 }
                 // A block whose only durable copy is INSIDE this record is addressable only if
@@ -3703,10 +3692,7 @@ impl TemporalEngine {
         // at/after the last replayed sequence (future-effective changes) were intentionally not
         // applied above.
         while config_cursor < config_log.len() {
-            self.configs
-                .write()
-                .expect("config lock poisoned")
-                .insert(shard_id, config_log[config_cursor].config.clone());
+            self.configs.insert(shard_id, config_log[config_cursor].config.clone());
             config_cursor += 1;
         }
 
@@ -3852,7 +3838,7 @@ impl TemporalEngine {
         let unpublished = self.unpublished_compaction_slabs.write()
             .expect("unpublished compaction lock poisoned").remove(&shard_id);
         self.infos.write().expect("info lock poisoned").remove(&shard_id);
-        self.configs.write().expect("config lock poisoned").remove(&shard_id);
+        self.configs.remove(shard_id);
         self.admissions.write().expect("admission lock poisoned").remove(&AdmissionScope::Shard(shard_id));
         block_in_wal::clear_shard(&self.block_store, shard_id);
         assert!(self.checkpoint_publications.finish_close(drained));
@@ -4002,11 +3988,7 @@ impl TemporalEngine {
             },
         );
         self.install_shard_state(shard_id, state);
-        self.configs
-            .write()
-            .expect("config lock poisoned")
-            .entry(shard_id)
-            .or_default();
+        self.configs.ensure(shard_id);
         self.admissions
             .write()
             .expect("admission lock poisoned")
