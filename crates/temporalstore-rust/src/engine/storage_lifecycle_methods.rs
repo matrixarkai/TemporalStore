@@ -4087,6 +4087,12 @@ mod eviction_round_scale {
     use crate::{Command, CommandResponse, ExecuteRequest};
     use std::sync::atomic::Ordering;
 
+    fn fixture_command(engine: &TemporalEngine, command: Command) -> CommandResponse {
+        let result = engine.execute(ExecuteRequest { shard_id: 1, command });
+        assert!(result.status.ok, "fixture command failed: {:?}", result.status);
+        result.response
+    }
+
     fn engine_with(objects: usize) -> (tempfile::TempDir, TemporalEngine) {
         engine_with_background_flush(objects, true)
     }
