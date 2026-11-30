@@ -584,4 +584,50 @@ mod tests {
         assert_ne!(base, BlockCache::key(1, 7, 3, 128, 65), "two lengths");
         assert_eq!(base, BlockCache::key(1, 7, 3, 128, 64));
     }
+
+    /// WHAT A READER OF A SEGMENT WAITS WHILE A PUT SPILLS INTO IT. A spill to the disk tier runs
+    /// inside the memory put, with the segment's index write-locked, so a lookup of that segment
+    /// waits for it. One segment (255 bytes of memory), one writer filling it so every put evicts,
+    /// one reader timing lookups; with a disk tier the eviction spills, without one it does not.
+    /// Printed, not asserted: a time on this box is a fact about the box.
+    #[test]
+    #[ignore = "measurement: run by name"]
+    fn what_a_segment_read_waits_while_a_put_spills() {
+        for ssd_bytes in [0usize, 1 << 20] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = BlockCache::open_with(&config(dir.path(), 255, ssd_bytes), false).unwrap().unwrap();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writer = {
+                let (cache, stop) = (Arc::clone(&cache), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut i = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        cache.put(BlockCache::key(1, 1, 1, i * 64, 64), vec![3u8; 64]);
+                        i += 1;
+                    }
+                    i
+                })
+            };
+            let mut waits = Vec::with_capacity(200_000);
+            for i in 0..200_000u64 {
+                let key = BlockCache::key(1, 1, 1, (i % 64) * 64, 64);
+                let started = std::time::Instant::now();
+                std::hint::black_box(cache.get(&key));
+                waits.push(started.elapsed().as_nanos());
+            }
+            stop.store(true, Ordering::Relaxed);
+            let puts = writer.join().unwrap();
+            waits.sort_unstable();
+            let at = |q: f64| waits[((waits.len() as f64 - 1.0) * q).round() as usize];
+            eprintln!(
+                "SEGMENT_READ_WAIT disk_tier={} puts={puts} reads={} p50_ns={} p99_ns={} p999_ns={} max_ns={}",
+                ssd_bytes > 0,
+                waits.len(),
+                at(0.5),
+                at(0.99),
+                at(0.999),
+                waits[waits.len() - 1],
+            );
+        }
+    }
 }
