@@ -2320,12 +2320,10 @@ fn expiry_scan_budget(limit: usize) -> usize {
         })
     }
 
+    /// Compact every live block of the shard, as a sliced pass with its report (see
+    /// [`Self::compact_shard_blocks_sliced_reported`]).
     pub fn compact_shard_blocks(&self, shard_id: ShardId) -> Result<ShardCompactionReport, Status> {
-        self.compact_shard_blocks_with_budgets(
-            shard_id,
-            COMPACTION_ROUND_BYTES,
-            COMPACTION_ROUND_BLOCK_REFS,
-        )
+        self.compact_shard_blocks_sliced_reported(shard_id, None)
     }
 
     /// Compact, relocating ONLY the blocks that sit on `drain_block_slab_ids`.
@@ -2353,12 +2351,8 @@ fn expiry_scan_budget(limit: usize) -> usize {
         shard_id: ShardId,
         drain_block_slab_ids: BTreeSet<u64>,
     ) -> Result<ShardCompactionReport, Status> {
-        self.compact_shard_blocks_relocating(
-            shard_id,
-            COMPACTION_ROUND_BYTES,
-            COMPACTION_ROUND_BLOCK_REFS,
-            Some(drain_block_slab_ids),
-        )
+        // A sliced pass with its report: the shard write guard is taken per slice, never across IO.
+        self.compact_shard_blocks_sliced_reported(shard_id, Some(drain_block_slab_ids))
     }
 
     /// Compact, relocating at most `budget_bytes` of blocks this round.
@@ -2487,10 +2481,11 @@ fn expiry_scan_budget(limit: usize) -> usize {
         shard_id: ShardId,
         drain_block_slab_ids: BTreeSet<u64>,
     ) -> Result<(), Status> {
-        self.compact_shard_blocks_relocating_inner(
-            shard_id, COMPACTION_ROUND_BYTES, COMPACTION_ROUND_BLOCK_REFS,
-            Some(drain_block_slab_ids), false,
-        ).map(|_| ())
+        self.compact_shard_blocks_draining_sliced(
+            shard_id,
+            drain_block_slab_ids,
+            crate::engine::COMPACTION_ROUND_BUCKETS,
+        )
     }
 
     /// A compaction with its detailed report, run as a SLICED pass: the shard write guard is taken

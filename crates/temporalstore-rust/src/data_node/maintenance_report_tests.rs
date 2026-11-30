@@ -237,11 +237,10 @@ fn the_draining_stage_always_runs_the_sliced_pass() {
     // 'the stage ran one'.
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded_keys(dir.path(), keys);
-    let drain: BTreeSet<u64> = runtime.engine().live_block_slab_ids(1).into_iter().collect();
     boundaries.set(0);
     runtime
         .engine()
-        .compact_shard_blocks_draining_background(1, drain)
+        .compact_shard_blocks_with_budgets(1, u64::MAX, usize::MAX)
         .unwrap();
     crate::engine::set_slice_boundary_for_test(None);
     assert_eq!(boundaries.get(), 0, "the whole-round control fired the boundary callback");
