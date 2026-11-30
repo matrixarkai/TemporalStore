@@ -532,6 +532,18 @@ impl CompactionRewriteStats {
         }
     }
 
+    /// A sliced round that met an unreadable block writes nothing: the bytes it charged for the
+    /// blocks it had read and staged are given back, so the slice reports that it moved nothing. The
+    /// unreadable count and addresses stay, which is what fails the pass.
+    pub(super) fn reject_round_for_unreadable_blocks(&mut self) {
+        self.relocated_bytes = 0;
+    }
+
+    /// The slabs this round was asked to empty, or `None` for every live block.
+    pub(super) fn drain_block_slab_ids(&self) -> Option<&BTreeSet<u64>> {
+        self.drain_block_slab_ids.as_ref()
+    }
+
     /// Reads that failed for blocks a writer has since replaced: dropped moves, not unreadable
     /// blocks, so they must not fail the pass.
     pub(super) fn forgive_unreadable(&mut self, count: usize) {
