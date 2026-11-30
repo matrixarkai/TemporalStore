@@ -857,16 +857,17 @@ fn the_resident_map_readers_asked_in_the_over_complete_state() {
                  {named_by_map} address(es) named, {} naming no live block",
                 named_but_not_live.len()
             );
-            // DENOMINATOR, RE-ATTRIBUTED TO THE FIXTURE THAT OWNS IT. This read 6 on the arithmetic "8
-            // written, 2 removed"; the merge restores the 2 now, so the maps name all 8. It is written
-            // as the two populations the fixture built rather than as a literal, because a floor below
-            // it would let a fixture that wrote nothing pass and a literal goes stale with the fixture.
-            let written_population = ghost.members.len() + control.members.len();
+            // DENOMINATOR, RE-ATTRIBUTED TO THE FIXTURE THAT OWNS IT: the LIVE population, "8 written,
+            // 2 removed". The merge refuses a persisted element whose block is no longer live, and a
+            // removed member's block is not, so the stale snapshot's 2 are not put back. Written as the
+            // populations the fixture built rather than as a literal, because a literal goes stale with
+            // the fixture.
+            let live_population = ghost.members.len() + control.members.len() - ghost.removed.len();
             assert_eq!(
-                written_population, named_by_map,
+                live_population, named_by_map,
                 "DENOMINATOR: the resident maps name {named_by_map} address(es), not the \
-                 {written_population} this fixture wrote. The merge keeps every persisted element whose \
-                 block is still live, and one entry a block keeps all of them live, so nothing is dropped"
+                 {live_population} members this fixture left live. More means the merge put a removed \
+                 member back; fewer means it refused a live one"
             );
             assert!(
                 named_but_not_live.is_empty(),
@@ -992,30 +993,32 @@ fn the_resident_map_readers_asked_in_the_over_complete_state() {
         control_row.2
     );
 
-    // THE FINDING. The ghost key's map over-reports, and the mechanism is named so that a fix goes
-    // red here rather than quietly making this arm vacuous.
+    // THE FINDING, TURNED OVER. The ghost key's map no longer over-reports: `fill_absent_elements`
+    // refuses a persisted element whose block is not live, and a removed member's block is not live,
+    // so the stale snapshot's removed members are not put back. The map and the served listing agree,
+    // and every removed member is absent from the map itself, not only from the listing.
     let ghost_row = served_by_label
         .iter()
         .find(|(label, _, _)| *label == "ghost")
         .expect("the ghost row is in the table");
-    assert!(
-        ghost_row.1 > ghost_row.2,
-        "the resident map holds {} member(s) for `ghost` against {} served, so \
-         `fill_absent_elements` is no longer keeping elements whose block is live but whose element \
-         is dead. That was #2017's state, re-reached because the fix tests the ADDRESS and one \
-         index entry a block keeps a block alive through the removal of one of its elements. If this \
-         has been fixed at the ELEMENT, turn the assertion over and name the mechanism",
+    assert_eq!(
+        ghost_row.1, ghost_row.2,
+        "the resident map holds {} member(s) for `ghost` against {} served: the merge put back a \
+         member whose block was removed, which is #2017's over-complete state",
         ghost_row.1,
         ghost_row.2
     );
-    assert_eq!(
-        ghost.removed.len(),
-        ghost_row.1 - ghost_row.2,
-        "the ghost key over-reports by {} member(s), not the {} the fixture removed -- the merge is \
-         keeping or dropping elements this fixture did not ask it to",
-        ghost_row.1 - ghost_row.2,
-        ghost.removed.len()
-    );
+    let ghost_map = &rows
+        .iter()
+        .find(|(label, _)| *label == "ghost")
+        .expect("the ghost row is in the table")
+        .1;
+    for member in &ghost.removed {
+        assert!(
+            !ghost_map.contains(member),
+            "the resident map holds a `ghost` member that was removed: the stale snapshot put it back"
+        );
+    }
     // AND THE READER THAT WALKS THE MAP IS BOUNDED BY THE MAP, which is what makes the
     // over-reporting a membership error and not a relocation one. Reader 4 already asserted that
     // every address the maps name is live; this says reader 2 emits no more than the map holds.
@@ -1034,9 +1037,8 @@ fn the_resident_map_readers_asked_in_the_over_complete_state() {
         ghost_row.1
     );
     println!(
-        "  => the merge resurrects {} ghost member(s): the map over-reports and the store does \
-         not, because the listing is not served from the map",
-        ghost_row.1 - ghost_row.2
+        "  => the merge refuses the {} removed ghost member(s): the map and the listing agree",
+        ghost.removed.len()
     );
 }
 
@@ -1425,6 +1427,10 @@ fn a_bucket_holding_a_container_block_is_never_released() {
 /// control's divergence is asserted as a divergence, rather than an equality being re-goldened into
 /// one that cannot hold.
 ///
+/// TURNED OVER: a removed member's block is no longer live, so the address-liveness test now
+/// refuses the stale snapshot's removed members and the control arm agrees at map 1, served 1. The
+/// divergence described above is gone; the control now guards that a live member is never refused.
+///
 /// rust-internal: calls the engine's own reconcile directly, then the command surface
 #[test]
 fn the_merge_runs_even_when_no_set_block_survived() {
@@ -1509,21 +1515,35 @@ fn the_merge_runs_even_when_no_set_block_survived() {
         );
 
         if keep_one_member {
-            // THE CONTROL ARM. One set block survives, so this is the branch that always merged --
-            // and it is the branch where the address-liveness test now keeps the removed elements.
+            // THE CONTROL ARM, TURNED OVER. One set block survives, so this is the branch that always
+            // merged. The merge refuses a persisted element whose block is not live, and the two
+            // removed members' blocks are not, so it restores exactly the one live member: the map
+            // and the listing agree at 1 instead of the stale snapshot's 3.
             assert_eq!(
-                3, in_map,
-                "{label}: the resident map holds {in_map} member(s), not the 3 the stale snapshot \
-                 put back. `fill_absent_elements` keeps a persisted element whose ADDRESS still \
-                 names a live block, and one entry a block means a block outlives the removal of one \
-                 of its elements -- so the merge restores all three. If this reads 1 the merge has \
-                 been taught to ask about the ELEMENT and the finding below should be turned over"
+                1, in_map,
+                "{label}: the resident map holds {in_map} member(s), not the 1 left live. More means \
+                 the stale snapshot put a removed member back; 0 means the live one was refused"
             );
+            assert_eq!(
+                in_map, served,
+                "{label}: the resident map holds {in_map} against a served {served}"
+            );
+            // THE GUARD ON THE NEW PREMISE: a member that IS live is never refused. The refusal is
+            // by block liveness, so it must keep the one member whose block survived, in the map
+            // AND on the listing.
+            let live_member = &members[removed_count];
+            let restored = engine.shards.with_state(1, |state| {
+                state
+                    .expect("shard 1 is loaded")
+                    .bucket_index
+                    .sets
+                    .get("s")
+                    .is_some_and(|row| row.iter().any(|(member, _)| member == live_member))
+            });
+            assert!(restored, "{label}: the merge refused the member that is still live");
             assert!(
-                in_map > served,
-                "{label}: the resident map holds {in_map} against a served {served}, so the \
-                 divergence #2017 measured is gone and the refusal to serve listings from \
-                 `shard.bucket_index.sets` needs re-deriving rather than re-asserting"
+                served_members(&engine, "s").contains(live_member),
+                "{label}: the member that is still live is not served"
             );
         } else {
             // THE SUBJECT ARM. No set block survives -- the branch that used to skip the merge, and
