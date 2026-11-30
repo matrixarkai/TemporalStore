@@ -34,12 +34,80 @@ impl ActiveLeaseIndex {
     }
 }
 
+/// Derived membership only, like [`ActiveLeaseIndex`]: the slabs each shard owns, keyed by the
+/// owning shard. It is the per-shard view of one store-wide catalog. A shard creates, rolls and
+/// destroys only slabs it owns, so "the slabs of shard X" is a question about X alone and is
+/// answered from X's entry instead of a filter over every slab the store holds.
+///
+/// Nothing assigns an owner through it. A record is indexed when it is installed, unindexed when
+/// it is retired, and re-indexed whenever a descriptor write guard that changed its owner drops
+/// -- so every site that writes `owner_shard_id` (rolls, recovery, manifest rebuild) is followed
+/// without being edited, and a write that bypasses the index cannot exist.
+///
+/// Lock order: a descriptor guard may be held while taking this lock, never the reverse.
+#[derive(Debug, Default)]
+struct OwnerIndex {
+    shards: Mutex<BTreeMap<u64, BTreeSet<u64>>>,
+    #[cfg(test)]
+    visits: AtomicUsize,
+}
+
+impl OwnerIndex {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, BTreeSet<u64>>> {
+        self.shards.lock().expect("slab owner index poisoned")
+    }
+
+    fn unlink(shards: &mut BTreeMap<u64, BTreeSet<u64>>, owner: u64, id: u64) {
+        if let Some(owned) = shards.get_mut(&owner) {
+            owned.remove(&id);
+            if owned.is_empty() {
+                shards.remove(&owner);
+            }
+        }
+    }
+}
+
+/// A descriptor write guard that keeps the owner index in step with the record when it drops.
+pub(super) struct DescriptorWrite<'a> {
+    guard: RwLockWriteGuard<'a, BlockStoreSlabDescriptor>,
+    record: &'a SlabRecord,
+}
+
+impl std::fmt::Debug for DescriptorWrite<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.guard.fmt(formatter)
+    }
+}
+
+impl std::ops::Deref for DescriptorWrite<'_> {
+    type Target = BlockStoreSlabDescriptor;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for DescriptorWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for DescriptorWrite<'_> {
+    fn drop(&mut self) {
+        // Still holding the descriptor guard, so no later writer can index an older owner.
+        self.record.index_owner(self.guard.owner_shard_id);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct SlabRecord {
     descriptor: RwLock<BlockStoreSlabDescriptor>,
     writers: AtomicUsize,
     index_id: u64,
     index: Weak<ActiveLeaseIndex>,
+    owners: Weak<OwnerIndex>,
+    // The owner this record is filed under in `owners`; read and written only under that lock.
+    indexed_owner: Mutex<Option<u64>>,
     // One-way namespace-incarnation fence, not a second active-state authority.
     retired: AtomicBool,
     #[cfg(test)]
@@ -70,12 +138,15 @@ impl SlabRecord {
         id: u64,
         descriptor: BlockStoreSlabDescriptor,
         index: &Arc<ActiveLeaseIndex>,
+        owners: &Arc<OwnerIndex>,
     ) -> Arc<Self> {
         Arc::new(Self {
             descriptor: RwLock::new(descriptor),
             writers: AtomicUsize::new(0),
             index_id: id,
             index: Arc::downgrade(index),
+            owners: Arc::downgrade(owners),
+            indexed_owner: Mutex::new(None),
             retired: AtomicBool::new(false),
             #[cfg(test)]
             drop_probe: Mutex::new(None),
@@ -86,8 +157,43 @@ impl SlabRecord {
         self.descriptor.read().expect("slab record poisoned")
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, BlockStoreSlabDescriptor> {
-        self.descriptor.write().expect("slab record poisoned")
+    fn write(&self) -> DescriptorWrite<'_> {
+        DescriptorWrite {
+            guard: self.descriptor.write().expect("slab record poisoned"),
+            record: self,
+        }
+    }
+
+    /// File this record under `owner` in the owner index, moving it from any owner it was filed
+    /// under before. A retired record is never filed: its replacement, if any, files itself.
+    fn index_owner(&self, owner: Option<u64>) {
+        let Some(owners) = self.owners.upgrade() else {
+            return;
+        };
+        let mut shards = owners.lock();
+        let mut indexed = self.indexed_owner.lock().expect("slab owner slot poisoned");
+        let owner = if self.retired.load(Ordering::Acquire) { None } else { owner };
+        if *indexed == owner {
+            return;
+        }
+        if let Some(old) = indexed.take() {
+            OwnerIndex::unlink(&mut shards, old, self.index_id);
+        }
+        if let Some(new) = owner {
+            shards.entry(new).or_default().insert(self.index_id);
+        }
+        *indexed = owner;
+    }
+
+    /// Take a retired record out of the owner index. Called after `retired` is set.
+    fn unindex_owner(&self) {
+        self.index_owner(None);
+    }
+
+    /// File a newly installed record under the owner its descriptor names.
+    fn index_installed(&self) {
+        let descriptor = self.read();
+        self.index_owner(descriptor.owner_shard_id);
     }
 
     fn protected(&self) -> bool {
@@ -170,7 +276,8 @@ impl SlabWriterLease {
     #[cfg(test)]
     pub(super) fn standalone(descriptor: BlockStoreSlabDescriptor) -> Self {
         let index = Arc::new(ActiveLeaseIndex::default());
-        SlabRecord::lease(&SlabRecord::new(0, descriptor, &index)).unwrap()
+        let owners = Arc::new(OwnerIndex::default());
+        SlabRecord::lease(&SlabRecord::new(0, descriptor, &index, &owners)).unwrap()
     }
 }
 
@@ -190,6 +297,7 @@ impl Drop for SlabWriterLease {
 pub(super) struct SlabCatalog {
     records: BTreeMap<u64, Arc<SlabRecord>>,
     active: Arc<ActiveLeaseIndex>,
+    owners: Arc<OwnerIndex>,
     #[cfg(test)]
     topology_visits: AtomicUsize,
 }
@@ -210,10 +318,7 @@ impl SlabCatalog {
     pub(super) fn get(&self, id: &u64) -> Option<RwLockReadGuard<'_, BlockStoreSlabDescriptor>> {
         self.records.get(id).map(|record| record.read())
     }
-    pub(super) fn get_mut(
-        &mut self,
-        id: &u64,
-    ) -> Option<RwLockWriteGuard<'_, BlockStoreSlabDescriptor>> {
+    pub(super) fn get_mut(&mut self, id: &u64) -> Option<DescriptorWrite<'_>> {
         self.records.get(id).map(|record| record.write())
     }
     pub(super) fn values(
@@ -224,9 +329,7 @@ impl SlabCatalog {
             record.read()
         })
     }
-    pub(super) fn values_mut(
-        &mut self,
-    ) -> impl DoubleEndedIterator<Item = RwLockWriteGuard<'_, BlockStoreSlabDescriptor>> {
+    pub(super) fn values_mut(&mut self) -> impl DoubleEndedIterator<Item = DescriptorWrite<'_>> {
         self.records.values().map(|record| {
             self.note_topology_visit();
             record.write()
@@ -241,9 +344,7 @@ impl SlabCatalog {
             (id, record.read())
         })
     }
-    pub(super) fn iter_mut(
-        &mut self,
-    ) -> impl Iterator<Item = (&u64, RwLockWriteGuard<'_, BlockStoreSlabDescriptor>)> {
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&u64, DescriptorWrite<'_>)> {
         self.records.iter().map(|(id, record)| {
             self.note_topology_visit();
             (id, record.write())
@@ -252,7 +353,7 @@ impl SlabCatalog {
     pub(super) fn range_mut(
         &mut self,
         range: impl RangeBounds<u64>,
-    ) -> impl Iterator<Item = (&u64, RwLockWriteGuard<'_, BlockStoreSlabDescriptor>)> {
+    ) -> impl Iterator<Item = (&u64, DescriptorWrite<'_>)> {
         self.records.range(range).map(|(id, record)| {
             self.note_topology_visit();
             (id, record.write())
@@ -269,15 +370,21 @@ impl SlabCatalog {
         descriptor: BlockStoreSlabDescriptor,
         retired: &mut Vec<Arc<SlabRecord>>,
     ) {
-        let replacement = SlabRecord::new(id, descriptor, &self.active);
+        let replacement = SlabRecord::new(id, descriptor, &self.active, &self.owners);
         let mut entries = self.active.lock();
         if let Some(old) = self.records.get(&id) {
             assert!(!old.protected(), "cannot replace a leased physical slab");
             old.retired.store(true, Ordering::Release);
             ActiveLeaseIndex::remove_if_current(&mut entries, old);
         }
-        let detached = self.records.insert(id, replacement);
+        let detached = self.records.insert(id, replacement.clone());
         drop(entries);
+        // Unfile the old incarnation before filing the new one: both carry the same id, and the
+        // reverse order would let the old record's removal take the new record's entry with it.
+        if let Some(old) = &detached {
+            old.unindex_owner();
+        }
+        replacement.index_installed();
         retired.extend(detached);
     }
     pub(super) fn remove_descriptor(&mut self, id: u64, retired: &mut Vec<Arc<SlabRecord>>) {
@@ -289,6 +396,9 @@ impl SlabCatalog {
         }
         let detached = self.records.remove(&id);
         drop(entries);
+        if let Some(record) = &detached {
+            record.unindex_owner();
+        }
         retired.extend(detached);
     }
 
@@ -313,12 +423,36 @@ impl SlabCatalog {
         &mut self,
         id: u64,
         create: impl FnOnce() -> BlockStoreSlabDescriptor,
-    ) -> RwLockWriteGuard<'_, BlockStoreSlabDescriptor> {
+    ) -> DescriptorWrite<'_> {
         let active = &self.active;
+        let owners = &self.owners;
+        // A record created here is filed when the returned guard drops.
         self.records
             .entry(id)
-            .or_insert_with(|| SlabRecord::new(id, create(), active))
+            .or_insert_with(|| SlabRecord::new(id, create(), active, owners))
             .write()
+    }
+
+    /// The slabs `shard` owns, in id order, read from the shard's own entry: the cost is that
+    /// shard's slab count, not the store's.
+    pub(super) fn owned_slab_ids(&self, shard: u64) -> Vec<u64> {
+        let shards = self.owners.lock();
+        let Some(owned) = shards.get(&shard) else {
+            return Vec::new();
+        };
+        #[cfg(test)]
+        self.owners.visits.fetch_add(owned.len(), Ordering::Relaxed);
+        owned.iter().copied().collect()
+    }
+
+    /// Every shard's owned slabs. A whole-map read, for recovery checks and tests.
+    pub(super) fn owner_map(&self) -> BTreeMap<u64, BTreeSet<u64>> {
+        self.owners.lock().clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn owner_index_visits(&self) -> usize {
+        self.owners.visits.load(Ordering::Relaxed)
     }
     pub(super) fn protected(&self, id: u64) -> bool {
         self.records
@@ -510,6 +644,48 @@ impl AppendAccounting {
     }
 }
 
+/// One shard's page space: every slab the shard owns, and the ones among them it is writing.
+///
+/// Live bytes are not here. They are kept per slab, store-wide; a shard's share is its `slabs`
+/// joined with those per-slab counts.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ShardPageSpace {
+    pub(crate) slabs: Vec<u64>,
+    pub(crate) writing: Vec<u64>,
+}
+
+// The per-shard reads. The collector and the purge enumerate by shard through these.
+#[allow(dead_code)]
+impl BlockStore {
+    /// The slabs `shard_id` owns, in id order, costing that shard's slab count.
+    pub(crate) fn shard_slab_ids(&self, shard_id: u64) -> Vec<u64> {
+        self.catalog().slabs.owned_slab_ids(shard_id)
+    }
+
+    /// `shard_id`'s page space: its owned slabs and its writing slabs.
+    pub(crate) fn shard_page_space(&self, shard_id: u64) -> ShardPageSpace {
+        let inner = self.catalog();
+        let slabs = inner.slabs.owned_slab_ids(shard_id);
+        let writing = slabs
+            .iter()
+            .copied()
+            .filter(|id| {
+                inner
+                    .slabs
+                    .get(id)
+                    .is_some_and(|slab| slab.state == BlockStoreSlabState::Active)
+            })
+            .collect();
+        ShardPageSpace { slabs, writing }
+    }
+
+    /// Every shard's owned slabs.
+    pub(crate) fn shard_slab_owners(&self) -> BTreeMap<u64, BTreeSet<u64>> {
+        self.catalog().slabs.owner_map()
+    }
+}
+
 #[cfg(all(test, feature = "alloc-probe"))]
 impl Clone for SlabCatalog {
     // Only the heap probe deep-clones this diagnostic structure. Count the real
@@ -519,7 +695,8 @@ impl Clone for SlabCatalog {
         // not acquire a descriptor guard while holding the lifecycle index.
         let mut copy = Self::new();
         for (id, record) in &self.records {
-            let cloned = SlabRecord::new(*id, record.read().clone(), &copy.active);
+            let cloned = SlabRecord::new(*id, record.read().clone(), &copy.active, &copy.owners);
+            cloned.index_installed();
             copy.records.insert(*id, cloned);
         }
         let _held = self.active.lock();
@@ -932,5 +1109,170 @@ mod tests {
             result
         });
         completed.expect("record guards finish before explicit owner-mutex release");
+    }
+}
+
+#[cfg(test)]
+mod shard_page_space_tests {
+    use super::*;
+
+    /// Every slab each shard wrote into, read from the addresses it was handed back.
+    fn written_by(entries: &BTreeMap<u64, Vec<ElementEntry>>) -> BTreeMap<u64, BTreeSet<u64>> {
+        entries
+            .iter()
+            .map(|(shard, written)| (*shard, written.iter().map(ElementEntry::block_slab_id).collect()))
+            .collect()
+    }
+
+    /// The owner map as a filter over the whole catalog: the answer the index must equal.
+    fn owners_by_filter(store: &BlockStore) -> BTreeMap<u64, BTreeSet<u64>> {
+        let inner = store.catalog();
+        let mut owners: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        for (id, slab) in inner.slabs.iter() {
+            if let Some(owner) = slab.owner_shard_id {
+                owners.entry(owner).or_default().insert(*id);
+            }
+        }
+        owners
+    }
+
+    /// Shards 1..=`shards` each write `blocks` blocks from their own thread at the same time,
+    /// rolling every `roll_every` blocks.
+    fn write_concurrently(
+        store: &BlockStore,
+        shards: u64,
+        blocks: u32,
+        roll_every: u32,
+    ) -> BTreeMap<u64, Vec<ElementEntry>> {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..=shards)
+                .map(|shard| {
+                    scope.spawn(move || {
+                        let mut written = Vec::new();
+                        for ordinal in 0..blocks {
+                            if ordinal > 0 && ordinal % roll_every == 0 {
+                                store.roll_slab_for_shard(shard).unwrap();
+                            }
+                            let payload = format!("shard {shard} block {ordinal}");
+                            written.push(
+                                store
+                                    .append_block_of_object_for_shard(shard, payload.as_bytes(), None, None, ordinal)
+                                    .unwrap(),
+                            );
+                        }
+                        (shard, written)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+        })
+    }
+
+    #[test]
+    fn each_shards_slabs_and_writing_slab_stay_disjoint_under_concurrent_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let entries = write_concurrently(&store, 4, 40, 10);
+        let written = written_by(&entries);
+        let owners = store.shard_slab_owners();
+        // Each shard owns exactly the slabs it wrote into.
+        assert_eq!(owners, written, "the owner map must name exactly the slabs each shard wrote");
+        assert_eq!(owners, owners_by_filter(&store), "the index must equal the catalog filtered by owner");
+        let mut seen = BTreeSet::new();
+        for (shard, owned) in &owners {
+            assert_eq!(owned.len(), 4, "shard {shard} rolled three times, so it owns four slabs");
+            for id in owned {
+                assert!(seen.insert(*id), "slab {id} is filed under two shards");
+            }
+            let space = store.shard_page_space(*shard);
+            assert_eq!(space.slabs, owned.iter().copied().collect::<Vec<_>>());
+            assert_eq!(space.writing.len(), 1, "shard {shard} writes one slab at a time: {space:?}");
+            assert_eq!(space.writing[0], entries[shard].last().unwrap().block_slab_id());
+        }
+        for (shard, written) in &entries {
+            for (ordinal, entry) in written.iter().enumerate() {
+                let expected = format!("shard {shard} block {ordinal}");
+                assert_eq!(store.read(entry).unwrap(), expected.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn the_owner_map_rebuilds_at_open_to_the_same_map() {
+        let root = tempfile::tempdir().unwrap();
+        let before = {
+            let store = BlockStore::new(root.path());
+            let entries = write_concurrently(&store, 3, 25, 10);
+            store.sync_durable().unwrap();
+            let owners = store.shard_slab_owners();
+            assert_eq!(owners, written_by(&entries));
+            assert!(owners.values().all(|owned| owned.len() == 3), "{owners:?}");
+            owners
+        };
+        let reopened = BlockStore::new(root.path());
+        assert_eq!(reopened.shard_slab_owners(), before, "reopen must rebuild the same owner map");
+        assert_eq!(reopened.shard_slab_owners(), owners_by_filter(&reopened));
+        // It keeps following after reopen: a new roll files the new slab under its shard.
+        let rolled = reopened.roll_slab_for_shard(2).unwrap().new_block_slab_id;
+        let mut expected = before.clone();
+        expected.get_mut(&2).unwrap().insert(rolled);
+        assert_eq!(reopened.shard_slab_owners(), expected);
+    }
+
+    #[test]
+    fn a_shards_enumeration_visits_only_its_own_slabs() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let entries = write_concurrently(&store, 3, 30, 5);
+        let own: Vec<u64> = written_by(&entries)[&2].iter().copied().collect();
+        assert_eq!(own.len(), 6);
+        let before = store.catalog().slabs.owner_index_visits();
+        let (_, topology_before) = store.catalog().slabs.enumeration_counters();
+        let listed = store.shard_slab_ids(2);
+        let after = store.catalog().slabs.owner_index_visits();
+        let (_, topology_after) = store.catalog().slabs.enumeration_counters();
+        assert_eq!(listed, own, "shard 2 lists exactly its own slabs");
+        assert_eq!(after - before, own.len(), "the enumeration visits shard 2's entries only");
+        assert_eq!(topology_after, topology_before, "and walks no slab of the whole catalog");
+        assert!(store.shard_slab_ids(99).is_empty());
+    }
+
+    #[test]
+    fn replacing_retiring_and_reassigning_a_record_keeps_the_owner_map_exact() {
+        let mut catalog = SlabCatalog::new();
+        let mut retired = Vec::new();
+        set_slab_state(&mut catalog, 3, BlockStoreSlabState::Sealed);
+        set_slab_state(&mut catalog, 4, BlockStoreSlabState::Sealed);
+        let owned = |catalog: &SlabCatalog, owner: Option<u64>| {
+            let mut descriptor = catalog.get(&3).unwrap().clone();
+            descriptor.owner_shard_id = owner;
+            descriptor
+        };
+        assert!(catalog.owner_map().is_empty());
+        catalog.get_mut(&3).unwrap().owner_shard_id = Some(7);
+        assert_eq!(catalog.owner_map(), BTreeMap::from([(7, BTreeSet::from([3]))]));
+        // A replacement under the same id and owner leaves exactly one entry, not zero.
+        let same = owned(&catalog, Some(7));
+        catalog.insert(3, same, &mut retired);
+        assert_eq!(catalog.owner_map(), BTreeMap::from([(7, BTreeSet::from([3]))]));
+        // A replacement under another owner moves it.
+        let moved = owned(&catalog, Some(8));
+        catalog.insert(3, moved, &mut retired);
+        assert_eq!(catalog.owner_map(), BTreeMap::from([(8, BTreeSet::from([3]))]));
+        // An owner written through any guard is followed when the guard drops.
+        for (id, mut slab) in catalog.iter_mut() {
+            if *id == 4 {
+                slab.owner_shard_id = Some(8);
+            }
+        }
+        assert_eq!(catalog.owner_map(), BTreeMap::from([(8, BTreeSet::from([3, 4]))]));
+        // A retired incarnation written to afterwards does not file itself again.
+        let old = catalog.records[&4].clone();
+        catalog.remove_descriptor(4, &mut retired);
+        old.write().owner_shard_id = Some(9);
+        assert_eq!(catalog.owner_map(), BTreeMap::from([(8, BTreeSet::from([3]))]));
+        catalog.remove_descriptor(3, &mut retired);
+        assert!(catalog.owner_map().is_empty());
+        retired.clear();
     }
 }
