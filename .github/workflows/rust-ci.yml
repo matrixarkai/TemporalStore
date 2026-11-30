@@ -3301,6 +3301,23 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-roll.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (sliced compaction groups, hard gate)
+        timeout-minutes: 40
+        run: |
+          set -o pipefail
+          # The sliced compaction rounds: their size, the copy with the shard guard released, the
+          # per-object install and the record-only finish. These groups ran only in the advisory
+          # suite, so a change to the round shape turned seven of them red with every required
+          # check green. Each group must report at least the count below and no failure.
+          for spec in "compaction_slice_tests 20" "compaction_slice_copy_tests 8" "compaction_slices 7"; do
+            set -- $spec
+            cargo test --release -p temporalstore-rust --lib "engine::recovery_sweep_compact::$1::" -- --test-threads=1 2>&1 | tee /tmp/pin-slices.log
+            passed=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' /tmp/pin-slices.log | head -1)
+            if [ -z "$passed" ] || [ "$passed" -lt "$2" ]; then
+              echo "::error::$1: expected at least $2 passing tests and no failure, the run reported '${passed:-a failure}'"
+              exit 1
+            fi
+          done
       - name: cargo test (compaction hold and drain guards, hard gate)
         timeout-minutes: 20
         run: |
