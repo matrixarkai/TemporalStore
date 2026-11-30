@@ -66,6 +66,65 @@ fn the_sealed_pieces_tile_the_sealed_records_and_their_sizes_sum_to_the_log() {
         "the sealed sizes plus the active piece are not the whole log");
 }
 
+/// A SEALED PIECE WITH NO LIVE VALUE GOES WHOLE, FROM THE FRONT, AND THE WALK STOPS AT THE FIRST
+/// PIECE STILL IN USE.
+///
+/// The oldest piece holds no live value and the second holds one. Below a frontier past both, the
+/// oldest goes and the second and everything after it stay; a frontier inside the oldest piece
+/// takes nothing. The records left replay in order. The planted switch
+/// `TS_PLANT_DEAD_PIECE_DROP_IGNORES_LIVE` drops the second piece too and must turn this red.
+#[test]
+fn a_sealed_piece_with_no_live_value_goes_and_the_first_piece_in_use_stops_the_walk() {
+    const OWNER: usize = 1;
+    let root = tempfile::tempdir().unwrap();
+    let _size = PieceSize;
+    set_wal_segment_bytes_for_test(Some(4 * 1024));
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let mut last = 0;
+    for index in 0..600u64 {
+        last = store
+            .append_with_sync(
+                SHARD,
+                Command::StringSet { key: format!("d-{index:05}"), value: vec![b'v'; 200] },
+                false,
+            )
+            .unwrap()
+            .sequence;
+    }
+    store.flush(SHARD).unwrap();
+    let pieces = store.sealed_wal_pieces(SHARD);
+    assert!(pieces.len() >= 4, "only {} sealed pieces", pieces.len());
+    let (oldest, second) = (pieces[0], pieces[1]);
+    store.replace_block_location(OWNER, SHARD, second.first_sequence, 1, None);
+
+    // A frontier inside the oldest piece takes nothing.
+    let (none, _) = store.drop_sealed_pieces_with_no_live_value(SHARD, oldest.last_sequence).unwrap();
+    assert_eq!(none, 0, "a piece reaching the frontier was dropped");
+
+    let (dropped, freed) = store.drop_sealed_pieces_with_no_live_value(SHARD, last + 1).unwrap();
+    let after = store.sealed_wal_pieces(SHARD);
+    println!("dropped {dropped} piece(s), {freed} bytes; {} sealed pieces left", after.len());
+    assert_eq!(dropped, 1, "expected only the oldest piece to go");
+    assert_eq!(freed, oldest.bytes);
+    assert_eq!(after.first().copied(), Some(second), "the piece in use did not stop the walk");
+    assert_eq!(after.len(), pieces.len() - 1);
+
+    // What is left still replays, from the second piece's first record to the last.
+    let mut replayed = Vec::new();
+    let mut from = store.replay_start_after_sequence(SHARD, 0).unwrap();
+    let mut verify_tail = true;
+    loop {
+        let (window, more, next) = store.scan_decoded_window(SHARD, from, 1 << 20, verify_tail).unwrap();
+        verify_tail = false;
+        replayed.extend(window.into_iter().map(|(_, record)| record.sequence));
+        if !more {
+            break;
+        }
+        from = next;
+    }
+    assert_eq!(replayed, (second.first_sequence..=last).collect::<Vec<_>>());
+}
+
 /// EACH SEALED PIECE COUNTS THE LIVE VALUES REGISTERED AGAINST ITS RECORDS, and nothing else.
 ///
 /// Values are registered on every record of the first half of the log, as a value that lives only

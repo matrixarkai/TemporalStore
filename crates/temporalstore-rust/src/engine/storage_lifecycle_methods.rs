@@ -2857,6 +2857,23 @@ impl TemporalEngine {
             store.gc_before_sequence(plan.shard_id, plan.retain_from_wal_sequence, &durable_index)
         }
         .ok();
+        // Whole sealed pieces with no live value, below the floor taken WITHOUT the registered-value
+        // term: the dump frontier, the durable index and the retained manifests still bound it,
+        // and a piece that a value is registered against stops the walk.
+        if wal_gc.is_some() {
+            let durable_ceiling = if durable_index.shard_id() == plan.shard_id {
+                durable_index.through_sequence().saturating_add(1)
+            } else {
+                0
+            };
+            let piece_frontier = plan
+                .retain_from_wal_sequence
+                .min(durable_ceiling)
+                .min(manifest_floor.unwrap_or(u64::MAX));
+            if let Err(error) = store.drop_sealed_pieces_with_no_live_value(plan.shard_id, piece_frontier) {
+                tracing::warn!(shard_id = plan.shard_id, error = %error, "dropping sealed log pieces with no live value failed");
+            }
+        }
         StorageWalReclaimReport {
             applied: wal_gc.is_some(),
             wal_records_removed: wal_gc
