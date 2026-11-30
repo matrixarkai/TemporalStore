@@ -1840,55 +1840,28 @@ fn record_pressure_phases(
                 .storage_manager_index_gc_runs += 1;
             executed_stages.push("reclaim_index".to_string());
         } else if options.enable_index_gc {
-            // THE DUMP IS FORCED ONLY BY THIS STAGE'S OWN LOG.
+            // THIS STAGE NEVER DUMPS.
             //
-            // A manifest embeds the whole shard index, so every dump this stage wrote cost
-            // O(shard) bytes however few buckets were dirty. A dump is therefore taken here only
-            // when the index log itself has outgrown the floor the collector declines below,
-            // which is the one case where waiting would let that log grow without bound (its
-            // truncation rides on the dump frontier). Replay bound: the index log can reach
-            // max(1 MiB, last image) before a forced dump. Dumps driven by the write-ahead log's
-            // byte gate are the reclaim_wal stage's (capped per round), not this stage's.
+            // Every dump goes through the reclaim_wal stage, which caps it per round: the WAL's
+            // byte gate, a dirty bucket with no log claim, and the index log over
+            // max(1 MiB, last image) all open that stage's dump. This stage collects the index
+            // log, prunes manifests and rolls installs forward. It used to force an uncapped dump
+            // of the whole dirty set when its own log outgrew that floor, and before that it also
+            // dumped on the WAL's gate, which in a long run (e18a) made it win every round:
+            // reclaim_wal ran 0 rounds while this one ran 79, some for minutes.
             //
-            // The floor scales with the last image. A dump costs about one image of bytes, so
-            // forcing one per fixed 1 MiB of index log made bytes written per SET grow with the
-            // key count again. Waiting until the log is as long as the image keeps the dump to
-            // at most one byte written per index-log byte, which is flat per operation.
-            let last_image_bytes = self
-                .inner
-                .engine
-                .latest_bucket_dump_image_bytes(shard_id);
-            let index_log_over_floor = index_log_forces_dump(
-                self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id),
-                index_log_floor,
-                last_image_bytes,
-            );
-            // THIS STAGE DUMPS ONLY FOR ITS OWN LOG. It used to dump on the write-ahead log's
-            // gate as well, uncapped, which made it a second, unbounded owner of WAL-driven dumps:
-            // whichever of it and the reclaim_wal stage saw the shared gate open first dumped the
-            // whole dirty set, and in a long run (e18a) this stage won every time -- reclaim_wal
-            // ran 0 rounds while this one ran 79, some for minutes. WAL-driven dumps belong to the
-            // reclaim_wal stage, which caps them per round. Here a dump is taken only when the
-            // index log is over its floor (records at 0 and bytes at 0 force it; see
-            // `dump_gate_delays`); otherwise the record arm at `u64::MAX` and the byte arm at 0
-            // both say wait, so the plan selects no bucket and no dump is written.
-            let (dump_min_records, dump_min_bytes) = if index_log_over_floor {
-                (0, 0)
-            } else {
-                (u64::MAX, 0)
-            };
+            // The record arm at `u64::MAX` and the byte arm at 0 both say wait (see
+            // `dump_gate_delays`), so the plan selects no bucket and no dump is written. The
+            // commit-before-truncate check then reads an empty selection and the collector's
+            // safety rests on the durable frontier (`wal_plan`), as it does on every round that
+            // the reclaim_wal stage has already dumped.
             let index_gc_request = StorageLifecycleRequest {
                 item_amplification_full_dump_ppm: 0,
                 shard_id,
                 selected_dump_buckets: Vec::new(),
-                // Applies to the FORCED dump only (the only dump this stage still takes), which is
-                // uncapped by default (0): it is the backstop that keeps the index log bounded.
-                // Coverage for `wal_plan.safe_to_reclaim` (#1439) otherwise comes from the
-                // reclaim_wal stage's capped dumps plus manifest pruning; #1516 fixed the frozen
-                // frontier that once made a capped dump fail to advance the floor.
-                max_dump_buckets_per_round: options.index_gc_max_dump_buckets_per_round,
-                min_undumped_wal_records: dump_min_records,
-                min_undumped_wal_bytes: dump_min_bytes,
+                max_dump_buckets_per_round: 0,
+                min_undumped_wal_records: u64::MAX,
+                min_undumped_wal_bytes: 0,
                 purge_delayed_destroy: false,
                 purge_delayed_destroy_slab_ids: None,
                 prune_bucket_dump_manifests: true,
@@ -1921,18 +1894,10 @@ fn record_pressure_phases(
                 index_gc_request.clone(), detailed_report,
             );
             record_index_stage_phase(&self.inner, "lifecycle_apply", lifecycle_started.elapsed());
-            // WHY THIS STAGE DUMPED, counted only when it wrote a manifest. Two paths reach the
-            // dump above: the index log over max(1 MiB, last image) forces it, or the WAL gate
-            // passes and this stage's uncapped dump takes the dirty buckets the reclaim_wal
-            // stage's per-round cap left. A long run cannot otherwise tell them apart.
-            if response.report.dump_manifest.is_some() {
-                let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
-                if index_log_over_floor {
-                    stats.storage_manager_index_dumps_forced_by_index_log += 1;
-                } else {
-                    stats.storage_manager_index_dumps_by_wal_gate += 1;
-                }
-            }
+            debug_assert!(
+                response.report.dump_manifest.is_none(),
+                "the reclaim_index stage asked for no dump and wrote one"
+            );
             // Pruning manifests and rolling forward installs make the index log RECLAIMABLE.
             // Neither frees a byte of it: `storage_index_gc_report` is what truncates, and until
             // now nothing on this loop reached it -- so a server started as shipped grew its index
