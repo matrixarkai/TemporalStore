@@ -1771,6 +1771,13 @@ fn record_pressure_phases(
         // own log (see the dump request below), so a dirty shard or an open write-ahead-log gate is
         // the reclaim_wal stage's work, not this one's. A log below the floor rules out the forced
         // dump, which needs at least the floor.
+        //
+        // Both floor reads below take the WRITTEN length and leave the writers' queue alone. A
+        // flushed read would encode and write every queued record under the stream lock just to
+        // decide whether this stage has work, so an idle round did the writers' batch I/O. Queued
+        // records are bounded by the queue's capacity and counted once the queue is written (when it
+        // fills, at the next durable append, or when the collector or a dump reads the log), so the
+        // forced dump is late by at most one queue. The collector and the dump keep the flushed read.
         let index_gc_idle_apart_from_quarantine = !resumed_index_prefix && options.enable_index_gc
             && index_log_floor != 0
             && !index_gc_pressure
@@ -1778,7 +1785,7 @@ fn record_pressure_phases(
                 .inner
                 .engine
                 .index_log_store()
-                .log_len_bytes(shard_id)
+                .log_len_bytes_unflushed(shard_id)
                 < index_log_floor;
         // The quarantine is the block stage's: this stage no longer purges, so a waiting slab is not its work.
         let index_gc_has_no_work = index_gc_idle_apart_from_quarantine;
@@ -1809,7 +1816,7 @@ fn record_pressure_phases(
                 .engine
                 .latest_bucket_dump_image_bytes(shard_id);
             let index_log_over_floor = index_log_forces_dump(
-                self.inner.engine.index_log_store().log_len_bytes(shard_id),
+                self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id),
                 index_log_floor,
                 last_image_bytes,
             );

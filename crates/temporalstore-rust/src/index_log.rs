@@ -3220,6 +3220,7 @@ impl LocalIndexLogStore {
     /// counting records still queued. For pressure gauges and metrics, which only need to know how
     /// long the log is roughly, and which must not do the writers' batch I/O under the stream lock
     /// to find out (`log_len_bytes` encodes and writes every queued record before it answers).
+    /// The index stage's floor checks use it too: they only decide whether the stage has work.
     /// Callers that act on the log -- a dump, a collection, a truncation -- keep the flushed read.
     ///
     /// THE BYTES EXCLUDE THE QUEUE, while [`Self::last_sequence_unflushed`] INCLUDES it (a queued

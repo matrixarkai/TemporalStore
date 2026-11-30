@@ -2183,3 +2183,63 @@ fn how_long_each_call_site_holds_the_shard_lock_during_a_round() {
         }
     }
 }
+
+/// AN IDLE INDEX ROUND LEAVES THE WRITERS' QUEUE ALONE.
+///
+/// Index-log records nothing waits on are queued and written as a batch. The index stage decides
+/// whether it has work by comparing the log's length to its floor, and that read used to write the
+/// queue first, so a round with nothing to do still did the writers' batch I/O under the stream lock.
+/// The round here runs only the index slot over a log below its floor, with records queued: the
+/// stage must run (and find nothing to do) and the queue must still hold every record.
+///
+/// Controls: the fixture queues records (or nothing is tested), the log is below the floor (or the
+/// forced dump legitimately writes the queue), and a flushed read empties the queue (so the count
+/// can see a write). Planted fault: putting `log_len_bytes` back in the idle check fails the queue
+/// assertion.
+#[test]
+fn an_idle_index_round_does_not_write_the_index_logs_queue() {
+    use crate::data_node::round_budget::{options_for_slot, HeavySlot};
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 200);
+    let options = options_for_slot(&StorageManagerOptions::default(), HeavySlot::IndexGc);
+    for _ in 0..4 {
+        runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    }
+    let _batched = crate::index_log::group_write_in_test(true);
+    let engine = runtime.engine();
+    for index in 0..20 {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: format!("loop-{index:06}"),
+                value: vec![b'q'; 96],
+            },
+        });
+        assert!(response.status.ok, "write {index}: {:?}", response.status);
+    }
+    let store = engine.index_log_store();
+    let queued = store.queued_records_for_test(1);
+    assert!(queued > 0, "CONTROL: the fixture queued no index-log record, so nothing is tested");
+    let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+    assert!(
+        floor != 0 && store.log_len_bytes_unflushed(1) < floor,
+        "CONTROL: the log must be below the floor, where the stage has nothing to do"
+    );
+
+    let report = runtime.run_storage_manager_once(1, options);
+    assert!(
+        report.executed_stages.iter().any(|stage| stage == "reclaim_index"),
+        "the index stage did not run: {:?} / {:?}",
+        report.executed_stages,
+        report.skipped_stages
+    );
+    assert_eq!(
+        store.queued_records_for_test(1),
+        queued,
+        "an idle index round wrote the index log's queue"
+    );
+
+    // CONTROL: a flushed read writes the queue, so the count above can see a write.
+    let _ = store.log_len_bytes(1);
+    assert_eq!(store.queued_records_for_test(1), 0, "a flushed read left the queue");
+}
