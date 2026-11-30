@@ -710,3 +710,5 @@ mod the_maintenance_mirror_is_read_without_a_lock;
 mod a_dump_chain_resolves_exactly_its_links;
 #[path = "tests/a_shard_whose_dumps_cannot_be_listed_does_not_open.rs"]
 mod a_shard_whose_dumps_cannot_be_listed_does_not_open;
+#[path = "tests/a_command_on_an_unlimited_engine_takes_no_quota_lock.rs"]
+mod a_command_on_an_unlimited_engine_takes_no_quota_lock;
