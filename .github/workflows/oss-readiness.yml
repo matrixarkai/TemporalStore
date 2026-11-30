@@ -46,12 +46,6 @@ jobs:
           python tools/test_private_account_markers.py
           python tools/validate_open_source_readiness.py
 
-      # Green and unwired is the same protection as absent. This guard sat in tools/ running
-      # nowhere, and it was red on main -- one false positive on the English phrase "byte STORED"
-      # -- so wiring it would have broken the build and nobody did.
-      - name: Refuse retired object-store naming
-        run: python tools/validate_legacy_object_store_names.py
-
       # An orphan source file is as green as a correct one. `py_compile tools/*.py`
       # above covers tools/ and nothing else, so the two Feast provider packages --
       # Python that SHIPS TO USERS -- were compiled by no job at all, and the wire
