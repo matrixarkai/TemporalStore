@@ -1206,18 +1206,9 @@ impl TemporalEngine {
                 Err(status) => return LoadShardResponse { status },
             }
         } else {
-            // If the latest durable dump manifest is newer than the served index, install
-            // it as the load base first (recovers data already dumped into a manifest and
-            // then WAL-GC'd): the dumped index is restored first, then
-            // startup load replays the WAL on top.
-            let installed_manifest_watermark =
-                match self.install_latest_manifest_if_newer_on_load(request.shard_id) {
-                    Ok(watermark) => watermark,
-                    // An index-load failure is fatal. A newer durable manifest
-                    // that will not install means the served snapshot + (possibly reclaimed)
-                    // WAL cannot be trusted to hold the records it covers -- refuse the load.
-                    Err(status) => return LoadShardResponse { status },
-                };
+            // No dump manifest is installed: the base image a dump made durable is the load base,
+            // and the log is never truncated past the frontier that dump recorded.
+            let installed_manifest_watermark: Option<u64> = None;
             // Fold-aware load: a corrupt served-index delta log is fatal here. Silently
             // folding a holed delta prefix would advance the anchor past a removal/eviction
             // recorded only in the delta -> silent loss. Refuse the load instead.
@@ -1372,67 +1363,6 @@ impl TemporalEngine {
         restore_phase_probe::mark("open_for_serving");
         LoadShardResponse {
             status: Status::ok(),
-        }
-    }
-
-    /// If the latest durable bucket-dump manifest is newer than the served index,
-    /// install it (validate + preflight + restore embedded index) and return its
-    /// wal_sequence as the WAL replay watermark. `Ok(None)` when nothing newer exists.
-    /// `Err` when a newer manifest IS present but will not install: treats
-    /// an index-load failure as fatal, because once the served snapshot
-    /// lags the manifest the intervening WAL records may already be reclaimed, so a
-    /// silent fall-back to the stale snapshot would drop them. The caller refuses the
-    /// load instead.
-    ///
-    /// DELIBERATELY STILL `latest_bucket_dump_manifest_at`, unlike the single-barrier arm above.
-    /// This is the `TS_WAL_LEGACY_RECOVERY` path, and it FOLDS the index-log deltas, so
-    /// `served_anchor` below is the delta-advanced anchor -- at or above every manifest's
-    /// `wal_sequence`, because a manifest's anchor is read out of an index export and the served
-    /// index is what those exports are taken from. A manifest carrying a LOW anchor therefore
-    /// loses the `<= served_anchor` test and is skipped, and the replay point falls back to the
-    /// served anchor, which is the highest number available. The divergence that breaks the
-    /// base-only arm cannot lower this one.
-    pub(super) fn install_latest_manifest_if_newer_on_load(
-        &self,
-        shard_id: ShardId,
-    ) -> Result<Option<u64>, Status> {
-        // FAIL CLOSED: a listing that cannot be read refuses the load rather than reading as "no dump".
-        let Some(manifest) = super::bucket_dump_io::latest_bucket_dump_manifest_for_load_at(&self.index_dir, shard_id)
-            .map_err(|err| super::bucket_dump_manifest_methods::refuse_load_on_unreadable_listing(shard_id, err))?
-        else {
-            return Ok(None);
-        };
-        // The CHECKED loader, deliberately -- not the tolerant `load_index`.
-        //
-        // `load_index` is documented as the tolerant wrapper for probe callers: it turns a corrupt
-        // served-index delta into `None`. Read through it, this anchor became 0 on exactly that
-        // corruption, every manifest then compared as newer than a served index of 0, and the
-        // install below overwrote the durable index -- after which `load_shard_with` reached its
-        // own `load_index_checked` and refused the load anyway. So the load failed AFTER
-        // destroying the thing it was refusing to read, and the refusal is the case where the
-        // durable index matters most.
-        //
-        // The outcome is unchanged for every other input: this returns the same
-        // `index_log_delta_corruption` status that `load_shard_with` would have returned a few
-        // lines later, so a corrupt delta still refuses the load. It just refuses BEFORE the
-        // install rather than after it. An absent or undecodable BASE index is still `Ok(None)`
-        // in the loader and still anchors at 0 -- that is a fresh shard, not a swallowed error,
-        // and installing a manifest over it is the whole point of this function.
-        //
-        // The paragraph above about `served_anchor` being the delta-advanced anchor, at or above
-        // every manifest's `wal_sequence`, holds only when the delta actually loaded. It reasons
-        // about where a successful fold leaves the anchor and says nothing about the case where
-        // there is no fold to reason about, which is the case this guards.
-        let served_anchor = self
-            .load_index_checked(shard_id, false)?
-            .and_then(|state| state.applied_wal_sequence)
-            .unwrap_or(0);
-        if manifest.wal_sequence <= served_anchor {
-            return Ok(None);
-        }
-        match self.install_bucket_dump_manifest_reserved(&manifest) {
-            Ok(()) => Ok(Some(manifest.wal_sequence)),
-            Err(status) => Err(status),
         }
     }
 
@@ -4110,9 +4040,8 @@ impl TemporalEngine {
     pub(crate) fn test_publish_recovering_shard(&self, shard_id: ShardId) -> u64 {
         let slot = self.pass_slot(shard_id);
         let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
-        let installed_manifest_watermark = self
-            .install_latest_manifest_if_newer_on_load(shard_id)
-            .expect("manifest install should succeed in test");
+        // As `load_shard_with`: no dump manifest is installed on load.
+        let installed_manifest_watermark: Option<u64> = None;
         let loaded = self.load_index(shard_id, self.eager_cache_warm());
         let replay_watermark = match installed_manifest_watermark {
             Some(manifest_watermark) => manifest_watermark,

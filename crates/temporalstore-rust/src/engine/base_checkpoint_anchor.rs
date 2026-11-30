@@ -53,6 +53,18 @@ fn facts(path: &Path) -> Facts {
     facts
 }
 
+/// The replay anchor and resident-block floor of these exact image bytes, uncached: for bytes a
+/// caller has just made durable, which must be described as they were, not as the path reads now.
+pub(super) fn recovery_bounds_of_bytes(bytes: &[u8]) -> (u64, Option<u64>) {
+    match super::decode_index_bytes(bytes) {
+        Ok(image) => (
+            image.applied_wal_sequence.unwrap_or(0),
+            super::storage_lifecycle_methods::wal_floor_of_index_image(&image),
+        ),
+        Err(_) => (0, None),
+    }
+}
+
 /// Replay anchor and resident-block floor observed from the same image bytes.
 pub(super) fn recovery_bounds(path: &Path) -> (u64, Option<u64>) {
     let facts = facts(path);

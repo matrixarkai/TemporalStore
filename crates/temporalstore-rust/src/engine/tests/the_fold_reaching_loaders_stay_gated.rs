@@ -62,12 +62,10 @@ const FOLD_REACHING_CALLS: [&str; 3] = [
 
 /// The production functions allowed to hold a fold-reaching call, each with why it is safe.
 ///
-/// `load_shard_with` holds one directly, inside the `wal_single_barrier()` else-branch.
-/// `install_latest_manifest_if_newer_on_load` holds one too and is NOT itself inside that
-/// branch -- its gating comes from its callers, every production one of which is inside it, which
-/// is checked separately below. A new entry here is a new argument someone has to write down.
-const GATED_PRODUCTION_FUNCTIONS: [&str; 2] =
-    ["load_shard_with", "install_latest_manifest_if_newer_on_load"];
+/// `load_shard_with` holds one directly, inside the `wal_single_barrier()` else-branch. The
+/// manifest install that also held one is gone: a load installs no dump manifest. A new entry
+/// here is a new argument someone has to write down.
+const GATED_PRODUCTION_FUNCTIONS: [&str; 1] = ["load_shard_with"];
 
 /// Does `line` contain `needle` as CODE rather than inside a string literal?
 ///
@@ -495,25 +493,6 @@ fn every_production_caller_of_a_fold_reaching_loader_is_flag_gated() {
         }
     }
 
-    // `install_latest_manifest_if_newer_on_load` is gated by its CALLERS, not by its own body.
-    let indirect_callers = production_callers_of("install_latest_manifest_if_newer_on_load");
-    assert!(
-        !indirect_callers.is_empty(),
-        "no production caller of `install_latest_manifest_if_newer_on_load` was found, so the \
-         matcher has stopped matching rather than the function having become unreachable"
-    );
-    for (file, line, function) in &indirect_callers {
-        assert!(
-            *file == lifecycle && *line > else_start && *line < else_end,
-            "`install_latest_manifest_if_newer_on_load` is called from production at {}:{} (in \
-             `{function}`), OUTSIDE the `wal_single_barrier()` else-branch (lines {else_start}..\
-             {else_end}). That function holds a fold-aware load, so this caller reaches the \
-             index-log fold on a path a deployment takes, and door 3 is open.",
-            file.display(),
-            line
-        );
-    }
-
     println!(
         "  fold-reaching call sites: {} total, {} test-gated, {} production; gate else-branch \
          lines {}..{}",
@@ -526,7 +505,7 @@ fn every_production_caller_of_a_fold_reaching_loader_is_flag_gated() {
     // The count, reported and cross-checked but NOT the load-bearing claim: a swap of a gated
     // caller for an un-gated one leaves it unchanged, which is why the gating is asserted above.
     assert_eq!(
-        2,
+        1,
         production.len(),
         "the number of production callers of a fold-reaching loader moved. This is the weaker \
          half of this test -- the gating above is what matters -- but a change here means the \
