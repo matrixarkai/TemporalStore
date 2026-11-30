@@ -179,6 +179,7 @@ fn reclaim(engine: &TemporalEngine, root: &Path, cut: u64) -> Result<Value> {
     let plan = engine.storage_wal_reclaim_plan(SHARD, Vec::new(), Vec::new());
     check(plan.safe_to_reclaim && plan.retain_from_wal_sequence > cut,
         format!("reclaim blocked: {:?}", plan.blocker_reasons))?;
+    let retain_from = plan.retain_from_wal_sequence;
     let report = engine.apply_storage_wal_reclaim(plan);
     let after = scan(engine)?;
     let physical_after = walk(&root.join("index/wals"))?.values().map(|row| row.0).sum::<u64>();
@@ -186,7 +187,13 @@ fn reclaim(engine: &TemporalEngine, root: &Path, cut: u64) -> Result<Value> {
     check(report.wal_bytes_before > report.wal_bytes_after || report.wal_segment_bytes_dropped > 0,
         "reclaim report shows no physical removal")?;
     check(physical_before > physical_after, "actual WAL files did not shrink")?;
-    check(after.is_empty(), "covered WAL records remain after reclamation")?;
+    // Each remaining record as (sequence, carries a command, outcome count), so a failure says
+    // whether the records left are at or below the cut or were written after it.
+    let remaining = after.iter()
+        .map(|record| (record.sequence, record.command.is_some(), record.outcomes.len()))
+        .collect::<Vec<_>>();
+    check(after.is_empty(), format!(
+        "covered WAL records remain after reclamation: cut={cut} retain_from={retain_from} remaining={remaining:?}"))?;
     Ok(json!({"cut":cut,"records_before":before.len(),"records_after":after.len(),
         "physical_bytes_before":physical_before,"physical_bytes_after":physical_after,"report":report}))
 }
