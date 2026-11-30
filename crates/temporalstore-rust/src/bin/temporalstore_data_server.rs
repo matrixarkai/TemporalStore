@@ -351,9 +351,10 @@ fn main() {
         .unwrap_or(30_000);
     //
     // MATRIXARK_STORAGE_MANAGER_TICK_MS sets the short TICK (30 ms unless set) that does the
-    // cheap work and at most one heavy stage; each heavy stage falls due once per `interval`
-    // above, the five spread across it, so a request waits behind one stage and not behind all of
-    // them. 0 runs the whole-round loop once per interval.
+    // cheap work and then every heavy stage that has work, in stage order, sleeping a full tick
+    // after each tick. The write-ahead-log and memory stages run on their own thresholds, read from
+    // counters, on every tick; the others still fall due once per `interval` above, the five spread
+    // across it. 0 runs the whole-round loop once per interval.
     let storage_manager_tick_ms = temporalstore_rust::data_node::storage_manager_tick_ms(
         std::env::var("MATRIXARK_STORAGE_MANAGER_TICK_MS")
             .ok()
