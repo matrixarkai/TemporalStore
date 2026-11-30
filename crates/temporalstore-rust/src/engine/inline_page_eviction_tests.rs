@@ -256,8 +256,13 @@ fn unsupported_mixed_owners_stay_resident_and_recover_after_dump_fallback() {
     for dump_fallback in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let engine = open(root.path());
+        // A FEATURE beside the strings: a kind a release cannot rebuild, so the bucket holding it
+        // must stay resident. (A hash was used here until hashes became releasable.)
         assert!(engine.execute(ExecuteRequest { shard_id: 1,
-            command: Command::HashSet { key: "key-0".into(), field: "field".into(), value: vec![7] },
+            command: Command::FeatureAppend {
+                key: "key-0".into(),
+                points: vec![crate::FeaturePoint { timestamp_ms: 1_000, value: vec![7] }],
+            },
         }).status.ok);
         engine.use_sampled_eviction_for_test();
         let mixed = engine.routing_bucket_for_key(1, "key-0");
@@ -271,9 +276,10 @@ fn unsupported_mixed_owners_stay_resident_and_recover_after_dump_fallback() {
         }));
         verify(&engine);
         let hash = ExecuteRequest { shard_id: 1,
-            command: Command::HashGet { key: "key-0".into(), field: "field".into() } };
+            command: Command::FeatureQuery { key: "key-0".into(), start_ms: 0, end_ms: u64::MAX, count: None } };
         let expected = engine.execute(hash.clone());
-        assert_eq!(expected.response, CommandResponse::Bytes { value: Some(vec![7]) });
+        assert!(expected.status.ok, "{:?}", expected.status);
+        assert!(format!("{:?}", expected.response).contains("1000"), "{:?}", expected.response);
         engine.write_ahead_log_store().flush(1).unwrap();
         drop(engine);
         let reopened = TemporalEngine::with_local_dirs(1 << 20,
