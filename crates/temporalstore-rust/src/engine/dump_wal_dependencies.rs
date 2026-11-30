@@ -1297,9 +1297,8 @@ mod tests {
             worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
         });
         let mut options = StorageManagerOptions::default();
-        options.dirty_bucket_pressure = 1;
         options.max_dump_buckets_per_round = 1;
-        options.min_undumped_wal_bytes = 0;
+        options.min_undumped_wal_bytes = 1;
         options.min_undumped_wal_records = 0;
         let before = source.block_store.stats();
         let result = runtime.run_wal_reclaim_slot_for_test(1, &options);

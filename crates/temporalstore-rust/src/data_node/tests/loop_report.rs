@@ -139,7 +139,6 @@ fn the_loop_report_prices_every_stage_it_reaches() {
         // The gate is crossed so the plans walk the dirty fixture: under the shipped byte gate a
         // shard this small is left undumped and the only walker was the index stage's purge, which
         // the block stage now skips while no quarantined slab can mature.
-        dirty_bucket_pressure: 1,
         min_undumped_wal_bytes: 1,
         ..StorageManagerOptions::default()
     };
@@ -371,13 +370,12 @@ fn a_quiet_shard_stops_asking_the_wal_reclaim_question_and_a_write_makes_it_ask_
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded_runtime(dir.path(), 200);
     // THE DUMP THRESHOLDS ARE RAISED, AND THAT IS WHAT MAKES THE WRITE HALF MEAN ANYTHING. At the
-    // shipped defaults one write makes the shard dirty enough to cross `dirty_bucket_pressure`, and
+    // old defaults one write made the shard dirty enough to cross a dirty-bucket trigger, and
     // the stage then runs for THAT reason on a path that never consults the memory at all. The
     // post-write walk was satisfied by the other trigger, so planting a memory that never
     // invalidates still passed. With the thresholds out of reach, the only thing that can make the
     // stage ask again after a write is the memory's own key having moved.
     let options = StorageManagerOptions {
-        dirty_bucket_pressure: 1_000_000,
         min_undumped_wal_records: 1_000_000,
         ..StorageManagerOptions::default()
     };
@@ -1132,7 +1130,6 @@ fn what_a_dirty_loop_round_walks_by_call_site() {
     // `LOOP_DUMP=1` crosses the byte gate so every round dumps, which prices the whole-index encode.
     let shipped = if std::env::var("LOOP_DUMP").is_ok() {
         StorageManagerOptions {
-            dirty_bucket_pressure: 1,
             min_undumped_wal_bytes: 1,
             ..shipped
         }
@@ -1208,9 +1205,8 @@ fn what_a_dirty_loop_round_walks_by_call_site() {
         StorageManagerOptions::default()
     };
     eprintln!(
-        "I options: forced={} dirty_bucket_pressure={} min_undumped_wal_bytes={}",
+        "I options: forced={} min_undumped_wal_bytes={}",
         std::env::var("LOOP_IDLE_FORCED").is_ok(),
-        idle_options.dirty_bucket_pressure,
         idle_options.min_undumped_wal_bytes
     );
     for round in 0..idle_rounds {
@@ -1317,7 +1313,7 @@ fn what_a_dirty_loop_round_walks_by_call_site() {
 
 /// Measurement harness, not a gate: what a writer waits inside each stage window of one round, at
 /// `LOOP_KEYS` keys. `--ignored --nocapture`, one test thread. Two rounds are measured on a fresh
-/// shard: a DUMPING round (`dirty_bucket_pressure` and the byte gate crossed, so the index stage
+/// shard: a DUMPING round (the byte gate crossed, so the index stage
 /// dumps the whole dirty set) and then a QUIET round on the shipped options. For each, one line per
 /// stage window with the writes that began in it and their p50, p99 and longest wait, so the stall
 /// a stage causes is read from the stage's own window and not from the round's total.
@@ -1344,7 +1340,6 @@ fn what_a_writer_waits_during_each_stage_of_a_dumping_round() {
         assert!(response.status.ok, "dirtying write {index}: {:?}", response.status);
     }
     let dumping = StorageManagerOptions {
-        dirty_bucket_pressure: 1,
         min_undumped_wal_bytes: 1,
         ..StorageManagerOptions::default()
     };
@@ -1528,7 +1523,6 @@ fn the_round_report_says_whether_the_wal_reclaim_stage_dumped() {
         assert!(response.status.ok);
     }
     let forced = StorageManagerOptions {
-        dirty_bucket_pressure: 1,
         min_undumped_wal_bytes: 1,
         ..StorageManagerOptions::default()
     };
@@ -1589,7 +1583,6 @@ fn a_dirty_round_lists_the_shards_live_blocks_no_more_than_the_bound() {
     // byte gate a shard this small is left undumped and the stages skip their walks, so a round that
     // listed nothing would fail the floor for the right reason and say nothing about the bound.
     let options = StorageManagerOptions {
-        dirty_bucket_pressure: 1,
         min_undumped_wal_bytes: 1,
         ..StorageManagerOptions::default()
     };
@@ -1959,7 +1952,6 @@ fn a_quiet_tick_cycle_walks_no_live_block_at_any_scale() {
         let runtime = seeded_runtime(dir.path(), keys);
         // The byte gate crossed, so the WAL slot dumps the writes the seed left dirty.
         let options = StorageManagerOptions {
-            dirty_bucket_pressure: 1,
             min_undumped_wal_bytes: 1,
             ..StorageManagerOptions::default()
         };
@@ -2122,7 +2114,6 @@ fn which_sites_hold_the_shard_guard_during_tick_cycles() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded_runtime(dir.path(), keys);
     let options = StorageManagerOptions {
-        dirty_bucket_pressure: 1,
         min_undumped_wal_bytes: 1,
         ..StorageManagerOptions::default()
     };
@@ -2206,7 +2197,6 @@ fn how_long_each_call_site_holds_the_shard_lock_during_a_round() {
             assert!(response.status.ok, "dirtying write {index}: {:?}", response.status);
         }
         let dumping = StorageManagerOptions {
-            dirty_bucket_pressure: 1,
             min_undumped_wal_bytes: 1,
             ..StorageManagerOptions::default()
         };

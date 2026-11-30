@@ -4,8 +4,8 @@
 //! THE WAL-RECLAIM STAGE WAITS FOR THE UNDUMPED LOG TO REACH THE BYTE GATE, AND A CAPPED DUMP DOES
 //! NOT RE-ARM IT.
 //!
-//! The shipped gate is bytes alone. The stage used to run for another reason as well --
-//! `dirty_bucket_pressure` shipped at one, so a single dirty bucket made every round run the dump
+//! The gate is bytes alone. The stage used to run for another reason as well -- a dirty-bucket
+//! count trigger (since removed) shipped at one, so a single dirty bucket made every round run the dump
 //! decision, two lifecycle plans and a reclaim, each a walk of every live block. A log of a few
 //! kilobytes is nowhere near 128 MiB, and nothing in the round needed to look at it.
 //!
@@ -92,14 +92,14 @@ fn a_dirty_shard_below_the_byte_gate_does_not_run_the_wal_reclaim_stage() {
     assert_eq!(walked, 0, "a stage that did not run walked the shard");
 }
 
-/// The control: the same shard with the old trigger switched back on does run the stage, so the
-/// test above is reading the trigger and not a stage that never runs.
+/// The control: the same shard with the byte gate lowered to one byte does run the stage, so the
+/// test above is reading the gate and not a stage that never runs.
 #[test]
-fn the_dirty_bucket_trigger_still_runs_the_stage_when_an_operator_sets_it() {
+fn the_same_shard_runs_the_stage_once_its_log_reaches_the_byte_gate() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded(dir.path(), 200);
     let options = StorageManagerOptions {
-        dirty_bucket_pressure: 1,
+        min_undumped_wal_bytes: 1,
         ..StorageManagerOptions::default()
     };
     let report = runtime.run_storage_manager_once(1, options);
