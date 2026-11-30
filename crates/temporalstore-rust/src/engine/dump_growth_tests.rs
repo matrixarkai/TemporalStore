@@ -191,6 +191,7 @@ fn captured_dump_preserves_growth_after_its_image_and_recovers_every_tail_value(
                     start_ms: 0,
                     end_ms: 3,
                     aggregator: "sum".into(),
+                    precision_ms: None,
                 }
             ),
             CommandResponse::Integer { value: 12 }

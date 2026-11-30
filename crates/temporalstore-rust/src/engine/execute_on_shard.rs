@@ -5017,7 +5017,7 @@ pub(crate) fn execute_on_shard(
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
             let resulting = {
                 let counter = slot_for_write(shard.control_state_mut(), &key)
-                    .entry(timestamp_ms)
+                    .entry(control_state_bucket_key(timestamp_ms, None))
                     .or_default();
                 *counter += amount;
                 *counter
@@ -5037,7 +5037,16 @@ pub(crate) fn execute_on_shard(
                 resulting,
             );
             if control_rollup_enabled {
-                control_rollup::record_increment(shard, &key, timestamp_ms, amount);
+                control_rollup::record_increment(
+                    shard,
+                    &key,
+                    // The key the series was written under. The ladder derives a cell's
+                    // precision from the key it is handed, so handing it a raw timestamp
+                    // where the series holds a packed key would fold the cell under the
+                    // wrong code the moment these two expressions stopped agreeing.
+                    control_state_bucket_key(timestamp_ms, None),
+                    amount,
+                );
             }
             mutated = true;
             CommandResponse::Empty
@@ -5050,10 +5059,10 @@ pub(crate) fn execute_on_shard(
             ttl_ms,
         } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
-            let bucket_ms = precision_ms
-                .filter(|precision_ms| *precision_ms > 0)
-                .map(|precision_ms| timestamp_ms - timestamp_ms % precision_ms)
-                .unwrap_or(timestamp_ms);
+            // The bucket's identity is (precision, start), not start alone -- two precisions
+            // used to share a cell whenever their truncations agreed. `control_state_bucket_key`
+            // carries both in the `u64` the series already holds.
+            let bucket_ms = control_state_bucket_key(timestamp_ms, precision_ms);
             let resulting = {
                 let counter = slot_for_write(shard.control_state_mut(), &key)
                     .entry(bucket_ms)
@@ -5116,20 +5125,41 @@ pub(crate) fn execute_on_shard(
             ttl_ms,
         } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
-            let bucket_ms = precision_ms
+            // The bucket's identity is (precision, start), not start alone -- two precisions
+            // used to share a cell whenever their truncations agreed. `control_state_bucket_key`
+            // carries both in the `u64` the series already holds.
+            // EVERY LEVEL OF THE LADDER, not just the one the caller named. A distinct
+            // count over a wide window otherwise has to merge every fine bucket in it -- a week
+            // at minute precision is 10,080 merges. Set union is idempotent, so a member held at
+            // two levels is still one member at each and no read can count it twice.
+            let levels = precision_ms
                 .filter(|precision_ms| *precision_ms > 0)
-                .map(|precision_ms| timestamp_ms - timestamp_ms % precision_ms)
-                .unwrap_or(timestamp_ms);
-            stage_element_name_outcome(
-                shard_id,
-                "control_change",
-                &key,
-                Some(bucket_ms.to_string()),
-                block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
-                None,
-                Some(value.clone()),
-            );
-            hll::record_change(shard, &key, bucket_ms, value);
+                .map(control_state_precision_levels)
+                .unwrap_or_default();
+            let buckets: Vec<u64> = if levels.is_empty() {
+                // No precision named, or not one the format defines: the single untagged bucket.
+                vec![control_state_bucket_key(timestamp_ms, precision_ms)]
+            } else {
+                levels
+                    .iter()
+                    .map(|level_ms| control_state_bucket_key(timestamp_ms, Some(*level_ms)))
+                    .collect()
+            };
+            for bucket_ms in buckets {
+                // One outcome PER LEVEL. A replay that installs outcomes instead of re-executing
+                // the command rebuilds exactly what was staged, so a level that is not staged is
+                // a level that does not survive recovery.
+                stage_element_name_outcome(
+                    shard_id,
+                    "control_change",
+                    &key,
+                    Some(bucket_ms.to_string()),
+                    block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
+                    None,
+                    Some(value.clone()),
+                );
+                hll::record_change(shard, &key, bucket_ms, value.clone());
+            }
             storage_bucket_internals::refresh_live_blockless_owner(shard, &key, start_routing_bucket, end_routing_bucket);
             if let Some(ttl_ms) = ttl_ms {
                 let expires_at = resolve_now_ms().saturating_add(ttl_ms);
@@ -5168,8 +5198,7 @@ pub(crate) fn execute_on_shard(
                     .get(&key[..])
                     .map(|series| {
                         crate::engine::window_aggregate::sum_legacy(
-                            series
-                                .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
+                            control_state_window_entries(series, start_ms, end_ms)
                                 .map(|(_, value)| *value),
                         )
                     })
@@ -5182,6 +5211,7 @@ pub(crate) fn execute_on_shard(
             start_ms,
             end_ms,
             aggregator,
+            precision_ms,
         } => {
             if drop_if_expired(cache, shard_id, shard, &key) {
                 mutated = true;
@@ -5192,16 +5222,31 @@ pub(crate) fn execute_on_shard(
             }
             if is_control_state_change_aggregator(&aggregator) {
                 CommandResponse::Integer {
-                    value: count_control_state_changes(shard, &key, start_ms, end_ms),
-                }
-            } else if control_rollup_enabled && control_rollup::is_sum_family(&aggregator) {
-                CommandResponse::Integer {
-                    value: control_rollup::windowed_sum(shard, &key, start_ms, end_ms),
+                    // A distinct count naming a precision is covered by the coarse level the
+                    // write stored beside it, instead of merging every fine bucket in the window.
+                    value: match precision_ms.filter(|precision_ms| *precision_ms > 0) {
+                        Some(precision_ms) => count_control_state_changes_at_precision(
+                            shard, &key, precision_ms, start_ms, end_ms,
+                        ),
+                        None => count_control_state_changes(shard, &key, start_ms, end_ms),
+                    },
                 }
             } else {
-                CommandResponse::Integer {
-                    value: control_state_window_value(shard, &key, start_ms, end_ms, &aggregator),
-                }
+                // A NAMED PRECISION SCOPES THE READ, for every aggregator: the format's query names
+                // its precision and reads only the fields carrying that precision's code. `None` --
+                // no precision named, or one the format does not define -- reads every precision.
+                let read_code = precision_ms
+                    .filter(|precision_ms| *precision_ms > 0)
+                    .and_then(control_state_precision_code);
+                let value = if control_rollup_enabled && control_rollup::is_sum_family(&aggregator) {
+                    match read_code {
+                        Some(code) => control_rollup::windowed_sum_at(shard, &key, &[code], start_ms, end_ms),
+                        None => control_rollup::windowed_sum(shard, &key, start_ms, end_ms),
+                    }
+                } else {
+                    control_state_window_value_at(shard, &key, read_code, start_ms, end_ms, &aggregator)
+                };
+                CommandResponse::Integer { value }
             }
         }
         Command::ControlStateDetail {
@@ -5228,11 +5273,12 @@ pub(crate) fn execute_on_shard(
                 .control_state()
                 .get(&key[..])
                 .map(|series| {
-                    series
-                        .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
+                    control_state_window_entries(series, start_ms, end_ms)
                         .take(limit)
-                        .map(|(timestamp_ms, amount)| FeaturePoint {
-                            timestamp_ms: *timestamp_ms,
+                        .map(|(bucket_key, amount)| FeaturePoint {
+                            // The START the key names. A packed key read as a timestamp is an
+                            // instant in the year 10889.
+                            timestamp_ms: control_state_bucket_start_ms(*bucket_key),
                             value: amount.to_string().into_bytes(),
                         })
                         .collect()
@@ -5250,7 +5296,7 @@ pub(crate) fn execute_on_shard(
             let key = control_state_family_key(family, &key);
             let resulting = {
                 let counter = slot_for_write(shard.control_state_mut(), &key)
-                    .entry(timestamp_ms)
+                    .entry(control_state_bucket_key(timestamp_ms, None))
                     .or_default();
                 *counter += amount;
                 *counter
@@ -5268,7 +5314,16 @@ pub(crate) fn execute_on_shard(
                 resulting,
             );
             if control_rollup_enabled {
-                control_rollup::record_increment(shard, &key, timestamp_ms, amount);
+                control_rollup::record_increment(
+                    shard,
+                    &key,
+                    // The key the series was written under. The ladder derives a cell's
+                    // precision from the key it is handed, so handing it a raw timestamp
+                    // where the series holds a packed key would fold the cell under the
+                    // wrong code the moment these two expressions stopped agreeing.
+                    control_state_bucket_key(timestamp_ms, None),
+                    amount,
+                );
             }
             mutated = true;
             CommandResponse::Empty
@@ -5286,16 +5341,15 @@ pub(crate) fn execute_on_shard(
             let key = control_state_family_key(family, &key);
             let series = slot_for_write(shard.control_state_mut(), &key);
             let resulting = {
-                let counter = series.entry(timestamp_ms).or_default();
+                // Names no precision, so it writes the untagged (`DISABLE`) space.
+                let counter = series.entry(control_state_bucket_key(timestamp_ms, None)).or_default();
                 *counter += amount;
                 *counter
             };
             // Reduced where it sits. The window is read before `record_counter_result` trims the
             // series, as the collected copy was, so the answer is the same.
             let value = aggregate_control_state_values(
-                series
-                    .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
-                    .map(|(_, value)| *value),
+                control_state_window_entries(series, start_ms, end_ms).map(|(_, value)| *value),
                 &aggregator,
             );
             record_counter_result(
@@ -5311,7 +5365,16 @@ pub(crate) fn execute_on_shard(
                 resulting,
             );
             if control_rollup_enabled {
-                control_rollup::record_increment(shard, &key, timestamp_ms, amount);
+                control_rollup::record_increment(
+                    shard,
+                    &key,
+                    // The key the series was written under. The ladder derives a cell's
+                    // precision from the key it is handed, so handing it a raw timestamp
+                    // where the series holds a packed key would fold the cell under the
+                    // wrong code the moment these two expressions stopped agreeing.
+                    control_state_bucket_key(timestamp_ms, None),
+                    amount,
+                );
             }
             mutated = true;
             CommandResponse::Integer { value }
@@ -5352,10 +5415,15 @@ pub(crate) fn execute_on_shard(
             } else {
                 false
             };
-            let bucket_ms = precision_ms
+            // The bucket's identity is (precision, start), not start alone -- two precisions
+            // used to share a cell whenever their truncations agreed. `control_state_bucket_key`
+            // carries both in the `u64` the series already holds.
+            let bucket_ms = control_state_bucket_key(timestamp_ms, precision_ms);
+            // The code this request reads at. `None` -- no precision named, or one the format does
+            // not define -- keeps the union read this arm has always performed.
+            let read_code = precision_ms
                 .filter(|precision_ms| *precision_ms > 0)
-                .map(|precision_ms| timestamp_ms - timestamp_ms % precision_ms)
-                .unwrap_or(timestamp_ms);
+                .and_then(control_state_precision_code);
             let series = slot_for_write(shard.control_state_mut(), &key);
             // A duplicate adds nothing and so has no result to state; it keeps writing the block,
             // which is what makes the record one a replay installs.
@@ -5367,9 +5435,20 @@ pub(crate) fn execute_on_shard(
                 Some(*counter)
             };
             let value = if is_control_state_change_aggregator(&aggregator) {
-                count_control_state_changes(shard, &key, start_ms, end_ms)
+                // Names a precision, so the distinct count is covered with the coarse level the
+                // write stored beside it rather than by merging every fine bucket in the window.
+                match precision_ms.filter(|precision_ms| *precision_ms > 0) {
+                    Some(precision_ms) => count_control_state_changes_at_precision(
+                        shard,
+                        &key,
+                        precision_ms,
+                        start_ms,
+                        end_ms,
+                    ),
+                    None => count_control_state_changes(shard, &key, start_ms, end_ms),
+                }
             } else {
-                control_state_window_value(shard, &key, start_ms, end_ms, &aggregator)
+                control_state_window_value_at(shard, &key, read_code, start_ms, end_ms, &aggregator)
             };
             match resulting {
                 Some(resulting) => {
@@ -5600,9 +5679,11 @@ pub(crate) fn execute_on_shard(
                     .unwrap_or_default();
                 let window = series
                     .map(|series| {
-                        series
-                            .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
-                            .map(|(timestamp_ms, value)| (*timestamp_ms, *value))
+                        control_state_window_entries(series, start_ms, end_ms)
+                            .map(|(bucket_key, value)| {
+                                // The START, not the packed key: this pair is reported.
+                                (control_state_bucket_start_ms(*bucket_key), *value)
+                            })
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();

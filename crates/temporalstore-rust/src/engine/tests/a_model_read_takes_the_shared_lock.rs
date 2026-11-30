@@ -63,6 +63,7 @@ fn query(key: &str, start_ms: u64, end_ms: u64, aggregator: &str) -> Command {
         start_ms,
         end_ms,
         aggregator: aggregator.into(),
+        precision_ms: None,
     }
 }
 

@@ -31,6 +31,10 @@ mod part3;
 mod part4;
 #[path = "tests/expiry_scale.rs"]
 mod expiry_scale;
+#[path = "tests/a_precision_is_part_of_a_bucket_identity.rs"]
+mod a_precision_is_part_of_a_bucket_identity;
+#[path = "tests/a_distinct_write_is_stored_at_two_levels.rs"]
+mod a_distinct_write_is_stored_at_two_levels;
 
 #[path = "tests/deadline_source_guards.rs"]
 mod deadline_source_guards;
