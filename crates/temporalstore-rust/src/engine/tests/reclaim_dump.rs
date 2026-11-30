@@ -1982,6 +1982,11 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
         readonly: false, table_name: String::new(),
     });
     assert!(load.status.ok, "checkpoint reopen: {:?}", load.status);
+    // Every restarted listing of the removed set below declines its fold (a log-resident tombstone
+    // its block-wide read cannot resolve) and answers empty with no member in the map, which is the
+    // event the production counter names. Counted over the whole restarted tail, because which of
+    // the reads reaches the fold depends on what the cache holds.
+    let declined_before = crate::engine::execute_on_shard::set_listings_declined_without_map_row();
     assert_wal_tombstone(&restarted);
     assert_contents(&restarted);
     let plan = restarted.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
@@ -2023,6 +2028,13 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
     assert!(load.status.ok, "post-reclaim reopen: {:?}", load.status);
     assert_wal_tombstone(&reopened);
     assert_contents(&reopened);
+    let declined = crate::engine::execute_on_shard::set_listings_declined_without_map_row() - declined_before;
+    assert!(declined > 0,
+        "no restarted listing of the removed set was counted as a declined fold answered empty");
+    let metrics = reopened.prometheus_metrics();
+    assert!(metrics.lines().any(|line|
+        line.starts_with("temporalstore_set_listing_declined_without_map_row_total ")),
+        "the counter is not exported");
 }
 
 #[test]
