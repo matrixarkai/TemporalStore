@@ -374,7 +374,8 @@ mod tests {
             ];
             let count = on.iter().filter(|flag| **flag).count();
             let expected = match slot {
-                HeavySlot::Memory => 1 + base.enable_evict as usize + 1,
+                // Memory reclaim and eviction; the metrics reap runs on every tick, not in a slot.
+                HeavySlot::Memory => 1 + base.enable_evict as usize,
                 // A bounded stage: no legacy flag is on for it.
                 HeavySlot::Compaction => 0,
                 _ => 1,
@@ -452,10 +453,12 @@ mod tests {
                 max_background_queue_depth: 2,
             },
         );
-        // The memory slot has no period: it runs when its resident gauge is over the limit, so a
-        // limit below the fixture's resident bytes gives it work on this tick too.
+        // The memory and write-ahead-log slots have no period: they run when their counters are
+        // over their thresholds, so a resident limit and a log gate below the fixture's give both
+        // work on this tick too.
         let options = StorageManagerOptions {
             index_resident_limit_bytes: 1,
+            min_undumped_wal_bytes: 1,
             ..StorageManagerOptions::default()
         };
         let period = Duration::from_secs(600);

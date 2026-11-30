@@ -2014,11 +2014,17 @@ fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
     let period = std::time::Duration::from_secs(600);
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded_runtime(dir.path(), 2_000);
-    let options = StorageManagerOptions {
+    // Nothing over any counter threshold: the idle ticks below have no slot to run.
+    let quiet = StorageManagerOptions {
         reap_metrics_max_buckets_per_round: 50,
-        // The memory slot has no period; a limit below the fixture's resident bytes gives it work.
-        index_resident_limit_bytes: 1,
         ..StorageManagerOptions::default()
+    };
+    // The memory and write-ahead-log slots have no period; gates below the fixture's resident bytes
+    // and undumped log give both work on the overdue tick, so every slot runs there.
+    let options = StorageManagerOptions {
+        index_resident_limit_bytes: 1,
+        min_undumped_wal_bytes: 1,
+        ..quiet.clone()
     };
     let cursor = || {
         runtime.inner.reap_cursors.lock().unwrap().get(&1).copied().flatten()
@@ -2027,12 +2033,12 @@ fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
     let mut idle = ShardRoundState::new(std::time::Instant::now(), period);
     let before = cursor();
     assert!(
-        runtime.run_storage_manager_tick(1, &options, &mut idle, period).is_empty(),
+        runtime.run_storage_manager_tick(1, &quiet, &mut idle, period).is_empty(),
         "control: a slot was due on the first tick"
     );
     let first = cursor();
     assert_ne!(first, before, "a tick with no slot due did not reap");
-    assert!(runtime.run_storage_manager_tick(1, &options, &mut idle, period).is_empty());
+    assert!(runtime.run_storage_manager_tick(1, &quiet, &mut idle, period).is_empty());
     assert_ne!(cursor(), first, "the next idle tick did not move the reap on");
 
     let mut due = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
