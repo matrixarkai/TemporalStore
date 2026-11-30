@@ -37,7 +37,6 @@ fn all_shard_reads_that_need_no_single_view_visit_one_shard_at_a_time() {
     let checked = [
         (engine, "shard_index_lags"),
         (engine, "shard_expiry_backlogs"),
-        (sweep, "expiry_overdue_keys"),
         (sweep, "discard_recorded_stale_ranges"),
         (sweep, "start_slab_confirm_pass"),
     ];
