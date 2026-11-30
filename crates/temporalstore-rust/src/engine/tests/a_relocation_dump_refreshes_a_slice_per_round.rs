@@ -10,8 +10,9 @@
 //!   * until the set is empty, every vacated slab is still named by a manifest on disk;
 //!   * a reopen in the middle reads every key back;
 //!   * the set empties within ceil(buckets / cap) + 1 rounds -- including a bucket whose last key
-//!     was deleted before the compaction, which a dump must still be able to cover, or the round
-//!     repeats for ever (`relocation_dump_rounds_without_progress`).
+//!     was deleted before the compaction and a bucket whose block list was released, both of which
+//!     a dump must still be able to cover, or the round repeats for ever
+//!     (`relocation_dump_rounds_without_progress`).
 
 use super::*;
 use std::collections::BTreeSet;
@@ -83,6 +84,14 @@ fn a_relocation_dump_refreshes_a_slice_per_round_and_releases_nothing_early() {
     for item in &deleted {
         assert!(engine.execute(ExecuteRequest { shard_id: SHARD, command: Command::StringDelete { key: key_at(*item) } }).status.ok);
     }
+    // A second bucket has its block list released: still routable, and a dump must still cover it.
+    let released_bucket = (0..KEYS)
+        .map(|item| engine.routing_bucket_for_key(SHARD, &key_at(item)))
+        .find(|bucket| *bucket != emptied)
+        .expect("a second bucket");
+    let (released, _blocks, refused) = engine.release_bucket_index_blocks(SHARD, vec![released_bucket]);
+    assert!(released > 0 && refused == 0,
+        "bucket {released_bucket} was not released (released {released}, refused {refused}), so that case did not happen");
     let drain: BTreeSet<u64> = engine.block_store.slab_ids().unwrap().into_iter().collect();
     engine.block_store.roll_slab_for_shard(SHARD).unwrap();
     engine.compact_shard_blocks_draining_sliced(SHARD, drain.clone(), 200).expect("the compaction failed");

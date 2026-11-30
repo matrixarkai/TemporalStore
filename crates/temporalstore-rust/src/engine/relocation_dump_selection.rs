@@ -75,7 +75,15 @@ fn manifest_coverage(manifest: &BucketDumpManifest) -> impl Iterator<Item = u32>
 /// The buckets a dump must still refresh before the `vacated` slabs can be released: those of a
 /// manifest naming a vacated slab that no NEWER manifest covers. Newer is the retention order,
 /// `(index_log_sequence, created_unix_ms)`.
-pub(super) fn relocation_dump_buckets<M>(manifests: &[M], vacated: &BTreeSet<u64>) -> BTreeSet<u32>
+///
+/// ONLY BUCKETS IN THE SHARD'S ROUTING RANGE: a dump of this shard cannot cover a bucket outside
+/// it, so asking for one would repeat every round for nothing. An old manifest held back by such a
+/// bucket is a retention question, not a refresh.
+pub(super) fn relocation_dump_buckets<M>(
+    manifests: &[M],
+    vacated: &BTreeSet<u64>,
+    routing_range: std::ops::RangeInclusive<u32>,
+) -> BTreeSet<u32>
 where
     M: std::borrow::Borrow<BucketDumpManifest>,
 {
@@ -85,7 +93,10 @@ where
     let mut needed = BTreeSet::<u32>::new();
     for manifest in ordered {
         if manifest.block_slab_ids.iter().any(|slab| vacated.contains(slab)) {
-            needed.extend(manifest_coverage(manifest).filter(|bucket| !covered.contains(bucket)));
+            needed.extend(
+                manifest_coverage(manifest)
+                    .filter(|bucket| !covered.contains(bucket) && routing_range.contains(bucket)),
+            );
         }
         covered.extend(manifest_coverage(manifest));
     }
@@ -153,16 +164,18 @@ mod tests {
         let vacated = BTreeSet::from([7u64]);
         let old = manifest("old", 1, &(0..10).collect::<Vec<_>>(), &[7, 8]);
         let newer = manifest("newer", 2, &[0, 1, 2], &[8, 9]);
-        assert_eq!(relocation_dump_buckets(&[old.clone(), newer.clone()], &vacated), (3..10).collect());
+        assert_eq!(relocation_dump_buckets(&[old.clone(), newer.clone()], &vacated, 0..=u32::MAX), (3..10).collect());
+        assert_eq!(relocation_dump_buckets(&[old.clone(), newer.clone()], &vacated, 0..=5), (3..=5).collect(),
+            "a bucket outside the shard's range is never asked for");
         let rest = manifest("rest", 3, &(3..10).collect::<Vec<_>>(), &[9]);
-        assert!(relocation_dump_buckets(&[old, newer, rest], &vacated).is_empty(),
+        assert!(relocation_dump_buckets(&[old, newer, rest], &vacated, 0..=u32::MAX).is_empty(),
             "every bucket of the manifest naming the vacated slab is covered by a newer one");
     }
 
     #[test]
     fn a_manifest_naming_no_vacated_slab_asks_for_nothing() {
         let vacated = BTreeSet::from([7u64]);
-        assert!(relocation_dump_buckets(&[manifest("m", 1, &[0, 1], &[8])], &vacated).is_empty());
+        assert!(relocation_dump_buckets(&[manifest("m", 1, &[0, 1], &[8])], &vacated, 0..=u32::MAX).is_empty());
     }
 
     #[test]

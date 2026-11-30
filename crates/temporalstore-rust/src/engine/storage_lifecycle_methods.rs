@@ -958,8 +958,15 @@ impl TemporalEngine {
         } else {
             match list_bucket_dump_manifests_shared_at(&self.index_dir, request.shard_id) {
                 Ok(manifests) => {
+                    let (start, end) = self
+                        .infos
+                        .read()
+                        .expect("info lock poisoned")
+                        .get(&request.shard_id)
+                        .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
+                        .unwrap_or((0, u32::MAX));
                     let needed = relocation_dump_selection::relocation_dump_buckets(
-                        &manifests, &stale_block_slab_set,
+                        &manifests, &stale_block_slab_set, start..=end,
                     );
                     relocation_dump_selection::note_relocation_set(
                         request.shard_id,
