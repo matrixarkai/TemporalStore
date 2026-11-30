@@ -241,6 +241,12 @@ fn undecodable_and_nonmonotonic_records_never_create_a_gate_cache() {
         } else {
             b"not an index record".to_vec()
         };
+        // THE RECORD IS ON DISK WHEN THE STREAM OPENS. The stream keeps the active piece's length
+        // from its own appends, so a frame written behind a live stream is not one it can see --
+        // and no production path writes the active piece except the stream. An undecodable or
+        // out-of-order frame reaches the gate the way it can in a deployment: already in the file
+        // when the stream opens, read by the gate's first, cold walk of the piece.
+        drop(store);
         let path = index_log_path(dir.path(), SHARD);
         OpenOptions::new()
             .append(true)
@@ -248,6 +254,7 @@ fn undecodable_and_nonmonotonic_records_never_create_a_gate_cache() {
             .unwrap()
             .write_all(&crate::log_framing::encode_record(&payload))
             .unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
         for _ in 0..2 {
             let (summary, reads) = measured(&store, 4);
             assert_eq!(summary.records, 9);
