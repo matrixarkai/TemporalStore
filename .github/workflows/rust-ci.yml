@@ -3132,6 +3132,20 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-leadership.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (an unreadable manifest listing destroys no slab, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A failed dump manifest listing refuses the collection round and destroys nothing; it
+          # must not read as "no manifest". Pinned by exact name.
+          t=data_node::tests::an_unreadable_manifest_listing_destroys_no_slab::an_unreadable_manifest_listing_destroys_no_slab
+          cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-listing.log
+          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-listing.log | head -1)
+          if [ "$ran" != "1" ]; then
+            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+            exit 1
+          fi
+          grep -q 'test result: ok. 1 passed' /tmp/pin-listing.log || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (shard lifecycle checked on write without a lock, hard gate)
         timeout-minutes: 20
         run: |

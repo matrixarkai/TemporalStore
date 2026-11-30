@@ -1043,7 +1043,17 @@ pub(super) fn list_bucket_dump_manifests_shared_at(
     index_dir: &std::path::Path,
     shard_id: ShardId,
 ) -> Result<Vec<std::sync::Arc<BucketDumpManifest>>, std::io::Error> {
+    #[cfg(test)]
+    if FAIL_MANIFEST_LISTING_FOR_TEST.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("injected dump manifest listing failure"));
+    }
     list_bucket_dump_manifests_with_policy_at(index_dir, shard_id, false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fails this thread's dump manifest listings (`fail_dump_manifest_listing_for_test`).
+    pub(super) static FAIL_MANIFEST_LISTING_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // Slabs belong to the store, including dumps for shards that are not loaded.
