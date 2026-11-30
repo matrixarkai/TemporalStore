@@ -33,7 +33,7 @@
 //!     list of keys ([`super::block_cache_arc`]). Once a second a tail thread takes up to 1,000 of the
 //!     oldest keys of its fetch list or its active list (alternately), and queues the ones memory
 //!     still holds; once a second a writer puts the queued blocks on the device, skipping any the
-//!     device holds. A block that does not fit the queue is forgotten by the disk tier's policy.
+//!     device holds. A block that does not fit the queue leaves the disk tier, bytes included.
 //!   * A lookup that misses memory looks in the disk tier. A block read from the device is put
 //!     back into memory on the reader's thread before it is answered.
 //!
@@ -202,8 +202,8 @@ impl Tiers {
     }
 
     /// One tail pass: the oldest keys of one list that memory still holds go to the write queue.
-    /// A block that does not fit is forgotten by the disk tier's policy; its device bytes stay
-    /// until a write or a drop.
+    /// A block that does not fit leaves the disk tier, its device bytes included: a key the policy
+    /// no longer names would otherwise keep its bytes on the device with nothing left to delete them.
     fn tail_pass(&self, from_fetch: bool, writes: &SyncSender<Block>) {
         let keys = if from_fetch { self.arc.fetch_tail(TAIL_BATCH) } else { self.arc.active_tail(TAIL_BATCH) };
         for key in keys {
@@ -212,7 +212,7 @@ impl Tiers {
                 writes.try_send((key, block))
             {
                 if let Some(disk) = self.disk.as_ref() {
-                    disk.forget(&key);
+                    disk.delete(&key);
                 }
             }
         }

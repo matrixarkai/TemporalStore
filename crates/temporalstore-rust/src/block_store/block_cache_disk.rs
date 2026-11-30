@@ -149,10 +149,6 @@ impl DiskTier {
         let _ = self.db.delete(key.as_bytes());
     }
 
-    /// Forgets `key` in the policy only; the device keeps its bytes until a write or a drop.
-    pub(crate) fn forget(&self, key: &str) {
-        self.policy.remove(key);
-    }
 
     pub(crate) fn policy_used(&self) -> usize {
         self.policy.used()
