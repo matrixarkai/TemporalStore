@@ -151,13 +151,23 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
     let dump_at = floor.max(engine.latest_bucket_dump_image_bytes(1));
     if now >= dump_at {
         // DIAGNOSIS, on failure only: what the index collector says about the log it left. Run
-        // after the rounds above, so it cannot change what they did.
+        // after the rounds above, so it cannot change what they did. The log's reclaim plan first,
+        // read before the collector runs: whether the frontier is safe, what blocks it, and the
+        // index-log floor it sets against the log's last sequence.
+        let wal = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
         let gc = engine.apply_periodic_index_gc(
             crate::engine::reports::StorageLifecycleRequest { shard_id: 1, ..Default::default() },
             None,
             usize::MAX,
         );
-        panic!("the index log ({now} bytes, from {start_log}) is not under its floor ({dump_at}); per round {lengths:?};             collector: skipped {:?}, retain_from {:?}, removable {} of {} bytes ({} of {} records), threshold {} triggered {},             ratio {} bp (trigger {} bp) triggered {}, safe_to_truncate {}, applied {}, removed {} records, after {} bytes",
+        panic!("the index log ({now} bytes, from {start_log}) is not under its floor ({dump_at}); per round {lengths:?}; \
+            wal plan: safe {}, blockers {:?}, index-log retain_from {} of current {}, wal retain_from {} of current {}, \
+            covered {} uncovered {} buckets, missing generations {:?}; \
+            collector: skipped {:?}, retain_from {:?}, removable {} of {} bytes ({} of {} records), threshold {} triggered {}, \
+            ratio {} bp (trigger {} bp) triggered {}, safe_to_truncate {}, applied {}, removed {} records, after {} bytes",
+            wal.safe_to_reclaim, wal.blocker_reasons, wal.retain_from_index_log_sequence, wal.current_index_log_sequence,
+            wal.retain_from_wal_sequence, wal.current_wal_sequence, wal.covered_bucket_count, wal.uncovered_bucket_count,
+            wal.missing_bucket_generations,
             gc.skipped_reason, gc.retain_from_index_log_sequence, gc.removable_bytes_before, gc.bytes_before,
             gc.removable_records_before_budget, gc.records_before, gc.bytes_threshold, gc.threshold_triggered,
             gc.usage_ratio_basis_points, gc.usage_ratio_trigger_basis_points, gc.usage_ratio_triggered,
