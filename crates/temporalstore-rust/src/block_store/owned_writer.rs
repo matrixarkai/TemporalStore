@@ -2532,7 +2532,9 @@ mod tests {
             .filter(|path| path.is_file())
             .collect();
         assert_eq!(quarantined.len(), 1, "{quarantined:?}");
-        make_unreadable(&quarantined[0]);
+        // The quarantined file is a hard-linked alias the namespace checks by inode, so it is cut
+        // short in place rather than replaced: same file, a header that can no longer be read.
+        fs::OpenOptions::new().write(true).open(&quarantined[0]).unwrap().set_len(4).unwrap();
 
         let reopened = BlockStore::new(root);
         assert_eq!(reopened.read(&nine).unwrap(), b"nine", "{}", recovery_state(&reopened));
