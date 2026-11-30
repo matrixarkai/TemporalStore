@@ -772,6 +772,7 @@ fn an_expiry_round_persists_what_changed() {
     /// Bytes one round wrote for its served-index checkpoint, and the records it removed.
     fn checkpoint_bytes(live_keys: usize, whole_index: bool) -> (u64, usize) {
         let engine = TemporalEngine::default();
+        engine.write_expiry_index_delta_for_test();
         if whole_index {
             engine.flush_whole_expiry_index_for_test();
         }
@@ -1113,6 +1114,7 @@ fn the_expiry_delta_names_what_the_round_removed_and_anchors_no_further() {
     const DUE_KEYS: usize = 5;
 
     let engine = TemporalEngine::default();
+    engine.write_expiry_index_delta_for_test();
     engine.load_shard(1);
     let mut seed = Vec::with_capacity(LIVE_KEYS + DUE_KEYS);
     for index in 0..LIVE_KEYS {
@@ -1267,6 +1269,7 @@ fn logged_expiry_is_admitted_before_a_newer_write_and_stale_append_defers() {
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
     let engine = TemporalEngine::with_local_dirs(1 << 20, dir.path().join("cache"), &blocks, &indexes);
+    engine.write_expiry_index_delta_for_test();
     let _group = crate::index_log::group_write_in_test(true);
     engine.load_shard(SHARD);
     write_keys(&engine, SHARD, vec![(REPLACED.into(), 3_600_000), (REMOVED.into(), 3_600_000)]);
@@ -1378,6 +1381,7 @@ fn expiry_recovery_after_index_failure(fail_admission: bool) {
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
     let engine = TemporalEngine::with_local_dirs(1 << 20, dir.path().join("cache"), &blocks, &indexes);
+    engine.write_expiry_index_delta_for_test();
     let _group = crate::index_log::group_write_in_test(true);
     let _flusher = crate::index_log::flusher_in_test(false);
     engine.load_shard(SHARD);

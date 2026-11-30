@@ -2110,11 +2110,24 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 //
                 // The record carries the exact applied sequence after the tombstones.
                 // The WAL-cut recheck at admission refuses a stale capture.
-                pending_index_flush = shard.checkpoint_wal_sequence().map(|_| {
-                    if self
-                        .expiry_index_flush_whole
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                    {
+                //
+                // ON THE SINGLE-BARRIER PATH (the default) THE ROUND WRITES NO INDEX RECORD: it
+                // writes its log and nothing else. A load there starts from the base image's own
+                // anchor and folds only relocations and the catalog
+                // (`load_durable_index_with_catalog`), so no reader would use the record. The
+                // deletions reach the index through the next dump, which serializes the buckets
+                // the deletions dirtied, and WAL reclaim already treats those buckets as holding an
+                // unknown claim bounded by the dumped frontier. Under legacy recovery the load DOES
+                // fold deltas, and an ordinary write's anchor is already past these tombstones, so
+                // the record is still written there, under this guard, as before.
+                let whole = self
+                    .expiry_index_flush_whole
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let writes_index_record = whole
+                    || !super::wal_single_barrier()
+                    || self.expiry_index_delta_forced.load(std::sync::atomic::Ordering::Relaxed);
+                pending_index_flush = shard.checkpoint_wal_sequence().filter(|_| writes_index_record).map(|_| {
+                    if whole {
                         ExpiryIndexCheckpoint::Whole(Box::new(shard.clone()))
                     } else {
                         // Existing related records are already included in the captured deletion

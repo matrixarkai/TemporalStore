@@ -452,6 +452,10 @@ pub struct TemporalEngine {
     /// everything, measured in the same process on the same fixture. Without it a guard
     /// asserting flat bytes would pass just as well against a round that stopped writing.
     expiry_index_flush_whole: Arc<std::sync::atomic::AtomicBool>,
+    /// Test switch: an expiry round writes its index-log delta even on the single-barrier path,
+    /// as the legacy-recovery path does, so the tests of that delta's admission keep a subject.
+    /// The legacy switch itself is read once per process and cannot be set per test.
+    expiry_index_delta_forced: Arc<std::sync::atomic::AtomicBool>,
     /// Whether loading a shard warms the in-memory cache tier from the block store as part of
     /// the load, rather than leaving it to be warmed in the background.
     ///

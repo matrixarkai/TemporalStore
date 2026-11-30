@@ -446,6 +446,50 @@ fn a_read_hides_an_expired_key_and_the_expirer_removes_it() {
     );
 }
 
+/// ON THE SINGLE-BARRIER PATH AN EXPIRE ROUND WRITES NO INDEX RECORD, AND THE KEY STAYS GONE.
+///
+/// The round writes its log only. A load starts from the base image's anchor and replays the log,
+/// so the deletion is re-derived from the round's WAL record even though no index record names
+/// it, and an ordinary write after the round does not bring the key back. Here: a due key is
+/// expired by one periodic round, an unrelated key is written after it, nothing is dumped, and
+/// the engine is reopened over the same directories.
+#[test]
+fn an_expired_key_stays_gone_across_a_restart_with_no_index_record_and_no_dump() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let engine = TemporalEngine::with_local_dirs(
+            64 * 1024, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        engine
+    };
+    let engine = open();
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSetEx { key: "due".into(), value: b"v".to_vec(), ttl_ms: 1 },
+    }).status.ok);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let report = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        shard_id: 1, max_hot_buckets_per_round: 100, max_cold_buckets_per_round: 0,
+        load_cold_buckets: false,
+    }).unwrap();
+    assert_eq!(report.expired_records_removed, 1, "{report:?}");
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "after".into(), value: b"w".to_vec() },
+    }).status.ok);
+    engine.write_ahead_log_store().flush(1).unwrap();
+    drop(engine);
+
+    let reopened = open();
+    reopened.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 reloaded");
+        assert!(!shard.strings().contains_key("due"), "the expired key came back after a restart");
+        assert!(!shard.expires_at_ms().contains_key("due"), "its deadline came back after a restart");
+        assert!(shard.strings().contains_key("after"), "the write after the round was lost");
+    });
+}
+
 /// Keys of the form `{prefix}-{n}` that route into `bucket`, `count` of them.
 fn keys_in_bucket(engine: &TemporalEngine, prefix: &str, bucket: u32, count: usize) -> Vec<String> {
     (0..)
