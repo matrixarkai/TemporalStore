@@ -4572,6 +4572,39 @@ impl LocalWriteAheadLogStore {
         Some(total.saturating_sub(through))
     }
 
+    /// Bytes appended FROM `sequence` on, that record INCLUDED: what is still owed by a dirty
+    /// bucket whose oldest undumped write is `sequence`.
+    ///
+    /// [`Self::appended_len_since_sequence`] answers for a sequence already dumped through, so it
+    /// excludes that record; asked about a claim it left out the claim's own record, and when the
+    /// oldest dirty bucket held the newest record the dump gate read 0 with a bucket still dirty.
+    ///
+    /// The mark taken is the last one strictly BEFORE the record, so the answer is never fewer
+    /// bytes than are owed and at most one mark stride (`BYTE_MARK_STRIDE`) more. With no mark
+    /// before it, every byte this process appended: a lower bound when the record predates the
+    /// process, which the caller's counter covers. `None` when the shard has no marks.
+    pub fn appended_len_from_sequence(&self, shard_id: ShardId, sequence: u64) -> Option<u64> {
+        let writer = self.shard_writer(shard_id);
+        let inner = writer.lock_inner_raw();
+        let marks = inner.byte_marks_by_shard.get(&shard_id)?;
+        #[cfg(test)]
+        let exclusive = std::env::var_os("TS_PLANT_UNDUMPED_EXCLUSIVE").is_some();
+        #[cfg(not(test))]
+        let exclusive = false;
+        let at = if exclusive {
+            marks.partition_point(|(mark_sequence, _)| *mark_sequence <= sequence)
+        } else {
+            marks.partition_point(|(mark_sequence, _)| *mark_sequence < sequence)
+        };
+        let through = match at.checked_sub(1) {
+            Some(index) => marks.get(index)?.1,
+            None if exclusive => return None,
+            None => 0,
+        };
+        let total = inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
+        Some(total.saturating_sub(through))
+    }
+
     /// Seed the undumped-bytes counter from what is already on disk above `sequence`.
     ///
     /// The counter counts appends in this process, so a shard opened over a log that a previous

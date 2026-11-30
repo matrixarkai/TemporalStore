@@ -200,3 +200,24 @@ fn an_unknown_tail_gets_no_fence_and_explicit_reset_keeps_old_fences_harmless() 
     assert!(store.mark_dumped_through(&old));
     assert_eq!(store.undumped_len_since_dump(1), tail.size);
 }
+
+/// A DIRTY BUCKET'S OWN RECORD IS OWED. Asked from a claim, the count includes the claim's record:
+/// with the oldest dirty bucket holding the newest record it is that record's size, not 0, which is
+/// what left a capped drain's last bucket undumped behind a gate that read nothing owed. The
+/// planted fault `TS_PLANT_UNDUMPED_EXCLUSIVE` restores the exclusive bound and must turn this red.
+#[test]
+fn bytes_owed_from_a_claim_include_the_claims_own_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(dir.path());
+    let first = append(&store, 1, 1);
+    let second = append(&store, 1, 2);
+    let last = append(&store, 1, 3);
+    // The newest record alone: owed, so never 0.
+    let newest = store.appended_len_from_sequence(1, last.current_sequence).unwrap();
+    assert!(newest >= last.size && last.size > 0, "owed {newest} from the newest record of {} bytes", last.size);
+    // From the first: every record, the first included.
+    let all = store.appended_len_from_sequence(1, first.current_sequence).unwrap();
+    assert!(all >= first.size + second.size + last.size, "owed {all}");
+    // CONTROL: the dumped-through count is still exclusive, so the two answer different questions.
+    assert_eq!(store.appended_len_since_sequence(1, last.current_sequence), Some(0));
+}

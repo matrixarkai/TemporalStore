@@ -1660,7 +1660,8 @@ impl TemporalEngine {
             .filter(|wal_claim| *wal_claim > 0)
             .min();
         let from_claims = placed_oldest.and_then(|oldest| {
-            self.wal_store.appended_len_since_sequence(shard_id, oldest)
+            // FROM the oldest claim, its own record included: that record is undumped.
+            self.wal_store.appended_len_from_sequence(shard_id, oldest)
         });
         match from_claims {
             Some(bytes) if claims.values().all(|(wal_claim, _)| *wal_claim > 0) => bytes,
