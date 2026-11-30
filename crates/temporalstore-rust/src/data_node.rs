@@ -218,6 +218,15 @@ pub struct DataNodeRuntimeStats {
     /// gate: the dirty buckets the reclaim_wal stage's per-round cap left behind.
     #[serde(default)]
     pub storage_manager_index_dumps_by_wal_gate: u64,
+    /// Dumps the reclaim_wal stage wrote because the index log outgrew max(1 MiB, the last
+    /// image) while the write-ahead log's byte gate was still closed. Capped like every dump
+    /// that stage writes.
+    #[serde(default)]
+    pub storage_manager_wal_stage_dumps_forced_by_index_log: u64,
+    /// Gauge, as of the last round: index-log bytes past max(1 MiB, the last image), the length at
+    /// which a dump is forced. Zero while the log is under it.
+    #[serde(default)]
+    pub storage_manager_index_log_bytes_over_floor: u64,
     #[serde(default)]
     pub storage_manager_evict_runs: u64,
     /// Dumps that failed and were left for a later round. `dump_runs` counts the ones that
@@ -499,6 +508,14 @@ fn data_node_storage_lifecycle_metrics(stats: &DataNodeRuntimeStats) -> BTreeMap
     metrics.insert(
         "storage_manager_index_dump_wal_gate_count".to_string(),
         stats.storage_manager_index_dumps_by_wal_gate,
+    );
+    metrics.insert(
+        "storage_manager_wal_stage_dump_forced_index_log_count".to_string(),
+        stats.storage_manager_wal_stage_dumps_forced_by_index_log,
+    );
+    metrics.insert(
+        "storage_manager_index_log_bytes_over_floor".to_string(),
+        stats.storage_manager_index_log_bytes_over_floor,
     );
     metrics.insert(
         "storage_manager_delayed_destroy_count".to_string(),
@@ -2464,6 +2481,8 @@ struct MutableRuntimeStats {
     storage_manager_index_gc_runs: u64,
     storage_manager_index_dumps_forced_by_index_log: u64,
     storage_manager_index_dumps_by_wal_gate: u64,
+    storage_manager_wal_stage_dumps_forced_by_index_log: u64,
+    storage_manager_index_log_bytes_over_floor: u64,
     storage_manager_evict_runs: u64,
     storage_manager_failed_rounds: u64,
     storage_manager_stage_skips: u64,
