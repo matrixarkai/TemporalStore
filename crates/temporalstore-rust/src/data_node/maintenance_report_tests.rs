@@ -234,6 +234,9 @@ fn a_compaction_step_returns_when_its_budget_is_spent_and_the_pass_resumes() {
         enable_block_compaction: true,
         stale_block_slab_pressure: 1,
         reclaimable_physical_bytes_pressure: 1,
+        // Half the seeded keys are overwritten, which is not below half: lift the gate so any dead
+        // byte opens it, as these fixtures are about stepping, not about the gate.
+        compaction_space_utility_threshold_basis_points: 10_000,
         ..options()
     };
     let context = StageContext { options: &options, plan: None };
@@ -287,6 +290,76 @@ fn a_compaction_step_returns_when_its_budget_is_spent_and_the_pass_resumes() {
     assert_eq!(idle.progress, StageProgress::Idle);
 }
 
+/// COMPACTION RUNS ONLY WHILE LESS THAN HALF OF THE SEALED BYTES ARE LIVE.
+///
+/// Thirty-two keys on one slab, sealed. With a quarter of them overwritten the slab is three
+/// quarters live: there IS dead space and stale-slab pressure says so, but the store is mostly live,
+/// so the step must stay idle and start no pass. With three quarters overwritten the slab is a
+/// quarter live and the step must start a pass. Both checks read the gate first, so a failure says
+/// whether the gate or the stage disagreed.
+#[test]
+fn compaction_waits_until_less_than_half_the_sealed_bytes_are_live() {
+    use super::compaction_stage::{compaction_space_utility_due, stale_block_pressure, CompactionCursor, CompactionStage};
+    use super::round_budget::{BoundedStage, StageBudget, StageContext, StageProgress};
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded(dir.path());
+    runtime.engine().block_store().roll_slab().unwrap();
+    let overwrite = |keys: std::ops::Range<usize>| {
+        for i in keys {
+            let response = runtime.engine().execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("key-{i}"), value: vec![42; 96] },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+        }
+    };
+    let options = StorageManagerOptions {
+        enable_block_compaction: true,
+        stale_block_slab_pressure: 1,
+        reclaimable_physical_bytes_pressure: 1,
+        ..options()
+    };
+    assert_eq!(
+        options.compaction_space_utility_threshold_basis_points,
+        crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS,
+        "the fixture must run at the shipped threshold"
+    );
+    let context = StageContext { options: &options, plan: None };
+    let stage = CompactionStage::new(&runtime);
+
+    // A quarter dead: pressure, but not below half.
+    overwrite(0..8);
+    runtime.engine().publish_block_slab_live_bytes();
+    let (pressure, _) = runtime.storage_manager_pressure_snapshot_with_report_details(1, &options, false);
+    assert!(
+        stale_block_pressure(&pressure, &options),
+        "CONTROL: the old trigger would have run here, or this arm proves nothing: {pressure:?}"
+    );
+    assert!(
+        !compaction_space_utility_due(&runtime, &options),
+        "a store three quarters live opened the gate"
+    );
+    let mut cursor = CompactionCursor::default();
+    let mut budget = StageBudget::new(std::time::Duration::from_secs(60), 200);
+    let idle = stage.step(1, &mut cursor, &mut budget, &context);
+    assert_eq!(idle.progress, StageProgress::Idle, "a mostly live store started a pass");
+    assert!(!runtime.engine().compaction_pass_in_flight(1));
+
+    // Three quarters dead: below half, a pass starts.
+    overwrite(8..24);
+    runtime.engine().publish_block_slab_live_bytes();
+    assert!(
+        compaction_space_utility_due(&runtime, &options),
+        "a store a quarter live kept the gate closed"
+    );
+    let mut cursor = CompactionCursor::default();
+    let mut budget = StageBudget::new(std::time::Duration::from_secs(60), 200);
+    let ran = stage.step(1, &mut cursor, &mut budget, &context);
+    assert_ne!(ran.progress, StageProgress::Idle, "a mostly dead store started no pass");
+    assert!(ran.status.ok, "{:?}", ran.status);
+}
+
 /// A tick-mode compaction step is exported under the same stage name a whole round uses, so the
 /// scrape shows its busy time and longest step. A step that left the timing table alone ran
 /// compaction and exported nothing for it.
@@ -313,6 +386,9 @@ fn a_tick_compaction_step_is_timed_under_the_compaction_stage_name() {
         enable_block_compaction: true,
         stale_block_slab_pressure: 1,
         reclaimable_physical_bytes_pressure: 1,
+        // Half the seeded keys are overwritten, which is not below half: lift the gate so any dead
+        // byte opens it, as these fixtures are about stepping, not about the gate.
+        compaction_space_utility_threshold_basis_points: 10_000,
         ..options()
     };
     assert!(

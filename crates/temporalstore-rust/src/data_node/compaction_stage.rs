@@ -32,8 +32,8 @@ pub(crate) struct CompactionCursor {
     drain_block_slab_ids: Option<BTreeSet<u64>>,
 }
 
-/// Whether the shard's slab pressure calls for compaction. One definition, read by the whole round
-/// and by this stage, so the two cannot disagree about when a pass is worth starting.
+/// Whether the shard's slab pressure calls for the block collector. Compaction no longer reads it: it
+/// gates on [`compaction_space_utility_due`].
 pub(super) fn stale_block_pressure(
     pressure: &StorageManagerPressureSnapshot,
     options: &StorageManagerOptions,
@@ -41,6 +41,22 @@ pub(super) fn stale_block_pressure(
     pressure.stale_block_slab_count >= options.stale_block_slab_pressure.max(1)
         || pressure.reclaim_candidate_count >= options.stale_block_slab_pressure.max(1)
         || pressure.reclaimable_physical_bytes >= options.reclaimable_physical_bytes_pressure.max(1)
+}
+
+/// Whether compaction is due: the store's space utility -- live bytes over the bytes of every sealed
+/// slab -- strictly below `compaction_space_utility_threshold_basis_points`. ONE home for the
+/// formula: it is `BlockStore::reclaim_gate`, which reads the live tally the index keeps per slab, so
+/// it costs one pass over the slab catalog and no shard walk. An unknown tally is due.
+pub(crate) fn compaction_space_utility_due(
+    runtime: &DataNodeRuntime,
+    options: &StorageManagerOptions,
+) -> bool {
+    runtime
+        .inner
+        .engine
+        .block_store()
+        .reclaim_gate(options.compaction_space_utility_threshold_basis_points)
+        .due
 }
 
 pub(crate) struct CompactionStage<'a> {
@@ -66,11 +82,13 @@ impl<'a> CompactionStage<'a> {
     }
 
     /// The slabs to drain, or `None` when this shard needs no pass: compaction is off, the node
-    /// follows the shard, there is no slab pressure, or no object holds a block on a slab that is
-    /// being emptied. The same four questions the whole round asks, in the same order.
+    /// follows the shard, the store's space utility is not below the threshold, or no object holds a
+    /// block on a slab that is being emptied. The same four questions the whole round asks, in the
+    /// same order.
     fn drain_set(&self, shard: ShardId, options: &StorageManagerOptions) -> Option<BTreeSet<u64>> {
         if !options.enable_block_compaction
             || self.runtime.shard_leadership(shard).is_known_not_leading()
+            || !compaction_space_utility_due(self.runtime, options)
         {
             return None;
         }
@@ -81,11 +99,9 @@ impl<'a> CompactionStage<'a> {
         // 300k keys, 0.2 s at 100k), so a quiet round grew with the corpus. The slab fields the gate
         // reads (`stale_block_slab_count`, `reclaim_candidate_count`, `reclaimable_physical_bytes`
         // and the candidates themselves) are the same in both forms.
-        let (pressure, plan) =
+        let (_pressure, plan) =
             self.runtime.storage_manager_pressure_snapshot_with_report_details(shard, options, false);
-        if !stale_block_pressure(&pressure, options)
-            || crate::engine::compaction_relocatable_block_refs(&plan.reclaim_candidates) == 0
-        {
+        if crate::engine::compaction_relocatable_block_refs(&plan.reclaim_candidates) == 0 {
             return None;
         }
         Some(crate::engine::compaction_drain_block_slab_ids(&plan.reclaim_candidates))
