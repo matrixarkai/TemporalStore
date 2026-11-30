@@ -132,7 +132,7 @@ fn default_recovery_copies_no_manifest_and_repacks_only_the_selected_image() {
         fs::write(reader.index_path(1), served_bytes).unwrap();
 
         reset_bucket_dump_manifest_io_counts();
-        let picked = durable_recovery_bucket_dump_manifest_shared_at(&reader.index_dir, 1).unwrap();
+        let picked = durable_recovery_bucket_dump_manifest_shared_at(&reader.index_dir, 1).unwrap().unwrap();
         assert_eq!(picked.manifest_id, manifest.manifest_id, "{case}");
         let counts_before = bucket_dump_manifest_io_counts();
         let repacks_before = state::thread_repack_calls();

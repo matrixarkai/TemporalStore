@@ -587,7 +587,10 @@ impl TemporalEngine {
         let mut wal_proof = None;
         // Use the highest durable WAL frontier, not the last manifest in index-log order:
         // WAL reclamation can already have removed records covered by an earlier manifest.
-        if let Some(manifest) = durable_recovery_bucket_dump_manifest_shared_at(&self.index_dir, shard_id)
+        // FAIL CLOSED: a listing that cannot be read refuses the load rather than reading as "no dump".
+        let recovery_manifest = durable_recovery_bucket_dump_manifest_shared_at(&self.index_dir, shard_id)
+            .map_err(|err| super::bucket_dump_manifest_methods::refuse_load_on_unreadable_listing(shard_id, err))?;
+        if let Some(manifest) = recovery_manifest
             .filter(|manifest| manifest.wal_sequence > watermark || (manifest.version == 4 && manifest.wal_sequence == watermark))
         {
             match installable_image(&manifest).map_err(|error| error.to_string())
