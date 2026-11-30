@@ -11519,12 +11519,13 @@ fn drain_fixture(
                 response.status
             );
         }
-        // An explicit target rather than the process-wide one: no env var is touched, so no other
-        // test in this process inherits a small slab.
+        // Roll the SHARD'S writer, which is the one its string writes go through. Rolling the
+        // store-wide writer here left every batch on one slab, so the holed slab was the whole
+        // shard and the fixture's own margin check failed.
         engine
             .block_store()
-            .prepare_next_slab_with_target(1)
-            .expect("rolling a slab between batches should succeed");
+            .roll_slab_for_shard(1)
+            .expect("rolling the shard's slab between batches should succeed");
     }
     let slabs = engine
         .live_block_slab_ids(1)
