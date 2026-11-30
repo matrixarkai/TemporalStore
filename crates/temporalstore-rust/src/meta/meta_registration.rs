@@ -91,8 +91,12 @@ impl SingleNodeMeta {
             .map(|server| server.registered_at_ms)
             .filter(|first| *first != 0)
             .unwrap_or(request.registered_at_ms);
-        let grpc_changed = state.servers.get(&request.server_addr)
-            .and_then(|server| server.grpc_addr.as_ref()) != request.grpc_addr.as_ref();
+        let placement_changed = state.servers.get(&request.server_addr).is_none_or(|server| {
+            server.state != MetaEntityState::Normal
+                || server.reboot_detected
+                || server.grpc_addr != request.grpc_addr
+                || server.location != request.location
+        });
         let server_addr = request.server_addr.clone();
         let previous_raft_shards = state.servers.get(&server_addr)
             .map(|server| raft_reports(&server.shard_states).map(|report| report.0).collect::<Vec<_>>())
@@ -154,7 +158,7 @@ impl SingleNodeMeta {
         if !previous_raft_shards.is_empty() {
             update_data_raft_reporters(&mut state, &server_addr, &previous_raft_shards, &[]);
         }
-        if grpc_changed {
+        if placement_changed {
             let topology_version = state.topology_version;
             for table in state.tables.values_mut() {
                 table.info.topology_version = topology_version;

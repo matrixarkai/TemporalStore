@@ -10039,11 +10039,29 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         assert!(request.old_topology_version > topology_version);
         assert!(meta.get_table_topology(request.clone()).unchanged);
 
-        assert!(meta.unfreeze_server(primary).status.ok);
-        let restored = meta.get_table_topology(request);
+        assert!(meta.unfreeze_server(primary.clone()).status.ok);
+        let restored = meta.get_table_topology(request.clone());
         assert!(restored.status.ok);
         assert!(!restored.unchanged);
         assert_eq!(restored.shards[0].primary.as_deref(), Some("s1"));
+
+        assert!(meta.freeze_server(primary).status.ok);
+        let withdrawn = meta.get_table_topology(request.clone());
+        request.old_topology_version = withdrawn.table.unwrap().topology_version;
+        let registration = meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
+            registered_at_ms: 0,
+            numa_nodes: Vec::new(),
+            server_addr: "s1".to_string(),
+            node_id: 1,
+            location: "z1".to_string(),
+            binary_version: String::new(),
+        });
+        assert!(registration.status.ok);
+        let rejoined = meta.get_table_topology(request);
+        assert!(rejoined.status.ok);
+        assert!(!rejoined.unchanged);
+        assert_eq!(rejoined.shards[0].primary.as_deref(), Some("s1"));
     }
 
     #[test]
