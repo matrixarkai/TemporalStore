@@ -2456,7 +2456,7 @@ jobs:
             engine::window_reduce_rank::tests::options::the_anchored_window_spans_exactly_its_duration_and_a_duration_of_zero_holds_nothing \
             engine::window_reduce_rank::tests::options::an_anchor_on_any_window_but_last_is_refused_and_a_request_anchor_is_accepted_on_all \
             engine::window_reduce_rank::tests::options::a_read_that_uses_no_option_answers_what_compile_has_always_answered \
-            engine::window_reduce_rank::tests::decay::recency_outweighs_volume_exactly_when_the_half_life_says_it_does \
+            engine::window_reduce_rank::tests::decay::recency_beats_volume_exactly_when_the_half_life_says_it_does \
             engine::window_reduce_rank::tests::decay::a_decayed_sum_is_the_hand_computed_total_as_of_the_newest_sample_of_the_window \
             engine::window_reduce_rank::tests::decay::a_decay_reads_the_values_the_samples_store_and_not_the_lanes_reduction \
             engine::window_reduce_rank::tests::decay::a_decay_equals_an_independent_fold_exactly_on_whole_half_lives_and_closely_otherwise \
