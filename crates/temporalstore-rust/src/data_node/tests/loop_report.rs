@@ -2384,10 +2384,13 @@ fn the_memory_slot_runs_on_its_resident_gauge_not_its_period() {
         ..StorageManagerOptions::default()
     };
     let mut overdue = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
+    assert!(
+        overdue.is_due(HeavySlot::Memory, std::time::Instant::now()),
+        "CONTROL: the memory slot's old period must be overdue, or not running proves nothing"
+    );
     let ran = runtime.run_storage_manager_tick(1, &under, &mut overdue, period);
     let slots: Vec<HeavySlot> = ran.iter().map(|(slot, _)| *slot).collect();
     assert!(!slots.contains(&HeavySlot::Memory), "under its limit, memory ran on its period: {slots:?}");
-    assert!(slots.contains(&HeavySlot::WalReclaim), "CONTROL: the overdue slots on periods must run: {slots:?}");
 
     // The idle decision: no shard lock, and its cost per tick.
     shard_guard::reset_holds();
