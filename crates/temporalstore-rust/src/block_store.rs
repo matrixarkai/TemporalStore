@@ -18,6 +18,8 @@ mod slab_manifest;
 mod slab_manifest_wire;
 mod slab_reports;
 mod owned_writer;
+#[cfg(test)]
+pub(crate) use owned_writer::take_owned_slab_writes_for_test;
 mod slab_record;
 use slab_record::{SlabCatalog, SlabView, SlabWriterLease, AppendAccounting};
 mod catalog_publication;

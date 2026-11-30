@@ -1305,3 +1305,32 @@ fn a_writer_waits_less_for_a_sliced_pass_than_for_a_whole_round() {
         whole.max_wait_us
     );
 }
+
+/// A ROUND WRITES ITS BLOCKS ONCE. Every block a slice moves is read and encoded again for the target
+/// slab, then the slice hands all of them to the block store in one call: one `write` into the slab
+/// for the round, not one per block. Appending each block as it is encoded (one `write` per moved
+/// block) turns this red, because the pass moves several dozen blocks in a handful of rounds.
+#[test]
+fn a_compaction_round_writes_the_blocks_it_moves_in_one_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (expected, drain) = seed(&engine, 60);
+    let _ = crate::block_store::take_owned_slab_writes_for_test();
+    let _ = super::super::compaction::take_round_writes_for_test();
+    engine.compact_shard_blocks_draining_sliced(1, drain, 32).unwrap();
+    let slab_writes = crate::block_store::take_owned_slab_writes_for_test();
+    let rounds = super::super::compaction::take_round_writes_for_test();
+    let mut moved = 0usize;
+    engine.index_log_store.for_each_delta_record_above_anchor(1, 0, 0, |record| {
+        moved += record.relocated_from.len();
+    }).expect("the durable relocation log must decode completely");
+    eprintln!("ROUND_WRITES moved={moved} rounds={rounds} slab_writes={slab_writes}");
+    assert!(rounds > 0, "the pass must have moved something");
+    assert!(moved >= 4 * rounds, "the fixture must move several blocks per round: moved {moved} in {rounds} rounds");
+    assert_eq!(
+        slab_writes, rounds,
+        "each round must write its blocks into the slab once: {slab_writes} writes for {rounds} rounds and {moved} moved blocks"
+    );
+    assert_every_key_reads(&engine, &expected, "after the pass");
+    assert_index_agrees(&engine, "after the pass");
+}
