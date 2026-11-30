@@ -223,6 +223,10 @@ pub(crate) struct ShardRoundState {
     backoff: [Option<(u32, u64)>; HeavySlot::ALL.len()],
     /// When this shard's tick last republished the per-slab live tally the slab gate reads.
     pub(crate) last_slab_tally_publish: Option<Instant>,
+    /// Page collection's filesystem-read inputs (quarantine past grace, a covered sealed log
+    /// piece) as last read, and when. Re-read at most once a second, and after a page round
+    /// that changed something.
+    pub(crate) page_listing_inputs: Option<(Instant, bool)>,
     #[allow(dead_code)]
     pub(crate) cursors: StageCursors,
 }
@@ -241,6 +245,7 @@ impl ShardRoundState {
             next_due,
             backoff: [None; HeavySlot::ALL.len()],
             last_slab_tally_publish: None,
+            page_listing_inputs: None,
             cursors: StageCursors::default(),
         }
     }

@@ -107,6 +107,9 @@ fn record_purge_work(
     report.refresh_public_lifecycle_metrics();
 }
 
+/// How often the tick re-reads page collection's directory-listing inputs.
+pub(crate) const PAGE_LISTING_INPUTS_INTERVAL: Duration = Duration::from_secs(1);
+
 /// How often the tick republishes the per-slab live tally the slab gate reads.
 pub(crate) const SLAB_TALLY_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -2552,8 +2555,16 @@ fn record_pressure_phases(
             .last_slab_tally_publish
             .is_none_or(|at| at.elapsed() >= SLAB_TALLY_PUBLISH_INTERVAL);
         if tally_due && (options.enable_block_gc || options.enable_block_compaction) {
+            let started = std::time::Instant::now();
             self.inner.engine.publish_block_slab_live_bytes();
+            let took_us = started.elapsed().as_micros() as u64;
             state.last_slab_tally_publish = Some(std::time::Instant::now());
+            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+            stats.storage_manager_slab_tally_publishes += 1;
+            stats.storage_manager_slab_tally_publish_us_total =
+                stats.storage_manager_slab_tally_publish_us_total.saturating_add(took_us);
+            stats.storage_manager_slab_tally_publish_us_max =
+                stats.storage_manager_slab_tally_publish_us_max.max(took_us);
         }
         let mut ran = Vec::new();
         // EVERY STAGE THAT HAS WORK THIS TICK, IN THE ORDER THE STAGES ALWAYS RUN: write-ahead log,
@@ -2568,6 +2579,17 @@ fn record_pressure_phases(
                 HeavySlot::Compaction if state.cursors.compaction.in_pass() => SlotGate::Counter(true),
                 // A page-collection scan underway resumes on every tick until its window is done.
                 HeavySlot::PageGc if state.cursors.page.after_slab_id.is_some() => SlotGate::Counter(true),
+                HeavySlot::PageGc => {
+                    let listings = match state.page_listing_inputs {
+                        Some((at, work)) if at.elapsed() < PAGE_LISTING_INPUTS_INTERVAL => work,
+                        _ => {
+                            let work = self.page_listing_inputs(shard_id, options);
+                            state.page_listing_inputs = Some((std::time::Instant::now(), work));
+                            work
+                        }
+                    };
+                    SlotGate::Counter(listings || self.page_slab_gate(options))
+                }
                 _ => self.slot_gate(shard_id, options, slot),
             };
             let run = match gate {
@@ -2587,6 +2609,9 @@ fn record_pressure_phases(
                 continue;
             }
             let report = self.run_storage_manager_slot_step(shard_id, options, state, period, slot);
+            if slot == HeavySlot::PageGc && slot_made_progress(slot, &report) {
+                state.page_listing_inputs = None;
+            }
             if matches!(gate, SlotGate::Counter(_)) {
                 if slot_made_progress(slot, &report) {
                     state.clear_backoff(slot);
@@ -2696,17 +2721,33 @@ fn record_pressure_phases(
     ///     itself applies). The dump's sequence bounds the pass's retain point from above, so a
     ///     piece it does not cover the pass would not drop either.
     pub(crate) fn page_slot_gate(&self, shard_id: ShardId, options: &StorageManagerOptions) -> bool {
+        self.page_slab_gate(options) || self.page_listing_inputs(shard_id, options)
+    }
+
+    /// The slab half of the page gate: the published live fraction over noncurrent slabs.
+    pub(crate) fn page_slab_gate(&self, options: &StorageManagerOptions) -> bool {
+        options.enable_block_gc
+            && self
+                .inner
+                .engine
+                .block_store()
+                .reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS)
+                .due
+    }
+
+    /// The listing half of the page gate: a quarantined slab past its grace, or the oldest sealed
+    /// log piece below the newest dump. Directory listings, so the tick asks at most once a second.
+    pub(crate) fn page_listing_inputs(&self, shard_id: ShardId, options: &StorageManagerOptions) -> bool {
         if !options.enable_block_gc {
             return false;
         }
+        self.inner
+            .stats
+            .lock()
+            .expect("runtime stats lock poisoned")
+            .storage_manager_page_listing_reads += 1;
         let engine = &self.inner.engine;
         let store = engine.block_store();
-        if store
-            .reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS)
-            .due
-        {
-            return true;
-        }
         let grace_ms = options.block_gc_delayed_destroy_grace_ms;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

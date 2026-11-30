@@ -310,3 +310,51 @@ fn page_collection_runs_on_the_tick_its_gate_opens_and_an_idle_store_takes_no_lo
         "an idle store ran page collection on its old period"
     );
 }
+
+/// A CLOSED SLAB GATE RE-OPENS WITHIN A SECOND OF LIVE BYTES FALLING. The gate reads the published
+/// per-slab tally, which the tick republishes at most once a second; between publishes it reads the
+/// old figure. On a mostly-live store the gate reads closed; every key is then overwritten, so the
+/// sealed slabs' blocks go stale, and right after that the gate still reads closed (CONTROL: the
+/// tally is stale, so the republish is what this test is about). Ticks then run, and page
+/// collection must start within one republish interval (plus a tick) of the fall. Without the
+/// republish it would never start.
+#[test]
+fn a_closed_slab_gate_reopens_within_a_second_of_live_bytes_falling() {
+    let options = StorageManagerOptions::default();
+    let period = Duration::from_secs(600);
+    let runtime = seeded_over(2000);
+    let _ = runtime.engine().block_store().roll_slab_for_shard(SHARD);
+    let mut state = ShardRoundState::new(Instant::now(), period);
+    runtime.run_storage_manager_tick(SHARD, &options, &mut state, period);
+    assert!(!runtime.page_slab_gate(&options), "CONTROL: the mostly-live store must start with the gate closed");
+
+    let engine = runtime.engine();
+    for index in 0..2000 {
+        engine.execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringSet { key: format!("window-{index:06}"), value: vec![b'w'; 96] },
+        });
+    }
+    let _ = engine.block_store().roll_slab_for_shard(SHARD);
+    let fell_at = Instant::now();
+    assert!(
+        !runtime.page_slab_gate(&options),
+        "CONTROL: right after the fall the published tally must still read the old live bytes"
+    );
+
+    let mut opened_after = None;
+    while fell_at.elapsed() < Duration::from_secs(3) {
+        let ran = runtime.run_storage_manager_tick(SHARD, &options, &mut state, period);
+        if ran.iter().any(|(slot, _)| *slot == HeavySlot::PageGc) {
+            opened_after = Some(fell_at.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let opened_after = opened_after.expect("page collection never started after live bytes fell");
+    eprintln!("SLAB_GATE_REOPENED_AFTER_MS={}", opened_after.as_millis());
+    assert!(
+        opened_after <= Duration::from_millis(1_100),
+        "the gate re-opened {opened_after:?} after the fall, past one republish interval"
+    );
+}

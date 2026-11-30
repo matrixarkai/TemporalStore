@@ -80,6 +80,10 @@ impl DataNodeRuntime {
             storage_manager_stage_skip_reasons: stats.storage_manager_stage_skip_reasons.clone(),
             storage_manager_overrun_rounds: stats.storage_manager_overrun_rounds,
             storage_manager_slot_backoffs: stats.storage_manager_slot_backoffs,
+            storage_manager_slab_tally_publishes: stats.storage_manager_slab_tally_publishes,
+            storage_manager_slab_tally_publish_us_total: stats.storage_manager_slab_tally_publish_us_total,
+            storage_manager_slab_tally_publish_us_max: stats.storage_manager_slab_tally_publish_us_max,
+            storage_manager_page_listing_reads: stats.storage_manager_page_listing_reads,
             storage_manager_retention_owners_configured: stats
                 .storage_manager_retention_owners_configured,
             storage_manager_round_us_total: stats.storage_manager_round_us_total,
