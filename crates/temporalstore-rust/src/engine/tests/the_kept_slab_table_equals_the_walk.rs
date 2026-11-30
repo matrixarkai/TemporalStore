@@ -242,6 +242,13 @@ fn the_kept_table_equals_the_walk_through_expire_drained_compaction_and_purge() 
     agree(&engine, "after the expire stage");
 
     // DRAINED COMPACTION: the mover the periodic loop runs, over every sealed slab.
+    //
+    // The expired and emptied containers stay in the index as deleted, dirty entries until a dump
+    // records their removal, and those entries keep their slab live; a drain has nothing of
+    // theirs to move. So the index is dumped first, as a collection round dumps it before it
+    // collects, and only then is every live block expected off the drained slabs.
+    let _ = engine.dump_index_catalog(1);
+    agree(&engine, "after the index dump that records the removals");
     engine.block_store().roll_slab().unwrap();
     let current = engine.block_store().current_block_slab_id();
     let drain: std::collections::BTreeSet<u64> = engine
