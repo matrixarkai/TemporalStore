@@ -576,6 +576,9 @@ mod recovery_coverage_tests;
 #[cfg(test)]
 #[path = "wal/whole_sealed_pieces_tests.rs"]
 mod whole_sealed_pieces_tests;
+#[cfg(test)]
+#[path = "wal/sealed_wal_pieces_tests.rs"]
+mod sealed_wal_pieces_tests;
 
 #[cfg(test)]
 mod every_result_can_be_found_again_tests {
@@ -5023,6 +5026,50 @@ impl LocalWriteAheadLogStore {
             .unwrap_or_default()
     }
 
+    /// Every SEALED piece of a shard's log, oldest first: where it starts, the records it holds,
+    /// and its size. The piece being written is not listed.
+    ///
+    /// For the log's space accounting and for a collector that retires whole pieces. A piece's start
+    /// is in its name; its first sequence costs one read of its first record; its last sequence is
+    /// the next piece's first minus one, because sequences ascend strictly across pieces, so no
+    /// piece is decoded whole except when no later piece names a first record. The log's mutex is
+    /// held only to read the root path: every file read happens outside it, so a reclaim that
+    /// unlinks a piece meanwhile only leaves that piece out of the answer.
+    pub fn sealed_wal_pieces(&self, shard_id: ShardId) -> Vec<SealedWalPiece> {
+        let root = {
+            let writer = self.shard_writer(shard_id);
+            let inner = writer.lock_inner_raw();
+            inner.root.clone()
+        };
+        let pieces = wal_segment_pieces(&root, shard_id);
+        let firsts = pieces
+            .iter()
+            .map(|piece| first_wal_sequence_in(&piece.path).ok().flatten())
+            .collect::<Vec<_>>();
+        let mut sealed = Vec::new();
+        for (index, piece) in pieces.iter().enumerate() {
+            // The piece being written has no start in its name, and is not sealed.
+            let Some(base) = piece.starts_at else { continue };
+            // Empty, or unlinked since the listing: holds no record to account for.
+            let Some(first_sequence) = firsts[index] else { continue };
+            let next_first = firsts.get(index + 1).copied().flatten();
+            #[cfg(test)]
+            let next_first = next_first.filter(|_| std::env::var_os("TS_PLANT_SEALED_PIECE_ENDS_AT_ITS_FIRST").is_none());
+            let last_sequence = match next_first {
+                Some(next) if next > first_sequence => next - 1,
+                #[cfg(test)]
+                _ if std::env::var_os("TS_PLANT_SEALED_PIECE_ENDS_AT_ITS_FIRST").is_some() => first_sequence,
+                _ => match last_wal_sequence_in(&piece.path) {
+                    Ok((last, _)) if last >= first_sequence => last,
+                    _ => continue,
+                },
+            };
+            let Ok(metadata) = fs::metadata(&piece.path) else { continue };
+            sealed.push(SealedWalPiece { base, first_sequence, last_sequence, bytes: metadata.len() });
+        }
+        sealed
+    }
+
     /// The last sequence the writer has recorded, read from its map and nothing else: no segment
     /// listing, no file metadata. `None` until an append or a scan has filled it, when the caller
     /// falls back to `stats_without_rescan`, which scans once and fills it.
@@ -5923,6 +5970,19 @@ fn active_wal_path(inner: &mut WriteAheadLogInner, shard_id: ShardId) -> std::sy
 /// An earlier piece of a shard's log, named by the log id its contents start at.
 ///
 /// Zero-padded so the names sort into log order, which is the order the pieces are read in.
+/// One sealed piece of a shard's log, as [`LocalWriteAheadLogStore::sealed_wal_pieces`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedWalPiece {
+    /// The log id the piece's contents begin at: the number in its name.
+    pub base: u64,
+    /// The first and last record sequence the piece holds.
+    pub first_sequence: u64,
+    pub last_sequence: u64,
+    /// The file's length, header included. A sealed piece is trimmed to its records when it is
+    /// sealed, so this is what it holds.
+    pub bytes: u64,
+}
+
 fn sealed_wal_path(root: &Path, shard_id: ShardId, start_log_id: u64) -> PathBuf {
     root.join(format!(
         "shard-{shard_id}.wal.{start_log_id:020}.{WAL_PIECE_SUFFIX}"
