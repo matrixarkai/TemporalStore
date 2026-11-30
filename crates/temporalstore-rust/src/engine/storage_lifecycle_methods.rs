@@ -833,10 +833,15 @@ impl TemporalEngine {
             .as_ref()
             .map(|manifest| manifest.wal_sequence)
             .unwrap_or_default();
-        // THE CACHED TAIL, NOT A RESCAN: see `LocalIndexLogStore::stats_without_rescan`. This plan
-        // is built several times a round and the rescan read the active WAL piece back each time.
-        let wal_stats = self.wal_store.stats_without_rescan(request.shard_id);
-        let current_wal_sequence = wal_stats.last_sequence;
+        // THE CACHED TAIL, AND NOTHING ELSE. This plan is built several times a round and needs only
+        // the last sequence. `stats_without_rescan` takes the log mutex the appenders take, writes
+        // the pending batch under it, and lists every log piece to total their bytes; the writer's
+        // own map answers the one question without any of that. Only before an append or a scan
+        // has filled the map does the plan pay `stats_without_rescan`, which scans once and fills it.
+        let current_wal_sequence = self
+            .wal_store
+            .known_last_sequence(request.shard_id)
+            .unwrap_or_else(|| self.wal_store.stats_without_rescan(request.shard_id).last_sequence);
         // FROM THE OLDEST PLACED CLAIM, NOT ONLY FROM THE MANIFEST'S STAMP. A capped dump stamps the
         // shard's current WAL sequence although it wrote only the buckets it selected, so right
         // after one this read 0 while buckets it left were still dirty -- and with the byte arm
