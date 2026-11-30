@@ -645,13 +645,15 @@ impl TemporalEngine {
         // So the shard is listed only for a detailed plan that asks for its summaries, because
         // that report carries them. A round's plan (`storage_lifecycle_plan_for_round`) and an
         // execution plan take no listing.
-        #[cfg(test)]
-        ROUND_PLAN_SKIPPED_SUMMARIES.with(|skipped| {
-            skipped.set(shard_has_dirty_objects && detailed_report && !with_bucket_summaries)
-        });
         let mut bucket_summaries: Option<Vec<BucketStorageSummary>> = (shard_has_dirty_objects
             && detailed_report && with_bucket_summaries)
             .then(|| self.bucket_storage_summaries(request.shard_id));
+        // Set for every plan that saw a dirty shard and took no listing of it: a round's plan, an
+        // execution plan, and a detailed plan that did not ask for summaries.
+        #[cfg(test)]
+        ROUND_PLAN_SKIPPED_SUMMARIES.with(|skipped| {
+            skipped.set(shard_has_dirty_objects && bucket_summaries.is_none())
+        });
         // Select the least-recently-dumped (most overdue) dirty buckets first, matching the
         // WAL-reclaim routine's oldest-first-dirty ordering (dirty buckets are consumed
         // in non-decreasing first-dirty-log-id order).
