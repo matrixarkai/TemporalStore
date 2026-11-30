@@ -2265,8 +2265,8 @@ fn a_deadline_set_with_options_is_visible_to_the_sweep() {
             let shard = shard.expect("shard is loaded");
             shard
                 .expiry_by_bucket
-                .keys()
-                .any(|(_, mirrored)| &**mirrored == key)
+                .iter()
+                .any(|(_, _, mirrored)| &**mirrored == key)
         })
     }
     fn record_is_gone(engine: &TemporalEngine, shard_id: ShardId, key: &str) -> bool {
