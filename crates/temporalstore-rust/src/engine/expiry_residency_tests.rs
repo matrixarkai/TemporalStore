@@ -300,6 +300,49 @@ fn mixed_hot_and_cold_expiry_with_a_large_resident_cache() {
     mixed_expiry_scale(&[0, 100_000], 128 * 1024 * 1024);
 }
 
+/// AN EXPIRE ROUND'S DELETIONS BECOME DURABLE WITH NO LATER WRITE.
+///
+/// The round appends its tombstones unsynced and then commits its log without waiting
+/// (`request_background_flush`). Here one due key is removed by one periodic round and nothing
+/// is written afterwards. Within the loop flusher's ticks the shard's durable sequence must reach
+/// the round's last record. Without the end-of-round commit nothing enrolls the shard, and the
+/// tail stays unsynced until some later write's barrier.
+#[test]
+fn an_expire_rounds_deletions_become_durable_with_no_later_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        64 * 1024, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSetEx { key: "due".into(), value: b"v".to_vec(), ttl_ms: 1 },
+    }).status.ok);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let wal = engine.write_ahead_log_store();
+    let before = wal.cached_last_sequence(1);
+
+    let report = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        shard_id: 1, max_hot_buckets_per_round: 100, max_cold_buckets_per_round: 0,
+        load_cold_buckets: false,
+    }).unwrap();
+    assert_eq!(report.expired_records_removed, 1, "the fixture's key was not expired: {report:?}");
+    let last = wal.cached_last_sequence(1);
+    assert!(last > before, "the round appended no record ({before} -> {last})");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut durable = wal.durable_sequence_for_test(1);
+    while durable < last && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        durable = wal.durable_sequence_for_test(1);
+    }
+    assert!(
+        durable >= last,
+        "the round's deletions (through sequence {last}) were not synced with no later write; \
+         durable sequence is {durable}"
+    );
+}
+
 /// Keys of the form `{prefix}-{n}` that route into `bucket`, `count` of them.
 fn keys_in_bucket(engine: &TemporalEngine, prefix: &str, bucket: u32, count: usize) -> Vec<String> {
     (0..)

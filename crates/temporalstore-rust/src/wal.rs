@@ -2932,6 +2932,26 @@ impl LocalWriteAheadLogStore {
         }
     }
 
+    /// A COMMIT THAT DOES NOT WAIT: ask the loop flusher to make every record this shard has
+    /// written durable on its next tick, and return at once.
+    ///
+    /// A record appended with `sync = false` is in the file immediately but is synced only by a
+    /// later barrier, and a direct append does not enroll its shard with the loop flusher. This
+    /// enrolls it, so the tick's visit sees `last_sequence > durable_seq` and syncs the tail with
+    /// no later write needed. A shard with nothing unsynced costs the tick one idle visit.
+    pub(crate) fn request_background_flush(&self, shard_id: ShardId) {
+        self.ensure_flusher();
+        self.mark_ready(shard_id);
+    }
+
+    /// The highest sequence the shard's coordinator has made durable.
+    #[cfg(test)]
+    pub(crate) fn durable_sequence_for_test(&self, shard_id: ShardId) -> u64 {
+        self.existing_shard_writer(shard_id).map_or(0, |writer| {
+            writer.coordinator.state.lock().expect("wal shard sync coordinator poisoned").durable_seq
+        })
+    }
+
     #[cfg(test)]
     fn ready_contains_for_test(&self, shard_id: ShardId) -> bool {
         self.existing_shard_writer(shard_id)
