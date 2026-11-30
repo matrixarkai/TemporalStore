@@ -11930,9 +11930,9 @@ fn eviction_drops_detached_index_after_releasing_its_owner() {
 
 #[cfg(test)]
 #[test]
-/// A dirty bucket whose blocks are not inline string pages is released only once a current durable
+/// A dirty bucket whose blocks are not inline string blocks is released only once a current durable
 /// dump covers it. A CONTEXT NODE is used because it is a kind a released bucket can be rebuilt from
-/// (`released_model_kind_is_addressable`) and is not an inline string page, which is released
+/// (`released_model_kind_is_addressable`) and is not an inline string block, which is released
 /// without a dump; a hash, which this test used before, is not releasable at all.
 fn dirty_context_node_eviction_releases_only_after_a_current_durable_dump() {
     use crate::{Command, ExecuteRequest, TemporalEngine};
