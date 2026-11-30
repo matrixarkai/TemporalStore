@@ -104,6 +104,7 @@ fn drive(gate_on: bool, distinct: usize) -> Census {
                 start_ms: 0,
                 end_ms: BUCKET_MS * 2,
                 aggregator: "change".to_string(),
+                precision_ms: None,
             },
         })
         .response

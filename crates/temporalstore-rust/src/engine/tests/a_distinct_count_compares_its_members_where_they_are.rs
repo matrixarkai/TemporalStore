@@ -72,6 +72,7 @@ fn count(engine: &TemporalEngine, key: &str, start_ms: u64, end_ms: u64) -> i64 
             start_ms,
             end_ms,
             aggregator: "change".to_string(),
+            precision_ms: None,
         },
     ) {
         CommandResponse::Integer { value } => value,
@@ -162,6 +163,7 @@ mod probe {
                 start_ms: 0,
                 end_ms: u64::MAX,
                 aggregator: "change".to_string(),
+                precision_ms: None,
             })
             .collect();
         let probe = Probe::start();

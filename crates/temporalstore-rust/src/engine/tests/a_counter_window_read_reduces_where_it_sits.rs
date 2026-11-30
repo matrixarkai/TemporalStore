@@ -128,6 +128,7 @@ fn a_window_read_answers_what_an_independent_reduction_answers() {
                     start_ms,
                     end_ms,
                     aggregator: verb.to_string(),
+                    precision_ms: None,
                 },
             ));
             assert_eq!(answered, expected, "query `{verb}` over [{start_ms}, {end_ms}]");
@@ -139,6 +140,7 @@ fn a_window_read_answers_what_an_independent_reduction_answers() {
                     start_ms,
                     end_ms,
                     aggregator: verb.to_string(),
+                    precision_ms: None,
                 },
             ));
             assert_eq!(absent, oracle(&[], verb), "absent key, verb `{verb}`");
@@ -228,6 +230,7 @@ mod probe {
             start_ms: 0,
             end_ms: u64::MAX,
             aggregator: aggregator.to_string(),
+            precision_ms: None,
         }
     }
 

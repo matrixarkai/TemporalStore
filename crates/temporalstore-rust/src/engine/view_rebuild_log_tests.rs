@@ -44,6 +44,7 @@ fn view_rebuild_log_control_state_keeps_its_slot_owned_refs() {
         start_ms: 0,
         end_ms: 200,
         aggregator: "sum".into(),
+        precision_ms: None,
     };
     let expected = execute(&source, query());
     source.shards.with_state(1, |state| {

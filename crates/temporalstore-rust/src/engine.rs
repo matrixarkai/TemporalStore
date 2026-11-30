@@ -2549,21 +2549,35 @@ impl TemporalEngine {
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     let value = match &request.command {
-                        Command::ControlStateQuery { aggregator, .. }
+                        Command::ControlStateQuery { aggregator, precision_ms, .. }
                             if is_control_state_change_aggregator(aggregator) =>
                         {
-                            count_control_state_changes(shard, key, *start_ms, *end_ms)
+                            match precision_ms.filter(|precision_ms| *precision_ms > 0) {
+                                Some(precision_ms) => count_control_state_changes_at_precision(
+                                    shard, key, precision_ms, *start_ms, *end_ms,
+                                ),
+                                None => count_control_state_changes(shard, key, *start_ms, *end_ms),
+                            }
                         }
-                        Command::ControlStateQuery { aggregator, .. } => {
-                            control_state_window_value(shard, key, *start_ms, *end_ms, aggregator)
+                        Command::ControlStateQuery { aggregator, precision_ms, .. } => {
+                            control_state_window_value_at(
+                                shard,
+                                key,
+                                precision_ms
+                                    .filter(|precision_ms| *precision_ms > 0)
+                                    .and_then(control_state_precision_code),
+                                *start_ms,
+                                *end_ms,
+                                aggregator,
+                            )
                         }
+                        // A count names no precision: every precision in the window.
                         _ => shard
                             .control_state()
                             .get(key.as_str())
                             .map(|series| {
                                 window_aggregate::sum_legacy(
-                                    series
-                                        .range(timestamp_range_bounds(*start_ms, *end_ms))
+                                    control_state_window_entries(series, *start_ms, *end_ms)
                                         .map(|(_, value)| *value),
                                 )
                             })

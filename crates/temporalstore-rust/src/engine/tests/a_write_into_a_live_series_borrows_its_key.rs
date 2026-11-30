@@ -167,6 +167,7 @@ fn ask(engine: &TemporalEngine) -> Answers {
                     start_ms: 1_050,
                     end_ms: 1_400,
                     aggregator: aggregator.to_string(),
+                    precision_ms: None,
                 },
             )));
         }
@@ -186,6 +187,7 @@ fn ask(engine: &TemporalEngine) -> Answers {
                     start_ms: start,
                     end_ms: end,
                     aggregator: "change".to_string(),
+                    precision_ms: None,
                 },
             )));
         }
