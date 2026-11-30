@@ -1254,7 +1254,10 @@ fn compacted_hash_elements_release_their_wal_positions_before_restart() {
 }
 
 #[test]
-fn a_hash_dump_keeps_wal_blocks_needed_by_restore() {
+/// Was `a_hash_dump_keeps_wal_blocks_needed_by_restore`: a dump used to leave log-carried hash
+/// fields in their log records and hold the floor for them. The dump now moves every log-resident
+/// block of its buckets into a slab first, so nothing is held, and the restore reads the blocks.
+fn a_hash_dump_moves_its_log_resident_fields_and_restores_from_blocks() {
     const KEYS: usize = 48;
     let dir = tempfile::tempdir().unwrap();
     let blocks = dir.path().join("blocks");
@@ -1302,13 +1305,11 @@ fn a_hash_dump_keeps_wal_blocks_needed_by_restore() {
         ..StorageManagerCycleRequest::default()
     });
     assert!(report.lifecycle_report.as_ref().and_then(|stage| stage.dump_manifest.as_ref()).is_some());
-    assert_eq!(
-        engine.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD),
-        Some(1),
-        "reclaim report: {:?}",
-        report.wal_reclaim_report
-    );
-    assert_eq!(wal_record_count(&engine), KEYS, "reclaim removed live WAL records");
+    // The dump moved every field out of the log, so no registration and no floor remain.
+    assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), 0,
+        "reclaim report: {:?}", report.wal_reclaim_report);
+    assert_eq!(engine.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD), None,
+        "reclaim report: {:?}", report.wal_reclaim_report);
     assert_eq!(
         engine
             .execute(ExecuteRequest {
@@ -1778,7 +1779,10 @@ fn container_blocks_remain_readable_after_dump_and_restart() {
         ..StorageManagerCycleRequest::default()
     });
     assert!(report.lifecycle_report.as_ref().and_then(|stage| stage.dump_manifest.as_ref()).is_some());
-    assert_eq!(engine.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD), Some(1));
+    // The dump moved every container element out of the log: nothing registered, no floor held.
+    // The restart below reads them from their blocks.
+    assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), 0);
+    assert_eq!(engine.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD), None);
     drop(engine);
 
     let restarted = TemporalEngine::with_local_dirs(
