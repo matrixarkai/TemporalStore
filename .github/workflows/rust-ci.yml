@@ -3204,13 +3204,10 @@ jobs:
             exit 1
           fi
           grep -q 'test result: ok. 1 passed' /tmp/pin-quota.log || { echo "::error::$t did not pass"; exit 1; }
-      - name: cargo test (a command reads its config and shard info without a lock, hard gate)
       - name: cargo test (a command reads its shard, config and shard info without a lock, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
-          # A command completes while the config table's, or the shard info table's, writer side
-          # is held. Pinned by exact name.
           # A command completes while the config table's, or the shard info table's, writer side is
           # held, and a shard lookup while a membership change is. Pinned by exact name.
           for t in \
