@@ -497,9 +497,10 @@ mod tests {
             .into_iter()
             .map(|(slot, _)| slot)
             .collect();
-        for slot in [HeavySlot::PageGc, HeavySlot::IndexGc] {
-            assert!(!next.contains(&slot), "{slot:?} ran again on the next tick: {next:?}");
-        }
+        // The next tick: every slot still on a period just ran, so none of them runs again. The
+        // counter-gated slots (log, memory, compaction) may, while their counters stay over.
+        // Page collection is counter-gated too; only index collection is still on a period.
+        assert!(!next.contains(&HeavySlot::IndexGc), "IndexGc ran again on the next tick: {next:?}");
     }
 
     #[test]
