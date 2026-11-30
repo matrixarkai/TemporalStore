@@ -35,10 +35,41 @@ pub(super) struct Ticket {
     generation: u64,
 }
 
-pub(super) struct ReadGuard { owner: Arc<Owner>, generation: u64 }
+pub(super) struct ReadGuard { owner: Arc<Owner>, store: usize, slab: u64, generation: u64 }
 
 impl ReadGuard {
     pub(super) fn generation(&self) -> u64 { self.generation }
+
+    fn current_root(&self, state: &State, store: &BlockStore, slab: u64) -> bool {
+        self.store == store.store_id() && self.slab == slab
+            && state.active == 0 && state.readers != 0
+            && state.generation == self.generation
+            && state.confirmed_generation == self.generation
+            && matches!(state.binding, durable_namespace::Binding::Root { .. })
+    }
+
+    pub(super) fn read_authorizes(&self, store: &BlockStore, slab: u64) -> bool {
+        let state = self.owner.state.lock().expect("slab operation state poisoned");
+        self.current_root(&state, store, slab)
+    }
+
+    pub(super) fn require_open_root(&self, store: &BlockStore, file: &std::fs::File) -> Result<(), BlockStoreError> {
+        let token = {
+            let state = self.owner.state.lock().expect("slab operation state poisoned");
+            if !self.current_root(&state, store, self.slab) {
+                return Err(BlockStoreError::SlabReadUnavailable {
+                    block_slab_id: self.slab, reason: "opened file has no current slab read authority",
+                });
+            }
+            let durable_namespace::Binding::Root { token } = &state.binding else {
+                return Err(BlockStoreError::SlabReadUnavailable {
+                    block_slab_id: self.slab, reason: "opened file has no committed root binding",
+                });
+            };
+            token.clone()
+        };
+        durable_namespace::require_open_alias(&store.read_view.root, self.slab, &token, file)
+    }
 }
 
 impl Drop for ReadGuard {
@@ -337,7 +368,7 @@ impl BlockStore {
         state.readers = state.readers.checked_add(1).expect("slab reader count exhausted");
         let generation = state.generation;
         drop(state);
-        Ok(ReadGuard { owner, generation })
+        Ok(ReadGuard { owner, store: self.store_id(), slab: id, generation })
     }
 
     pub(super) fn slab_operation(&self, id: u64) -> Result<Ticket, BlockStoreError> {
