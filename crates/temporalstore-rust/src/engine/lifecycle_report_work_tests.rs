@@ -514,8 +514,13 @@ fn periodic_index_collection_does_not_build_unused_block_summaries() {
             "a round under the byte threshold must not build the lifecycle plan it never reads");
 
         // PAST THE THRESHOLD (forced to 0 here) the collection needs the floor and the dump
-        // answer, so it builds the reclaim plan once and the lifecycle plan with the same
+        // answer. The floor comes from the dirty buckets' claims when every one is known -- no
+        // reclaim plan and no block listed -- and from the whole plan, built once, when any is not.
+        // Either way it is never above the whole plan's, and the lifecycle plan keeps the same
         // authoritative slab selection as the control.
+        let claims_known = engine
+            .storage_wal_reclaim_plan_from_claims(1, &request.follower_replay_cursors, &[])
+            .is_some();
         crate::engine::reset_live_block_scan_entries();
         crate::snapshot_probe::reset();
         let wal_builds_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
@@ -524,13 +529,21 @@ fn periodic_index_collection_does_not_build_unused_block_summaries() {
         });
         let past_visits = crate::engine::live_block_scan_entries();
         let past_wal_builds = crate::engine::calling_thread_wal_reclaim_plan_builds() - wal_builds_before;
-        assert_eq!(past.retain_from_index_log_sequence, Some(wal.retain_from_index_log_sequence), "{past:?}");
-        assert_eq!(past_wal_builds, 1, "past the threshold the reclaim plan is built exactly once");
-        assert_eq!(past_visits, required_visits,
-            "collection may visit the frontier's blocks, not materialize unused plan reports");
+        let past_floor = past.retain_from_index_log_sequence.expect("past the gate the floor is computed");
+        assert!(past_floor <= wal.retain_from_index_log_sequence,
+            "the floor {past_floor} is above the whole plan's {}: {past:?}", wal.retain_from_index_log_sequence);
+        if claims_known {
+            assert_eq!(past_wal_builds, 0, "the claims could answer, yet the whole reclaim plan was built");
+            assert_eq!(past_visits, 0, "the claims could answer, yet live blocks were listed");
+        } else {
+            assert_eq!(past_floor, wal.retain_from_index_log_sequence, "{past:?}");
+            assert_eq!(past_wal_builds, 1, "past the threshold the reclaim plan is built exactly once");
+            assert_eq!(past_visits, required_visits,
+                "collection may visit the frontier's blocks, not materialize unused plan reports");
+        }
         assert_eq!(crate::snapshot_probe::counts().live_slab_scans, control_slab_scans,
             "the collection guard must retain authoritative slab selection");
-        eprintln!("INDEX_COLLECTION_PLAN count={count} dumped={dumped} frontier_visits={required_visits} past_visits={past_visits}");
+        eprintln!("INDEX_COLLECTION_PLAN count={count} dumped={dumped} claims_known={claims_known} frontier_visits={required_visits} past_visits={past_visits}");
     }
 }
 

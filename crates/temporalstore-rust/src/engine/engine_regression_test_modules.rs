@@ -577,6 +577,8 @@ mod a_worked_example_of_window_reduce;
 mod a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key;
 #[path = "tests/a_move_after_capture_keeps_the_buckets_log_claim.rs"]
 mod a_move_after_capture_keeps_the_buckets_log_claim;
+#[path = "tests/the_index_collection_floor_comes_from_the_claims.rs"]
+mod the_index_collection_floor_comes_from_the_claims;
 
 #[path = "tests/a_container_point_read_searches_without_building_its_key.rs"]
 mod a_container_point_read_searches_without_building_its_key;
