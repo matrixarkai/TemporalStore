@@ -177,11 +177,11 @@ impl OwnedWriterDirectory {
         Ok((writer, options))
     }
 
-    /// The durability barrier covers the writers that exist. A shard whose cursor failed
-    /// recovery has no writer and no unsynced bytes, so it does not hold the barrier back.
+    /// The whole-store durability barrier reports a damaged writer: it cannot say every shard's
+    /// bytes are durable while one shard's cursor did not recover.
     pub(super) fn snapshot(&self) -> Result<Vec<Arc<OwnedWriterEntry>>, BlockStoreError> {
         let state = self.read();
-        state.check_store_recovery()?;
+        state.check_admission()?;
         Ok(state.writers.values().cloned().collect())
     }
 
@@ -2346,11 +2346,12 @@ mod tests {
         zero_slab_file(root, damaged.block_slab_id());
 
         let reopened = BlockStore::new(root);
-        // The intact slab reads, and its shard keeps writing behind a working barrier.
+        // The intact slab reads, and its shard keeps writing. The whole-store barrier still
+        // reports the damaged writer.
         assert_eq!(reopened.read(&intact).unwrap(), b"nine");
         let later = reopened.append_block_of_object_for_shard(9, b"nine again", None, None, 1).unwrap();
-        reopened.sync_durable().unwrap();
         assert_eq!(reopened.read(&later).unwrap(), b"nine again");
+        assert!(reopened.sync_durable().is_err());
         // The zeroed slab answers an error, never bytes, and its own shard is refused.
         assert!(reopened.read(&damaged).is_err());
         assert!(reopened.append_block_of_object_for_shard(7, b"seven again", None, None, 1).is_err());
