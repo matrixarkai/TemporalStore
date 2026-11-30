@@ -100,7 +100,7 @@ pub(crate) use storage_lifecycle_methods::calling_thread_wal_reclaim_plan_builds
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::with_periodic_index_gc_bytes_threshold_for_test;
 #[cfg(test)]
-pub(crate) use storage_lifecycle_methods::removable_share_basis_points;
+pub(crate) use storage_lifecycle_methods::{live_share_at_most, live_share_basis_points};
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::PlantExclusiveClaimCount;
 pub use storage_lifecycle_methods::{

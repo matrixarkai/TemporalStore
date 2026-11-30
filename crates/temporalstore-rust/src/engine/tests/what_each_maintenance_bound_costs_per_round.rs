@@ -145,9 +145,13 @@ fn round(bounded: bool) -> StorageManagerCycleRequest {
         max_dump_buckets_per_round: 0,
         index_gc_max_entries_per_round: usize_bound(shipped.index_gc_max_entries_per_round),
         index_gc_index_log_bytes_threshold: u64_bound(shipped.index_gc_index_log_bytes_threshold),
-        index_gc_usage_ratio_trigger_basis_points: u64_bound(
-            shipped.index_gc_usage_ratio_trigger_basis_points,
-        ),
+        // The usage trigger is a CEILING on the live share, so the unbounded arm opens it at
+        // 10,000, not 0.
+        index_gc_usage_ratio_trigger_basis_points: if bounded {
+            shipped.index_gc_usage_ratio_trigger_basis_points
+        } else {
+            10_000
+        },
         max_expire_hot_buckets_per_round: usize_bound(shipped.max_expire_hot_buckets_per_round),
         max_expire_cold_buckets_per_round: usize_bound(shipped.max_expire_cold_buckets_per_round),
         eviction_batch_limit: usize_bound(shipped.eviction_batch_limit),
@@ -460,9 +464,9 @@ fn each_shipped_bound_bites_and_the_round_does_less_work() {
         shipped.index_gc_index_log_bytes_threshold
     );
     assert!(
-        free.usage_ratio_bp >= shipped.index_gc_usage_ratio_trigger_basis_points,
-        "DENOMINATOR: the fixture must clear the shipped removable-share trigger: {} bp against \
-         {} bp",
+        free.usage_ratio_bp <= shipped.index_gc_usage_ratio_trigger_basis_points,
+        "DENOMINATOR: the fixture's live share must sit under the shipped usage trigger: {} bp \
+         against {} bp",
         free.usage_ratio_bp,
         shipped.index_gc_usage_ratio_trigger_basis_points
     );
