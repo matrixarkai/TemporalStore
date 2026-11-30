@@ -1575,6 +1575,7 @@ jobs:
           python3 -I scripts/owned_slab_locking_gate.py
 
       - name: Selected owner readiness report (required)
+        id: selected_owner_readiness
         timeout-minutes: 12
         env:
           CARGO_TERM_COLOR: never
@@ -1655,8 +1656,10 @@ jobs:
               write_receipt(receipt_path, receipt)
           PY
 
+      # Upload only when the step that writes this evidence actually ran (see the rollup
+      # allocation upload below): a skipped producer writes nothing and must not add a red.
       - name: Retain selected owner readiness evidence
-        if: always()
+        if: ${{ always() && steps.selected_owner_readiness.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
         with:
           name: selected-owner-readiness-${{ github.event.pull_request.head.sha || github.sha }}
@@ -1850,6 +1853,7 @@ jobs:
             ${{ runner.temp }}/series-generation-build/receipt.json
 
       - name: Series logical-edit generation controls (required)
+        id: series_generation_controls
         timeout-minutes: 45
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -1967,8 +1971,10 @@ jobs:
               write_receipt(receipt_path, receipt)
           PY
 
+      # Upload only when the step that writes this evidence actually ran (see the rollup
+      # allocation upload below): a skipped producer writes nothing and must not add a red.
       - name: Retain series logical-edit generation evidence
-        if: always()
+        if: ${{ always() && steps.series_generation_controls.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
         with:
           name: series-generation-controls-${{ github.event.pull_request.head.sha || github.sha }}
