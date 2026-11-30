@@ -2067,6 +2067,8 @@ jobs:
           # One invocation per guard, because `cargo test` takes a single positional filter and a
           # second one is silently an error rather than a second filter.
           for t in \
+              engine::tests::a_tokened_append_is_recovered_with_its_token::a_key_deleted_after_its_token_was_filed_is_not_given_the_ring_back_by_replay \
+              engine::tests::a_tokened_append_is_recovered_with_its_token::a_key_deleted_after_a_tokenless_append_reloads \
               engine::maintenance_log::tests::deleting_or_expiring_an_event_series_removes_its_persisted_timeline \
               engine::tests::a_detail_read_carries_its_own_bound::a_detail_read_with_no_count_is_bounded_by_the_configured_cap \
               engine::tests::a_detail_read_carries_its_own_bound::a_count_larger_than_the_cap_is_still_capped \
@@ -2652,7 +2654,6 @@ jobs:
             engine::tests::a_logged_retry_token_is_installed_on_replay::the_item_survives_the_protobuf_record_with_its_kind_and_value \
             engine::tests::a_tokened_append_is_recovered_with_its_token::a_tokened_append_written_after_the_last_flush_is_replayed_with_its_token \
             engine::tests::a_tokened_append_is_recovered_with_its_token::a_synchronous_engine_recovers_the_token_of_an_append_after_its_last_flush_the_same_way \
-            engine::tests::a_tokened_append_is_recovered_with_its_token::a_key_deleted_after_its_token_was_filed_is_not_given_the_ring_back_by_replay \
             engine::tests::a_tokened_append_is_recovered_with_its_token::a_tokenless_append_logs_no_item_and_a_tokened_one_logs_exactly_one_whose_size_is_measured \
             engine::window_reduce_protocol::tests::the_add_request_wire_bytes_follow_the_established_field_numbers \
             engine::window_reduce_protocol::tests::an_unknown_field_is_skipped_and_the_rest_reads_the_same \
