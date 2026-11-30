@@ -187,13 +187,18 @@ fn reclaim(engine: &TemporalEngine, root: &Path, cut: u64) -> Result<Value> {
     check(report.wal_bytes_before > report.wal_bytes_after || report.wal_segment_bytes_dropped > 0,
         "reclaim report shows no physical removal")?;
     check(physical_before > physical_after, "actual WAL files did not shrink")?;
-    // Each remaining record as (sequence, carries a command, outcome count), so a failure says
-    // whether the records left are at or below the cut or were written after it.
+    // Reclaim always keeps the record holding the highest sequence, whatever the cut: the next
+    // append after a restart takes its sequence from the last record on disk. So when the cut is
+    // the last record, exactly that record stays. Anything else left is a covered record the
+    // reclaim failed to remove. Each remaining record is printed as (sequence, carries a
+    // command, outcome count).
+    let last_before = before.iter().map(|record| record.sequence).max().unwrap_or(0);
     let remaining = after.iter()
         .map(|record| (record.sequence, record.command.is_some(), record.outcomes.len()))
         .collect::<Vec<_>>();
-    check(after.is_empty(), format!(
-        "covered WAL records remain after reclamation: cut={cut} retain_from={retain_from} remaining={remaining:?}"))?;
+    check(after.len() <= 1 && after.iter().all(|record| record.sequence == last_before), format!(
+        "covered WAL records remain after reclamation: cut={cut} retain_from={retain_from} \
+         last_before={last_before} remaining={remaining:?}"))?;
     Ok(json!({"cut":cut,"records_before":before.len(),"records_after":after.len(),
         "physical_bytes_before":physical_before,"physical_bytes_after":physical_after,"report":report}))
 }
