@@ -77,6 +77,11 @@ impl DataNodeRuntime {
                 .storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty,
             storage_manager_wal_stage_dumps_forced_by_index_log: stats
                 .storage_manager_wal_stage_dumps_forced_by_index_log,
+            storage_manager_wal_stage_manifests_pruned: stats.storage_manager_wal_stage_manifests_pruned,
+            storage_manager_wal_stage_installs_rolled_forward: stats
+                .storage_manager_wal_stage_installs_rolled_forward,
+            storage_manager_wal_stage_manifest_work_skipped_busy: stats
+                .storage_manager_wal_stage_manifest_work_skipped_busy,
             storage_manager_index_log_bytes_over_floor: stats.storage_manager_index_log_bytes_over_floor,
             storage_manager_evict_runs: stats.storage_manager_evict_runs,
             storage_dump_failures: self.inner.engine.storage_dump_failures(),

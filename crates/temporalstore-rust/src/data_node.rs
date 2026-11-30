@@ -64,6 +64,7 @@ mod shard_lifecycle;
 mod task_execution;
 mod runtime_reports;
 mod runtime_storage;
+mod wal_stage_manifests;
 mod stage_io_probe;
 mod compaction_stage;
 mod round_budget;
@@ -228,6 +229,16 @@ pub struct DataNodeRuntimeStats {
     /// that stage writes.
     #[serde(default)]
     pub storage_manager_wal_stage_dumps_forced_by_index_log: u64,
+    /// Superseded dump manifests the reclaim_wal stage removed, right after one of its dumps.
+    #[serde(default)]
+    pub storage_manager_wal_stage_manifests_pruned: u64,
+    /// Interrupted dump installs the reclaim_wal stage rolled forward.
+    #[serde(default)]
+    pub storage_manager_wal_stage_installs_rolled_forward: u64,
+    /// reclaim_wal rounds whose manifest prune or install roll-forward found the shard's
+    /// compaction pass lock held and skipped instead of waiting for it.
+    #[serde(default)]
+    pub storage_manager_wal_stage_manifest_work_skipped_busy: u64,
     /// Gauge, as of the last round: index-log bytes past max(1 MiB, the last image), the length at
     /// which a dump is forced. Zero while the log is under it.
     #[serde(default)]
@@ -511,6 +522,18 @@ fn data_node_storage_lifecycle_metrics(stats: &DataNodeRuntimeStats) -> BTreeMap
     metrics.insert(
         "storage_manager_wal_stage_dump_forced_index_log_count".to_string(),
         stats.storage_manager_wal_stage_dumps_forced_by_index_log,
+    );
+    metrics.insert(
+        "storage_manager_wal_stage_manifests_pruned_count".to_string(),
+        stats.storage_manager_wal_stage_manifests_pruned,
+    );
+    metrics.insert(
+        "storage_manager_wal_stage_installs_rolled_forward_count".to_string(),
+        stats.storage_manager_wal_stage_installs_rolled_forward,
+    );
+    metrics.insert(
+        "storage_manager_wal_stage_manifest_work_skipped_busy_count".to_string(),
+        stats.storage_manager_wal_stage_manifest_work_skipped_busy,
     );
     metrics.insert(
         "storage_manager_index_log_bytes_over_floor".to_string(),
@@ -2482,6 +2505,9 @@ struct MutableRuntimeStats {
     storage_manager_index_dumps_by_wal_gate: u64,
     storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty: u64,
     storage_manager_wal_stage_dumps_forced_by_index_log: u64,
+    storage_manager_wal_stage_manifests_pruned: u64,
+    storage_manager_wal_stage_installs_rolled_forward: u64,
+    storage_manager_wal_stage_manifest_work_skipped_busy: u64,
     storage_manager_index_log_bytes_over_floor: u64,
     storage_manager_evict_runs: u64,
     storage_manager_failed_rounds: u64,

@@ -1042,6 +1042,55 @@ impl TemporalEngine {
     ) -> Vec<BucketDumpInstallRollForwardReport> {
         let slot = self.pass_slot(shard_id);
         let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
+        self.roll_forward_bucket_dump_installs_locked(shard_id)
+    }
+
+    /// `roll_forward_bucket_dump_installs`, or `None` without waiting when the shard's compaction
+    /// pass lock is held: the maintenance loop's caller skips the round rather than queue behind a
+    /// compaction slice or an install. An interrupted install left one round longer is still found
+    /// by the next round.
+    pub(crate) fn try_roll_forward_bucket_dump_installs(
+        &self,
+        shard_id: ShardId,
+    ) -> Option<Vec<BucketDumpInstallRollForwardReport>> {
+        let slot = self.pass_slot(shard_id);
+        let _lifecycle = try_pass_lock(&*slot)?;
+        Some(self.roll_forward_bucket_dump_installs_locked(shard_id))
+    }
+
+    /// Runs `body` while ANOTHER thread holds the shard's compaction pass lock, as a compaction
+    /// slice or an install would. The holder lets go when `body` returns, or after `release_after`
+    /// whatever happens: a path in `body` that waits for the lock then proceeds late instead of
+    /// hanging the test, and finds the lock free, so its test fails rather than stalls.
+    #[cfg(test)]
+    pub(crate) fn with_compaction_pass_lock_held_for_test<R>(
+        &self,
+        shard_id: ShardId,
+        release_after: std::time::Duration,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        let slot = self.pass_slot(shard_id);
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let slot = &slot;
+            scope.spawn(move || {
+                let _held = slot.lock().expect("compaction pass lock poisoned");
+                held_tx.send(()).expect("test body gone");
+                let _ = done_rx.recv_timeout(release_after);
+            });
+            held_rx.recv().expect("the holder never took the lock");
+            let result = body();
+            let _ = done_tx.send(());
+            result
+        })
+    }
+
+    /// The roll-forward itself; the caller holds the shard's compaction pass lock.
+    fn roll_forward_bucket_dump_installs_locked(
+        &self,
+        shard_id: ShardId,
+    ) -> Vec<BucketDumpInstallRollForwardReport> {
         self.interrupted_bucket_dump_installs(shard_id)
             .into_iter()
             .map(|marker| {
@@ -1145,11 +1194,39 @@ impl TemporalEngine {
         // Serialize manifest namespace changes with Index prefix adoption and install.
         let slot = self.pass_slot(shard_id);
         let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
-        let mut plan = match bucket_dump_manifest_prune_plan_at(
-            &self.index_dir,
+        self.apply_bucket_dump_manifest_prune_locked(
             shard_id,
             &follower_cursors.into_iter().collect::<Vec<_>>(),
             &raft_snapshot_refs.into_iter().collect::<Vec<_>>(),
+        )
+    }
+
+    /// `apply_bucket_dump_manifest_prune_with_retention_refs`, or `None` without waiting when the
+    /// shard's compaction pass lock is held. A manifest left one round longer only holds its
+    /// disk; the next round's prune finds it again.
+    pub(crate) fn try_apply_bucket_dump_manifest_prune_with_retention_refs(
+        &self,
+        shard_id: ShardId,
+        follower_cursors: &[BucketDumpFollowerReplayCursor],
+        raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+    ) -> Option<BucketDumpManifestPruneReport> {
+        let slot = self.pass_slot(shard_id);
+        let _lifecycle = try_pass_lock(&*slot)?;
+        Some(self.apply_bucket_dump_manifest_prune_locked(shard_id, follower_cursors, raft_snapshot_refs))
+    }
+
+    /// The prune itself; the caller holds the shard's compaction pass lock.
+    fn apply_bucket_dump_manifest_prune_locked(
+        &self,
+        shard_id: ShardId,
+        follower_cursors: &[BucketDumpFollowerReplayCursor],
+        raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+    ) -> BucketDumpManifestPruneReport {
+        let mut plan = match bucket_dump_manifest_prune_plan_at(
+            &self.index_dir,
+            shard_id,
+            follower_cursors,
+            raft_snapshot_refs,
         ) {
             Ok(plan) => plan,
             Err(err) => return BucketDumpManifestPruneReport {
@@ -2473,5 +2550,15 @@ impl TemporalEngine {
                 status_code: status.code,
             },
         }
+    }
+}
+
+/// The compaction pass lock if it is free now, `None` if another holder has it. A poisoned lock
+/// panics, as the blocking `lock().expect(..)` beside each caller does.
+fn try_pass_lock<T>(slot: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match slot.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+        Err(std::sync::TryLockError::Poisoned(_)) => panic!("compaction pass lock poisoned"),
     }
 }
