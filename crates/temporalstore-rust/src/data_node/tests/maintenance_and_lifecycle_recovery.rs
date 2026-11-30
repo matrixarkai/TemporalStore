@@ -2391,10 +2391,14 @@ fn runtime_gc_reclaims_log_tails_and_reports_counts() {
     // NO WAL RECORD GOES. The three writes above register their blocks against the log, and a
     // truncation takes the retention floor from those registrations. This used to expect 2
     // records removed, because the /gc path truncated against whatever floor was last stored --
-    // nothing here -- and freed records that live registrations still pointed into. The index-log
-    // and slab counts below are unaffected.
+    // nothing here -- and freed records that live registrations still pointed into.
     assert_eq!(output.wal_records_removed, 0);
-    assert_eq!(output.index_log_records_removed, 1);
+    // NO INDEX-LOG RECORD GOES EITHER. This shard has never dumped, so nothing durable proves any
+    // index-log record replaceable: the log is the only record of where these values live. This
+    // used to expect 1 removed, because an operator reclaim on a never-dumped shard was trusted
+    // rather than proven; it is now clamped to keep everything, and says so.
+    assert_eq!(output.index_log_records_removed, 0);
+    assert!(output.index_log_gc_clamped_by_durable_index, "{output:?}");
     assert_eq!(output.block_slabs_removed, 1);
     assert!(output.block_slabs_removed_physical_bytes > 0);
     assert!(output.block_slabs_retained_physical_bytes > 0);
@@ -2632,6 +2636,79 @@ fn runtime_honors_inflight_cancellation_before_dump_side_effects() {
     assert_eq!(response.status.code, "job_canceled");
     assert_eq!(response.shard_id, 1);
     assert_eq!(runtime.dirty_objects().len(), 1);
+}
+
+
+/// AN OPERATOR RECLAIM ON A SHARD WITH NO PROVEN FRONTIER REMOVES NOTHING. The shard has never
+/// dumped, so nothing durable could replace a log record. A delete is a write-ahead record with no
+/// block registration, so the retention floor does not hold it: only the frontier clamp keeps it.
+/// Asking to retain from the end of both logs must leave every record of both, and say it was
+/// clamped rather than report a smaller reclaim that succeeded.
+#[test]
+fn an_operator_reclaim_without_a_durable_frontier_keeps_both_logs() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    for key in ["kept-a", "kept-b", "kept-c"] {
+        assert!(engine
+            .execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: key.to_string(), value: key.as_bytes().to_vec() },
+            })
+            .status
+            .ok);
+    }
+    assert!(engine
+        .execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::CommonDelete { key: "kept-b".to_string() },
+        })
+        .status
+        .ok);
+    let wal_before = engine.write_ahead_log_store().scan(1, 0, u64::MAX, u64::MAX).unwrap();
+    assert!(wal_before.len() >= 4, "the writes and the delete are in the log: {}", wal_before.len());
+    let index_log_last = engine.index_log_store().stats(1).last_sequence;
+
+    let runtime = DataNodeRuntime::new(
+        engine.clone(),
+        DataNodeRuntimeOptions { worker_threads: 1, max_queue_depth: 8, max_background_queue_depth: 8 },
+    );
+    let submitted = runtime.submit_gc(
+        GcRequest {
+            shard_id: 1,
+            retain_wal_from_sequence: Some(u64::MAX),
+            retain_index_log_from_sequence: Some(u64::MAX),
+            retain_block_slabs_from_id: None,
+            block_gc_delayed_destroy: false,
+            block_gc_invalidate_removed_slabs_only: true,
+            block_gc_max_destroy_slabs_per_round: 0,
+            block_gc_max_destroy_physical_bytes_per_round: 0,
+            block_gc_min_slab_garbage_basis_points: 0,
+            block_gc_shared_store_cursors: Vec::new(),
+            block_gc_raft_snapshot_refs: Vec::new(),
+            block_gc_checkpoint_floor_slab_id: None,
+            block_gc_raft_install_floor_slab_id: None,
+            block_gc_max_scan_slabs_per_round: 0,
+            block_gc_scan_after_slab_id: None,
+            include_lifecycle_plan: false,
+        },
+        RequestController { timeout_ms: 1000 },
+    );
+    let finished = wait_for_job(&runtime, submitted.job_id);
+    let Some(DataNodeTaskOutput::Gc(output)) = finished.output else {
+        panic!("expected gc output");
+    };
+    assert!(output.status.ok, "{output:?}");
+    assert!(!output.gc_durable_index_backed, "a never-dumped shard proves nothing: {output:?}");
+    assert_eq!(output.wal_records_removed, 0, "{output:?}");
+    assert_eq!(output.index_log_records_removed, 0, "{output:?}");
+    assert!(output.wal_gc_clamped_by_durable_index, "{output:?}");
+    assert!(output.index_log_gc_clamped_by_durable_index, "{output:?}");
+    assert_eq!(
+        engine.write_ahead_log_store().scan(1, 0, u64::MAX, u64::MAX).unwrap(),
+        wal_before,
+        "the reclaim changed the log it reported clamped"
+    );
+    assert_eq!(engine.index_log_store().stats(1).last_sequence, index_log_last);
 }
 
 #[test]

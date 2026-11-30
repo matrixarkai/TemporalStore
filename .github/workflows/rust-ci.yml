@@ -3630,6 +3630,27 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-boundslabs.log || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (reclaim keeps the log when no durable base covers it, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # An operator reclaim on a shard with no proven frontier removes nothing from either log,
+          # and a base image that exists but cannot be read or decoded refuses the floor refresh
+          # instead of lowering it. Pinned by exact name.
+          for t in \
+            engine::base_checkpoint_anchor::tests::checked_recovery_refuses_corrupt_and_unreadable_bases \
+            engine::base_checkpoint_anchor::tests::unreadable_base_refuses_retention_refresh_without_clearing_floor \
+            data_node::tests::part3::an_operator_reclaim_without_a_durable_frontier_keeps_both_logs \
+            data_node::tests::part3::runtime_gc_reclaims_log_tails_and_reports_counts
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-reclaimref.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-reclaimref.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-reclaimref.log || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (sliced compaction groups, hard gate)
         timeout-minutes: 40
         run: |

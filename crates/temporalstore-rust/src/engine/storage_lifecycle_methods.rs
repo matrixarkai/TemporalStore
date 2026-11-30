@@ -2718,7 +2718,7 @@ impl TemporalEngine {
                 floor = Some(floor.map_or(sequence, |old: u64| old.min(sequence)));
             }
         }
-        let base = base_checkpoint_anchor::wal_floor(&self.index_path(shard_id));
+        let base = base_checkpoint_anchor::checked_wal_floor(&self.index_path(shard_id))?;
         if let Some(sequence) = base {
             floor = Some(floor.map_or(sequence, |old: u64| old.min(sequence)));
         }
@@ -2807,10 +2807,17 @@ impl TemporalEngine {
         // was freed, and the next load refused with `wal_resident_block_missing`.
         //
         // The same reading a load makes -- the file as it is, no delta folded -- and the same answer
-        // a manifest gives. An image that is absent names nothing; one that will not decode is not
-        // what a load would use either (it falls back to the log), so neither narrows the floor.
-        let (_, base_floor) =
-            base_checkpoint_anchor::recovery_bounds(&self.index_path(plan.shard_id));
+        // a manifest gives. An image that is ABSENT names nothing. One that exists but cannot be
+        // read or will not decode is not "names nothing": the base image is what a load starts
+        // from, and without it the log is the only copy, so the reclaim stops, as it does for a
+        // retained manifest it cannot read.
+        let Ok((_, base_floor)) =
+            base_checkpoint_anchor::checked_recovery_bounds(&self.index_path(plan.shard_id))
+        else {
+            plan.safe_to_reclaim = false;
+            plan.blocker_reasons.push("served_index_unreadable".into());
+            return StorageWalReclaimReport { plan, applied: false, ..StorageWalReclaimReport::default() };
+        };
         // THE DUMPED LOG ID BOUNDS THE TRUNCATION, re-read under the publication: the plan may have
         // been built before a dump moved it. A load no longer installs a dump manifest, so a
         // manifest's anchor is no longer a place recovery can start from.
