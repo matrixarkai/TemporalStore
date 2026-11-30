@@ -97,6 +97,30 @@ fn busy_index_round(engine: &TemporalEngine) -> bool {
     dumped
 }
 
+/// The reclaim_wal stage's dump, as that stage drives it once its gate is open: the periodic pass
+/// that moves up to a cap of the oldest log-resident values into blocks (outside the dump), then
+/// the lifecycle apply capped per round, with no prune and no install roll-forward.
+fn busy_wal_round(engine: &TemporalEngine) -> bool {
+    const CAP: usize = 200;
+    let _moved = engine.materialize_periodic_resident_blocks(1, CAP);
+    let request = StorageLifecycleRequest {
+        shard_id: 1,
+        max_dump_buckets_per_round: CAP,
+        min_undumped_wal_records: 0,
+        min_undumped_wal_bytes: 0,
+        prune_bucket_dump_manifests: false,
+        roll_forward_bucket_dump_installs: false,
+        ..Default::default()
+    };
+    engine.apply_storage_lifecycle_with_report_details(request, false).dump_manifest.is_some()
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    ReclaimIndex,
+    ReclaimWal,
+}
+
 fn swap_string_address(handle: &crate::engine::shard_guard::ShardHandle, key: &str, to: &crate::block_store::ElementEntry) -> crate::block_store::ElementEntry {
     handle
         .with_write(|state| {
@@ -120,7 +144,7 @@ fn string_address(engine: &TemporalEngine, key: &str) -> crate::block_store::Ele
 
 /// Run the scenario. With `plant`, the post-publication pause point also points PLANTED at
 /// SIBLING's address for the length of the pause, then restores it.
-fn run(plant: bool) -> (Vec<String>, u64, u64, usize) {
+fn run(stage: Stage, plant: bool) -> (Vec<String>, u64, u64, usize) {
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         16 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
@@ -168,7 +192,11 @@ fn run(plant: bool) -> (Vec<String>, u64, u64, usize) {
                     }));
                 });
                 in_apply.store(true, AtomicOrdering::Relaxed);
-                if busy_index_round(engine) {
+                let dumped = match stage {
+                    Stage::ReclaimIndex => busy_index_round(engine),
+                    Stage::ReclaimWal => busy_wal_round(engine),
+                };
+                if dumped {
                     dumps += 1;
                 }
                 in_apply.store(false, AtomicOrdering::Relaxed);
@@ -190,9 +218,8 @@ fn run(plant: bool) -> (Vec<String>, u64, u64, usize) {
     )
 }
 
-#[test]
-fn every_written_key_reads_back_while_the_index_stage_runs_its_busy_path() {
-    let (wrong, reads, inside, dumps) = run(false);
+fn assert_every_read_whole(stage: Stage) {
+    let (wrong, reads, inside, dumps) = run(stage, false);
     // CONTROLS: the busy path dumped, and the readers really were inside it.
     assert!(dumps >= ROUNDS / 2, "the busy path wrote only {dumps} dumps in {ROUNDS} rounds");
     assert!(inside > 100, "only {inside} of {reads} reads landed inside the apply");
@@ -200,10 +227,22 @@ fn every_written_key_reads_back_while_the_index_stage_runs_its_busy_path() {
         wrong.len(), wrong.iter().take(10).collect::<Vec<_>>());
 }
 
+#[test]
+fn every_written_key_reads_back_while_the_index_stage_runs_its_busy_path() {
+    assert_every_read_whole(Stage::ReclaimIndex);
+}
+
+/// The same readers through the reclaim_wal stage's dump: the periodic value move outside the
+/// dump, then the capped apply (capture, value move, publish, dirty clear) with the same pauses.
+#[test]
+fn every_written_key_reads_back_while_the_wal_stage_dumps() {
+    assert_every_read_whole(Stage::ReclaimWal);
+}
+
 /// The instrument check: a key pointed away from its own block for one pause is reported.
 #[test]
 fn a_key_unpublished_inside_the_apply_is_reported_by_the_readers() {
-    let (wrong, reads, inside, dumps) = run(true);
+    let (wrong, reads, inside, dumps) = run(Stage::ReclaimIndex, true);
     assert!(dumps >= ROUNDS / 2, "the busy path wrote only {dumps} dumps in {ROUNDS} rounds");
     assert!(inside > 100, "only {inside} of {reads} reads landed inside the apply");
     assert!(
