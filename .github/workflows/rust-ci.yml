@@ -3275,6 +3275,23 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-cache-demand.log || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (a relocation dump refreshes a capped slice, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The buckets a relocation dump must refresh are those no newer manifest covers, taken a capped
+          # slice per round, and no vacated slab is released before the set is empty. Pinned by exact name.
+          for t in engine::tests::a_relocation_dump_refreshes_a_slice_per_round::a_relocation_dump_refreshes_a_slice_per_round_and_releases_nothing_early engine::relocation_dump_selection::tests::the_set_is_the_buckets_no_newer_manifest_covers engine::relocation_dump_selection::tests::a_manifest_naming_no_vacated_slab_asks_for_nothing engine::relocation_dump_selection::tests::a_full_round_of_dirty_buckets_still_gives_relocation_one_slot engine::relocation_dump_selection::tests::relocation_fills_the_room_left_after_the_dirty_buckets engine::relocation_dump_selection::tests::a_dirty_bucket_that_is_also_a_relocation_bucket_counts_and_takes_no_slot engine::relocation_dump_selection::tests::a_protected_slot_is_never_taken_for_relocation engine::relocation_dump_selection::tests::only_a_new_newest_manifest_that_did_not_shrink_the_set_counts
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-reloc-slice.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-reloc-slice.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-reloc-slice.log               || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (shared WAL sink read without a lock, hard gate)
         timeout-minutes: 20
         run: |
