@@ -107,6 +107,9 @@ fn record_purge_work(
     report.refresh_public_lifecycle_metrics();
 }
 
+/// How often the tick republishes the per-slab live tally the slab gate reads.
+pub(crate) const SLAB_TALLY_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Ticks a counter-gated slot waits after a run that made no progress, unless new work arrives
 /// first: 10 ticks, 300 ms at the default tick.
 pub(crate) const SLOT_BACKOFF_TICKS: u32 = 10;
@@ -126,7 +129,18 @@ fn slot_made_progress(slot: HeavySlot, report: &StorageManagerLoopReport) -> boo
         // A step that found nothing to relocate (the gate was due but no candidate had live
         // blocks to move) backs off rather than building its drain set again on the next tick.
         HeavySlot::Compaction => report.executed_stages.iter().any(|stage| stage == "compact_pages"),
-        HeavySlot::PageGc | HeavySlot::IndexGc => true,
+        // A page round that collected, destroyed or retired nothing backs off.
+        HeavySlot::PageGc => {
+            report.gc_report.as_ref().is_some_and(|gc| gc.block_slabs_removed > 0)
+                || report
+                    .lifecycle_report
+                    .as_ref()
+                    .is_some_and(|lifecycle| !lifecycle.delayed_destroy_purged_slabs.is_empty())
+                || report.page_log_reclaim.as_ref().is_some_and(|log| {
+                    log.wal_records_removed > 0 || log.wal_bytes_after < log.wal_bytes_before
+                })
+        }
+        HeavySlot::IndexGc => true,
     }
 }
 
@@ -2530,6 +2544,17 @@ fn record_pressure_phases(
             stats.storage_manager_expire_runs += 1;
             stats.expired_records_removed += removed as u64;
         }
+        // THE SLAB TALLY THE PAGE AND COMPACTION GATES READ is republished at most once a second.
+        // Publishing takes every shard's read guard and walks each shard's per-slab tally; the
+        // gates read the published figures between publishes and take no shard guard. Without it a
+        // gate that read a stale tally as closed would never see it open.
+        let tally_due = state
+            .last_slab_tally_publish
+            .is_none_or(|at| at.elapsed() >= SLAB_TALLY_PUBLISH_INTERVAL);
+        if tally_due && (options.enable_block_gc || options.enable_block_compaction) {
+            self.inner.engine.publish_block_slab_live_bytes();
+            state.last_slab_tally_publish = Some(std::time::Instant::now());
+        }
         let mut ran = Vec::new();
         // EVERY STAGE THAT HAS WORK THIS TICK, IN THE ORDER THE STAGES ALWAYS RUN: write-ahead log,
         // memory, pages, index, compaction. A slot runs when its period is due, when its last step
@@ -2541,6 +2566,8 @@ fn record_pressure_phases(
                 // A compaction pass underway resumes on every tick until it is done; a new pass
                 // starts on the tick the slab gate opens.
                 HeavySlot::Compaction if state.cursors.compaction.in_pass() => SlotGate::Counter(true),
+                // A page-collection scan underway resumes on every tick until its window is done.
+                HeavySlot::PageGc if state.cursors.page.after_slab_id.is_some() => SlotGate::Counter(true),
                 _ => self.slot_gate(shard_id, options, slot),
             };
             let run = match gate {
@@ -2629,7 +2656,8 @@ fn record_pressure_phases(
             // truncation drops only whole sealed pieces (its in-stage truncation stalled writers for
             // seconds), index collection until its forced dump and its prune / roll-forward reasons
             // stop needing the lifecycle plan.
-            HeavySlot::PageGc | HeavySlot::IndexGc => SlotGate::Period,
+            HeavySlot::PageGc => SlotGate::Counter(self.page_slot_gate(shard_id, options)),
+            HeavySlot::IndexGc => SlotGate::Period,
         }
     }
 
@@ -2655,6 +2683,50 @@ fn record_pressure_phases(
         let wal_bytes_pressure =
             options.min_undumped_wal_bytes > 0 && bytes >= options.min_undumped_wal_bytes;
         SlotGate::Counter(records >= options.min_undumped_wal_records.max(1) || wal_bytes_pressure)
+    }
+
+    /// Whether page collection has work, from three reads that take no shard guard:
+    ///
+    ///   * the slab gate (the published live fraction over noncurrent slabs under the threshold),
+    ///     for new slab collection;
+    ///   * a quarantined slab whose grace has passed, for delayed destruction (a listing of the
+    ///     quarantine directory);
+    ///   * the oldest sealed log piece wholly below the newest dump's log sequence, for log
+    ///     retirement (the log's piece listing and one record head, by the rule the retirement pass
+    ///     itself applies). The dump's sequence bounds the pass's retain point from above, so a
+    ///     piece it does not cover the pass would not drop either.
+    pub(crate) fn page_slot_gate(&self, shard_id: ShardId, options: &StorageManagerOptions) -> bool {
+        if !options.enable_block_gc {
+            return false;
+        }
+        let engine = &self.inner.engine;
+        let store = engine.block_store();
+        if store
+            .reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS)
+            .due
+        {
+            return true;
+        }
+        let grace_ms = options.block_gc_delayed_destroy_grace_ms;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        let quarantine_due = store.delayed_destroy_slab_reports().is_ok_and(|reports| {
+            reports.iter().any(|report| {
+                report
+                    .modified_unix_ms
+                    .is_none_or(|at| now_ms.saturating_sub(at) >= grace_ms)
+            })
+        });
+        if quarantine_due {
+            return true;
+        }
+        engine.storage_dump_wal_sequence(shard_id).is_some_and(|dumped| {
+            engine
+                .write_ahead_log_store()
+                .oldest_sealed_piece_is_covered(shard_id, dumped.saturating_add(1))
+        })
     }
 
     /// Whether compaction should start a pass: enabled, this node leads the shard (or nobody
