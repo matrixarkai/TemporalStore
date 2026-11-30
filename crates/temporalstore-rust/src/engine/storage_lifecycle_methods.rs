@@ -2400,14 +2400,27 @@ impl TemporalEngine {
         // post-dump decision fresh without reconstructing report-only block identities.
         // Retain authoritative slab selection: a positive tally may defer a refresh dump,
         // but this guard must still see any dump the detailed planner would require.
+        //
+        // BUILT ONLY WHEN THE COLLECTION ASKS FOR IT. The plan answers one question here -- did it
+        // select a dump -- and the collection asks it only past its cheap exits (index GC off, a
+        // log under the byte threshold) and only when this round's own dump manifest has not
+        // already answered it. Most rounds take a cheap exit, and they built a whole plan to read
+        // nothing from it.
         let started = std::time::Instant::now();
-        let plan = self.storage_lifecycle_plan_with_inventory(request, false, true);
-        let plan_done = std::time::Instant::now();
         let wal_plan =
             self.storage_wal_reclaim_plan(shard_id, follower_replay_cursors, raft_snapshot_refs);
         let wal_plan_done = std::time::Instant::now();
+        let plan_time = std::cell::Cell::new(std::time::Duration::ZERO);
         let report = self.storage_index_gc_report_inner(
-            &plan,
+            || {
+                let plan_started = std::time::Instant::now();
+                let selects_nothing = self
+                    .storage_lifecycle_plan_with_inventory(request, false, true)
+                    .selected_dump_buckets
+                    .is_empty();
+                plan_time.set(plan_started.elapsed());
+                selects_nothing
+            },
             &wal_plan,
             lifecycle_report,
             &StorageManagerCycleRequest {
@@ -2417,10 +2430,12 @@ impl TemporalEngine {
             },
             true,
         );
+        // A plan that was not built reads zero, and its time is not charged to the collection.
+        let lifecycle_plan = plan_time.get();
         let timing = PeriodicIndexGcTiming {
-            lifecycle_plan: plan_done - started,
-            wal_plan: wal_plan_done - plan_done,
-            collect: wal_plan_done.elapsed(),
+            lifecycle_plan,
+            wal_plan: wal_plan_done - started,
+            collect: wal_plan_done.elapsed().saturating_sub(lifecycle_plan),
         };
         (report, timing)
     }
@@ -2432,12 +2447,20 @@ impl TemporalEngine {
         lifecycle_report: Option<&StorageLifecycleReport>,
         request: &StorageManagerCycleRequest,
     ) -> StorageIndexGcReport {
-        self.storage_index_gc_report_inner(plan, wal_plan, lifecycle_report, request, false)
+        self.storage_index_gc_report_inner(
+            || plan.selected_dump_buckets.is_empty(),
+            wal_plan,
+            lifecycle_report,
+            request,
+            false,
+        )
     }
 
+    /// `plan_selects_no_dump` is asked at most once, and only by a round that got past the cheap
+    /// exits and whose own dump manifest did not already settle the question.
     fn storage_index_gc_report_inner(
         &self,
-        plan: &StorageLifecyclePlan,
+        plan_selects_no_dump: impl FnOnce() -> bool,
         wal_plan: &StorageWalReclaimPlan,
         lifecycle_report: Option<&StorageLifecycleReport>,
         request: &StorageManagerCycleRequest,
@@ -2532,11 +2555,13 @@ impl TemporalEngine {
             || removable_bytes_before >= request.index_gc_index_log_bytes_threshold;
         let usage_ratio_triggered = request.index_gc_usage_ratio_trigger_basis_points == 0
             || usage_ratio_basis_points >= request.index_gc_usage_ratio_trigger_basis_points;
-        let dirty_buckets_committed_before_truncate = plan.selected_dump_buckets.is_empty()
-            || lifecycle_report
-                .and_then(|report| report.dump_manifest.as_ref())
-                .map(|manifest| !manifest.bucket_ids.is_empty())
-                .unwrap_or(false);
+        // The same disjunction as before, with its cheap half first: a round whose dump committed
+        // buckets needs no plan to know it.
+        let dirty_buckets_committed_before_truncate = lifecycle_report
+            .and_then(|report| report.dump_manifest.as_ref())
+            .map(|manifest| !manifest.bucket_ids.is_empty())
+            .unwrap_or(false)
+            || plan_selects_no_dump();
         let safe_to_truncate = wal_plan.safe_to_reclaim
             && removable_records_before_budget > 0
             && (!request.index_gc_commit_dirty_buckets_before_truncation

@@ -360,8 +360,11 @@ fn periodic_index_collection_does_not_build_unused_block_summaries() {
         assert_eq!(serde_json::to_value(&actual).unwrap(), serde_json::to_value(&expected).unwrap());
         assert_eq!(visits, required_visits,
             "collection may visit the frontier's blocks, not materialize unused plan reports");
-        assert_eq!(crate::snapshot_probe::counts().live_slab_scans, control_slab_scans,
-            "the collection guard must retain authoritative slab selection");
+        // These logs are under the byte threshold, so the round takes the cheap exit and asks the
+        // plan nothing: it builds none, and its report is still the one a built plan gives (above).
+        assert!(control_slab_scans > 0);
+        assert_eq!(crate::snapshot_probe::counts().live_slab_scans, 0,
+            "a round under the byte threshold must not build the lifecycle plan it never reads");
         eprintln!("INDEX_COLLECTION_PLAN count={count} dumped={dumped} visits={visits} frontier_visits={required_visits}");
     }
 }
