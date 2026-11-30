@@ -8231,7 +8231,7 @@ fn refresh_one_bucket_runtime_flags(
     // WHAT READS IT. Every reader of `BucketNode::ttl_ms` is a report or the serializer --
     // `object_manager.rs` sets and folds a report field, `storage_reporting.rs` sets a report flag
     // bit and packs it into a report blob, `bucket_store.rs` counts it and sets a report field.
-    // Real expiry runs off `expires_at_ms` and its deadline-ordered mirror `expiry_by_deadline`
+    // Real expiry runs off `expires_at_ms` and its bucket-grouped mirror `expiry_by_bucket`
     // instead. No expiry, eviction or serving decision consults a bucket's TTL, and this function
     // is the only place the field is CONSTRUCTED.
     //

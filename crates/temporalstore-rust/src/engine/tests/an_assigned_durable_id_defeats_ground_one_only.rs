@@ -494,7 +494,7 @@ const _: () = assert!(size_of::<Arc<str>>() == 16);
 //     is the function above.
 //
 // AND REAL EXPIRY DOES NOT READ IT. Expiry runs off `expires_at_ms` and its deadline-ordered
-// mirror `expiry_by_deadline` -- `engine.rs:4831` to `:4851` for the mutators, and
+// mirror `expiry_by_bucket` -- `engine.rs:4831` to `:4851` for the mutators, and
 // `recovery_sweep_compact.rs:996` for the due-key prefix scan. No expiry, eviction or serving
 // decision consults a bucket's TTL. CITED.
 //

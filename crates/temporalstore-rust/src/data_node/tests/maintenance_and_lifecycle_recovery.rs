@@ -7961,7 +7961,7 @@ fn how_long_an_expired_key_survives() {
 /// Time-to-expire was therefore keyspace/scan_budget rounds: ten expired keys behind 10,000 live
 /// ones survived more than sixty rounds, and behind 40,000 they survived just as long.
 ///
-/// `expiry_by_deadline` orders the same deadlines by deadline, so the due keys are a PREFIX and
+/// `expiry_by_bucket` orders the same deadlines by deadline, so the due keys are a PREFIX and
 /// the walk stops at the first one in the future. Measured after the change: one round at 1,000,
 /// 10,000 and 40,000 live keys alike.
 ///

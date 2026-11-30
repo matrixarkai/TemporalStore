@@ -166,8 +166,8 @@ const FOREIGN_NAME_NEEDLES: &[(&str, &str)] = &[
     ),
     (
         "GetMinTtl",
-        "CamelCase method, so not Rust. Our expiry vocabulary is `expiry_by_deadline` and \
-         `ensure_expiry_order`.",
+        "CamelCase method, so not Rust. Our expiry vocabulary is `expiry_by_bucket`, `bucket_min_ttl` \
+         and `ensure_expiry_order`.",
     ),
     (
         "ComputeRawObjectSize",

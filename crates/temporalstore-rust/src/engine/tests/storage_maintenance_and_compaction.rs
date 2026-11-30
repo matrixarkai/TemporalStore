@@ -7666,7 +7666,7 @@ fn where_a_record_is_kept_everywhere() {
         // 40 NAMED FIELDS, AND THAT IS NOT THE STRUCT'S FIELD COUNT. This block read "ShardState has
         // 42 fields", and the assert under it compared 35 + 6 + 1 against the literal 42 -- an
         // identity between three constants written in one place, true whatever the struct does.
-        // Measured: `ShardState` has 48 fields. `expiry_by_deadline` is a container this probe does
+        // Measured: `ShardState` has 48 fields. `expiry_by_bucket` is a container this probe does
         // not list, and five scalars (routing_range_start, routing_range_end, routing_range_known,
         // shard_id, shard_id_known) are not among the six named above. So the claim is stated as what
         // it is -- the extent of THIS LIST.
@@ -10231,7 +10231,7 @@ fn emptied_buckets_are_dropped_without_walking_the_map() {
 
 /// The two expiry indexes agree after a workload that touches every path that writes one.
 ///
-/// `expires_at_ms` (key-ordered, for the point lookup `ttl_ms` needs) and `expiry_by_deadline`
+/// `expires_at_ms` (key-ordered, for the point lookup `ttl_ms` needs) and `expiry_by_bucket`
 /// (deadline-ordered, so the due keys are a prefix) hold the same facts twice. They are kept in
 /// step by `set_expiry`/`clear_expiry`, and a mutation site that bypassed those would leave keys
 /// that silently never expire -- the failure mode is invisible from outside, which is why this
@@ -10300,7 +10300,7 @@ fn the_two_expiry_indexes_agree() {
             "the key-ordered and deadline-ordered expiry indexes disagree: {} deadlines vs {} ordered \
          entries -- a write path is bypassing set_expiry/clear_expiry",
             shard.expires_at_ms().len(),
-            shard.expiry_by_deadline.len(),
+            shard.expiry_by_bucket.len(),
         );
     });
 }

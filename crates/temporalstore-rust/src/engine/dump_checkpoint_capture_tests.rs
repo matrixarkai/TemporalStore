@@ -299,8 +299,8 @@ fn bucket_dump_capture_omits_deadline_tree_but_keeps_the_ttl_ledger() {
     assert_eq!(engine.materialize_synthetic_blocks(1), 2);
     let (full, _) = engine.capture_shard_checkpoint(1).unwrap();
     let (dump, _) = engine.capture_bucket_dump_checkpoint(1).unwrap();
-    assert_eq!(full.expiry_by_deadline.len(), 2);
-    assert!(dump.expiry_by_deadline.is_empty());
+    assert_eq!(full.expiry_by_bucket.len(), 2);
+    assert!(dump.expiry_by_bucket.is_empty());
     assert_eq!(serialize_index(&dump), serialize_index(&full));
     let selected = engine.routing_bucket_for_key(1, "selected-ttl");
     assert_ne!(selected, engine.routing_bucket_for_key(1, "other-ttl"));
@@ -308,7 +308,7 @@ fn bucket_dump_capture_omits_deadline_tree_but_keeps_the_ttl_ledger() {
     assert_eq!(manifest.bucket_ids, [selected]);
     assert_eq!(manifest.wal_sequence, full.applied_wal_sequence.unwrap());
     let (after, _) = engine.capture_shard_checkpoint(1).unwrap();
-    assert_eq!(after.expiry_by_deadline, full.expiry_by_deadline,
+    assert_eq!(after.expiry_by_bucket, full.expiry_by_bucket,
         "dump capture must not consume the live expiry scheduler");
     let image = decode_index_bytes(&manifest.index_bytes).unwrap();
     for key in ["selected-ttl", "other-ttl"] {
@@ -328,7 +328,7 @@ fn bucket_dump_capture_omits_deadline_tree_but_keeps_the_ttl_ledger() {
     assert_eq!(restored.wal_store.stats_without_rescan(1).last_sequence, 0,
         "TTL recovery must not depend on the source WAL");
     restored.shards.with_state(1, |state| {
-        assert_eq!(state.unwrap().expiry_by_deadline, full.expiry_by_deadline);
+        assert_eq!(state.unwrap().expiry_by_bucket, full.expiry_by_bucket);
     });
     for key in ["selected-ttl", "other-ttl"] {
         check_catalog_wal_models(&restored, &[(

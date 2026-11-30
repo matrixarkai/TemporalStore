@@ -224,6 +224,60 @@ pub(super) struct ReconstructedStringRow {
     pub(super) address: ElementEntry,
 }
 
+/// The deadline mirror, grouped by routing bucket. See `ShardState::expiry_by_bucket`.
+///
+/// `range` is the routing range the buckets were computed against: a key's bucket is a function
+/// of the shard's range, so entries computed under another range are stale as a whole, and
+/// `ensure_expiry_order` rebuilds them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct ExpiryByBucket {
+    pub(super) range: (u32, u32),
+    pub(super) entries: BTreeMap<(u32, u64, Arc<str>), ()>,
+}
+
+impl ExpiryByBucket {
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn insert(&mut self, bucket: u32, deadline: u64, key: Arc<str>) {
+        self.entries.insert((bucket, deadline, key), ());
+    }
+
+    pub(super) fn remove(&mut self, bucket: u32, deadline: u64, key: Arc<str>) -> bool {
+        self.entries.remove(&(bucket, deadline, key)).is_some()
+    }
+
+    pub(super) fn contains(&self, bucket: u32, deadline: u64, key: &Arc<str>) -> bool {
+        self.entries.contains_key(&(bucket, deadline, Arc::clone(key)))
+    }
+
+    /// Every `(deadline, key)` in `bucket`, earliest deadline first.
+    pub(super) fn bucket(&self, bucket: u32) -> impl Iterator<Item = (u64, &Arc<str>)> + '_ {
+        use std::ops::Bound::{Excluded, Included};
+        let low = (bucket, 0u64, Arc::<str>::from(""));
+        let high = bucket.checked_add(1).map(|next| (next, 0u64, Arc::<str>::from("")));
+        let range = match high {
+            Some(high) => self.entries.range((Included(low), Excluded(high))),
+            None => self.entries.range((Included(low), std::ops::Bound::Unbounded)),
+        };
+        range.map(|((_, deadline, key), ())| (*deadline, key))
+    }
+
+    /// Every entry, in (bucket, deadline, key) order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u32, u64, &Arc<str>)> + '_ {
+        self.entries.iter().map(|((bucket, deadline, key), ())| (*bucket, *deadline, key))
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct ShardState {
     /// On-disk shape of this index. 0 means "written before the stamp existed".
@@ -302,32 +356,21 @@ pub(super) struct ShardState {
     pub(super) durable_items: u64,
     // THE EXPIRY LEDGER IS A DOMAIN OF `u64_ledgers` NOW, behind `expires_at_ms()` and
     // `expires_at_ms_mut()`. It is a `u64` per object key, which is what the other two
-    // domains are, so the merge adds a domain key and no union. The deadline-ORDERED
-    // mirror below keeps its own field: a different key shape answering a different
-    // question.
-    /// The same deadlines, DEADLINE-ordered, so the keys that are due are a PREFIX.
+    // domains are, so the merge adds a domain key and no union. The BUCKET-grouped mirror
+    // below keeps its own field: a different key shape answering a different question.
+    /// The same deadlines, grouped by ROUTING BUCKET: `(routing_bucket, deadline, key)`.
     ///
-    /// Walking `expires_at_ms` in key order to find due keys made time-to-expire a function of
-    /// the keyspace rather than of how many keys were actually due: measured at
-    /// keyspace/scan_budget rounds, so ten expired keys behind 10,000 live ones survived more
-    /// than sixty rounds. Ordered by deadline, finding them costs the number that are due.
+    /// The expirer works per bucket. Its in-memory arm reads each scanned bucket's range, and
+    /// its cold arm asks each scanned released bucket for its EARLIEST deadline
+    /// (`bucket_min_ttl`), which is the first entry of that range unless some object in the
+    /// bucket carries no deadline at all. Grouping the one existing mirror by bucket answers
+    /// both with no second index, so a timed key costs exactly what it did.
     ///
-    /// The same pair as `SeenSet`'s `by_member`/`by_time`, for the same reason.
-    ///
-    /// Derived, never persisted: it is rebuilt from `expires_at_ms` on first use after a load,
-    /// so no snapshot or wire format changes and an older snapshot needs no migration. The repair
-    /// (`ensure_expiry_order`) fires ONLY on an entirely empty map -- a mirror left populated and
-    /// wrong is never repaired, and shows up only as keys that silently never expire.
-    ///
-    /// The `engine::tests::expiry_scale` module holds the guards: that a round finds what is due
-    /// at a hundred-thousand-key shard, that this view is rebuilt on load, manifest install and
-    /// WAL replay, and -- at length -- why a bounded round-robin expiry cursor should not replace
-    /// an ordered index here.
+    /// Derived, never persisted: rebuilt from `expires_at_ms` on first use after a load, and
+    /// again whenever the shard's routing range differs from the one the buckets were computed
+    /// against (`ensure_expiry_order`). Mutated ONLY by `set_expiry` / `clear_expiry`.
     #[serde(skip)]
-    /// THE TUPLE'S SECOND ELEMENT IS A SHARED HANDLE, NOT A SECOND COPY. See
-    /// `expires_at_ms` above: the ordering here is the whole point of this map and is untouched,
-    /// but the characters it orders are the ones that map already holds.
-    pub(super) expiry_by_deadline: BTreeMap<(u64, Arc<str>), ()>,
+    pub(super) expiry_by_bucket: ExpiryByBucket,
     /// Where the bounded maintenance scans stopped. The HOT slot holds the in-memory bucket
     /// cursor (the routing bucket, in the first element; see `in_memory_expiry_scan`). The COLD
     /// slot holds the last inspected deadline of the cold due window.
@@ -808,7 +851,7 @@ impl ShardState {
             live_user_bytes: self.live_user_bytes,
             live_objects_with_logical_size: self.live_objects_with_logical_size,
             durable_items: self.durable_items,
-            expiry_by_deadline: BTreeMap::new(),
+            expiry_by_bucket: ExpiryByBucket::default(),
             expiry_scan_positions: [None, None],
             side_tables: self.side_tables.clone(),
             seen: self.seen.clone(),
@@ -11464,11 +11507,11 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         context_dirty_index: _,
         bucket_recency: _,
         // Not deserialized: `#[serde(skip)]`, so a decode leaves it default-empty and there is
-        // nothing in it to pack. `expiry_by_deadline` is the one of these that IS refilled by
-        // ascending insertion -- from `expires_at_ms`, which is itself in key order -- but that
-        // refill happens in the expiry path rather than here, and is left to it.
+        // nothing in it to pack. `expiry_by_bucket` is the one of these that IS refilled, from
+        // `expires_at_ms`, but that refill happens in the expiry path rather than here, and is
+        // left to it.
         buckets_pending_flag_refresh: _,
-        expiry_by_deadline: _,
+        expiry_by_bucket: _,
         expiry_scan_positions: _,
         rollups: _,
         control_coalesce_persist: _,
@@ -11679,7 +11722,7 @@ pub(super) enum SideTable {
     ControlStateUuid,
     /// Per-object compression watermarks.
     ContextCompressionWatermark,
-    /// Per-object expiry instants. Paired with `expiry_by_deadline`, which is the deadline-ORDERED
+    /// Per-object expiry instants. Paired with `expiry_by_bucket`, which is the bucket-grouped
     /// mirror and keeps its own field: a different key shape answering a different question.
     Expiry,
     /// The retry ring of each feature key that has used a retry token. A key that never has is
@@ -12113,7 +12156,7 @@ pub(super) enum U64Ledger {
     /// Per-object compression watermarks.
     ContextCompressionWatermark,
     /// Per-object expiry instants: the deadline a key is dropped at. Paired with
-    /// `expiry_by_deadline`, which is the deadline-ORDERED mirror and keeps its own field.
+    /// `expiry_by_bucket`, which is the bucket-grouped mirror and keeps its own field.
     Expiry,
 }
 
@@ -12490,8 +12533,8 @@ impl ShardState {
 
     /// Per-object expiry instants.
     ///
-    /// THE DEADLINE-ORDERED MIRROR IS A SEPARATE FIELD AND STAYS ONE. `expiry_by_deadline` is keyed
-    /// by `(deadline, key)` so that the sweep can walk due keys in order; this map answers "when
+    /// THE BUCKET-GROUPED MIRROR IS A SEPARATE FIELD AND STAYS ONE. `expiry_by_bucket` is keyed
+    /// by `(bucket, deadline, key)` so that the expirer can read a bucket's deadlines; this map answers "when
     /// does THIS key expire". Two different questions, two different key shapes, and only this one
     /// is a `u64` per object key.
     pub(super) fn expires_at_ms(&self) -> &BTreeMap<ModelKey, u64> {

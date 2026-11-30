@@ -14,7 +14,7 @@
 //!
 //! 1. DURABLE, NOT DERIVED. All three carry `#[serde(default)]` and no `skip`, nothing on the
 //!    load path clears or rebuilds them, and [`all_three_maps_survive_a_reload`] drives the round
-//!    trip rather than reading the attribute. The contrast is `expiry_by_deadline`
+//!    trip rather than reading the attribute. The contrast is `expiry_by_bucket`
 //!    (`#[serde(skip)]`, rebuilt from `expires_at_ms`) and `control_state_rollups`
 //!    (`#[serde(skip)]`, rebuilt lazily) -- which is almost certainly where an earlier census got
 //!    "two of the three are `#[serde(skip)]`" from. They are NEIGHBOURS of these three in the
@@ -223,7 +223,7 @@ fn all_three_maps_survive_a_reload() {
         (exact_before, sketch_before, selection_before),
         (exact_after, sketch_after, selection_after),
         "one of the three control-state value maps did not survive a reload. If a map comes back \
-         EMPTY it is derived rather than durable -- like `expiry_by_deadline`, which is \
+         EMPTY it is derived rather than durable -- like `expiry_by_bucket`, which is \
          `#[serde(skip)]` and rebuilt from `expires_at_ms` -- and a derived map is not a \
          consolidation candidate at all. Re-derive the floor before changing this."
     );

@@ -151,16 +151,16 @@ impl ShardState {
         macro_rules! capture_shard {
             ($($field:ident),* $(,)?) => {{
                 let Self { wal_resident_blocks, bucket_index, dirty_objects,
-                    expiry_by_deadline, expiry_scan_positions, $($field),* } = self;
+                    expiry_by_bucket, expiry_scan_positions, $($field),* } = self;
                 let (core, buckets, lookup) = capture_core(bucket_index);
                 ShardCheckpointCapture {
                     rest: Self {
                         wal_resident_blocks: BTreeMap::new(),
                         bucket_index: core,
                         dirty_objects: DirtyObjectIndex::default(),
-                        expiry_by_deadline: if include_expiry_scheduler {
-                            expiry_by_deadline.clone()
-                        } else { BTreeMap::new() },
+                        expiry_by_bucket: if include_expiry_scheduler {
+                            expiry_by_bucket.clone()
+                        } else { crate::engine::state::ExpiryByBucket::default() },
                         expiry_scan_positions: if include_expiry_scheduler {
                             expiry_scan_positions.clone()
                         } else { [None, None] },

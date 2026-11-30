@@ -448,14 +448,14 @@ fn an_order_bound_ledger_adopts_the_key_allocation_a_span_cannot_order() {
 ///
 /// `the_priced_holder_walk_cannot_see_the_slot_row_that_owns_the_key` counts holders on the
 /// amplification arm's own corpus, which is strings with NO deadline. That corpus never arms
-/// `expires_at_ms` or `expiry_by_deadline`, so every ordered structure in the arena's gate is empty
+/// `expires_at_ms` or `expiry_by_bucket`, so every ordered structure in the arena's gate is empty
 /// there and reads as a map with nothing to share -- the unexercised-structure reading this file
 /// exists to refuse. This arm writes the same keys with a deadline and walks the same census.
 ///
 /// # THE TWO ORDERED HOLDERS A DEADLINE ADDS
 ///
 /// `set_expiry` files each key in TWO ordered maps and says so: `expires_at_ms`, a
-/// `BTreeMap<ModelKey, u64>`, and `expiry_by_deadline`, a `BTreeMap<(u64, Arc<str>), ()>` ordered by
+/// `BTreeMap<ModelKey, u64>`, and `expiry_by_bucket`, a `BTreeMap<(u64, Arc<str>), ()>` ordered by
 /// deadline and then by the key's characters -- the order an expiry sweep walks. A span orders by
 /// arena offset, so neither can hold one; and unlike the two adopting ledgers
 /// `an_order_bound_ledger_adopts_the_key_allocation_a_span_cannot_order` records, these are on the
@@ -521,9 +521,9 @@ fn a_key_with_a_deadline_is_held_by_two_ordered_maps() {
         );
         assert_eq!(
             KEYS,
-            shard.expiry_by_deadline.len(),
-            "expiry_by_deadline holds {} of {KEYS} entries, so its holder row below is unexercised",
-            shard.expiry_by_deadline.len()
+            shard.expiry_by_bucket.len(),
+            "expiry_by_bucket holds {} of {KEYS} entries, so its holder row below is unexercised",
+            shard.expiry_by_bucket.len()
         );
 
         let mut holders: Counter<usize, Vec<&'static str>> = Counter::new();
@@ -538,8 +538,8 @@ fn a_key_with_a_deadline_is_held_by_two_ordered_maps() {
         for key in shard.expires_at_ms().keys() {
             holders.entry(key.as_ptr() as usize).or_default().push("expires_at_ms");
         }
-        for (_deadline, key) in shard.expiry_by_deadline.keys() {
-            holders.entry(key.as_ptr() as usize).or_default().push("expiry_by_deadline");
+        for (_bucket, _deadline, key) in shard.expiry_by_bucket.entries.keys() {
+            holders.entry(key.as_ptr() as usize).or_default().push("expiry_by_bucket");
         }
         for key in shard.control_state_uuid().keys() {
             holders.entry(key.as_ptr() as usize).or_default().push("control_state_uuid");
@@ -565,11 +565,11 @@ fn a_key_with_a_deadline_is_held_by_two_ordered_maps() {
         println!();
         println!("    distinct key allocations {}", holders.len());
         println!(
-            "    strings {} / objects {} / expires_at_ms {} / expiry_by_deadline {}",
+            "    strings {} / objects {} / expires_at_ms {} / expiry_by_bucket {}",
             shard.strings().len(),
             shard.bucket_index.objects.values().map(|t| t.len()).sum::<usize>(),
             shard.expires_at_ms().len(),
-            shard.expiry_by_deadline.len()
+            shard.expiry_by_bucket.len()
         );
         println!("  MEASURED: one allocation, four holders, two of them ordered. A span cannot order,");
         println!("  so a key given a deadline keeps its `Arc` for as long as either ordered map holds it,");
@@ -589,7 +589,7 @@ fn a_key_with_a_deadline_is_held_by_two_ordered_maps() {
             holders.len()
         );
         let expected: Vec<&str> =
-            vec!["bucket_index.objects", "expires_at_ms", "expiry_by_deadline", "strings"];
+            vec!["bucket_index.objects", "expires_at_ms", "expiry_by_bucket", "strings"];
         for who in holders.values() {
             let mut names = who.clone();
             names.sort_unstable();

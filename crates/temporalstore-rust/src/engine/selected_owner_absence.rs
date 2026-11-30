@@ -273,7 +273,7 @@ mod tests {
         snapshot.bucket_index.clear_object_blocks();
         snapshot.bucket_index.released_buckets.clear();
         snapshot.wal_resident_blocks.clear();
-        snapshot.expiry_by_deadline.clear();
+        snapshot.expiry_by_bucket.clear();
         snapshot.dirty_objects.clear();
         assert_eq!(selected_buckets_without_logical_authority(&snapshot, &BTreeSet::from([19, 23])),
             BTreeSet::from([23]));
@@ -484,7 +484,7 @@ mod tests {
         }
         let source = include_str!("engine_storage_state.rs");
         let shard = "index_format_version wal_resident_blocks buckets_pending_flag_refresh
-            live_user_bytes live_objects_with_logical_size durable_items expiry_by_deadline
+            live_user_bytes live_objects_with_logical_size durable_items expiry_by_bucket
             expiry_scan_positions side_tables seen buckets object_block_layouts control_state_changes
             control_state_selection rollups control_coalesce_persist control_state_max_size
             control_distinct_sketch set_listing_from_map feature_max_age_ms context_event_timeline
