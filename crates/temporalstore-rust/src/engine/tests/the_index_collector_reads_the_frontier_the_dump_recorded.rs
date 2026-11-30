@@ -41,6 +41,17 @@ fn set(engine: &TemporalEngine, key: &str, value: &[u8]) {
     assert!(response.status.ok, "{key}: {:?}", response.status);
 }
 
+/// ONE WRITE AND A FULL DUMP BEFORE A FIXTURE THAT NEEDS ITS CLAIMS KNOWN.
+///
+/// The first write into a fresh log claims WAL sequence 1, which the claims read as unknown, so a
+/// dump cleared over that bucket records nothing. After this every claim the fixture's own writes
+/// stamp is above 1.
+fn warm_up(engine: &TemporalEngine) {
+    set(engine, "warm-up", b"w");
+    let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    engine.clear_dumped_bucket_dirty_state(1, &manifest);
+}
+
 fn recorded(engine: &TemporalEngine) -> Option<crate::engine::state::DumpedLogFrontier> {
     engine.shards.with_state(1, |state| state.unwrap().dumped_log_frontier)
 }
@@ -109,6 +120,7 @@ fn after_a_dump_the_collection_reads_the_recorded_frontier_and_passes_no_claims(
 fn a_write_after_the_capture_keeps_the_recorded_frontier_below_it() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
+    warm_up(&engine);
     let key = "captured-then-written";
     set(&engine, key, b"first");
     let bucket = engine.routing_bucket_for_key(1, key);
@@ -156,11 +168,19 @@ fn a_write_after_the_capture_keeps_the_recorded_frontier_below_it() {
 fn an_unknown_claim_at_the_dump_records_no_frontier() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
+    warm_up(&engine);
     let key = "unknown-at-dump";
     set(&engine, key, b"first");
     let bucket = engine.routing_bucket_for_key(1, key);
     let manifest = engine.create_bucket_dump_manifest(1, [bucket]).unwrap();
     set(&engine, key, b"second");
+    // NOT VACUOUS: both claims are known before one is taken away, so the `None` below is the
+    // missing index claim's doing and nothing else.
+    let (wal_claim, index_claim) = engine.shards.with_state(1, |state| {
+        let node = state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap();
+        (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence)
+    });
+    assert!(wal_claim > 1 && index_claim > 0, "the fixture left a claim unknown: wal {wal_claim}, index {index_claim}");
     // The same state as `a_write_after_the_capture_keeps_the_recorded_frontier_below_it`, which is
     // the control: there the claim is known and the clear records a frontier. Here the claim is
     // taken away before the clear, as a replay or a bulk write leaves it.
