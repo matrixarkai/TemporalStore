@@ -1664,7 +1664,10 @@ impl TemporalEngine {
         request: StorageLifecycleRequest,
         detailed_report: bool,
     ) -> StorageLifecycleReport {
+        let plan_started = std::time::Instant::now();
         let plan = self.storage_lifecycle_plan_with_report_details(request.clone(), detailed_report);
+        let plan_us = plan_started.elapsed().as_micros() as u64;
+        let capture_started = std::time::Instant::now();
         let dump_manifest = if plan.selected_dump_buckets.is_empty() {
             None
         } else {
@@ -1686,6 +1689,8 @@ impl TemporalEngine {
                 }
             }
         };
+        let capture_us = capture_started.elapsed().as_micros() as u64;
+        let after_started = std::time::Instant::now();
         // A LIFECYCLE STEP DROPS NO RESIDENT VALUE. Resident values leave the engine cache when the
         // dump writes their blocks, never by a whole-shard drop.
         let (cache_entries_removed, cache_disk_bytes_removed) = (0usize, 0u64);
@@ -1815,11 +1820,18 @@ impl TemporalEngine {
             }
             report
         };
-        if detailed_report {
+        let mut report = if detailed_report {
             self.shards.with_state(request.shard_id, build_report)
         } else {
             build_report(None)
-        }
+        };
+        // Where this step's time went, for a caller that charges it to its own stage: the plan, the
+        // dump's capture and write, and everything after (warm-up, purge, prune plan, the report).
+        let after_us = after_started.elapsed().as_micros() as u64;
+        report.storage_lifecycle_metrics.insert("timing_plan_us".to_string(), plan_us);
+        report.storage_lifecycle_metrics.insert("timing_dump_us".to_string(), capture_us);
+        report.storage_lifecycle_metrics.insert("timing_after_dump_us".to_string(), after_us);
+        report
     }
 
     pub(crate) fn purge_storage_delayed_destroy(

@@ -1182,6 +1182,16 @@ fn record_pressure_phases(
                 warm_cache: false,
             }, detailed_report);
             record_wal_stage_phase(&self.inner, "dump", dump_call_started);
+            // Inside the dump call: its plan, its capture and write, and the rest of the step.
+            for (phase, key) in [
+                ("dump.plan", "timing_plan_us"),
+                ("dump.capture", "timing_dump_us"),
+                ("dump.after", "timing_after_dump_us"),
+            ] {
+                if let Some(us) = response.report.storage_lifecycle_metrics.get(key).copied() {
+                    record_wal_stage_phase_us(&self.inner, phase, us);
+                }
+            }
             let after_dump_started = std::time::Instant::now();
             if let Some(manifest) = response.report.dump_manifest.as_ref() {
                 clear_dirty_shard_buckets(
@@ -4769,7 +4779,11 @@ fn stage_enabled(options: &StorageManagerOptions, stage: &str) -> Option<bool> {
 /// dump call), `clear` (clearing the dumped buckets and the dump counters) and `manifests` (the
 /// prune and roll-forward). Whatever the stage's own row holds beyond their sum is its gate.
 fn record_wal_stage_phase(inner: &DataNodeRuntimeInner, phase: &str, started: std::time::Instant) {
-    let us = started.elapsed().as_micros() as u64;
+    record_wal_stage_phase_us(inner, phase, started.elapsed().as_micros() as u64);
+}
+
+/// [`record_wal_stage_phase`] for a time measured elsewhere.
+fn record_wal_stage_phase_us(inner: &DataNodeRuntimeInner, phase: &str, us: u64) {
     let mut stats = inner.stats.lock().expect("runtime stats lock poisoned");
     let timing = stats
         .storage_manager_stage_timing
