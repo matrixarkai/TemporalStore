@@ -90,7 +90,7 @@ fn maintenance_record_lookup_preserves_mixed_models_and_unrelated_blocks() {
         16 * 1024 * 1024, dir.path().join("cache"), dir.path().join("blocks"),
         dir.path().join("indexes"), BlockStoreOptions::default(), false,
     );
-    let cache = &engine.cache;
+    let cache = &engine.cache.for_shard(1);
     let mut wanted = Vec::new();
     let mut survivors = Vec::new();
     for shard_id in [1, 2] {

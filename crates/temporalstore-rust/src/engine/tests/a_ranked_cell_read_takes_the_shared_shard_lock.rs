@@ -101,7 +101,7 @@ fn a_ranked_cell_read_answers_what_the_serving_function_answers() {
             let shard = owner.expect("shard");
             let (start, end) = shard.routing_range();
             let direct = crate::engine::window_reduce_rank_read::serve(
-                &engine.cache,
+                &engine.cache.for_shard(1),
                 &engine.block_store,
                 1,
                 shard,

@@ -16680,7 +16680,7 @@ fn a_wide_parent_keeps_its_newest_children_for_scoring() {
         engine.shards.with_state(1, |state| {
             let shard = state.expect("shard 1 loaded");
             crate::engine::context::traverse_context_tree(
-                &engine.cache,
+                &engine.cache.for_shard(1),
                 &engine.block_store,
                 1,
                 shard,
@@ -16705,7 +16705,7 @@ fn a_wide_parent_keeps_its_newest_children_for_scoring() {
     let outcome_dropped = engine.shards.with_state(1, |state| {
         let shard = state.expect("shard 1 loaded");
         crate::engine::context::traverse_context_tree(
-            &engine.cache,
+            &engine.cache.for_shard(1),
             &engine.block_store,
             1,
             shard,

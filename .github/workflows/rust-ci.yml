@@ -3108,6 +3108,23 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-shard-guard.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (each shard has its own cache, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # Each loaded shard gets its own cache, the budgets add up to no more than the whole, and the
+          # single-cache mode still routes every method to its one cache. Pinned by exact name.
+          for t in engine::engine_cache::tests::the_single_cache_mode_routes_every_method_to_the_one_cache engine::engine_cache::tests::the_per_shard_mode_keeps_each_shards_entries_in_its_own_cache engine::engine_cache::tests::a_shard_writes_while_another_shards_cache_is_busy
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-shard-cache.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-shard-cache.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-shard-cache.log || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (shared WAL sink read without a lock, hard gate)
         timeout-minutes: 20
         run: |

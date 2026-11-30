@@ -84,6 +84,8 @@ use bucket_dump_chain::{chain_to_retain, installable_image, ChainLink};
 mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
 mod shard_table;
+mod engine_cache;
+pub use engine_cache::{CacheFactory, EngineCache};
 #[path = "engine/wal_application.rs"]
 mod wal_application;
 #[path = "engine/maintenance_log.rs"]
@@ -315,7 +317,7 @@ use crate::engine::timestamped_series::TimestampedSeries as _;
 #[derive(Debug, Clone)]
 pub struct TemporalEngine {
     shards: Arc<shard_guard::ShardsLock>,
-    cache: MultiLayerCache,
+    cache: EngineCache,
     block_store: BlockStore,
     wal_store: LocalWriteAheadLogStore,
     index_log_store: LocalIndexLogStore,
@@ -1327,7 +1329,7 @@ impl TemporalEngine {
         // replay, mirroring the WAL-append / index-anchor guards below.
         if !replaying_wal() {
             if let Err(status) = validate_command_preconditions(
-                &self.cache,
+                &self.cache.for_shard(request.shard_id),
                 &self.block_store,
                 request.shard_id,
                 shard,
@@ -1403,7 +1405,7 @@ impl TemporalEngine {
                 shard.control_distinct_sketch = config.control_distinct_sketch_enabled();
                 shard.set_listing_from_map = config.set_listing_from_map_enabled();
                 let (outcome, _, filed) = execute_on_shard::execute_hash_multi_set_reusing_metadata(
-                    &self.cache,
+                    &self.cache.for_shard(request.shard_id),
                     &self.block_store,
                     request.shard_id,
                     start_routing_bucket,
@@ -1418,7 +1420,7 @@ impl TemporalEngine {
             }
             command => (
                 execute_on_shard(
-                    &self.cache,
+                    &self.cache.for_shard(request.shard_id),
                     &self.block_store,
                     config.feature_max_size,
                     defer_storage,
@@ -2651,7 +2653,7 @@ impl TemporalEngine {
                     status: Status::ok(),
                     response: CommandResponse::Bytes {
                         value: Some(read_block_bytes(
-                            &self.cache,
+                            &self.cache.for_shard(request.shard_id),
                             &self.block_store,
                             request.shard_id,
                             &address,
@@ -2680,7 +2682,7 @@ impl TemporalEngine {
                         .iter()
                         .filter_map(|(instant, address)| {
                             crate::engine::product_model::read_sequence_row_in_place(
-                                &self.cache,
+                                &self.cache.for_shard(request.shard_id),
                                 &self.block_store,
                                 request.shard_id,
                                 *instant,
@@ -2714,7 +2716,7 @@ impl TemporalEngine {
                         let instant = *instant;
                         reader
                             .with_point(
-                                &self.cache,
+                                &self.cache.for_shard(request.shard_id),
                                 &self.block_store,
                                 request.shard_id,
                                 instant,
@@ -2761,7 +2763,7 @@ impl TemporalEngine {
                     crate::engine::now_ms(),
                 );
                 let ranked = window_reduce_rank_read::serve_snapshot(
-                    &self.cache,
+                    &self.cache.for_shard(request.shard_id),
                     &self.block_store,
                     request.shard_id,
                     key,
@@ -2785,7 +2787,7 @@ impl TemporalEngine {
                 // A block that cannot be read declines the fast path, so the ordinary path answers
                 // instead of this one answering short.
                 let members = execute_on_shard::read_list_window(
-                    &self.cache,
+                    &self.cache.for_shard(request.shard_id),
                     &self.block_store,
                     request.shard_id,
                     key,
@@ -2823,7 +2825,7 @@ impl TemporalEngine {
                         crate::engine::now_ms(),
                     );
                     rankings.push(window_reduce_rank_read::serve_snapshot(
-                        &self.cache,
+                        &self.cache.for_shard(request.shard_id),
                         &self.block_store,
                         request.shard_id,
                         &query.key,
@@ -2854,7 +2856,7 @@ impl TemporalEngine {
                     );
                 }
                 let ranked = window_reduce_rank_read::serve_many_snapshots(
-                    &self.cache,
+                    &self.cache.for_shard(request.shard_id),
                     &self.block_store,
                     request.shard_id,
                     keys,
@@ -2900,7 +2902,7 @@ impl TemporalEngine {
                     None => CommandResponse::Integer {
                         value: match address {
                             Some(address) => read_string_length(
-                                &self.cache,
+                                &self.cache.for_shard(request.shard_id),
                                 &self.block_store,
                                 request.shard_id,
                                 &address,
@@ -2914,7 +2916,7 @@ impl TemporalEngine {
                         let value = match address {
                             Some(address) => {
                                 let bytes = read_block_shared(
-                                    &self.cache,
+                                    &self.cache.for_shard(request.shard_id),
                                     &self.block_store,
                                     request.shard_id,
                                     &address,
@@ -2943,7 +2945,7 @@ impl TemporalEngine {
                 owner.note_fast_read_recency(routing_bucket, now_ms());
                 let value = match address {
                     Some(address) => Some(read_block_bytes(
-                        &self.cache,
+                        &self.cache.for_shard(request.shard_id),
                         &self.block_store,
                         request.shard_id,
                         &address,
@@ -2971,7 +2973,7 @@ impl TemporalEngine {
                 for (field, address) in &fields {
                     let cache_key = block_keys.key(request.shard_id, address, Some(routing_bucket));
                     let value = read_block_value_keyed(
-                        &self.cache,
+                        &self.cache.for_shard(request.shard_id),
                         &self.block_store,
                         request.shard_id,
                         address,
@@ -3794,6 +3796,11 @@ impl TemporalEngine {
         // `ensure_expiry_order` stays at its call sites as the repair for an emptied mirror.
         ensure_expiry_order(&mut state);
         state.expiry_scan_positions = [None, None];
+        // ITS OWN CACHE, in the per-shard mode, before a command can reach it. A failure leaves the
+        // shard on the shared cache, which serves it correctly, only without its own lock.
+        if let Err(error) = self.cache.add_shard(shard_id) {
+            tracing::warn!(shard_id, %error, "shard cache could not be built; the shard uses the shared cache");
+        }
         let previous_owner = self.shards.handle(shard_id);
         let retired = self.shards.install(shard_id, state);
         let scrape_cache = previous_owner.as_ref()

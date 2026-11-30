@@ -1004,7 +1004,7 @@ impl TemporalEngine {
                 let routing_bucket =
                     block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
                 let plan = execute_on_shard::PreparedHashRead::prepare(
-                    &self.cache,
+                    &self.cache.for_shard(shard_id),
                     shard_id,
                     shard,
                     key,
@@ -1067,7 +1067,7 @@ impl TemporalEngine {
             after();
         }
         for (index, bucket, result) in snapshot.into_rows() {
-            visit(index, result.map(|plan| plan.load(&self.cache, &self.block_store, shard_id,
+            visit(index, result.map(|plan| plan.load(&self.cache.for_shard(shard_id), &self.block_store, shard_id,
                 bucket, &keys[index], &fields, &projection_plan, &mut projection_scratch)));
         }
         drop(wal_snapshot);
@@ -1574,7 +1574,7 @@ impl TemporalEngine {
                     continue;
                 }
                 if let Err(status) = validate_command_preconditions(
-                    &self.cache,
+                    &self.cache.for_shard(shard_id),
                     &self.block_store,
                     shard_id,
                     shard,
@@ -1635,7 +1635,7 @@ impl TemporalEngine {
                     Command::HashMultiSet { key, entries } if reuse_consumed_metadata => {
                         let (outcome, metadata, filed) =
                             execute_on_shard::execute_hash_multi_set_reusing_metadata_at_bucket(
-                                &self.cache,
+                                &self.cache.for_shard(shard_id),
                                 &self.block_store,
                                 shard_id,
                                 shared_row_routing_bucket
@@ -1662,7 +1662,7 @@ impl TemporalEngine {
                     } if reuse_consumed_metadata => {
                         let (outcome, metadata, filed) =
                             execute_on_shard::execute_packed_conditional_hash_write_at_bucket(
-                                &self.cache,
+                                &self.cache.for_shard(shard_id),
                                 &self.block_store,
                                 shard_id,
                                 shared_row_routing_bucket
@@ -1691,7 +1691,7 @@ impl TemporalEngine {
                         shard.set_listing_from_map = config.set_listing_from_map_enabled();
                         let (outcome, _, filed) =
                             execute_on_shard::execute_hash_multi_set_reusing_metadata(
-                                &self.cache,
+                                &self.cache.for_shard(shard_id),
                                 &self.block_store,
                                 shard_id,
                                 start_routing_bucket,
@@ -1707,7 +1707,7 @@ impl TemporalEngine {
                     }
                     command => (
                         execute_on_shard(
-                            &self.cache,
+                            &self.cache.for_shard(shard_id),
                             &self.block_store,
                             config.feature_max_size,
                             config.async_storage,
@@ -2451,7 +2451,7 @@ impl TemporalEngine {
                 end_routing_bucket,
             );
             if let Some(bytes) = read_block_bytes(
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 &self.block_store,
                 shard_id,
                 &address,

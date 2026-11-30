@@ -27,7 +27,7 @@ fn put(engine: &TemporalEngine, key: &str, fields: &[&str], value: u8, bytes: us
     let address = engine.shards.with_state(1, |state| {
         state.unwrap().bucket_index.hashes.get(key).unwrap().get(fields[0]).unwrap().clone()
     });
-    assert!(read_block_frame_shared(&engine.cache, &engine.block_store, 1, &address,
+    assert!(read_block_frame_shared(&engine.cache.for_shard(1), &engine.block_store, 1, &address,
         BlockIdentity::of(1, "hash", key, Some(fields[0])),
         Some(block_routing_bucket(key, 0, 1023))).is_some());
 }
@@ -63,7 +63,7 @@ fn cold_shared_frame_and_cached_frame_use_the_same_allocation() {
         state.unwrap().bucket_index.hashes.get("row").unwrap().get("a").unwrap().clone()
     });
     let frame = read_block_frame_shared(
-        &engine.cache,
+        &engine.cache.for_shard(1),
         &engine.block_store,
         1,
         &address,

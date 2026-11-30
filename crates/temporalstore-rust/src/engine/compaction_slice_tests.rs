@@ -241,7 +241,7 @@ fn selected_entity_compaction_moves_only_the_named_point_and_keeps_its_bytes() {
     for entity in 1..=3 {
         let key = format!("collection:with:colons:{entity}");
         let bucket = block_routing_bucket(&key, 0, u32::MAX);
-        let address = append_value(&engine.cache, &engine.block_store, 1, &value_of(entity, 0),
+        let address = append_value(&engine.cache.for_shard(1), &engine.block_store, 1, &value_of(entity, 0),
             Some(stable_block_object_id(1, "context_entity", &key)), None, Some(bucket), false).unwrap();
         points.insert(entity as u64, address);
     }
@@ -262,7 +262,7 @@ fn selected_entity_compaction_moves_only_the_named_point_and_keeps_its_bytes() {
     assert_eq!(address.block_slab_id(), target);
     let key = "collection:with:colons:2";
     engine.cache.invalidate_shard(1).unwrap();
-    assert_eq!(read_block_bytes(&engine.cache, &engine.block_store, 1, address,
+    assert_eq!(read_block_bytes(&engine.cache.for_shard(1), &engine.block_store, 1, address,
         BlockIdentity::of(1, "context_entity", key, None),
         Some(block_routing_bucket(key, 0, u32::MAX))).unwrap(), value_of(2, 0));
 }

@@ -2634,7 +2634,7 @@ mod live_row_count_tests {
         let names = ["a", "b"];
         let shared = super::super::container_blocks::SharedHashFields::new(names.iter().copied()).unwrap();
         install_packed_hash_block_at_bucket(
-            &engine.cache, &mut shard, 13, 0,
+            &engine.cache.for_shard(1), &mut shard, 13, 0,
             super::super::stable_block_object_id(13, HashKind::KIND, "packed"),
             "packed", names.iter().copied(), address(), Some(&shared),
         );

@@ -22,12 +22,12 @@ fn physical_append_funnels_keep_shard_zero_separate_from_legacy() {
         let bytes = vec![index as u8 + 1; 64];
         let address = if owned {
             append_owned_value_of_object(
-                &engine.cache, &engine.block_store, shard_id, bytes.clone(), 42, 7, false,
+                &engine.cache.for_shard(1), &engine.block_store, shard_id, bytes.clone(), 42, 7, false,
                 execute_on_shard::PackedFrameCache::Eager, || 3,
             )
         } else {
             append_value_inner(
-                &engine.cache, &engine.block_store, shard_id, &bytes,
+                &engine.cache.for_shard(1), &engine.block_store, shard_id, &bytes,
                 Some(42), None, Some(7), false, 8191, || 3,
             )
         }.unwrap();
@@ -72,7 +72,7 @@ fn timestamped_batch_append_uses_the_requested_shard_cursor() {
             timestamp_ms, value: vec![index as u8 + 1; 64],
         }).collect();
         let addresses = packed_blocks::append_timestamped_kv_blocks(
-            &engine.cache, &engine.block_store, shard_id, "feature", "series",
+            &engine.cache.for_shard(1), &engine.block_store, shard_id, "feature", "series",
             points.clone(), 7, false, false, 40,
         ).unwrap();
         let _ = block_in_wal::take_staged();
@@ -108,7 +108,7 @@ fn owned_packed_frames_keep_the_original_buffer_and_placement_boundary() {
             let original = bytes.as_ptr();
             let ordinal_calls = std::cell::Cell::new(0);
             let address = append_owned_value_of_object(
-                &engine.cache, &engine.block_store, 1, bytes, 42, 9, asynchronous,
+                &engine.cache.for_shard(1), &engine.block_store, 1, bytes, 42, 9, asynchronous,
                 execute_on_shard::PackedFrameCache::Eager,
                 || { ordinal_calls.set(ordinal_calls.get() + 1); 7 },
             ).unwrap();
@@ -149,7 +149,7 @@ fn owned_packed_frames_stage_distinct_rows_once_in_order() {
         let bytes = vec![index as u8; 1320];
         pointers.push(bytes.as_ptr());
         addresses.push(append_owned_value_of_object(
-            &engine.cache, &engine.block_store, 1, bytes, index, 9, true,
+            &engine.cache.for_shard(1), &engine.block_store, 1, bytes, index, 9, true,
             execute_on_shard::PackedFrameCache::Eager,
             || panic!("WAL placement must not resolve a physical ordinal"),
         ).unwrap());
@@ -180,10 +180,10 @@ fn owned_packed_frames_remove_the_carried_payload_copy() {
             let bytes = vec![23; length];
             let span = ClassSpan::open();
             let address = if owned {
-                append_owned_value_of_object(&engine.cache, &engine.block_store, 1,
+                append_owned_value_of_object(&engine.cache.for_shard(1), &engine.block_store, 1,
                     bytes, 42, 9, true, execute_on_shard::PackedFrameCache::Eager, || 0)
             } else {
-                append_value_inner(&engine.cache, &engine.block_store, 1,
+                append_value_inner(&engine.cache.for_shard(1), &engine.block_store, 1,
                     &bytes, Some(42), None, Some(9), true, 8191, || 0)
             }.unwrap();
             let measured = span.close().unwrap();
@@ -217,7 +217,7 @@ fn owned_packed_frames_do_not_stage_a_failed_physical_append() {
     for asynchronous in [false, true] {
         block_in_wal::begin_write();
         let before = engine.cache.stats().memory_bytes;
-        assert!(append_owned_value_of_object(&engine.cache, &store, 1,
+        assert!(append_owned_value_of_object(&engine.cache.for_shard(1), &store, 1,
             vec![31; 8192], 42, 9, asynchronous, execute_on_shard::PackedFrameCache::Eager, || 0).is_err());
         assert!(block_in_wal::take_staged().is_empty());
         assert_eq!(engine.cache.stats().memory_bytes, before);

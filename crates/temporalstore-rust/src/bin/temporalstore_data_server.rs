@@ -203,24 +203,21 @@ fn main() {
         disk_cache_tier,
         "deployment profile - cache tier follows the storage backend"
     );
-    let engine = match cache_tiers::open_configured_cache(
+    // ONE CACHE PER LOADED SHARD: a command locks only its own shard's cache. The budgets are
+    // divided among the loaded shards, each shard's disk tier under `<cache_dir>/shard-<id>`.
+    let engine = match cache_tiers::engine_cache_options(
         std::path::Path::new(&cache_dir),
         cache_memory_bytes,
         disk_cache_tier,
-    ) {
-        Ok(Some(cache)) => TemporalEngine::with_cache_block_store_and_index_dir(
-            cache,
+    )
+    .and_then(|options| {
+        TemporalEngine::with_cache_factory(
+            temporalstore_rust::engine::CacheFactory::new(options, &cache_dir),
             temporalstore_rust::BlockStore::with_options(block_store_dir, block_store_options),
             index_dir,
-        ),
-        Ok(None) => TemporalEngine::with_local_dirs_block_store_options_and_disk_cache(
-            cache_memory_bytes,
-            cache_dir,
-            block_store_dir,
-            index_dir,
-            block_store_options,
-            disk_cache_tier,
-        ),
+        )
+    }) {
+        Ok(engine) => engine,
         Err(message) => {
             error!(%message, "could not configure cache tiers");
             std::process::exit(2);

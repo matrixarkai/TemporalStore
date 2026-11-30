@@ -51,7 +51,24 @@ pub(super) fn open_configured_cache(
     if !configure_disk && compression.is_none() {
         return Ok(None);
     }
+    MultiLayerCache::try_with_options(engine_cache_options(cache_dir, memory_bytes, disk_cache_tier)?)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
 
+/// The options the engine's caches are built from: the memory budget, the disk tiers when
+/// `disk_cache_tier` is on, and the `TS_CACHE_*` settings. Every shard cache is built from these,
+/// with each budget divided among the loaded shards.
+pub(super) fn engine_cache_options(
+    cache_dir: &Path,
+    memory_bytes: usize,
+    disk_cache_tier: bool,
+) -> Result<CacheOptions, String> {
+    let pmem_bytes = env_value("TS_CACHE_PMEM_BYTES");
+    let ssd_bytes = env_value("TS_CACHE_SSD_BYTES");
+    let memory_limit = env_value("TS_CACHE_MAX_MEMORY_BLOCK_BYTES");
+    let pmem_limit = env_value("TS_CACHE_MAX_PMEM_BLOCK_BYTES");
+    let ssd_limit = env_value("TS_CACHE_MAX_SSD_BLOCK_BYTES");
     let mut options = CacheOptions::default();
     options.dram_capacity = memory_bytes;
     if disk_cache_tier {
@@ -78,9 +95,7 @@ pub(super) fn open_configured_cache(
     if !env_bool("TS_CACHE_COMPRESSION_ENABLED", true) {
         options.block_options.compression = CacheCompression::None;
     }
-    MultiLayerCache::try_with_options(options)
-        .map(Some)
-        .map_err(|error| error.to_string())
+    Ok(options)
 }
 
 fn byte_count(value: Option<&str>, name: &str) -> Result<Option<usize>, String> {

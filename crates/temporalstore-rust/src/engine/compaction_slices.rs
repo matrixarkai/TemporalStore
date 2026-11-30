@@ -754,7 +754,7 @@ impl TemporalEngine {
         let copied: Result<(), Status> = (|| {
             compact_block_addresses(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "string",
                 strings
@@ -764,14 +764,14 @@ impl TemporalEngine {
             )?;
             for (key, fields) in hashes.iter_mut() {
                 compact_container_blocks_batched(
-                    &self.block_store, &self.cache, shard_id, "hash", key, bucket_of(key),
+                    &self.block_store, &self.cache.for_shard(shard_id), shard_id, "hash", key, bucket_of(key),
                     fields.iter_mut().map(|(field, address)| ContainerElementRef::bytes(field.as_bytes(), address)),
                     &mut stats,
                 )?;
             }
             for (key, members) in zsets.iter_mut() {
                 compact_container_blocks_batched(
-                    &self.block_store, &self.cache, shard_id, "zset", key, bucket_of(key),
+                    &self.block_store, &self.cache.for_shard(shard_id), shard_id, "zset", key, bucket_of(key),
                     members.iter_mut().map(|(member, entry)| {
                         ContainerElementRef::prefixed(entry.0.to_be_bytes(), member, &mut entry.1)
                     }),
@@ -780,7 +780,7 @@ impl TemporalEngine {
             }
             for (key, elements) in lists.iter_mut() {
                 compact_container_blocks_batched(
-                    &self.block_store, &self.cache, shard_id, "list", key, bucket_of(key),
+                    &self.block_store, &self.cache.for_shard(shard_id), shard_id, "list", key, bucket_of(key),
                     elements.iter_mut().map(|(sequence, address)| ContainerElementRef::inline(
                         (*sequence as u64).wrapping_sub(i64::MIN as u64).to_be_bytes(),
                         address,
@@ -790,7 +790,7 @@ impl TemporalEngine {
             }
             for (key, members) in sets.iter_mut() {
                 compact_container_blocks_batched(
-                    &self.block_store, &self.cache, shard_id, "set", key, bucket_of(key),
+                    &self.block_store, &self.cache.for_shard(shard_id), shard_id, "set", key, bucket_of(key),
                     members.iter_mut().map(|(member, address)| ContainerElementRef::bytes(member, address)),
                     &mut stats,
                 )?;
@@ -798,7 +798,7 @@ impl TemporalEngine {
             for (model, key, address) in unkeyed.iter_mut() {
                 compact_block_addresses(
                     &self.block_store,
-                    &self.cache,
+                    &self.cache.for_shard(shard_id),
                     shard_id,
                     model,
                     std::iter::once((bucket_of(key), std::borrow::Cow::Borrowed(key.as_str()), address)),
@@ -1866,7 +1866,7 @@ mod unkeyed_install_tests {
 
     fn block(engine: &TemporalEngine, model: &str, key: &str, bytes: &[u8]) -> ElementEntry {
         append_value(
-            &engine.cache, &engine.block_store, 1, bytes,
+            &engine.cache.for_shard(1), &engine.block_store, 1, bytes,
             Some(stable_block_object_id(1, model, key)), None,
             Some(block_routing_bucket(key, 0, u32::MAX)), false,
         )
@@ -1923,7 +1923,7 @@ mod unkeyed_install_tests {
         for (model, key, address) in snapshot.iter_mut() {
             let bucket = block_routing_bucket(key, 0, u32::MAX);
             compact_block_addresses(
-                &engine.block_store, &engine.cache, 1, model,
+                &engine.block_store, &engine.cache.for_shard(1), 1, model,
                 std::iter::once((bucket, std::borrow::Cow::Borrowed(key.as_str()), address)),
                 &mut stats,
             )
@@ -2021,7 +2021,7 @@ mod unkeyed_delete_install_tests {
 
     fn block(engine: &TemporalEngine, model: &str, key: &str, bytes: &[u8]) -> ElementEntry {
         append_value(
-            &engine.cache, &engine.block_store, 1, bytes,
+            &engine.cache.for_shard(1), &engine.block_store, 1, bytes,
             Some(stable_block_object_id(1, model, key)), None,
             Some(block_routing_bucket(key, 0, u32::MAX)), false,
         )
@@ -2071,7 +2071,7 @@ mod unkeyed_delete_install_tests {
         let mut stats = CompactionRewriteStats::for_round(target, u64::MAX, usize::MAX);
         for (model, key, address) in unkeyed.iter_mut() {
             compact_block_addresses(
-                &engine.block_store, &engine.cache, 1, model,
+                &engine.block_store, &engine.cache.for_shard(1), 1, model,
                 std::iter::once((block_routing_bucket(key, 0, u32::MAX), std::borrow::Cow::Borrowed(key.as_str()), address)),
                 &mut stats,
             )

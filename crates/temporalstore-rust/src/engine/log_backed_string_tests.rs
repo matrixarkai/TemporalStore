@@ -383,7 +383,7 @@ fn other_append_paths_keep_their_existing_large_frame_placement() {
     block_in_wal::take_staged();
     for object_id in [None, Some(42)] {
         let address = append_value(
-            &engine.cache,
+            &engine.cache.for_shard(1),
             &engine.block_store,
             1,
             &bytes,
@@ -396,7 +396,7 @@ fn other_append_paths_keep_their_existing_large_frame_placement() {
         assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
     }
     let address = append_owned_value_of_object(
-        &engine.cache,
+        &engine.cache.for_shard(1),
         &engine.block_store,
         1,
         bytes.clone(),
@@ -409,7 +409,7 @@ fn other_append_paths_keep_their_existing_large_frame_placement() {
     .unwrap();
     assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
     let address =
-        append_string_value(&engine.cache, &engine.block_store, 1, &bytes, 44, 0, false).unwrap();
+        append_string_value(&engine.cache.for_shard(1), &engine.block_store, 1, &bytes, 44, 0, false).unwrap();
     assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
     block_in_wal::take_staged();
 }

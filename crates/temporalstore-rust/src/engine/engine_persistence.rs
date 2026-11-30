@@ -558,8 +558,9 @@ impl TemporalEngine {
         // views are promoted into the cache tier in the same pass, so no second warm
         // pass re-reads them under the mutex-serialized block store. Callers that only
         // need the index (e.g. the manifest anchor probe) pass warm_cache=false.
+        let shard_cache = self.cache.for_shard(shard_id);
         let warm = if warm_cache {
-            Some((&self.cache, shard_id))
+            Some((&shard_cache, shard_id))
         } else {
             None
         };

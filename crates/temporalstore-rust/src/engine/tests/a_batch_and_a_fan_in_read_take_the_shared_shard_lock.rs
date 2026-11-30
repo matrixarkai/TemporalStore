@@ -131,7 +131,7 @@ fn a_batch_and_a_fan_in_read_answer_what_the_serving_functions_answer() {
         let now = crate::engine::resolve_now_ms();
         for (key, answered) in [&first, &second].into_iter().zip(&rankings) {
             let direct = crate::engine::window_reduce_rank_read::serve(
-                &engine.cache,
+                &engine.cache.for_shard(1),
                 &engine.block_store,
                 1,
                 shard,
@@ -145,7 +145,7 @@ fn a_batch_and_a_fan_in_read_answer_what_the_serving_functions_answer() {
             assert_eq!(format!("{answered:?}"), format!("{direct:?}"));
         }
         let direct = crate::engine::window_reduce_rank_read::serve_many(
-            &engine.cache,
+            &engine.cache.for_shard(1),
             &engine.block_store,
             1,
             shard,
