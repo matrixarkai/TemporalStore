@@ -3817,7 +3817,7 @@ fn what_reading_one_summary_actually_costs() {
         });
 
         // Warm, so neither half is charged for filling a cache that a steady-state read finds warm.
-        let _ = super::read_block_bytes(&engine.cache, &engine.block_store, 1, &address, crate::engine::hashing::BlockIdentity::of(1, "context_summary", &object_key, None), routing_bucket);
+        let _ = super::read_block_bytes(&engine.cache.for_shard(1), &engine.block_store, 1, &address, crate::engine::hashing::BlockIdentity::of(1, "context_summary", &object_key, None), routing_bucket);
 
         // THE BUCKET IS HOISTED OUT OF THE PROBE, and that is not hiding a cost. It is one FNV-1a
         // pass over a borrowed `&str` returning a `u32`: no allocation, so it cannot move an
@@ -3828,7 +3828,7 @@ fn what_reading_one_summary_actually_costs() {
         let read_probe = crate::alloc_probe::Probe::start();
         let mut bytes = Vec::new();
         for _ in 0..5 {
-            bytes = super::read_block_bytes(&engine.cache, &engine.block_store, 1, &address, crate::engine::hashing::BlockIdentity::of(1, "context_summary", &object_key, None), routing_bucket)
+            bytes = super::read_block_bytes(&engine.cache.for_shard(1), &engine.block_store, 1, &address, crate::engine::hashing::BlockIdentity::of(1, "context_summary", &object_key, None), routing_bucket)
                 .expect("the block must read, or the split below is measuring a None");
         }
         let read = read_probe.stop();
@@ -3902,7 +3902,7 @@ fn what_reading_one_summary_actually_costs() {
         let mut decoded = 0usize;
         for (routing_bucket, object_key, address) in &addresses_with_buckets {
             if let Some(block) = super::read_block_bytes(
-                &engine.cache,
+                &engine.cache.for_shard(1),
                 &engine.block_store,
                 1,
                 address,
@@ -4588,7 +4588,7 @@ fn which_write_primitive_grows_with_the_store() {
         // The series primitive, on a fresh key.
         let warm_key = format!("probe:series:warm:{rung}");
         let _ = super::packed_blocks::append_timestamped_kv_blocks(
-            &engine.cache,
+            &engine.cache.for_shard(1),
             &engine.block_store,
             1,
             "context_summary",
@@ -4605,7 +4605,7 @@ fn which_write_primitive_grows_with_the_store() {
         let key = format!("probe:series:{rung}");
         let probe = crate::alloc_probe::Probe::start();
         let _ = super::packed_blocks::append_timestamped_kv_blocks(
-            &engine.cache,
+            &engine.cache.for_shard(1),
             &engine.block_store,
             1,
             "context_summary",
@@ -4623,7 +4623,7 @@ fn which_write_primitive_grows_with_the_store() {
 
         // The plain value append, for contrast.
         let _ = super::append_value(
-            &engine.cache,
+            &engine.cache.for_shard(1),
             &engine.block_store,
             1,
             &payload,
@@ -4634,7 +4634,7 @@ fn which_write_primitive_grows_with_the_store() {
         );
         let probe = crate::alloc_probe::Probe::start();
         let _ = super::append_value(
-            &engine.cache,
+            &engine.cache.for_shard(1),
             &engine.block_store,
             1,
             &payload,
@@ -5309,7 +5309,7 @@ fn is_a_put_expensive_to_store_or_to_evict() {
             dir.path().join("indexes"),
         );
         engine.load_shard(1);
-        let cache = &engine.cache;
+        let cache = &engine.cache.for_shard(1);
 
         // Keys and buffers built outside the window; `put` takes both by value.
         let mut pending: Vec<(CacheKey, Vec<u8>)> = (0..ROUNDS)
@@ -5394,7 +5394,7 @@ fn does_a_miss_pay_for_empty_tiers() {
             disk_cache_tier,
         );
         engine.load_shard(1);
-        let cache = &engine.cache;
+        let cache = &engine.cache.for_shard(1);
 
         // Keys built outside the window: this measures the lookup, not the key.
         let absent: Vec<CacheKey> = (0..ROUNDS)
@@ -5462,7 +5462,7 @@ fn what_the_block_cache_costs_per_call() {
         dir.path().join("indexes"),
     );
     engine.load_shard(1);
-    let cache = &engine.cache;
+    let cache = &engine.cache.for_shard(1);
 
     const ROUNDS: u64 = 100;
     let per = |n: u64| n as f64 / ROUNDS as f64;
@@ -5605,7 +5605,7 @@ fn where_a_block_read_miss_allocates() {
     for round in 0..ROUNDS {
         let (routing_bucket, key, address) = &addresses[round as usize % addresses.len()];
         let probe = crate::alloc_probe::Probe::start();
-        let got = super::read_block_bytes(&engine.cache, block_store, 1, address, crate::engine::hashing::BlockIdentity::of(1, "string", key, None), *routing_bucket);
+        let got = super::read_block_bytes(&engine.cache.for_shard(1), block_store, 1, address, crate::engine::hashing::BlockIdentity::of(1, "string", key, None), *routing_bucket);
         let counts = probe.stop();
         assert!(got.is_some(), "the block must read back");
         whole_allocs += counts.allocs;
@@ -5691,7 +5691,7 @@ fn what_a_block_read_costs_hit_against_miss() {
             .expect("the writes above put at least one block in the index")
     });
 
-    let cache = &engine.cache;
+    let cache = &engine.cache.for_shard(1);
     let block_store = &engine.block_store;
 
     // Warm once: the first read of anything touches one-off structures that would otherwise be
@@ -5887,7 +5887,7 @@ fn what_the_two_halves_of_a_node_fetch_cost() {
             Some(super::hashing::block_routing_bucket(&object_key, start, end))
         };
 
-        let cache = &engine.cache;
+        let cache = &engine.cache.for_shard(1);
         let block_store = &engine.block_store;
 
         // Warm: the first read of a block touches one-off structures.

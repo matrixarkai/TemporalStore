@@ -1724,7 +1724,7 @@ mod compaction_selection_tests {
             let series = state.features_mut().get_mut("series").unwrap();
             assert_eq!(series.len(), 1024);
             compact_feature_block_addresses(
-                &engine.block_store, &engine.cache, 1, "feature", "series", series, &mut stats, route,
+                &engine.block_store, &engine.cache.for_shard(1), 1, "feature", "series", series, &mut stats, route,
             ).unwrap();
             assert!(stats.decisions > 0, "the fixture must contain actual filed pages");
             assert_eq!(stats.rewritten_block_refs, 0);

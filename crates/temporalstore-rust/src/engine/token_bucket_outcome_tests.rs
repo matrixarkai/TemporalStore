@@ -17,7 +17,7 @@ fn one_token_bucket_take_stages_one_exact_result_even_when_denied() {
     for _ in 0..3 {
         crate::engine::block_in_wal::begin_write();
         let result = execute_on_shard(
-            &engine.cache,
+            &engine.cache.for_shard(1),
             &engine.block_store,
             0,
             true,

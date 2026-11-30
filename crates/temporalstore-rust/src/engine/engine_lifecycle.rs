@@ -587,8 +587,28 @@ impl TemporalEngine {
         engine
     }
 
+    /// One cache shared by every shard: `cache` itself.
     pub fn with_cache_block_store_and_index_dir(
         cache: MultiLayerCache,
+        block_store: BlockStore,
+        index_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, index_dir)
+    }
+
+    /// ONE CACHE PER LOADED SHARD, each built by `factory` when its shard loads and dropped when it
+    /// closes, so a command locks only its own shard's cache. The budgets `factory` was given are
+    /// divided among the loaded shards. See [`EngineCache`].
+    pub fn with_cache_factory(
+        factory: CacheFactory,
+        block_store: BlockStore,
+        index_dir: impl Into<PathBuf>,
+    ) -> Result<Self, String> {
+        Ok(Self::with_engine_cache_block_store_and_index_dir(EngineCache::per_shard(factory)?, block_store, index_dir))
+    }
+
+    fn with_engine_cache_block_store_and_index_dir(
+        cache: EngineCache,
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
     ) -> Self {
@@ -844,7 +864,7 @@ impl TemporalEngine {
                 end_routing_bucket,
             );
             super::read_block_frame_bytes(
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 &self.block_store,
                 shard_id,
                 &address,
@@ -887,7 +907,7 @@ impl TemporalEngine {
                 end_routing_bucket,
             );
             let Ok(address) = super::append_value(
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 &self.block_store,
                 shard_id,
                 value,
@@ -935,7 +955,7 @@ impl TemporalEngine {
         self.promote_scans.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub fn cache(&self) -> MultiLayerCache {
+    pub fn cache(&self) -> EngineCache {
         self.cache.clone()
     }
 
@@ -1819,7 +1839,7 @@ impl TemporalEngine {
                 };
                 let keys: Vec<_> = outcomes.iter().map(|item| item.object_key.as_str()).collect();
                 // Invalidate the frame under the deletion guard so warm followers cannot serve stale values.
-                super::invalidate_records_all_batched(&self.cache, shard_id, &keys, &super::CACHE_SWEEP_COUNTS);
+                super::invalidate_records_all_batched(&self.cache.for_shard(shard_id), shard_id, &keys, &super::CACHE_SWEEP_COUNTS);
                 for key in keys {
                     super::delete_record_exact(shard, key);
                 }
@@ -1855,7 +1875,7 @@ impl TemporalEngine {
                     // A foreign address can resolve to unrelated local bytes. The carried
                     // block is authoritative, even when that address is readable here.
                     if let Ok(local) = super::append_value(
-                        &self.cache,
+                        &self.cache.for_shard(shard_id),
                         &self.block_store,
                         shard_id,
                         &block.bytes,
@@ -2378,7 +2398,7 @@ impl TemporalEngine {
                     let routing_bucket = super::hashing::block_routing_bucket(&item.object_key, start, end);
                     let object_id = super::stable_block_object_id(shard_id, "hash", &item.object_key);
                     super::recorded_map::install_packed_hash_block_at_bucket(
-                        &self.cache, shard, shard_id, routing_bucket, object_id, &item.object_key,
+                        &self.cache.for_shard(shard_id), shard, shard_id, routing_bucket, object_id, &item.object_key,
                         fields.iter().map(String::as_str), address, None,
                     );
                     true
@@ -3024,7 +3044,7 @@ impl TemporalEngine {
             // Read it the way a reader here would -- through the registry that still works in
             // this process -- and write it where anyone can find it.
             let Some(bytes) = super::read_block_bytes(
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 &self.block_store,
                 shard_id,
                 &address,
@@ -3037,7 +3057,7 @@ impl TemporalEngine {
                 continue;
             };
             let Ok(durable) = super::append_value(
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 &self.block_store,
                 shard_id,
                 &bytes,
@@ -3840,6 +3860,7 @@ impl TemporalEngine {
             .expect("unpublished compaction lock poisoned").remove(&shard_id);
         self.infos.write().expect("info lock poisoned").remove(&shard_id);
         self.configs.remove(shard_id);
+        self.cache.remove_shard(shard_id);
         self.admissions.write().expect("admission lock poisoned").remove(&AdmissionScope::Shard(shard_id));
         block_in_wal::clear_shard(&self.block_store, shard_id);
         assert!(self.checkpoint_publications.finish_close(drained));

@@ -3891,7 +3891,7 @@ fn cache_pass_fixture(
             // Exercise invalidation of a listing cached by the fallback path. A
             // shared read can return the live set without filling this entry.
             crate::engine::command_validation::cached_response(
-                &engine.cache,
+                &engine.cache.for_shard(1),
                 CacheKey::set_members(1, &key),
                 || listed.response,
             );
@@ -4552,7 +4552,7 @@ fn expiry_cache_pass_arms(objects: usize) -> (ExpiryCachePassArm, ExpiryCachePas
         sweep.reset();
         sweep.set_armed(true);
         for key in &expired_keys {
-            crate::engine::invalidate_record_all(&engine.cache, 1, key, sweep);
+            crate::engine::invalidate_record_all(&engine.cache.for_shard(1), 1, key, sweep);
         }
         sweep.set_armed(false);
         let (_calls, walks, stepped, _named) = sweep.read();
@@ -4574,7 +4574,7 @@ fn expiry_cache_pass_arms(objects: usize) -> (ExpiryCachePassArm, ExpiryCachePas
         let before = cache_pass_listing(&engine);
         sweep.reset();
         sweep.set_armed(true);
-        crate::engine::invalidate_records_all_batched(&engine.cache, 1, &expired_keys, sweep);
+        crate::engine::invalidate_records_all_batched(&engine.cache.for_shard(1), 1, &expired_keys, sweep);
         sweep.set_armed(false);
         let (_batched_calls, _keys_batched, walks, stepped, returned) = sweep.read_batched();
         ExpiryCachePassArm {

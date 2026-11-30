@@ -1089,7 +1089,7 @@ fn anonymous_async_blocks_have_real_storage_addresses() {
     let dir = tempfile::tempdir().unwrap();
     let engine = reclaim_dump_engine(dir.path(), "anonymous");
     let value = b"anonymous block";
-    let address = append_value(&engine.cache, &engine.block_store, RECLAIM_DUMP_SHARD,
+    let address = append_value(&engine.cache.for_shard(1), &engine.block_store, RECLAIM_DUMP_SHARD,
         value, None, None, Some(0), true).unwrap();
     assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
     engine.cache.invalidate_shard(RECLAIM_DUMP_SHARD).unwrap();

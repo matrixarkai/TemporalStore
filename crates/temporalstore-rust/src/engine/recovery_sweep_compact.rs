@@ -1809,7 +1809,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             {
                 let phase = std::time::Instant::now();
                 invalidate_records_all_batched(
-                    &self.cache,
+                    &self.cache.for_shard(request.shard_id),
                     request.shard_id,
                     &expired_keys,
                     &CACHE_SWEEP_COUNTS,
@@ -2309,7 +2309,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             };
         compact_block_addresses(
             &self.block_store,
-            &self.cache,
+            &self.cache.for_shard(shard_id),
             shard_id,
             "string",
             staged
@@ -2339,7 +2339,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_container_blocks_batched(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "hash",
                 key,
@@ -2356,7 +2356,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_container_blocks_batched(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "zset",
                 key,
@@ -2373,7 +2373,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_container_blocks_batched(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "list",
                 key,
@@ -2393,7 +2393,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_container_blocks_batched(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "set",
                 key,
@@ -2427,7 +2427,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "feature",
                 &key[..],
@@ -2461,7 +2461,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
         };
         compact_block_addresses(
             &self.block_store,
-            &self.cache,
+            &self.cache.for_shard(shard_id),
             shard_id,
             "control_state",
             staged.iter_mut().map(|(routing_bucket, key, address)| {
@@ -2477,7 +2477,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
         visit_compaction_addresses(shard.context_nodes_mut(), selected_keys, |key, address| {
             compact_block_addresses(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "context_node",
                 std::iter::once((bucket_of(key), std::borrow::Cow::Borrowed(key), address)),
@@ -2492,7 +2492,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "context_event",
                 key,
@@ -2505,7 +2505,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "context_index",
                 &key[..],
@@ -2518,7 +2518,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "context_audit",
                 &key[..],
@@ -2531,7 +2531,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "context_child",
                 &key[..],
@@ -2544,7 +2544,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "context_summary",
                 &key[..],
@@ -2557,7 +2557,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let routing_bucket = bucket_of(key);
             compact_feature_block_addresses(
                 &self.block_store,
-                &self.cache,
+                &self.cache.for_shard(shard_id),
                 shard_id,
                 "context_compression",
                 &key[..],
@@ -2581,7 +2581,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 let Some(mut address) = TimestampedSeries::get(series, entity).cloned() else { continue };
                 compact_block_addresses(
                     &self.block_store,
-                    &self.cache,
+                    &self.cache.for_shard(shard_id),
                     shard_id,
                     "context_entity",
                     std::iter::once((bucket_of(key), std::borrow::Cow::Borrowed(&**key), &mut address)),
@@ -2593,7 +2593,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
         }
         compact_block_addresses(
             &self.block_store,
-            &self.cache,
+            &self.cache.for_shard(shard_id),
             shard_id,
             "context_entity",
             shard.context_entities_mut().iter_mut().flat_map(|(key, series)| {

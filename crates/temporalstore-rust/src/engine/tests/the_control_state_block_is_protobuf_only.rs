@@ -97,7 +97,7 @@ fn the_load_path_reads_a_protobuf_block_and_counts_the_unreadable() {
             let mut store = |key: &str, bytes: Vec<u8>| {
                 assert!(
                     append_control_state_block(
-                        &engine.cache,
+                        &engine.cache.for_shard(1),
                         &engine.block_store,
                         SHARD,
                         shard,

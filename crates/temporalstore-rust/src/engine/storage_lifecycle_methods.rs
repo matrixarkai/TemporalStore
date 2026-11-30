@@ -2942,7 +2942,7 @@ impl TemporalEngine {
                 length
             } else {
                 super::read_string_length(
-                    &self.cache, &self.block_store, shard_id, &address, &key, bucket,
+                    &self.cache.for_shard(shard_id), &self.block_store, shard_id, &address, &key, bucket,
                 )? as u64
             };
             bytes = bytes.checked_add(length)?;
@@ -3343,7 +3343,7 @@ impl TemporalEngine {
                     {
                         let phase = std::time::Instant::now();
                         invalidate_records_all_batched(
-                            &self.cache,
+                            &self.cache.for_shard(shard_id),
                             shard_id,
                             &deleted_keys,
                             &CACHE_SWEEP_COUNTS,
@@ -5293,7 +5293,7 @@ mod eviction_round_scale {
             SWEEP.reset();
             SWEEP.set_armed(false);
             for key in &drop_keys {
-                super::invalidate_record_all(&engine.cache, 1, key, &SWEEP);
+                super::invalidate_record_all(&engine.cache.for_shard(1), 1, key, &SWEEP);
             }
             SWEEP.set_armed(false);
             let (_calls, walks, _tier_population, _named) = SWEEP.read();
@@ -5318,7 +5318,7 @@ mod eviction_round_scale {
                 .collect();
             SWEEP.reset();
             SWEEP.set_armed(true);
-            super::invalidate_records_all_batched(&engine.cache, 1, &keys, &SWEEP);
+            super::invalidate_records_all_batched(&engine.cache.for_shard(1), 1, &keys, &SWEEP);
             SWEEP.set_armed(false);
             let (_batched_calls, _keys_batched, walks, stepped, returned) = SWEEP.read_batched();
             CachePassArm {

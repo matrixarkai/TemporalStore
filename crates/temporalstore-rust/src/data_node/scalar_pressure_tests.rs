@@ -34,7 +34,7 @@ fn scalar_pressure_matches_full_stats_with_real_pins_and_writeback_mutations() {
         DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
     );
     assert_pressure(&runtime, &engine);
-    let cache = engine.cache();
+    let cache = engine.cache().for_shard(1);
     let key = matrixcache::CacheKey::string(1, "resident");
     cache.put(key.clone(), vec![7; 64]).unwrap();
     let pin = cache.acquire(&key).unwrap().unwrap();

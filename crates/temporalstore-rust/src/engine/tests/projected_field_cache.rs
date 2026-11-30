@@ -108,12 +108,12 @@ fn projected_field_retains_the_cache_buffer_including_large_and_empty_values() {
         reset_counts();
         let prepared = engine.shards.with_state(1, |state| {
             crate::engine::execute_on_shard::PreparedHashRead::prepare(
-                &engine.cache, 1, state.unwrap(), "row", &fields, &plan, &mut scratch,
+                &engine.cache.for_shard(1), 1, state.unwrap(), "row", &fields, &plan, &mut scratch,
                 false, usize::MAX,
             )
         });
         let projected = prepared.load(
-            &engine.cache, &engine.block_store, 1,
+            &engine.cache.for_shard(1), &engine.block_store, 1,
             block_routing_bucket("row", info.start_routing_bucket, info.end_routing_bucket),
             "row", &fields, &plan, &mut scratch,
         );
