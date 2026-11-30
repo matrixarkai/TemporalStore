@@ -11950,7 +11950,7 @@ fn dirty_context_node_eviction_releases_only_after_a_current_durable_dump() {
         );
         let engine = open();
         engine.load_shard(1);
-        let key = crate::engine::engine_context::context_node_key(TENANT, NODE);
+        let key = crate::engine::context::context_node_key(TENANT, NODE);
         let set = move |engine: &TemporalEngine, summary: &str| {
             let node = serde_json::from_value(serde_json::json!({
                 "node_hash": NODE, "canonical_name": "node", "l0": summary
