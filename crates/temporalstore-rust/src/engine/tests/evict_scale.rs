@@ -565,27 +565,58 @@ fn the_eviction_fixture_holds_several_slabs_and_the_victims_are_its_oldest_block
 // WHAT THE ACTUATOR RELEASES.
 // -------------------------------------------------------------------------------------------
 
-/// WHAT THE RELEASE ACTUALLY RELEASES, WITH THE DUMP OFF AND WITH IT ON.
+/// EVICTION RUNS ONLY UNDER A CONFIGURED MEMORY LIMIT, ON BOTH PATHS.
 ///
-/// An earlier note in this campaign recorded that the eviction round's actuator releases nothing.
-/// This is that claim checked rather than inherited, and it is half right: with the dump off the
-/// plain release refuses, and the reason is a single named term rather than an absence.
-///
-/// `eviction_dump_before_evict` now ships TRUE on both the periodic loop and the one-shot cycle
-/// (`the_one_shot_cycle_dumps_a_dirty_victim_before_releasing_it_by_default`); this test names
-/// the off arm explicitly. A bucket that has been written and not dumped is
-/// dirty, a plain `release_bucket_blocks` refuses a dirty bucket, and it is right to -- the model maps
-/// carry no per-block dirty bit, so a reload could not restore what a release of a dirty bucket
-/// dropped. Turn the dump on, the round dumps its victims and clears their dirty state first, and
-/// the same actuator releases them.
-///
-/// Both arms assert the refusal TERM, not just the count: eleven terms share `refused_buckets`,
-/// and a round refused for `NotInMemory` and a round refused for `BucketDirty` are different
-/// findings that a count cannot separate.
+/// With no limit set, neither the periodic loop nor the one-shot cycle evicts. Both default
+/// limits are zero (no limit), a request that omits the threshold reads zero too, and a default
+/// one-shot cycle on a loaded, seeded shard reports `no_memory_limit` and releases nothing.
+#[test]
+fn eviction_runs_only_under_a_configured_memory_limit() {
+    use crate::engine::reports::{configured_eviction_memory_limit, StorageManagerCycleRequest};
+    let options = crate::data_node::StorageManagerOptions::default();
+    assert_eq!(
+        configured_eviction_memory_limit(
+            options.eviction_memory_pressure_threshold,
+            options.index_resident_limit_bytes,
+        ),
+        None,
+        "the periodic loop ships a memory limit, so it evicts with none configured"
+    );
+    let typed = StorageManagerCycleRequest::default();
+    assert_eq!(
+        configured_eviction_memory_limit(
+            typed.eviction_memory_pressure_threshold,
+            typed.index_resident_limit_bytes,
+        ),
+        None,
+        "the one-shot cycle ships a memory limit ({} / {}), so it evicts with none configured",
+        typed.eviction_memory_pressure_threshold,
+        typed.index_resident_limit_bytes,
+    );
+    let omitted: StorageManagerCycleRequest =
+        serde_json::from_value(serde_json::json!({ "shard_id": 1 })).unwrap();
+    assert_eq!(omitted.eviction_memory_pressure_threshold, 0, "an omitted threshold is a limit");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = evict_engine(dir.path());
+    seed_range(&engine, 0, 200);
+    let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+        shard_id: FIXTURE_SHARD_ID,
+        ..StorageManagerCycleRequest::default()
+    });
+    let eviction = report.eviction_report.expect("the evict stage reports even when it skips");
+    assert_eq!(
+        (eviction.skipped_reason.as_str(), eviction.bucket_index_buckets_released),
+        ("no_memory_limit", 0),
+        "a default one-shot cycle evicted with no memory limit configured: {eviction:?}"
+    );
+}
+
 /// THE ONE-SHOT CYCLE DUMPS A DIRTY VICTIM BEFORE IT RELEASES IT, BY DEFAULT.
 ///
-/// An eviction dumps the victim, then releases it, whichever path asks for the round. The periodic loop already ships this
-/// (`StorageManagerOptions::eviction_dump_before_evict`); the one-shot cycle request reached
+/// An eviction dumps the victim, then releases it, whichever path asks for the round. The
+/// periodic loop already ships this (`StorageManagerOptions::eviction_dump_before_evict`); the
+/// one-shot cycle request reached
 /// through the admin route shipped it OFF, so the same server evicted two different ways. Both
 /// the typed default and a request that omits the field must now agree with the loop, and an
 /// explicit false must still be honoured.
@@ -608,6 +639,23 @@ fn the_one_shot_cycle_dumps_a_dirty_victim_before_releasing_it_by_default() {
     assert!(!explicit_off.eviction_dump_before_evict, "an explicit false was not honoured");
 }
 
+/// WHAT THE RELEASE ACTUALLY RELEASES, WITH THE DUMP OFF AND WITH IT ON.
+///
+/// An earlier note in this campaign recorded that the eviction round's actuator releases nothing.
+/// This is that claim checked rather than inherited, and it is half right: with the dump off the
+/// plain release refuses, and the reason is a single named term rather than an absence.
+///
+/// `eviction_dump_before_evict` now ships TRUE on both the periodic loop and the one-shot cycle
+/// (`the_one_shot_cycle_dumps_a_dirty_victim_before_releasing_it_by_default`); this test names
+/// the off arm explicitly. A bucket that has been written and not dumped is
+/// dirty, a plain `release_bucket_blocks` refuses a dirty bucket, and it is right to -- the model maps
+/// carry no per-block dirty bit, so a reload could not restore what a release of a dirty bucket
+/// dropped. Turn the dump on, the round dumps its victims and clears their dirty state first, and
+/// the same actuator releases them.
+///
+/// Both arms assert the refusal TERM, not just the count: eleven terms share `refused_buckets`,
+/// and a round refused for `NotInMemory` and a round refused for `BucketDirty` are different
+/// findings that a count cannot separate.
 #[test]
 fn the_release_actuator_refuses_a_dirty_bucket_with_the_dump_off_and_releases_with_it_on() {
     /// The round, plus a second release driven straight at the actuator so the refusal TERM can
