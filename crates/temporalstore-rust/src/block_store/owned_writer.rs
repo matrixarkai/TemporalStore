@@ -637,6 +637,7 @@ pub(super) fn recover_owned_writers(
 ) -> Result<RecoveredWriters, BlockStoreError> {
     let mut writers = BTreeMap::new();
     let mut failed = BTreeMap::new();
+    let mut cursors = BTreeSet::new();
     let mut highest = 0;
     if !root.is_dir() {
         return Ok(RecoveredWriters { writers, highest, failed });
@@ -673,7 +674,15 @@ pub(super) fn recover_owned_writers(
                 } else if slab.state != BlockStoreSlabState::Purged
                     && slab.owner_shard_id != Some(owner)
                 {
-                    return Err(invalid_cursor().into());
+                    // A header naming ANOTHER shard means the file may not be this slab: that is
+                    // an identity question and still fails the open. A header naming no shard at
+                    // all (a damaged or zeroed file) is damage to this slab only, so it fences the
+                    // reserving shard's writes and nothing else.
+                    if slab.owner_shard_id.is_some() {
+                        return Err(invalid_cursor().into());
+                    }
+                    failed.entry(owner).or_insert_with(|| format!(
+                        "{}: slab {id} no longer names its reserving shard {owner}", invalid_cursor()));
                 }
             } else if slab_path(root, id).exists() {
                 return Err(invalid_cursor().into());
@@ -683,7 +692,7 @@ pub(super) fn recover_owned_writers(
                 continue;
             }
             let owner = owner.parse::<u64>().map_err(|_| invalid_cursor())?;
-            if writers.contains_key(&owner) || failed.contains_key(&owner) {
+            if !cursors.insert(owner) {
                 return Err(invalid_cursor().into());
             }
             // A cursor that does not recover fences its own shard only. Nothing about it is
@@ -693,7 +702,7 @@ pub(super) fn recover_owned_writers(
                     writers.insert(owner, Arc::new(OwnedWriterEntry::recovered(writer)));
                 }
                 Err(error) => {
-                    failed.insert(owner, error.to_string());
+                    failed.entry(owner).or_insert_with(|| error.to_string());
                 }
             }
         }
@@ -2333,6 +2342,13 @@ mod tests {
         fs::write(&path, vec![0; len]).unwrap();
     }
 
+    /// What reopen recorded: the store-level error and each fenced shard, for failure messages.
+    fn recovery_state(store: &BlockStore) -> String {
+        let state = store.owned_directory.read();
+        format!("store={:?} fenced={:?} writers={:?}", state.recovery_error, state.failed_owners,
+            state.writers.keys().collect::<Vec<_>>())
+    }
+
     #[test]
     fn a_zeroed_writing_slab_fences_only_its_own_shard() {
         let root = tempfile::tempdir().unwrap();
@@ -2346,17 +2362,20 @@ mod tests {
         zero_slab_file(root, damaged.block_slab_id());
 
         let reopened = BlockStore::new(root);
+        let state = recovery_state(&reopened);
         // The intact slab reads, and its shard keeps writing. The whole-store barrier still
         // reports the damaged writer.
-        assert_eq!(reopened.read(&intact).unwrap(), b"nine");
-        let later = reopened.append_block_of_object_for_shard(9, b"nine again", None, None, 1).unwrap();
+        assert_eq!(reopened.read(&intact).unwrap(), b"nine", "{state}");
+        let later = reopened.append_block_of_object_for_shard(9, b"nine again", None, None, 1)
+            .unwrap_or_else(|error| panic!("shard 9 append: {error}; {state}"));
         assert_eq!(reopened.read(&later).unwrap(), b"nine again");
-        assert!(reopened.sync_durable().is_err());
+        assert!(reopened.sync_durable().is_err(), "{state}");
         // The zeroed slab answers an error, never bytes, and its own shard is refused.
-        assert!(reopened.read(&damaged).is_err());
-        assert!(reopened.append_block_of_object_for_shard(7, b"seven again", None, None, 1).is_err());
+        let zeroed = reopened.read(&damaged);
+        assert!(zeroed.is_err(), "zeroed slab read {zeroed:?}; {state}");
+        assert!(reopened.append_block_of_object_for_shard(7, b"seven again", None, None, 1).is_err(), "{state}");
         // Whole-store work stays fenced while a writer is damaged.
-        assert!(reopened.slab_reports().is_err());
+        assert!(reopened.slab_reports().is_err(), "{state}");
     }
 
     #[test]
@@ -2367,16 +2386,23 @@ mod tests {
         let old = store.append_block_of_object_for_shard(7, b"old", None, None, 0).unwrap();
         store.roll_slab_for_shard(7).unwrap();
         let new = store.append_block_of_object_for_shard(7, b"new", None, None, 1).unwrap();
+        let other = store.append_block_of_object_for_shard(9, b"other", None, None, 0).unwrap();
         store.sync_durable().unwrap();
         drop(store);
         assert_ne!(old.block_slab_id(), new.block_slab_id());
         zero_slab_file(root, old.block_slab_id());
+        let on_disk = fs::read(slab_path(root, old.block_slab_id())).unwrap();
+        assert!(on_disk.iter().all(|byte| *byte == 0), "the slab file was not zeroed");
 
         let reopened = BlockStore::new(root);
-        assert_eq!(reopened.read(&new).unwrap(), b"new");
-        assert!(reopened.read(&old).is_err());
-        let next = reopened.append_block_of_object_for_shard(7, b"next", None, None, 2).unwrap();
-        reopened.sync_durable().unwrap();
+        let state = recovery_state(&reopened);
+        assert_eq!(reopened.read(&new).unwrap(), b"new", "{state}");
+        assert_eq!(reopened.read(&other).unwrap(), b"other", "{state}");
+        let zeroed = reopened.read(&old);
+        assert!(zeroed.is_err(), "zeroed slab read {zeroed:?} at {old:?}; {state}");
+        // Another shard keeps writing.
+        let next = reopened.append_block_of_object_for_shard(9, b"next", None, None, 1)
+            .unwrap_or_else(|error| panic!("shard 9 append: {error}; {state}"));
         assert_eq!(reopened.read(&next).unwrap(), b"next");
     }
 
