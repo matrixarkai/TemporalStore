@@ -209,8 +209,13 @@ pub struct ShardCompactionReport {
     pub delete_marked_object_ids_after: u64,
     #[serde(default)]
     pub model_layouts: Vec<ShardCompactionModelLayoutReport>,
+    /// The shard's utility before the compaction. For a sliced pass (the operator RPC, the queued
+    /// task and the one-shot cycle) it is read under a read guard just before the pass, so it may
+    /// include writes that landed concurrently.
     #[serde(default)]
     pub before: ShardCompactionUtilityReport,
+    /// The shard's utility after the compaction; for a sliced pass, read just after it, with the
+    /// same caveat as `before`.
     #[serde(default)]
     pub after: ShardCompactionUtilityReport,
     #[serde(default)]

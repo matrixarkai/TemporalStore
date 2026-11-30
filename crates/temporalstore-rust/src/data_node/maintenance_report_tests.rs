@@ -172,6 +172,43 @@ fn background_compaction_task_preserves_counters_and_error_status() {
     assert_eq!(runtime.stats().compaction_runs, 2);
 }
 
+/// THE OPERATOR COMPACTION RUNS THE SLICED PASS TOO, AND STILL REPORTS. The queued task and the
+/// operator RPC compact every live block and return a detailed report. They used to run the whole
+/// round, which holds the shard write guard across every read, append, sync and publish; now they
+/// run the sliced pass, which pauses between slices. A boundary callback that never fires is a pass
+/// that was not sliced. The report must still count what moved, and every key must still read.
+#[test]
+fn the_operator_compaction_runs_the_sliced_pass_and_reports_what_it_moved() {
+    let boundaries = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let seen = std::rc::Rc::clone(&boundaries);
+    let keys = crate::engine::COMPACTION_ROUND_BUCKETS * 3;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_keys(dir.path(), keys);
+    crate::engine::set_slice_boundary_for_test(Some(Box::new(move |_| {
+        seen.set(seen.get() + 1);
+    })));
+    let response = task_execution::run_compaction_inner_draining(
+        &runtime.inner,
+        CompactionRequest { shard_id: 1 },
+        None,
+    );
+    crate::engine::set_slice_boundary_for_test(None);
+    assert!(response.status.ok, "{:?}", response.status);
+    assert!(boundaries.get() > 0, "the operator compaction did not pause between slices: it ran a whole round");
+    assert!(response.compacted_objects > 0, "the report counted nothing moved: {response:?}");
+    assert!(response.compacted_block_slab_id > 0, "the report names no slab the pass filled");
+    for i in 0..keys {
+        let read = runtime.engine().execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: format!("key-{i}") },
+        });
+        assert!(
+            matches!(read.response, CommandResponse::Bytes { value: Some(ref value) } if *value == vec![i as u8; 96]),
+            "key-{i} lost its value"
+        );
+    }
+}
+
 /// THE DRAINING STAGE ALWAYS RUNS THE SLICED PASS. A sliced pass pauses between slices, so a boundary
 /// callback that never fires is a pass that was not sliced. The whole round it replaced held the
 /// shard write guard for the whole stage; the control is the whole-round entry point itself, which

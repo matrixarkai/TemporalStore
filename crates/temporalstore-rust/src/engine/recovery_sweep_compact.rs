@@ -2478,6 +2478,56 @@ fn expiry_scan_budget(limit: usize) -> usize {
         ).map(|_| ())
     }
 
+    /// A compaction with its detailed report, run as a SLICED pass: the shard write guard is taken
+    /// for each slice's scan and install and never across a block read, an append, a sync or the
+    /// publish. `None` drains every live slab of the shard, which is what "compact everything" means.
+    ///
+    /// The report's `before` figures are read under a read guard just before the pass and its
+    /// `after` figures just after it, so both may include writes that landed concurrently. Its
+    /// counts are the pass's own, summed over its slices. A sliced pass rolls its slab when it
+    /// begins and does not keep the slab it rolled from, so `previous_block_slab_id` is 0.
+    pub fn compact_shard_blocks_sliced_reported(
+        &self,
+        shard_id: ShardId,
+        drain_block_slab_ids: Option<BTreeSet<u64>>,
+    ) -> Result<ShardCompactionReport, Status> {
+        let drain_block_slab_ids = match drain_block_slab_ids {
+            Some(drain) => drain,
+            None => self.live_block_slab_ids(shard_id).into_iter().collect(),
+        };
+        let diagnostics = self
+            .shards
+            .with_state(shard_id, |shard| {
+                shard.map(|shard| {
+                    compaction_diagnostics(&self.block_store, shard, &collect_live_block_entries(shard))
+                })
+            })
+            .ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))?;
+        begin_sliced_pass_totals();
+        let moved = self.compact_shard_blocks_draining_sliced(
+            shard_id,
+            drain_block_slab_ids,
+            crate::engine::COMPACTION_ROUND_BUCKETS,
+        );
+        let (totals, target_block_slab_id) = take_sliced_pass_totals();
+        moved?;
+        self.shards
+            .with_state(shard_id, |shard| {
+                shard.map(|shard| {
+                    build_compaction_report(
+                        &self.block_store,
+                        shard_id,
+                        shard,
+                        diagnostics,
+                        totals,
+                        0,
+                        target_block_slab_id,
+                    )
+                })
+            })
+            .ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))
+    }
+
     /// The arms that visit only the selected keys: strings and the four containers. Each
     /// moves the blocks of one key at a time, so a caller can bound the work by naming fewer keys.
     pub(super) fn relocate_keyed_blocks(
@@ -2913,12 +2963,8 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     ),
                 ));
             }
-            let diagnostics_before = detailed_report.then(|| (
-                collect_live_block_slab_ids(shard),
-                compaction_utility_report_from_entries(&self.block_store, shard, &entries),
-                compaction_model_layout_reports(&self.block_store, shard),
-                storage_reporting::storage_delete_marked_object_count(shard),
-            ));
+            let diagnostics_before = detailed_report
+                .then(|| compaction_diagnostics(&self.block_store, shard, &entries));
             // Every slab the DURABLE index may name: what this round vacates in memory is only safe to
             // reclaim once the new index is on disk. See `unpublished_compaction_slabs`.
             let pre_round_slabs = entries
@@ -3209,96 +3255,18 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     .mark_write_window_at_compaction(bytes_written_before_relocation);
             }
             // No report escapes the timer path: it still completed the same durable publication.
-            let Some((before_slabs, before, model_layouts_before, delete_marked_object_ids_before)) = diagnostics_before else {
+            let Some(diagnostics) = diagnostics_before else {
                 return Ok(None);
             };
-            let after_slabs = collect_live_block_slab_ids(shard);
-            let after = compaction_utility_report(&self.block_store, shard);
-            let delete_marked_object_ids_after =
-                storage_reporting::storage_delete_marked_object_count(shard);
-            let bucket_layout_transition_count_before = 0u64;
-            let bucket_layout_transition_count_after = 0u64;
-            let bucket_layout_states_after = compaction_bucket_layout_states(shard);
-            let stale_block_slab_ids = before_slabs.difference(&after_slabs).copied().collect::<Vec<_>>();
-            let reclaimable_stale_block_slab_count = stale_block_slab_ids.len();
-            let model_policy_family_count = before.model_policies.len();
-            let delete_marker_policy_model_count = before.model_policies.iter()
-                .filter(|policy| policy.delete_marker_compaction_triggered).count();
-            let stale_density_policy_model_count = before.model_policies.iter()
-                .filter(|policy| policy.stale_density_triggered).count();
-            let layout_aware_policy_model_count = before.model_policies.iter()
-                .filter(|policy| policy.layout_aware_rewrite_required).count();
-            let bucket_layout_transition_count =
-                bucket_layout_transition_count_after.saturating_sub(bucket_layout_transition_count_before);
-            let has_model_layouts = !model_layouts_before.is_empty();
-            let preserves_delete_markers = delete_marked_object_ids_after >= delete_marked_object_ids_before;
-            let improves_density =
-                before.live_ref_density_basis_points <= after.live_ref_density_basis_points;
-            let has_layout_transitions = bucket_layout_transition_count > 0
-                || bucket_layout_states_after
-                    .iter()
-                    .any(|state| state.object_count > 0);
-            let mut model_layout_compaction_blockers = Vec::new();
-            if rewritten_object_blocks == 0 {
-                model_layout_compaction_blockers.push("no live block refs were rewritten".to_string());
-            }
-            if !has_model_layouts {
-                model_layout_compaction_blockers.push("model layout report is empty".to_string());
-            }
-            if !preserves_delete_markers {
-                model_layout_compaction_blockers
-                    .push("tombstone object count decreased during compaction".to_string());
-            }
-            if !improves_density {
-                model_layout_compaction_blockers
-                    .push("live-ref density did not improve or remain stable".to_string());
-            }
-            if !has_layout_transitions {
-                model_layout_compaction_blockers
-                    .push("slot layout transition evidence is missing".to_string());
-            }
-            Ok(Some(ShardCompactionReport {
+            Ok(Some(build_compaction_report(
+                &self.block_store,
                 shard_id,
-                model_layout_compaction_ready: model_layout_compaction_blockers.is_empty(),
-                model_layout_compaction_evidence: vec![
-                    "compaction rewrites live refs by model layout".to_string(),
-                    "packed timestamped model layouts preserve shared block refs".to_string(),
-                    "tombstone object ids are preserved across compaction".to_string(),
-                    "stale block density is removed from the compacted live set".to_string(),
-                    "slot layout transition counts and states are reported after compaction"
-                        .to_string(),
-                    "per-model policies expose tombstone density, stale-block density, object-block packing, and cold-block rewrite eligibility".to_string(),
-                    "stale segments left behind by moved indexes are reported as reclaimable".to_string(),
-                ],
-                model_layout_compaction_blockers,
+                shard,
+                diagnostics,
+                rewrite_stats,
                 previous_block_slab_id,
-                compacted_block_slab_id: target_block_slab_id,
-                blocks_left_by_budget: rewrite_stats.skipped_by_budget,
-                bytes_left_by_budget: rewrite_stats.skipped_by_budget_bytes,
-                blocks_left_off_drain_set: rewrite_stats.skipped_off_drain_set,            rewritten_block_refs: rewrite_stats.rewritten_block_refs,
-                relocated_bytes: rewrite_stats.relocated_bytes,
-                cold_block_rewrite_refs: rewrite_stats.cold_block_rewrite_refs,
-                object_block_pack_group_count: before
-                    .model_policies
-                    .iter()
-                    .map(|policy| policy.object_block_pack_group_count as usize)
-                    .sum(),
-                stale_block_slab_ids,
-                reclaimable_stale_block_slab_count,
-                model_policy_family_count,
-                delete_marker_policy_model_count,
-                stale_density_policy_model_count,
-                layout_aware_policy_model_count,
-                model_rewrite_policies: rewrite_stats.into_reports(&before),
-                rewritten_object_blocks,
-                bucket_layout_transition_count,
-                bucket_layout_states_after,
-                delete_marked_object_ids_before,
-                delete_marked_object_ids_after,
-                model_layouts: model_layouts_before,
-                before,
-                after,
-            }))
+                target_block_slab_id,
+            )))
         })
     }
 }
@@ -3493,4 +3461,135 @@ pub(crate) fn set_finish_without_image_for_test(on: bool) {
 #[cfg(test)]
 pub(crate) fn whole_shard_finishes_on_this_thread_for_test() -> u64 {
     compaction_slices::WHOLE_SHARD_FINISHES_ON_THIS_THREAD.with(std::cell::Cell::get)
+}
+
+/// What a detailed round reads before it moves anything, for its report.
+pub(super) struct CompactionDiagnostics {
+    slabs: BTreeSet<u64>,
+    before: ShardCompactionUtilityReport,
+    model_layouts: Vec<ShardCompactionModelLayoutReport>,
+    delete_marked_object_ids: u64,
+}
+
+pub(super) fn compaction_diagnostics(
+    block_store: &BlockStore,
+    shard: &ShardState,
+    entries: &[LiveBlockEntry],
+) -> CompactionDiagnostics {
+    CompactionDiagnostics {
+        slabs: collect_live_block_slab_ids(shard),
+        before: compaction_utility_report_from_entries(block_store, shard, entries),
+        model_layouts: compaction_model_layout_reports(block_store, shard),
+        delete_marked_object_ids: storage_reporting::storage_delete_marked_object_count(shard),
+    }
+}
+
+/// The detailed report of a round, from what it read before (`diagnostics`), what it did
+/// (`rewrite_stats`) and the shard as it is now. A whole round calls this under the write guard that
+/// moved the blocks; a sliced pass calls it under a read guard after the pass, so there the `before`
+/// and `after` figures are taken around the pass and may include concurrent writes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_compaction_report(
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    shard: &ShardState,
+    diagnostics: CompactionDiagnostics,
+    rewrite_stats: CompactionRewriteStats,
+    previous_block_slab_id: u64,
+    target_block_slab_id: u64,
+) -> ShardCompactionReport {
+    let CompactionDiagnostics {
+        slabs: before_slabs,
+        before,
+        model_layouts: model_layouts_before,
+        delete_marked_object_ids: delete_marked_object_ids_before,
+    } = diagnostics;
+    let rewritten_object_blocks = rewrite_stats.rewritten_block_refs;
+    let after_slabs = collect_live_block_slab_ids(shard);
+    let after = compaction_utility_report(block_store, shard);
+    let delete_marked_object_ids_after =
+        storage_reporting::storage_delete_marked_object_count(shard);
+    let bucket_layout_transition_count_before = 0u64;
+    let bucket_layout_transition_count_after = 0u64;
+    let bucket_layout_states_after = compaction_bucket_layout_states(shard);
+    let stale_block_slab_ids = before_slabs.difference(&after_slabs).copied().collect::<Vec<_>>();
+    let reclaimable_stale_block_slab_count = stale_block_slab_ids.len();
+    let model_policy_family_count = before.model_policies.len();
+    let delete_marker_policy_model_count = before.model_policies.iter()
+        .filter(|policy| policy.delete_marker_compaction_triggered).count();
+    let stale_density_policy_model_count = before.model_policies.iter()
+        .filter(|policy| policy.stale_density_triggered).count();
+    let layout_aware_policy_model_count = before.model_policies.iter()
+        .filter(|policy| policy.layout_aware_rewrite_required).count();
+    let bucket_layout_transition_count =
+        bucket_layout_transition_count_after.saturating_sub(bucket_layout_transition_count_before);
+    let has_model_layouts = !model_layouts_before.is_empty();
+    let preserves_delete_markers = delete_marked_object_ids_after >= delete_marked_object_ids_before;
+    let improves_density =
+        before.live_ref_density_basis_points <= after.live_ref_density_basis_points;
+    let has_layout_transitions = bucket_layout_transition_count > 0
+        || bucket_layout_states_after
+            .iter()
+            .any(|state| state.object_count > 0);
+    let mut model_layout_compaction_blockers = Vec::new();
+    if rewritten_object_blocks == 0 {
+        model_layout_compaction_blockers.push("no live block refs were rewritten".to_string());
+    }
+    if !has_model_layouts {
+        model_layout_compaction_blockers.push("model layout report is empty".to_string());
+    }
+    if !preserves_delete_markers {
+        model_layout_compaction_blockers
+            .push("tombstone object count decreased during compaction".to_string());
+    }
+    if !improves_density {
+        model_layout_compaction_blockers
+            .push("live-ref density did not improve or remain stable".to_string());
+    }
+    if !has_layout_transitions {
+        model_layout_compaction_blockers
+            .push("slot layout transition evidence is missing".to_string());
+    }
+    ShardCompactionReport {
+        shard_id,
+        model_layout_compaction_ready: model_layout_compaction_blockers.is_empty(),
+        model_layout_compaction_evidence: vec![
+            "compaction rewrites live refs by model layout".to_string(),
+            "packed timestamped model layouts preserve shared block refs".to_string(),
+            "tombstone object ids are preserved across compaction".to_string(),
+            "stale block density is removed from the compacted live set".to_string(),
+            "slot layout transition counts and states are reported after compaction"
+                .to_string(),
+            "per-model policies expose tombstone density, stale-block density, object-block packing, and cold-block rewrite eligibility".to_string(),
+            "stale segments left behind by moved indexes are reported as reclaimable".to_string(),
+        ],
+        model_layout_compaction_blockers,
+        previous_block_slab_id,
+        compacted_block_slab_id: target_block_slab_id,
+        blocks_left_by_budget: rewrite_stats.skipped_by_budget,
+        bytes_left_by_budget: rewrite_stats.skipped_by_budget_bytes,
+        blocks_left_off_drain_set: rewrite_stats.skipped_off_drain_set,            rewritten_block_refs: rewrite_stats.rewritten_block_refs,
+        relocated_bytes: rewrite_stats.relocated_bytes,
+        cold_block_rewrite_refs: rewrite_stats.cold_block_rewrite_refs,
+        object_block_pack_group_count: before
+            .model_policies
+            .iter()
+            .map(|policy| policy.object_block_pack_group_count as usize)
+            .sum(),
+        stale_block_slab_ids,
+        reclaimable_stale_block_slab_count,
+        model_policy_family_count,
+        delete_marker_policy_model_count,
+        stale_density_policy_model_count,
+        layout_aware_policy_model_count,
+        model_rewrite_policies: rewrite_stats.into_reports(&before),
+        rewritten_object_blocks,
+        bucket_layout_transition_count,
+        bucket_layout_states_after,
+        delete_marked_object_ids_before,
+        delete_marked_object_ids_after,
+        model_layouts: model_layouts_before,
+        before,
+        after,
+    }
 }

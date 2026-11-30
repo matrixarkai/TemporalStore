@@ -1998,6 +1998,7 @@ impl SlicedPass {
         start_routing_bucket: u32,
         end_routing_bucket: u32,
     ) {
+        add_to_sliced_pass_totals(&stats, self.target_block_slab_id);
         // THE RECORDS FOR WHAT THIS SLICE MOVED are built here, under the guard that moved it, and made
         // durable later, outside it (see `flush_relocation_records`).
         for moved in &stats.moved {

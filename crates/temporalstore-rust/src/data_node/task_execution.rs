@@ -23,12 +23,11 @@ pub(super) fn run_compaction_inner_draining(
     request: CompactionRequest,
     drain_block_slab_ids: Option<BTreeSet<u64>>,
 ) -> CompactionResponse {
-    let compaction = match drain_block_slab_ids {
-        Some(drain_block_slab_ids) => inner
-            .engine
-            .compact_shard_blocks_draining(request.shard_id, drain_block_slab_ids),
-        None => inner.engine.compact_shard_blocks(request.shard_id),
-    };
+    // THE SLICED PASS, with its report. The shard write guard is taken per slice for the scan and
+    // the install, never across a block read, append, sync or publish.
+    let compaction = inner
+        .engine
+        .compact_shard_blocks_sliced_reported(request.shard_id, drain_block_slab_ids);
     let (
         status,
         compacted_objects,

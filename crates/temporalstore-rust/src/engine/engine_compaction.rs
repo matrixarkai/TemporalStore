@@ -575,6 +575,26 @@ impl CompactionRewriteStats {
         self.skipped_by_budget > 0
     }
 
+    /// Add one slice's counts to a whole pass's: what moved, by model, and what was left and why.
+    pub(super) fn absorb(&mut self, slice: &CompactionRewriteStats) {
+        self.rewritten_block_refs = self.rewritten_block_refs.saturating_add(slice.rewritten_block_refs);
+        self.cold_block_rewrite_refs =
+            self.cold_block_rewrite_refs.saturating_add(slice.cold_block_rewrite_refs);
+        self.relocated_bytes = self.relocated_bytes.saturating_add(slice.relocated_bytes);
+        self.skipped_by_budget = self.skipped_by_budget.saturating_add(slice.skipped_by_budget);
+        self.skipped_by_budget_bytes =
+            self.skipped_by_budget_bytes.saturating_add(slice.skipped_by_budget_bytes);
+        self.skipped_off_drain_set = self.skipped_off_drain_set.saturating_add(slice.skipped_off_drain_set);
+        self.skipped_unreadable = self.skipped_unreadable.saturating_add(slice.skipped_unreadable);
+        self.decisions = self.decisions.saturating_add(slice.decisions);
+        for (model_id, counts) in &slice.by_model {
+            let model = self.by_model.entry(model_id.clone()).or_default();
+            model.rewritten_block_refs = model.rewritten_block_refs.saturating_add(counts.rewritten_block_refs);
+            model.cold_block_rewrite_refs =
+                model.cold_block_rewrite_refs.saturating_add(counts.cold_block_rewrite_refs);
+        }
+    }
+
     fn record(&mut self, model_id: &str, cold_block: bool) {
         self.rewritten_block_refs = self.rewritten_block_refs.saturating_add(1);
         let model = self.by_model.entry(model_id.to_string()).or_default();
@@ -841,6 +861,33 @@ impl CompactionLayoutIndexRefs for ShardCompactionModelLayoutReport {
         self.index_refs = index_refs;
         self
     }
+}
+
+thread_local! {
+    /// A reported sliced pass's totals, summed slice by slice on the thread that runs the pass, with
+    /// the slab it fills. `None` when no reported pass is running here.
+    static SLICED_PASS_TOTALS: std::cell::RefCell<Option<(CompactionRewriteStats, u64)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Start summing a sliced pass's slices on this thread.
+pub(super) fn begin_sliced_pass_totals() {
+    SLICED_PASS_TOTALS.with(|totals| *totals.borrow_mut() = Some((CompactionRewriteStats::default(), 0)));
+}
+
+/// Add one slice, if a reported pass is running on this thread.
+pub(super) fn add_to_sliced_pass_totals(slice: &CompactionRewriteStats, target_block_slab_id: u64) {
+    SLICED_PASS_TOTALS.with(|totals| {
+        if let Some((sum, target)) = totals.borrow_mut().as_mut() {
+            sum.absorb(slice);
+            *target = target_block_slab_id;
+        }
+    });
+}
+
+/// The pass's totals and the slab it filled, and stop summing.
+pub(super) fn take_sliced_pass_totals() -> (CompactionRewriteStats, u64) {
+    SLICED_PASS_TOTALS.with(|totals| totals.borrow_mut().take()).unwrap_or_default()
 }
 
 /// Fault seam: make the block read inside a compaction round fail after N relocations.

@@ -1320,7 +1320,7 @@ impl TemporalEngine {
             && !request.dry_run
             && !drain_block_slab_ids.is_empty();
         let compaction_report = if should_compact {
-            match self.compact_shard_blocks_draining(request.shard_id, drain_block_slab_ids.clone()) {
+            match self.compact_shard_blocks_sliced_reported(request.shard_id, Some(drain_block_slab_ids.clone())) {
                 Ok(report) => Some(report),
                 Err(err) => {
                     errors.push(format!("compact: {}", err.message));
