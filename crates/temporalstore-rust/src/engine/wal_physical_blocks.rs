@@ -22,7 +22,6 @@ impl Drop for PhysicalShard {
         }
     }
 }
-type Stores = HashMap<usize, HashMap<ShardId, PhysicalShard>>;
 
 impl PhysicalShard {
     fn new(owner: usize, shard: ShardId) -> Self {
@@ -30,19 +29,83 @@ impl PhysicalShard {
     }
 }
 
-fn table() -> &'static Mutex<Stores> {
-    static TABLE: OnceLock<Mutex<Stores>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+/// ONE CELL PER (BLOCK STORE, SHARD), EACH UNDER ITS OWN LOCK.
+///
+/// The physical locator was one process-wide `Mutex` over every store's every shard, taken on
+/// every write that stages a block (`install_many`) and every read of a WAL-resident block
+/// (`lookup_retaining`) -- so every shard's writes and WAL-resident reads met on one lock. Every
+/// operation here names one (store, shard), so each now locks that cell alone. The cell map is
+/// published whole and read with no lock; a cell is added under `structure` the first time its
+/// shard stages a block.
+///
+/// A CELL IS NEVER DROPPED BEFORE ITS STORE CLOSES. An emptied shard keeps its (empty) cell, and
+/// `clear_shard` empties the cell in place rather than removing it, so a writer that fetched a cell
+/// can never install into one that is no longer in the map -- an empty cell answers every query
+/// exactly as a missing entry did. Only `clear_store`, when the block store itself is gone,
+/// removes cells, and it empties each one under its lock first.
+struct Cells {
+    map: arc_swap::ArcSwap<HashMap<(usize, ShardId), Arc<Mutex<PhysicalShard>>>>,
+    structure: Mutex<()>,
+}
+
+fn cells() -> &'static Cells {
+    static CELLS: OnceLock<Cells> = OnceLock::new();
+    CELLS.get_or_init(|| Cells { map: arc_swap::ArcSwap::from_pointee(HashMap::new()), structure: Mutex::new(()) })
+}
+
+/// The shard's cell, if it has ever staged a block. No lock.
+fn cell(owner: usize, shard: ShardId) -> Option<Arc<Mutex<PhysicalShard>>> {
+    cells().map.load().get(&(owner, shard)).cloned()
+}
+
+fn cell_or_insert(owner: usize, shard: ShardId) -> Arc<Mutex<PhysicalShard>> {
+    if let Some(cell) = cell(owner, shard) {
+        return cell;
+    }
+    let cells = cells();
+    let _structure = cells.structure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cell) = cells.map.load().get(&(owner, shard)) {
+        return cell.clone();
+    }
+    let cell = Arc::new(Mutex::new(PhysicalShard::new(owner, shard)));
+    let mut next = HashMap::clone(&cells.map.load());
+    next.insert((owner, shard), cell.clone());
+    cells.map.store(Arc::new(next));
+    cell
+}
+
+/// Reads one shard's state under its cell lock, or `None` for a shard that never staged a block.
+fn with_physical<R>(owner: usize, shard: ShardId, read: impl FnOnce(Option<&PhysicalShard>) -> R) -> Option<R> {
+    let cell = cell(owner, shard)?;
+    let state = cell.lock().ok()?;
+    Some(read(Some(&state)))
+}
+
+#[cfg(test)]
+fn store_has_cells(owner: usize) -> bool {
+    cells().map.load().keys().any(|(store, _)| *store == owner)
+}
+
+#[cfg(test)]
+fn with_physical_for_test<R>(owner: usize, shard: ShardId, read: impl FnOnce(Option<&PhysicalShard>) -> R) -> R {
+    match cell(owner, shard) {
+        Some(cell) => read(Some(&cell.lock().unwrap())),
+        None => read(None),
+    }
+}
+
+#[cfg(test)]
+fn physical_cell_for_test(owner: usize, shard: ShardId) -> Option<Arc<Mutex<PhysicalShard>>> {
+    cell(owner, shard)
 }
 
 pub(super) fn enable_fold_tracking(blocks: &crate::block_store::BlockStore, shard: ShardId) {
     // Keep lock order aligned with collision checks and hash-frame retirement.
     let mut logical = registry().lock().expect("logical WAL locator lock poisoned");
-    let mut physical = table().lock().expect("physical WAL locator lock poisoned");
+    let cell = cell_or_insert(blocks.store_id(), shard);
+    let mut physical = cell.lock().expect("physical WAL locator lock poisoned");
     logical.shard_mut(blocks.store_id(), shard).enable_fold_tracking();
-    let state = physical.entry(blocks.store_id()).or_default().entry(shard).or_insert_with(|| {
-        PhysicalShard::new(blocks.store_id(), shard)
-    });
+    let state = &mut *physical;
     if state.folded_counts.is_none() {
         let mut counts = HashMap::<_, _, ahash::RandomState>::default();
         for (object, pages) in &state.objects {
@@ -152,12 +215,8 @@ pub(super) fn install_many(
     }
     // A carrying record publishes all its locations under the shard's write guard.
     // Hold the locator lock once rather than once per carried frame.
-    let mut table = table().lock().expect("physical WAL locator lock poisoned");
-    let state = table
-        .entry(blocks.store_id())
-        .or_default()
-        .entry(shard)
-        .or_insert_with(|| PhysicalShard::new(blocks.store_id(), shard));
+    let cell = cell_or_insert(blocks.store_id(), shard);
+    let mut state = cell.lock().expect("physical WAL locator lock poisoned");
     for (key, location) in locations {
         track_location(blocks.store_id(), shard, &location,
             state.objects.get(&key.0).and_then(|pages| pages.get(&key.1)));
@@ -195,62 +254,48 @@ pub(super) fn lookup_retaining(
     address: crate::engine::LiveBlockKey,
     mut retain: impl FnMut(&Registration),
 ) -> Option<Option<Registration>> {
-    let table = table().lock().ok()?;
-    let pages = table
-        .get(&blocks.store_id())?
-        .get(&shard)?
-        .objects
-        .get(&object)?;
-    let location = pages.get(&address).cloned();
-    if let Some(location) = &location { retain(location); }
-    Some(location)
+    with_physical(blocks.store_id(), shard, |state| {
+        let pages = state?.objects.get(&object)?;
+        let location = pages.get(&address).cloned();
+        if let Some(location) = &location { retain(location); }
+        Some(location)
+    })?
 }
 
 pub(super) fn locations(
     blocks: &crate::block_store::BlockStore,
     shard: ShardId,
 ) -> Vec<Registration> {
-    let Ok(table) = table().lock() else {
-        return Vec::new();
-    };
-    table
-        .get(&blocks.store_id())
-        .and_then(|shards| shards.get(&shard))
-        .into_iter()
-        .flat_map(|state| state.objects.values())
-        .flat_map(|pages| pages.values())
-        .cloned()
-        .collect()
+    with_physical(blocks.store_id(), shard, |state| {
+        state
+            .into_iter()
+            .flat_map(|state| state.objects.values())
+            .flat_map(|pages| pages.values())
+            .cloned()
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 pub(super) fn count(blocks: &crate::block_store::BlockStore, shard: ShardId) -> usize {
-    let Ok(table) = table().lock() else {
-        return 0;
-    };
-    table
-        .get(&blocks.store_id())
-        .and_then(|shards| shards.get(&shard))
-        .map_or(0, |state| state.len)
+    with_physical(blocks.store_id(), shard, |state| state.map_or(0, |state| state.len)).unwrap_or(0)
 }
 
 pub(super) fn folded_keys(
     blocks: &crate::block_store::BlockStore,
     shard: ShardId,
 ) -> std::collections::HashSet<u64> {
-    let Ok(table) = table().lock() else {
-        return std::collections::HashSet::new();
-    };
-    let mut keys = std::collections::HashSet::new();
-    if let Some(state) = table
-        .get(&blocks.store_id())
-        .and_then(|shards| shards.get(&shard))
-    {
-        keys.reserve(state.len);
-        for (object, pages) in &state.objects {
-            keys.extend(pages.keys().map(|address| folded((*object, *address))));
+    with_physical(blocks.store_id(), shard, |state| {
+        let mut keys = std::collections::HashSet::new();
+        if let Some(state) = state {
+            keys.reserve(state.len);
+            for (object, pages) in &state.objects {
+                keys.extend(pages.keys().map(|address| folded((*object, *address))));
+            }
         }
-    }
-    keys
+        keys
+    })
+    .unwrap_or_default()
 }
 
 pub(super) fn recover(
@@ -340,13 +385,13 @@ fn retained_frame_folds(
 /// this is false it returns nothing, so a caller may skip the walk it would otherwise run first.
 /// A poisoned lock reads as "yes", which keeps the walk.
 pub(super) fn has_entries(blocks: &crate::block_store::BlockStore, shard: ShardId) -> bool {
-    let Ok(table) = table().lock() else {
+    let Some(cell) = cell(blocks.store_id(), shard) else {
+        return false;
+    };
+    let Ok(state) = cell.lock() else {
         return true;
     };
-    table
-        .get(&blocks.store_id())
-        .and_then(|shards| shards.get(&shard))
-        .is_some_and(|state| state.len != 0)
+    state.len != 0
 }
 
 pub(super) fn retirements(
@@ -357,13 +402,8 @@ pub(super) fn retirements(
     retain_live_real_frames: bool,
 ) -> Vec<RegistrationRetirement> {
     {
-        let Ok(table) = table().lock() else {
-            return Vec::new();
-        };
-        if table
-            .get(&blocks.store_id())
-            .and_then(|shards| shards.get(&shard))
-            .is_none_or(|state| state.len == 0)
+        if with_physical(blocks.store_id(), shard, |state| state.is_none_or(|state| state.len == 0))
+            .unwrap_or(true)
         {
             return Vec::new();
         }
@@ -378,14 +418,15 @@ pub(super) fn retirements(
             .collect(),
         Err(_) => return Vec::new(),
     };
-    let Ok(table) = table().lock() else {
+    let mut retirements = Vec::new();
+    let Some(cell) = cell(blocks.store_id(), shard) else {
         return Vec::new();
     };
-    let mut retirements = Vec::new();
-    if let Some(state) = table
-        .get(&blocks.store_id())
-        .and_then(|shards| shards.get(&shard))
+    let Ok(guard) = cell.lock() else {
+        return Vec::new();
+    };
     {
+        let state = &*guard;
         for (object, pages) in &state.objects {
             for (address, location) in pages {
                 let key = (*object, *address);
@@ -420,16 +461,18 @@ pub(super) fn retire_logical_hints(
     let Ok(logical) = registry().lock() else {
         return;
     };
-    let Ok(table) = table().lock() else {
-        return;
+    let cell = cell(blocks.store_id(), shard);
+    let physical = match cell.as_ref().map(|cell| cell.lock()) {
+        Some(Ok(guard)) => Some(guard),
+        Some(Err(_)) => return,
+        None => None,
     };
     for (key, location) in retired {
         let logical_collision = logical
             .shard(blocks.store_id(), shard)
             .is_some_and(|entries| entries.has_fold(key));
-        let physical_collision = table
-            .get(&blocks.store_id())
-            .and_then(|shards| shards.get(&shard))
+        let physical_collision = physical
+            .as_deref()
             .is_some_and(|entries| entries.folded_counts.as_ref().is_some_and(|counts| counts.contains_key(key)));
         if !logical_collision
             && !physical_collision
@@ -481,15 +524,13 @@ pub(super) fn prune_hash_frames(
     let Ok(logical) = registry().lock() else {
         return retired;
     };
-    let Ok(mut table) = table().lock() else {
+    let Some(cell) = cell(blocks.store_id(), shard) else {
         return retired;
     };
-    let Some(physical) = table
-        .get_mut(&blocks.store_id())
-        .and_then(|shards| shards.get_mut(&shard))
-    else {
+    let Ok(mut guard) = cell.lock() else {
         return retired;
     };
+    let physical = &mut *guard;
     for (object, live) in live {
         let Some(pages) = physical.objects.get_mut(&object) else {
             continue;
@@ -546,15 +587,13 @@ pub(super) fn retire(
     let RetirementKey::Physical((object, address)) = &retirement.block else {
         return;
     };
-    let Ok(mut table) = table().lock() else {
+    let Some(cell) = cell(blocks.store_id(), shard) else {
         return;
     };
-    let Some(state) = table
-        .get_mut(&blocks.store_id())
-        .and_then(|shards| shards.get_mut(&shard))
-    else {
+    let Ok(mut guard) = cell.lock() else {
         return;
     };
+    let state = &mut *guard;
     let objects = &mut state.objects;
     let Some(pages) = objects.get_mut(object) else {
         return;
@@ -576,30 +615,48 @@ pub(super) fn retire(
     if pages.is_empty() {
         objects.remove(object);
     }
-    if objects.is_empty() && state.folded_counts.is_none() {
-        if let Some(shards) = table.get_mut(&blocks.store_id()) {
-            shards.remove(&shard);
-        }
-    } else if objects.is_empty() {
+    // An emptied shard keeps its cell (see `Cells`): shrink, never remove.
+    if objects.is_empty() {
         objects.shrink_to_fit();
-        state.folded_counts.as_mut().unwrap().shrink_to_fit();
+        if let Some(counts) = state.folded_counts.as_mut() { counts.shrink_to_fit(); }
     }
 }
 
+/// Empties the shard's cell IN PLACE (see `Cells`); the old registrations are dropped, and so
+/// untracked, after the cell's lock is released.
 pub(super) fn clear_shard(owner: usize, shard: ShardId) {
-    if let Ok(mut table) = table().lock() {
-        if let Some(shards) = table.get_mut(&owner) {
-            shards.remove(&shard);
-            if shards.is_empty() {
-                table.remove(&owner);
-            }
-        }
-    }
+    let Some(cell) = cell(owner, shard) else { return };
+    let emptied = match cell.lock() {
+        Ok(mut state) => std::mem::replace(&mut *state, PhysicalShard::new(owner, shard)),
+        Err(_) => return,
+    };
+    drop(emptied);
 }
 
+/// The block store is gone: its cells leave the map, each emptied under its lock first so a
+/// holder of a stale cell sees nothing.
 pub(super) fn clear_store(owner: usize) {
-    if let Ok(mut table) = table().lock() {
-        table.remove(&owner);
+    let cells = cells();
+    let removed: Vec<_> = {
+        let _structure = cells.structure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = cells.map.load();
+        let removed: Vec<_> = current.iter()
+            .filter(|((store, _), _)| *store == owner)
+            .map(|(key, cell)| (*key, cell.clone()))
+            .collect();
+        if !removed.is_empty() {
+            let mut next = HashMap::clone(&current);
+            next.retain(|(store, _), _| *store != owner);
+            cells.map.store(Arc::new(next));
+        }
+        removed
+    };
+    for ((_, shard), cell) in removed {
+        let emptied = match cell.lock() {
+            Ok(mut state) => std::mem::replace(&mut *state, PhysicalShard::new(owner, shard)),
+            Err(_) => continue,
+        };
+        drop(emptied);
     }
 }
 
@@ -757,9 +814,9 @@ mod tests {
         let blocks = source.block_store();
         let owner = blocks.store_id();
         drop(source);
-        assert!(table().lock().unwrap().contains_key(&owner));
+        assert!(store_has_cells(owner));
         drop(blocks);
-        assert!(!table().lock().unwrap().contains_key(&owner));
+        assert!(!store_has_cells(owner));
     }
 
     #[test]
@@ -825,10 +882,10 @@ mod tests {
         );
         append(&source, 1, 1);
         let key = {
-            let table = table().lock().unwrap();
-            let objects = &table[&source.block_store.store_id()][&1].objects;
-            let (object, pages) = objects.iter().next().unwrap();
-            (*object, *pages.keys().next().unwrap())
+            with_physical_for_test(source.block_store.store_id(), 1, |state| {
+                let (object, pages) = state.unwrap().objects.iter().next().unwrap();
+                (*object, *pages.keys().next().unwrap())
+            })
         };
         let location = lookup(&source.block_store, 1, key.0, key.1)
             .unwrap()
@@ -1021,5 +1078,54 @@ mod tests {
             KEYS * POINTS as usize,
             started.elapsed().as_millis()
         );
+    }
+
+    fn locator_key(object: u64) -> PhysicalKey {
+        let address = crate::block_store::ElementEntry::from_parts(crate::engine::HOT_BLOCK_SLAB_ID, object, 48, None, None);
+        (object, crate::engine::live_block_key(&address))
+    }
+
+    /// ONE SHARD'S LOCATOR WORK DOES NOT WAIT FOR ANOTHER'S. Shard 2's cell is held, as a write
+    /// staging blocks on shard 2 holds it, while another thread stages a block on shard 1 and looks
+    /// it up: both must finish. The process-wide locator lock this replaces made them wait.
+    #[test]
+    fn a_shard_stages_blocks_while_another_shards_cell_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));
+        let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
+        install(&blocks, 2, locator_key(1), Arc::new((wal.clone(), 1, 1, 1, Some(0))));
+        let held_cell = cell(blocks.store_id(), 2).expect("shard 2 has a cell");
+        let held = held_cell.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker_blocks = blocks.clone();
+        let worker_wal = wal.clone();
+        let handle = std::thread::spawn(move || {
+            install(&worker_blocks, 1, locator_key(5), Arc::new((worker_wal, 2, 2, 1, Some(0))));
+            let found = lookup(&worker_blocks, 1, locator_key(5).0, locator_key(5).1);
+            let _ = done.send(found.is_some_and(|location| location.is_some()));
+        });
+        let result = finished.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        handle.join().expect("the shard 1 thread panicked");
+        assert_eq!(result, Ok(true), "shard 1's locator work waited for shard 2's cell");
+    }
+
+    /// A CELL IS NEVER DROPPED BEFORE ITS STORE CLOSES. After `clear_shard` the shard still has the
+    /// SAME cell, now empty: a writer that fetched it before the clear installs into the cell every
+    /// later lookup reads, never into one that left the map.
+    #[test]
+    fn clearing_a_shard_empties_its_cell_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));
+        let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
+        install(&blocks, 1, locator_key(3), Arc::new((wal.clone(), 1, 1, 1, Some(0))));
+        let before = cell(blocks.store_id(), 1).expect("shard 1 has a cell");
+        clear_shard(blocks.store_id(), 1);
+        let after = cell(blocks.store_id(), 1).expect("clearing a shard removed its cell");
+        assert!(Arc::ptr_eq(&before, &after), "clearing a shard replaced its cell");
+        assert_eq!(count(&blocks, 1), 0, "clearing a shard left a registration");
+        assert!(lookup(&blocks, 1, locator_key(3).0, locator_key(3).1).is_none(), "a cleared registration is still found");
+        install(&blocks, 1, locator_key(4), Arc::new((wal.clone(), 2, 2, 1, Some(0))));
+        assert!(lookup(&blocks, 1, locator_key(4).0, locator_key(4).1).is_some_and(|location| location.is_some()));
     }
 }

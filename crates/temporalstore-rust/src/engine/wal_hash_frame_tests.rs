@@ -134,14 +134,11 @@ fn check(engine: &TemporalEngine, fields: &[&str], expected: &[Option<u8>]) {
 }
 
 fn resident_count(engine: &TemporalEngine) -> usize {
-    let table = table().lock().unwrap();
-    if let Some(physical) = table
-        .get(&engine.block_store.store_id())
-        .and_then(|shards| shards.get(&1))
-    {
-        assert_eq!(physical.folded_counts.as_ref().unwrap().values().sum::<usize>(), physical.len);
-    }
-    drop(table);
+    with_physical_for_test(engine.block_store.store_id(), 1, |physical| {
+        if let Some(physical) = physical {
+            assert_eq!(physical.folded_counts.as_ref().unwrap().values().sum::<usize>(), physical.len);
+        }
+    });
     let logical = registry().lock().unwrap();
     if let Some(entries) = logical.shard(engine.block_store.store_id(), 1) {
         assert_eq!(entries.folded_counts.as_ref().unwrap().values().sum::<usize>(), entries.len());
@@ -408,11 +405,11 @@ fn check_history(engine: &TemporalEngine) {
 
 fn assert_untracked_history(engine: &TemporalEngine) {
     let owner = engine.block_store.store_id();
-    let physical = table().lock().unwrap();
-    let entries = physical.get(&owner).unwrap().get(&1).unwrap();
-    assert!(entries.len > 0);
-    assert!(entries.folded_counts.is_none());
-    drop(physical);
+    with_physical_for_test(owner, 1, |entries| {
+        let entries = entries.unwrap();
+        assert!(entries.len > 0);
+        assert!(entries.folded_counts.is_none());
+    });
     let logical = registry().lock().unwrap();
     assert!(logical.shard(owner, 1).is_none_or(|entries| entries.folded_counts.is_none()));
 }
@@ -481,8 +478,9 @@ fn fold_tracking_activation_keeps_preexisting_fold_collisions_and_is_idempotent(
         let entries = logical.shard(blocks.store_id(), 1).unwrap();
         assert!(entries.has_fold(&folded));
         assert_eq!(entries.folded_counts.as_ref().unwrap()[&folded], 1);
-        let physical = table().lock().unwrap();
-        assert_eq!(physical[&blocks.store_id()][&1].folded_counts.as_ref().unwrap()[&folded], 1);
+        with_physical_for_test(blocks.store_id(), 1, |physical| {
+            assert_eq!(physical.unwrap().folded_counts.as_ref().unwrap()[&folded], 1);
+        });
     }
 }
 
@@ -501,12 +499,12 @@ fn enabled_empty_fold_headers_survive_churn_and_clear_with_the_shard() {
             folded_key: folded, log_id: offset, sequence: offset,
             block: RetirementKey::Physical(key), location,
         });
-        let physical = table().lock().unwrap();
-        let state = &physical[&blocks.store_id()][&1];
-        assert_eq!(state.len, 0);
-        assert_eq!(state.objects.capacity(), 0);
-        assert_eq!(state.folded_counts.as_ref().unwrap().capacity(), 0);
-        drop(physical);
+        with_physical_for_test(blocks.store_id(), 1, |state| {
+            let state = state.unwrap();
+            assert_eq!(state.len, 0);
+            assert_eq!(state.objects.capacity(), 0);
+            assert_eq!(state.folded_counts.as_ref().unwrap().capacity(), 0);
+        });
         register_at(&blocks, 1, 17, None, offset, offset, &wal);
         deregister(&blocks, 1, 17, None);
         let logical = registry().lock().unwrap();
@@ -515,7 +513,10 @@ fn enabled_empty_fold_headers_survive_churn_and_clear_with_the_shard() {
         assert_eq!(entries.folded_counts.as_ref().unwrap().capacity(), 0);
     }
     super::super::clear_shard(&blocks, 1);
-    assert!(!table().lock().unwrap().get(&blocks.store_id()).is_some_and(|shards| shards.contains_key(&1)));
+    // The cell stays (a cell is never dropped before its store closes) but holds nothing.
+    assert!(with_physical_for_test(blocks.store_id(), 1, |state| {
+        state.is_none_or(|state| state.len == 0 && state.objects.is_empty() && state.folded_counts.is_none())
+    }));
     assert!(registry().lock().unwrap().shard(blocks.store_id(), 1).is_none());
 }
 
