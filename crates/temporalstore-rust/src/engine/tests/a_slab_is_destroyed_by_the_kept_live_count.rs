@@ -12,7 +12,8 @@
 //!      walk agree on every non-active slab -- and the round took no walk and no confirmation pass.
 //!   2. END TO END: quarantine what the count calls dead, purge it, crash, reopen: every key reads
 //!      back, 14 times.
-//!   3. OFF BY DEFAULT: with the switch unset, a round still confirms.
+//!   3. ON BY DEFAULT: with no override and the variable unset, the count is used; switched off,
+//!      a round still confirms.
 //!
 //! Planted fault this must catch: a charge that does not forward to the kept table (test 1 goes
 //! red: the count misses a slab the walk names).
@@ -197,8 +198,25 @@ fn a_purge_by_the_count_then_a_crash_loses_no_key() {
     }
 }
 
+/// The shipped default is on. Planted fault: reverting the default to off turns this red.
 #[test]
-fn with_the_switch_unset_a_round_still_confirms() {
+fn with_no_override_and_the_variable_unset_destroy_by_count_is_on() {
+    crate::engine::set_slab_destroy_by_counter_for_test(None);
+    if std::env::var_os("TS_SLAB_DESTROY_BY_COUNTER").is_some() {
+        // An operator's explicit choice is not the default; nothing to check here.
+        return;
+    }
+    assert!(crate::engine::slab_destroy_by_counter(), "destroy-by-count is not on by default");
+    let dir = tempfile::tempdir().unwrap();
+    let engine = populated(dir.path());
+    assert!(engine.block_store().slab_live_stats().is_ready(), "CONTROL: the kept table must be ready");
+    let rounds = crate::engine::slab_destroy_by_counter_rounds();
+    let _ = engine.live_block_slab_ids_confirming_candidates(|tally| candidates_of(&engine, tally));
+    assert!(crate::engine::slab_destroy_by_counter_rounds() > rounds, "a default round did not use the count");
+}
+
+#[test]
+fn with_the_switch_off_a_round_still_confirms() {
     crate::engine::set_slab_destroy_by_counter_for_test(Some(false));
     let dir = tempfile::tempdir().unwrap();
     let engine = populated(dir.path());

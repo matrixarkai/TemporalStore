@@ -34,6 +34,9 @@ use super::*;
 const SHARD: u64 = 1;
 
 fn runtime_with_slabs(slabs: usize, keys_per_slab: usize) -> (DataNodeRuntime, u64, u64) {
+    // These tests count bucket-slice confirmations, which destroy-by-count (on by default)
+    // replaces; pin it off on this thread so they keep measuring the path they name.
+    crate::engine::set_slab_destroy_by_counter_for_test(Some(false));
     let engine = TemporalEngine::default();
     engine.load_shard(SHARD);
     let mut sealed = Vec::with_capacity(slabs);

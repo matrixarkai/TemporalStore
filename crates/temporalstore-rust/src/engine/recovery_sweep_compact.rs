@@ -472,20 +472,21 @@ pub fn whole_live_slab_walks() -> u64 {
 /// DESTROY BY THE KEPT COUNT: collection and the purge name a slab dead when the block store's kept
 /// per-slab table counts no live block on it, with no bucket-slice confirmation.
 ///
-/// Off by default. On, the live set a round acts on is the kept table's live slabs plus the
-/// slabs a compaction has written but not published, read with no shard guard. The table is the
-/// exact sum of the attached shard tallies (`SlabLiveStats`), so a slab it calls dead is one no
-/// tally counts; the confirmation pass this replaces checked the same tallies against the bucket
-/// index after the fact. Read once per call from `TS_SLAB_DESTROY_BY_COUNTER` (`1`/`true`/`on`),
-/// or set per thread by a test.
+/// ON BY DEFAULT. The live set a round acts on is the kept table's live slabs plus the slabs a
+/// compaction has written but not published, read with no shard guard. The table is the exact sum
+/// of the attached shard tallies (`SlabLiveStats`), so a slab it calls dead is one no tally counts;
+/// the confirmation pass this replaces checked the same tallies against the bucket index after the
+/// fact, and it still runs whenever the table is not ready (a shard not yet attached). Read once per
+/// call from `TS_SLAB_DESTROY_BY_COUNTER`: unset, or any value but `0`/`false`/`off`, is on. Set per
+/// thread by a test.
 pub fn slab_destroy_by_counter() -> bool {
     #[cfg(test)]
     if let Some(on) = DESTROY_BY_COUNTER_OVERRIDE.with(std::cell::Cell::get) {
         return on;
     }
     std::env::var("TS_SLAB_DESTROY_BY_COUNTER")
-        .map(|value| matches!(value.trim(), "1" | "true" | "on"))
-        .unwrap_or(false)
+        .map(|value| !matches!(value.trim(), "0" | "false" | "off"))
+        .unwrap_or(true)
 }
 
 #[cfg(test)]
