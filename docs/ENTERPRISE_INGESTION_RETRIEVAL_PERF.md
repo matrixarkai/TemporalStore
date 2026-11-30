@@ -52,7 +52,7 @@ thermal/IO load (see Iteration 4).
 - **Isolation probe** — a standalone datanode (`TS_STANDALONE=1`) hit directly with `curl`
   to measure the raw HTTP+engine floor.
 
-The `matrixobject` feature is a git dependency (`MatrixObjectStore`); with the proxy down it
+The `matrixobject` feature is a git dependency on the public MatrixObject crate; with the proxy down it
 was not fetched, so the shared-storage tier was measured against the in-tree
 `FileObjectStore` (fsync-per-put) — a conservative stand-in for the MatrixObject blob store.
 

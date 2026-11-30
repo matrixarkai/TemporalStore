@@ -154,11 +154,9 @@ const FOREIGN_NAME_NEEDLES: &[(&str, &str)] = &[
          is genuinely additive to the vendor scrub, which lists company and product names and \
          would not fire on this token at all.",
     ),
-    (
-        "bcache2",
-        "A specific named cache component over there. This crate's caches are named for what \
-         they hold, and not one of them is numbered.",
-    ),
+    // A named internal component used to have a row here. Its name is on the containment list
+    // of `tools/validate_open_source_readiness.py`, held as a digest and checked over every
+    // tracked file, so this list -- which must spell its needles out -- no longer carries it.
     (
         "StlWrapper",
         "A wrapper over the other language's template library. Nothing in a Rust crate has such \
