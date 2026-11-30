@@ -25,7 +25,7 @@ impl BlockStore {
         // file outside the catalog remains admissible, but this probe is not a
         // lease: the actual file and generation are checked again under a ticket.
         if !known {
-            let metadata = std::fs::metadata(slab_path(&self.read_view.root, slab)).map_err(|error| {
+            let metadata = std::fs::metadata(self.slab_file(slab)).map_err(|error| {
                 if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                     BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is absent" }
                 } else { error.into() }
@@ -42,7 +42,7 @@ impl BlockStore {
                 block_slab_id: slab, reason: "physical mutation has an uncertain outcome",
             });
         }
-        let file = std::fs::File::open(slab_path(&self.read_view.root, slab)).map_err(|error| {
+        let file = std::fs::File::open(self.slab_file(slab)).map_err(|error| {
             if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                 BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is absent" }
             } else { error.into() }

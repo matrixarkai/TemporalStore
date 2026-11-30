@@ -92,7 +92,7 @@ impl BlockStore {
             let mut inner = self.catalog();
             let dirty = inner.relaxed_dirty;
             if dirty {
-                let path = slab_path(&inner.root, inner.block_slab_id);
+                let path = slab_path_of(&inner.root, None, inner.block_slab_id);
                 inner.unlocked(|| {
                     OpenOptions::new().append(true).open(&path)?.sync_data()?;
                     Ok(())
@@ -185,7 +185,7 @@ impl BlockStore {
         if inner.active_append_file.is_none() {
             let id = inner.block_slab_id;
             inner.unlocked(|| self.create_legacy_root(id))?;
-            let path = slab_path(&inner.root, inner.block_slab_id);
+            let path = slab_path_of(&inner.root, None, inner.block_slab_id);
             let file = inner.unlocked(|| Ok(OpenOptions::new().append(true).open(path)?))?;
             inner.active_append_file = Some(file);
         }
@@ -291,7 +291,7 @@ impl BlockStore {
             if file.is_none() {
                 let id = inner.block_slab_id;
                 inner.unlocked(|| self.create_legacy_root(id))?;
-                let path = slab_path(&inner.root, inner.block_slab_id);
+                let path = slab_path_of(&inner.root, None, inner.block_slab_id);
                 file = Some(inner.unlocked(|| Ok(OpenOptions::new().append(true).open(path)?))?);
             }
             // Checked, not saturated -- see the single-record path.

@@ -128,7 +128,7 @@ impl BlockStore {
         let published = self.live_tally(&inner);
         let mut out = Vec::new();
         for block_slab_id in slab_ids_at(&inner.root)?.into_iter().filter(|id| inner.namespace.binds_root(*id)) {
-            let physical_bytes = slab_path(&inner.root, block_slab_id)
+            let physical_bytes = self.slab_file(block_slab_id)
                 .metadata()
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
@@ -435,7 +435,7 @@ impl BlockStore {
         // The sizes gathered here feed only the no-tally branch below. With a published tally
         // they are never read, so the stat of every slab file is skipped.
         for block_slab_id in slab_ids.iter().filter(|_| published_live.is_none()) {
-            let bytes = slab_path(&inner.root, *block_slab_id)
+            let bytes = self.slab_file(*block_slab_id)
                 .metadata()
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
@@ -481,7 +481,7 @@ impl BlockStore {
                 }
                 examined += 1;
                 last_examined = Some(block_slab_id);
-                let bytes = slab_path(&inner.root, block_slab_id)
+                let bytes = self.slab_file(block_slab_id)
                     .metadata()
                     .map(|metadata| metadata.len())
                     .unwrap_or_default();
@@ -624,7 +624,7 @@ impl BlockStore {
         let mut retained_current_physical_bytes = 0;
         let mut retained_live_bytes_physical_bytes = 0;
         for block_slab_id in self.bound_slab_ids_at(&root)? {
-            let slab_physical_bytes = slab_path(&root, block_slab_id)
+            let slab_physical_bytes = self.slab_file(block_slab_id)
                 .metadata()
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();

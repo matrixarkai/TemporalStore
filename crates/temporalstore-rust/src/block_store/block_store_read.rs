@@ -299,7 +299,7 @@ impl BlockStore {
             return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
                 "slab ownership changed while acquiring install authority").into());
         }
-        let path = slab_path(&root, block_slab_id);
+        let path = slab_path_of(&root, expected_owner, block_slab_id);
         let slab_summary = summarize_slab(bytes, block_slab_id, expected_owner.is_some())?;
         if slab_summary.owner_shard_id != expected_owner
             || (registered.is_some() && registered != expected_owner)

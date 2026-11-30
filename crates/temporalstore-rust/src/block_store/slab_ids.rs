@@ -29,7 +29,8 @@ pub(crate) fn move_slab_to_delayed_destroy_unsynced(
     root: &Path,
     block_slab_id: u64,
 ) -> Result<PathBuf, BlockStoreError> {
-    let source = slab_path(root, block_slab_id);
+    // owner: resolved by the per-shard layout
+    let source = slab_path_of(root, None, block_slab_id);
     let trash_dir = delayed_destroy_dir(root);
     std::fs::create_dir_all(&trash_dir)?;
     let destination = delayed_destroy_path(root, block_slab_id);
@@ -90,7 +91,8 @@ pub(crate) fn restore_slab_from_delayed_destroy_unsynced(
     block_slab_id: u64,
     quarantined_path: &Path,
 ) -> Result<bool, BlockStoreError> {
-    let destination = slab_path(root, block_slab_id);
+    // owner: resolved by the per-shard layout
+    let destination = slab_path_of(root, None, block_slab_id);
     if destination.exists() {
         return Ok(false);
     }

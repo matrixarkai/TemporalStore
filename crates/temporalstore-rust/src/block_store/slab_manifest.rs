@@ -154,7 +154,8 @@ pub(super) fn rebuild_slab_manifest_of(
     let latest = slab_ids.iter().copied().max().unwrap_or_default();
     let owned_formats = owned_writer::owned_format_ids(root)?;
     for block_slab_id in slab_ids {
-        let path = slab_path(root, block_slab_id);
+        // owner: resolved by the per-shard layout
+        let path = slab_path_of(root, None, block_slab_id);
         let bytes = read_block_store_file(&path, tally)?
             .into_bytes_charged_to_the_process_only();
         let owned_format = owned_formats.contains(&block_slab_id);
@@ -321,7 +322,7 @@ fn reconcile_with_reports(
             let Some(verified_mtime) = slab.verified_source_mtime_unix_ms else {
                 return true;
             };
-            let path = slab_path(root, *block_slab_id);
+            let path = slab_path_of(root, slab.owner_shard_id, *block_slab_id);
             let Ok(meta) = std::fs::metadata(&path) else {
                 return true;
             };
@@ -349,7 +350,8 @@ fn reconcile_with_reports(
             for (slot, block_slab_id) in inspected.iter_mut().zip(batch.iter()) {
                 let owned_format = owned_formats.contains(block_slab_id);
                 scope.spawn(move || {
-                    let path = slab_path(root, *block_slab_id);
+                    // owner: resolved by the per-shard layout
+                    let path = slab_path_of(root, None, *block_slab_id);
                     // A TALLY PER WORKER, because this read happens on a thread this scope
                     // SPAWNED. The tally publishes into the process counter when it drops at the
                     // end of this closure, which is the only reason a worker's bytes reach the
@@ -715,7 +717,7 @@ pub(super) fn ensure_slab_descriptor(
     state: BlockStoreSlabState,
 ) {
     drop(slabs.ensure_with(block_slab_id, || {
-        let physical_bytes = slab_path(root, block_slab_id)
+        let physical_bytes = slab_path_of(root, None, block_slab_id)
             .metadata()
             .map(|metadata| metadata.len())
             .unwrap_or_default();
@@ -726,9 +728,9 @@ pub(super) fn ensure_slab_descriptor(
             state,
             physical_bytes,
             logical_bytes: physical_bytes,
-            created_unix_ms: file_created_unix_ms(&slab_path(root, block_slab_id))
-                .or_else(|| file_modified_unix_ms(&slab_path(root, block_slab_id))),
-            updated_unix_ms: file_modified_unix_ms(&slab_path(root, block_slab_id)),
+            created_unix_ms: file_created_unix_ms(&slab_path_of(root, None, block_slab_id))
+                .or_else(|| file_modified_unix_ms(&slab_path_of(root, None, block_slab_id))),
+            updated_unix_ms: file_modified_unix_ms(&slab_path_of(root, None, block_slab_id)),
             first_block_id: None,
             last_block_id: None,
             readable_prefix_physical_bytes: physical_bytes,

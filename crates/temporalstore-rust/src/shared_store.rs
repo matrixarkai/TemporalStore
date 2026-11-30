@@ -7006,7 +7006,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
 ///
 /// Two further spellings of this same format are still out of reach from here and
 /// cannot be folded in: `parse_block_slab_id` below reads it back apart (and is
-/// pinned against this one by a test), and `block_store::paths::slab_path` names the
+/// pinned against this one by a test), and `block_store::paths::slab_path_of` names the
 /// same slab on local disk from inside a module this one cannot see.
 fn block_slab_object_name(block_slab_id: u64) -> String {
     format!("block_segment_{block_slab_id:020}.seg")
