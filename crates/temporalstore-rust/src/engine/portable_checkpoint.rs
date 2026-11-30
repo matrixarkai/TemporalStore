@@ -6,6 +6,30 @@ use crate::block_store::slab_restore_bindings::SlabRestoreBindings;
 use object_record::BlockAddress as ObjectBlockAddress;
 use timestamped_series::TimestampedSeries;
 
+/// PROCESS-WIDE, not per thread: the export may run on a thread other than the test's, and a plant
+/// that missed it would read every value and look as if the drain were not needed.
+#[cfg(test)]
+static SKIP_PORTABLE_CHECKPOINT_DRAIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// TEST ONLY: export WITHOUT moving log-resident values onto slabs first. The plant for the test
+/// that a peer rebuilt from the image needs no write-ahead log.
+#[cfg(test)]
+pub(crate) fn skip_portable_checkpoint_drain_for_test(skip: bool) {
+    SKIP_PORTABLE_CHECKPOINT_DRAIN.store(skip, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn skip_portable_checkpoint_drain() -> bool {
+    #[cfg(test)]
+    {
+        SKIP_PORTABLE_CHECKPOINT_DRAIN.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 pub(crate) struct PortableCheckpointImage {
     pub(crate) index_bytes: Vec<u8>,
     pub(crate) local_wal_frontier: Option<u64>,
@@ -196,12 +220,19 @@ impl TemporalEngine {
         self.export_portable_checkpoint_index_inner(shard_id, true)
     }
 
+    /// Export the shard's index for a peer that gets the slabs and this index and NO write-ahead
+    /// log. Before it encodes, it moves every value the log still holds onto a slab (the
+    /// materialiser for strings, the compaction drain for the rest), and loops until nothing it
+    /// would export names a log-resident address.
     fn export_portable_checkpoint_index_inner(
         &self,
         shard_id: ShardId,
         stamp_local_frontier: bool,
     ) -> Result<PortableCheckpointImage, std::io::Error> {
-        self.materialize_synthetic_blocks(shard_id);
+        let drain = !skip_portable_checkpoint_drain();
+        if drain {
+            self.materialize_synthetic_blocks(shard_id);
+        }
         let mut previous_pending = None;
         loop {
             let CapturedPortableSource { mut snapshot, retained_slabs, block_slab_ids, pending, largest } =
@@ -211,7 +242,7 @@ impl TemporalEngine {
             let file_restore_origin = snapshot.file_restore_frontier.take();
             let index_bytes = serialize_index(&snapshot);
             let (start_routing_bucket, end_routing_bucket) = snapshot.routing_range();
-            if pending.is_empty() {
+            if pending.is_empty() || !drain {
                 return Ok(PortableCheckpointImage {
                     index_bytes,
                     local_wal_frontier: snapshot.applied_wal_sequence,

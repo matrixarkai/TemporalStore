@@ -41,6 +41,8 @@ mod snapshot_large_store;
 mod snapshot_scale;
 #[path = "tests/snapshot_scope.rs"]
 mod snapshot_scope;
+#[path = "tests/a_snapshot_image_names_no_block_the_write_log_still_holds.rs"]
+mod a_snapshot_image_names_no_block_the_write_log_still_holds;
 #[path = "tests/the_conflict_is_floored_at_the_commit_point.rs"]
 mod the_conflict_is_floored_at_the_commit_point;
 
