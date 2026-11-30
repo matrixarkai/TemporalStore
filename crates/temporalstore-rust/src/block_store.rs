@@ -28,8 +28,8 @@ pub(crate) mod slab_restore_bindings;
 mod append;
 #[path = "block_store/block_store_read.rs"]
 mod read;
-pub mod page_cache;
-mod page_cache_slru;
+pub mod block_cache;
+mod block_cache_slru;
 #[path = "block_store/block_store_gc.rs"]
 mod gc;
 mod read_retention;
@@ -1985,6 +1985,8 @@ struct ReadView {
     slab_live: Arc<SlabLiveStats>,
     /// The process's page cache, when one is on: attached once, after the store opens.
     page_cache: std::sync::OnceLock<Arc<page_cache::PageCache>>,
+    /// The process's block cache, when one is on: attached once, after the store opens.
+    block_cache: std::sync::OnceLock<Arc<block_cache::BlockCache>>,
 }
 
 #[derive(Debug, Default)]
@@ -2029,18 +2031,18 @@ impl BlockStore {
         self.identity
     }
 
-    /// Serves this store's client block reads ([`BlockStore::read_page`]) through `cache`.
+    /// Serves this store's client block reads ([`BlockStore::read_block_cached`]) through `cache`.
     ///
-    /// Once per store: a store that already has a page cache keeps it, and this answers `false`.
+    /// Once per store: a store that already has a block cache keeps it, and this answers `false`.
     /// Every store of a process is handed the same cache, which is why its key carries
     /// [`BlockStore::store_id`].
-    pub fn attach_page_cache(&self, cache: Arc<page_cache::PageCache>) -> bool {
-        self.read_view.page_cache.set(cache).is_ok()
+    pub fn attach_block_cache(&self, cache: Arc<block_cache::BlockCache>) -> bool {
+        self.read_view.block_cache.set(cache).is_ok()
     }
 
-    /// The page cache this store's client reads go through, if one is attached.
-    pub fn page_cache(&self) -> Option<&Arc<page_cache::PageCache>> {
-        self.read_view.page_cache.get()
+    /// The block cache this store's client reads go through, if one is attached.
+    pub fn block_cache(&self) -> Option<&Arc<block_cache::BlockCache>> {
+        self.read_view.block_cache.get()
     }
 }
 
@@ -2524,6 +2526,7 @@ impl BlockStore {
             counters: slab_backend::ReadCounters::default(),
             slab_live: Arc::new(SlabLiveStats::default()),
             page_cache: std::sync::OnceLock::new(),
+            block_cache: std::sync::OnceLock::new(),
         });
         let owned_directory = Arc::new(owned_writer::OwnedWriterDirectory::new(
             owned_writers, options, owned_recovery_error, failed_owners,

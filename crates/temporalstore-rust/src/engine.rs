@@ -10766,8 +10766,8 @@ fn read_block_frame_shared_after_cache_miss(
 ///
 /// ONLY A BLOCK CARRIED IN THE LOG. The engine cache holds resident values, and a value carried in
 /// the log is one whose resident copy was evicted: putting it back is the resident tier refilling.
-/// A block in a slab is a page, and pages are cached by the page cache inside the read
-/// (`BlockStore::read_page`), keyed by store and position -- never here, where nothing would
+/// A block in a slab is a block, and blocks are cached by the block cache inside the read
+/// (`BlockStore::read_block_cached`), keyed by store and position -- never here, where nothing would
 /// name the store and the read would have to be invalidated by hand.
 fn refills_engine_cache(address: &ElementEntry) -> bool {
     crate::wal_record::is_wal_resident(address.block_slab_id())
@@ -10815,9 +10815,9 @@ fn read_block_frame_from_storage(
             return Some(bytes);
         }
     }
-    // THE PAGE CACHE IS CONSULTED HERE AND NOWHERE ELSE: this is the client read of a slab block,
-    // and `read_page` looks in the process's page cache before the slab and fills it after.
-    let store_error = match block_store.read_page(shard_id, address) {
+    // THE BLOCK CACHE IS CONSULTED HERE AND NOWHERE ELSE: this is the client read of a slab block,
+    // and `read_block_cached` looks in the process's block cache before the slab and fills it after.
+    let store_error = match block_store.read_block_cached(shard_id, address) {
         Ok(bytes) => return Some(bytes),
         Err(error) => error,
     };

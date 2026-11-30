@@ -750,34 +750,34 @@ jobs:
           [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
           [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
 
-      - name: cargo test (the page cache holds only blocks reads fetched, hard gate)
+      - name: cargo test (the block cache holds only blocks reads fetched, hard gate)
         timeout-minutes: 30
         run: |
           set -euo pipefail
           export CARGO_TERM_COLOR=never
           unset RUST_TEST_NOCAPTURE
-          mkdir -p /tmp/page-cache
+          mkdir -p /tmp/block-cache
           # Pinned by exact name: a filter that matches nothing exits 0, so each run must report
           # exactly one test, and it must pass.
           for t in \
-            engine::tests::the_page_cache_holds_only_blocks_reads_fetched::a_block_read_from_a_slab_is_served_from_the_page_cache_the_next_time \
-            engine::tests::the_page_cache_holds_only_blocks_reads_fetched::a_rewritten_value_is_never_served_from_the_page_cache_entry_of_the_old_one \
-            engine::tests::the_page_cache_holds_only_blocks_reads_fetched::two_stores_serving_one_shard_share_the_page_cache_without_seeing_each_others_blocks \
-            engine::tests::the_page_cache_holds_only_blocks_reads_fetched::a_reload_fills_nothing_and_without_a_page_cache_every_read_goes_to_the_slab \
-            block_store::page_cache::tests::the_page_cache_is_off_by_default_with_one_gib_of_memory_and_ten_of_disk \
-            block_store::page_cache::tests::every_page_cache_tier_evicts_by_segmented_lru \
-            block_store::page_cache::tests::the_page_cache_directory_is_emptied_at_open_and_at_close \
-            block_store::page_cache::tests::a_page_key_names_the_store_the_shard_and_the_position \
-            block_store::page_cache::tests::a_page_evicted_from_memory_is_served_from_disk \
-            block_store::page_cache_slru::tests::the_tier_has_two_hundred_fifty_six_segments_and_one_below_that_many_bytes \
-            block_store::page_cache_slru::tests::a_new_entry_is_hot_and_lookups_step_its_flag_without_moving_it \
-            block_store::page_cache_slru::tests::the_maintainer_moves_hot_tails_by_their_flag_and_resets_it \
-            block_store::page_cache_slru::tests::a_put_over_the_share_evicts_cold_first_and_saves_an_active_cold_entry \
-            block_store::page_cache_slru::tests::the_maintainer_drops_cold_entries_over_the_share \
-            block_store::page_cache_slru::tests::a_replaced_key_is_charged_once \
+            engine::tests::the_block_cache_holds_only_blocks_reads_fetched::a_block_read_from_a_slab_is_served_from_the_block_cache_the_next_time \
+            engine::tests::the_block_cache_holds_only_blocks_reads_fetched::a_rewritten_value_is_never_served_from_the_block_cache_entry_of_the_old_one \
+            engine::tests::the_block_cache_holds_only_blocks_reads_fetched::two_stores_serving_one_shard_share_the_block_cache_without_seeing_each_others_blocks \
+            engine::tests::the_block_cache_holds_only_blocks_reads_fetched::a_reload_fills_nothing_and_without_a_block_cache_every_read_goes_to_the_slab \
+            block_store::block_cache::tests::the_block_cache_is_off_by_default_with_one_gib_of_memory_and_ten_of_disk \
+            block_store::block_cache::tests::every_block_cache_tier_evicts_by_segmented_lru \
+            block_store::block_cache::tests::the_block_cache_directory_is_emptied_at_open_and_at_close \
+            block_store::block_cache::tests::a_block_key_names_the_store_the_shard_and_the_position \
+            block_store::block_cache::tests::a_block_evicted_from_memory_is_served_from_disk \
+            block_store::block_cache_slru::tests::the_tier_has_two_hundred_fifty_six_segments_and_one_below_that_many_bytes \
+            block_store::block_cache_slru::tests::a_new_entry_is_hot_and_lookups_step_its_flag_without_moving_it \
+            block_store::block_cache_slru::tests::the_maintainer_moves_hot_tails_by_their_flag_and_resets_it \
+            block_store::block_cache_slru::tests::a_put_over_the_share_evicts_cold_first_and_saves_an_active_cold_entry \
+            block_store::block_cache_slru::tests::the_maintainer_drops_cold_entries_over_the_share \
+            block_store::block_cache_slru::tests::a_replaced_key_is_charged_once \
             block_store::read::read_entry_point_counting::every_read_entry_point_charges_one_read
           do
-            log="/tmp/page-cache/${t##*::}.log"
+            log="/tmp/block-cache/${t##*::}.log"
             cargo test --locked --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
             [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ] || { echo "::error::$t: expected exactly 1 test"; exit 1; }
             [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ] || { echo "::error::$t did not pass"; exit 1; }

@@ -11,22 +11,22 @@ impl BlockStore {
         self.decode_read_record(&record, address)
     }
 
-    /// One block, for a client read of `shard_id`: the page cache first, when one is attached.
+    /// One block, for a client read of `shard_id`: the block cache first, when one is attached.
     ///
-    /// THE ONLY READ THAT GOES THROUGH THE PAGE CACHE. A hit is the raw record, decoded and
+    /// THE ONLY READ THAT GOES THROUGH THE BLOCK CACHE. A hit is the raw record, decoded and
     /// checked exactly as a slab read is; a hit that does not decode is removed and the read goes
     /// to the slab. A miss reads the slab and, once the record decodes, caches the raw record --
-    /// the one fill the page cache has. [`BlockStore::read`] stays uncached for every other
+    /// the one fill the block cache has. [`BlockStore::read`] stays uncached for every other
     /// reader: recovery, compaction, warm-up and reports read the slab and leave the cache alone.
-    pub(crate) fn read_page(
+    pub(crate) fn read_block_cached(
         &self,
         shard_id: crate::types::ShardId,
         address: &ElementEntry,
     ) -> Result<Vec<u8>, BlockStoreError> {
-        let Some(cache) = self.page_cache() else {
+        let Some(cache) = self.block_cache() else {
             return self.read(address);
         };
-        let key = page_cache::PageCache::key(
+        let key = block_cache::BlockCache::key(
             self.store_id(),
             shard_id,
             address.block_slab_id(),
@@ -504,7 +504,7 @@ mod read_entry_point_counting {
         let store = BlockStore::new(dir.path());
         let address = store.append(b"counted-payload").unwrap();
         let slab = address.block_slab_id();
-        let page_address = address.clone();
+        let block_address = address.clone();
 
         let entry_points: Vec<(&str, Exercise)> = vec![
             (
@@ -514,9 +514,9 @@ mod read_entry_point_counting {
                 }),
             ),
             (
-                "read_page",
+                "read_block_cached",
                 Box::new(move |store: &BlockStore| {
-                    store.read_page(1, &page_address).unwrap();
+                    store.read_block_cached(1, &block_address).unwrap();
                 }),
             ),
             (

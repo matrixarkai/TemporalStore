@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! THE PAGE CACHE'S MEMORY TIER: A SEGMENTED LRU WITH THREE LISTS PER SEGMENT.
+//! THE BLOCK CACHE'S MEMORY TIER: A SEGMENTED LRU WITH THREE LISTS PER SEGMENT.
 //!
 //! * The capacity is split evenly over 256 segments (one segment when the capacity is smaller than
 //!   that), and a key's segment is its hash masked to the segment count.
@@ -238,7 +238,7 @@ impl SlruTier {
         let maintainer = maintainer.then(|| {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
-                .name("page-cache-slru".into())
+                .name("block-cache-slru".into())
                 .spawn(move || loop {
                     shared.maintain_all(false);
                     let stop = shared.stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -250,7 +250,7 @@ impl SlruTier {
                         break;
                     }
                 })
-                .expect("spawn the page cache maintainer")
+                .expect("spawn the block cache maintainer")
         });
         Self { shared, maintainer }
     }

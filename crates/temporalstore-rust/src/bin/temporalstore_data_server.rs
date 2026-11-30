@@ -223,24 +223,24 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // ONE PAGE CACHE FOR THE PROCESS, OFF UNLESS `TS_PAGE_CACHE_ENABLED` TURNS IT ON. It caches
+    // ONE BLOCK CACHE FOR THE PROCESS, OFF UNLESS `TS_BLOCK_CACHE_ENABLED` TURNS IT ON. It caches
     // the blocks client reads fetch from slabs and nothing else; the raft replica's store is
     // handed the same cache below.
-    let page_cache = match temporalstore_rust::block_store::page_cache::PageCacheConfig::from_env(
-        std::path::Path::new(&cache_dir).join("page-cache"),
+    let block_cache = match temporalstore_rust::block_store::block_cache::BlockCacheConfig::from_env(
+        std::path::Path::new(&cache_dir).join("block-cache"),
     )
-    .and_then(|config| temporalstore_rust::block_store::page_cache::PageCache::open(&config))
+    .and_then(|config| temporalstore_rust::block_store::block_cache::BlockCache::open(&config))
     {
-        Ok(page_cache) => page_cache,
+        Ok(block_cache) => block_cache,
         Err(message) => {
-            error!(%message, "could not open the page cache");
+            error!(%message, "could not open the block cache");
             std::process::exit(2);
         }
     };
-    if let Some(page_cache) = page_cache.as_ref() {
-        engine.block_store().attach_page_cache(Arc::clone(page_cache));
+    if let Some(block_cache) = block_cache.as_ref() {
+        engine.block_store().attach_block_cache(Arc::clone(block_cache));
     }
-    info!(enabled = page_cache.is_some(), "page cache");
+    info!(enabled = block_cache.is_some(), "block cache");
     // Join-empty mode (TS_SERVER_JOIN_EMPTY): register as a server but load and
     // self-register no shard, waiting for the metaserver to place shards here via
     // `/load`. This is the clean path for metaserver-driven placement onto a fresh
@@ -480,7 +480,7 @@ fn main() {
         cache_memory_bytes,
         disk_cache_tier,
         replica_block_store_options,
-        page_cache.clone(),
+        block_cache.clone(),
     );
 
     // The maintenance scheduler was started ~80 lines above this, BEFORE consensus existed, and
@@ -3145,7 +3145,7 @@ fn start_server_raft_from_env(
     cache_memory_bytes: usize,
     disk_cache_tier: bool,
     block_store_options: BlockStoreOptions,
-    page_cache: Option<Arc<temporalstore_rust::block_store::page_cache::PageCache>>,
+    block_cache: Option<Arc<temporalstore_rust::block_store::block_cache::BlockCache>>,
 ) -> Option<ServerRaftState> {
     if !env_bool("TS_SERVER_RAFT", false) {
         return None;
@@ -3188,10 +3188,10 @@ fn start_server_raft_from_env(
         ),
         allow_plaintext_for_local_chaos: security.allow_plaintext_for_local_chaos,
     };
-    // A page cache makes the replica configured here too: its store is handed the process's one
-    // page cache, which a replica built inside the runtime would never see.
+    // A block cache makes the replica configured here too: its store is handed the process's one
+    // block cache, which a replica built inside the runtime would never see.
     let configure_replica = disk_cache_tier
-        || page_cache.is_some()
+        || block_cache.is_some()
         || ["TS_CACHE_DISK_TIER", "TS_CACHE_MEMORY_BYTES", "TS_CACHE_COMPRESSION_ENABLED"]
             .iter()
             .any(|key| temporalstore_rust::env_flag::env_value(key).is_some());
@@ -3201,8 +3201,8 @@ fn start_server_raft_from_env(
                 cache_tiers::open_replica_cache(root, cache_memory_bytes, disk_cache_tier)
             })
             .map_err(temporalstore_rust::RaftError::InvalidConfig)?;
-            if let Some(page_cache) = page_cache.as_ref() {
-                engine.block_store().attach_page_cache(Arc::clone(page_cache));
+            if let Some(block_cache) = block_cache.as_ref() {
+                engine.block_store().attach_block_cache(Arc::clone(block_cache));
             }
             Ok(engine)
         })
