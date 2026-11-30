@@ -3668,6 +3668,35 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (dump value move guards, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A dump moves the log-resident values of the buckets it captures into blocks before the
+          # capture. A row the move misses would stay only in the log while the image claims its
+          # bucket, so these pin what it moves (exactly the captured buckets' rows, including
+          # misfiled and unverified ones), that a crash before the move's sync reads every key from
+          # the log, and that a move after the capture leaves the bucket's log claim in place.
+          for t in \
+            engine::tests::a_move_after_capture_keeps_the_buckets_log_claim::a_move_after_the_capture_leaves_the_claim_in_place \
+            engine::tests::a_move_after_capture_keeps_the_buckets_log_claim::without_a_move_the_clear_does_zero_the_claim \
+            engine::tests::a_move_after_capture_keeps_the_buckets_log_claim::a_crash_between_the_move_and_its_sync_reads_every_key_from_the_log \
+            engine::tests::a_move_after_capture_keeps_the_buckets_log_claim::a_bucket_scoped_move_takes_exactly_the_selected_buckets_values \
+            engine::tests::a_move_after_capture_keeps_the_buckets_log_claim::a_misfiled_or_unverified_row_moves_with_the_bucket_its_key_routes_to \
+            engine::tests::reclaim_dump::bounded_materialization_owns_only_the_selected_resident_strings \
+            data_node::tests::a_sync_value_once_survives_the_loop::a_single_copy_sync_write_stays_readable_across_loop_rounds_and_a_restart
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-move.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-move.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-move.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       # Three of these four build a corpus and compare measured surfaces, so they run far longer
       # than the read-safety guards above -- 42s to 376s each in a debug run on a loaded box. They
       # are pinned in a step with its own budget so that a slow cost guard cannot starve the fast
