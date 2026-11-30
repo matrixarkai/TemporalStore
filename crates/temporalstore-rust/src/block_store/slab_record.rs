@@ -106,7 +106,8 @@ pub(super) struct SlabRecord {
     index_id: u64,
     index: Weak<ActiveLeaseIndex>,
     owners: Weak<OwnerIndex>,
-    // The owner this record is filed under in `owners`; read and written only under that lock.
+    // The owner this record is filed under in `owners`; written only under that lock, and read
+    // alone by the unchanged-owner fast path.
     indexed_owner: Mutex<Option<u64>>,
     // One-way namespace-incarnation fence, not a second active-state authority.
     retired: AtomicBool,
@@ -167,6 +168,17 @@ impl SlabRecord {
     /// File this record under `owner` in the owner index, moving it from any owner it was filed
     /// under before. A retired record is never filed: its replacement, if any, files itself.
     fn index_owner(&self, owner: Option<u64>) {
+        // Fast path, taken by almost every descriptor write: the owner did not change, so the
+        // store-wide index lock is not touched and writes on different shards do not meet here.
+        // Only this record's own slot is read; it changes only under the index lock below, and a
+        // concurrent retire can only move it toward `None`, which the slow path settles.
+        {
+            let indexed = self.indexed_owner.lock().expect("slab owner slot poisoned");
+            let owner = if self.retired.load(Ordering::Acquire) { None } else { owner };
+            if *indexed == owner {
+                return;
+            }
+        }
         let Some(owners) = self.owners.upgrade() else {
             return;
         };
