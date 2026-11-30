@@ -152,18 +152,32 @@ fn cache_does_not_change_wire_clone_or_reloaded_membership() {
     assert!(!vacated(&loaded, &a));
 }
 
+/// THE BOUNDED-CAPTURE TESTS USE A HASH, whose fields may share a block.
+///
+/// A kind that keeps one element per block (set, zset, list) answers "does another element share
+/// this block" from its unshared memo once a pass has found every element on a block of its own, and
+/// never asks the block-owner cache at all. A hash always asks it, so only a hash exercises the
+/// bounded capture these tests are about.
+///
+/// The names are zero-padded so their sorted order is their index order: the capture visits a
+/// hash's fields sorted, and keeps the first 8192 blocks it meets.
+fn oversized_hash() -> RecordedMap<HashKind> {
+    let mut map = RecordedMap::<HashKind>::default();
+    for index in 0..8300u64 {
+        map.install_into("object", field(index), address(index * 64, index));
+    }
+    map
+}
+
+fn field(index: u64) -> super::super::hash_field_map::FieldName {
+    std::sync::Arc::from(format!("{index:05}"))
+}
+
 #[test]
 fn oversized_container_keeps_cached_counts_and_exact_fallback_for_omitted_frames() {
-    let mut map = RecordedMap::<SetKind>::default();
-    for index in 0..8300u64 {
-        map.install_into(
-            "object",
-            index.to_be_bytes().to_vec(),
-            address(index * 64, index),
-        );
-    }
-    let first = 0u64.to_be_bytes().to_vec();
-    let alias = b"alias".to_vec();
+    let mut map = oversized_hash();
+    let first = field(0);
+    let alias: super::super::hash_field_map::FieldName = std::sync::Arc::from("alias");
     assert!(vacated(&map, &first));
     assert_eq!(
         map.ordinals
@@ -177,12 +191,12 @@ fn oversized_container_keeps_cached_counts_and_exact_fallback_for_omitted_frames
     assert!(!vacated(&map, &alias));
     map.replay_remove_element("object", &alias);
     assert!(vacated(&map, &first));
-    let last = 8299u64.to_be_bytes().to_vec();
+    let last = field(8299);
     assert!(vacated(&map, &last));
     map.install_into("object", alias.clone(), address(8299 * 64, 60000));
     assert!(!vacated(&map, &last));
     assert!(!vacated(&map, &alias));
-    assert!(map.remove_element(RecordedElementRemoval::<SetKind> {
+    assert!(map.remove_element(RecordedElementRemoval::<HashKind> {
         object_key: "object".into(),
         element: alias,
     }));
@@ -191,23 +205,16 @@ fn oversized_container_keeps_cached_counts_and_exact_fallback_for_omitted_frames
 
 #[test]
 fn deletion_walk_recaptures_current_members_after_exhausting_the_bounded_subset() {
-    let mut map = RecordedMap::<SetKind>::default();
-    for index in 0..8300u64 {
-        map.install_into(
-            "object",
-            index.to_be_bytes().to_vec(),
-            address(index * 64, index),
-        );
-    }
+    let mut map = oversized_hash();
     for index in 0..8192u64 {
-        let member = index.to_be_bytes().to_vec();
+        let member = field(index);
         assert!(vacated(&map, &member));
-        assert!(map.remove_element(RecordedElementRemoval::<SetKind> {
+        assert!(map.remove_element(RecordedElementRemoval::<HashKind> {
             object_key: "object".into(),
             element: member,
         }));
     }
-    let first_remaining = 8192u64.to_be_bytes().to_vec();
+    let first_remaining = field(8192);
     assert!(vacated(&map, &first_remaining));
     assert_eq!(
         map.ordinals.shared(
@@ -217,7 +224,7 @@ fn deletion_walk_recaptures_current_members_after_exhausting_the_bounded_subset(
         ),
         Some(false)
     );
-    let alias = b"alias".to_vec();
+    let alias: super::super::hash_field_map::FieldName = std::sync::Arc::from("alias");
     map.install_into("object", alias.clone(), address(8192 * 64, 60000));
     assert!(!vacated(&map, &first_remaining));
     assert!(!vacated(&map, &alias));
