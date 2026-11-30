@@ -161,7 +161,7 @@ pub use bucket_dump_manifest_methods::{loads_refused_on_unreadable_listing, unre
 pub(crate) use bucket_dump_manifest_methods::fail_dump_manifest_listing_for_test;
 pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS};
 #[cfg(test)]
-pub(crate) use recovery_sweep_compact::set_slice_boundary_for_test;
+pub(crate) use recovery_sweep_compact::{set_slice_boundary_for_test, set_slice_copied_for_test};
 pub use recovery_sweep_compact::{
     slab_confirm_disagreements, slab_confirm_passes, slab_confirm_passes_on_this_thread,
     slab_confirm_pending_rounds, whole_live_slab_walks,
@@ -573,6 +573,10 @@ mod wal_resident_env_name_tests {
 #[cfg(test)]
 #[path = "engine/log_backed_string_tests.rs"]
 mod log_backed_string_tests;
+
+#[cfg(test)]
+#[path = "engine/block_read_error_tests.rs"]
+mod block_read_error_tests;
 
 #[cfg(test)]
 #[path = "engine/expiry_residency_tests.rs"]
@@ -1109,7 +1113,39 @@ impl TemporalEngine {
         drop(pending);
     }
 
+    /// A READ THAT HIT AN UNREADABLE BLOCK ANSWERS WITH AN ERROR, never with "not found".
+    ///
+    /// The block readers return `None` both for "no such value" and for a block the index names
+    /// but neither the store nor the log could produce. A read that passed that `None` on answered
+    /// ok with no value, so a corrupt or unreadable slab looked like a deleted key to every client.
+    /// The reader notes the failure on this thread (`block_read_failure`); a read command that
+    /// would otherwise succeed reports it as `block_read_failed`.
+    ///
+    /// Writes keep their response: a write's reads happen before it mutates, and turning its
+    /// response into an error after the mutation is applied would misreport what was written. The
+    /// failure is still counted for them.
     fn execute_with_storage_override(
+        &self,
+        request: ExecuteRequest,
+        async_storage_override: Option<bool>,
+        carried_blocks: Vec<crate::wal::StagedBlock>,
+        shared_wal_replay: bool,
+    ) -> ExecuteResponse {
+        let read = !command_validation::is_write_command(&request.command);
+        block_read_failure::clear();
+        let response = self.execute_command_unchecked(
+            request, async_storage_override, carried_blocks, shared_wal_replay,
+        );
+        match block_read_failure::take() {
+            Some(detail) if read && response.status.ok => ExecuteResponse {
+                status: Status::error("block_read_failed", detail),
+                response: CommandResponse::Empty,
+            },
+            _ => response,
+        }
+    }
+
+    fn execute_command_unchecked(
         &self,
         request: ExecuteRequest,
         async_storage_override: Option<bool>,
@@ -10747,9 +10783,10 @@ fn read_block_frame_from_storage(
             return Some(bytes);
         }
     }
-    if let Ok(bytes) = block_store.read(address) {
-        return Some(bytes);
-    }
+    let store_error = match block_store.read(address) {
+        Ok(bytes) => return Some(bytes),
+        Err(error) => error,
+    };
     // The block store could not answer, so try the record that carries this block.
     //
     // This is the same fallback the synthetic-address branch above performs, which until now was
@@ -10774,7 +10811,59 @@ fn read_block_frame_from_storage(
     ) {
         return Some(bytes);
     }
+    // NO COPY ANSWERED: the index names this block and neither the store nor the log can produce
+    // it. That is not the absence of a value, and it must not reach a client as one.
+    block_read_failure::note(shard_id, address, &store_error);
     None
+}
+
+/// Block reads that failed although the index named the block.
+///
+/// Every block read funnels into [`read_block_frame_from_storage`], whose callers take `None` as
+/// "no bytes". When the store and the log both fail for an address the index holds, that `None`
+/// is a read ERROR, and a point read that passed it on answered "not found" with an ok status:
+/// a corrupt or unreadable slab looked exactly like a deleted key. The failure is counted here for
+/// every caller, and noted for the command running on this thread, so the command's response can
+/// say what happened (see `execute_with_storage_override`).
+pub(crate) mod block_read_failure {
+    use super::{BlockStoreError, ElementEntry, ShardId};
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FAILURES: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static NOTED: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// Block reads that failed although the index named the block, since the process started.
+    pub(crate) fn total() -> u64 {
+        FAILURES.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn note(shard_id: ShardId, address: &ElementEntry, error: &BlockStoreError) {
+        FAILURES.fetch_add(1, Ordering::Relaxed);
+        NOTED.with(|noted| {
+            noted.borrow_mut().get_or_insert_with(|| {
+                format!(
+                    "shard {shard_id}: block at slab {} offset {} length {} could not be read: {error}",
+                    address.block_slab_id(),
+                    address.offset(),
+                    address.length(),
+                )
+            });
+        });
+    }
+
+    /// Forget any failure noted on this thread: the start of a command.
+    pub(crate) fn clear() {
+        NOTED.with(|noted| noted.borrow_mut().take());
+    }
+
+    /// The first failure noted on this thread since [`clear`], if any.
+    pub(crate) fn take() -> Option<String> {
+        NOTED.with(|noted| noted.borrow_mut().take())
+    }
 }
 
 /// One element's value out of the block an address names.

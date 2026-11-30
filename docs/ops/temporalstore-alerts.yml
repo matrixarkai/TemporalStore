@@ -142,6 +142,15 @@ groups:
           summary: TemporalStore block-store read or corruption errors
           description: "Block-store errors are visible in Prometheus. Run storage recovery/fault matrix validation and check shard/page/slot recovery reports."
 
+      - alert: TemporalStoreUnreadableIndexedBlocks
+        expr: increase(temporalstore_read_block_errors_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: TemporalStore could not read blocks its index names
+          description: "A block the index names could not be produced by the block store or the log. Reads of the affected keys answer block_read_failed instead of a value. Find the slab in the data node's error responses and check it before any reclaim or restore."
+
       - alert: TemporalStoreCacheMissPressure
         expr: increase(temporalstore_cache_operations_total{kind="miss"}[5m]) > 10000
         for: 10m

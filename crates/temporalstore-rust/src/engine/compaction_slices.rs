@@ -572,6 +572,21 @@ pub(crate) fn set_slice_boundary_for_test(hook: Option<Box<dyn FnMut(&TemporalEn
 
 #[cfg(test)]
 thread_local! {
+    /// Called with the engine inside each slice, after its blocks are copied and before their new
+    /// addresses are installed, with no shard guard held.
+    static SLICE_COPIED: std::cell::RefCell<Option<Box<dyn FnMut(&TemporalEngine)>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Install (or clear) the callback run between each slice's copy and its install, for the passes
+/// this thread drives. Readers running then see every element of the slice at its OLD address.
+#[cfg(test)]
+pub(crate) fn set_slice_copied_for_test(hook: Option<Box<dyn FnMut(&TemporalEngine)>>) {
+    SLICE_COPIED.with(|cell| *cell.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+thread_local! {
     /// Called with the engine inside a slice, after its keys are chosen and before their blocks
     /// are copied, with no shard guard held.
     static SLICE_COPY: std::cell::RefCell<Option<Box<dyn FnMut(&TemporalEngine)>>> =
@@ -856,6 +871,16 @@ impl TemporalEngine {
                 + sets.iter().map(|(_, members)| members.len()).sum::<usize>()
                 + unkeyed.len(),
         );
+        // Between the copy and the install, with no shard guard held: the slice's new blocks are
+        // written, and every element still names its old address on a slab the pass has pinned.
+        #[cfg(test)]
+        {
+            let hook = SLICE_COPIED.with(|cell| cell.borrow_mut().take());
+            if let Some(mut hook) = hook {
+                hook(self);
+                SLICE_COPIED.with(|cell| *cell.borrow_mut() = Some(hook));
+            }
+        }
 
         let step = self.shards.with_state_mut(shard_id, |shard| {
             #[cfg(test)]
