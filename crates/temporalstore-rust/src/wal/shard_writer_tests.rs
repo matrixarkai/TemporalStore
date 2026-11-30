@@ -247,14 +247,14 @@ fn registration_observers_do_not_create_a_cold_owner_or_ready_work() {
     let store = LocalWriteAheadLogStore::new(directory.path());
     assert_eq!(store.registered_block_floor(99, 7), None);
     assert!(!store.registered_block_span_has_holes(99, 7));
-    assert!(store.inner.writers.lock().unwrap().is_empty());
+    assert!(store.inner.writers.load().is_empty());
     assert!(store.inner.ready.lock().unwrap().is_empty());
     store.replace_block_location(99, 7, 12, 1, None);
     assert_eq!(store.registered_block_floor(99, 7), Some(12));
     assert!(!store.registered_block_span_has_holes(99, 7));
     assert_eq!(store.registered_block_floor(99, 8), None);
     assert!(!store.registered_block_span_has_holes(99, 8));
-    assert_eq!(store.inner.writers.lock().unwrap().len(), 1);
+    assert_eq!(store.inner.writers.load().len(), 1);
     assert!(store.inner.ready.lock().unwrap().is_empty());
     store.remove_block_location(99, 7, 12, 1);
     assert_eq!(store.registered_block_floor(99, 7), None);

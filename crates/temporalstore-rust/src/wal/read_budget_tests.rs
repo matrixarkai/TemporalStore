@@ -118,10 +118,11 @@ fn busy_peer_or_directory_is_never_waited_on_and_failed_read_releases_resources(
     assert_eq!(*store.inner.point_reads.active.lock().unwrap(), 0);
     assert_eq!(store.block_retention_floor(2), None);
     drop(held);
-    let directory = store.inner.writers.lock().unwrap();
-    assert!(!store.evict_idle_reader_for_open(2));
-    drop(directory);
+    // The directory is read without a lock, so a shard adding its first writer does not stop an
+    // eviction (it used to: the eviction gave up while the directory mutex was held).
+    let adding = store.inner.writer_added.lock().unwrap();
     assert!(store.evict_idle_reader_for_open(2));
+    drop(adding);
     assert_eq!(store.inner.reader_budget.snapshot()[0], 0);
     load_exact(&store, 2, second);
 }
@@ -149,7 +150,7 @@ fn completion_uses_prepared_owner_without_reentering_the_directory() {
     let position = seed(&store, 1);
     let mut prepared = prepare(&store, 1, position.1, position.0).unwrap().unwrap();
     let (result, bytes) = prepared.load(63, 63, None);
-    let held = store.inner.writers.lock().unwrap();
+    let held = store.inner.writer_added.lock().unwrap();
     let result = finish(&store, prepared, result, bytes).unwrap().unwrap();
     drop(held);
     let CarriedBlockRead::Block(actual) = result else { panic!("expected indexed payload"); };

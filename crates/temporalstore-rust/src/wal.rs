@@ -1472,7 +1472,12 @@ struct WriterDirectory {
     scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
     point_reads: Arc<point_reads::State>,
     reader_budget: Arc<point_readers::Budget>,
-    writers: Mutex<BTreeMap<ShardId, Arc<ShardWriter>>>,
+    /// Every shard's writer, published whole: a write finds its shard's writer with no lock. The
+    /// map only grows, and a shard's first writer is added under `writer_added`, which nothing on
+    /// the write path takes once the writer exists. It was one mutex for the whole log, taken two
+    /// or three times on every write, inside the shard write guard.
+    writers: arc_swap::ArcSwap<BTreeMap<ShardId, Arc<ShardWriter>>>,
+    writer_added: Mutex<()>,
     ready: Arc<Mutex<BTreeSet<ShardId>>>,
     #[cfg(test)]
     background_flush_disabled: AtomicBool,
@@ -1791,8 +1796,7 @@ fn torn_batch_owner_is_current_thread() -> bool {
 
 impl LocalWriteAheadLogStore {
     fn shard_writer(&self, shard_id: ShardId) -> Arc<ShardWriter> {
-        if let Some(writer) = self.inner.writers.lock().expect("WAL directory poisoned")
-            .get(&shard_id).cloned() {
+        if let Some(writer) = self.inner.writers.load().get(&shard_id).cloned() {
             return writer;
         }
         // Construction is memory-only, but keep even allocation outside the directory.
@@ -1802,8 +1806,16 @@ impl LocalWriteAheadLogStore {
             self.inner.point_reads.clone(), self.inner.reader_budget.clone(),
         ));
         let winner = {
-            let mut writers = self.inner.writers.lock().expect("WAL directory poisoned");
-            writers.entry(shard_id).or_insert_with(|| candidate.clone()).clone()
+            let _adding = self.inner.writer_added.lock().expect("WAL directory poisoned");
+            match self.inner.writers.load().get(&shard_id) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let mut next = BTreeMap::clone(&self.inner.writers.load());
+                    next.insert(shard_id, candidate.clone());
+                    self.inner.writers.store(Arc::new(next));
+                    candidate.clone()
+                }
+            }
         };
         // Drop a racing candidate only after the directory guard has gone away.
         drop(candidate);
@@ -1811,11 +1823,11 @@ impl LocalWriteAheadLogStore {
     }
 
     fn existing_shard_writer(&self, shard_id: ShardId) -> Option<Arc<ShardWriter>> {
-        self.inner.writers.lock().expect("WAL directory poisoned").get(&shard_id).cloned()
+        self.inner.writers.load().get(&shard_id).cloned()
     }
 
     fn writers(&self) -> Vec<(ShardId, Arc<ShardWriter>)> {
-        self.inner.writers.lock().expect("WAL directory poisoned")
+        self.inner.writers.load()
             .iter().map(|(id, writer)| (*id, writer.clone())).collect()
     }
 
@@ -1823,21 +1835,13 @@ impl LocalWriteAheadLogStore {
     // key range in bounded chunks; no prefix can hide a later idle descriptor.
     fn evict_idle_reader_for_open(&self, requesting_shard: ShardId) -> bool {
         use std::ops::Bound::{Excluded, Included, Unbounded};
-        let end = match self.inner.writers.try_lock() {
-            Ok(writers) => writers.keys().next_back().copied(),
-            Err(std::sync::TryLockError::WouldBlock) => return false,
-            Err(std::sync::TryLockError::Poisoned(_)) => panic!("WAL directory poisoned"),
-        };
+        let end = self.inner.writers.load().keys().next_back().copied();
         let Some(end) = end else { return false; };
         let mut cursor = None;
         loop {
             let start = cursor.map_or(Unbounded, Excluded);
-            let peers: Vec<_> = match self.inner.writers.try_lock() {
-                Ok(writers) => writers.range((start, Included(end))).take(32)
-                    .map(|(shard, writer)| (*shard, writer.clone())).collect(),
-                Err(std::sync::TryLockError::WouldBlock) => return false,
-                Err(std::sync::TryLockError::Poisoned(_)) => panic!("WAL directory poisoned"),
-            };
+            let peers: Vec<_> = self.inner.writers.load().range((start, Included(end))).take(32)
+                .map(|(shard, writer)| (*shard, writer.clone())).collect();
             let Some((last, _)) = peers.last() else { return false; };
             cursor = Some(*last);
             for (shard, peer) in peers {
@@ -1863,7 +1867,8 @@ impl LocalWriteAheadLogStore {
                 scratch: None,
                 point_reads: Arc::default(),
                 reader_budget: Arc::default(),
-                writers: Mutex::new(BTreeMap::new()),
+                writers: arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
+                writer_added: Mutex::new(()),
                 ready: Arc::default(),
                 #[cfg(test)]
                 background_flush_disabled: AtomicBool::new(false),
@@ -16341,5 +16346,36 @@ mod selected_flush_tests {
         assert_eq!(owner.flush(1).unwrap().last_sequence, 5);
         assert_eq!(fs::metadata(&path).unwrap().len(), verified_end);
         assert_eq!(reopened_sequences(&owner), vec![1, 2, 3, 4, 5]);
+    }
+}
+
+#[cfg(test)]
+mod writer_directory_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A WRITE FINDS ITS SHARD'S WRITER WITHOUT A LOCK. The directory's add lock is held, as a shard
+    /// adding its first writer holds it, while another thread appends to a shard that already has
+    /// one: the append must finish. A new shard's append then still gets its writer once the add
+    /// lock is free.
+    #[test]
+    fn a_write_does_not_wait_for_another_shard_adding_its_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalWriteAheadLogStore::new(dir.path()));
+        store.append_with_sync(1, Command::StringSet { key: "first".into(), value: vec![1u8; 16] }, false).unwrap();
+        let adding = store.inner.writer_added.lock().unwrap();
+        let (done, finished) = mpsc::channel();
+        let writer = Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            let appended = writer.append_with_sync(1, Command::StringSet { key: "second".into(), value: vec![2u8; 16] }, false);
+            let _ = done.send(appended.is_ok());
+        });
+        let result = finished.recv_timeout(Duration::from_secs(10));
+        drop(adding);
+        handle.join().expect("the append thread panicked");
+        assert_eq!(result, Ok(true), "a write to a shard with a writer waited for the directory");
+        store.append_with_sync(2, Command::StringSet { key: "new".into(), value: vec![3u8; 16] }, false).unwrap();
+        assert_eq!(store.writers().len(), 2, "the new shard's writer was not added");
     }
 }
