@@ -2672,6 +2672,13 @@ fn record_pressure_phases(
         if dirty >= options.dirty_bucket_pressure.max(1) as u64 {
             return SlotGate::Counter(true);
         }
+        // A DIRTY BUCKET WITH NO LOG CLAIM OPENS THE SLOT, as it opens the stage: it adds nothing to
+        // the undumped bytes or records below, and left alone it holds the log's reclaim frontier.
+        // The dirty set is ordered by claim, so its published front reads 0 exactly when some dirty
+        // bucket has claim 0: two atomics, no guard.
+        if dirty > 0 && engine.oldest_dirty_claim(shard_id).is_none() {
+            return SlotGate::Counter(true);
+        }
         let Some((records, bytes)) = self.undumped_wal_from_counters(shard_id) else {
             return SlotGate::Period;
         };
