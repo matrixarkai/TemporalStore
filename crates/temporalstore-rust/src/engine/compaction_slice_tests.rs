@@ -582,8 +582,27 @@ fn a_pass_writes_a_durable_relocation_record_for_every_block_it_moved() {
 }
 
 // One string per owner gives exactly one relocation pair per live input page.
+/// Opts the calling thread into the IMAGE finish until dropped. The test build's default is the
+/// release finish (records only); a test of the image-writing finish says so.
+struct ImageFinish;
+
+impl ImageFinish {
+    fn opt_in() -> Self {
+        super::compaction_slices::FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+        ImageFinish
+    }
+}
+
+impl Drop for ImageFinish {
+    fn drop(&mut self) {
+        super::compaction_slices::FINISH_WITHOUT_IMAGE.with(|on| on.set(true));
+    }
+}
+
 fn terminal_receipt_case(keys: usize, fail_tail: bool) -> (String, Vec<usize>) {
     use super::compaction_slices::{FAIL_FINAL_RELOCATION_APPEND, PASS_SUMMARY};
+    // These receipts count an image publish: the image finish, opted into.
+    let _image = ImageFinish::opt_in();
 
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
@@ -723,7 +742,7 @@ fn finish_without_image_case(keys: usize, fail_tail: bool) -> String {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+            FINISH_WITHOUT_IMAGE.with(|on| on.set(true));
             FAIL_FINAL_RELOCATION_APPEND.with(|fail| fail.set(false));
         }
     }
@@ -824,7 +843,7 @@ fn finish_crash_case(before_pin_release: bool) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+            FINISH_WITHOUT_IMAGE.with(|on| on.set(true));
             NO_IMAGE_BEFORE_LAST_RECORD.with(|cell| cell.borrow_mut().take());
             NO_IMAGE_BEFORE_PIN_RELEASE.with(|cell| cell.borrow_mut().take());
         }
@@ -934,7 +953,7 @@ fn what_the_finish_holds_with_and_without_the_image() {
             steps.len(),
         );
     }
-    FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+    FINISH_WITHOUT_IMAGE.with(|on| on.set(true));
 }
 
 #[test]
