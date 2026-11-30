@@ -1323,7 +1323,7 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
 
     // THE DUMP IS NOT OPTIONAL HERE, AND THAT IS THE POINT THIS TEST NEARLY MISSED.
     //
-    // `eviction_dump_before_evict` ships FALSE, and a bucket that has been written and not dumped is
+    // With `eviction_dump_before_evict` off, a bucket that has been written and not dumped is
     // DIRTY -- which `release_bucket_blocks` refuses, correctly, because the model maps carry no
     // per-block dirty bit for a reload to restore. Calling the release directly on a freshly seeded
     // store therefore releases NOTHING, and every assertion below would have compared zero against

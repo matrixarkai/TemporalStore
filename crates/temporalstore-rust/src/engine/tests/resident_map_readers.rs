@@ -1273,7 +1273,7 @@ fn a_bucket_holding_a_container_block_is_never_released() {
             },
         );
     }
-    // A release refuses a DIRTY bucket -- "at the shipped `eviction_dump_before_evict` false a
+    // A release refuses a DIRTY bucket -- "at `eviction_dump_before_evict` false a
     // freshly written bucket is dirty and every candidate is refused on `bucket_dirty`". The index
     // is dumped, then the shard is put in the state a RELOAD leaves it in, which is the state the
     // actuator is shipped to act on: `load_index_inner` clears the per-bucket and per-block dirty

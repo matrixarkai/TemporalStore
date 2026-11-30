@@ -565,13 +565,15 @@ fn the_eviction_fixture_holds_several_slabs_and_the_victims_are_its_oldest_block
 // WHAT THE ACTUATOR RELEASES.
 // -------------------------------------------------------------------------------------------
 
-/// WHAT THE RELEASE ACTUALLY RELEASES, AT THE SHIPPED SETTING AND AT THE OTHER ONE.
+/// WHAT THE RELEASE ACTUALLY RELEASES, WITH THE DUMP OFF AND WITH IT ON.
 ///
 /// An earlier note in this campaign recorded that the eviction round's actuator releases nothing.
-/// This is that claim checked rather than inherited, and it is half right: at the shipped setting
-/// it releases nothing, and the reason is a single named term rather than an absence.
+/// This is that claim checked rather than inherited, and it is half right: with the dump off the
+/// plain release refuses, and the reason is a single named term rather than an absence.
 ///
-/// `eviction_dump_before_evict` ships FALSE. A bucket that has been written and not dumped is
+/// `eviction_dump_before_evict` now ships TRUE on both the periodic loop and the one-shot cycle
+/// (`the_one_shot_cycle_dumps_a_dirty_victim_before_releasing_it_by_default`); this test names
+/// the off arm explicitly. A bucket that has been written and not dumped is
 /// dirty, a plain `release_bucket_blocks` refuses a dirty bucket, and it is right to -- the model maps
 /// carry no per-block dirty bit, so a reload could not restore what a release of a dirty bucket
 /// dropped. Turn the dump on, the round dumps its victims and clears their dirty state first, and
@@ -580,8 +582,34 @@ fn the_eviction_fixture_holds_several_slabs_and_the_victims_are_its_oldest_block
 /// Both arms assert the refusal TERM, not just the count: eleven terms share `refused_buckets`,
 /// and a round refused for `NotInMemory` and a round refused for `BucketDirty` are different
 /// findings that a count cannot separate.
+/// THE ONE-SHOT CYCLE DUMPS A DIRTY VICTIM BEFORE IT RELEASES IT, BY DEFAULT.
+///
+/// An eviction dumps the victim, then releases it, whichever path asks for the round. The periodic loop already ships this
+/// (`StorageManagerOptions::eviction_dump_before_evict`); the one-shot cycle request reached
+/// through the admin route shipped it OFF, so the same server evicted two different ways. Both
+/// the typed default and a request that omits the field must now agree with the loop, and an
+/// explicit false must still be honoured.
 #[test]
-fn the_release_actuator_is_refused_at_the_shipped_setting_and_releases_with_the_dump_on() {
+fn the_one_shot_cycle_dumps_a_dirty_victim_before_releasing_it_by_default() {
+    let loop_default = crate::data_node::StorageManagerOptions::default().eviction_dump_before_evict;
+    let typed = crate::engine::reports::StorageManagerCycleRequest::default().eviction_dump_before_evict;
+    let omitted: crate::engine::reports::StorageManagerCycleRequest =
+        serde_json::from_value(serde_json::json!({ "shard_id": 1 })).unwrap();
+    let explicit_off: crate::engine::reports::StorageManagerCycleRequest = serde_json::from_value(
+        serde_json::json!({ "shard_id": 1, "eviction_dump_before_evict": false }),
+    )
+    .unwrap();
+    assert!(loop_default, "the periodic loop no longer dumps before it evicts");
+    assert!(typed, "the one-shot cycle's typed default evicts a dirty victim without dumping it");
+    assert!(
+        omitted.eviction_dump_before_evict,
+        "a one-shot cycle request that omits the field evicts without dumping"
+    );
+    assert!(!explicit_off.eviction_dump_before_evict, "an explicit false was not honoured");
+}
+
+#[test]
+fn the_release_actuator_refuses_a_dirty_bucket_with_the_dump_off_and_releases_with_it_on() {
     /// The round, plus a second release driven straight at the actuator so the refusal TERM can
     /// be read. `StorageEvictionReport` publishes the refusal COUNT and eleven terms share it.
     fn arm(dump: bool) -> (RoundCost, BucketReleaseOutcome) {
@@ -642,11 +670,11 @@ fn the_release_actuator_is_refused_at_the_shipped_setting_and_releases_with_the_
         dumped_terms.refusals,
     );
 
-    // WHICH TERM. The shipped setting refuses on `bucket_dirty` and nothing else -- a round
+    // WHICH TERM. The dump-off setting refuses on `bucket_dirty` and nothing else -- a round
     // refused for `not_in_memory` would be a different finding with the same count.
     assert_eq!(
         shipped_terms.refusals.bucket_dirty, shipped_terms.refused_buckets,
-        "at the shipped setting {} of {} refusals were `bucket_dirty`; the claim recorded here \
+        "at the dump-off setting {} of {} refusals were `bucket_dirty`; the claim recorded here \
          is that an undumped bucket is what the actuator declines, and another term would mean \
          something else is stopping it: {:?}",
         shipped_terms.refusals.bucket_dirty, shipped_terms.refused_buckets, shipped_terms.refusals
@@ -660,13 +688,13 @@ fn the_release_actuator_is_refused_at_the_shipped_setting_and_releases_with_the_
     );
     assert!(
         shipped.released_blocks > 0,
-        "the shipped setting released {} blocks; dirty string buckets keep their inline pages \
+        "the dump-off setting released {} blocks; dirty string buckets keep their inline pages \
          resident and are released, so zero means the actuator stopped keeping them",
         shipped.released_blocks
     );
     assert_eq!(
         shipped.refused, 0,
-        "at the shipped setting no string victim is refused, got {} refused of {} victims",
+        "at the dump-off setting no string victim is refused, got {} refused of {} victims",
         shipped.refused, shipped.victims
     );
     assert!(
@@ -684,7 +712,7 @@ fn the_release_actuator_is_refused_at_the_shipped_setting_and_releases_with_the_
     );
     assert!(
         shipped.index_bytes_after < shipped.index_bytes_before,
-        "the shipped setting released blocks but the resident index did not shrink ({} -> {})",
+        "the dump-off setting released blocks but the resident index did not shrink ({} -> {})",
         shipped.index_bytes_before,
         shipped.index_bytes_after
     );
@@ -803,7 +831,7 @@ fn an_eviction_rounds_bookkeeping_tracks_the_store_while_its_choosing_does_not()
     let large = arm(GUARD_LARGE, false);
     // THE MODEL-MAP CLAIM MOVED ARMS, AND IT DID NOT WEAKEN.
     //
-    // As written, every assertion below ran at the shipped `dump_before_evict` false, where every
+    // As written, every assertion below ran at `dump_before_evict` false (the arm named here), where every
     // candidate is refused on `bucket_dirty`. The release now derives lazily, so at that setting
     // no candidate reaches the model-map comparison and the pass does not happen: the visit rows
     // read a true ZERO rather than the whole store. That is the change, and it is asserted as
@@ -877,7 +905,7 @@ fn an_eviction_rounds_bookkeeping_tracks_the_store_while_its_choosing_does_not()
     assert_eq!(
         (small.model_visits, large.model_visits, small.derivations, large.derivations),
         (0, 0, 0, 0),
-        "at the shipped `dump_before_evict` false every candidate is refused on a term that reads \
+        "at `dump_before_evict` false every candidate is refused on a term that reads \
          its own bucket, so the round should reach no derivation at all; it visited {} and {} \
          addresses in {} and {} derivation(s)",
         small.model_visits,
@@ -1242,7 +1270,7 @@ fn what_an_eviction_round_costs_on_a_large_store_in_both_victim_regimes() {
     // THE REGIME CONTRAST MOVED TO AN ALWAYS-ON TEST, AND IT DID NOT WEAKEN.
     //
     // As written, this asserted `fixed_per_victim > prop_per_victim` on rounds taken at the
-    // shipped `dump_before_evict` false. The release now derives lazily and no candidate at that
+    // `dump_before_evict` false. The release now derives lazily and no candidate at that
     // setting reaches the model-map comparison, so both regimes read ZERO here and the inequality
     // is satisfied by neither side happening. That would be a guard passing for the wrong reason,
     // so the growth claim is asserted where the pass still exists --
@@ -1458,7 +1486,7 @@ fn an_eviction_round_cannot_keep_up_with_the_store_it_is_draining() {
 //
 // #1930 measured the pass and left it: `release_bucket_blocks` ran `accept` on every live address
 // in the shard -- 200,000 at 200,000 records -- to answer a question about at most `batch_limit`
-// buckets, and it ran it BEFORE any candidate had been examined. At the shipped
+// buckets, and it ran it BEFORE any candidate had been examined. At
 // `eviction_dump_before_evict` false every candidate is then refused on `bucket_dirty`, so the
 // derived map was built and discarded whole.
 //
