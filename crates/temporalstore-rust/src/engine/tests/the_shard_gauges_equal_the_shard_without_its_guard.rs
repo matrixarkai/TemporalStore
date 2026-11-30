@@ -134,7 +134,7 @@ fn every_shard_state_writer_outside_the_lock_is_on_the_allow_list() {
                 }
                 continue;
             }
-            let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\', "/");
+            let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
             if !name.ends_with(".rs") || name.ends_with("tests.rs") {
                 continue;
             }
@@ -143,8 +143,7 @@ fn every_shard_state_writer_outside_the_lock_is_on_the_allow_list() {
                 .lines()
                 .map(|line| line.split("//").next().unwrap_or(""))
                 .collect::<Vec<_>>()
-                .join("
-");
+                .join("\n");
             let squashed: String = code.split_whitespace().collect();
             let writers: usize = RAW_WRITERS.iter().map(|writer| squashed.matches(writer).count()).sum();
             scanned += 1;
@@ -161,6 +160,6 @@ fn every_shard_state_writer_outside_the_lock_is_on_the_allow_list() {
         ALLOWED.iter().map(|(file, count, _why)| (file.to_string(), *count)).collect();
     assert_eq!(
         found, allowed,
-        "a shard state writer bypasses the gauge publish: write through ShardsLock          (with_state_mut / with_handle_state_mut), or, if it changes no bucket state, allow-list it with why"
+        "a shard state writer bypasses the gauge publish: write through ShardsLock (with_state_mut / with_handle_state_mut), or, if it changes no bucket state, allow-list it with why"
     );
 }
