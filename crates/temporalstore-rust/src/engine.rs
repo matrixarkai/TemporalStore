@@ -3845,6 +3845,9 @@ impl TemporalEngine {
         if let Err(error) = self.cache.add_shard(shard_id) {
             tracing::warn!(shard_id, %error, "shard cache could not be built; the shard uses the shared cache");
         }
+        // Attach the state's live tally to the store's per-slab table, and count the shard as
+        // loaded when it is new to the registry. The replaced state, if any, detaches when it drops.
+        self.shards.prepare_slab_live(shard_id, &mut state);
         let previous_owner = self.shards.handle(shard_id);
         let retired = self.shards.install(shard_id, state);
         let scrape_cache = previous_owner.as_ref()

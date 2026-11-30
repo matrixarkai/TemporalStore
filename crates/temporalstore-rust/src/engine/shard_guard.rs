@@ -362,17 +362,21 @@ impl ShardsLock {
         self.owners.shard_ids()
     }
 
-    pub(crate) fn install(&self, shard_id: ShardId, mut state: ShardState) -> Option<ShardState> {
+    pub(crate) fn install(&self, shard_id: ShardId, state: ShardState) -> Option<ShardState> {
         self.publish(shard_id, &state);
-        self.attach_slab_live(&mut state);
-        let retired = self.owners.replace(shard_id, state);
-        if retired.is_none() {
-            if let Some(stats) = self.slab_live.get() {
+        self.owners.replace(shard_id, state)
+    }
+
+    /// Before [`Self::install`]: attach the incoming state's live tally to the store's per-slab
+    /// table, and count the shard as loaded when the registry does not hold it yet. Installs are
+    /// made by the engine's one install site, which calls this first.
+    pub(crate) fn prepare_slab_live(&self, shard_id: ShardId, state: &mut ShardState) {
+        if let Some(stats) = self.slab_live.get() {
+            state.bucket_index.block_slab_live.attach(stats);
+            if self.owners.handle(shard_id).is_none() {
                 stats.note_loaded(1);
             }
         }
-        // The retired state, if any, is still attached: it detaches when the caller drops it.
-        retired
     }
 
     pub(crate) fn retire_if_current(&self, handle: &ShardHandle) -> Option<ShardState> {
