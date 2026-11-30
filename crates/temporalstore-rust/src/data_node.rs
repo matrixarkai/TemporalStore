@@ -270,6 +270,16 @@ pub struct DataNodeRuntimeStats {
     /// Counter-gated slot runs that made no progress and started a backoff.
     #[serde(default)]
     pub storage_manager_slot_backoffs: u64,
+    /// Times the tick republished the per-slab live tally, and what that cost in total and at most.
+    #[serde(default)]
+    pub storage_manager_slab_tally_publishes: u64,
+    #[serde(default)]
+    pub storage_manager_slab_tally_publish_us_total: u64,
+    #[serde(default)]
+    pub storage_manager_slab_tally_publish_us_max: u64,
+    /// Times the tick read slab collection's directory-listing inputs.
+    #[serde(default)]
+    pub storage_manager_slab_listing_reads: u64,
     /// How many of the loop's retention-owner inputs (shared-store cursors, snapshot refs, a
     /// checkpoint floor, an install floor) were non-empty on the last round. A gauge, not a
     /// counter: 0 means the loop was told of no owner, so nothing but the live set and the retained
@@ -2516,6 +2526,10 @@ struct MutableRuntimeStats {
     storage_manager_stage_skip_reasons: std::collections::BTreeMap<String, u64>,
     storage_manager_overrun_rounds: u64,
     storage_manager_slot_backoffs: u64,
+    storage_manager_slab_tally_publishes: u64,
+    storage_manager_slab_tally_publish_us_total: u64,
+    storage_manager_slab_tally_publish_us_max: u64,
+    storage_manager_slab_listing_reads: u64,
     storage_manager_retention_owners_configured: u64,
     storage_manager_round_us_total: u64,
     storage_manager_round_us_max: u64,

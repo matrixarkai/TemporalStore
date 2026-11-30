@@ -2469,3 +2469,50 @@ fn a_counter_gated_eviction_run_stays_within_its_count_limit() {
         eviction.bucket_index_buckets_released
     );
 }
+
+/// What an idle tick costs, and what one republish of the slab tally costs, at `TICK_KEYS` keys
+/// (default 300,000). Prints, asserts nothing. `--ignored --nocapture --test-threads=1`; run it
+/// under `strace -c -f` to count the syscalls an idle tick makes.
+#[test]
+#[ignore]
+fn idle_tick_and_tally_publish_cost() {
+    use crate::data_node::round_budget::ShardRoundState;
+    use crate::engine::shard_guard;
+    let keys = std::env::var("TICK_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(300_000usize);
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), keys);
+    let options = StorageManagerOptions::default();
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    let mut settle = 0;
+    while settle < 400 && !runtime.run_storage_manager_tick(1, &options, &mut state, period).is_empty() {
+        settle += 1;
+    }
+
+    shard_guard::reset_holds();
+    shard_guard::set_hold_probe(true);
+    let started = std::time::Instant::now();
+    runtime.engine().publish_block_slab_live_bytes();
+    let publish_us = started.elapsed().as_micros();
+    shard_guard::set_hold_probe(false);
+    let (holds, _) = shard_guard::hold_report();
+    let hold_max_ns = holds.iter().map(|hold| hold.max_ns).max().unwrap_or(0);
+    let hold_total_ns: u64 = holds.iter().map(|hold| hold.total_ns).sum();
+
+    let before = runtime.stats();
+    const TICKS: u32 = 2_000;
+    let started = std::time::Instant::now();
+    let mut ran_slots = 0usize;
+    for _ in 0..TICKS {
+        ran_slots += runtime.run_storage_manager_tick(1, &options, &mut state, period).len();
+    }
+    let tick_ns = started.elapsed().as_nanos() / u128::from(TICKS);
+    let after = runtime.stats();
+    eprintln!(
+        "IDLE_TICK keys={keys} settle_ticks={settle} ns_per_tick={tick_ns} slots_run={ran_slots} \
+         publish_wall_us={publish_us} publish_hold_max_ns={hold_max_ns} publish_hold_total_ns={hold_total_ns} \
+         tally_publishes={} listing_reads={}",
+        after.storage_manager_slab_tally_publishes - before.storage_manager_slab_tally_publishes,
+        after.storage_manager_slab_listing_reads - before.storage_manager_slab_listing_reads,
+    );
+}
