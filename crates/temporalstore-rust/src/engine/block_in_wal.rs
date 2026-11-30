@@ -1189,7 +1189,7 @@ pub(super) fn deregister(
         if let Ok(mut entries) = cell.lock() {
             entries.remove(&block_key(object_id, element_name));
             entries.release_empty_capacity();
-        }
+        };
     }
 }
 
