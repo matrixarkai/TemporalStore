@@ -1774,7 +1774,7 @@ fn handle(
             backend_call!(meta, freeze_server, req)
         }),
         ("POST", "/servers/unfreeze") => parse_or(&request.body, |req: StateChangeRequest| {
-            json_response(200, &backend_call!(meta, unfreeze_server, req))
+            backend_call!(meta, unfreeze_server, req)
         }),
         ("POST", "/servers/drop") => parse_or(&request.body, |req: StateChangeRequest| {
             backend_call!(meta, drop_server, req)
