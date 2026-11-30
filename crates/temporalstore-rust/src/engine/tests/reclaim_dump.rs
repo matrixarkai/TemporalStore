@@ -875,7 +875,12 @@ fn a_partial_dump_keeps_released_bucket_slabs_and_restores_without_the_source_lo
     }).ok);
     write_one_at_a_time(&engine, &["released-live".into()]);
     assert_eq!(engine.materialize_synthetic_blocks(RECLAIM_DUMP_SHARD), 1);
-    assert!(engine.block_store.prepare_next_slab_with_target(1).unwrap().is_some());
+    // The value move writes through the SHARD'S OWN block writer, so the slab to roll is that
+    // writer's. The store-wide `prepare_next_slab_with_target` rolls the legacy writer, which this
+    // shard never wrote, and so declined: both values then landed on one slab and the test lost the
+    // released-slab case it exists for.
+    assert!(engine.block_store.prepare_next_slab_for_shard(RECLAIM_DUMP_SHARD, 1).unwrap().is_some(),
+        "the shard's own writer did not roll after its first value was written");
     write_one_at_a_time(&engine, &["still-resident".into()]);
     assert_eq!(engine.materialize_synthetic_blocks(RECLAIM_DUMP_SHARD), 1);
     let released_bucket = engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, "released-live");
