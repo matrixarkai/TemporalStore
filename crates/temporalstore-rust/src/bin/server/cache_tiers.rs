@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use matrixcache::{CacheCompression, CacheOptions, MultiLayerCache};
+use matrixcache::{CacheCompression, CacheOptions, CacheReplacementPolicy, MultiLayerCache};
 use temporalstore_rust::env_flag::{env_bool, env_value};
 
 pub(super) fn open_replica_cache(
@@ -22,6 +22,7 @@ pub(super) fn open_replica_cache(
         options.ssd_capacity = 0;
     }
     options.ssd_paths.push(cache_dir.to_owned());
+    evict_by_segmented_lru(&mut options);
     MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())
 }
 
@@ -95,7 +96,18 @@ pub(super) fn engine_cache_options(
     if !env_bool("TS_CACHE_COMPRESSION_ENABLED", true) {
         options.block_options.compression = CacheCompression::None;
     }
+    evict_by_segmented_lru(&mut options);
     Ok(options)
+}
+
+/// Every tier of the server's cache evicts by segmented LRU: a key enters the probation
+/// segment on its first touch and is promoted to the protected segment on its second, so a
+/// scan of one-touch keys cannot push out a key that has been read twice.
+fn evict_by_segmented_lru(options: &mut CacheOptions) {
+    let name = CacheReplacementPolicy::Slru.as_config_name().to_string();
+    options.cache_dram_replacement_policy = name.clone();
+    options.cache_pmem_replacement_policy = name.clone();
+    options.cache_ssd_replacement_policy = name;
 }
 
 fn byte_count(value: Option<&str>, name: &str) -> Result<Option<usize>, String> {
@@ -106,4 +118,37 @@ fn byte_count(value: Option<&str>, name: &str) -> Result<Option<usize>, String> 
                 .map_err(|_| format!("{name} must be a nonnegative byte count"))
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matrixcache::CacheTier;
+
+    fn assert_every_tier_is_segmented_lru(cache: &MultiLayerCache) {
+        for tier in [CacheTier::Memory, CacheTier::Pmem, CacheTier::Ssd] {
+            assert_eq!(
+                cache.replacement_policy_for_tier(tier),
+                CacheReplacementPolicy::Slru,
+                "the {tier:?} tier must evict by segmented LRU"
+            );
+        }
+    }
+
+    #[test]
+    fn the_server_cache_evicts_by_segmented_lru_on_every_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        for disk_cache_tier in [false, true] {
+            let options = engine_cache_options(dir.path(), 1 << 20, disk_cache_tier).unwrap();
+            let cache = MultiLayerCache::try_with_options(options).unwrap();
+            assert_every_tier_is_segmented_lru(&cache);
+        }
+    }
+
+    #[test]
+    fn the_replica_cache_evicts_by_segmented_lru_on_every_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = open_replica_cache(dir.path(), 1 << 20, false).unwrap();
+        assert_every_tier_is_segmented_lru(&cache);
+    }
 }

@@ -3003,6 +3003,26 @@ jobs:
             passed_tests=$((passed_tests + 2))
           done
           [ "$passed_tests" -eq 4 ] || { echo '::error::expected both raft fixture tests to pass in both binary harnesses'; exit 1; }
+
+      - name: cargo test (the server cache evicts by segmented LRU, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # Every tier of the server's cache and of the replica cache evicts by segmented LRU.
+          # Pinned by exact name; `cargo test` exits 0 when a filter matches nothing, so count too.
+          for t in \
+            cache_tiers::tests::the_server_cache_evicts_by_segmented_lru_on_every_tier \
+            cache_tiers::tests::the_replica_cache_evicts_by_segmented_lru_on_every_tier
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --bin server "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-cache-policy.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-cache-policy.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-cache-policy.log || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (index stage and dump floor guards, hard gate)
         timeout-minutes: 20
         run: |
