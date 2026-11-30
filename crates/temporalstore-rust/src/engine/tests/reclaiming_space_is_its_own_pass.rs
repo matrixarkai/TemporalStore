@@ -138,8 +138,13 @@ fn seed_overlapping_slabs(engine: &TemporalEngine) -> Vec<usize> {
             written_in[index] = round;
         }
         // Each round's bytes land on their own slab, so the dead space the NEXT round creates is
-        // attributable to a slab rather than smeared across the active one.
-        let _ = engine.block_store.prepare_next_slab_with_target(1);
+        // attributable to a slab rather than smeared across the active one. The SHARD's writer is
+        // what the values go through, so it is the one rolled; the store-wide roll does not move it.
+        let rolled = engine
+            .block_store
+            .prepare_next_slab_for_shard(1, 1)
+            .expect("the shard's writer rolls");
+        assert!(rolled.is_some(), "round {round}: the shard's writer did not roll");
     }
     written_in
 }
@@ -291,7 +296,11 @@ fn the_reclamation_trigger_reads_dead_bytes_where_the_published_ratio_reads_one_
             assert!(response.status.ok, "round {round} write {index}");
             written_in[index] = round;
         }
-        let _ = engine.block_store.prepare_next_slab_with_target(1);
+        let rolled = engine
+            .block_store
+            .prepare_next_slab_for_shard(1, 1)
+            .expect("the shard's writer rolls");
+        assert!(rolled.is_some(), "round {round}: the shard's writer did not roll");
 
         let published = engine
             .shard_stats(1)
