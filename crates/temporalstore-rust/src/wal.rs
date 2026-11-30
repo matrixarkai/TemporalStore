@@ -4968,6 +4968,15 @@ impl LocalWriteAheadLogStore {
             .unwrap_or_default()
     }
 
+    /// The last sequence the writer has recorded, read from its map and nothing else: no segment
+    /// listing, no file metadata. `None` until an append or a scan has filled it, when the caller
+    /// falls back to `stats_without_rescan`, which scans once and fills it.
+    pub fn known_last_sequence(&self, shard_id: ShardId) -> Option<u64> {
+        let writer = self.existing_shard_writer(shard_id)?;
+        let inner = writer.lock_inner_raw();
+        inner.last_sequence_by_shard.get(&shard_id).copied()
+    }
+
     pub fn info(&self, shard_id: ShardId) -> Result<WriteAheadLogInfo, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
         let inner = writer.lock_inner();

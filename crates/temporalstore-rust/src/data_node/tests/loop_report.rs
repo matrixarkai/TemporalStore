@@ -2459,6 +2459,9 @@ fn every_slot_decides_an_idle_tick_without_the_shard_lock() {
         runtime.engine().oldest_dirty_claim(1).is_some(),
         "CONTROL: the fixture must have a dirty claim, so the log gate reads its byte marks"
     );
+    // Warm: the first read may scan the log once to learn its last sequence.
+    let _ = runtime.undumped_wal_from_counters(1);
+    let listings_before = crate::wal::WAL_SEGMENT_LISTINGS.with(|listings| listings.get());
     shard_guard::reset_holds();
     shard_guard::set_hold_probe(true);
     let started = std::time::Instant::now();
@@ -2473,6 +2476,12 @@ fn every_slot_decides_an_idle_tick_without_the_shard_lock() {
     shard_guard::set_hold_probe(false);
     let (holds, _) = shard_guard::hold_report();
     assert!(holds.is_empty(), "an idle slot decision took the shard lock: {holds:?}");
+    // AN IDLE DECISION LISTS NO LOG SEGMENT. The log gate needs the last sequence, which the
+    // writer keeps; listing the segments to read it cost a directory walk and a length per segment
+    // on every tick of every shard. Planted fault: reading it through `stats_without_rescan` again
+    // lists twice per iteration here.
+    let listings = crate::wal::WAL_SEGMENT_LISTINGS.with(|listings| listings.get()) - listings_before;
+    assert_eq!(listings, 0, "{CALLS} idle decisions listed the log's segments {listings} times");
     eprintln!("ALL_GATES_IDLE_NS_PER_TICK={per_tick_ns}");
 }
 
