@@ -47,9 +47,11 @@ impl TemporalEngine {
     pub(crate) fn undumped_wal_bytes(&self, shard_id: ShardId) -> u64 {
         match self.undumped_by_gauges(shard_id) {
             Undumped::Nothing => 0,
+            // FROM the claim, its own record included, as the plan counts it (#3660): a claim names
+            // the first undumped record, not the last dumped one.
             Undumped::From(claim) => self
                 .wal_store
-                .appended_len_since_sequence(shard_id, claim)
+                .appended_len_from_sequence(shard_id, claim)
                 .unwrap_or_else(|| self.undumped_wal_bytes_above_oldest_dirty(shard_id)),
             Undumped::Unknown => self.undumped_wal_bytes_above_oldest_dirty(shard_id),
         }
