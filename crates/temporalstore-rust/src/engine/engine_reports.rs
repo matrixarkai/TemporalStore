@@ -3065,6 +3065,16 @@ pub struct StorageWalReclaimReport {
     pub wal_segment_bytes_dropped: u64,
 }
 
+/// Where one periodic index-collection call spent its time: the lifecycle plan it builds for the
+/// commit-before-truncate check, the write-ahead-log reclaim plan that names the retain floor, and
+/// the collection itself. Not serialised: it feeds the stage's timing rows only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PeriodicIndexGcTiming {
+    pub lifecycle_plan: std::time::Duration,
+    pub wal_plan: std::time::Duration,
+    pub collect: std::time::Duration,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageIndexGcReport {
     pub shard_id: ShardId,

@@ -2368,6 +2368,17 @@ impl TemporalEngine {
         lifecycle_report: Option<&StorageLifecycleReport>,
         max_entries_per_round: usize,
     ) -> StorageIndexGcReport {
+        self.apply_periodic_index_gc_timed(request, lifecycle_report, max_entries_per_round).0
+    }
+
+    /// [`Self::apply_periodic_index_gc`], also returning how long each of its three phases took,
+    /// so the periodic stage can say which one a long round spent its time in.
+    pub fn apply_periodic_index_gc_timed(
+        &self,
+        request: StorageLifecycleRequest,
+        lifecycle_report: Option<&StorageLifecycleReport>,
+        max_entries_per_round: usize,
+    ) -> (StorageIndexGcReport, PeriodicIndexGcTiming) {
         let shard_id = request.shard_id;
         // The cursors the CALLER supplied, not an empty pair.
         //
@@ -2389,10 +2400,13 @@ impl TemporalEngine {
         // post-dump decision fresh without reconstructing report-only block identities.
         // Retain authoritative slab selection: a positive tally may defer a refresh dump,
         // but this guard must still see any dump the detailed planner would require.
+        let started = std::time::Instant::now();
         let plan = self.storage_lifecycle_plan_with_inventory(request, false, true);
+        let plan_done = std::time::Instant::now();
         let wal_plan =
             self.storage_wal_reclaim_plan(shard_id, follower_replay_cursors, raft_snapshot_refs);
-        self.storage_index_gc_report_inner(
+        let wal_plan_done = std::time::Instant::now();
+        let report = self.storage_index_gc_report_inner(
             &plan,
             &wal_plan,
             lifecycle_report,
@@ -2402,7 +2416,13 @@ impl TemporalEngine {
                 ..StorageManagerCycleRequest::default()
             },
             true,
-        )
+        );
+        let timing = PeriodicIndexGcTiming {
+            lifecycle_plan: plan_done - started,
+            wal_plan: wal_plan_done - plan_done,
+            collect: wal_plan_done.elapsed(),
+        };
+        (report, timing)
     }
 
     pub(super) fn storage_index_gc_report(
