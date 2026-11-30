@@ -657,6 +657,7 @@ impl TemporalEngine {
             expiry_index_flush_under_lock: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_cache_under_shard_guard: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             expiry_index_flush_whole: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            expiry_index_delta_forced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             // Sampled by default. The exhaustive alternative calls `bucket_storage_summaries`,
             // which reads EVERY live block in the shard to rank every bucket, and then keeps at
             // most `eviction_batch_limit` of them -- so the cost of choosing grew with the store
@@ -802,6 +803,14 @@ impl TemporalEngine {
     /// needs an arm that still pays it. `an_expiry_round_persists_what_changed` runs both in one
     /// process against the same fixture, so the flat bytes it asserts are measured against a
     /// number that still grows with the shard rather than against nothing.
+    /// Make this engine's expiry rounds write their index-log delta on the single-barrier path too,
+    /// as legacy recovery does. See `expiry_index_delta_forced`.
+    #[cfg(test)]
+    pub(crate) fn write_expiry_index_delta_for_test(&self) {
+        self.expiry_index_delta_forced
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(crate) fn flush_whole_expiry_index_for_test(&self) {
         self.expiry_index_flush_whole

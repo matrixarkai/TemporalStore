@@ -8342,17 +8342,20 @@ fn the_expiry_sweep_flush_waits_for_the_write_guard_to_drop() {
 
     let control_dir = tempfile::tempdir().unwrap();
     let control_engine = expired_shard_for_flush_measurement(control_dir.path(), RECORDS);
+    control_engine.write_expiry_index_delta_for_test();
     control_engine.flush_whole_expiry_index_for_test();
     control_engine.flush_expiry_index_under_lock_for_test();
     let (control, control_removed) = measured_expiry_sweep(&control_engine, RECORDS);
 
     let whole_dir = tempfile::tempdir().unwrap();
     let whole_engine = expired_shard_for_flush_measurement(whole_dir.path(), RECORDS);
+    whole_engine.write_expiry_index_delta_for_test();
     whole_engine.flush_whole_expiry_index_for_test();
     let (whole, whole_removed) = measured_expiry_sweep(&whole_engine, RECORDS);
 
     let shipped_dir = tempfile::tempdir().unwrap();
     let shipped_engine = expired_shard_for_flush_measurement(shipped_dir.path(), RECORDS);
+    shipped_engine.write_expiry_index_delta_for_test();
     let (shipped, shipped_removed) = measured_expiry_sweep(&shipped_engine, RECORDS);
 
     eprintln!(
