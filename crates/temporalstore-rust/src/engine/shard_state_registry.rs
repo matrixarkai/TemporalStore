@@ -4,12 +4,23 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
+use arc_swap::ArcSwap;
+
 #[path = "shard_lock_diagnostics.rs"]
 pub(super) mod diagnostics;
 use diagnostics::ShardLockSite::*;
 
+/// WHICH SHARDS ARE LOADED, AND WHERE EACH ONE'S STATE LIVES.
+///
+/// Every shard access looks its shard up here first, and that lookup took the registry's
+/// engine-wide `RwLock` -- so every command of every shard met on one lock's counter. The map is
+/// now published whole through an atomic pointer: a lookup loads it with no lock. A change to the
+/// membership (a load, a reload, an unload) copies the map, changes the copy and publishes it,
+/// holding `membership` for write; the coherent cross-shard operations hold `membership` for read
+/// across their callback, so membership is still frozen for them exactly as it was.
 pub(super) struct ShardStateRegistry<T> {
-    entries: RwLock<BTreeMap<u64, Arc<ShardStateOwner<T>>>>,
+    entries: ArcSwap<BTreeMap<u64, Arc<ShardStateOwner<T>>>>,
+    membership: RwLock<()>,
 }
 
 // Transient recency belongs to the allocation, not the reusable shard ID or a
@@ -89,13 +100,16 @@ impl<T> ShardStateHandle<T> {
 
 impl<T> Default for ShardStateRegistry<T> {
     fn default() -> Self {
-        Self { entries: RwLock::new(BTreeMap::new()) }
+        Self { entries: ArcSwap::from_pointee(BTreeMap::new()), membership: RwLock::new(()) }
     }
 }
 
 impl<T> ShardStateRegistry<T> {
+    /// NO LOCK: the published map is loaded and the shard's owner cloned out of it. A membership
+    /// change in progress is not waited for; a handle to an owner it retires reads `None`, as a
+    /// handle taken just before a retirement always did.
     pub(super) fn handle(&self, shard_id: u64) -> Option<ShardStateHandle<T>> {
-        let entries = diagnostics::read(&self.entries, RegistryLookup);
+        let entries = self.entries.load();
         entries.get(&shard_id).map(|state| ShardStateHandle {
             shard_id,
             state: Arc::clone(state),
@@ -103,7 +117,7 @@ impl<T> ShardStateRegistry<T> {
     }
 
     pub(super) fn shard_ids(&self) -> Vec<u64> {
-        diagnostics::read(&self.entries, RegistryLookup).keys().copied().collect()
+        self.entries.load().keys().copied().collect()
     }
 
     pub(super) fn with_shard<R>(&self, shard_id: u64, read: impl FnOnce(Option<&T>) -> R) -> R {
@@ -133,37 +147,53 @@ impl<T> ShardStateRegistry<T> {
         });
         loop {
             let Some(previous) = self.handle(shard_id) else {
-                let mut entries = diagnostics::write(&self.entries, RegistryLifecycle);
-                if entries.contains_key(&shard_id) {
+                let _membership = diagnostics::write(&self.membership, RegistryLifecycle);
+                if self.entries.load().contains_key(&shard_id) {
                     continue;
                 }
-                entries.insert(shard_id, replacement);
+                self.publish(|entries| {
+                    entries.insert(shard_id, replacement);
+                });
                 return None;
             };
             let mut old = diagnostics::write(&previous.state.value, OwnerLifecycle);
-            let mut entries = diagnostics::write(&self.entries, RegistryLifecycle);
-            if !entries.get(&shard_id).is_some_and(|current| Arc::ptr_eq(current, &previous.state)) {
+            let _membership = diagnostics::write(&self.membership, RegistryLifecycle);
+            if !self.entries.load().get(&shard_id).is_some_and(|current| Arc::ptr_eq(current, &previous.state)) {
                 continue;
             }
             let retired = old.take();
-            entries.insert(shard_id, replacement);
+            self.publish(|entries| {
+                entries.insert(shard_id, replacement);
+            });
             return retired;
         }
     }
 
     pub(super) fn retire_if_current(&self, expected: &ShardStateHandle<T>) -> Option<T> {
         let mut state = diagnostics::write(&expected.state.value, OwnerLifecycle);
-        let mut entries = diagnostics::write(&self.entries, RegistryLifecycle);
-        if !entries.get(&expected.shard_id).is_some_and(|current| Arc::ptr_eq(current, &expected.state)) {
+        let _membership = diagnostics::write(&self.membership, RegistryLifecycle);
+        if !self.entries.load().get(&expected.shard_id).is_some_and(|current| Arc::ptr_eq(current, &expected.state)) {
             return None;
         }
         let retired = state.take();
-        entries.remove(&expected.shard_id);
+        self.publish(|entries| {
+            entries.remove(&expected.shard_id);
+        });
         retired
     }
 
+    /// Publishes a changed copy of the membership map. The caller holds `membership` for write.
+    fn publish(&self, change: impl FnOnce(&mut BTreeMap<u64, Arc<ShardStateOwner<T>>>)) {
+        let mut next = BTreeMap::clone(&self.entries.load());
+        #[cfg(test)]
+        tests::pause_publish(self as *const Self as usize);
+        change(&mut next);
+        self.entries.store(Arc::new(next));
+    }
+
     fn snapshot(&self) -> Vec<ShardStateHandle<T>> {
-        diagnostics::read(&self.entries, CoherentRegistry).iter()
+        let _membership = diagnostics::read(&self.membership, CoherentRegistry);
+        self.entries.load().iter()
             .map(|(&shard_id, state)| ShardStateHandle { shard_id, state: Arc::clone(state) })
             .collect()
     }
@@ -203,7 +233,8 @@ impl<T> ShardStateRegistry<T> {
                     }
                 }
             }
-            let entries = diagnostics::read(&self.entries, CoherentRegistry);
+            let _membership = diagnostics::read(&self.membership, CoherentRegistry);
+            let entries = self.entries.load();
             if !Self::same_membership(&entries, &handles) {
                 diagnostics::retry(false);
                 continue;
@@ -237,7 +268,8 @@ impl<T> ShardStateRegistry<T> {
                     }
                 }
             }
-            let entries = diagnostics::read(&self.entries, CoherentRegistry);
+            let _membership = diagnostics::read(&self.membership, CoherentRegistry);
+            let entries = self.entries.load();
             if !Self::same_membership(&entries, &handles) {
                 diagnostics::retry(false);
                 continue;
@@ -420,7 +452,7 @@ mod tests {
         first.join().unwrap();
         second.join().unwrap();
         let measurements = progressed.expect("peer blocked behind a different owner");
-        assert_eq!(measurements.times(RegistryLookup, false).acquired, 1);
+        assert_eq!(measurements.times(RegistryLookup, false).acquired, 0, "a shard lookup took the registry lock");
         assert_eq!(measurements.times(OwnerAccess, true).acquired, 1);
         assert_eq!(measurements.times(CoherentWait, true).acquired, 0);
         states.with_all_shards_read(|all| assert_eq!(**all.get(&2).unwrap(), 21));
@@ -477,5 +509,80 @@ mod tests {
             }
         });
         states.with_all_shards_read(|all| assert_eq!(all.values().map(|value| **value).sum::<u64>(), 32));
+    }
+
+    /// A SHARD LOOKUP DOES NOT WAIT FOR A MEMBERSHIP CHANGE. The membership lock is held for write,
+    /// as a load or an unload in progress holds it, while another thread looks a loaded shard up and
+    /// changes it: that must finish, and must take no registry lock.
+    #[test]
+    fn a_lookup_does_not_wait_for_a_membership_change() {
+        let states = Arc::new(ShardStateRegistry::default());
+        states.replace(1, 10_u64);
+        let held = states.membership.write().unwrap();
+        let (done, completed) = mpsc::channel();
+        let peer = Arc::clone(&states);
+        let worker = std::thread::spawn(move || {
+            let (_, measurements) = diagnostics::measure_shard_locks(|| {
+                peer.with_shard_mut(1, |state| *state.unwrap() += 1);
+            });
+            done.send(measurements).unwrap();
+        });
+        let finished = completed.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        worker.join().unwrap();
+        let measurements = finished.expect("a shard lookup waited for a membership change");
+        assert_eq!(measurements.times(RegistryLookup, false).acquired, 0);
+        states.with_all_shards_read(|all| assert_eq!(**all.get(&1).unwrap(), 11));
+    }
+
+    /// Parks the publish of one registry, between its copy of the map and its store, once.
+    static PUBLISH_PAUSE: Mutex<Option<(usize, mpsc::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
+
+    pub(super) fn pause_publish(registry: usize) {
+        let taken = {
+            let mut pause = PUBLISH_PAUSE.lock().unwrap();
+            match pause.as_ref() {
+                Some((target, _, _)) if *target == registry => pause.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, reached, release)) = taken {
+            let _ = reached.send(());
+            let _ = release.recv_timeout(Duration::from_secs(10));
+        }
+    }
+
+    /// A RETIREMENT AND A LOAD DO NOT LOSE EACH OTHER'S CHANGE, AND A HANDLE TAKEN WITHOUT A LOCK
+    /// NEVER WRITES INTO A RETIRED SHARD. A command takes shard 1's handle with no lock and writes
+    /// through it; shard 1 is then retired, its publish parked between copying the map and storing
+    /// it, while another thread loads shard 2. The load must wait for the retirement -- membership
+    /// changes are serialised -- so shard 2 survives the retirement's store. The old handle then
+    /// sees its shard gone (`None`), never a state to write into, and a fresh lookup finds nothing.
+    #[test]
+    fn a_retirement_and_a_load_do_not_lose_each_others_change() {
+        let states = Arc::new(ShardStateRegistry::default());
+        states.replace(1, 10_u64);
+        let old = states.handle(1).expect("shard 1 is loaded");
+        old.with_write(|state| *state.unwrap() += 1);
+
+        let (reached_tx, reached) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        *PUBLISH_PAUSE.lock().unwrap() = Some((Arc::as_ptr(&states) as usize, reached_tx, release_rx));
+        let retirer = Arc::clone(&states);
+        let retiring = old.clone();
+        let retire = std::thread::spawn(move || retirer.retire_if_current(&retiring));
+        reached.recv_timeout(Duration::from_secs(5)).expect("the retirement never reached its publish");
+        let loader = Arc::clone(&states);
+        let load = std::thread::spawn(move || loader.replace(2, 20_u64));
+        // The load is given time to publish over the parked retirement, if nothing stops it.
+        std::thread::sleep(Duration::from_millis(300));
+        release.send(()).unwrap();
+        let retired = retire.join().expect("the retirement panicked");
+        assert_eq!(load.join().expect("the load panicked"), None);
+
+        assert_eq!(retired, Some(11), "the retirement did not take the state the command wrote");
+        assert_eq!(states.shard_ids(), vec![2], "a membership change was lost: the load and the retirement overwrote each other");
+        assert!(old.with_write(|state| state.is_none()), "a handle to a retired shard still reached a state to write into");
+        assert!(states.handle(1).is_none(), "a retired shard is still found");
     }
 }

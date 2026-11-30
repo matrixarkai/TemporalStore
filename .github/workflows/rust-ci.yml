@@ -3204,15 +3204,18 @@ jobs:
             exit 1
           fi
           grep -q 'test result: ok. 1 passed' /tmp/pin-quota.log || { echo "::error::$t did not pass"; exit 1; }
-      - name: cargo test (a command reads its config and shard info without a lock, hard gate)
+      - name: cargo test (a command reads its shard, config and shard info without a lock, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
-          # A command completes while the config table's, or the shard info table's, writer side
-          # is held. Pinned by exact name.
+          # A command completes while the config table's, or the shard info table's, writer side is
+          # held, and a shard lookup while a membership change is. Pinned by exact name.
           for t in \
             engine::tests::a_command_reads_its_config_without_a_lock::a_command_completes_while_the_config_writer_is_held \
-            engine::tests::a_command_reads_its_config_without_a_lock::a_command_completes_while_the_shard_info_writer_is_held
+            engine::tests::a_command_reads_its_config_without_a_lock::a_command_completes_while_the_shard_info_writer_is_held \
+            engine::shard_state_registry::tests::a_lookup_does_not_wait_for_a_membership_change \
+            engine::shard_state_registry::tests::held_owner_does_not_block_peer_lookup_or_mutation \
+            engine::shard_state_registry::tests::a_retirement_and_a_load_do_not_lose_each_others_change
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-config.log
             ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-config.log | head -1)
