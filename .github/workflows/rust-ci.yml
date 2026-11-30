@@ -3205,18 +3205,22 @@ jobs:
             exit 1
           fi
           grep -q 'test result: ok. 1 passed' /tmp/pin-config.log || { echo "::error::$t did not pass"; exit 1; }
-      - name: cargo test (a write finds its WAL writer without a lock, hard gate)
+      - name: cargo test (a write finds its WAL writer and enrolls its shard without a lock, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
-          t=wal::writer_directory_tests::a_write_does_not_wait_for_another_shard_adding_its_writer
-          cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-waldir.log
-          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-waldir.log | head -1)
-          if [ "$ran" != "1" ]; then
-            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
-            exit 1
-          fi
-          grep -q 'test result: ok. 1 passed' /tmp/pin-waldir.log || { echo "::error::$t did not pass"; exit 1; }
+          for t in \
+            wal::writer_directory_tests::a_write_does_not_wait_for_another_shard_adding_its_writer \
+            wal::writer_directory_tests::a_buffered_append_does_not_wait_for_the_flusher
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-waldir.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-waldir.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-waldir.log || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (shard lifecycle checked on write without a lock, hard gate)
         timeout-minutes: 20
         run: |

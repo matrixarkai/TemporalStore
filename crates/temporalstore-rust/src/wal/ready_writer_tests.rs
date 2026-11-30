@@ -47,7 +47,7 @@ fn cold_observations_do_not_publish_or_enroll_writers_with_flusher_enabled() {
         assert_eq!(store.block_retention_floor(shard), None);
     }
     assert_eq!(store.inner.writers.load().len(), owners);
-    assert!(store.inner.ready.lock().unwrap().iter().all(|id| *id == 1));
+    assert!(store.ready_ids_for_test().iter().all(|id| *id == 1));
 }
 
 #[test]
@@ -84,12 +84,12 @@ fn ready_tick_requeues_busy_writer_and_coordinator_without_waiting() {
         let _held = owner.lock_inner_raw();
         assert_eq!(store.flush_ready_once(), 1);
     }
-    assert!(store.inner.ready.lock().unwrap().contains(&1));
+    assert!(store.ready_contains_for_test(1));
     {
         let _held = owner.coordinator.state.lock().unwrap();
         assert_eq!(store.flush_ready_once(), 1);
     }
-    assert!(store.inner.ready.lock().unwrap().contains(&1));
+    assert!(store.ready_contains_for_test(1));
     assert_eq!(store.flush_ready_once(), 1);
     assert_eq!(store.info(1).unwrap().last_flushed_sequence, 1);
 }
@@ -109,7 +109,7 @@ fn failed_ready_drain_is_retried_without_another_append() {
     set_torn_batch_write(-1);
     assert_eq!(owner.lock_inner_raw().pending_total, before);
     assert_eq!(store.raw_stats(1).last_flushed_sequence, 0);
-    assert!(store.inner.ready.lock().unwrap().contains(&1));
+    assert!(store.ready_contains_for_test(1));
     assert_eq!(store.flush_ready_once(), 1);
     assert_eq!(owner.lock_inner_raw().pending_total, 0);
     assert_eq!(store.info(1).unwrap().last_flushed_sequence, 1);
@@ -131,7 +131,7 @@ fn append_during_ready_dequeue_is_not_lost() {
         }))
     });
     assert_eq!(store.flush_ready_once(), 1);
-    assert!(store.inner.ready.lock().unwrap().contains(&2));
+    assert!(store.ready_contains_for_test(2));
     assert_eq!(store.flush_ready_once(), 2);
     assert_eq!(store.info(1).unwrap().last_flushed_sequence, 2);
     assert_eq!(store.info(2).unwrap().last_flushed_sequence, 1);
@@ -152,7 +152,7 @@ fn append_after_idle_snapshot_keeps_its_new_enrollment() {
         }))
     });
     assert_eq!(store.flush_ready_once(), 1);
-    assert!(store.inner.ready.lock().unwrap().contains(&1));
+    assert!(store.ready_contains_for_test(1));
     assert_eq!(store.flush_ready_once(), 1);
     assert_eq!(store.info(1).unwrap().last_flushed_sequence, 2);
 }

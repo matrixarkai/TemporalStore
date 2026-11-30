@@ -1478,14 +1478,42 @@ struct WriterDirectory {
     /// or three times on every write, inside the shard write guard.
     writers: arc_swap::ArcSwap<BTreeMap<ShardId, Arc<ShardWriter>>>,
     writer_added: Mutex<()>,
-    ready: Arc<Mutex<BTreeSet<ShardId>>>,
+    ready_queue: std::sync::mpsc::Sender<ShardId>,
+    /// Drained only by the flusher (never on the append path); the mutex makes it shareable.
+    ready_drain: Mutex<std::sync::mpsc::Receiver<ShardId>>,
     #[cfg(test)]
     background_flush_disabled: AtomicBool,
+}
+
+/// A shard's place in the loop flusher's ready work, taken WITHOUT A LOCK on the append path.
+///
+/// The ready work was one set behind one mutex for the whole log, inserted into on every buffered
+/// append (inside the shard write guard and the writer's own lock). An append now sets its shard's
+/// `enrolled` flag, and only a shard that was NOT already enrolled sends its id down a channel
+/// (unbounded `std::sync::mpsc`, lock-free on send). The flusher drains the channel, clears each
+/// drained shard's flag BEFORE it looks at the shard -- so an append that lands while it works
+/// enrolls again, never lost -- and re-enrolls through the same path. A tick still visits only
+/// ready shards, never every owner.
+#[derive(Debug, Clone)]
+struct ReadyEnrollment {
+    shard_id: ShardId,
+    enrolled: Arc<AtomicBool>,
+    queue: std::sync::mpsc::Sender<ShardId>,
+}
+
+impl ReadyEnrollment {
+    fn enroll(&self) {
+        if !self.enrolled.swap(true, AtomicOrdering::AcqRel) {
+            // The receiver lives as long as the directory that owns every writer.
+            let _ = self.queue.send(self.shard_id);
+        }
+    }
 }
 
 #[derive(Debug)]
 struct ShardWriter {
     inner: Mutex<WriteAheadLogInner>,
+    ready: ReadyEnrollment,
     coordinator: Arc<GroupCommitCoordinator>,
 }
 
@@ -1494,11 +1522,13 @@ impl ShardWriter {
         shard_id: ShardId,
         root: &Path,
         scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
-        ready: Arc<Mutex<BTreeSet<ShardId>>>,
+        ready_queue: std::sync::mpsc::Sender<ShardId>,
         point_reads: Arc<point_reads::State>,
         reader_budget: Arc<point_readers::Budget>,
     ) -> Self {
+        let ready = ReadyEnrollment { shard_id, enrolled: Arc::default(), queue: ready_queue };
         Self {
+            ready: ready.clone(),
             inner: Mutex::new(WriteAheadLogInner {
                 shard_id,
                 ready,
@@ -1569,7 +1599,7 @@ struct WriteAheadLogInner {
     // Keyed fields retain the existing generation/rollback algorithms, but contain
     // only this shard. No mutable payload state is reachable through the directory lock.
     shard_id: ShardId,
-    ready: Arc<Mutex<BTreeSet<ShardId>>>,
+    ready: ReadyEnrollment,
     root: PathBuf,
     /// The active piece's path, built once per shard.
     ///
@@ -1802,7 +1832,7 @@ impl LocalWriteAheadLogStore {
         // Construction is memory-only, but keep even allocation outside the directory.
         // A racing loser has no files, pending bytes, or threads to dispose of.
         let candidate = Arc::new(ShardWriter::new(
-            shard_id, &self.inner.root, self.inner.scratch.clone(), self.inner.ready.clone(),
+            shard_id, &self.inner.root, self.inner.scratch.clone(), self.inner.ready_queue.clone(),
             self.inner.point_reads.clone(), self.inner.reader_budget.clone(),
         ));
         let winner = {
@@ -1859,6 +1889,7 @@ impl LocalWriteAheadLogStore {
     }
 
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        let (ready_queue, ready_drain) = std::sync::mpsc::channel();
         let root = root.into();
         let _ = fs::create_dir_all(&root);
         Self {
@@ -1869,7 +1900,8 @@ impl LocalWriteAheadLogStore {
                 reader_budget: Arc::default(),
                 writers: arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
                 writer_added: Mutex::new(()),
-                ready: Arc::default(),
+                ready_queue: ready_queue.clone(),
+                ready_drain: Mutex::new(ready_drain),
                 #[cfg(test)]
                 background_flush_disabled: AtomicBool::new(false),
             }),
@@ -2875,15 +2907,35 @@ impl LocalWriteAheadLogStore {
     }
 
     fn mark_ready(&self, shard_id: ShardId) {
-        self.inner.ready.lock().expect("WAL ready set poisoned").insert(shard_id);
+        if let Some(writer) = self.existing_shard_writer(shard_id) {
+            writer.ready.enroll();
+        }
+    }
+
+    #[cfg(test)]
+    fn ready_contains_for_test(&self, shard_id: ShardId) -> bool {
+        self.existing_shard_writer(shard_id)
+            .is_some_and(|writer| writer.ready.enrolled.load(AtomicOrdering::Acquire))
+    }
+
+    #[cfg(test)]
+    fn ready_ids_for_test(&self) -> Vec<ShardId> {
+        self.writers().into_iter()
+            .filter(|(_, writer)| writer.ready.enrolled.load(AtomicOrdering::Acquire))
+            .map(|(shard, _)| shard).collect()
     }
 
     fn flush_ready_once(&self) -> usize {
         // Take only IDs. Neither shared guard covers a writer lock, I/O, or FD drop.
-        let ready = {
-            let mut ready = self.inner.ready.lock().expect("WAL ready set poisoned");
-            std::mem::take(&mut *ready)
+        let ready: Vec<ShardId> = {
+            let drain = self.inner.ready_drain.lock().expect("WAL ready queue poisoned");
+            drain.try_iter().collect()
         };
+        // Cleared before any shard is looked at, so an append from here on enrolls again.
+        let ready: Vec<ShardId> = ready.into_iter()
+            .filter(|shard| self.existing_shard_writer(*shard)
+                .is_some_and(|writer| writer.ready.enrolled.swap(false, AtomicOrdering::AcqRel)))
+            .collect();
         let visited = ready.len();
         #[cfg(test)]
         READY_AFTER_TAKE.with(|slot| {
@@ -6499,7 +6551,7 @@ fn buffer_record_locked(
     pending.bytes.extend_from_slice(bytes);
     inner.pending_total += size;
     // Publish under the writer guard; dequeue never clears a later enrollment.
-    inner.ready.lock().expect("WAL ready set poisoned").insert(shard_id);
+    inner.ready.enroll();
     if inner.block_mode_by_shard.get(&shard_id).copied().unwrap_or(false) {
         inner
             .block_last_record_by_shard
@@ -16377,5 +16429,36 @@ mod writer_directory_tests {
         assert_eq!(result, Ok(true), "a write to a shard with a writer waited for the directory");
         store.append_with_sync(2, Command::StringSet { key: "new".into(), value: vec![3u8; 16] }, false).unwrap();
         assert_eq!(store.writers().len(), 2, "the new shard's writer was not added");
+    }
+
+    /// A BUFFERED APPEND ENROLLS ITS SHARD WITHOUT A LOCK. The flusher's drain lock is held, as a
+    /// tick in progress holds it, while another thread makes a buffered append: the append must
+    /// finish, and its shard must then be ready work the next tick takes.
+    #[test]
+    fn a_buffered_append_does_not_wait_for_the_flusher() {
+        let previous = GROUP_WRITE_OVERRIDE.with(|mode| mode.replace(Some(true)));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalWriteAheadLogStore::new(dir.path()));
+        store.append_for_group_commit(1, Command::StringSet { key: "warm".into(), value: vec![1u8; 16] }, vec![], vec![]).unwrap();
+        store.flush_ready_once();
+        store.flush_ready_once();
+        let draining = store.inner.ready_drain.lock().unwrap();
+        let (done, finished) = mpsc::channel();
+        let writer = Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            let previous = GROUP_WRITE_OVERRIDE.with(|mode| mode.replace(Some(true)));
+            let appended = writer.append_for_group_commit(
+                1, Command::StringSet { key: "buffered".into(), value: vec![2u8; 16] }, vec![], vec![],
+            );
+            GROUP_WRITE_OVERRIDE.with(|mode| mode.set(previous));
+            let _ = done.send(appended.is_ok());
+        });
+        let result = finished.recv_timeout(Duration::from_secs(10));
+        drop(draining);
+        handle.join().expect("the append thread panicked");
+        GROUP_WRITE_OVERRIDE.with(|mode| mode.set(previous));
+        assert_eq!(result, Ok(true), "a buffered append waited for the flusher's drain lock");
+        assert!(store.ready_contains_for_test(1), "the append did not enroll its shard");
+        assert_eq!(store.flush_ready_once(), 1, "the next tick did not take the enrolled shard");
     }
 }
