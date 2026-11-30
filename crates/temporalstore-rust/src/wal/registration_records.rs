@@ -195,6 +195,45 @@ impl LocalWriteAheadLogStore {
             .map(|(sequence, _)| *sequence)
     }
 
+    /// Live registrations of this shard, over every owner, whose record lies in each of `ranges`
+    /// (inclusive sequence ranges), in the order given. One take of the registration lock for all
+    /// of them, and only in-memory range sums under it.
+    pub(crate) fn registered_blocks_in_ranges(&self, shard: ShardId, ranges: &[(u64, u64)]) -> Vec<u64> {
+        let mut counts = vec![0u64; ranges.len()];
+        let Some(coordinator) = self.existing_group_commit_coordinator(shard) else {
+            return counts;
+        };
+        // Planted: each range loses its last record, so a piece's final value goes uncounted.
+        #[cfg(test)]
+        let short = std::env::var_os("TS_PLANT_PIECE_LIVE_DROPS_LAST_RECORD").is_some();
+        #[cfg(not(test))]
+        let short = false;
+        let retention = coordinator
+            .read_retention
+            .lock()
+            .expect("registration records lock poisoned");
+        for ((_, scope_shard), scope) in &retention.registrations.scopes {
+            if *scope_shard != shard {
+                continue;
+            }
+            for (count, (first, last)) in counts.iter_mut().zip(ranges) {
+                if first > last {
+                    continue;
+                }
+                let end = if short { last.saturating_sub(1) } else { *last };
+                if end < *first {
+                    continue;
+                }
+                *count += scope
+                    .records
+                    .range(*first..=end)
+                    .map(|(_, record)| record.live as u64)
+                    .sum::<u64>();
+            }
+        }
+        counts
+    }
+
     pub(crate) fn registered_block_span_has_holes(&self, owner: usize, shard: ShardId) -> bool {
         let Some(coordinator) = self.existing_group_commit_coordinator(shard) else {
             return false;
