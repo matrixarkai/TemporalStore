@@ -178,6 +178,37 @@ fn record_ns(site: &'static Location<'static>, write: bool, ns: u64, entries: Op
     }
 }
 
+/// One capped maintenance step: how many write holds it took and the most entries any one of them
+/// visited, while the hold probe was on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CappedStepHolds {
+    pub step: &'static str,
+    pub holds: u64,
+    pub entries_max: u64,
+}
+
+static CAPPED_STEPS: Mutex<Vec<CappedStepHolds>> = Mutex::new(Vec::new());
+
+fn note_capped_step(step: &'static str, entries: u64) {
+    let mut table = CAPPED_STEPS.lock().unwrap_or_else(PoisonError::into_inner);
+    match table.iter_mut().find(|row| row.step == step) {
+        Some(row) => {
+            row.holds += 1;
+            row.entries_max = row.entries_max.max(entries);
+        }
+        None => table.push(CappedStepHolds { step, holds: 1, entries_max: entries }),
+    }
+}
+
+/// Every capped maintenance step seen since the last reset, with its largest hold in entries.
+pub fn capped_step_report() -> Vec<CappedStepHolds> {
+    CAPPED_STEPS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+pub fn reset_capped_steps() {
+    CAPPED_STEPS.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
 /// How many entries one guarded closure touched. The closure adds; the accessor records.
 #[derive(Debug, Default)]
 pub struct EntriesVisited(Cell<u64>);
@@ -450,6 +481,30 @@ impl ShardsLock {
             }
             if let Some(state) = state {
                 self.publish(shard_id, state);
+            }
+            result
+        })
+    }
+
+    /// A maintenance step's WRITE hold whose work is bounded by a count cap. The step reports the
+    /// entries it visited; while the hold probe is on, the largest per hold is kept under the step's
+    /// name (`capped_step_report`), so a test can assert that it does not grow with the store.
+    #[track_caller]
+    pub(crate) fn with_state_mut_capped<R>(
+        &self,
+        shard_id: ShardId,
+        step: &'static str,
+        write: impl FnOnce(Option<&mut ShardState>, &EntriesVisited) -> R,
+    ) -> R {
+        let observation = OwnerObservation::new(Location::caller(), true);
+        self.owners.with_shard_mut(shard_id, |state| {
+            let present = state.is_some();
+            let _held = present.then(|| observation.enter());
+            let visited = EntriesVisited::default();
+            let result = write(state, &visited);
+            observation.note_entries(visited.get());
+            if present && hold_probe_on() {
+                note_capped_step(step, visited.get());
             }
             result
         })
