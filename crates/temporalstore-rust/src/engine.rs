@@ -28,6 +28,8 @@ mod context;
 mod context_embedding_index;
 mod context_series_index;
 #[cfg(test)]
+mod all_shard_walk_tests;
+#[cfg(test)]
 mod dump_growth_tests;
 #[cfg(test)]
 mod view_rebuild_log_tests;
@@ -762,16 +764,22 @@ impl TemporalEngine {
     /// restart that takes much longer than usual, because everything past the index anchor is
     /// replayed, and reclaim that frees nothing, because it will not pass that anchor.
     ///
-    /// Every shard in one pass. Callers that already hold a read lock on the shard table must not
-    /// ask per shard: a second read on the same lock, with a writer queued between them, deadlocks.
+    /// Every loaded shard, each read under its own guard in turn. A caller that holds a shard's
+    /// guard must not call this: it would take that guard a second time.
     pub fn shard_index_lags(&self) -> Vec<(ShardId, u64)> {
-        let applied: Vec<(ShardId, u64)> = self.shards.with_all_shards_read(|shards, visited| {
-            visited.add(shards.len() as u64);
-            shards
-                .iter()
-                .map(|(shard_id, shard)| (*shard_id, shard.applied_wal_sequence.unwrap_or(0)))
-                .collect()
-        });
+        // One shard at a time, each under its own guard: a per-shard report needs no single view
+        // of all shards. A shard that closed meanwhile is left out.
+        let applied: Vec<(ShardId, u64)> = self
+            .shards
+            .shard_ids()
+            .into_iter()
+            .filter_map(|shard_id| {
+                self.shards.with_shard(shard_id, |shard, visited| {
+                    visited.add(1);
+                    shard.map(|shard| (shard_id, shard.applied_wal_sequence.unwrap_or(0)))
+                })
+            })
+            .collect();
         applied
             .into_iter()
             .map(|(shard_id, applied)| {
@@ -788,16 +796,19 @@ impl TemporalEngine {
     /// work from this number -- it becomes the expiry element name of the storage cycle's pressure
     /// signal -- so publishing it only makes visible what is already being acted on.
     ///
-    /// Every shard in one pass, for the same reason as the trailing distance: a caller inside the
-    /// metrics loop already holds a read lock on the shard table.
+    /// Every loaded shard, each read under its own guard in turn, as the trailing distance.
     pub fn shard_expiry_backlogs(&self) -> Vec<(ShardId, u64)> {
-        self.shards.with_all_shards_read(|shards, visited| {
-            visited.add(shards.len() as u64);
-            shards
-                .iter()
-                .map(|(shard_id, shard)| (*shard_id, shard.expires_at_ms().len() as u64))
-                .collect()
-        })
+        // One shard at a time, each under its own guard, as `shard_index_lags`.
+        self.shards
+            .shard_ids()
+            .into_iter()
+            .filter_map(|shard_id| {
+                self.shards.with_shard(shard_id, |shard, visited| {
+                    visited.add(1);
+                    shard.map(|shard| (shard_id, shard.expires_at_ms().len() as u64))
+                })
+            })
+            .collect()
     }
 
     /// What a shard's rate limit has allowed and refused, if it has one.

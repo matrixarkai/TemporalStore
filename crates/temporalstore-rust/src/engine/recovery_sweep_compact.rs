@@ -1361,7 +1361,8 @@ impl TemporalEngine {
     /// destroyed it. Pruning only the cycling shard would leave those behind permanently.
     ///
     /// Costs one map removal per (shard, slab) named. Returns how many range lists were dropped, so
-    /// a caller can tell a prune that found something from one that found nothing.
+    /// a caller can tell a prune that found something from one that found nothing. Each shard is
+    /// pruned under its own guard, one shard at a time: no shard waits for another's prune.
     pub fn discard_recorded_stale_ranges(
         &self,
         block_slab_ids: impl IntoIterator<Item = u64>,
@@ -1370,21 +1371,19 @@ impl TemporalEngine {
         if block_slab_ids.is_empty() {
             return 0;
         }
-        self.shards.with_all_states_mut(|shards| {
-            let mut dropped = 0_usize;
-            for shard in shards.values_mut() {
+        let mut dropped = 0_usize;
+        for shard_id in self.shards.shard_ids() {
+            dropped = dropped.saturating_add(self.shards.with_state_mut(shard_id, |shard| {
+                let Some(shard) = shard else { return 0 };
                 let before = shard.bucket_index.block_slab_live.stale_slab_count();
                 shard
                     .bucket_index
                     .block_slab_live
                     .discard_stale_slabs(block_slab_ids.iter().copied());
-                dropped = dropped
-                    .saturating_add(before.saturating_sub(
-                        shard.bucket_index.block_slab_live.stale_slab_count(),
-                    ));
-            }
-            dropped
-        })
+                before.saturating_sub(shard.bucket_index.block_slab_live.stale_slab_count())
+            }));
+        }
+        dropped
     }
 
     /// The recorded stale summary as one shard holds it, for the reports and the measurements.
@@ -1708,7 +1707,8 @@ impl TemporalEngine {
     fn start_slab_confirm_pass(&self, candidates: std::collections::BTreeSet<u64>) -> SlabConfirmPass {
         SlabConfirmPass {
             candidates,
-            shard_ids: self.shards.with_all_states(|shards| shards.keys().copied().collect()),
+            // The loaded shards, read from the registry: no shard's guard is taken.
+            shard_ids: self.shards.shard_ids(),
             shard_index: 0,
             cursor: None,
             found: SlabDeathConfirmation::default(),
