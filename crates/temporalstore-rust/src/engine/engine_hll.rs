@@ -318,8 +318,13 @@ pub(crate) fn count_changes_at_precision(
             // The span of whole coarse buckets that lies ENTIRELY inside the window. A coarse
             // bucket holds its whole span, so a partially covered one would contribute members
             // from outside the window.
-            let interior_lo = start_ms.div_ceil(coarse_ms) * coarse_ms;
-            let interior_hi = (end_exclusive / coarse_ms) * coarse_ms;
+            // ON THE LOCAL CLOCK the coarse buckets were cut on, so an interior bucket is one the
+            // write actually filed. The offset is the window start's: across a daylight-saving
+            // change inside the window the coarse keys on the far side sit an hour off it, and set
+            // union keeps a member found at both levels one member.
+            let offset_ms = super::product_model::local_utc_offset_s((start_ms / 1_000) as i64) * 1_000;
+            let interior_lo = local_align_up(start_ms, coarse_ms, offset_ms);
+            let interior_hi = local_align_down(end_exclusive, coarse_ms, offset_ms);
             if interior_lo < interior_hi {
                 spans.push((code_of(coarse_ms), interior_lo, interior_hi - 1));
                 if start_ms < interior_lo {
@@ -336,6 +341,23 @@ pub(crate) fn count_changes_at_precision(
         }
     }
     count_changes_spans(shard, key, &spans)
+}
+
+/// The last bucket start at or before `t` on a clock `offset_ms` from UTC.
+fn local_align_down(t: u64, width: u64, offset_ms: i64) -> u64 {
+    let local = t as i128 + offset_ms as i128;
+    let width = width as i128;
+    (local - local.rem_euclid(width) - offset_ms as i128).max(0) as u64
+}
+
+/// The first bucket start at or after `t` on a clock `offset_ms` from UTC.
+fn local_align_up(t: u64, width: u64, offset_ms: i64) -> u64 {
+    let down = local_align_down(t, width, offset_ms);
+    if down >= t {
+        down
+    } else {
+        down.saturating_add(width)
+    }
 }
 
 fn count_changes_spans(shard: &ShardState, key: &str, spans: &[ChangeSpan]) -> i64 {

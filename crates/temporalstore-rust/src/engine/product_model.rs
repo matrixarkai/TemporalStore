@@ -419,11 +419,117 @@ pub(super) fn control_state_bucket_key(timestamp_ms: u64, precision_ms: Option<u
     let Some(precision_ms) = precision_ms.filter(|precision_ms| *precision_ms > 0) else {
         return control_state_pack_bucket(0, timestamp_ms);
     };
-    let start_ms = timestamp_ms - timestamp_ms % precision_ms;
+    let Some(code) = control_state_precision_code(precision_ms) else {
+        // Not a precision the format defines: the untagged bucket, cut in epoch time as before.
+        return control_state_pack_bucket(0, timestamp_ms - timestamp_ms % precision_ms);
+    };
     control_state_pack_bucket(
-        control_state_precision_code(precision_ms).unwrap_or(0),
-        start_ms,
+        code,
+        control_state_local_bucket_start_ms(timestamp_ms, precision_ms, local_utc_offset_s),
     )
+}
+
+/// Where a bucket at `precision_ms` starts for a write at `timestamp_ms`, CUT ON THE SERVER'S LOCAL
+/// CLOCK.
+///
+/// The format cuts a bucket by breaking the instant into local wall-clock fields, zeroing every
+/// field finer than the precision (the seconds; the minutes too for an hour; the hours too for a
+/// day), and converting the result back to an instant with the SAME daylight-saving state the
+/// write had. Read as arithmetic that is: add the instant's UTC offset, truncate to a multiple of
+/// the width, subtract the same offset. So an hour bucket begins on the local hour and a day bucket
+/// at local midnight -- on a server east or west of UTC neither is the UTC boundary, and in a zone
+/// with a half-hour offset the hour is not either.
+///
+/// # ACROSS A DAYLIGHT-SAVING CHANGE
+///
+/// The offset used to convert back is the WRITE's, not midnight's. On the day the clocks change, a
+/// day bucket written after the change therefore starts at local midnight read in the NEW offset:
+/// an hour before the true midnight on the day the clocks go forward, an hour after it on the day
+/// they go back. That is what the format does, and it is followed exactly, because a bucket key is
+/// shared with every reader of the counter and a key cut differently is a different bucket. An
+/// hour bucket in the hour that repeats when the clocks go back is two buckets, one per offset.
+pub(super) fn control_state_local_bucket_start_ms(
+    timestamp_ms: u64,
+    precision_ms: u64,
+    offset_s: impl Fn(i64) -> i64,
+) -> u64 {
+    #[cfg(test)]
+    if CUT_IN_UTC_FOR_PLANT.with(std::cell::Cell::get) {
+        return timestamp_ms - timestamp_ms % precision_ms;
+    }
+    let width_s = (precision_ms / 1_000).max(1) as i64;
+    let at_s = (timestamp_ms / 1_000).min(i64::MAX as u64) as i64;
+    let offset = offset_s(at_s);
+    let local = at_s.saturating_add(offset);
+    let start = local - local.rem_euclid(width_s) - offset;
+    (start.max(0) as u64) * 1_000
+}
+
+/// The server's UTC offset, in seconds, at `epoch_s`: `tm_gmtoff` from the C library's
+/// `localtime_r`, the call the format makes, so the process time zone (`TZ`, else the system's)
+/// and its daylight-saving rules are the same ones.
+pub(super) fn local_utc_offset_s(epoch_s: i64) -> i64 {
+    #[cfg(test)]
+    if let Some(offset) = TEST_LOCAL_OFFSET.with(std::cell::Cell::get) {
+        return offset(epoch_s);
+    }
+    local_time_sys::utc_offset_s(epoch_s)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A time zone for this thread's tests, so a test can pin one without changing the process's.
+    pub(crate) static TEST_LOCAL_OFFSET: std::cell::Cell<Option<fn(i64) -> i64>> =
+        const { std::cell::Cell::new(None) };
+    /// PLANT: cut buckets in epoch (UTC) time, the shape this replaced. The local-time guard must
+    /// fail with it on.
+    pub(crate) static CUT_IN_UTC_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64"))]
+mod local_time_sys {
+    use std::os::raw::{c_char, c_int, c_long};
+
+    /// `struct tm` as glibc, musl and the BSD libc lay it out on 64-bit targets.
+    #[repr(C)]
+    #[allow(dead_code)] // laid out for the C library; only `tm_gmtoff` is read
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+
+    extern "C" {
+        fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+
+    pub(super) fn utc_offset_s(epoch_s: i64) -> i64 {
+        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        // SAFETY: `localtime_r` is the reentrant form: it reads the one `time_t` it is given and
+        // writes only the caller's `struct tm`, which is live, writable and laid out as above.
+        let converted = unsafe { localtime_r(&epoch_s, tm.as_mut_ptr()) };
+        if converted.is_null() {
+            return 0;
+        }
+        // SAFETY: a non-null return means every field of `tm` was written.
+        unsafe { tm.assume_init() }.tm_gmtoff as i64
+    }
+}
+
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64")))]
+mod local_time_sys {
+    /// No `localtime_r` binding here: buckets are cut on UTC.
+    pub(super) fn utc_offset_s(_epoch_s: i64) -> i64 {
+        0
+    }
 }
 
 /// The bucket START a key names, with its precision code removed.

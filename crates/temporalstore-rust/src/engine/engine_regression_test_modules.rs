@@ -33,6 +33,8 @@ mod part4;
 mod expiry_scale;
 #[path = "tests/a_precision_is_part_of_a_bucket_identity.rs"]
 mod a_precision_is_part_of_a_bucket_identity;
+#[path = "tests/a_bucket_is_cut_on_the_local_clock.rs"]
+mod a_bucket_is_cut_on_the_local_clock;
 #[path = "tests/a_distinct_write_is_stored_at_two_levels.rs"]
 mod a_distinct_write_is_stored_at_two_levels;
 
