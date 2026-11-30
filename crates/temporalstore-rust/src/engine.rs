@@ -2444,6 +2444,11 @@ impl TemporalEngine {
                     {
                         return Err(None);
                     }
+                    // A SCAN PAGE OUT OF BOUNDS is the ordinary path's to refuse: it runs the same
+                    // check through `validate_command_preconditions` and answers with its status.
+                    if scan_limit_error(&request.command).is_some() {
+                        return Err(None);
+                    }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     // ANSWERED UNDER THE GUARD: each of these is a lookup or a bounded walk of a
                     // resident map, with no block to read afterwards, so there is nothing to pin.
