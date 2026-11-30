@@ -3194,7 +3194,15 @@ fn released_block_identity_owned(
 /// HASH JOINED THE LIST. Term 1 already admitted it (`hashes` is durable). Term 2 is met because a
 /// field is read through `shard.hashes` by field name, not through the bucket index, and the
 /// whole-object form of a released hash is answered from the same map
-/// (`released_object_block_addresses`). Set, zset and list are still out until their own reads are.
+/// (`released_container_block_addresses`).
+///
+/// SET AND ZSET JOINED NEXT, on the same two terms: both maps are durable, a member listing reads
+/// `shard.sets` / `shard.zsets` and no block, and their whole-object form is answered from the same
+/// maps.
+///
+/// LIST JOINED LAST: a range read takes its window of addresses from `shard.lists` and reads those
+/// blocks by address, never through the bucket index, and its whole-object form is the map's
+/// distinct addresses like the others.
 fn released_model_kind_is_addressable(kind: &str) -> bool {
     RELEASABLE_MODEL_KINDS.contains(&kind)
 }
@@ -3296,7 +3304,7 @@ pub(super) fn released_bucket_block_address(
 /// read path asks. A whole-object delete names a key and no kind at all, so settling the released
 /// side of it means asking each releasable kind whether this key is one of its blocks. Same list,
 /// same reasons, stated once.
-pub(super) const RELEASABLE_MODEL_KINDS: [&str; 3] = ["string", "context_node", "hash"];
+pub(super) const RELEASABLE_MODEL_KINDS: [&str; 6] = ["string", "context_node", "hash", "set", "zset", "list"];
 
 /// Blocks released, per releasable kind, in `RELEASABLE_MODEL_KINDS` order. Process-wide and
 /// monotonic, so a run can show which kinds an eviction actually gave back.
@@ -3323,10 +3331,8 @@ pub(crate) fn released_blocks_by_kind() -> Vec<(&'static str, u64)> {
 /// For a kind with one block per object that is "the point lookup answers"; a hash has a block per
 /// group of fields and no single address for the whole object, so it is "the hash map holds the key".
 pub(super) fn released_bucket_holds_object(shard: &ShardState, model_id: &str, object_key: &str) -> bool {
-    if model_id == "hash" {
-        if shard.bucket_index.released_buckets.is_empty()
-            || !shard.bucket_index.hashes.get(object_key).is_some_and(|fields| !fields.is_empty())
-        {
+    if let Some(addresses) = container_element_addresses(shard, model_id, object_key) {
+        if shard.bucket_index.released_buckets.is_empty() || addresses.is_empty() {
             return false;
         }
         let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
@@ -3336,21 +3342,56 @@ pub(super) fn released_bucket_holds_object(shard: &ShardState, model_id: &str, o
     released_bucket_block_address(shard, model_id, object_key, None).is_some()
 }
 
-/// Every distinct block a RELEASED hash's fields point at, oldest first by address. The fields of a
-/// hash share blocks, and the index files one entry per block with no element name, so the
-/// whole-object answer is the distinct addresses, not one per field.
-pub(super) fn released_hash_block_addresses(shard: &ShardState, object_key: &str) -> Vec<ElementEntry> {
-    if !released_bucket_holds_object(shard, "hash", object_key) {
+/// The element addresses a container object's own map holds, or `None` for a kind that is not a
+/// releasable container. Hash fields, set members and zset members each map to the block their
+/// element was written into.
+pub(super) fn container_element_addresses(
+    shard: &ShardState,
+    model_id: &str,
+    object_key: &str,
+) -> Option<Vec<ElementEntry>> {
+    match model_id {
+        "hash" => Some(
+            shard.bucket_index.hashes.get(object_key)
+                .map(|fields| fields.values().cloned().collect())
+                .unwrap_or_default(),
+        ),
+        "set" => Some(
+            shard.bucket_index.sets.get(object_key)
+                .map(|members| members.values().cloned().collect())
+                .unwrap_or_default(),
+        ),
+        "zset" => Some(
+            shard.bucket_index.zsets.get(object_key)
+                .map(|members| members.values().map(|(_biased, address)| address.clone()).collect())
+                .unwrap_or_default(),
+        ),
+        "list" => Some(
+            shard.bucket_index.lists.get(object_key)
+                .map(|elements| elements.values().cloned().collect())
+                .unwrap_or_default(),
+        ),
+        _ => None,
+    }
+}
+
+/// Every distinct block a RELEASED container's elements point at. Elements share blocks, and the
+/// index files one entry per block with no element name, so the whole-object answer is the distinct
+/// addresses, not one per element.
+pub(super) fn released_container_block_addresses(
+    shard: &ShardState,
+    model_id: &str,
+    object_key: &str,
+) -> Vec<ElementEntry> {
+    if !released_bucket_holds_object(shard, model_id, object_key) {
         return Vec::new();
     }
     let mut seen = BTreeSet::new();
     let mut addresses = Vec::new();
-    if let Some(fields) = shard.bucket_index.hashes.get(object_key) {
-        for (_field, address) in fields.iter() {
-            let identity = (address.block_slab_id(), address.offset(), address.length(), address.block_id());
-            if seen.insert(identity) {
-                addresses.push(address.clone());
-            }
+    for address in container_element_addresses(shard, model_id, object_key).unwrap_or_default() {
+        let identity = (address.block_slab_id(), address.offset(), address.length(), address.block_id());
+        if seen.insert(identity) {
+            addresses.push(address);
         }
     }
     addresses
@@ -10589,8 +10630,8 @@ mod release_refusal_guards {
         );
     }
 
-    /// TERM: `released_model_kind_is_addressable`. A `zset` block stands for an unaddressable kind
-    /// since `hash` became releasable. What follows was written about the hash and still states why
+    /// TERM: `released_model_kind_is_addressable`. A `feature` block stands for an unaddressable
+    /// kind since `hash`, `set`, `zset` and `list` became releasable. What follows was written about the hash and still states why
     /// a kind read whole without a point lookup is held out.
     ///
     /// A `hash` block is derivable by the model walk
@@ -10609,7 +10650,7 @@ mod release_refusal_guards {
         shard
             .bucket_index.hashes
             .insert_element_for_test(&key, std::sync::Arc::from("field"), held.clone());
-        install_block(&mut shard, 7, &key, block(&key, "zset", Some("field"), held));
+        install_block(&mut shard, 7, &key, block(&key, "feature", Some("field"), held));
 
         let outcome = release_bucket_blocks(&mut shard, &[7]);
 
@@ -10713,9 +10754,9 @@ mod release_refusal_guards {
     }
 
     /// The allow-list itself, on a NUMBER. Widening it to every kind -- which is what deleting
-    /// the term amounts to -- changes 3 to 8. It was 2 until `hash` joined.
+    /// the term amounts to -- changes 6 to 8. It was 2 until the four container kinds joined.
     #[test]
-    fn exactly_three_of_the_probed_model_kinds_are_releasable() {
+    fn exactly_six_of_the_probed_model_kinds_are_releasable() {
         let probes = [
             "string",
             "context_node",
@@ -10732,8 +10773,8 @@ mod release_refusal_guards {
             .count();
         assert_eq!(
             admitted,
-            3,
-            "expected 3 releasable kinds of {} probed, got {}: {:?}",
+            6,
+            "expected 6 releasable kinds of {} probed, got {}: {:?}",
             probes.len(),
             admitted,
             probes
@@ -10744,6 +10785,10 @@ mod release_refusal_guards {
         assert!(released_model_kind_is_addressable("string"));
         assert!(released_model_kind_is_addressable("context_node"));
         assert!(released_model_kind_is_addressable("hash"));
+        assert!(released_model_kind_is_addressable("set"));
+        assert!(released_model_kind_is_addressable("zset"));
+        assert!(released_model_kind_is_addressable("list"));
+        assert!(!released_model_kind_is_addressable("feature"));
     }
 
     /// The resident set is compared with what the model maps derive at VERIFY time, not per
@@ -10791,7 +10836,7 @@ mod release_refusal_guards {
         shard
             .bucket_index.hashes
             .insert_element_for_test(&kind_key, std::sync::Arc::from("field"), held.clone());
-        install_block(&mut shard, 4, &kind_key, block(&kind_key, "zset", Some("field"), held));
+        install_block(&mut shard, 4, &kind_key, block(&kind_key, "feature", Some("field"), held));
         shard.set_string_address(std::sync::Arc::from(disagreement_key.as_str()), &address(5, 4_096));
 
         let candidates = [1u32, 2, 3, 4, 5];
