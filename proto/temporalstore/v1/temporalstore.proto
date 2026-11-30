@@ -1044,11 +1044,12 @@ message WalRecord {
 }
 
 message WalEnvelope {
+  // 2 and 5 held a digest of the record and whether it was stored as text. The record's
+  // checksum is now a CRC32C in the frame header, over these bytes.
+  reserved 2, 5;
   uint64 sequence = 1;
-  bytes checksum = 2;
   WalRecord record = 3;
   WalEntryDelta delta = 4;
-  bool checksum_is_text = 5;
 }
 
 // One engine write-ahead log record.
