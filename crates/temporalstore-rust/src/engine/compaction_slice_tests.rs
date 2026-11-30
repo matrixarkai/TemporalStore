@@ -1394,7 +1394,7 @@ fn a_compaction_round_with_an_unreadable_block_fails_and_moves_nothing() {
     );
 
     // The next pass meets the same blocks, now readable, and moves all of them.
-    engine.compact_shard_blocks_draining_sliced(1, drain, 32).unwrap();
+    engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).unwrap();
     assert!(on_drain(&engine).is_empty(), "the retry left blocks on the drain slabs");
     assert_every_key_reads(&engine, &expected, "after the retry");
     assert_index_agrees(&engine, "after the retry");
