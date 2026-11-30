@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! THE EVICTION RETRY TAKES A SECOND SHARD WRITE GUARD ONLY WHEN IT COULD RELEASE SOMETHING.
+//! THE EVICTION RETRY RUNS ONLY WHEN IT COULD RELEASE SOMETHING, AND NEVER UNDER A GUARD OF ITS OWN.
 //!
 //! An eviction round releases its victims inline first. The retry that follows runs the stricter
 //! pass, which can release a victim the inline pass refused only after a dump cleared it, or when
-//! the inline pass refused it for model-map disagreement. These pin both sides: no dump and no
-//! such refusal takes no second guard and keeps the first refusal; a model-map refusal still runs
-//! the retry, and the retry releases, and the value reads back across a reopen.
+//! the inline pass refused it for model-map disagreement. Both passes share the batch's ONE
+//! release write window. These pin both sides: no dump and no such refusal runs no retry and keeps
+//! the first refusal; a model-map refusal still runs the retry, and the retry releases, and the
+//! value reads back across a reopen. Either way the batch opens exactly one release window.
 
 use super::*;
 use crate::types::{Command, CommandResponse, ExecuteRequest};
@@ -33,9 +34,9 @@ fn put_node(engine: &TemporalEngine, text: &str) {
         .ok);
 }
 
-/// NO DUMP, NO MODEL-MAP REFUSAL: NO SECOND GUARD. The victim is refused inline (a context node
+/// NO DUMP, NO MODEL-MAP REFUSAL: NO RETRY. The victim is refused inline (a context node
 /// block is not a kind a release can rebuild), nothing could change that, so the round must not
-/// take a second write guard, and it still reports the refusal.
+/// run the strict pass, and it still reports the refusal.
 #[test]
 fn no_dump_preserves_first_refusal_without_a_retry_lock() {
     let _physical = crate::engine::value_once_in_test(false);
@@ -44,12 +45,16 @@ fn no_dump_preserves_first_refusal_without_a_retry_lock() {
     engine.load_shard(1);
     put_node(&engine, "initial value");
     EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
+    EVICTION_RELEASE_WINDOWS.with(|count| count.set(0));
     let report = engine.apply_storage_eviction(1, 0, 1, false, false);
     assert!(!report.selected_victims.is_empty(), "the round chose no victim, so it measures nothing");
     assert_eq!(report.bucket_index_buckets_released, 0, "{report:?}");
     assert!(report.bucket_index_release_refused > 0, "the inline refusal was dropped: {report:?}");
     EVICTION_RELEASE_RETRY_LOCKS.with(|count| {
-        assert_eq!(count.get(), 0, "a round that could release nothing more took a second write guard")
+        assert_eq!(count.get(), 0, "a round that could release nothing more ran the strict pass")
+    });
+    EVICTION_RELEASE_WINDOWS.with(|count| {
+        assert_eq!(count.get(), 1, "the batch did not release in exactly one write window")
     });
     engine.cache().invalidate_shard(1).unwrap();
     let response = engine.execute(ExecuteRequest {
@@ -113,12 +118,16 @@ fn inline_identity_refusal_still_runs_the_productive_noninline_fallback() {
     drop(probe);
 
     EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
+    EVICTION_RELEASE_WINDOWS.with(|count| count.set(0));
     let report = engine.apply_storage_eviction(1, 0, 1, false, false);
     assert!(report.dump_manifest_ids.is_empty(), "no dump ran, so only the refusal can open the retry");
     assert_eq!(report.bucket_index_buckets_released, 1, "{report:?}");
     assert_eq!(report.bucket_index_blocks_released, 2, "{report:?}");
     assert_eq!(report.bucket_index_release_refused, 0, "{report:?}");
     EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 1, "the retry did not run"));
+    EVICTION_RELEASE_WINDOWS.with(|count| {
+        assert_eq!(count.get(), 1, "the retry took a write window of its own")
+    });
     let read = |source: &TemporalEngine| {
         source.cache().invalidate_shard(1).unwrap();
         let response = source.execute(ExecuteRequest {

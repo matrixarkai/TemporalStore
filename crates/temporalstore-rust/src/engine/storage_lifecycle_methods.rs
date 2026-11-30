@@ -6,8 +6,63 @@ use super::*;
 
 #[cfg(test)]
 thread_local! {
+    /// Eviction batches whose strict release pass (the one that keeps no inline values) ran. It
+    /// runs inside the batch's one release write window, never under a guard of its own.
     pub(super) static EVICTION_RELEASE_RETRY_LOCKS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Release write windows an eviction batch opened. One per batch that released anything.
+    pub(super) static EVICTION_RELEASE_WINDOWS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Sampled victim selections that ran under the shard READ guard.
+    pub(super) static EVICTION_SELECTION_READ_GUARDS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Sampled victim selections that found a shard WRITE guard held on this thread. Must stay 0.
+    pub(super) static EVICTION_SELECTION_UNDER_WRITE_GUARD: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "eviction_release_window_tests.rs"]
+mod eviction_release_window_tests;
+
+/// AN EVICTION BATCH'S VICTIMS, AND WHAT ITS DUMP DECISION NEEDS ABOUT EACH, read under ONE guard.
+///
+/// The dump runs before the release and outside every shard guard, so whether a victim is dumped
+/// is decided from what the selection guard saw rather than from what a release pass did. That is
+/// safe for the same reason the release is: the dump's own clear compares `dirty_generation` under
+/// its write hold, and the release re-checks `dirty()` under its guard, so a bucket written after
+/// this read is refused as dirty whatever was decided here.
+#[derive(Debug, Default)]
+pub(super) struct EvictionSelection {
+    pub(super) victims: Vec<StorageEvictionVictim>,
+    /// Victims whose bucket NODE was dirty. A bucket can be dirty while every block it holds is
+    /// clean -- a durable write leaves its blocks clean and the bucket dirty until a dump captures
+    /// it -- and the release refuses a dirty bucket, so this is the term that decides a dump.
+    pub(super) dirty_nodes: BTreeSet<u32>,
+    /// Victims holding only inline string blocks: the inline release pass relaxes dirtiness for
+    /// exactly these (the predicate `detach_bucket_blocks` itself uses, reused rather than
+    /// restated), so they need no dump.
+    pub(super) inline_only: BTreeSet<u32>,
+}
+
+impl EvictionSelection {
+    /// Read the dump facts for `victims` off `shard`, inside whatever guard the caller holds.
+    fn with_dump_facts(shard: &ShardState, victims: Vec<StorageEvictionVictim>) -> Self {
+        let mut dirty_nodes = BTreeSet::new();
+        let mut inline_only = BTreeSet::new();
+        for victim in &victims {
+            let Some(node) = shard.bucket_index.bucket_map.get(&victim.routing_bucket) else {
+                continue;
+            };
+            if node.dirty() {
+                dirty_nodes.insert(victim.routing_bucket);
+            }
+            if storage_bucket_internals::inline_string_pages(node) {
+                inline_only.insert(victim.routing_bucket);
+            }
+        }
+        Self { victims, dirty_nodes, inline_only }
+    }
 }
 
 #[cfg(test)]
@@ -3297,12 +3352,17 @@ impl TemporalEngine {
     /// Reads recency and eligibility straight off the bucket index -- the same signals the full
     /// scan derives, but without materializing every live block -- and computes byte totals only
     /// for the buckets actually chosen, which is at most `batch_limit` of them.
+    ///
+    /// UNDER A READ GUARD. The sampler's cursor and pool are this shard incarnation's own, held on
+    /// its registry owner behind their own mutex, so selection mutates nothing the shard guard
+    /// protects. The sampler mutex is taken FIRST and the read guard second; the same guard also
+    /// reads what the round's dump decision needs about each victim (see [`EvictionSelection`]).
     pub(super) fn sampled_eviction_victims(
         &self,
         shard_id: ShardId,
         batch_limit: usize,
         cache_by_bucket: &BTreeMap<u32, crate::StorageCacheBucketSummary>,
-    ) -> Vec<StorageEvictionVictim> {
+    ) -> EvictionSelection {
         use super::eviction_sampler::{select_victims, BucketSample, BucketSource, ScanResult};
 
         /// Bucket-index-backed source. Scanning ranges over the ordered map from the cursor, so
@@ -3396,12 +3456,25 @@ impl TemporalEngine {
         // it with the recency stamps `bucket_recency` carries, which are taken from the same
         // `now_ms()` on the write and read paths, so the two are the same scale by construction.
         let now = now_ms();
-        self.shards.with_state_mut(shard_id, |shard| {
+        let Some(owner) = self.shards.handle(shard_id) else {
+            return EvictionSelection::default();
+        };
+        // LOCK ORDER: the sampler mutex FIRST, then the shard READ guard, and the sampler is never
+        // taken under a shard write guard. Both belong to the same incarnation because both are
+        // reached through the one `owner` handle: a reload between the lookup and the guard reads
+        // `None` below instead of selecting from a replacement with a retired sampler.
+        let mut sampler = owner.lock_evict_sampler();
+        let selection = self.shards.with_handle_state(&owner, |shard| {
             let Some(shard) = shard else {
-                return Vec::new();
+                return EvictionSelection::default();
             };
-            // Take the sampler state out so the scan can borrow the bucket index immutably.
-            let mut sampler = std::mem::take(&mut shard.evict_sampler);
+            #[cfg(test)]
+            {
+                EVICTION_SELECTION_READ_GUARDS.with(|count| count.set(count.get() + 1));
+                if super::shard_write_guard::held() {
+                    EVICTION_SELECTION_UNDER_WRITE_GUARD.with(|count| count.set(count.get() + 1));
+                }
+            }
             let selected = {
                 let source = IndexSource {
                     buckets: &shard.bucket_index.bucket_map,
@@ -3411,17 +3484,16 @@ impl TemporalEngine {
                 // whether a candidate has been used since the previous pass, which is a comparison
                 // against a stamp this engine produced; passing the stamp in is what lets the
                 // module's own fixtures state a recency history instead of racing a wall clock.
-                let outcome = select_victims(&mut sampler, config, batch_limit, source, now);
+                let outcome = select_victims(&mut *sampler, config, batch_limit, source, now);
                 // CHARGED HERE, which is the only place the pass's own count exists: the outcome is
                 // consumed for its victims and nothing else survives this scope.
                 EVICTION_SAMPLER_BUCKETS_SCANNED
                     .fetch_add(outcome.scanned as u64, std::sync::atomic::Ordering::Relaxed);
                 outcome.victims
             };
-            shard.evict_sampler = sampler;
 
             // Byte totals for the chosen buckets only. Bounded by batch_limit, not by store size.
-            selected
+            let victims: Vec<StorageEvictionVictim> = selected
                 .into_iter()
                 .filter_map(|routing_bucket| {
                     let bucket = shard.bucket_index.bucket_map.get(&routing_bucket)?;
@@ -3461,8 +3533,11 @@ impl TemporalEngine {
                             .unwrap_or(0),
                     })
                 })
-                .collect()
-        })
+                .collect();
+            EvictionSelection::with_dump_facts(shard, victims)
+        });
+        drop(sampler);
+        selection
     }
 
     /// Dump and release a shard's resident block lists when THAT SHARD'S OWN index exceeds a bound.
@@ -3670,20 +3745,21 @@ impl TemporalEngine {
         // Recency does not contribute to resident index bytes. A declined gate need not fold it;
         // an admitted round must fold this owner before ranking, without waiting on peer owners.
         self.fold_fast_read_recency_for_shard(shard_id);
-        let victims = if self
+        // SELECT, under a READ guard (the sampled arm's one guard reads the dump facts too).
+        let EvictionSelection { victims, dirty_nodes, inline_only } = if self
             .evict_sampled_lru
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             // Index eviction leaves the independently budgeted page cache resident. Only
             // explicit deletion needs cache-removal estimates after residency/recency sampling.
-            let mut victims = self.sampled_eviction_victims(shard_id, batch_limit, &BTreeMap::new());
+            let mut selection = self.sampled_eviction_victims(shard_id, batch_limit, &BTreeMap::new());
             let cache_by_bucket = if delete_drop {
-                let buckets = victims.iter().map(|victim| victim.routing_bucket).collect();
+                let buckets = selection.victims.iter().map(|victim| victim.routing_bucket).collect();
                 self.storage_cache_summaries_for_buckets(shard_id, &buckets)
             } else {
                 BTreeMap::new()
             };
-            for victim in &mut victims {
+            for victim in &mut selection.victims {
                 if let Some(cache) = cache_by_bucket.get(&victim.routing_bucket) {
                     victim.cache_memory_bytes = cache.memory_bytes;
                     victim.cache_disk_bytes = cache.disk_bytes;
@@ -3693,7 +3769,7 @@ impl TemporalEngine {
                     .saturating_add(victim.physical_bytes)
                     .saturating_add(victim.dirty_object_count.saturating_mul(1024));
             }
-            victims
+            selection
         } else {
             let cache_by_bucket = self.storage_cache_inspection_report(shard_id)
                 .bucket_summaries.into_iter()
@@ -3795,61 +3871,39 @@ impl TemporalEngine {
             if batch_limit > 0 && victims.len() > batch_limit {
                 victims.truncate(batch_limit);
             }
-            victims
+            // The sampled arm reads these facts inside its one selection guard; this arm's
+            // selection is spread over several reads already, so it takes one more, a READ.
+            if victims.is_empty() {
+                EvictionSelection::default()
+            } else {
+                self.shards.with_state(shard_id, |shard| match shard {
+                    Some(shard) => EvictionSelection::with_dump_facts(shard, victims),
+                    None => EvictionSelection { victims, ..EvictionSelection::default() },
+                })
+            }
         };
-        let mut release = crate::engine::storage_bucket_internals::BucketReleaseOutcome::default();
-        if !delete_drop && !victims.is_empty() {
-            let candidates = victims.iter().map(|victim| victim.routing_bucket).collect::<Vec<_>>();
-            let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(candidates.len());
-            self.shards.with_state_mut(shard_id, |shard| {
-                if let Some(shard) = shard {
-                    let retained = storage_bucket_internals::detach_bucket_blocks(
-                        shard, &candidates, true, &mut retired,
-                    );
-                    release.released_buckets = retained.released_buckets;
-                    release.released_blocks = retained.released_blocks;
-                    // Kept: the retry below runs only when one of these refusals could now pass,
-                    // and when it does not run these are the round's answer.
-                    release.refused_buckets = retained.refused_buckets;
-                    release.refusals = retained.refusals;
-                }
-            });
-            drop(retired);
-        }
-        let retained_inline = release.released_buckets.iter().copied().collect::<BTreeSet<_>>();
+        // DUMP, outside every shard guard (the dump takes its own). A victim is dumped when it is
+        // dirty and the inline pass below would not release it anyway.
+        //
+        // A VICTIM IS DUMPED WHEN ITS BUCKET IS DIRTY, NOT ONLY WHEN ONE OF ITS BLOCKS IS. The
+        // release refuses a dirty BUCKET (`BucketDirty`), and a bucket can be dirty while every
+        // block it holds is clean -- a durable write leaves its blocks clean and the bucket dirty
+        // until a dump captures it. Asking the blocks alone skipped exactly those victims: no dump
+        // ran, the bucket stayed dirty, and the release that follows refused it, so the round
+        // released nothing however many times it ran. The node's flag is the term the release
+        // reads, so it is the term that decides the dump.
+        //
+        // AN INLINE-ONLY VICTIM IS NOT DUMPED: the inline pass releases it dirty, keeping its values
+        // resident. That holds only when the inline pass runs, so a `delete_drop` round, which runs
+        // no release, still dumps every dirty victim.
         let mut dump_manifest_ids = Vec::new();
         let mut dumped = false;
         if dump_before_evict {
-            // A VICTIM IS DUMPED WHEN ITS BUCKET IS DIRTY, NOT ONLY WHEN ONE OF ITS BLOCKS IS.
-            //
-            // The release refuses a dirty BUCKET (`BucketDirty`), and a bucket can be dirty while
-            // every block it holds is clean -- a durable write leaves its blocks clean and the
-            // bucket dirty until a dump captures it. Asking the blocks alone skipped exactly those
-            // victims: no dump ran, the bucket stayed dirty, and the release that follows refused
-            // it, so the round released nothing however many times it ran. The node's flag is the
-            // term the release reads, so it is the term that decides the dump.
-            let dirty_nodes = self.shards.with_state(shard_id, |shard| {
-                shard
-                    .map(|shard| {
-                        victims
-                            .iter()
-                            .filter(|victim| {
-                                shard
-                                    .bucket_index
-                                    .bucket_map
-                                    .get(&victim.routing_bucket)
-                                    .is_some_and(|node| node.dirty())
-                            })
-                            .map(|victim| victim.routing_bucket)
-                            .collect::<BTreeSet<_>>()
-                    })
-                    .unwrap_or_default()
-            });
             let dirty_buckets = victims
                 .iter()
                 .filter(|victim| {
                     (victim.dirty_object_count > 0 || dirty_nodes.contains(&victim.routing_bucket))
-                        && !retained_inline.contains(&victim.routing_bucket)
+                        && (delete_drop || !inline_only.contains(&victim.routing_bucket))
                 })
                 .map(|victim| victim.routing_bucket)
                 .collect::<Vec<_>>();
@@ -3869,32 +3923,46 @@ impl TemporalEngine {
                 cache_disk_bytes_removed = report.disk_bytes_removed;
             }
         }
-        // Release derived index state, not cached page values. The cache owns its own capacity
-        // policy; retaining a page does not prevent the bucket from becoming cold. Destructive
-        // deletion instead invalidates cached pages above and removes the records below.
-        // THE RETRY TAKES A SECOND SHARD WRITE GUARD ONLY WHEN IT COULD RELEASE SOMETHING. It runs
-        // the stricter pass (the one that keeps no inline values): every term it tests is the inline
-        // pass's term or a stricter one, except the model-map agreement that only the inline pass
-        // checks. So a victim the inline pass refused can pass now only if a dump just cleared it
-        // or the inline pass refused it for model-map disagreement. Anything else would be refused
-        // again, after a write guard and a walk of every candidate; a change made between the two
-        // passes is picked up by the next round.
-        if !delete_drop
-            && retained_inline.len() < victims.len()
-            && (dumped || release.refusals.model_map_disagreement > 0)
-        {
-            let candidates = victims
-                .iter()
-                .map(|victim| victim.routing_bucket)
-                .filter(|bucket| !retained_inline.contains(bucket))
-                .collect::<Vec<_>>();
-            #[cfg(test)]
-            EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(count.get() + 1));
+        // RELEASE, in ONE shard write window. Release derived index state, not cached block
+        // values. The cache owns its own capacity policy; retaining a block does not prevent the
+        // bucket from becoming cold. Destructive deletion instead invalidates cached blocks above
+        // and removes the records below.
+        let mut release = storage_bucket_internals::BucketReleaseOutcome::default();
+        if !delete_drop && !victims.is_empty() {
+            let candidates = victims.iter().map(|victim| victim.routing_bucket).collect::<Vec<_>>();
             let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(candidates.len());
             self.shards.with_state_mut(shard_id, |shard| {
-                if let Some(shard) = shard {
+                let Some(shard) = shard else {
+                    return;
+                };
+                #[cfg(test)]
+                EVICTION_RELEASE_WINDOWS.with(|count| count.set(count.get() + 1));
+                // The inline pass first. Its outcome is the round's answer unless the strict pass
+                // below runs.
+                release = storage_bucket_internals::detach_bucket_blocks(
+                    shard, &candidates, true, &mut retired,
+                );
+                // THE STRICT PASS RUNS ONLY WHEN IT COULD RELEASE SOMETHING, in this same window.
+                // It is the one that keeps no inline values: every term it tests is the inline
+                // pass's term or a stricter one, except the model-map agreement that only the
+                // inline pass checks. So a victim the inline pass refused can pass now only if a
+                // dump cleared it or the inline pass refused it for model-map disagreement.
+                // Anything else would be refused again after a walk of every candidate; a change
+                // made after this window is picked up by the next round.
+                if release.released_buckets.len() < candidates.len()
+                    && (dumped || release.refusals.model_map_disagreement > 0)
+                {
+                    let released_inline =
+                        release.released_buckets.iter().copied().collect::<BTreeSet<_>>();
+                    let remaining_candidates = candidates
+                        .iter()
+                        .copied()
+                        .filter(|bucket| !released_inline.contains(bucket))
+                        .collect::<Vec<_>>();
+                    #[cfg(test)]
+                    EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(count.get() + 1));
                     let remaining = storage_bucket_internals::detach_bucket_blocks(
-                        shard, &candidates, false, &mut retired,
+                        shard, &remaining_candidates, false, &mut retired,
                     );
                     release.released_buckets.extend(remaining.released_buckets);
                     release.released_buckets.sort_unstable();
@@ -3903,6 +3971,7 @@ impl TemporalEngine {
                     release.refusals = remaining.refusals;
                 }
             });
+            // The detached block lists are dropped AFTER the window, never under the guard.
             drop(retired);
         }
         let mut dropped_object_count = 0usize;
@@ -4310,7 +4379,7 @@ mod eviction_round_scale {
             let picked = engine.sampled_eviction_victims(1, 4, &cache_by_bucket);
             let select = select.stop().allocs;
             assert!(
-                !picked.is_empty(),
+                !picked.victims.is_empty(),
                 "the selection phase must still pick victims when probed on its own"
             );
 
@@ -4351,7 +4420,7 @@ mod eviction_round_scale {
                 .iter()
                 .map(|summary| (summary.routing_bucket, summary.clone()))
                 .collect::<std::collections::BTreeMap<_, _>>();
-            let victims = engine.sampled_eviction_victims(1, 4, &cache_by_bucket);
+            let victims = engine.sampled_eviction_victims(1, 4, &cache_by_bucket).victims;
             let candidates = victims
                 .iter()
                 .map(|victim| victim.routing_bucket)

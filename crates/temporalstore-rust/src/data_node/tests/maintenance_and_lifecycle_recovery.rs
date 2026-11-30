@@ -7074,8 +7074,9 @@ fn what_a_block_gc_round_walks() {
 /// design being followed already:
 ///
 ///   - pacing: #1555 gave the stage a count budget, so it keeps taking batches while they help.
-///   - selection: `evict_sampler` lives on `ShardState`, so the sampler's cursor and pool persist
-///     across calls. That is the same persistent-iterator shape their `PolicyLru` uses.
+///   - selection: the sampler's cursor and pool live on the shard's registry owner (beside its
+///     state, behind their own mutex), so they persist across calls for as long as that shard
+///     incarnation is loaded. That is a persistent-iterator shape.
 ///
 /// The ceiling WAS the MODE, and it has moved. In mode `evict_cache` -- which is the only mode a
 /// memory-pressure round takes -- a victim used to be handled by

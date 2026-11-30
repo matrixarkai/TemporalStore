@@ -3651,7 +3651,9 @@ pub(super) fn release_bucket_blocks_preserving_inline_pages(
     release_bucket_blocks_inner(shard, candidates, true, None)
 }
 
-fn inline_string_pages(bucket: &BucketNode) -> bool {
+/// Whether every resident block of `bucket` is a live string block -- the buckets the inline
+/// release pass may release while dirty. Eviction's dump decision reads the same predicate.
+pub(super) fn inline_string_pages(bucket: &BucketNode) -> bool {
     !bucket.block_index.is_empty()
         && bucket.block_index.values().all(|block| block.model_id().as_str() == "string" && !block.deleted())
 }

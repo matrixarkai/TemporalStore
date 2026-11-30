@@ -160,7 +160,7 @@ fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_an_unnamed_e
 
 #[test]
 fn inline_string_eviction_does_not_publish_or_encode_a_checkpoint() {
-    use crate::engine::storage_lifecycle_methods::EVICTION_RELEASE_RETRY_LOCKS;
+    use crate::engine::storage_lifecycle_methods::{EVICTION_RELEASE_RETRY_LOCKS, EVICTION_RELEASE_WINDOWS};
 
     for async_storage in [false, true] {
         for dump_fallback in [false, true] {
@@ -178,6 +178,7 @@ fn inline_string_eviction_does_not_publish_or_encode_a_checkpoint() {
             crate::engine::reset_index_encode_counts();
             crate::engine::reset_bucket_dump_manifest_io_counts();
             let retry_locks_before = EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.get());
+            let windows_before = EVICTION_RELEASE_WINDOWS.with(|count| count.get());
             let heap_by_bucket = engine.shards.with_state(1, |shard| {
                 shard.unwrap()
                 .bucket_index.bucket_map.iter()
@@ -187,6 +188,7 @@ fn inline_string_eviction_does_not_publish_or_encode_a_checkpoint() {
             let report = engine.apply_storage_eviction(1, 0, 1, dump_fallback, false);
             assert_eq!(report.bucket_index_buckets_released, 1, "{report:?}");
             assert_eq!(EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.get()), retry_locks_before);
+            assert_eq!(EVICTION_RELEASE_WINDOWS.with(|count| count.get()), windows_before + 1);
             let released = engine.released_bucket_index_buckets(1);
             assert_eq!(released.len(), 1);
             let released_heap = heap_by_bucket[&released[0]];
