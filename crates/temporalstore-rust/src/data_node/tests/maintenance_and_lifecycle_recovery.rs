@@ -13225,7 +13225,7 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
     // Overwrites, so records genuinely become garbage and the index log has something to reclaim.
     const SPACE: usize = 100;
 
-    fn run(gate_bytes: u64) -> (usize, usize, usize, usize) {
+    fn run(gate_bytes: u64) -> (usize, usize, usize, usize, usize) {
         let dir = tempfile::tempdir().unwrap();
         let open = || {
             let engine = TemporalEngine::with_local_dirs(
