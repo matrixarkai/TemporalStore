@@ -288,7 +288,7 @@ class SourceChecks(unittest.TestCase):
             "verify": "714b896aa8195bc35bd53e8530bee6d5c97cd1452d03a2442a650569a1261d0b",
             "scan": "b3fb02a32114540ba2f471151842d70264b0355fa57a7d2010223bec7a2b4b77",
             "checkpoint": "3032c9fbaf2cbd99ffd114b25d3e464c726029a8e8076efe6be8bbcd4e69cdc1",
-            "reclaim": "919bc786f874a3136080a8824b605d8dff3b9997f2e7206712d2ba0db7689b25",
+            "reclaim": "86a2387b9b9332fc937b7ba0629fe2a8d52681cf16a47817ffc71ed2ea604173",
             "produce": "803374d915d0f49e5e55788384fc86c54e9146c6c9c92d212599cf2111ca24fe",
             "producer_receipt": "d3d77a9269ded6ac44ee96bd7ff97952f8f1a00dd41de5643ee4f6d1ccb7279d",
             "negative": "961098509ad8e6b4c6a483149c360e43cc939c82fac6424d58473862541e9cdc",
