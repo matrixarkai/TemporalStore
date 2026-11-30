@@ -369,12 +369,11 @@ pub(super) fn decode_block_record(
     record: &[u8],
     address: &ElementEntry,
 ) -> Result<DecodedBlockRecord, BlockStoreError> {
-    if record.len() < BLOCK_RECORD_HEADER_LEN || !record.starts_with(BLOCK_RECORD_MAGIC) {
-        return Ok(DecodedBlockRecord {
-            payload: record.to_vec(),
-            logical_len: record.len(),
-            compression: BlockRecordCompression::None,
-        });
+    // Every writer frames its records, so an address that reaches bytes without the record magic
+    // has reached damage -- a zeroed or overwritten slab -- and the read must fail. Returning
+    // those bytes as an unframed payload handed a zeroed slab's contents back as a clean value.
+    if !record.starts_with(BLOCK_RECORD_MAGIC) {
+        return Err(corrupt_block_envelope(address, "not a block record"));
     }
     if record.len() < BLOCK_RECORD_SMALLEST_HEADER_LEN {
         return Err(corrupt_block_envelope(address, "short header"));
