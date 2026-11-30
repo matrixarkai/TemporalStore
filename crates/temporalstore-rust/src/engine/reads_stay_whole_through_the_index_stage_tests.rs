@@ -115,10 +115,22 @@ fn busy_wal_round(engine: &TemporalEngine) -> bool {
     engine.apply_storage_lifecycle_with_report_details(request, false).dump_manifest.is_some()
 }
 
-#[derive(Clone, Copy)]
+/// The compact_pages stage's sliced pass: roll the shard's slab, drain every older slab in slices
+/// of 32 buckets. Each slice copies its blocks with no shard guard and installs the new addresses
+/// under it, and the guard is released between slices. Returns whether a pass ran to its end.
+fn busy_compaction_round(engine: &TemporalEngine) -> bool {
+    engine.block_store.roll_slab_for_shard(1).expect("roll the shard's slab");
+    let slabs = engine.block_store.slab_ids().expect("list slabs");
+    let newest = *slabs.iter().max().expect("the shard has a slab");
+    let drain: std::collections::BTreeSet<u64> = slabs.into_iter().filter(|slab| *slab != newest).collect();
+    !drain.is_empty() && engine.compact_shard_blocks_draining_sliced(1, drain, 32).is_ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     ReclaimIndex,
     ReclaimWal,
+    CompactPages,
 }
 
 fn swap_string_address(handle: &crate::engine::shard_guard::ShardHandle, key: &str, to: &crate::block_store::ElementEntry) -> crate::block_store::ElementEntry {
@@ -152,6 +164,9 @@ enum Plant {
     /// PLANTED is the key being moved: a wrong address is visible exactly where the value changes
     /// address from the log to a block.
     InsideResidentMove,
+    /// At the first slice boundary of a compaction pass, after a slice's install and with the
+    /// shard guard released.
+    AtSliceBoundary,
 }
 
 fn sibling_address(handle: &crate::engine::shard_guard::ShardHandle) -> crate::block_store::ElementEntry {
@@ -170,6 +185,11 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
     for index in 0..STABLE_KEYS {
         set(&engine, stable_key(index), stable_value(index));
     }
+    // Compaction moves blocks that live in slabs, so its arm starts with every stable value in one.
+    if stage == Stage::CompactPages {
+        engine.materialize_synthetic_blocks(1);
+    }
+    let first_addresses: Vec<_> = (0..STABLE_KEYS).map(|index| string_address(&engine, &stable_key(index))).collect();
     let stop = AtomicBool::new(false);
     let in_apply = AtomicBool::new(false);
     let misses = Misses::default();
@@ -230,11 +250,33 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
                         }
                     }));
                 });
+                // Pause point 4: a compaction slice boundary, after a slice installed its new
+                // addresses and with the shard guard released. Held on the first four boundaries
+                // of each pass. The planted arm points PLANTED at SIBLING's address there for the
+                // pause and restores it before the pass continues.
+                let boundary_handle = engine.shards.handle(1).expect("shard is loaded");
+                let mut boundaries = 0usize;
+                crate::engine::set_slice_boundary_for_test(Some(Box::new(move |_engine: &TemporalEngine| {
+                    boundaries += 1;
+                    if boundaries > 4 {
+                        return;
+                    }
+                    let previous = (plant == Plant::AtSliceBoundary && boundaries == 1).then(|| {
+                        let to = sibling_address(&boundary_handle);
+                        swap_string_address(&boundary_handle, PLANTED, &to)
+                    });
+                    std::thread::sleep(PAUSE);
+                    if let Some(previous) = previous {
+                        swap_string_address(&boundary_handle, PLANTED, &previous);
+                    }
+                })));
                 in_apply.store(true, AtomicOrdering::Relaxed);
                 let dumped = match stage {
                     Stage::ReclaimIndex => busy_index_round(engine),
                     Stage::ReclaimWal => busy_wal_round(engine),
+                    Stage::CompactPages => busy_compaction_round(engine),
                 };
+                crate::engine::set_slice_boundary_for_test(None);
                 if dumped {
                     dumps += 1;
                 }
@@ -250,6 +292,12 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
         stop.store(true, AtomicOrdering::Relaxed);
     });
     let wrong = std::mem::take(&mut *misses.wrong.lock().unwrap());
+    // CONTROL: values really changed address under the readers (moved into blocks by a dump, or
+    // relocated by compaction). A run where nothing moved would test no window at all.
+    let moved = (0..STABLE_KEYS)
+        .filter(|&index| string_address(&engine, &stable_key(index)) != first_addresses[index])
+        .count();
+    assert!(moved > 0, "no stable key changed address, so no relocation window was exercised");
     (
         wrong,
         misses.reads.load(AtomicOrdering::Relaxed),
@@ -260,8 +308,9 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
 
 fn assert_every_read_whole(stage: Stage) {
     let (wrong, reads, inside, dumps) = run(stage, Plant::None);
-    // CONTROLS: the busy path dumped, and the readers really were inside it.
-    assert!(dumps >= ROUNDS / 2, "the busy path wrote only {dumps} dumps in {ROUNDS} rounds");
+    // CONTROLS: the busy path did its work (a dump, or a compaction pass run to its end), and the
+    // readers really were inside it.
+    assert!(dumps >= ROUNDS / 2, "the busy path completed only {dumps} of {ROUNDS} rounds");
     assert!(inside > 100, "only {inside} of {reads} reads landed inside the apply");
     assert!(wrong.is_empty(), "{} of {reads} reads were not the acknowledged value; first: {:?}",
         wrong.len(), wrong.iter().take(10).collect::<Vec<_>>());
@@ -277,6 +326,21 @@ fn every_written_key_reads_back_while_the_index_stage_runs_its_busy_path() {
 #[test]
 fn every_written_key_reads_back_while_the_wal_stage_dumps() {
     assert_every_read_whole(Stage::ReclaimWal);
+}
+
+/// The same readers through a compaction pass: every older slab drained in slices, blocks copied
+/// with no shard guard and installed under it, the guard released between slices, paused at the
+/// first four slice boundaries of each pass.
+#[test]
+fn every_written_key_reads_back_while_compaction_relocates_it() {
+    assert_every_read_whole(Stage::CompactPages);
+}
+
+/// The instrument check for compaction: PLANTED shows a sibling's address at a slice boundary and
+/// the readers must report it.
+#[test]
+fn a_key_misaddressed_at_a_compaction_slice_boundary_is_reported_by_the_readers() {
+    assert_only_the_planted_key_reported(Stage::CompactPages, Plant::AtSliceBoundary);
 }
 
 /// The instrument check: a key pointed away from its own block for one pause is reported.
