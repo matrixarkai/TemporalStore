@@ -418,7 +418,7 @@ mod tests {
         }
     }
 
-    /// A tick runs every slot that has work, in the stage order (write-ahead log, memory, pages,
+    /// A tick runs every slot that has work, in the stage order (write-ahead log, memory, slabs,
     /// index, compaction), each slot running only its own stages. With every slot overdue, ONE
     /// tick runs all five, in that order; the next tick, with every period just restarted, runs
     /// none. Planted fault: running only the most overdue slot per tick (the old driver) leaves

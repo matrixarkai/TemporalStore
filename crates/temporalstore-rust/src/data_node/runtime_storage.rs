@@ -1125,7 +1125,7 @@ fn record_pressure_phases(
         let stale_block_pressure =
             super::compaction_stage::stale_block_pressure(&pressure, &options);
 
-        // This stage publishes dumps. Physical log retirement belongs to page collection.
+        // This stage publishes dumps. Physical log retirement belongs to slab collection.
         let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
         if options.enable_wal_reclaim && dump_pressure {
             let dump_started = std::time::Instant::now();
@@ -2585,7 +2585,7 @@ fn record_pressure_phases(
         }
         let mut ran = Vec::new();
         // EVERY STAGE THAT HAS WORK THIS TICK, IN THE ORDER THE STAGES ALWAYS RUN: write-ahead log,
-        // memory, pages, index, compaction. A slot runs when its period is due, when its last step
+        // memory, slabs, index, compaction. A slot runs when its period is due, when its last step
         // said `More`, or when an O(1) counter says it has work now; a slot with no work costs
         // nothing between its periods.
         for slot in HeavySlot::ALL {
@@ -2668,7 +2668,7 @@ fn record_pressure_phases(
             }
             HeavySlot::WalReclaim => self.wal_slot_gate(shard_id, options),
             // KEPT ON THEIR PERIOD, each behind a cap or a counter that has not landed yet:
-            // page collection until its log truncation drops only whole sealed pieces (its in-stage
+            // slab collection until its log truncation drops only whole sealed pieces (its in-stage
             // truncation stalled writers for seconds), index collection until its forced dump and
             // its prune / roll-forward reasons stop needing the lifecycle plan, and compaction until
             // a round is capped by the objects and blocks it scans.
@@ -2713,7 +2713,7 @@ fn record_pressure_phases(
     pub(crate) fn slot_work_stamp(&self, shard_id: ShardId, slot: HeavySlot) -> u64 {
         let engine = &self.inner.engine;
         match slot {
-            HeavySlot::WalReclaim => engine.write_ahead_log_store().stats_without_rescan(shard_id).last_sequence,
+            HeavySlot::WalReclaim => last_log_sequence(&engine.write_ahead_log_store(), shard_id),
             HeavySlot::Memory => engine.bucket_index_resident_bytes_gauge(shard_id),
             HeavySlot::PageGc | HeavySlot::IndexGc | HeavySlot::Compaction => 0,
         }
@@ -2730,11 +2730,7 @@ fn record_pressure_phases(
         };
         let wal = engine.write_ahead_log_store();
         let bytes = wal.appended_len_since_sequence(shard_id, claim)?;
-        let records = wal
-            .stats_without_rescan(shard_id)
-            .last_sequence
-            .saturating_add(1)
-            .saturating_sub(claim);
+        let records = last_log_sequence(&wal, shard_id).saturating_add(1).saturating_sub(claim);
         Some((records, bytes))
     }
 
@@ -4460,4 +4456,12 @@ mod page_gate_is_timed {
             assert!(timing.get("reclaim_page").is_none(), "a declined step must not claim a collection row");
         }
     }
+}
+
+/// The log's last sequence as an idle gate reads it: the writer's recorded figure, which costs a
+/// map lookup. `stats_without_rescan` answers the same number but also lists every log segment and
+/// reads each one's length, filesystem work an idle tick paid on every shard just to learn one
+/// integer. It is the fallback only before the writer has recorded a sequence.
+fn last_log_sequence(wal: &crate::wal::LocalWriteAheadLogStore, shard_id: ShardId) -> u64 {
+    wal.known_last_sequence(shard_id).unwrap_or_else(|| wal.stats_without_rescan(shard_id).last_sequence)
 }
