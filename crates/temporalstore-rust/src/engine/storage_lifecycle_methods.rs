@@ -571,7 +571,7 @@ impl TemporalEngine {
         let mut dirty_capture = None;
         #[cfg(test)]
         let mut dirty_capture_index = None;
-        let (shard_has_dirty_objects, dirty_claims, durable_items, live_items, _claims_are_summarized) = self.shards.with_state(request.shard_id, |shard| {
+        let (shard_has_dirty_objects, dirty_claims, durable_items, live_items, claims_are_summarized) = self.shards.with_state(request.shard_id, |shard| {
             shard
             .map(|shard| {
                 let (claims, all_marked_dirty) =
@@ -645,8 +645,11 @@ impl TemporalEngine {
         // So the shard is listed only for a detailed plan that asks for its summaries, because
         // that report carries them. A round's plan (`storage_lifecycle_plan_for_round`) and an
         // execution plan take no listing.
+        // STALE MEMBERSHIP STILL LISTS. A claim set whose nodes are not all marked dirty is not an
+        // authority on the dirty set, so the plan takes the summaries whatever kind it is, as it
+        // did before the claims became the ranking's source.
         let mut bucket_summaries: Option<Vec<BucketStorageSummary>> = (shard_has_dirty_objects
-            && detailed_report && with_bucket_summaries)
+            && ((detailed_report && with_bucket_summaries) || !claims_are_summarized))
             .then(|| self.bucket_storage_summaries(request.shard_id));
         // Set for every plan that saw a dirty shard and took no listing of it: a round's plan, an
         // execution plan, and a detailed plan that did not ask for summaries.
