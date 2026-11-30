@@ -5,14 +5,15 @@
 //!
 //! A dump that does not move leaves its buckets clean while the image it published still names
 //! each value by its log record. The periodic move then writes those values into blocks, drops
-//! their log registrations and re-files the buckets dirty, but writes no log record, so the
-//! buckets carry no log claim at all. Nothing holds those records by registration or by claim.
+//! their log registrations and re-files the buckets dirty. It writes no log record of its own, so
+//! each re-filed bucket takes as its claim the record its value lived in: the bucket's oldest
+//! undumped write, as a write's claim is the record it appended.
 //!
-//! What protects them is the reclaim plan: a dirty bucket that cannot name its claim refuses the
-//! whole reclaim (`slot_generation_without_durable_dump`), so no record goes until a dump covers
-//! the bucket. Here the reclaim is asked for in that state and must refuse for that reason; then
-//! the process dies before any dump and before the move's block writes reach disk, and the reopen
-//! must read every key from its log record.
+//! The claim is what holds those records now. The reclaim is asked for in that state and must not
+//! refuse for an unclaimed bucket, and must remove no record at or past the oldest claim; then the
+//! process dies before any dump and before the move's block writes reach disk, and the reopen must
+//! read every key from its log record. The planted fault `TS_PLANT_MOVE_LEAVES_NO_CLAIM` re-files
+//! at claim 0 as before and must turn this red.
 #![allow(clippy::all)]
 use super::*;
 
@@ -92,20 +93,24 @@ fn a_value_moved_after_its_dump_is_read_back_after_a_log_reclaim_and_a_crash() {
 
     let moved = engine.materialize_periodic_resident_blocks(1, 0);
     assert_eq!(moved, KEYS, "the periodic move must re-point every value");
-    // NON-VACUITY: the state under test. No registration holds the records, and the buckets the
-    // move re-dirtied name no log claim.
+    // NON-VACUITY: the state under test. No registration holds the records any more; what holds
+    // them now is the claim each re-filed bucket takes from the record its value lived in.
     assert_eq!(engine.registration_count_for_test(1), 0, "the move left registrations holding the log");
-    assert!(engine.has_dirty_bucket_without_wal_claim(1), "the move left no bucket dirty without a log claim");
+    assert!(!engine.has_dirty_bucket_without_wal_claim(1),
+        "the move re-filed a bucket dirty with no log claim: it must name the record the value lived in");
 
     let plan = engine.storage_wal_reclaim_plan(1, [], []);
     let report = engine.apply_storage_wal_reclaim(plan);
-    println!("reclaim applied {} removed {} records, blockers {:?}",
-        report.applied, report.wal_records_removed, report.plan.blocker_reasons);
-    assert!(!report.applied && report.wal_records_removed == 0,
-        "the reclaim ran with a bucket dirty at claim 0: {:?}", report.plan.blocker_reasons);
-    assert!(report.plan.blocker_reasons.iter().any(|reason| reason == "slot_generation_without_durable_dump"),
-        "the reclaim refused for another reason, so the unclaimed bucket was not what held it: {:?}",
+    println!("reclaim applied {} removed {} records, retain from {}, blockers {:?}",
+        report.applied, report.wal_records_removed, report.plan.retain_from_wal_sequence,
         report.plan.blocker_reasons);
+    // A claimed bucket does not refuse the reclaim, it bounds it: the frontier stops at the oldest
+    // claim, which is the first moved record, so every record a restart needs is kept.
+    assert!(!report.plan.blocker_reasons.iter().any(|reason| reason == "slot_generation_without_durable_dump"),
+        "the reclaim still refused for an unclaimed dirty bucket: {:?}", report.plan.blocker_reasons);
+    assert_eq!(report.wal_records_removed, 0,
+        "the reclaim removed records the moved values' buckets still claim (retain from {})",
+        report.plan.retain_from_wal_sequence);
 
     // The crash: no dump, no sync; the block bytes the move wrote are lost.
     drop(engine);

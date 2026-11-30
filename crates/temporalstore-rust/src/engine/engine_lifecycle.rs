@@ -3096,9 +3096,25 @@ impl TemporalEngine {
                     // `None` is the kind, not a default: this loop walks `shard.strings` and
                     // re-files under `"string"` with `None` four lines up, so the block it is
                     // retiring is a whole-object block and its folded key is the object id itself.
-                    shard
+                    let record = shard
                         .wal_resident_blocks
                         .remove(&super::block_in_wal::wal_resident_key(object_id, None));
+                    // THE RE-FILED BUCKET NAMES THE RECORD THE VALUE LIVED IN AS ITS CLAIM, the
+                    // way a write names the record it appended. The image the last dump published
+                    // still names this value by that record, so until a dump covers the bucket
+                    // the record is what a restart reads, and the bucket's oldest undumped write is
+                    // that record. Without it the bucket was dirty at claim 0: invisible to the
+                    // undumped-log gate and refusing the whole log reclaim until something dumped it.
+                    // Only when unset, as on the write path: the claim is the OLDEST such record.
+                    #[cfg(test)]
+                    let record = record.filter(|_| std::env::var_os("TS_PLANT_MOVE_LEAVES_NO_CLAIM").is_none());
+                    if let Some(record) = record.filter(|record| record.sequence != 0) {
+                        if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
+                            if bucket.dirty() && bucket.first_dirty_wal_sequence == 0 {
+                                bucket.first_dirty_wal_sequence = record.sequence;
+                            }
+                        }
+                    }
                     // Keep retirement under the same lock as publication, so it cannot
                     // remove a registration installed by a subsequent writer.
                     super::block_in_wal::deregister(&self.block_store, shard_id, object_id, None);

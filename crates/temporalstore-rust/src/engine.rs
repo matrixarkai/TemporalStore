@@ -3852,6 +3852,24 @@ impl TemporalEngine {
         self.clear_dumped_bucket_dirty_state(shard_id, &manifest);
     }
 
+    /// Every dirty bucket forgets its log claim, as a replayed owner whose claim is unknown does:
+    /// the one source of a claim-0 dirty bucket left once the periodic move files its claim.
+    /// Returns how many buckets it left at claim 0.
+    #[cfg(test)]
+    pub(crate) fn forget_dirty_claims_for_test(&self, shard_id: ShardId) -> usize {
+        self.shards.with_state_mut(shard_id, |state| {
+            let Some(shard) = state else { return 0 };
+            let dirty: Vec<u32> = shard.bucket_index.bucket_map.dirty_buckets_by_claim()
+                .iter().map(|(_, bucket)| *bucket).collect();
+            for bucket in &dirty {
+                if let Some(mut node) = shard.bucket_index.bucket_map.get_mut(bucket) {
+                    node.first_dirty_wal_sequence = 0;
+                }
+            }
+            dirty.len()
+        })
+    }
+
     pub fn oldest_dirty_claim(&self, shard_id: ShardId) -> Option<u64> {
         match self.shards.gauges(shard_id).oldest_dirty_claim.load(std::sync::atomic::Ordering::Relaxed) {
             0 => None,

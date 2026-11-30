@@ -3,20 +3,22 @@
 
 //! A DIRTY BUCKET WITH NO LOG CLAIM IS DUMPED BY THE RECLAIM_WAL STAGE.
 //!
-//! The periodic move re-files a clean bucket dirty without writing a log record, so the bucket
-//! names no log claim and adds nothing to the undumped bytes or records the stage's gate reads.
-//! A dirty bucket holds the log's reclaim frontier at its manifest, so unless something dumps it
-//! the log is never trimmed past that point. The stage now opens for such a bucket itself, under
-//! its per-round cap. An open round also runs the periodic move, which can leave another bucket
-//! dirty at claim 0, so with writes stopped the dirty set must clear within
-//! ceil(log-resident values / cap) + ceil(buckets / cap) rounds.
+//! A bucket dirty at claim 0 adds nothing to the undumped bytes or records the stage's gate reads,
+//! and a dirty bucket holds the log's reclaim frontier at its manifest, so unless something dumps
+//! it the log is never trimmed past that point. The stage opens for such a bucket itself, under its
+//! per-round cap, and with writes stopped every claim-0 bucket must be dumped within
+//! ceil(claim-0 buckets / cap) rounds.
 //!
-//! Replay is the other source of a claim-0 dirty bucket: a replayed owner whose claim is unknown
-//! stays dirty at claim 0, and only a dump clears it, so the trigger dumps those as well.
+//! The periodic move no longer makes one: it re-files a bucket with the record its value lived in
+//! as the claim, as a write names the record it appended. Replay is the source left: a replayed
+//! owner whose claim is unknown stays dirty at claim 0 until a dump clears it. The test makes that
+//! state with `forget_dirty_claims_for_test` after a move, so the buckets are dirty with no dirty
+//! object, as a move leaves them, and at claim 0, as replay leaves them.
 //!
-//! Planted faults, each of which must turn this red: `TS_PLANT_NO_UNCLAIMED_TRIGGER` removes the
-//! trigger, and `TS_PLANT_RANK_ONLY_WITH_DIRTY_OBJECTS` ranks dirty buckets only when an object is
-//! dirty, which leaves a bucket re-filed by the move out of every plan.
+//! Planted faults, each of which must turn this red: `TS_PLANT_MOVE_LEAVES_NO_CLAIM` re-files at
+//! claim 0, `TS_PLANT_NO_UNCLAIMED_TRIGGER` removes the trigger, and
+//! `TS_PLANT_RANK_ONLY_WITH_DIRTY_OBJECTS` ranks dirty buckets only when an object is dirty, which
+//! leaves a bucket with no dirty object out of every plan.
 #![allow(clippy::all)]
 use super::*;
 
@@ -62,14 +64,15 @@ fn a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage() {
         assert!(response.status.ok, "write {item}: {:?}", response.status);
     }
     engine.dump_without_moving_for_test(1, 0..=LAST_BUCKET);
-    // ONE CAP'S WORTH MOVES, the rest stays log-resident: every round the trigger opens runs the
-    // periodic move again, which re-dirties more buckets at claim 0, so the drain has to outlast
-    // the move as well as the dump.
-    assert_eq!(engine.materialize_periodic_resident_blocks(1, CAP), CAP, "the bounded move did not move a cap's worth");
-    let resident = engine.wal_resident_block_count(1);
-    // NON-VACUITY: the move re-dirtied buckets that name no log claim, and values remain to move.
-    assert!(engine.has_dirty_bucket_without_wal_claim(1), "the move left no bucket dirty without a log claim");
-    assert!(resident > CAP, "only {resident} values left log-resident; the move-driven re-dirtying is not exercised");
+    // Every value moves, so no later round's move re-files anything.
+    assert_eq!(engine.materialize_periodic_resident_blocks(1, 0), KEYS, "the move did not move every value");
+    // THE MOVE NAMES ITS CLAIM: every bucket it re-filed is dirty under the record it moved from.
+    assert!(!engine.has_dirty_bucket_without_wal_claim(1),
+        "the move re-filed a bucket dirty with no log claim; it must name the record the value lived in");
+    // Replay's state: the same buckets, at claim 0.
+    let unclaimed = engine.forget_dirty_claims_for_test(1);
+    assert!(unclaimed > CAP, "only {unclaimed} buckets dirty; the cap is not exercised");
+    assert!(engine.has_dirty_bucket_without_wal_claim(1));
 
     // The stage alone, at its shipped gate: nothing but the unclaimed buckets can open it.
     let wal_stage_only = StorageManagerOptions {
@@ -85,32 +88,25 @@ fn a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage() {
     let mut report = runtime.run_storage_manager_once(1, wal_stage_only.clone());
     assert!(report.status.ok, "{report:?}");
     let dirty = report.pressure.dirty_bucket_count;
-    assert!(dirty >= 1, "the move left nothing dirty");
+    assert!(dirty >= 1, "the round saw nothing dirty");
     assert_eq!(runtime.stats().storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty, 1,
         "round 1 must dump for the unclaimed buckets, and only for them (the gate itself stayed shut)");
-    // TERMINATION: with writes stopped, each open round moves at most a cap of values and dumps
-    // at most a cap of buckets, so the moves run out within ceil(resident / cap) rounds and the
-    // buckets they leave dirty within ceil(every bucket / cap) more.
-    let buckets = LAST_BUCKET as usize + 1;
-    let bound = (resident + CAP - 1) / CAP + (buckets + CAP - 1) / CAP;
+    // TERMINATION: with writes stopped and nothing left to move, each open round dumps at most a
+    // cap of buckets, so the claim-0 set is gone within ceil(claim-0 buckets / cap) rounds.
+    let bound = (unclaimed + CAP - 1) / CAP;
     let mut rounds = 1usize;
     let mut trail = vec![dirty];
-    loop {
+    while engine.has_dirty_bucket_without_wal_claim(1) {
         report = runtime.run_storage_manager_once(1, wal_stage_only.clone());
         assert!(report.status.ok, "{report:?}");
         trail.push(report.pressure.dirty_bucket_count);
-        if report.pressure.dirty_bucket_count == 0 {
-            break;
-        }
         rounds += 1;
-        assert!(rounds <= bound, "dirty buckets remain after {rounds} capped rounds \
-            (resident {resident}, cap {CAP}, bound {bound}); dirty at the start of each round: {trail:?}");
+        assert!(rounds <= bound, "claim-0 buckets remain after {rounds} capped rounds \
+            (claim-0 {unclaimed}, cap {CAP}, bound {bound}); dirty at the start of each round: {trail:?}");
     }
     let stats = runtime.stats();
-    println!("resident {resident} dirty {dirty} cap {CAP} bound {bound}: cleared in {rounds} rounds; \
-        still resident {}; trail {trail:?}", engine.wal_resident_block_count(1));
+    println!("claim-0 {unclaimed} cap {CAP} bound {bound}: cleared in {rounds} rounds; trail {trail:?}");
     assert_eq!(stats.storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty, rounds as u64);
-    assert!(!engine.has_dirty_bucket_without_wal_claim(1));
     let metrics = crate::data_node::data_node_storage_lifecycle_metrics(&stats);
     assert_eq!(metrics.get("storage_manager_wal_stage_dump_forced_unclaimed_dirty_count").copied(), Some(rounds as u64));
 }
