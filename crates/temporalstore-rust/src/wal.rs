@@ -573,6 +573,9 @@ pub(crate) fn every_result_can_be_found_again(
 #[cfg(test)]
 #[path = "wal_recovery_coverage_tests.rs"]
 mod recovery_coverage_tests;
+#[cfg(test)]
+#[path = "wal/whole_sealed_pieces_tests.rs"]
+mod whole_sealed_pieces_tests;
 
 #[cfg(test)]
 mod every_result_can_be_found_again_tests {
@@ -4274,6 +4277,61 @@ impl LocalWriteAheadLogStore {
         Ok(report)
     }
 
+    /// As [`gc_before_sequence`](Self::gc_before_sequence), but only WHOLE SEALED PIECES go: the
+    /// covered pieces below the retain point are unlinked, oldest first, stopping at the first
+    /// piece that still holds a record at or above it (and at the per-pass piece cap), and the
+    /// ACTIVE piece is never scanned, copied or renamed. Records below the retain point that
+    /// still share the active piece with live ones stay until that piece rolls.
+    ///
+    /// This is the pass a periodic stage runs. The full pass rewrites the active piece every time
+    /// (scan for the split, copy the survivors, fsync, rename): that rewrite was the whole of the
+    /// block-reclaim stage's longest round. A sealed piece is never written again, so unlinking it needs
+    /// no copy, takes nothing a writer waits for beyond the listing, and leaves the active piece's
+    /// descriptor and roll epoch untouched.
+    pub fn gc_whole_sealed_pieces_before_sequence(
+        &self,
+        shard_id: ShardId,
+        retain_from_sequence: u64,
+        durable_index: &DurableIndexAnchor,
+    ) -> Result<WriteAheadLogGcReport, WriteAheadLogError> {
+        let ceiling = if durable_index.shard_id() == shard_id {
+            durable_index.through_sequence().saturating_add(1)
+        } else {
+            0
+        };
+        let clamped = retain_from_sequence > ceiling;
+        let mut report =
+            self.gc_before_sequence_in(shard_id, retain_from_sequence.min(ceiling), true)?;
+        report.retain_from_sequence = retain_from_sequence;
+        report.clamped_by_durable_index = clamped;
+        Ok(report)
+    }
+
+    /// The roll epoch of this shard's active piece. A pass that rewrites the active piece moves
+    /// it; a pass that only unlinks sealed pieces must not.
+    #[cfg(test)]
+    pub(crate) fn gc_epoch_for_test(&self, shard_id: ShardId) -> u64 {
+        self.shard_writer(shard_id)
+            .lock_inner_raw()
+            .gc_epoch_by_shard
+            .get(&shard_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The last sequence each SEALED piece of this shard holds, oldest piece first. The active
+    /// piece is left out.
+    #[cfg(test)]
+    pub(crate) fn sealed_piece_last_sequences_for_test(&self, shard_id: ShardId) -> Vec<u64> {
+        let root = self.shard_writer(shard_id).lock_inner_raw().root.clone();
+        let active = write_ahead_log_path(&root, shard_id);
+        wal_segment_paths(&root, shard_id)
+            .into_iter()
+            .filter(|path| *path != active && path.exists())
+            .map(|path| last_wal_sequence_in(&path).map(|(last, _)| last).unwrap_or(0))
+            .collect()
+    }
+
     /// [`gc_before_sequence`](Self::gc_before_sequence) without the durable-index clamp,
     /// subject only to the tail-continuity and block-retention floors below.
     ///
@@ -4283,6 +4341,17 @@ impl LocalWriteAheadLogStore {
         &self,
         shard_id: ShardId,
         retain_from_sequence: u64,
+    ) -> Result<WriteAheadLogGcReport, WriteAheadLogError> {
+        self.gc_before_sequence_in(shard_id, retain_from_sequence, false)
+    }
+
+    /// The pass itself. `whole_sealed_pieces_only` stops it after the covered sealed pieces are
+    /// unlinked; see [`Self::gc_whole_sealed_pieces_before_sequence`].
+    fn gc_before_sequence_in(
+        &self,
+        shard_id: ShardId,
+        retain_from_sequence: u64,
+        whole_sealed_pieces_only: bool,
     ) -> Result<WriteAheadLogGcReport, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
         // THE MUTEX IS HELD FOR A DECISION AND A SWAP, NOT FOR THE WORK.
@@ -4346,6 +4415,25 @@ impl LocalWriteAheadLogStore {
         // the mutex cannot disagree with the unlinks about the prefix.
         let (dropped_segments, dropped_bytes) =
             drop_covered_wal_segments(&plan.root, shard_id, plan.effective_retain)?;
+        if whole_sealed_pieces_only {
+            // The covered pieces are gone from the directory; a reader that cached the listing
+            // must not be sent to one of them. The active piece is left exactly as it is.
+            drop(source);
+            writer.lock_inner().point_readers.clear_shard(shard_id);
+            return Ok(WriteAheadLogGcReport {
+                shard_id,
+                retain_from_sequence,
+                effective_retain_from_sequence: plan.effective_retain,
+                clamped_by_block_retention: plan.clamped_by_block_retention,
+                bytes_before: plan.bytes_before,
+                bytes_after: plan.bytes_before,
+                base_offset: plan.base_offset,
+                dropped_segments,
+                dropped_segment_bytes: dropped_bytes,
+                full_scans_under_mutex,
+                ..WriteAheadLogGcReport::default()
+            });
+        }
 
         // One line at a time. A log is not bounded by memory, so neither this search nor the
         // copy below may hold it. The handle was opened under the mutex, so it names the piece
@@ -6157,7 +6245,23 @@ fn resolve_last_sequence_for_append_known(
 /// 1024 is ~0.5 s of held lock at the measured rate and drains a backlog like that in one pass. It
 /// stays a bound rather than becoming unlimited, so a pathological backlog is still spread over
 /// several passes instead of stalling every writer at once.
+#[cfg(test)]
+thread_local! {
+    static WAL_RECLAIM_MAX_SEGMENTS_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Cap the pieces one reclaim pass may unlink, on THIS thread only. `None` restores the default.
+#[cfg(test)]
+pub(crate) fn set_wal_reclaim_max_segments_for_test(cap: Option<usize>) {
+    WAL_RECLAIM_MAX_SEGMENTS_OVERRIDE.with(|cell| cell.set(cap));
+}
+
 fn wal_reclaim_max_segments_per_pass() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = WAL_RECLAIM_MAX_SEGMENTS_OVERRIDE.with(std::cell::Cell::get) {
+        return cap;
+    }
     std::env::var("TS_WAL_RECLAIM_MAX_SEGMENTS_PER_PASS")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())

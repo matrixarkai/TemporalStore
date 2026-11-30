@@ -4200,13 +4200,52 @@ fn the_periodic_loop_actually_reclaims_the_write_ahead_log() {
     }
     let records = cadence().min_undumped_wal_records as usize + 256;
 
+    // THE PERIODIC PASS DROPS ONLY WHOLE SEALED PIECES, oldest first, stopping at the first piece
+    // that still holds a record the dump does not cover, and never rewrites the active piece. So the
+    // fixture rolls small pieces: at the shipped 256 KiB roll these records sit in the active piece
+    // alone, and there is nothing a whole-pieces pass may take. Records below the floor that share
+    // the active piece with live ones wait for that piece to roll.
+    //
+    // This guard used to assert that the rounds shrink a log held entirely in the active piece,
+    // which pinned the active-piece rewrite the periodic pass no longer does.
+    crate::wal::set_wal_segment_bytes_for_test(Some(4 * 1024));
     let engine = build(records);
     let before = record_count(&engine);
+    let sealed_before = engine.write_ahead_log_store().sealed_piece_last_sequences_for_test(1).len();
+    assert!(sealed_before >= 2, "the fixture sealed only {sealed_before} pieces");
+    let epoch_before = engine.write_ahead_log_store().gc_epoch_for_test(1);
     let engine = run(engine, cadence());
     let after = record_count(&engine);
     assert!(
         after < before,
-        "the periodic loop must reclaim the log it dumps: {before} records before, {after} after"
+        "the periodic loop must reclaim the sealed pieces the dump covers: {before} records before, {after} after"
+    );
+    let sealed_after = engine.write_ahead_log_store().sealed_piece_last_sequences_for_test(1).len();
+    assert!(
+        sealed_after < sealed_before,
+        "no sealed piece was dropped: {sealed_before} sealed pieces before the rounds, {sealed_after} after"
+    );
+    // THE RETAIN POINT IS THE PLAN'S, NOT THE DUMP FRONTIER. The plan holds the log from the oldest
+    // record a dirty bucket still needs, which can sit well below the newest dump's sequence; the
+    // pass truncates to that point and no further. Measured on this fixture: frontier 1256, sealed
+    // pieces ending 210..1230 correctly kept.
+    let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
+    assert!(plan.safe_to_reclaim, "the plan refused after the rounds: {:?}", plan.blocker_reasons);
+    let retain = plan.retain_from_wal_sequence;
+    let below: Vec<u64> = engine
+        .write_ahead_log_store()
+        .sealed_piece_last_sequences_for_test(1)
+        .into_iter()
+        .filter(|last| *last < retain)
+        .collect();
+    assert!(
+        below.is_empty(),
+        "every sealed piece wholly below the retain point {retain} must be dropped; left with last sequences {below:?}"
+    );
+    assert_eq!(
+        engine.write_ahead_log_store().gc_epoch_for_test(1),
+        epoch_before,
+        "the periodic pass rewrote the active piece"
     );
 
     // CONTROL: the same rounds with the stage switched off must reclaim NOTHING. Without this,
@@ -4220,6 +4259,7 @@ fn the_periodic_loop_actually_reclaims_the_write_ahead_log() {
         control_after, control_before,
         "with page collection disabled nothing may shrink the log: {control_before} -> {control_after}"
     );
+    crate::wal::set_wal_segment_bytes_for_test(None);
 }
 
 /// A retention cursor handed to the loop a server actually starts must reach all three decisions.
@@ -13230,7 +13270,7 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
     // Overwrites, so records genuinely become garbage and the index log has something to reclaim.
     const SPACE: usize = 100;
 
-    fn run(gate_bytes: u64) -> (usize, usize, usize, usize) {
+    fn run(gate_bytes: u64) -> (usize, usize, usize, usize, usize) {
         let dir = tempfile::tempdir().unwrap();
         let open = || {
             let engine = TemporalEngine::with_local_dirs(
@@ -13255,6 +13295,7 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
         let wal_records;
         let index_records;
         let manifests;
+        let sealed_pieces;
         {
             let runtime = DataNodeRuntime::new_without_workers_with_options(
                 open(),
@@ -13281,6 +13322,20 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
                 }
                 runtime.run_storage_manager_once(1, options.clone());
             }
+            // A TAIL WRITTEN AFTER THE LAST ROUND, so pieces seal ABOVE the last dump: no round may
+            // drop them, and the reopen has to replay across them. Without it every sealed piece
+            // the rounds produced sits below a dump and is gone, and the reopen replays the active
+            // piece alone -- which is what a lone active piece would have tested before.
+            for index in 0..600 {
+                let response = runtime.engine().execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("reopen-{:05}", index % SPACE),
+                        value: vec![b'v'; 64],
+                    },
+                });
+                assert!(response.status.ok, "tail write: {:?}", response.status);
+            }
             wal_records = runtime
                 .engine()
                 .write_ahead_log_store()
@@ -13294,6 +13349,11 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
                 .map(|records| records.len())
                 .unwrap_or(0);
             manifests = runtime.engine().list_bucket_dump_manifests(1).len();
+            sealed_pieces = runtime
+                .engine()
+                .write_ahead_log_store()
+                .sealed_piece_last_sequences_for_test(1)
+                .len();
         }
         let reopened = open();
         let mut readable = 0usize;
@@ -13309,11 +13369,22 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
                 "cold read {index} returned the wrong value");
             readable += 1;
         }
-        (wal_records, readable, index_records, manifests)
+        (wal_records, readable, index_records, manifests, sealed_pieces)
     }
 
-    let (ungated_wal, ungated_readable, ungated_index, ungated_manifests) = run(u64::MAX);
-    let (gated_wal, gated_readable, gated_index, gated_manifests) = run(1);
+    // SMALL PIECES, so the gated rounds have sealed pieces to drop. The periodic pass drops only
+    // whole sealed pieces and never rewrites the active one; at the shipped 256 KiB roll these 600
+    // records sit in the active piece alone and no round may take any of them.
+    crate::wal::set_wal_segment_bytes_for_test(Some(4 * 1024));
+    let (ungated_wal, ungated_readable, ungated_index, ungated_manifests, _) = run(u64::MAX);
+    let (gated_wal, gated_readable, gated_index, gated_manifests, gated_sealed) = run(1);
+    crate::wal::set_wal_segment_bytes_for_test(None);
+    // The tail sealed pieces above the last dump, which the rounds may not drop: with one kept
+    // beside the active piece, the reopen replays across more than one piece.
+    assert!(
+        gated_sealed >= 1,
+        "no sealed piece is left above the last dump, so the reopen replayed the active piece alone"
+    );
     eprintln!("ungated wal={ungated_wal} index={ungated_index} manifests={ungated_manifests}; gated wal={gated_wal} index={gated_index} manifests={gated_manifests}");
     assert_eq!(ungated_readable, SPACE, "a reopen lost keys under a gate no round crossed");
     assert_eq!(gated_readable, SPACE, "a reopen lost keys under a gate every round crossed");
