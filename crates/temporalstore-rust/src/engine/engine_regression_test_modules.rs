@@ -607,6 +607,8 @@ mod an_expiry_sweep_that_fails_is_counted;
 mod a_real_slab_block_lost_after_the_ack_is_read_from_its_log_record;
 #[path = "tests/the_dirty_only_reclaim_plan_equals_the_whole_plan.rs"]
 mod the_dirty_only_reclaim_plan_equals_the_whole_plan;
+#[path = "tests/a_released_hash_bucket_reloads_exactly.rs"]
+mod a_released_hash_bucket_reloads_exactly;
 #[path = "tests/the_reclaim_plan_listing_holds_the_shard_for_a_bounded_slice.rs"]
 mod the_reclaim_plan_listing_holds_the_shard_for_a_bounded_slice;
 #[path = "tests/the_reclaim_plan_listing_in_reads_matches_one_read.rs"]
