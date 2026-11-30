@@ -2890,6 +2890,10 @@ struct IndexLogInner {
     active_span_by_shard: HashMap<ShardId, ActiveIndexSegment>,
     // Append-maintained sequence/frame ends, never record payloads.
     active_gate_records_by_shard: HashMap<ShardId, ActiveIndexGateRecords>,
+    /// The piece being written: its path and on-disk length, MAINTAINED rather than asked of the
+    /// filesystem. Set from one `stat` the first time it is needed after the stream opens or the
+    /// piece is replaced (roll, rewrite), then advanced by every append. See `active_piece_len`.
+    active_len_by_shard: HashMap<ShardId, (PathBuf, u64)>,
     /// Every SEALED piece of each shard, in log order, so the index-GC gate is arithmetic over
     /// memory instead of a directory listing and a `stat` per piece. Built by one listing the first
     /// time a shard's gate is asked and updated at the seal and unlink boundaries. A successful
@@ -3123,6 +3127,7 @@ impl IndexLogInner {
         self.file_durability = None;
         self.active_span_by_shard.remove(&self.shard_id);
         self.active_gate_records_by_shard.remove(&self.shard_id);
+        self.active_len_by_shard.remove(&self.shard_id);
     }
 
     fn roll_active_piece(
@@ -3433,7 +3438,7 @@ fn log_len_bytes_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> u64 {
         // exactly when there is most to dump.
         //
         // The sealed pieces come from the ledger (no directory listing, no `stat` per piece once
-        // the shard's ledger is kept) and the piece being written costs one `stat`. Equal to
+        // the shard's ledger is kept) and the piece being written is its maintained length. Equal to
         // `index_log_total_bytes`, which the test over the ledger compares it against.
         inner.ensure_sealed_ledger(shard_id);
         let sealed = inner
@@ -3441,10 +3446,8 @@ fn log_len_bytes_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> u64 {
             .get(&shard_id)
             .map(SealedLedger::bytes)
             .unwrap_or(0);
-        let active = index_log_path(&inner.root, shard_id)
-            .metadata()
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        let path = index_log_path(&inner.root, shard_id);
+        let active = active_piece_len(inner, shard_id, &path).unwrap_or(0);
         sealed.saturating_add(active)
     }
 }
@@ -3559,6 +3562,7 @@ impl LocalIndexLogStore {
                 last_sequence_by_shard: HashMap::new(),
                 active_span_by_shard: HashMap::new(),
                 active_gate_records_by_shard: HashMap::new(),
+                active_len_by_shard: HashMap::new(),
                 sealed_ledger_by_shard: HashMap::new(),
                 catalog_prefix_cursor: None,
                 sealed_catalog_inventory_verified: false,
@@ -4625,16 +4629,17 @@ impl LocalIndexLogStore {
             // ledger is regular (see `SealedLedger`).
             ledger.summarize(&mut summary, retain_from_sequence);
         }
-        // The piece being written: one `stat`, then the append-maintained record boundaries when they
-        // still describe the file, or one walk of the piece (at most the rolling threshold).
-        if let Ok(metadata) = active.metadata() {
+        // The piece being written: its maintained length, then the append-maintained record
+        // boundaries when they still describe the file, or one walk of the piece (at most the
+        // rolling threshold).
+        if let Some(active_len) = active_piece_len(&mut inner, shard_id, &active) {
             summary.pieces += 1;
-            summary.bytes = summary.bytes.saturating_add(metadata.len());
+            summary.bytes = summary.bytes.saturating_add(active_len);
             let mut tally = IndexLogReadTally::start();
             let cached = inner
                 .active_gate_records_by_shard
                 .get(&shard_id)
-                .filter(|cached| cached.path == active && cached.len == metadata.len())
+                .filter(|cached| cached.path == active && cached.len == active_len)
                 .map(|cached| {
                     let removable = cached
                         .records
@@ -4698,7 +4703,7 @@ impl LocalIndexLogStore {
                             gate_records.clear();
                         }
                     }
-                    if cacheable && consumed == metadata.len() {
+                    if cacheable && consumed == active_len {
                         inner.active_gate_records_by_shard.insert(shard_id, ActiveIndexGateRecords {
                             path: active.clone(),
                             len: consumed,
@@ -5874,6 +5879,19 @@ fn active_index_log(root: &Path, shard_id: ShardId) -> (PathBuf, u64) {
     (renamed, 0)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Times THIS THREAD had `active_piece_len` ask the filesystem for the active piece's length
+    /// because no maintained length was held. Per thread, like `TAIL_SCANS`.
+    static ACTIVE_LEN_STATS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has had to `stat` the active piece for its length.
+#[cfg(test)]
+pub(crate) fn active_len_stats_on_this_thread() -> u64 {
+    ACTIVE_LEN_STATS.with(std::cell::Cell::get)
+}
+
 thread_local! {
     /// Times THIS THREAD asked `stats` or `stats_without_rescan` to read a piece back for its last
     /// sequence. Per thread, so a probe counts its own reads and not a neighbouring test's.
@@ -6198,6 +6216,48 @@ struct ActiveIndexGateRecords {
     records: Vec<(u64, u64)>,
 }
 
+/// The on-disk length of the piece being written, or `None` when there is no such file.
+///
+/// A MAINTAINED VALUE, NOT A `stat` PER ASK. The gate and the log-length readers ran on every
+/// maintenance round and each paid a `stat` for a number this stream already knows: every byte of
+/// the active piece is written by `write_active_frames`, which records the new length in
+/// `note_active_append`, and every replacement of the piece (roll, collection rewrite) goes
+/// through `invalidate_active_piece`, which forgets it. The append rollback truncates back to the
+/// length recorded before the failed write, so it leaves the recorded length right. One `stat`
+/// establishes the length after the stream opens or the piece is replaced, and every append
+/// re-establishes it from the length the append itself read.
+///
+/// Tests check the maintained length against the file on every ask, so a writer that bypasses
+/// the stream shows up as a failure there instead of a wrong gate here.
+fn active_piece_len(inner: &mut IndexLogInner, shard_id: ShardId, path: &Path) -> Option<u64> {
+    if let Some((held, len)) = inner.active_len_by_shard.get(&shard_id) {
+        if held.as_path() == path {
+            #[cfg(test)]
+            {
+                let on_disk = path.metadata().map(|metadata| metadata.len()).ok();
+                assert_eq!(
+                    on_disk,
+                    Some(*len),
+                    "the maintained active-piece length disagrees with the file at {}",
+                    path.display()
+                );
+            }
+            return Some(*len);
+        }
+    }
+    #[cfg(test)]
+    ACTIVE_LEN_STATS.with(|cell| cell.set(cell.get().saturating_add(1)));
+    let len = path.metadata().ok()?.len();
+    // KEPT ONLY ONCE THE TAIL IS VERIFIED. Until `last_sequence_at` has run for this shard the
+    // piece may end in a torn frame that the probe will trim, and a length taken before the trim
+    // would outlive it. After the probe a torn tail can only come from an append whose rollback
+    // also failed, and that sets `failed_append`, which every reader checks first.
+    if inner.last_sequence_by_shard.contains_key(&shard_id) {
+        inner.active_len_by_shard.insert(shard_id, (path.to_path_buf(), len));
+    }
+    Some(len)
+}
+
 fn note_active_gate_append(
     inner: &mut IndexLogInner,
     shard_id: ShardId,
@@ -6270,6 +6330,9 @@ fn note_active_append(
     carries_content: bool,
 ) {
     note_active_gate_append(inner, shard_id, path, previous_len, written_len, sequence);
+    inner
+        .active_len_by_shard
+        .insert(shard_id, (path.to_path_buf(), previous_len.saturating_add(written_len)));
     let anchor = if applied_wal_sequence.is_none() && carries_content {
         INDEX_SEGMENT_UNREFLECTED
     } else {
