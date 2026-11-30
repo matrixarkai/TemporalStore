@@ -1145,11 +1145,23 @@ fn record_pressure_phases(
                 shard_id, options.max_dump_buckets_per_round,
             );
             wal_reclaim_round.moved_blocks = moved_blocks;
+            // INTERIM: AT THE SHIPPED CAP, EVERY DIRTY BUCKET. A dump still writes the shard's WHOLE
+            // index image however few buckets it selects, so a capped dump costs what an uncapped
+            // one does and the cap only multiplies image writes; capped at the shipped 200, a 100k
+            // run's dump floor fell behind its writes and the log stopped trimming. Until a dump
+            // writes only the buckets it selects, a round at the shipped cap dumps them all. A cap a
+            // caller set explicitly is still honoured. The planted switch
+            // `TS_PLANT_WAL_STAGE_KEEPS_SHIPPED_DUMP_CAP` keeps the shipped cap.
+            let shipped_cap = options.max_dump_buckets_per_round
+                == crate::engine::reports::DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND;
+            #[cfg(test)]
+            let shipped_cap = shipped_cap && std::env::var_os("TS_PLANT_WAL_STAGE_KEEPS_SHIPPED_DUMP_CAP").is_none();
+            let dump_cap = if shipped_cap { 0 } else { options.max_dump_buckets_per_round };
             let response = self.apply_storage_lifecycle_with_report_details(StorageLifecycleRequest {
                 item_amplification_full_dump_ppm: 0,
                 shard_id,
                 selected_dump_buckets: Vec::new(),
-                max_dump_buckets_per_round: options.max_dump_buckets_per_round,
+                max_dump_buckets_per_round: dump_cap,
                 // Opened only by an unclaimed bucket or by an index log over its floor:
                 // thresholds of zero, which the plan's own gate (`dump_gate_delays`) reads
                 // as "never wait".
