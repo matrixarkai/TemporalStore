@@ -774,7 +774,7 @@ fn what_a_live_key_costs_in_the_index_at_two_corpus_sizes() {
             let bucket_map_bytes = deep_heap_bytes(&shard.bucket_index.bucket_map);
             let lookup_bytes = deep_heap_bytes(&shard.bucket_index.object_block_lookup);
             let expiry_bytes =
-                deep_heap_bytes(shard.expires_at_ms()) + deep_heap_bytes(&shard.expiry_by_deadline);
+                deep_heap_bytes(shard.expires_at_ms()) + deep_heap_bytes(&shard.expiry_by_bucket.entries);
             let core_rest_bytes = deep_heap_bytes(&shard.bucket_index)
                 .saturating_sub(bucket_map_bytes)
                 .saturating_sub(lookup_bytes);
@@ -1327,7 +1327,7 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
             let dirty_bytes = deep_heap_bytes(&shard.dirty_objects);
             let recency_bytes = deep_heap_bytes(&shard.bucket_recency);
             let expiry_bytes = deep_heap_bytes(shard.expires_at_ms())
-                + deep_heap_bytes(&shard.expiry_by_deadline);
+                + deep_heap_bytes(&shard.expiry_by_bucket.entries);
             let whole_bytes = deep_heap_bytes(shard);
             let (arc_bytes, arc_count) = arc_payload_bytes(&shard.bucket_index);
             let (dirty_arc_bytes, dirty_arc_count, _shared) = dirty_arc_payload_bytes(shard);
@@ -2351,7 +2351,7 @@ fn census_bytes(shard: &crate::engine::state::ShardState) -> Vec<(&'static str, 
         ("dirty_objects", deep_heap_bytes(&shard.dirty_objects)),
         ("bucket_recency", deep_heap_bytes(&shard.bucket_recency)),
         ("expires_at_ms", deep_heap_bytes(shard.expires_at_ms())),
-        ("expiry_by_deadline", deep_heap_bytes(&shard.expiry_by_deadline)),
+        ("expiry_by_bucket", deep_heap_bytes(&shard.expiry_by_bucket.entries)),
         ("wal_resident_blocks", deep_heap_bytes(&shard.wal_resident_blocks)),
         ("bucket-index Arc<str> payloads", arc_bytes),
         ("dirty-index Arc<str> payloads", dirty_arc_bytes),
@@ -2628,7 +2628,7 @@ fn how_many_structures_hold_an_entry_for_one_object() {
             let dirty_n = shard.dirty_objects.len();
             let recency_n = shard.bucket_recency.len();
             let expiry_n = shard.expires_at_ms().len();
-            let deadline_n = shard.expiry_by_deadline.len();
+            let deadline_n = shard.expiry_by_bucket.len();
             let wal_n = shard.wal_resident_blocks.len();
             let buckets_now = shard.bucket_index.bucket_map.values().count();
             let blocks_now: usize =
@@ -2650,7 +2650,7 @@ fn how_many_structures_hold_an_entry_for_one_object() {
                     "dirty_objects" => (dirty_n, "dirty object"),
                     "bucket_recency" => (recency_n, "BUCKET"),
                     "expires_at_ms" => (expiry_n, "deadline"),
-                    "expiry_by_deadline" => (deadline_n, "deadline"),
+                    "expiry_by_bucket" => (deadline_n, "deadline"),
                     "wal_resident_blocks" => (wal_n, "log-resident block"),
                     _ => (live_keys, "live key"),
                 };
@@ -2784,7 +2784,7 @@ fn the_index_footprint_stays_inside_its_measured_bracket() {
     /// HOW MANY STRINGS CARRY A DEADLINE, and the reason this corpus has any at all.
     ///
     /// WHAT THE FIXTURE COULD NOT SEE BEFORE. The seed issued `StringSet` and `FeatureAppend`
-    /// only, and `StringSet` carries no TTL -- so `expires_at_ms` and `expiry_by_deadline` were
+    /// only, and `StringSet` carries no TTL -- so `expires_at_ms` and `expiry_by_bucket` were
     /// EMPTY here. That matters because the consolidation's trade is exactly those two maps: a
     /// slot is sixteen bytes wider than the bare address it replaces, and those bytes are the
     /// deadline, flags and model id that a later change fills so a key's deadline entry can stop
@@ -2812,7 +2812,7 @@ fn the_index_footprint_stays_inside_its_measured_bracket() {
     // WHAT THE DELTA IS, STATED NO MORE STRONGLY THAN IT CAN BE. It is the delta OF THE CORPUS
     // CHANGE -- 1,888,288 B for 20,000 deadlines -- of which the two deadline maps' node space is
     // 1,883,344 B measured separately: 45.2 B per deadline in `expires_at_ms` and 48.9 B per
-    // deadline in the ordered `expiry_by_deadline`. It is NOT "the cost of a deadline"; an earlier
+    // deadline in the ordered `expiry_by_bucket`. It is NOT "the cost of a deadline"; an earlier
     // version of this comment said that and it does not follow.
     //
     // AN OPEN QUESTION, LEFT OPEN HERE RATHER THAN LEFT OUT. Those two figures cannot BOTH be the
@@ -3056,7 +3056,7 @@ fn the_index_footprint_stays_inside_its_measured_bracket() {
 ///
 ///   * `expires_at_ms: BTreeMap<Arc<str>, u64>` -- key to deadline. This is the half a slot can
 ///     absorb: one value per key is exactly the shape the record carries.
-///   * `expiry_by_deadline: BTreeMap<(u64, Arc<str>), ()>` -- the DEADLINE-ORDERED index. This half
+///   * `expiry_by_bucket: BTreeMap<(u64, Arc<str>), ()>` -- the DEADLINE-ORDERED index. This half
 ///     a slot cannot absorb, and the reason is control flow rather than width: the expiry round
 ///     walks it in order and BREAKS as soon as it passes `now`, so it visits only the due keys. A
 ///     `HashMap` of slots has no order, so the same question becomes a scan of every live key per
@@ -3136,7 +3136,7 @@ fn what_the_deadline_merge_would_trade() {
         );
         assert_eq!(
             DEADLINES,
-            shard.expiry_by_deadline.len(),
+            shard.expiry_by_bucket.len(),
             "the two deadline maps disagree on their length, so one of them is not being maintained \
              and neither figure below is about the state this prices"
         );
@@ -3147,7 +3147,7 @@ fn what_the_deadline_merge_would_trade() {
         );
 
         let keyed_b = deep_heap_bytes(shard.expires_at_ms());
-        let ordered_b = deep_heap_bytes(&shard.expiry_by_deadline);
+        let ordered_b = deep_heap_bytes(&shard.expiry_by_bucket.entries);
         let keys = shard.strings().len();
 
         let recoverable_per_deadline = keyed_b as f64 / DEADLINES as f64;
@@ -3163,7 +3163,7 @@ fn what_the_deadline_merge_would_trade() {
             recoverable_per_deadline
         );
         println!(
-            "  expiry_by_deadline (MUST STAY)   {ordered_b:>10} B   {:>7.1} B per deadline",
+            "  expiry_by_bucket (MUST STAY)   {ordered_b:>10} B   {:>7.1} B per deadline",
             ordered_b as f64 / DEADLINES as f64
         );
         println!("\n=== the trade, at this deadline share ===");

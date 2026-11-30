@@ -3850,7 +3850,7 @@ impl TemporalEngine {
         // same reason as the deadline view below. Absent, every caller falls back to the walk.
         state.bucket_index.ensure_bucket_owners();
         // BUILT HERE, BEFORE THE TABLE LOCK, so the first sweep after a load or a manifest
-        // install does not pay for it. `expiry_by_deadline` is `serde(skip)`, so every state that
+        // install does not pay for it. `expiry_by_bucket` is `serde(skip)`, so every state that
         // arrives from disk has it empty, and `ensure_expiry_order` rebuilt it on the first
         // expiry sweep -- UNDER the shard-table write guard, one pass over every deadline the
         // shard holds, excluding every reader and writer on every shard for the duration. The
@@ -6611,7 +6611,7 @@ fn apply_key_states(shard: &mut ShardState, key_states: &[serde_json::Value]) {
     if !key_states.is_empty() {
         // THE ONE PLACE `expires_at_ms` IS WRITTEN WITHOUT `set_expiry` / `clear_expiry`.
         //
-        // Those two keep the deadline-ordered mirror `expiry_by_deadline` in step entry by entry.
+        // Those two keep the bucket-grouped mirror `expiry_by_bucket` in step entry by entry.
         // This cannot: it restores a whole captured map for each key, and an ABSENT
         // `expires_at_ms` field means "this key had no deadline", which `apply_key_state_field`
         // turns into a removal -- so both directions are reachable, and neither is visible from
@@ -6627,7 +6627,7 @@ fn apply_key_states(shard: &mut ShardState, key_states: &[serde_json::Value]) {
         // because that is a property of the CALLER, not of this function, and the first caller
         // that folds a delta onto a shard already in service would land exactly on the
         // never-repaired case.
-        shard.expiry_by_deadline.clear();
+        shard.expiry_by_bucket.clear();
         shard.expiry_scan_positions = [None, None];
     }
 }
@@ -8384,9 +8384,8 @@ fn ttl_ms(shard: &mut ShardState, key: &str) -> i64 {
 /// **ten expired keys sitting behind ten thousand live ones survived more than sixty rounds**.
 /// That is the measurement, and it is why the live sweep does not read this.
 ///
-/// WHAT THE LIVE SWEEP READS INSTEAD is [`due_window`], over `ShardState::expiry_by_deadline`,
-/// where the keys that are due are a PREFIX -- so a round costs the number of keys that are due
-/// and stops at the first deadline in the future. `engine::tests::expiry_scale` carries the
+/// WHAT THE LIVE SWEEP READS INSTEAD is the per-bucket view `ShardState::expiry_by_bucket`:
+/// the periodic expirer scans buckets, and the explicit sweep reads [`due_window`]. `engine::tests::expiry_scale` carries the
 /// evidence, including why a bounded round-robin cursor should not replace an ordered index here.
 ///
 /// IF THIS IS EVER DELETED, two of its four tests carry coverage that is NOT about this function
@@ -8447,153 +8446,131 @@ where
 /// `set_expiry`/`clear_expiry`, and a mutation site that bypassed them would show up here rather
 /// than as keys that silently never expire.
 pub(in crate::engine) fn expiry_index_disagreements(shard: &ShardState) -> usize {
+    let (start, end) = shard.routing_range();
     let mut disagreements = 0usize;
     for (key, expires_at) in shard.expires_at_ms().iter() {
-        if !shard
-            .expiry_by_deadline
-            .contains_key(&(*expires_at, key.clone()))
-        {
+        let bucket = crate::engine::hashing::block_routing_bucket(key, start, end);
+        if !shard.expiry_by_bucket.contains(bucket, *expires_at, key) {
             disagreements = disagreements.saturating_add(1);
         }
     }
-    for ((expires_at, key), ()) in shard.expiry_by_deadline.iter() {
-        if shard.expires_at_ms().get(key) != Some(expires_at) {
+    for (bucket, expires_at, key) in shard.expiry_by_bucket.iter() {
+        if shard.expires_at_ms().get(key) != Some(&expires_at)
+            || crate::engine::hashing::block_routing_bucket(key, start, end) != bucket
+        {
             disagreements = disagreements.saturating_add(1);
         }
     }
     disagreements
 }
 
+/// The routing bucket `key`'s deadline is grouped under.
+fn expiry_bucket_of(shard: &ShardState, key: &str) -> u32 {
+    let (start, end) = shard.routing_range();
+    crate::engine::hashing::block_routing_bucket(key, start, end)
+}
+
 /// Record a deadline for `key`, keeping both expiry indexes in step.
 pub(in crate::engine) fn set_expiry(shard: &mut ShardState, key: String, expires_at: u64) {
     ensure_expiry_order(shard);
     // ONE ALLOCATION OF THE CHARACTERS, HELD BY BOTH MAPS, AND SHARED WITH THE BLOCK INDEX WHERE
-    // IT ALREADY HAS ONE. This used to be three `String`s of the same text per write -- one into
-    // this map, one into the mirror, and one more to probe the mirror on an overwrite -- and then
-    // one `Arc` allocation of characters `object_block_lookup` was frequently already holding.
-    //
-    // CORRECTION TO WHAT THIS COMMENT USED TO SAY: `Arc::from(String)` does NOT take the buffer
-    // the caller already owns. Measured at 4, 24 and 64 characters, it performs one allocation of
-    // `16 + len` and the data pointer moves every time. The COUNT claim -- three `String`s
-    // collapsing to one allocation -- held; the mechanism claim did not.
-    //
-    // Read the handle out before the mutable borrow, and fall back to allocating when the object
-    // has no blocks yet, which is the call that must allocate.
+    // IT ALREADY HAS ONE. Read the handle out before the mutable borrow, and fall back to
+    // allocating when the object has no blocks yet, which is the call that must allocate.
+    // (`Arc::from(String)` performs one allocation of `16 + len`; it does not adopt the buffer.)
     let existing = shard
         .bucket_index
         .any_shared_object_key(&key);
     let shared: std::sync::Arc<str> = existing.unwrap_or_else(|| std::sync::Arc::from(key));
+    let bucket = expiry_bucket_of(shard, &shared);
     if let Some(previous) = shard
         .expires_at_ms_mut()
         .insert(std::sync::Arc::clone(&shared), expires_at)
     {
-        shard
-            .expiry_by_deadline
-            .remove(&(previous, std::sync::Arc::clone(&shared)));
+        shard.expiry_by_bucket.remove(bucket, previous, std::sync::Arc::clone(&shared));
     }
-    shard.expiry_by_deadline.insert((expires_at, shared), ());
+    shard.expiry_by_bucket.insert(bucket, expires_at, shared);
 }
 
 /// Drop any deadline for `key`. Returns whether there was one.
 pub(in crate::engine) fn clear_expiry(shard: &mut ShardState, key: &str) -> bool {
     ensure_expiry_order(shard);
+    let bucket = expiry_bucket_of(shard, key);
     // `remove_entry` HANDS BACK THE HANDLE BOTH MAPS HOLD, so the tuple that probes the mirror
-    // is a move of that handle rather than a fresh allocation of the same text. The
-    // `key.to_string()` this replaces was a third copy on every removal, built only to be
-    // dropped.
+    // is a move of that handle rather than a fresh allocation of the same text.
     match shard.expires_at_ms_mut().remove_entry(key) {
         Some((shared, previous)) => {
-            shard.expiry_by_deadline.remove(&(previous, shared));
+            shard.expiry_by_bucket.remove(bucket, previous, shared);
             true
         }
         None => false,
     }
 }
 
-/// Rebuild the deadline-ordered view if a load left it empty.
+/// Rebuild the bucket-grouped deadline view if a load left it empty, or if the shard's routing
+/// range moved since its buckets were computed.
 ///
 /// It carries `#[serde(skip)]`, so a shard restored from a snapshot has the key-ordered map and
 /// not this one. Rebuilding on first use keeps the persisted format unchanged and costs one pass
 /// per load rather than a migration.
 pub(in crate::engine) fn ensure_expiry_order(shard: &mut ShardState) {
-    if shard.expiry_by_deadline.is_empty() && !shard.expires_at_ms().is_empty() {
-        // THIS `clone` IS THE SHARING, AND THAT IS WHY THE REBUILD NEEDS NO CARE. On an `Arc` it
-        // is a refcount bump, so a mirror rebuilt here points at the characters the key-ordered
-        // map already holds. It matters because `serde` does NOT restore sharing: each occurrence
-        // decodes its own allocation, and this map is `serde(skip)`, so what the sharing looks
-        // like after a restore is whatever this loop does rather than whatever the write path
-        // did. Spelled `key.to_string()` -- the natural thing to leave in place -- a restored
-        // shard would silently hold two copies again while a freshly written one held one.
-        // BOTH SIDES AS FIELDS. The source is behind a door now, and a door borrows the whole
-        // shard, which cannot coexist with the mutable insert into the mirror below. Reaching
-        // `u64_ledgers` directly keeps them disjoint -- and a snapshot would have been WRONG, not
-        // merely slower: a cloned map's keys are fresh allocations, so the mirror would point at
-        // copies instead of the characters the key-ordered map holds, which is the sharing this
-        // loop exists to restore.
-        let source = crate::engine::state::u64s_ref(
-            &shard.side_tables,
-            crate::engine::state::SideTable::Expiry,
-        )
-        .expect("the expiry domain is non-empty here, checked just above");
-        let pairs: Vec<((u64, crate::engine::state::ModelKey), ())> = source
-            .iter()
-            .map(|(key, expires_at)| ((*expires_at, key.clone()), ()))
-            .collect();
-        // `collect` into a map sorts once and builds the tree bottom-up; `extend` on the empty
-        // map this is would insert the key-ordered (so deadline-random) pairs one root-to-leaf
-        // descent at a time.
-        shard.expiry_by_deadline = pairs.into_iter().collect();
+    let range = shard.routing_range();
+    if shard.expires_at_ms().is_empty() {
+        shard.expiry_by_bucket.range = range;
+        return;
     }
+    if !shard.expiry_by_bucket.is_empty() && shard.expiry_by_bucket.range == range {
+        return;
+    }
+    // THIS `clone` IS THE SHARING. On an `Arc` it is a refcount bump, so a mirror rebuilt here
+    // points at the characters the key-ordered map already holds; `serde` does not restore
+    // sharing, and this map is `serde(skip)`, so the sharing after a restore is whatever this
+    // loop does. The source is reached through `u64_ledgers` directly, because a door borrows
+    // the whole shard and cannot coexist with the mutable write into the mirror below.
+    let (start, end) = range;
+    let source = crate::engine::state::u64s_ref(
+        &shard.side_tables,
+        crate::engine::state::SideTable::Expiry,
+    )
+    .expect("the expiry domain is non-empty here, checked just above");
+    let entries: std::collections::BTreeMap<(u32, u64, crate::engine::state::ModelKey), ()> = source
+        .iter()
+        .map(|(key, expires_at)| {
+            ((crate::engine::hashing::block_routing_bucket(key, start, end), *expires_at, key.clone()), ())
+        })
+        .collect();
+    shard.expiry_by_bucket = crate::engine::state::ExpiryByBucket { range, entries };
 }
 
-/// The keys whose deadline has passed, cheapest first, up to `limit` that `keep` accepts.
+/// The keys whose deadline has passed, up to `limit` (0 = no limit) that `keep` accepts.
 ///
-/// Due keys are a PREFIX of the deadline-ordered view, so this stops at the first deadline in the
-/// future instead of walking the keyspace. `scan_budget` still bounds the walk, because `keep`
-/// can reject a long run of due keys belonging to the other class.
+/// THE EXPLICIT SWEEP'S SELECTION, and only that: the periodic expirer reads per bucket
+/// (`in_memory_expiry_scan`, `cold_expiry_scan`). The deadline view is grouped by bucket, so the
+/// due keys are not a prefix of it; this walks every timed key once. `scan_budget` is accepted
+/// for the callers' signature and does not bound the walk, because a bound in bucket order would
+/// stop short of due keys sitting in later buckets.
 pub(in crate::engine) fn due_window<F>(
     shard: &ShardState,
     now: u64,
     limit: usize,
-    scan_budget: usize,
+    _scan_budget: usize,
     keep: F,
 ) -> Vec<(String, u64)>
 where
     F: Fn(&str) -> bool,
 {
-    due_window_after(shard, now, limit, scan_budget, None, keep).0
-}
-
-pub(in crate::engine) fn due_window_after(
-    shard: &ShardState,
-    now: u64,
-    limit: usize,
-    scan_budget: usize,
-    after: Option<&(u64, std::sync::Arc<str>)>,
-    keep: impl Fn(&str) -> bool,
-) -> (Vec<(String, u64)>, Option<(u64, std::sync::Arc<str>)>) {
-    use std::ops::Bound::{Excluded, Unbounded};
-
     let mut selected = Vec::new();
-    let mut last_inspected: Option<&(u64, std::sync::Arc<str>)> = None;
-    let mut walked = 0usize;
-    let walk_cap = scan_budget.saturating_mul(16);
-    let lower = after.map_or(Unbounded, Excluded);
-    for (entry @ (expires_at, key), ()) in shard.expiry_by_deadline.range((lower, Unbounded)) {
-        if *expires_at > now {
+    for (_bucket, expires_at, key) in shard.expiry_by_bucket.iter() {
+        if expires_at > now {
+            continue;
+        }
+        if limit > 0 && selected.len() >= limit {
             break;
         }
-        if (limit > 0 && selected.len() >= limit) || (walk_cap > 0 && walked >= walk_cap) {
-            return (selected, last_inspected.cloned());
-        }
-        walked += 1;
-        last_inspected = Some(entry);
         if keep(key) {
-            selected.push((key.to_string(), *expires_at));
+            selected.push((key.to_string(), expires_at));
         }
     }
-    // Reaching the end of the due range lets the next round begin at the front.
-    (selected, None)
+    selected
 }
 
 fn remove_if_expired(shard: &mut ShardState, key: &str) -> bool {

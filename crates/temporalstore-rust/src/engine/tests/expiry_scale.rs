@@ -12,7 +12,7 @@
 //! when the cursor reaches its bucket. A read never returns it meanwhile: every command arm drops
 //! an expired key first (`drop_if_expired`).
 //!
-//! WHAT IS BEING DEFENDED. `expiry_by_deadline` is a `BTreeMap<(deadline_ms, key), ()>` kept
+//! WHAT IS BEING DEFENDED. `expiry_by_bucket` is a `BTreeMap<(deadline_ms, key), ()>` kept
 //! beside the key-ordered `expires_at_ms`. Because it is ordered by deadline, the keys that are
 //! due are a PREFIX of it, so the sweep reads `due_window` -- which stops at the first deadline in
 //! the future -- instead of walking the keyspace and testing each deadline as it goes.
@@ -56,7 +56,7 @@
 //! `expires_at_ms` MUST only be mutated through `set_expiry` / `clear_expiry`; a site that writes
 //! it directly leaves keys that silently never expire. `the_two_expiry_indexes_agree` (part1)
 //! asserts that after a workload; the tests here re-assert it after every path that REBUILDS shard
-//! state, because `expiry_by_deadline` is `#[serde(skip)]` and therefore arrives EMPTY from any
+//! state, because `expiry_by_bucket` is `#[serde(skip)]` and therefore arrives EMPTY from any
 //! path that deserializes a shard.
 #![allow(clippy::all)]
 use super::*;
@@ -105,7 +105,7 @@ fn disagreements(engine: &TemporalEngine, shard_id: ShardId) -> usize {
 fn deadline_index_len(engine: &TemporalEngine, shard_id: ShardId) -> usize {
     engine.shards.with_state(shard_id, |shard| {
         let shard = shard.expect("shard is loaded");
-        shard.expiry_by_deadline.len()
+        shard.expiry_by_bucket.len()
     })
 }
 
@@ -312,7 +312,7 @@ fn an_expired_key_is_removed_in_one_round_behind_a_hundred_thousand_live_keys() 
 
 /// The deadline index survives every path that rebuilds shard state.
 ///
-/// `expiry_by_deadline` carries `#[serde(skip)]`, so it is NOT in the persisted format -- that is
+/// `expiry_by_bucket` carries `#[serde(skip)]`, so it is NOT in the persisted format -- that is
 /// what let the ordered index ship without a migration, and it is also what makes this test
 /// necessary. Every path that re-creates a `ShardState` produces one whose deadline-ordered view is
 /// EMPTY while `expires_at_ms` is full. `ensure_expiry_order` repairs that on first use, and the
@@ -385,7 +385,7 @@ fn the_deadline_index_is_rebuilt_on_load_manifest_install_and_wal_replay() {
         assert_eq!(
             report.expired_records_removed, due_keys,
             "{path}: one round removed {} of {due_keys} due keys. A deadline restored by this \
-             path is not reachable through expiry_by_deadline, so ensure_expiry_order did not run \
+             path is not reachable through expiry_by_bucket, so ensure_expiry_order did not run \
              on this path -- the key would silently never expire.",
             report.expired_records_removed
         );
@@ -528,7 +528,7 @@ fn folding_a_delta_cannot_leave_a_stale_deadline_mirror() {
     // the trivial agreement of two empty maps -- which is exactly the state this path runs in
     // today, and exactly why the hazard does not show up on its own.
     assert_eq!(
-        shard.expiry_by_deadline.len(),
+        shard.expiry_by_bucket.len(),
         3,
         "the mirror must be populated before the fold or this test proves nothing"
     );
@@ -557,15 +557,15 @@ fn folding_a_delta_cannot_leave_a_stale_deadline_mirror() {
         crate::engine::expiry_index_disagreements(&shard),
         0,
         "after a delta fold the two expiry indexes disagree: {} deadlines vs {} ordered entries. \
-         apply_key_states writes expires_at_ms directly, so it must invalidate expiry_by_deadline \
+         apply_key_states writes expires_at_ms directly, so it must invalidate expiry_by_bucket \
          -- ensure_expiry_order will not repair a mirror that is merely wrong, only one that is \
          empty.",
         shard.expires_at_ms().len(),
-        shard.expiry_by_deadline.len(),
+        shard.expiry_by_bucket.len(),
     );
     // And the moved deadline is reachable at its NEW position, not only absent from its old one.
     assert!(
-        shard.expiry_by_deadline.contains_key(&(9_000, std::sync::Arc::from("moved"))),
+        shard.expiry_by_bucket.iter().any(|(_, deadline, key)| deadline == 9_000 && &**key == "moved"),
         "the moved deadline is not in the ordered view at 9000, so the sweep would never see it"
     );
 }
@@ -2230,7 +2230,7 @@ fn wal_reclaim_never_frees_what_the_default_load_path_replays() {
 
 /// A deadline set through the two `WithOptions` control-state writes must be VISIBLE TO THE SWEEP.
 ///
-/// WHAT WENT WRONG. `expires_at_ms` is the key-ordered map of deadlines; `expiry_by_deadline` is
+/// WHAT WENT WRONG. `expires_at_ms` is the key-ordered map of deadlines; `expiry_by_bucket` is
 /// the deadline-ordered mirror the sweep reads, and `due_window` reads ONLY the mirror. The two
 /// are kept in step by `set_expiry` / `clear_expiry`. Two arms --
 /// `ControlStateIncrementWithOptions` and `ControlStateSetAndGetWithOptions` -- wrote
@@ -2264,7 +2264,7 @@ fn a_deadline_set_with_options_is_visible_to_the_sweep() {
         engine.shards.with_state(shard_id, |shard| {
             let shard = shard.expect("shard is loaded");
             shard
-                .expiry_by_deadline
+                .expiry_by_bucket
                 .keys()
                 .any(|(_, mirrored)| &**mirrored == key)
         })
@@ -5130,7 +5130,7 @@ fn what_one_listing_of_an_expiry_fixtures_cache_costs_in_syscalls() {
 
 /// A shard that arrives from disk already has its deadline-ordered view.
 ///
-/// `expiry_by_deadline` is `serde(skip)`, so a decoded state has none. It used to be rebuilt by
+/// `expiry_by_bucket` is `serde(skip)`, so a decoded state has none. It used to be rebuilt by
 /// the first expiry sweep, inside the shard-table WRITE guard: one pass over every deadline the
 /// shard holds, with every reader and writer on every shard waiting. It is now built in
 /// `install_shard_state`, while the state is still private to the loading thread.
@@ -5186,14 +5186,14 @@ fn a_loaded_shard_arrives_with_its_deadline_index_built() {
         let bulk: BTreeMap<(u64, Arc<str>), ()> = pairs.into_iter().collect();
         let new_us = started.elapsed().as_micros();
         assert_eq!(one_by_one.len(), bulk.len());
-        shard.expiry_by_deadline.clear();
+        shard.expiry_by_bucket.clear();
         let started = std::time::Instant::now();
         crate::engine::ensure_expiry_order(shard);
         let ensure_us = started.elapsed().as_micros();
         println!(
             "  {KEYS} deadlines: insert-by-insert {old_us} us, collected {new_us} us, ensure_expiry_order {ensure_us} us"
         );
-        assert_eq!(shard.expiry_by_deadline.len(), KEYS);
+        assert_eq!(shard.expiry_by_bucket.len(), KEYS);
     })
 }
 

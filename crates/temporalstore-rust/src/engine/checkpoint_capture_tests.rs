@@ -125,7 +125,7 @@ fn checkpoint_capture_preserves_lineage_and_bucket_dump_expiry_projection() {
     let mut shard = ShardState::default();
     let key: Arc<str> = Arc::from("ttl-owner");
     shard.expires_at_ms_mut().insert(key.clone(), 123_456);
-    shard.expiry_by_deadline.insert((123_456, key.clone()), ());
+    shard.expiry_by_bucket.insert(0, 123_456, key.clone());
     shard.expiry_scan_positions = [Some((123_456, key.clone())), Some((99, key.clone()))];
     shard.feature_max_age_ms = 543;
     shard.file_restore_frontier = Some(("shared-file".into(), 71));
@@ -136,10 +136,10 @@ fn checkpoint_capture_preserves_lineage_and_bucket_dump_expiry_projection() {
     let full = shard.capture_for_checkpoint().finish();
     assert_eq!(format!("{full:?}"), format!("{:?}", shard.clone()));
     assert_eq!(full.expiry_scan_positions, shard.expiry_scan_positions);
-    assert_eq!(full.expiry_by_deadline, shard.expiry_by_deadline);
+    assert_eq!(full.expiry_by_bucket, shard.expiry_by_bucket);
 
     let captured = shard.capture_for_bucket_dump_checkpoint();
-    assert!(captured.rest.expiry_by_deadline.is_empty());
+    assert!(captured.rest.expiry_by_bucket.is_empty());
     assert_eq!(captured.rest.expiry_scan_positions, [None, None]);
     let dump = captured.finish();
     let expected = shard.clone_for_bucket_dump();
@@ -151,7 +151,7 @@ fn checkpoint_capture_preserves_lineage_and_bucket_dump_expiry_projection() {
     assert_eq!(dump.captured_relocation_sequence, 37);
     assert_eq!(dump.feature_max_age_ms, 543);
     assert_eq!(dump.blockless_owners, shard.blockless_owners);
-    assert!(!shard.expiry_by_deadline.is_empty());
+    assert!(!shard.expiry_by_bucket.is_empty());
 }
 
 #[test]

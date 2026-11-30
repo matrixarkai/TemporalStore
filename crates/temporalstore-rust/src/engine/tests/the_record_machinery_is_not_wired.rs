@@ -44,7 +44,7 @@
 //! that pair is the record's `DIRTY` flag, and since nothing sets it there is no live duplication
 //! today -- only an unused bit.
 //!
-//! `expiry_by_deadline` is **not** redundant either, for the same shape of reason: it is ordered BY
+//! `expiry_by_bucket` is **not** redundant either, for the same shape of reason: it is ordered BY
 //! DEADLINE and answers "which object expires next". What the record would absorb is
 //! `expires_at_ms`, the per-key lookup -- "when does THIS key expire" -- and only that.
 
@@ -165,12 +165,13 @@ fn the_expiry_duplicate_is_still_being_paid() {
          has been absorbed into the record, delete this module; if it has merely moved, follow it."
     );
 
-    let ordered = production_mentions("expiry_by_deadline");
+    let ordered = production_mentions("expiry_by_bucket");
     assert!(
         !ordered.is_empty(),
-        "the deadline-ORDERED mirror has no production site left. It is NOT the duplicate -- it \
-         answers \"which object expires next\", which a per-object deadline cannot -- so losing \
-         it is a correctness regression wearing a saving's clothes."
+        "the bucket-grouped deadline mirror has no production site left. It is NOT the duplicate \
+         -- it answers \"which objects in this bucket expire, and the earliest of them\", which a \
+         per-object deadline cannot -- so losing it is a correctness regression wearing a \
+         saving's clothes."
     );
 }
 

@@ -5,7 +5,7 @@
 //! did not move.
 //!
 //! A live object with a deadline was measured keeping its key's characters FIVE times. Two of
-//! those five were this pair: `expires_at_ms` owned a `String` and `expiry_by_deadline` owned a
+//! those five were this pair: `expires_at_ms` owned a `String` and `expiry_by_bucket` owned a
 //! second `String` of the same text inside its tuple key. Both are keyed on `Arc<str>` now, and
 //! `set_expiry` hands both maps the same handle.
 //!
@@ -20,7 +20,7 @@
 //!
 //! # AND IT MEASURES THE RESTORED PATH, BECAUSE SERDE DOES NOT RESTORE SHARING
 //!
-//! `serde` gives each occurrence its own allocation on the way in. `expiry_by_deadline` is
+//! `serde` gives each occurrence its own allocation on the way in. `expiry_by_bucket` is
 //! `serde(skip)`, so after a decode the mirror is empty and `ensure_expiry_order` rebuilds it --
 //! and whether the rebuilt mirror SHARES depends entirely on what that loop spells. It spells
 //! `key.clone()`, which on an `Arc` is a refcount bump; spelled `key.to_string()` it would be a
@@ -45,7 +45,7 @@ fn distinct_key_allocations(shard: &crate::engine::state::ShardState) -> usize {
     for key in shard.expires_at_ms().keys() {
         seen.insert(Arc::as_ptr(key) as *const u8 as usize);
     }
-    for (_, key) in shard.expiry_by_deadline.keys() {
+    for (_, _, key) in shard.expiry_by_bucket.entries.keys() {
         seen.insert(Arc::as_ptr(key) as *const u8 as usize);
     }
     seen.len()
@@ -86,7 +86,7 @@ fn the_expiry_pair_shares_one_allocation_on_both_paths() {
     );
     assert_eq!(
         DEADLINES,
-        fresh.expiry_by_deadline.len(),
+        fresh.expiry_by_bucket.len(),
         "the mirror and the key-ordered map disagree on their population, so neither figure below \
          means anything"
     );
@@ -105,14 +105,14 @@ fn the_expiry_pair_shares_one_allocation_on_both_paths() {
     // `ensure_expiry_order` would not run and the restored figure would be the decode's and not
     // the rebuild's.
     assert!(
-        restored.expiry_by_deadline.is_empty(),
+        restored.expiry_by_bucket.is_empty(),
         "the mirror survived the decode, so it is not `serde(skip)` any more and the rebuild this \
          test is about never fires"
     );
     crate::engine::ensure_expiry_order(&mut restored);
     assert_eq!(
         DEADLINES,
-        restored.expiry_by_deadline.len(),
+        restored.expiry_by_bucket.len(),
         "the rebuild did not refill the mirror"
     );
     let restored_allocations = distinct_key_allocations(&restored);
@@ -223,7 +223,7 @@ fn what_the_expiry_pair_costs_per_deadline_on_both_paths() {
         };
         let ordered = {
             let probe = Probe::start();
-            let copy = shard.expiry_by_deadline.clone();
+            let copy = shard.expiry_by_bucket.clone();
             std::hint::black_box(&copy);
             let counts = probe.stop();
             drop(copy);
@@ -332,7 +332,7 @@ fn what_the_expiry_pair_costs_per_deadline_on_both_paths() {
             shared_text_bytes += (16 + key.len() + 7) / 8 * 8;
         }
     }
-    for (_, key) in fresh.expiry_by_deadline.keys() {
+    for (_, _, key) in fresh.expiry_by_bucket.entries.keys() {
         if counted.insert(Arc::as_ptr(key) as *const u8 as usize) {
             shared_text_bytes += (16 + key.len() + 7) / 8 * 8;
         }

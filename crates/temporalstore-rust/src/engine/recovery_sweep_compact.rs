@@ -324,28 +324,83 @@ pub(super) fn in_memory_expiry_scan(
     };
     let next = Some(**last);
     let mut selected = Vec::new();
-    let mut seen: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
     for (routing_bucket, bucket) in &buckets {
         if !bucket.in_memory() {
             continue;
         }
-        seen.clear();
-        super::storage_bucket_internals::visit_owned_bucket_live_block_entries(
-            shard, routing_bucket, bucket,
-            |entry| {
-                if !seen.insert(Arc::clone(&entry.object_key)) {
-                    return;
-                }
-                match shard.expires_at_ms().get(&*entry.object_key) {
-                    Some(&deadline) if deadline != 0 && deadline <= now => {
-                        selected.push((entry.object_key.to_string(), deadline));
-                    }
-                    _ => {}
-                }
-            },
+        // Every timed object in the bucket, read from the bucket-grouped deadline view; an object
+        // with no deadline is never due, exactly as a zero ttl is skipped.
+        selected.extend(
+            shard.expiry_by_bucket.bucket(**routing_bucket)
+                .filter(|(deadline, _)| *deadline != 0 && *deadline <= now)
+                .map(|(deadline, key)| (key.to_string(), deadline)),
         );
     }
     (selected, next, buckets.len())
+}
+
+/// THE EARLIEST DEADLINE OF EVERY OBJECT IN `routing_bucket`, where an object with no deadline
+/// counts as 0.
+///
+/// So the answer is 0 whenever the bucket holds any object that never expires -- fewer timed
+/// keys than objects -- and otherwise the first deadline of the bucket's range in
+/// `expiry_by_bucket`. A bucket with no objects and no deadlines answers 0 as well. The cold
+/// scan loads a bucket only when this is non-zero and has passed.
+pub(super) fn bucket_min_ttl(shard: &ShardState, routing_bucket: u32) -> u64 {
+    let objects = shard
+        .bucket_index
+        .bucket_map
+        .get(&routing_bucket)
+        .map_or(0, |bucket| bucket.object_index.object_count());
+    let mut deadlines = shard.expiry_by_bucket.bucket(routing_bucket);
+    let Some((earliest, _)) = deadlines.next() else {
+        return 0;
+    };
+    let timed = 1 + deadlines.count();
+    if timed < objects {
+        return 0;
+    }
+    earliest
+}
+
+/// THE COLD EXPIRE SCAN: a cursor over routing buckets, `limit` buckets a round.
+///
+/// Each round takes the next `limit` buckets after `after` in bucket order. A bucket that IS in
+/// memory is passed over (the in-memory scan owns it) and still counts toward `limit`. A
+/// released bucket is selected for loading when its earliest deadline (`bucket_min_ttl`) is
+/// non-zero and has passed. As with the in-memory scan, an empty scan resets the cursor.
+///
+/// Returns the buckets to load, the cursor for the next round, and how many buckets this round
+/// scanned. The caller loads each and then expires every due object in it.
+pub(super) fn cold_expiry_scan(
+    shard: &ShardState,
+    now: u64,
+    limit: usize,
+    after: Option<u32>,
+) -> (Vec<u32>, Option<u32>, usize) {
+    let buckets: Vec<_> = shard.bucket_index.bucket_map.range_after(after).take(limit).collect();
+    let Some((last, _)) = buckets.last() else {
+        return (Vec::new(), None, 0);
+    };
+    let next = Some(**last);
+    let to_load = buckets
+        .iter()
+        .filter(|(_, bucket)| !bucket.in_memory())
+        .map(|(routing_bucket, _)| **routing_bucket)
+        .filter(|routing_bucket| {
+            let earliest = bucket_min_ttl(shard, *routing_bucket);
+            earliest != 0 && earliest <= now
+        })
+        .collect();
+    (to_load, next, buckets.len())
+}
+
+/// The cold expire cursor, stored in the cold slot of `expiry_scan_positions` the same way as
+/// the hot one.
+pub(super) fn cold_expiry_bucket_cursor(shard: &ShardState) -> Option<u32> {
+    shard.expiry_scan_positions[1]
+        .as_ref()
+        .and_then(|(bucket, _)| u32::try_from(*bucket).ok())
 }
 
 /// The hot expire cursor, stored in the hot slot of `expiry_scan_positions`: the routing bucket
@@ -1870,22 +1925,18 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let scan_budget = Self::expiry_scan_budget(hot_limit.max(cold_limit));
             let phase = std::time::Instant::now();
             crate::engine::ensure_expiry_order(shard);
-            let select = |class: usize, limit, hot| {
+            // THE EXPLICIT SWEEP reads every due key, split by residency class.
+            let explicit = |limit, hot| {
                 let keep = |key: &str| expiry_record_is_hot(shard, key) == hot;
-                if !zero_disables {
-                    return (crate::engine::due_window(shard, now, limit, scan_budget, keep), None);
-                }
-                if limit == 0 {
-                    return (Vec::new(), None);
-                }
-                crate::engine::due_window_after(
-                    shard, now, limit, Self::expiry_scan_budget(limit),
-                    shard.expiry_scan_positions[class].as_ref(), keep,
-                )
+                crate::engine::due_window(shard, now, limit, scan_budget, keep)
             };
-            // THE IN-MEMORY HALF IS A BUCKET CURSOR on the maintenance path: `hot_limit` buckets a
-            // round, every object in each in-memory bucket checked against its own deadline
-            // (`in_memory_expiry_scan`). An explicit sweep keeps reading the whole due prefix.
+            // THE PERIODIC EXPIRER, on the maintenance path, is two bucket cursors.
+            //   * IN MEMORY: `hot_limit` buckets a round; every object in each in-memory bucket is
+            //     checked against its own deadline (`in_memory_expiry_scan`).
+            //   * COLD: `cold_limit` buckets a round; a released bucket whose earliest deadline has
+            //     passed (`bucket_min_ttl`) is LOADED, and then every due object in it expires
+            //     (`cold_expiry_scan`). A bucket holding any object with no deadline has an
+            //     earliest deadline of 0 and is not loaded.
             let (hot_selected, next_hot_bucket, hot_buckets_walked) = if zero_disables {
                 if hot_limit == 0 {
                     (Vec::new(), hot_expiry_bucket_cursor(shard), 0)
@@ -1893,12 +1944,40 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     in_memory_expiry_scan(shard, now, hot_limit, hot_expiry_bucket_cursor(shard))
                 }
             } else {
-                let (selected, _) = select(0, hot_limit, true);
+                let selected = explicit(hot_limit, true);
                 let walked = selected.len();
                 (selected, None, walked)
             };
-            let (mut cold_selected, next_cold) = select(1, cold_limit, false);
-            // A key the bucket scan already took is not expired twice.
+            let mut loaded_for_expire = 0usize;
+            let (mut cold_selected, next_cold_bucket, cold_buckets_walked) = if zero_disables {
+                if cold_limit == 0 || !request.load_cold_buckets {
+                    (Vec::new(), cold_expiry_bucket_cursor(shard), 0)
+                } else {
+                    let (to_load, next, walked) =
+                        cold_expiry_scan(shard, now, cold_limit, cold_expiry_bucket_cursor(shard));
+                    let mut due = Vec::new();
+                    for bucket in to_load {
+                        // The reload re-derives the bucket's blocks from the model maps; it reads
+                        // nothing from disk, so it stays inside this guard.
+                        if super::storage_bucket_internals::reload_released_bucket(
+                            shard, request.shard_id, bucket,
+                        ) {
+                            loaded_for_expire += 1;
+                        }
+                        due.extend(
+                            shard.expiry_by_bucket.bucket(bucket)
+                                .filter(|(deadline, _)| *deadline != 0 && *deadline <= now)
+                                .map(|(deadline, key)| (key.to_string(), deadline)),
+                        );
+                    }
+                    (due, next, walked)
+                }
+            } else {
+                let selected = explicit(cold_limit, false);
+                let walked = selected.len();
+                (selected, None, walked)
+            };
+            // A key the in-memory scan already took is not expired twice.
             if !hot_selected.is_empty() && !cold_selected.is_empty() {
                 let taken: std::collections::HashSet<&str> =
                     hot_selected.iter().map(|(key, _)| key.as_str()).collect();
@@ -1907,8 +1986,6 @@ fn expiry_scan_budget(limit: usize) -> usize {
             EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.select, phase);
             let mut expired_records_removed = 0;
             let mut skipped_records = 0usize;
-            // Both paths delete from retained metadata; neither reloads payloads or bucket indexes.
-            let loaded_for_expire = 0usize;
             let mut expired_keys: Vec<String> = Vec::new();
             let mut deletions = Vec::new();
             let mut pending_index_flush: Option<ExpiryIndexCheckpoint> = None;
@@ -1927,20 +2004,16 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 }
             }
             for (key, expires_at) in cold_selected.iter() {
-                if *expires_at <= now {
-                    if request.load_cold_buckets {
-                        let phase = std::time::Instant::now();
-                        let removed = super::maintenance_log::MaintenanceDeletion::capture_exact(shard, key);
-                        EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.delete, phase);
-                        if let Some(deletion) = removed {
-                            deletions.push(deletion);
-                            expired_records_removed += 1;
-                            expired_keys.push(key.clone());
-                        } else {
-                            crate::engine::clear_expiry(shard, key);
-                        }
+                if *expires_at <= now && (zero_disables || request.load_cold_buckets) {
+                    let phase = std::time::Instant::now();
+                    let removed = super::maintenance_log::MaintenanceDeletion::capture_exact(shard, key);
+                    EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.delete, phase);
+                    if let Some(deletion) = removed {
+                        deletions.push(deletion);
+                        expired_records_removed += 1;
+                        expired_keys.push(key.clone());
                     } else {
-                        skipped_records = skipped_records.saturating_add(1);
+                        crate::engine::clear_expiry(shard, key);
                     }
                 } else {
                     skipped_records = skipped_records.saturating_add(1);
@@ -2101,7 +2174,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             // Policy-disabled cold scans still report skipped work, without advancing cold expiry.
             if zero_disables {
                 shard.expiry_scan_positions[0] = hot_expiry_bucket_position(next_hot_bucket);
-                shard.expiry_scan_positions[1] = if request.load_cold_buckets { next_cold } else { None };
+                shard.expiry_scan_positions[1] = hot_expiry_bucket_position(next_cold_bucket);
             }
             // Admit deltas before releasing the owner. The whole-image measurement
             // still has a guarded control and a separate detached arm.
@@ -2125,7 +2198,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 shard_id: request.shard_id,
                 expired_records_removed,
                 hot_buckets_scanned: hot_buckets_walked,
-                cold_buckets_scanned: cold_selected.len(),
+                cold_buckets_scanned: cold_buckets_walked,
                 scanned_records: hot_selected.len().saturating_add(cold_selected.len()),
                 skipped_records,
                 loaded_for_expire,
@@ -2192,20 +2265,19 @@ fn expiry_scan_budget(limit: usize) -> usize {
     /// not been removed yet.
     ///
     /// The expire stage is bounded per round, so this is the backlog: zero when expiry keeps up,
-    /// growing when deadlines pass faster than rounds remove them. It walks the due prefix of each
-    /// shard's deadline view under the read guard, so it costs the number of overdue keys, which is
-    /// the very number it reports; it is meant for a metrics scrape, not a hot path.
+    /// growing when deadlines pass faster than rounds remove them. The deadline view is grouped by
+    /// bucket, so the due keys are not a prefix of it: this walks every timed key of each shard
+    /// under the read guard. It is meant for a metrics scrape, not a hot path.
     pub fn expiry_overdue_keys(&self) -> u64 {
-        use std::ops::Bound::{Excluded, Unbounded};
         let now = now_ms();
-        let first_future = (now.saturating_add(1), std::sync::Arc::<str>::from(""));
         self.shards.with_all_states(|shards| {
             shards
                 .values()
                 .map(|shard| {
                     shard
-                        .expiry_by_deadline
-                        .range((Unbounded, Excluded(first_future.clone())))
+                        .expiry_by_bucket
+                        .iter()
+                        .filter(|(_, deadline, _)| *deadline <= now)
                         .count() as u64
                 })
                 .sum()

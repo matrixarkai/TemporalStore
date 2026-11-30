@@ -300,186 +300,150 @@ fn mixed_hot_and_cold_expiry_with_a_large_resident_cache() {
     mixed_expiry_scale(&[0, 100_000], 128 * 1024 * 1024);
 }
 
-#[test]
-fn bounded_due_window_resumes_after_selection_and_wraps_to_new_earlier_deadlines() {
-    use std::cell::Cell;
+/// Keys of the form `{prefix}-{n}` that route into `bucket`, `count` of them.
+fn keys_in_bucket(engine: &TemporalEngine, prefix: &str, bucket: u32, count: usize) -> Vec<String> {
+    (0..)
+        .map(|index| format!("{prefix}-{index:06}"))
+        .filter(|key| engine.routing_bucket_for_key(1, key) == bucket)
+        .take(count)
+        .collect()
+}
 
-    let engine = TemporalEngine::default();
-    engine.load_shard(1);
-    engine.shards.with_state_mut(1, |shard| {
+/// The earliest deadline of every object in `bucket`, computed WITHOUT the bucket-grouped view:
+/// each written key that still holds a value contributes its deadline, or 0 when it has none.
+fn oracle_min_ttl(engine: &TemporalEngine, keys: &[String]) -> u64 {
+    engine.shards.with_state(1, |shard| {
         let shard = shard.unwrap();
-        for index in 0..16 {
-            set_expiry(shard, format!("cold-{index:02}"), 2);
-        }
-        set_expiry(shard, "hot-first".into(), 3);
-        set_expiry(shard, "hot-second".into(), 4);
-        set_expiry(shard, "hot-future".into(), 6);
-
-        let visits = Cell::new(0);
-        let keep = |key: &str| {
-            visits.set(visits.get() + 1);
-            key.starts_with("hot-")
-        };
-
-        let (selected, cursor) = due_window_after(shard, 5, 1, 1, None, keep);
-        assert!(selected.is_empty());
-        assert_eq!(visits.replace(0), 16);
-        assert_eq!(cursor.as_ref().map(|(ttl, key)| (*ttl, key.as_ref())),
-            Some((2, "cold-15")));
-
-        let (selected, cursor) = due_window_after(shard, 5, 1, 1, cursor.as_ref(), keep);
-        assert_eq!(selected, vec![("hot-first".to_owned(), 3)]);
-        assert_eq!(visits.replace(0), 1);
-        assert_eq!(cursor.as_ref().map(|(ttl, key)| (*ttl, key.as_ref())),
-            Some((3, "hot-first")));
-
-        assert!(clear_expiry(shard, "hot-first"));
-        set_expiry(shard, "hot-earlier".into(), 1);
-        let (selected, cursor) = due_window_after(shard, 5, 1, 1, cursor.as_ref(), keep);
-        assert_eq!(selected, vec![("hot-second".to_owned(), 4)]);
-        assert_eq!(visits.replace(0), 1);
-        assert!(cursor.is_none());
-
-        assert!(clear_expiry(shard, "hot-second"));
-        let (selected, _) = due_window_after(shard, 5, 1, 1, cursor.as_ref(), keep);
-        assert_eq!(selected, vec![("hot-earlier".to_owned(), 1)]);
-        assert_eq!(visits.get(), 1);
-    });
+        keys.iter()
+            .filter(|key| shard.strings().contains_key(key.as_str()))
+            .map(|key| shard.expires_at_ms().get(key.as_str()).copied().unwrap_or(0))
+            .min()
+            .unwrap_or(0)
+    })
 }
 
-#[test]
-fn bounded_expiry_resumes_past_a_released_prefix_when_cold_expiry_is_disabled() {
-    assert_bounded_expiry_crosses_residency_prefix(false);
+fn view_min_ttl(engine: &TemporalEngine, bucket: u32) -> u64 {
+    engine.shards.with_state(1, |shard| {
+        recovery_sweep_compact::bucket_min_ttl(shard.unwrap(), bucket)
+    })
 }
 
-#[test]
-fn bounded_expiry_resumes_past_a_resident_prefix_when_hot_expiry_is_disabled() {
-    assert_bounded_expiry_crosses_residency_prefix(true);
-}
-
-#[test]
-fn scheduled_cold_expiry_does_not_borrow_the_hot_scan_budget() {
-    assert_bounded_expiry_crosses_residency_prefix_with_hot_limit(true, 100);
-}
-
-fn assert_bounded_expiry_crosses_residency_prefix(cold_target: bool) {
-    assert_bounded_expiry_crosses_residency_prefix_with_hot_limit(
-        cold_target, usize::from(!cold_target),
-    );
-}
-
-fn assert_bounded_expiry_crosses_residency_prefix_with_hot_limit(
-    cold_target: bool,
-    hot_limit: usize,
-) {
-    const PREFIX: usize = 1_025;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_at(dir.path(), "cache");
-    let hot = "late-due";
-    let hot_bucket = engine.routing_bucket_for_key(1, hot);
-    let cold: Vec<_> = (0..)
-        .map(|index| format!("cold-{index:04}"))
-        .filter(|key| engine.routing_bucket_for_key(1, key) != hot_bucket)
-        .take(PREFIX)
-        .collect();
-    seed(&engine, cold.iter().map(String::as_str).chain([hot]).map(|key| {
-        Command::StringSet { key: key.to_owned(), value: vec![b'v'; 1024] }
-    }).collect());
+fn release(engine: &TemporalEngine, bucket: u32) {
     let dump = engine.create_bucket_dump_manifest(1, []).unwrap();
     engine.clear_dumped_bucket_dirty_state(1, &dump);
-    let mut buckets: Vec<_> = cold.iter().map(|key| engine.routing_bucket_for_key(1, key)).collect();
-    buckets.sort_unstable();
-    buckets.dedup();
-    {
-        engine.shards.with_state_mut(1, |shard| {
-            let shard = shard.unwrap();
-            let to_release = if cold_target { &[hot_bucket][..] } else { &buckets };
-            let released = storage_bucket_internals::release_bucket_blocks(shard, to_release);
-            assert_eq!(released.released_buckets.len(), to_release.len());
-            for key in &cold {
-                set_expiry(shard, key.clone(), 1);
-                assert_eq!(recovery_sweep_compact::expiry_record_is_hot(shard, key), cold_target);
-            }
-            set_expiry(shard, hot.to_owned(), 2);
-            assert_eq!(recovery_sweep_compact::expiry_record_is_hot(shard, hot), !cold_target);
-        });
-    }
-    let request = ShardExpirySweepRequest {
-        shard_id: 1,
-        max_hot_buckets_per_round: hot_limit,
-        max_cold_buckets_per_round: if hot_limit > 1 { 5 } else { 1 },
-        load_cold_buckets: cold_target,
-        ..Default::default()
-    };
-    let before = engine.block_store.stats().bytes_read;
-    if hot_limit > 1 {
-        let wal_before = engine.write_ahead_log_store().cached_last_sequence(1);
-        let disabled = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
-            max_hot_buckets_per_round: 0, max_cold_buckets_per_round: 0, ..request.clone()
-        }).unwrap();
-        assert_eq!((disabled.hot_buckets_scanned, disabled.cold_buckets_scanned,
-            disabled.scanned_records, disabled.expired_records_removed), (0, 0, 0, 0));
-        assert_eq!(engine.write_ahead_log_store().cached_last_sequence(1), wal_before);
-    }
-    let first = engine.sweep_expired_records_for_maintenance(request.clone()).unwrap();
-    if hot_limit > 1 {
-        engine.shards.with_state(1, |state| {
-            let shard = state.unwrap();
-            let [hot_cursor, cold_cursor] = &shard.expiry_scan_positions;
-            // The resident pass filled its 100-selection limit. The cold pass
-            // saw no cold keys and stopped at its independent 1,024-entry cap.
-            assert_eq!(hot_cursor.as_ref().map(|(at, key)| (*at, key.as_ref())),
-                Some((1, cold[99].as_str())));
-            assert_eq!(cold_cursor.as_ref().map(|(at, key)| (*at, key.as_ref())),
-                Some((1, cold[1023].as_str())));
-        });
-    }
-    assert_eq!(first.cold_buckets_scanned, usize::from(!cold_target));
-    let first_removed = if cold_target { hot_limit } else { 0 };
-    assert_eq!(first.expired_records_removed, first_removed);
-    // Replace a key from the committed hot prefix through the ordinary TTL writer.
-    let renewed = if hot_limit > 1 {
-        let key = &cold[0];
-        engine.shards.with_state(1, |state| {
-            assert!(!state.unwrap().strings().contains_key(key.as_str()));
-        });
-        assert!(engine.execute_durable(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringSetEx {
-                key: key.clone(), value: b"renewed".to_vec(), ttl_ms: 3_600_000,
-            },
-        }).status.ok);
-        Some(engine.shards.with_state(1, |state| {
-            state.unwrap().expires_at_ms()[key.as_str()]
-        }))
-    } else {
-        None
-    };
-    let second = engine.sweep_expired_records_for_maintenance(request).unwrap();
-    assert_eq!(second.cold_buckets_scanned, 1);
-    let second_hot_removed = if cold_target { hot_limit } else { 0 };
-    assert_eq!(second.expired_records_removed, second_hot_removed + 1);
-    assert_eq!(engine.block_store.stats().bytes_read, before);
-    let retained = PREFIX - first_removed - second_hot_removed + usize::from(renewed.is_some());
-    let assert_survivors = |engine: &TemporalEngine| engine.shards.with_state(1, |shard| {
-        let shard = shard.unwrap();
-        assert!(!shard.strings().contains_key(hot));
-        if let Some(deadline) = renewed {
-            assert_eq!(shard.expires_at_ms()[cold[0].as_str()], deadline);
-        }
-        assert_eq!(cold.iter().filter(|key| shard.strings().contains_key(key.as_str())).count(), retained);
+    engine.shards.with_state_mut(1, |shard| {
+        let released = storage_bucket_internals::release_bucket_blocks(shard.unwrap(), &[bucket]);
+        assert_eq!(released.released_buckets, vec![bucket], "the fixture bucket was not released");
     });
-    assert_survivors(&engine);
-    if hot_limit > 1 {
-        engine.write_ahead_log_store().flush(1).unwrap();
-        drop(engine);
-        let reopened = engine_at(dir.path(), "cache-reopened");
-        assert_survivors(&reopened);
+}
+
+/// A BUCKET'S EARLIEST DEADLINE STAYS EXACT ACROSS WRITE, OVERWRITE, DELETE, RELEASE AND RELOAD.
+///
+/// At every step the view's answer (`bucket_min_ttl`) is compared with an oracle that never reads
+/// the view: the minimum, over every key in the bucket that still holds a value, of its deadline,
+/// with a key that has no deadline counting as 0.
+#[test]
+fn a_buckets_earliest_deadline_stays_exact_across_write_overwrite_delete_release_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), "min-ttl");
+    let bucket = engine.routing_bucket_for_key(1, "anchor");
+    let keys = keys_in_bucket(&engine, "same", bucket, 3);
+    let (first, second, untimed) = (&keys[0], &keys[1], &keys[2]);
+    let run = |command: Command| {
+        assert!(engine.execute(ExecuteRequest { shard_id: 1, command }).status.ok);
+    };
+    let check = |step: &str| {
+        let (view, oracle) = (view_min_ttl(&engine, bucket), oracle_min_ttl(&engine, &keys));
+        assert_eq!(view, oracle, "after {step}: the view says {view}, the objects say {oracle}");
+    };
+
+    run(Command::StringSetEx { key: first.clone(), value: b"a".to_vec(), ttl_ms: 600_000 });
+    run(Command::StringSetEx { key: second.clone(), value: b"b".to_vec(), ttl_ms: 900_000 });
+    check("two timed writes");
+    assert_ne!(view_min_ttl(&engine, bucket), 0);
+    run(Command::CommonExpire { key: first.clone(), ttl_ms: 1_200_000 });
+    check("the earliest key's deadline moved later");
+    run(Command::StringSet { key: untimed.clone(), value: b"c".to_vec() });
+    check("an object with no deadline joined the bucket");
+    assert_eq!(view_min_ttl(&engine, bucket), 0, "one untimed object makes the earliest deadline 0");
+    run(Command::StringDelete { key: untimed.clone() });
+    check("the untimed object was deleted");
+    run(Command::StringDelete { key: second.clone() });
+    check("the earliest timed key was deleted");
+    release(&engine, bucket);
+    check("the bucket was released");
+    engine.shards.with_state_mut(1, |shard| {
+        assert!(storage_bucket_internals::reload_released_bucket(shard.unwrap(), 1, bucket));
+    });
+    check("the bucket was reloaded");
+}
+
+/// THE COLD EXPIRE LOADS A RELEASED BUCKET ONLY WHEN EVERY OBJECT IN IT IS TIMED AND THE EARLIEST
+/// DEADLINE HAS PASSED, THEN EXPIRES EVERY DUE OBJECT IN IT.
+///
+/// Three released buckets: ALL DUE (two due keys) is loaded and emptied; MIXED (one due key and one
+/// key with no deadline) has an earliest deadline of 0 and is not loaded, so its due key stays
+/// held; FUTURE (one key due in an hour) is not loaded. The cold limit covers all three.
+#[test]
+fn the_cold_expire_loads_a_released_bucket_only_when_its_earliest_deadline_has_passed() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), "cold-scan");
+    let buckets: Vec<u32> = {
+        let mut seen = Vec::new();
+        for index in 0.. {
+            let bucket = engine.routing_bucket_for_key(1, &format!("pick-{index}"));
+            if !seen.contains(&bucket) {
+                seen.push(bucket);
+            }
+            if seen.len() == 3 {
+                break;
+            }
+        }
+        seen
+    };
+    let all_due = keys_in_bucket(&engine, "all", buckets[0], 2);
+    let mixed = keys_in_bucket(&engine, "mixed", buckets[1], 2);
+    let future = keys_in_bucket(&engine, "future", buckets[2], 1);
+    let run = |command: Command| {
+        assert!(engine.execute(ExecuteRequest { shard_id: 1, command }).status.ok);
+    };
+    for key in &all_due {
+        run(Command::StringSetEx { key: key.clone(), value: b"d".to_vec(), ttl_ms: 1 });
     }
+    run(Command::StringSetEx { key: mixed[0].clone(), value: b"d".to_vec(), ttl_ms: 1 });
+    run(Command::StringSet { key: mixed[1].clone(), value: b"u".to_vec() });
+    run(Command::StringSetEx { key: future[0].clone(), value: b"f".to_vec(), ttl_ms: 3_600_000 });
+    let dump = engine.create_bucket_dump_manifest(1, []).unwrap();
+    engine.clear_dumped_bucket_dirty_state(1, &dump);
+    engine.shards.with_state_mut(1, |shard| {
+        let released = storage_bucket_internals::release_bucket_blocks(shard.unwrap(), &buckets);
+        assert_eq!(released.released_buckets.len(), 3, "the fixture buckets were not released");
+    });
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let bucket_count = engine.shards.with_state(1, |shard| shard.unwrap().bucket_index.bucket_map.len());
+
+    let bytes_read = engine.block_store.stats().bytes_read;
+    let report = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        shard_id: 1, max_hot_buckets_per_round: 0, max_cold_buckets_per_round: 100,
+        load_cold_buckets: true,
+    }).unwrap();
+    assert_eq!(report.cold_buckets_scanned, bucket_count.min(100));
+    assert_eq!(report.loaded_for_expire, 1, "only the all-due bucket may be loaded: {report:?}");
+    assert_eq!(report.expired_records_removed, 2);
+    assert_eq!(engine.block_store.stats().bytes_read, bytes_read, "a load re-derives; it reads nothing");
+    engine.shards.with_state(1, |shard| {
+        let shard = shard.unwrap();
+        assert!(all_due.iter().all(|key| !shard.strings().contains_key(key.as_str())));
+        assert!(!shard.bucket_index.released_buckets.contains(&buckets[0]), "the all-due bucket was loaded");
+        assert!(shard.strings().contains_key(mixed[0].as_str()), "a bucket with an untimed object was loaded");
+        assert!(shard.bucket_index.released_buckets.contains(&buckets[1]));
+        assert!(shard.strings().contains_key(future[0].as_str()));
+        assert!(shard.bucket_index.released_buckets.contains(&buckets[2]));
+    });
 }
 
 #[test]
-fn released_objects_use_the_cold_expiry_policy_without_payload_reload() {
+fn a_released_bucket_is_loaded_and_its_due_object_expired_by_the_cold_scan() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_at(dir.path(), "cache-a");
     assert!(
@@ -510,6 +474,8 @@ fn released_objects_use_the_cold_expiry_policy_without_payload_reload() {
     let dump = engine.create_bucket_dump_manifest(1, []).unwrap();
     engine.clear_dumped_bucket_dirty_state(1, &dump);
     let bucket = engine.routing_bucket_for_key(1, "cold-due");
+    assert_ne!(engine.routing_bucket_for_key(1, "live"), bucket,
+        "the untimed key shares the due key's bucket, which would make its earliest deadline 0");
     engine.shards.with_state_mut(1, |shard| {
         let shard = shard.unwrap();
         let released = storage_bucket_internals::release_bucket_blocks(shard, &[bucket]);
@@ -537,9 +503,7 @@ fn released_objects_use_the_cold_expiry_policy_without_payload_reload() {
         blocked.expired_records_removed, 0,
         "released metadata must not be classified as a hot object: {blocked:?}"
     );
-    assert_eq!(blocked.hot_buckets_scanned, 0);
-    assert_eq!(blocked.cold_buckets_scanned, 1);
-    assert_eq!(blocked.skipped_records, 1);
+    assert_eq!(blocked.cold_buckets_scanned, 0, "cold expiry was disabled, so nothing is scanned");
     engine.shards.with_state(1, |shard| {
         let shard = shard.unwrap();
         assert!(shard.strings().contains_key("cold-due"));
@@ -550,13 +514,8 @@ fn released_objects_use_the_cold_expiry_policy_without_payload_reload() {
     assert!(allowed_cycle.completed, "{:?}", allowed_cycle.errors);
     let allowed = allowed_cycle.expiry_report.unwrap();
     assert_eq!(allowed.expired_records_removed, 1);
-    assert_eq!(allowed.hot_buckets_scanned, 0);
-    assert_eq!(allowed.cold_buckets_scanned, 1);
-    assert_eq!(
-        allowed.loaded_for_expire, 0,
-        "retained locators allow a metadata-only delete"
-    );
-    assert_eq!(engine.block_store.stats().bytes_read, bytes_read);
+    assert_eq!(allowed.loaded_for_expire, 1, "the released bucket is loaded, then expired");
+    assert_eq!(engine.block_store.stats().bytes_read, bytes_read, "a load re-derives; it reads nothing");
     engine.shards.with_state(1, |shard| {
         let shard = shard.unwrap();
         assert!(!shard.strings().contains_key("cold-due"));
