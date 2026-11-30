@@ -688,7 +688,7 @@ fn the_release_actuator_refuses_a_dirty_bucket_with_the_dump_off_and_releases_wi
     );
     assert!(
         shipped.released_blocks > 0,
-        "the dump-off setting released {} blocks; dirty string buckets keep their inline pages \
+        "the dump-off setting released {} blocks; dirty string buckets keep their inline blocks \
          resident and are released, so zero means the actuator stopped keeping them",
         shipped.released_blocks
     );
