@@ -955,6 +955,27 @@ jobs:
           done
           [ "$passed_tests" -eq 4 ] || { echo '::error::expected both raft fixture tests to pass in both binary harnesses'; exit 1; }
 
+      - name: cargo test (compaction leaves the cache to reads, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A read never builds the key a compaction copy was filed under, and a compaction files
+          # none of the blocks it copies. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::compaction_leaves_the_cache_to_reads::a_read_never_builds_the_key_a_compaction_copy_was_filed_under \
+            engine::tests::compaction_leaves_the_cache_to_reads::a_compaction_files_none_of_the_blocks_it_copies
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-compaction-cache.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-compaction-cache.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-compaction-cache.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (quarantine discovery and guarded completion, hard gate)
         timeout-minutes: 30
         run: |

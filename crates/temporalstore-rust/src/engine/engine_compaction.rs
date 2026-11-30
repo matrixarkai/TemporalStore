@@ -577,6 +577,10 @@ impl CompactionRewriteStats {
     }
 }
 
+/// Whether a read would find this block in memory, asked with the key a read files it under.
+///
+/// Compaction fills nothing: a block enters the cache when a read misses and reads it, and only
+/// then. So the only entry this can find is one a read put there.
 pub(super) fn block_memory_resident(
     cache: &MultiLayerCache,
     shard_id: ShardId,
@@ -589,13 +593,12 @@ pub(super) fn block_memory_resident(
     // and an exemption list is where a site goes to stop being looked at.
     crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
         cache
-            .get_memory(&CacheKey::page_with_slot_generation(
+            .get_memory(&CacheKey::page_with_slot(
                 shard_id,
                 address.block_slab_id(),
                 address.offset(),
                 address.length(),
                 routing_bucket,
-                address.generation(),
             ))
             .is_some()
     })
@@ -1149,7 +1152,6 @@ pub(super) fn compact_container_blocks_batched<'a>(
         {
             blocks_folded += flush_container_batch(
                 block_store,
-                cache,
                 shard_id,
                 model_id,
                 spelling,
@@ -1175,7 +1177,6 @@ pub(super) fn compact_container_blocks_batched<'a>(
     if !items.is_empty() {
         blocks_folded += flush_container_batch(
             block_store,
-            cache,
             shard_id,
             model_id,
             spelling,
@@ -1243,7 +1244,6 @@ fn read_block_bytes_for_container_element(
 #[allow(clippy::too_many_arguments)]
 fn flush_container_batch(
     block_store: &BlockStore,
-    cache: &MultiLayerCache,
     shard_id: ShardId,
     model_id: &str,
     spelling: super::container_blocks::ElementKeySpelling,
@@ -1271,17 +1271,6 @@ fn flush_container_batch(
     let new_address = block_store
         .append_block_of_object_for_shard(shard_id, &bytes, object_id, Some(routing_bucket), ordinal)
         .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
-    let _ = cache.put(
-        CacheKey::page_with_slot_generation(
-            shard_id,
-            new_address.block_slab_id(),
-            new_address.offset(),
-            new_address.length(),
-            Some(routing_bucket),
-            new_address.generation(),
-        ),
-        bytes,
-    );
     let folded = destinations.len();
     for (destination, (key, _)) in destinations.drain(..).zip(items.iter()) {
         let element_name = super::container_blocks::element_name_from_element_key(spelling, key);
@@ -1403,17 +1392,6 @@ pub(super) fn compact_block_addresses<'a>(
             new: new_address.clone(),
         });
         *address = new_address.clone();
-        let _ = cache.put(
-            CacheKey::page_with_slot_generation(
-                shard_id,
-                new_address.block_slab_id(),
-                new_address.offset(),
-                new_address.length(),
-                Some(routing_bucket),
-                new_address.generation(),
-            ),
-            bytes,
-        );
         rewrite_stats.record(model_id, cold_block);
     }
     Ok(())
@@ -1466,17 +1444,6 @@ pub(super) fn compact_feature_block_addresses(
                 old_address.block_id().unwrap_or_default() as u32,
             )
             .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
-        let _ = cache.put(
-            CacheKey::page_with_slot_generation(
-                shard_id,
-                new_address.block_slab_id(),
-                new_address.offset(),
-                new_address.length(),
-                Some(routing_bucket),
-                new_address.generation(),
-            ),
-            bytes,
-        );
         rewrite_stats.moved.push(MovedBlock {
             model_id: model_id.to_string(),
             object_key: object_key.to_string(),
