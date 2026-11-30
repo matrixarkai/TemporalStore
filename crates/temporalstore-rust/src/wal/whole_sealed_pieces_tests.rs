@@ -145,3 +145,29 @@ fn the_log_reopens_after_whole_pieces_passes() {
     assert!(next > last, "a reopened log restarted its sequence: {next} <= {last}");
     set_wal_segment_bytes_for_test(None);
 }
+
+/// THE IDLE CHECK AGREES WITH THE PASS. For a sweep of retain points across the log,
+/// `oldest_sealed_piece_is_covered` answers before a whole-sealed-pieces pass runs, and the pass
+/// then drops at least one piece exactly when the answer was `true`. A check that said `false`
+/// where the pass would drop would let the maintenance tick skip a round with work; one that said
+/// `true` where it would not would run a pass for nothing. Each retain point gets a fresh log so
+/// earlier passes do not change the question.
+#[test]
+fn the_covered_check_agrees_with_what_a_pass_drops() {
+    let mut checked = (0, 0);
+    for retain_step in [1u64, 2, 5, 17, 60, 140, 260, 399, 401] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, last) = rolled_log(dir.path());
+        assert!(pieces(dir.path()).len() > 3, "CONTROL: the fixture must seal several pieces");
+        let retain = retain_step.min(last + 1);
+        let said = store.oldest_sealed_piece_is_covered(SHARD, retain);
+        let anchor = DurableIndexAnchor::proven_durable_through(SHARD, last);
+        let before = pieces(dir.path()).len();
+        store.gc_whole_sealed_pieces_before_sequence(SHARD, retain, &anchor).unwrap();
+        let dropped = pieces(dir.path()).len() < before;
+        assert_eq!(said, dropped, "retain {retain}: the check said {said}, the pass dropped {dropped}");
+        if said { checked.0 += 1 } else { checked.1 += 1 }
+    }
+    assert!(checked.0 > 0 && checked.1 > 0, "CONTROL: the sweep must cover both answers: {checked:?}");
+    set_wal_segment_bytes_for_test(None);
+}
